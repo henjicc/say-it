@@ -113,8 +113,12 @@ pub struct Preferences {
     pub style: CaptionStyle,
     #[cfg(any(windows, target_os = "macos"))]
     pub broadcast: crate::broadcast::Settings,
+    #[serde(default, skip_serializing)]
     pub filter_captions: bool,
+    #[serde(default, skip_serializing)]
     pub filtered_words: String,
+    #[serde(default)]
+    pub subtitle_filter: local_rules_schema::SubtitleFilterConfig,
     pub summary_style: usize,
     pub history: bool,
     pub save_history: bool,
@@ -524,23 +528,29 @@ impl Preferences {
             .copied()
             .unwrap_or_default()
     }
-    pub fn subtitle_rules(&self) -> Vec<LocalRule> {
-        if !self.filter_captions {
-            return Vec::new();
+    pub fn upgrade_subtitle_filter(&mut self, has_config: bool) {
+        if !has_config && (self.filter_captions || !self.filtered_words.trim().is_empty()) {
+            self.subtitle_filter.enabled = self.filter_captions;
+            self.subtitle_filter.rules = self
+                .filtered_words
+                .lines()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .enumerate()
+                .map(|(i, word)| LocalRule {
+                    id: format!("sf-legacy-{i}"),
+                    enabled: true,
+                    mode: "find".into(),
+                    find: word.to_owned(),
+                    flags: "gi".into(),
+                    ..Default::default()
+                })
+                .collect();
         }
-        self.filtered_words
-            .lines()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .enumerate()
-            .map(|(i, word)| LocalRule {
-                id: i.to_string(),
-                mode: "find".into(),
-                find: word.to_owned(),
-                flags: "gi".into(),
-                ..Default::default()
-            })
-            .collect()
+        self.filter_captions = false;
+        self.filtered_words.clear();
+        self.subtitle_filter =
+            local_rules_schema::sanitize_subtitle_filter_config(std::mem::take(&mut self.subtitle_filter));
     }
     pub fn set_all_levels(&mut self, level: usize) {
         self.level = level;
@@ -625,11 +635,27 @@ impl Preferences {
     }
 }
 
-pub fn caption_text(text: &str, rules: &[LocalRule], partial: bool) -> Result<String, String> {
+pub fn caption_text(
+    text: &str,
+    filter: &local_rules_schema::SubtitleFilterConfig,
+    original: bool,
+    partial: bool,
+) -> Result<String, String> {
+    if !filter.enabled || filter.rules.is_empty() {
+        return Ok(text.to_owned());
+    }
+    if (original && !filter.filter_original) || (!original && !filter.filter_translation) {
+        return Ok(text.to_owned());
+    }
     apply_local_rules(
         text,
-        rules,
-        &ApplyOptions::subtitle_filter("stars", "", partial, true),
+        &filter.rules,
+        &ApplyOptions::subtitle_filter(
+            &filter.mask_mode,
+            &filter.custom_mask,
+            partial,
+            filter.holdback_enabled,
+        ),
     )
 }
 
@@ -1698,11 +1724,12 @@ mod tests {
     }
     #[test]
     fn masking_precedes_line_breaks_and_drops_unfiltered_word_times() {
-        let p = Preferences {
+        let mut p = Preferences {
             filter_captions: true,
             filtered_words: "测试词".into(),
             ..Default::default()
         };
+        p.upgrade_subtitle_filter(false);
         let cue = Cue {
             text: "甲乙丙丁戊己庚辛壬癸甲测试词乙丙丁戊己庚辛壬癸甲".into(),
             start: 0,
@@ -1711,7 +1738,7 @@ mod tests {
         let lines = subtitle_lines::format(
             cue.clone(),
             vec![cue],
-            &p.subtitle_rules(),
+            &p.subtitle_filter,
             Some(&p.typography()),
             12,
         )
@@ -1728,20 +1755,37 @@ mod tests {
     }
     #[test]
     fn captions_mask_final_and_in_progress_text() {
-        let p = Preferences {
+        let mut p = Preferences {
             filter_captions: true,
             filtered_words: "测试词".into(),
             ..Default::default()
         };
-        let rules = p.subtitle_rules();
+        p.upgrade_subtitle_filter(false);
         assert_eq!(
-            caption_text("示例测试词", &rules, false).unwrap(),
+            caption_text("示例测试词", &p.subtitle_filter, true, false).unwrap(),
             "示例***"
         );
         assert!(
-            !caption_text("示例测试", &rules, true)
+            !caption_text("示例测试", &p.subtitle_filter, true, true)
                 .unwrap()
                 .contains("测试")
+        );
+        // 独立作用域、自定义遮挡与关闭防闪烁
+        p.subtitle_filter.filter_translation = false;
+        p.subtitle_filter.mask_mode = "custom".into();
+        p.subtitle_filter.custom_mask = "[屏蔽]".into();
+        p.subtitle_filter.holdback_enabled = false;
+        assert_eq!(
+            caption_text("示例测试词", &p.subtitle_filter, true, false).unwrap(),
+            "示例[屏蔽]"
+        );
+        assert_eq!(
+            caption_text("示例测试词", &p.subtitle_filter, false, false).unwrap(),
+            "示例测试词"
+        );
+        assert_eq!(
+            caption_text("示例测试", &p.subtitle_filter, true, true).unwrap(),
+            "示例测试"
         );
         assert_eq!(p.process("测试词").unwrap(), "测试词");
     }

@@ -631,7 +631,12 @@ impl Job {
             };
         let mut samples = 0u64;
         let mut lines = Vec::new();
-        let filter = self.settings.subtitle_rules();
+        let live_captions = self.page == Page::Captions && matches!(self.source, Source::Live);
+        let filter = if live_captions {
+            crate::application::local_rules_schema::SubtitleFilterConfig::default()
+        } else {
+            self.settings.subtitle_filter.clone()
+        };
         let format = (self.page == Page::Captions
             && matches!(self.source, Source::File(..))
             && !self.settings.disable_caption_format)
@@ -651,6 +656,7 @@ impl Job {
                         cue.text = value;
                     }
                 }
+                let raw_text = cue.text.clone();
                 let rendered = if self.page == Page::Captions {
                     crate::application::subtitle_lines::format(
                         cue,
@@ -668,7 +674,7 @@ impl Job {
                     self.send(Event::Sentence(cue, words))?;
                     if let Some(tx) = &translate
                         && !self.stop.requested()
-                        && let Err(e) = tx.try_send((start, text.clone()))
+                        && let Err(e) = tx.try_send((start, raw_text.clone()))
                     {
                         if matches!(e, tokio::sync::mpsc::error::TrySendError::Full(_)) {
                             self.stop.translation.store(true, Ordering::Release);
@@ -683,7 +689,7 @@ impl Job {
             }
             if let Some(s) = out.partial {
                 self.send(Event::Partial(if self.page == Page::Captions {
-                    crate::application::caption_text(&s, &filter, true)?
+                    crate::application::caption_text(&s, &filter, true, true)?
                 } else {
                     s
                 }))?;
@@ -1202,31 +1208,23 @@ impl Job {
         let run = || -> Result<(), String> {
             if self.settings.cloud_captions() {
                 let translator = cloud::Translator::open(self, cancel)?;
-                let rules = self.settings.subtitle_rules();
                 while let Some((at, source)) = rx.blocking_recv() {
                     let value = translator.translate(&source, cancel)?;
                     let text = value.lines().collect::<Vec<_>>().join(" ");
-                    self.send(Event::Translation(
-                        at,
-                        crate::application::caption_text(&text, &rules, false)?,
-                    ))?;
+                    self.send(Event::Translation(at, text))?;
                 }
                 return Ok(());
             }
             let (model, _) = llm_model(&self.settings, self.settings.subtitle_model())?;
             let runtime = local_runtime()?;
             let (from, to) = self.settings.caption_languages.local_languages()?;
-            let rules = self.settings.subtitle_rules();
             runtime.block_on(async move {
                 let mut client = LocalModel::open(model, cancel).await?;
                 while let Some((start, source)) = rx.recv().await {
                     let (head, body, tail) = prompt::subtitle_translate_prompt(&source, from, to);
                     let value = client.generate(&source, &head, &body, &tail).await?;
                     let line = value.lines().collect::<Vec<_>>().join(" ");
-                    self.send(Event::Translation(
-                        start,
-                        crate::application::caption_text(&line, &rules, false)?,
-                    ))?;
+                    self.send(Event::Translation(start, line))?;
                 }
                 Ok(())
             })

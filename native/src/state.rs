@@ -461,8 +461,19 @@ impl CaptionBuffer {
         }
         lines.push((at, text))
     }
-    fn visible(&self, lines: usize, translation_only: bool) -> (String, String) {
-        let pending = !self.partial.is_empty();
+    fn visible(
+        &self,
+        lines: usize,
+        translation_only: bool,
+        filter: &crate::application::local_rules_schema::SubtitleFilterConfig,
+    ) -> (String, String) {
+        let partial = if self.partial.is_empty() {
+            String::new()
+        } else {
+            crate::application::caption_text(&self.partial, filter, true, true)
+                .unwrap_or_else(|_| self.partial.clone())
+        };
+        let pending = !partial.is_empty();
         let first = self
             .completed
             .len()
@@ -470,8 +481,11 @@ impl CaptionBuffer {
         let visible = &self.completed[first..];
         let original = visible
             .iter()
-            .map(|(_, v)| v.as_str())
-            .chain(pending.then_some(self.partial.as_str()))
+            .map(|(_, v)| {
+                crate::application::caption_text(v, filter, true, false)
+                    .unwrap_or_else(|_| v.clone())
+            })
+            .chain(pending.then_some(partial))
             .collect::<Vec<_>>()
             .join("\n");
         let translations = if translation_only {
@@ -482,7 +496,10 @@ impl CaptionBuffer {
         let translated = translations
             .iter()
             .filter(|(at, _)| translation_only || visible.iter().any(|(start, _)| start == at))
-            .map(|(_, v)| v.as_str())
+            .map(|(_, v)| {
+                crate::application::caption_text(v, filter, false, false)
+                    .unwrap_or_else(|_| v.clone())
+            })
             .collect::<Vec<_>>()
             .join("\n");
         (original, translated)
@@ -759,6 +776,13 @@ impl Studio {
             if s.output.get().is_some_and(|(_, origin)| !origin.enabled(s)) {
                 s.cancel.get().store(true, Ordering::Release);
                 s.stop();
+            }
+        });
+        let subtitle_filter = computed(move || s.prefs.with(|p| p.subtitle_filter.clone()));
+        effect(move || {
+            let _ = subtitle_filter.get();
+            if s.busy.get_untracked() == Some((Page::Captions, Activity::Mic)) {
+                s.show_caption(|_| {});
             }
         });
         cleanup(move || {
@@ -1224,6 +1248,7 @@ impl Studio {
                         1
                     },
                     p.style.translation_only,
+                    &p.subtitle_filter,
                 )
             })
         });
@@ -2225,17 +2250,37 @@ mod tests {
     #[test]
     fn delayed_translation_only_pairs_with_visible_originals() {
         let mut b = CaptionBuffer::default();
+        let off = crate::application::local_rules_schema::SubtitleFilterConfig::default();
         CaptionBuffer::push(&mut b.completed, 0, "第一句".into());
         b.partial = "第二".into();
         CaptionBuffer::push(&mut b.translations, 0, "First".into());
-        assert_eq!(b.visible(1, false), ("第二".into(), String::new()));
-        assert_eq!(b.visible(1, true).1, "First");
-        assert_eq!(b.visible(2, false), ("第一句\n第二".into(), "First".into()));
+        assert_eq!(b.visible(1, false, &off), ("第二".into(), String::new()));
+        assert_eq!(b.visible(1, true, &off).1, "First");
+        assert_eq!(b.visible(2, false, &off), ("第一句\n第二".into(), "First".into()));
         b.partial.clear();
         CaptionBuffer::push(&mut b.completed, 900, "第二句".into());
-        assert!(b.visible(1, false).1.is_empty());
+        assert!(b.visible(1, false, &off).1.is_empty());
         CaptionBuffer::push(&mut b.translations, 900, "Second".into());
-        assert_eq!(b.visible(1, false).1, "Second");
+        assert_eq!(b.visible(1, false, &off).1, "Second");
+
+        // 展示边界支持独立过滤原文/译文与流式防闪烁，且修改过滤配置可即时重算。
+        let mut filter = crate::application::local_rules_schema::SubtitleFilterConfig {
+            enabled: true,
+            filter_original: true,
+            filter_translation: false,
+            mask_mode: "custom".into(),
+            custom_mask: "[屏蔽]".into(),
+            holdback_enabled: true,
+            rules: crate::rules::parse_with("敏感词\nSecond", true, true).unwrap(),
+        };
+        b.completed.clear();
+        b.translations.clear();
+        CaptionBuffer::push(&mut b.completed, 0, "包含敏感词".into());
+        CaptionBuffer::push(&mut b.translations, 0, "Second".into());
+        b.partial = "敏感".into();
+        assert_eq!(b.visible(2, false, &filter), ("包含[屏蔽]".into(), "Second".into()));
+        filter.filter_translation = true;
+        assert_eq!(b.visible(2, false, &filter), ("包含[屏蔽]".into(), "[屏蔽]".into()));
     }
 
     #[test]

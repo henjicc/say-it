@@ -57,6 +57,7 @@ pub fn popup(s: Studio, kind: picker::Picker) -> bool {
         Interpret(_) => return false,
         Microphone | CaptionSource => "microphone",
         PolishTiming => "timing",
+        FilterMask => "filtermask",
         Ignored(..) => "intentpicker",
         PolishTemplate => "polishtemplate",
         CueHold => "hold",
@@ -194,9 +195,23 @@ fn Preview() -> impl IntoElement {
         {
             p.read_context = crate::context::Permission::Local;
         }
-        p.filter_captions = expanded;
+        let popup_arg = std::env::args().nth(11);
+        p.subtitle_filter.enabled = expanded || matches!(popup_arg.as_deref(), Some("filter" | "filtercustom" | "filterbulk"));
+        if page == Page::Captions && (tab == 4 || matches!(popup_arg.as_deref(), Some("filter" | "filtercustom" | "filterbulk"))) {
+            if popup_arg.as_deref() == Some("filtercustom") {
+                p.subtitle_filter.mask_mode = "custom".into();
+            }
+            if p.subtitle_filter.enabled {
+                let mut sample = crate::rules::parse_with("敏感词, 旧词 =  ! 上下文例外", true, true).expect("示例过滤规则");
+                sample.extend(crate::rules::parse(r"/1[3-9]\d(\d{4})(\d{4})/g => 1**$2", false).expect("示例正则过滤"));
+                if let Some(re) = sample.iter_mut().find(|r| !r.is_find_mode()) {
+                    re.name = "手机号脱敏".into();
+                }
+                p.subtitle_filter.rules = sample;
+            }
+        }
         p.rules = expanded;
-        if std::env::args().nth(11).as_deref()==Some("rulefind"){
+        if popup_arg.as_deref()==Some("rulefind"){
             p.rule_table.extend(crate::rules::parse("示列, 事例 = 示例 ! 事例分析",true).expect("示例规则"));
         }
         p.pro = pro;

@@ -1090,7 +1090,7 @@ fn nodes(s: Studio, page: Page, target: search::Target) -> View {
                                                 (Dictation, 3) => !p.rules,
                                                 (Dictation, 4) => !p.snippets_enabled,
                                                 (Captions, 3) => !p.style.translate,
-                                                (Captions, 4) => !p.filter_captions,
+                                                (Captions, 4) => !p.subtitle_filter.enabled,
                                                 _ => false,
                                             }),
                                             |v| {
@@ -1815,7 +1815,7 @@ pub fn dialog(s: Studio) -> AnyElement {
                     .w_full()
                     .when(scenes, |v|v.w(relative(0.8)))
                     .when(templates,|v|v.w(relative(0.86)))
-                    .max_w(px(if (page,tab)==(Lexicon,1){672.}else if page==Assistant && tab>=7{if tab==9{480.}else{460.}}else if intent{512.}else if notice{472.}else if templates{980.}else if scenes{820.}else if remove_plugin{430.}else if guide{660.}else if position{448.}else if script {
+                    .max_w(px(if matches!((page,tab),(Lexicon,1)|(Captions,4)){672.}else if page==Assistant && tab>=7{if tab==9{480.}else{460.}}else if intent{512.}else if notice{472.}else if templates{980.}else if scenes{820.}else if remove_plugin{430.}else if guide{660.}else if position{448.}else if script {
                         600.
                     } else if about {
                         340.
@@ -1826,7 +1826,7 @@ pub fn dialog(s: Studio) -> AnyElement {
                     } else {
                         768.
                     }))
-                    .h(relative(if (page,tab)==(Lexicon,1){0.84}else if intent{0.90}else if templates{0.82}else if guide { 0.92 } else if script {
+                    .h(relative(if matches!((page,tab),(Lexicon,1)|(Captions,4)){0.84}else if intent{0.90}else if templates{0.82}else if guide { 0.92 } else if script {
                         0.68
                     } else if about || page == Settings && tab == 2 {
                         1.
@@ -1834,7 +1834,7 @@ pub fn dialog(s: Studio) -> AnyElement {
                         0.8
                     }))
                     .max_h(move || {
-                        Length::from(px(if (page,tab)==(Lexicon,1){680.}else if page==Assistant && tab>=7{crate::interpret::dialog_height(s,tab)}else if intent {if detailed{542.+s.prefs.with(|p|p.intent_scope.ignored.len().min(6)) as f32*34.}else{352.}}else if notice{if (page,tab)==crate::context_panel::REDACTION {212.} else {238.}}else if position{216.}else if script {
+                        Length::from(px(if matches!((page,tab),(Lexicon,1)|(Captions,4)){680.}else if page==Assistant && tab>=7{crate::interpret::dialog_height(s,tab)}else if intent {if detailed{542.+s.prefs.with(|p|p.intent_scope.ignored.len().min(6)) as f32*34.}else{352.}}else if notice{if (page,tab)==crate::context_panel::REDACTION {212.} else {238.}}else if position{216.}else if script {
                             580.
                         } else if about {
                             if s.developer.get() { 456. } else { 414. }
@@ -1940,6 +1940,10 @@ pub fn dialog(s: Studio) -> AnyElement {
                                 .when(show_toggle,|v|v.child(view().flex_row().items_center().gap(px(8.)).flex_1()
                                     .child(switch("启用本地规则",move||s.prefs.with(|p|p.rules),move||s.prefs.update(|p|p.rules=!p.rules)))
                                     .child(text(move||if s.prefs.with(|p|p.rules){"已开启"}else{"已关闭"}).font_family(FONT).text_size(px(12.)).text_color(rgb(t.muted)))))
+                                .child(button("完成",true,close)))
+                        })
+                        .when((page,tab)==(Captions,4),|v|{
+                            v.child(view().flex_row().items_center().justify_end().gap(px(8.)).px(px(20.)).py(px(12.)).border_t_1().border_color(rgb(t.line))
                                 .child(button("完成",true,close)))
                         })
                     .when(guide,|v|v.child(crate::interpret::footer(s,lang)))

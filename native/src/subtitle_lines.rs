@@ -200,15 +200,15 @@ pub(crate) fn layout(cue: Cue, timing: Vec<Cue>, limit: i32) -> Vec<(Cue, Vec<Cu
 pub(crate) fn format(
     mut cue: Cue,
     mut timing: Vec<Cue>,
-    rules: &[super::LocalRule],
+    filter: &super::local_rules_schema::SubtitleFilterConfig,
     fmt: Option<&super::Typography>,
     limit: i32,
 ) -> Result<Vec<(Cue, Vec<Cue>)>, String> {
-    let mut text = super::caption_text(&cue.text, rules, false)?;
+    let mut text = super::caption_text(&cue.text, filter, true, false)?;
     if let Some(fmt) = fmt {
         let formatted = fmt.format(&text);
         if formatted != text {
-            text = super::caption_text(&formatted, rules, false)?;
+            text = super::caption_text(&formatted, filter, true, false)?;
         }
     }
     if cue.text != text {

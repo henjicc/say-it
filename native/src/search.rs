@@ -362,6 +362,14 @@ const ITEMS: &[Hit] = &[
         "快捷键",
         "按键 热键 绑定 单击 长按 全局听写 shortcuts hotkeys key bindings",
     ),
+    hit(
+        Page::Captions,
+        4,
+        "词语过滤",
+        "过滤设置",
+        "启用词语过滤",
+        "实时字幕 过滤 敏感词 遮挡 星号 自定义替换词 流式防闪烁 导入 导出 subtitle filter mask holdback",
+    ),
 ];
 fn matches(query: &str) -> Vec<Hit> {
     let needle = query

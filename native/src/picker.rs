@@ -72,6 +72,7 @@ pub enum Picker {
     Ignored(Signal<Vec<String>>, Signal<String>),
     PolishTiming,
     PolishTemplate,
+    FilterMask,
     Microphone,
     CueHold,
     MicHold,
@@ -178,6 +179,7 @@ impl Picker {
             Self::Ignored(..) => "从运行中或本地软件添加",
             Self::PolishTiming => "处理时机",
             Self::PolishTemplate => "润色模板",
+            Self::FilterMask => "默认遮挡方式",
             Self::CueHold => "保持时长",
             Self::MicHold => "麦克风保活",
             Self::CaptionSource => "声音来源",
@@ -234,6 +236,13 @@ impl Picker {
             Self::PolishTiming => s
                 .prefs
                 .with(|p| Self::TIMING[usize::from(p.polish_min_chars > 0)].into()),
+            Self::FilterMask => s.prefs.with(|p| {
+                if p.subtitle_filter.mask_mode == "custom" {
+                    "自定义替换词".into()
+                } else {
+                    "星号遮挡（***）".into()
+                }
+            }),
             Self::MicHold => s.prefs.with(|p| p.mic_hold.label().into()),
             Self::Microphone => s.prefs.with(|p| p.mic.clone()),
             Self::CaptionSource => s
@@ -369,6 +378,7 @@ impl Picker {
                 .with_untracked(|p| p.polish_templates.items.iter().map(|t| t.label()).collect())),
             Self::Ignored(apps, _) => Ok(apps.get_untracked()),
             Self::PolishTiming => Ok(Self::TIMING.map(str::to_owned).to_vec()),
+            Self::FilterMask => Ok(vec!["星号遮挡（***）".into(), "自定义替换词".into()]),
             Self::MicHold => Ok(application::MicHold::ALL
                 .map(|v| v.label().to_owned())
                 .to_vec()),
@@ -493,6 +503,12 @@ impl Picker {
                     } else if p.polish_min_chars == 0 {
                         p.polish_min_chars = application::Preferences::DEFAULT_POLISH_MIN;
                     }
+                });
+            }
+            Self::FilterMask => {
+                reveal();
+                s.prefs.update(|p| {
+                    p.subtitle_filter.mask_mode = if index == 1 { "custom" } else { "stars" }.into();
                 });
             }
             Self::Motion => s.prefs.update(|p| p.style.motion_curve = index),

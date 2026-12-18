@@ -1,7 +1,10 @@
 use crate::application::{
     Cue, Preferences,
     local_rules_engine::{apply_local_rules,validate_local_rule,ApplyOptions},
-    local_rules_schema::LocalRule,
+    local_rules_schema::{
+        LocalRule, MAX_FILTER_RULES, SubtitleFilterConfig, normalize_fuzzy_key,
+        sanitize_subtitle_filter_config,
+    },
 };
 use std::sync::LazyLock;
 
@@ -198,7 +201,7 @@ fn is_decorative_prefix(s:&str)->bool{
     let t=s.trim();
     t.is_empty() || t.chars().all(|c|matches!(c,'-'|'='|'*'|'#'|'~'|'_'|'>'|'<'))
 }
-fn parse_line(raw_line:&str,line_no:usize,find:bool)->Result<Option<LocalRule>,String>{
+fn parse_line(raw_line:&str,line_no:usize,find:bool,allow_bare:bool)->Result<Option<LocalRule>,String>{
     let line=raw_line.trim();
     if line.is_empty() || line.starts_with("//"){return Ok(None)}
     let mut r=new_rule(find);
@@ -215,18 +218,28 @@ fn parse_line(raw_line:&str,line_no:usize,find:bool)->Result<Option<LocalRule>,S
         body
     }else{line};
     let invalid=||format!("第 {} 行格式错误", line_no);
-    let (left,right)=if find {
+    if find {
         let (sensitive,rest)=strip_case_prefix(line);
         if sensitive { r.flags="g".into(); }
-        split_find_line(rest).ok_or_else(invalid)?
-    }else{
-        split_regex_line(line).ok_or_else(invalid)?
-    };
-    if find{
+        let (left,value,blacklist)=if let Some((l,right))=split_find_line(rest) {
+            let (v,bl)=split_blacklist(right);
+            (l,v,bl)
+        }else if allow_bare {
+            let (main,bl)=split_blacklist(rest);
+            (main,"",bl)
+        }else{
+            return Err(invalid());
+        };
         let mut keys=terms(left).into_iter();
         r.find=keys.next().ok_or_else(invalid)?;
+        if allow_bare && normalize_fuzzy_key(&r.find).is_empty() {
+            return Err(format!("第 {} 行：查找词至少需要包含一个有效文字或字母数字", line_no));
+        }
         r.aliases=keys.collect();
+        r.replacement=value.into();
+        r.blacklist=blacklist;
     }else{
+        let (left,right)=split_regex_line(line).ok_or_else(invalid)?;
         let left=left.trim();
         r.pattern=if let Some((pattern,flags))=parse_regex_literal(left){
             r.flags=flags.into();
@@ -234,10 +247,10 @@ fn parse_line(raw_line:&str,line_no:usize,find:bool)->Result<Option<LocalRule>,S
         }else{left.into()};
         if r.pattern.is_empty(){return Err(invalid())}
         r.name=default_regex_name(&r.pattern);
+        let (value,blacklist)=split_blacklist(right);
+        r.replacement=value.into();
+        r.blacklist=blacklist;
     }
-    let (value,blacklist)=split_blacklist(right);
-    r.replacement=value.into();
-    r.blacklist=blacklist;
     validate_local_rule(&r).map_err(|e|format!("第 {} 行：{e}",line_no))?;
     Ok(Some(r))
 }
@@ -261,9 +274,12 @@ pub fn serialize(table:&[LocalRule],find:bool)->String{
 }
 
 pub fn parse(text:&str,find:bool)->Result<Vec<LocalRule>,String>{
+    parse_with(text,find,false)
+}
+pub fn parse_with(text:&str,find:bool,allow_bare:bool)->Result<Vec<LocalRule>,String>{
     let mut rules=vec![];
     for (i,line) in text.lines().enumerate(){
-        if let Some(rule)=parse_line(line,i+1,find)? {
+        if let Some(rule)=parse_line(line,i+1,find,allow_bare)? {
             rules.push(rule);
         }
     }
@@ -271,7 +287,10 @@ pub fn parse(text:&str,find:bool)->Result<Vec<LocalRule>,String>{
 }
 
 pub fn count_bulk_entries(text:&str,find:bool)->usize{
-    text.lines().enumerate().filter(|&(i,line)|matches!(parse_line(line,i+1,find),Ok(Some(_)))).count()
+    count_bulk_entries_with(text,find,false)
+}
+pub fn count_bulk_entries_with(text:&str,find:bool,allow_bare:bool)->usize{
+    text.lines().enumerate().filter(|&(i,line)|matches!(parse_line(line,i+1,find,allow_bare),Ok(Some(_)))).count()
 }
 
 fn assign_pass(parsed:&mut [LocalRule],assigned:&mut [bool],pool:&[&LocalRule],used:&mut [bool],predicate:impl Fn(&LocalRule,&LocalRule)->bool){
@@ -292,7 +311,10 @@ fn assign_pass(parsed:&mut [LocalRule],assigned:&mut [bool],pool:&[&LocalRule],u
 
 /// 将批量文本编辑结果合并回现有规则表，保护内置规则、另一类别规则及已有自定义规则的名称、备注与未重排位置。
 pub fn edited(text:&str,find:bool,current:&[LocalRule])->Result<Vec<LocalRule>,String>{
-    let mut parsed=parse(text,find)?;
+    edited_with(text,find,false,current)
+}
+pub fn edited_with(text:&str,find:bool,allow_bare:bool,current:&[LocalRule])->Result<Vec<LocalRule>,String>{
+    let mut parsed=parse_with(text,find,allow_bare)?;
     if find {
         let pool:Vec<&LocalRule>=current.iter().filter(|r|!r.builtin && r.is_find_mode()).collect();
         let mut used=vec![false;pool.len()];
@@ -338,6 +360,156 @@ pub fn edited(text:&str,find:bool,current:&[LocalRule])->Result<Vec<LocalRule>,S
     out.extend(parsed[cursor..].iter().cloned());
     out.extend(current.iter().filter(|r|r.is_find_mode()).cloned());
     Ok(out)
+}
+
+/// 将字幕过滤规则序列化为纯文本（查找替换 + 正则表达式），便于 TXT 导出与再导入。
+pub fn serialize_filter_text(rules:&[LocalRule])->String{
+    let find_text=serialize(rules,true);
+    let regex_text=serialize(rules,false);
+    match (find_text.is_empty(), regex_text.is_empty()) {
+        (true, true) => String::new(),
+        (false, true) => find_text,
+        (true, false) => regex_text,
+        (false, false) => format!("{find_text}\n\n{regex_text}"),
+    }
+}
+
+fn normalize_json_rule(raw:&serde_json::Value)->Option<LocalRule>{
+    let obj=raw.as_object()?;
+    let str_field=|k:&str|->String{ obj.get(k).and_then(|v|v.as_str()).unwrap_or_default().to_owned() };
+    let str_list=|k:&str|->Vec<String>{
+        obj.get(k).and_then(|v|v.as_array()).map(|arr|{
+            arr.iter().filter_map(|v|v.as_str()).map(str::trim).filter(|s|!s.is_empty()).map(str::to_owned).collect()
+        }).unwrap_or_default()
+    };
+    let find={
+        let f=str_field("find");
+        if !f.is_empty() { f } else { str_field("term") }
+    };
+    let pattern=str_field("pattern");
+    let mode_raw=str_field("mode");
+    let is_find=mode_raw=="find" || (mode_raw.is_empty() && !find.is_empty() && pattern.is_empty());
+    let flags_raw=obj.get("flags").and_then(|v|v.as_str());
+    let flags=match flags_raw {
+        Some(f) if is_find && f.trim().is_empty() => "gi".into(),
+        Some(f) => f.to_owned(),
+        None => if is_find { "gi".into() } else { "g".into() },
+    };
+    Some(LocalRule {
+        id: str_field("id"),
+        enabled: obj.get("enabled").and_then(|v|v.as_bool()).unwrap_or(true),
+        name: str_field("name"),
+        mode: if is_find { "find".into() } else { "regex".into() },
+        find: if is_find { find } else { String::new() },
+        aliases: if is_find { str_list("aliases") } else { Vec::new() },
+        blacklist: str_list("blacklist"),
+        pattern: if is_find { String::new() } else { pattern },
+        flags,
+        replacement: str_field("replacement"),
+        builtin: false,
+        note: None,
+    })
+}
+
+/// 导入字幕过滤 TXT 或 JSON 文件，兼容规则数组、完整 `SubtitleFilterConfig` 对象、裸词行、查找替换、正则与停用（`# `）规则。
+pub fn parse_imported_filter(content:&str, file_name:&str)->Result<Vec<LocalRule>,String>{
+    let trimmed=content.trim();
+    if trimmed.is_empty() { return Ok(Vec::new()) }
+    let looks_json=file_name.to_ascii_lowercase().ends_with(".json")
+        || trimmed.starts_with('{')
+        || trimmed.starts_with('[');
+    if looks_json {
+        let val=serde_json::from_str::<serde_json::Value>(trimmed)
+            .map_err(|e|format!("JSON 格式无效：{e}"))?;
+        let arr=val.as_array()
+            .or_else(||val.get("rules").and_then(|v|v.as_array()))
+            .ok_or_else(||"JSON 缺少有效的 rules 规则数组".to_string())?;
+        let rules:Vec<LocalRule>=arr.iter().filter_map(normalize_json_rule).collect();
+        let sanitized=sanitize_subtitle_filter_config(SubtitleFilterConfig {
+            rules,
+            ..SubtitleFilterConfig::default()
+        });
+        return Ok(sanitized.rules.into_iter().filter(|r|{
+            if r.is_find_mode() { !normalize_fuzzy_key(&r.find).is_empty() }
+            else { !r.pattern.is_empty() && validate_local_rule(r).is_ok() }
+        }).collect());
+    }
+    let mut regex_rules=Vec::new();
+    let mut find_rules=Vec::new();
+    for (i,raw_line) in content.lines().enumerate() {
+        let line=raw_line.trim();
+        if line.is_empty() || line.starts_with("//") { continue }
+        let inner=line.strip_prefix('#').map_or(line, str::trim_start);
+        if inner.starts_with('/') && split_regex_line(inner).is_some() {
+            if let Ok(Some(rule))=parse_line(line,i+1,false,false) {
+                regex_rules.push(rule);
+            }
+        }else if let Ok(Some(rule))=parse_line(line,i+1,true,true) {
+            if !normalize_fuzzy_key(&rule.find).is_empty() {
+                find_rules.push(rule);
+            }
+        }
+    }
+    regex_rules.extend(find_rules);
+    Ok(regex_rules)
+}
+
+/// 将导入的字幕过滤规则合并到现有规则列表（按模糊键 / 正则模式去重），保护已有规则不被截断，返回 `(合并后列表, 实际导入条数, 达上限略过条数)`。
+pub fn merge_imported_filter_rules(existing:&[LocalRule], imported:Vec<LocalRule>)->(Vec<LocalRule>, usize, usize){
+    let mut next=existing.to_vec();
+    let mut new_regex:Vec<LocalRule>=Vec::new();
+    let mut applied=0usize;
+    let mut skipped=0usize;
+    for item in imported {
+        if item.is_find_mode() {
+            let key=normalize_fuzzy_key(&item.find);
+            if key.is_empty() { continue }
+            if let Some(prev)=next.iter_mut().find(|r|r.is_find_mode() && normalize_fuzzy_key(&r.find)==key) {
+                for alias in item.aliases {
+                    if !prev.aliases.iter().any(|a|a.eq_ignore_ascii_case(&alias)) {
+                        prev.aliases.push(alias);
+                    }
+                }
+                for bl in item.blacklist {
+                    if !prev.blacklist.iter().any(|b|b.eq_ignore_ascii_case(&bl)) {
+                        prev.blacklist.push(bl);
+                    }
+                }
+                if !item.replacement.is_empty() { prev.replacement=item.replacement; }
+                if !item.flags.is_empty() { prev.flags=item.flags; }
+                prev.enabled=item.enabled;
+                applied+=1;
+            }else if next.len()+new_regex.len()<MAX_FILTER_RULES {
+                next.push(item);
+                applied+=1;
+            }else{
+                skipped+=1;
+            }
+        }else if !item.pattern.is_empty() {
+            if let Some(prev)=next.iter_mut().find(|r|!r.is_find_mode() && r.pattern==item.pattern && r.flags==item.flags)
+                .or_else(||new_regex.iter_mut().find(|r|r.pattern==item.pattern && r.flags==item.flags))
+            {
+                let id=prev.id.clone();
+                *prev=item;
+                prev.id=id;
+                applied+=1;
+            }else if next.len()+new_regex.len()<MAX_FILTER_RULES {
+                new_regex.push(item);
+                applied+=1;
+            }else{
+                skipped+=1;
+            }
+        }
+    }
+    if !new_regex.is_empty() {
+        new_regex.extend(next);
+        next=new_regex;
+    }
+    let cleaned=sanitize_subtitle_filter_config(SubtitleFilterConfig {
+        rules: next,
+        ..SubtitleFilterConfig::default()
+    }).rules;
+    (cleaned, applied, skipped)
 }
 
 #[cfg(test)]
@@ -506,5 +678,58 @@ mod tests {
         assert_eq!(kept.name,"原名称");
         assert_eq!(kept.flags,"g");
         assert_eq!(kept.replacement,"bar");
+    }
+    #[test]
+    fn subtitle_filter_bare_terms_and_import_export_merge_cleanly(){
+        // 裸词批量编辑与黑名单；纯分隔符在 allow_bare 模式下报错且不计入有效词条。
+        let bulk="敏感词\n原词, 别名 ! 例外\n替换词 = 替代\n# 注释说明";
+        let rules=parse_with(bulk,true,true).unwrap();
+        assert_eq!(count_bulk_entries_with(bulk,true,true),3);
+        assert_eq!(rules.len(),3);
+        assert_eq!(rules[0].find,"敏感词");
+        assert_eq!(rules[0].replacement,"");
+        assert_eq!(rules[1].find,"原词");
+        assert_eq!(rules[1].aliases,["别名"]);
+        assert_eq!(rules[1].blacklist,["例外"]);
+        assert_eq!(rules[2].replacement,"替代");
+        assert!(parse_with("---",true,true).is_err());
+        assert_eq!(count_bulk_entries_with("---\n敏感词",true,true),1);
+
+        // TXT 导入导出保留停用规则、保持新正则顺序且不误撞长正则默认名。
+        let txt="CCP\n# 停用词 = 替换\n/1[3-9]\\d{9}/g => [手机]\n#/abc/g => [禁用正则]\n/abcdefghijklmnopqrstuvwxyz_one/g => 1\n/abcdefghijklmnopqrstuvwxyz_two/g => 2";
+        let imported=parse_imported_filter(txt,"filter.txt").unwrap();
+        assert_eq!(imported.len(),6);
+        let (merged, applied, skipped)=merge_imported_filter_rules(&rules, imported);
+        assert_eq!((applied, skipped), (6, 0));
+        assert!(merged.iter().any(|r|r.is_find_mode() && r.find=="停用词" && !r.enabled));
+        assert!(merged.iter().any(|r|!r.is_find_mode() && r.pattern=="abc" && !r.enabled));
+        let re_pats:Vec<&str>=merged.iter().filter(|r|!r.is_find_mode()).map(|r|r.pattern.as_str()).collect();
+        assert_eq!(re_pats, ["1[3-9]\\d{9}", "abc", "abcdefghijklmnopqrstuvwxyz_one", "abcdefghijklmnopqrstuvwxyz_two"]);
+        let exported=serialize_filter_text(&merged);
+        assert!(exported.contains("# 停用词 = 替换"));
+        assert!(exported.contains("# /abc/g => [禁用正则]"));
+
+        // JSON 含 null 字段可容错解析，损坏 JSON 或无 rules 字段报错而不是穿透为裸敏感词。
+        let json=r#"{"enabled":true,"rules":[{"mode":"find","find":"c.c.p.","aliases":["别名X"],"blacklist":null,"replacement":"[MASK]"},{"mode":"find","find":"---"}]}"#;
+        let from_json=parse_imported_filter(json,"rules.json").unwrap();
+        assert_eq!(from_json.len(),1);
+        let (merged2, _, _)=merge_imported_filter_rules(&merged, from_json);
+        let ccp=merged2.iter().find(|r|r.is_find_mode() && normalize_fuzzy_key(&r.find)=="ccp").unwrap();
+        assert_eq!(ccp.replacement,"[MASK]");
+        assert_eq!(ccp.aliases,["别名X"]);
+        assert!(parse_imported_filter("{bad json", "broken.json").is_err());
+        assert!(parse_imported_filter(r#"{"enabled":true}"#, "no-rules.json").is_err());
+
+        // 超出上限时不挤掉已有规则并准确报告略过数。
+        let full:Vec<LocalRule>=(0..MAX_FILTER_RULES-1).map(|i|{
+            let mut r=new_rule(true);
+            r.find=format!("term{i}");
+            r
+        }).collect();
+        let extra=parse_imported_filter("/r1/g => a\n/r2/g => b\n/r3/g => c", "extra.txt").unwrap();
+        let (capped, ok_n, skip_n)=merge_imported_filter_rules(&full, extra);
+        assert_eq!(capped.len(), MAX_FILTER_RULES);
+        assert_eq!((ok_n, skip_n), (1, 2));
+        assert!(capped.iter().any(|r|r.find==format!("term{}", MAX_FILTER_RULES-2)));
     }
 }

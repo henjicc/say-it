@@ -71,8 +71,14 @@ impl Session {
     }
     pub fn receive(self, s: Studio, turn: Turn, closed: bool) {
         if self.sync.get_untracked() && !turn.empty() {
-            s.live_caption.set(turn.source.clone());
-            s.translated.set(turn.translation.clone());
+            let filter = s.prefs.with_untracked(|p| p.subtitle_filter.clone());
+            let source = crate::application::caption_text(&turn.source, &filter, true, !closed)
+                .unwrap_or_else(|_| turn.source.clone());
+            let translation =
+                crate::application::caption_text(&turn.translation, &filter, false, !closed)
+                    .unwrap_or_else(|_| turn.translation.clone());
+            s.live_caption.set(source);
+            s.translated.set(translation);
         }
         if closed {
             if !turn.empty() {

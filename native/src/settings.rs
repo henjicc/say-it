@@ -7,9 +7,10 @@ pub fn save(p: &Preferences) -> Result<(), String> {
 }
 
 fn decode(value: &str) -> serde_json::Result<Preferences> {
+    let raw: serde_json::Value = serde_json::from_str(value)?;
+    let has_subtitle_filter = raw.get("subtitle_filter").is_some();
     #[cfg(any(windows, target_os = "macos"))]
     {
-        let raw: serde_json::Value = serde_json::from_str(value)?;
         let legacy = raw
             .get("language")
             .and_then(|v| v.as_u64())
@@ -33,11 +34,16 @@ fn decode(value: &str) -> serde_json::Result<Preferences> {
             prefs.style.source_first = layout == 1;
         }
         prefs.caption_languages.normalize();
+        prefs.upgrade_subtitle_filter(has_subtitle_filter);
         crate::rules::upgrade(&mut prefs);
         Ok(prefs)
     }
     #[cfg(not(any(windows, target_os = "macos")))]
-    serde_json::from_str(value)
+    {
+        let mut prefs: Preferences = serde_json::from_value(raw)?;
+        prefs.upgrade_subtitle_filter(has_subtitle_filter);
+        Ok(prefs)
+    }
 }
 
 #[cfg(all(test, any(windows, target_os = "macos")))]
@@ -82,6 +88,36 @@ fn subtitle_languages_migrate_independently_and_preserve_order() {
             .style
             .translation_only
     );
+}
+
+#[cfg(all(test, any(windows, target_os = "macos")))]
+#[test]
+fn subtitle_filter_migrates_legacy_words_and_sanitizes_config() {
+    let p = decode(r#"{"filter_captions":true,"filtered_words":"敏感词A\n  \n敏感词B"}"#).unwrap();
+    assert!(p.subtitle_filter.enabled);
+    assert!(p.subtitle_filter.filter_original);
+    assert!(p.subtitle_filter.filter_translation);
+    assert_eq!(p.subtitle_filter.mask_mode, "stars");
+    assert_eq!(p.subtitle_filter.custom_mask, "[已屏蔽]");
+    assert!(p.subtitle_filter.holdback_enabled);
+    assert_eq!(p.subtitle_filter.rules.len(), 2);
+    assert_eq!(p.subtitle_filter.rules[0].find, "敏感词A");
+    assert_eq!(p.subtitle_filter.rules[1].find, "敏感词B");
+    let json = serde_json::to_string(&p).unwrap();
+    assert!(!json.contains("filter_captions"));
+    assert!(!json.contains("filtered_words"));
+    let roundtrip = decode(&json).unwrap();
+    assert_eq!(roundtrip.subtitle_filter, p.subtitle_filter);
+
+    // 已有 subtitle_filter 时规范化空 custom_mask，且不再回退旧字段。
+    let custom = decode(
+        r#"{"filter_captions":true,"filtered_words":"旧词","subtitle_filter":{"enabled":false,"maskMode":"custom","customMask":"   ","rules":[]}}"#,
+    )
+    .unwrap();
+    assert!(!custom.subtitle_filter.enabled);
+    assert_eq!(custom.subtitle_filter.mask_mode, "custom");
+    assert_eq!(custom.subtitle_filter.custom_mask, "[已屏蔽]");
+    assert!(custom.subtitle_filter.rules.is_empty());
 }
 
 pub fn preferences(persist: bool, message: Signal<String>) -> (Signal<Preferences>, bool) {

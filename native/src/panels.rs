@@ -635,12 +635,7 @@ fn filter_row(s: Studio) -> View {
             .flex_row()
             .items_center()
             .child(dynamic(move || {
-                let n = s.prefs.with(|p| {
-                    p.filtered_words
-                        .lines()
-                        .filter(|w| !w.trim().is_empty())
-                        .count()
-                });
+                let n = s.prefs.with(|p| p.subtitle_filter.rules.len());
                 button(
                     &if n == 0 {
                         "管理".into()
@@ -653,24 +648,10 @@ fn filter_row(s: Studio) -> View {
             }))
             .child(switch(
                 "词语过滤",
-                move || s.prefs.with(|p| p.filter_captions),
-                move || s.prefs.update(|p| p.filter_captions = !p.filter_captions),
+                move || s.prefs.with(|p| p.subtitle_filter.enabled),
+                move || s.prefs.update(|p| p.subtitle_filter.enabled = !p.subtitle_filter.enabled),
             )),
     )
-}
-fn filters(s: Studio) -> View {
-    view()
-        .child(group("过滤设置"))
-        .child(pref(s, "启用词语过滤", |p| &mut p.filter_captions))
-        .child(group("过滤词"))
-        .child(setting(
-            s,
-            "过滤词",
-            "每行一个词，匹配后显示为星号",
-            145.,
-            |p| &mut p.filtered_words,
-        ))
-        .child(line("下次开始字幕时生效。", 12., theme().muted).mt(px(8.)))
 }
 
 pub fn dropzone(s: Studio, page: Page, edit: bool) -> View {
@@ -1155,7 +1136,7 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
                     .child(style(s))
             }),
         (Page::Captions, 3) => body.child(translation(s, pro)),
-        (Page::Captions, 4) => filters(s),
+        (Page::Captions, 4) => crate::rule_panel::subtitle_filter(s, !pro),
         (Page::Captions, 5) => style(s),
         (Page::Captions, 6) => crate::broadcast::panel(s),
         (Page::Captions, 7) => crate::script::form(s, !pro),

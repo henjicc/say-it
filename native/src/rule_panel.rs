@@ -1,14 +1,45 @@
 use super::*;
-use crate::application::{local_rules_schema::LocalRule,local_rules_engine::validate_local_rule};
+use crate::application::{
+    local_rules_engine::{ApplyOptions, apply_local_rules, validate_local_rule},
+    local_rules_schema::{
+        LocalRule, MAX_FILTER_FILE_BYTES, MAX_FILTER_REPLACEMENT_CHARS, MAX_FILTER_RULES,
+        normalize_fuzzy_key, sanitize_subtitle_filter_config,
+    },
+};
 use crate::rules::{self, CATALOG};
 
 #[derive(Clone, Copy, PartialEq)]
-enum Confirm { Delete(usize), Reset }
+enum Target { Dictation, SubtitleFilter }
+
+impl Target {
+    fn rules(self, p: &application::Preferences) -> &[LocalRule] {
+        match self {
+            Self::Dictation => &p.rule_table,
+            Self::SubtitleFilter => &p.subtitle_filter.rules,
+        }
+    }
+    fn rules_mut(self, p: &mut application::Preferences) -> &mut Vec<LocalRule> {
+        match self {
+            Self::Dictation => &mut p.rule_table,
+            Self::SubtitleFilter => &mut p.subtitle_filter.rules,
+        }
+    }
+    fn finish_edit(self, p: &mut application::Preferences) {
+        if self == Self::SubtitleFilter {
+            p.subtitle_filter = sanitize_subtitle_filter_config(std::mem::take(&mut p.subtitle_filter));
+        }
+    }
+    fn allow_bare(self) -> bool { self == Self::SubtitleFilter }
+}
+
+#[derive(Clone, PartialEq)]
+enum Confirm { Delete(String), Reset }
 
 #[derive(Clone, Copy)]
 struct List {
     s: Studio,
-    expanded: Signal<Option<usize>>,
+    target: Target,
+    expanded: Signal<Option<String>>,
     confirm: Signal<Option<Confirm>>,
     bulk: Signal<Option<bool>>,
     query: Signal<String>,
@@ -22,11 +53,14 @@ struct Item {
 }
 impl Item {
     fn read<T:Default>(self,get:impl FnOnce(&LocalRule)->T)->T{
-        self.list.s.prefs.with(|p|p.rule_table.get(self.i).filter(|r|self.id.with(|id|id==&r.id)).map(get).unwrap_or_default())
+        self.list.s.prefs.with(|p|self.list.target.rules(p).get(self.i).filter(|r|self.id.with(|id|id==&r.id)).map(get).unwrap_or_default())
     }
     fn change(self,set:impl FnOnce(&mut LocalRule)){
         self.list.s.prefs.update(|p|{
-            if let Some(r)=p.rule_table.get_mut(self.i).filter(|r|self.id.with(|id|id==&r.id)){set(r)}
+            if let Some(r)=self.list.target.rules_mut(p).get_mut(self.i).filter(|r|self.id.with(|id|id==&r.id)){
+                set(r);
+                self.list.target.finish_edit(p);
+            }
         })
     }
     fn field(self,name:&'static str,read:fn(&LocalRule)->String,write:fn(&mut LocalRule,String))->View{
@@ -34,11 +68,14 @@ impl Item {
         let error=signal(String::new());
         let commit=move||{
             let Some(next)=draft.get_untracked() else{return};
-            let Some(mut rule)=self.list.s.prefs.with_untracked(|p|p.rule_table.get(self.i).filter(|r|self.id.with(|id|id==&r.id)).cloned()) else{
+            let Some(mut rule)=self.list.s.prefs.with_untracked(|p|self.list.target.rules(p).get(self.i).filter(|r|self.id.with(|id|id==&r.id)).cloned()) else{
                 draft.set(None);error.set(String::new());return
             };
             if read(&rule)==next{draft.set(None);error.set(String::new());return}
             write(&mut rule,next);
+            if self.list.target==Target::SubtitleFilter && rule.is_find_mode() && !rule.find.trim().is_empty() && normalize_fuzzy_key(&rule.find).is_empty() {
+                error.set("查找词至少需要包含一个有效文字或字母数字".into());return
+            }
             if let Err(e)=validate_local_rule(&rule){error.set(e);return}
             self.change(|r|*r=rule);
             draft.set(None);
@@ -50,12 +87,20 @@ impl Item {
         .child(when(move||!error.with(String::is_empty),move||text(move||error.get()).text_size(px(12.)).text_color(rgb(RED))))
     }
     fn flag(self,flag:char,title:&'static str)->View{
-        let flip=move||self.change(|r|if r.flags.contains(flag){r.flags.retain(|v|v!=flag)}else{r.flags.push(flag)});
+        let flip=move||self.change(|r|{
+            if r.is_find_mode() && flag=='i' {
+                r.flags=if r.flags.contains('i'){"g"}else{"gi"}.into();
+            }else if r.flags.contains(flag){
+                r.flags.retain(|v|v!=flag)
+            }else{
+                r.flags.push(flag)
+            }
+        });
         view().flex_row().items_center().gap(px(4.)).child(checkbox(title,move||self.read(|r|r.flags.contains(flag)),flip))
             .child(action(title,flip).px(px(2.)).child(line(title,12.,theme().muted)))
     }
     fn remove(self)->View{
-        tool("删除规则","M4 6h16M9 6V3h6v3m-9 0 1 15h10l1-15M10 10v7m4-7v7",move||self.list.confirm.set(Some(Confirm::Delete(self.i))))
+        tool("删除规则","M4 6h16M9 6V3h6v3m-9 0 1 15h10l1-15M10 10v7m4-7v7",move||self.list.confirm.set(Some(Confirm::Delete(self.id.get()))))
     }
     fn details(self,find:bool,builtin:bool)->View{
         let t=theme();
@@ -76,14 +121,19 @@ impl Item {
     }
     fn row(self,find:bool,builtin:bool)->View{
         let t=theme();
-        let open=move||self.list.expanded.get()==Some(self.i);
-        let expand=move||{reveal();self.list.expanded.set((!untracked(open)).then_some(self.i))};
+        let open=move||self.list.expanded.with(|v|v.as_deref().is_some_and(|id|self.id.with(|cur|cur==id)));
+        let expand=move||{reveal();self.list.expanded.set((!untracked(open)).then(||self.id.get()))};
         let check=checkbox("启用规则",move||self.read(|r|r.enabled),move||self.change(|r|r.enabled=!r.enabled));
         let main=view().flex_row().items_center().gap(px(10.)).min_h(px(42.)).ml(px(-9.)).child(check);
+        let replace_placeholder = if self.list.target == Target::SubtitleFilter {
+            "留空使用默认遮挡"
+        } else {
+            "替换为"
+        };
         let main=if find{
             main.child(self.field("查找词，例如 克劳德",|r|r.find.clone(),|r,v|r.find=v))
                 .child(line("→",13.,t.subtle))
-                .child(self.field("替换为",|r|r.replacement.clone(),|r,v|r.replacement=v))
+                .child(self.field(replace_placeholder,|r|r.replacement.clone(),|r,v|r.replacement=v))
                 .child(self.flag('i',"Aa").tooltip(line("忽略大小写",12.,t.fg)))
                 .child(dynamic(move||{
                     let active=open()||self.read(|r|!r.aliases.is_empty()||!r.blacklist.is_empty());
@@ -110,26 +160,34 @@ impl Item {
                     if !r.blacklist.is_empty(){summary.push(format!("黑名单：{}",r.blacklist.join("、")))}
                     summary.join("　")
                 })).ml(px(28.)).text_size(px(11.)).text_color(rgb(t.subtle)).truncate())))
-            .child(when(move||self.list.confirm.get()==Some(Confirm::Delete(self.i)),move||self.list.confirmation(Confirm::Delete(self.i))))
+            .child(when(move||self.list.confirm.with(|c|matches!(c,Some(Confirm::Delete(id)) if self.id.with(|cur|cur==id))),move||self.list.confirmation(Confirm::Delete(self.id.get()))))
     }
 }
 impl List{
     fn reset(self){ self.expanded.set(None);self.confirm.set(None); }
     fn add(self,find:bool){
+        if self.target == Target::SubtitleFilter
+            && self.s.prefs.with_untracked(|p| p.subtitle_filter.rules.len() >= MAX_FILTER_RULES)
+        {
+            self.s.message.set(format!("字幕过滤规则最多 {MAX_FILTER_RULES} 条"));
+            return;
+        }
         self.reset();
         self.query.set(String::new());
+        let created=rules::new_rule(find);
+        let new_id=created.id.clone();
         let mut pos=0;
         self.s.prefs.update(|p|{
-            let rules=&mut p.rule_table;
+            let rules=self.target.rules_mut(p);
             pos=if find{rules.len()}else{rules.iter().rposition(|r|!r.is_find_mode()).map_or(0,|i|i+1)};
-            rules.insert(pos,rules::new_rule(find));
+            rules.insert(pos,created);
         });
-        if !find{self.expanded.set(Some(pos))}
+        if !find{self.expanded.set(Some(new_id))}
         else{self.limit.set((pos+1).max(50))}
     }
     fn adjacent(self,i:usize,down:bool)->Option<usize>{
         self.s.prefs.with(|p|{
-            let list=&p.rule_table;
+            let list=self.target.rules(p);
             if down{(i+1..list.len()).find(|&n|!list[n].is_find_mode())}
             else{(0..i.min(list.len())).rev().find(|&n|!list[n].is_find_mode())}
         })
@@ -137,8 +195,7 @@ impl List{
     fn shift(self,i:usize,down:bool){
         if let Some(j)=self.adjacent(i,down){
             self.confirm.set(None);
-            self.s.prefs.update(|p|p.rule_table.swap(i,j));
-            self.expanded.set(Some(j));
+            self.s.prefs.update(|p|self.target.rules_mut(p).swap(i,j));
         }
     }
     fn confirmation(self,op:Confirm)->View{
@@ -146,12 +203,14 @@ impl List{
         view().flex_row().gap(px(6.)).items_center().child(line(title,12.,RED).flex_1())
             .child(button("取消",false,move||self.confirm.set(None)))
             .child(button("确定",true,move||{
+                let op=op.clone();
                 self.reset();
                 self.s.prefs.update(|p|match op{
-                    Confirm::Delete(i)=>{
-                        if p.rule_table.get(i).is_some_and(|r|!r.builtin) { p.rule_table.remove(i); }
+                    Confirm::Delete(id)=>{
+                        let list=self.target.rules_mut(p);
+                        if let Some(idx)=list.iter().position(|r|r.id==id && !r.builtin) { list.remove(idx); }
                     }
-                    Confirm::Reset=>p.rule_table=CATALOG.defaults.clone(),
+                    Confirm::Reset=>if self.target==Target::Dictation { p.rule_table=CATALOG.defaults.clone() },
                 })
             }))
     }
@@ -159,16 +218,31 @@ impl List{
         let t=theme();
         let shown=computed(move||{
             let q=if find{self.query.get().trim().to_lowercase()}else{String::new()};
-            self.s.prefs.with(|p|p.rule_table.iter().enumerate().filter(|(_,r)|r.is_find_mode()==find && (q.is_empty()||
+            self.s.prefs.with(|p|self.target.rules(p).iter().enumerate().filter(|(_,r)|r.is_find_mode()==find && (q.is_empty()||
                 [&r.find,&r.replacement].into_iter().chain(&r.aliases).chain(&r.blacklist).any(|s|s.to_lowercase().contains(&q))))
                 .map(|(i,r)|(i,r.id.clone(),r.builtin)).collect::<Vec<_>>())
         });
-        let count=computed(move||self.s.prefs.with(|p|p.rule_table.iter().filter(|r|r.is_find_mode()).count()));
+        let count=computed(move||self.s.prefs.with(|p|self.target.rules(p).iter().filter(|r|r.is_find_mode()).count()));
+        let total=computed(move||self.s.prefs.with(|p|self.target.rules(p).len()));
         let control=move|label:&str,path:&str,f:Box<dyn Fn()>|action(label,f).border_1().border_color(rgb(t.edge)).bg(rgb(t.surface)).shadow_sm()
             .h(px(28.)).child(glyph(path,t.fg,14.)).child(line(label,12.,t.fg));
+        let filter_mode=self.target==Target::SubtitleFilter;
         view().gap(px(2.)).child(dynamic(move||{
-            if find{group(&if count.get()>0{format!("查找替换（{} 条）",count.get())}else{"查找替换".into()}).pt(px(3.))}
-            else{group("正则规则").pt(px(39.)).pb(px(8.))}
+            if find{
+                let heading = group(&if count.get()>0{format!("查找替换（{} 条）",count.get())}else{"查找替换".into()})
+                    .pt(px(if filter_mode { 20. } else { 3. }));
+                if filter_mode {
+                    view().flex_row().items_center().child(heading.flex_1())
+                        .child(view().flex_row().items_center().gap(px(4.)).pt(px(16.))
+                            .child(tool("导入规则（TXT / JSON）","M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3",move||import_filter_rules(self.s)))
+                            .child(tool("导出规则（TXT / JSON）","M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M17 8l-5-5-5 5M12 3v12",move||export_filter_rules(self.s))
+                                .disabled(move||total.get()==0)))
+                } else {
+                    heading
+                }
+            } else {
+                group("正则规则").pt(px(if filter_mode { 28. } else { 39. })).pb(px(8.))
+            }
         })).when(find,|v|v.child(when(move||count.get()>10,move||
             editor("搜索查找替换",move||format!("搜索 {} 条查找替换词条…",count.get()),32.,move||self.query.get(),move|v|{
             self.query.set(v.into());self.limit.set(50)
@@ -184,13 +258,14 @@ impl List{
         .child(view().flex_row().flex_wrap().items_center().pt(px(8.)).gap(px(8.))
             .child(control(if find{"添加查找替换"}else{"添加正则规则"},"M5 12h14M12 5v14",Box::new(move||self.add(find))))
             .child(control(if find{"批量文本编辑"}else{"批量编辑正则"},"M5 2h10l4 4v16H5zM8 11h8M8 15h8M8 19h5M14 2v5h5",Box::new(move||{self.confirm.set(None);self.bulk.set(Some(find))})))
-            .when(!find,|v|v.child(view().flex_1()).child(button("恢复内置默认",false,move||self.confirm.set(Some(Confirm::Reset))))))
-        .when(!find,|v|v.child(when(move||self.confirm.get()==Some(Confirm::Reset),move||self.confirmation(Confirm::Reset))))
+            .when(!find && !filter_mode,|v|v.child(view().flex_1()).child(button("恢复内置默认",false,move||self.confirm.set(Some(Confirm::Reset))))))
+        .when(!find && !filter_mode,|v|v.child(when(move||self.confirm.get()==Some(Confirm::Reset),move||self.confirmation(Confirm::Reset))))
     }
     fn bulk_editor(self,find:bool)->AnyElement{
         let t=theme();
         let tab=signal(usize::from(!find));
-        let original=[true,false].map(|kind|self.s.prefs.with_untracked(|p|rules::serialize(&p.rule_table,kind)));
+        let allow_bare=self.target.allow_bare();
+        let original=[true,false].map(|kind|self.s.prefs.with_untracked(|p|rules::serialize(self.target.rules(p),kind)));
         let drafts=original.map(signal);
         let error=signal(String::new());
         let confirmed=signal(false);
@@ -198,56 +273,204 @@ impl List{
         let apply=move||{
             let i=tab.get_untracked();
             let text=drafts[i].get_untracked();
-            let original=self.s.prefs.with_untracked(|p|rules::serialize(&p.rule_table,i==0));
+            let original=self.s.prefs.with_untracked(|p|rules::serialize(self.target.rules(p),i==0));
             if text==original{close();return}
-            let next=match self.s.prefs.with_untracked(|p|rules::edited(&text,i==0,&p.rule_table)){Ok(v)=>v,Err(e)=>{error.set(e);return}};
-            let replaces=self.s.prefs.with_untracked(|p|p.rule_table.iter().any(|r|!r.builtin && r.is_find_mode()==(i==0)));
+            let next=match self.s.prefs.with_untracked(|p|rules::edited_with(&text,i==0,allow_bare,self.target.rules(p))){Ok(v)=>v,Err(e)=>{error.set(e);return}};
+            if self.target==Target::SubtitleFilter && next.len()>MAX_FILTER_RULES {
+                error.set(format!("字幕过滤规则最多 {MAX_FILTER_RULES} 条（当前 {} 条），请删减后再保存。", next.len()));
+                return
+            }
+            let replaces=self.s.prefs.with_untracked(|p|self.target.rules(p).iter().any(|r|!r.builtin && r.is_find_mode()==(i==0)));
             if replaces && !confirmed.get_untracked(){
                 confirmed.set(true);error.set("将替换该类别的所有自定义规则，请确认保存。".into());return
             }
             self.reset();
-            self.s.prefs.update(|p|p.rule_table=next);
+            self.s.prefs.update(|p|{
+                *self.target.rules_mut(p)=next;
+                self.target.finish_edit(p);
+            });
             close()
         };
         let reset=move||{error.set(String::new());confirmed.set(false)};
         let phase=animated_value(if self.s.preview{1.}else{0.});
         let _=phase.timing(1.,duration(180.),Easing::Bezier(0.22,1.,0.36,1.));
+        let title=if allow_bare{"批量文本编辑字幕过滤规则"}else{"批量文本编辑本地规则"};
         overlay().absolute().inset(px(0.)).items_center().justify_center().p(px(20.)).on_cancel(close)
         .child(view().absolute().inset(px(0.)).bg(rgba(if dark(){0x000000ad}else{0x0f172a4d})).bind_opacity(&phase).on_press(close))
         .child(view().w_full().max_w(px(672.)).max_h(relative(1.)).bg(rgb(t.overlay)).rounded(px(10.)).border_1().border_color(rgb(t.edge)).shadow(menu_shadow())
             .bind_opacity(&phase).bind_scale(&phase.mul(0.025).add(0.975))
             .child(view().flex_row().items_center().px(px(20.)).h(px(54.)).border_b_1().border_color(rgb(t.line))
-                .child(line("批量文本编辑本地规则",15.,t.fg).font_weight(FontWeight::BOLD).flex_1()).child(tool("关闭",CLOSE,close)))
+                .child(line(title,15.,t.fg).font_weight(FontWeight::BOLD).flex_1()).child(tool("关闭",CLOSE,close)))
             .child(view().min_h(px(0.)).gap(px(12.)).p(px(20.))
                 .child(view().w_full().max_w(px(336.)).child(segments(&["查找替换（热词/别名/黑名单）","自定义正则"],move||tab.get(),move|i|{reset();tab.set(i)})))
                 .child(dynamic(move||{
                     let i=tab.get();
-                    view().min_h(px(0.)).gap(px(10.)).child(line(if i==0{"每行一条　原词1, 别名2 = 替换词 ! 黑名单词1, 黑名单词2（# 开头为停用，[Aa] 开头表示区分大小写）。可直接粘贴数千条热词表。"}else{"/正则表达式/gi => 替换内容 ! 上下文黑名单　　# 停用"},12.,t.subtle))
-                        .child(editor("批量文本编辑",if i==0{"// 示例\n克劳德, cloud = Claude ! weather, 天气\n[Aa] Go = Go语言"}else{"// 示例\n/\\bfoo\\b/gi => bar ! keepfoo"}.to_owned(),242.,move||drafts[i].get(),move|v|{reset();drafts[i].set(v.into())}).text_size(px(12.)))
+                    let hint=if i==0 {
+                        if allow_bare {
+                            "每行一条　敏感词 或 原词1, 别名2 = 替换词 ! 黑名单词（留空替换词或仅填词条即使用默认遮挡；# 原词 = 替换 为停用，[Aa] 开头区分大小写）。"
+                        }else{
+                            "每行一条　原词1, 别名2 = 替换词 ! 黑名单词1, 黑名单词2（# 开头为停用，[Aa] 开头表示区分大小写）。可直接粘贴数千条热词表。"
+                        }
+                    }else{"/正则表达式/gi => 替换内容 ! 上下文黑名单　　# 停用"};
+                    let placeholder=if i==0 {
+                        if allow_bare {
+                            "// 示例\n敏感词\n原词, 别名 = 替换词 ! 例外词"
+                        }else{
+                            "// 示例\n克劳德, cloud = Claude ! weather, 天气\n[Aa] Go = Go语言"
+                        }
+                    }else{"// 示例\n/\\bfoo\\b/gi => bar ! keepfoo"};
+                    view().min_h(px(0.)).gap(px(10.)).child(line(hint,12.,t.subtle))
+                        .child(editor("批量文本编辑",placeholder.to_owned(),242.,move||drafts[i].get(),move|v|{reset();drafts[i].set(v.into())}).text_size(px(12.)))
                 }))
                 .child(when(move||!error.with(String::is_empty),move||text(move||error.get()).text_size(px(12.)).text_color(rgb(RED)))))
             .child(view().flex_row().items_center().gap(px(8.)).px(px(20.)).h(px(54.)).border_t_1().border_color(rgb(t.line))
-                .child(text(move||format!("{}：{} 条",if tab.get()==0{"有效词条"}else{"自定义正则"},drafts[tab.get()].with(|v|rules::count_bulk_entries(v,tab.get()==0)))).text_size(px(12.)).text_color(rgb(t.subtle)).flex_1())
+                .child(text(move||format!("{}：{} 条",if tab.get()==0{"有效词条"}else{"自定义正则"},drafts[tab.get()].with(|v|rules::count_bulk_entries_with(v,tab.get()==0,allow_bare)))).text_size(px(12.)).text_color(rgb(t.subtle)).flex_1())
                 .child(secondary("取消",close))
                 .child(dynamic(move||button(if confirmed.get(){"确认保存"}else{"应用保存"},true,apply).h(px(28.))))))
         .into_element()
     }
 }
-fn trial(s:Studio)->View{
+fn import_filter_rules(s: Studio) {
+    use nsh_core::file_dialog::{FileFilter, OpenDialog};
+    spawn(async move {
+        let dialog = OpenDialog::files().filter(FileFilter::new("规则文件", ["txt", "json"]));
+        let files = match pick_paths(dialog).await {
+            Ok(Some(files)) => files,
+            Ok(None) => return,
+            Err(e) => {
+                s.message.set(format!("导入规则失败：{e}"));
+                return;
+            }
+        };
+        let Some(path) = files.into_iter().next() else {
+            return;
+        };
+        let file_name = path
+            .file_name()
+            .and_then(|v| v.to_str())
+            .unwrap_or("filter.txt")
+            .to_owned();
+        let read = nsh_core::element::blocking(move || -> Result<String, String> {
+            let meta = std::fs::metadata(&path).map_err(|e| format!("读取文件失败：{e}"))?;
+            if meta.len() > MAX_FILTER_FILE_BYTES {
+                return Err(format!("规则文件体积超出上限（{} KB）", MAX_FILTER_FILE_BYTES / 1024));
+            }
+            std::fs::read_to_string(&path).map_err(|e| format!("读取文件失败：{e}"))
+        })
+        .await
+        .map_err(|e| e.to_string())
+        .and_then(|r| r);
+        let content = match read {
+            Ok(v) => v,
+            Err(e) => {
+                s.message.set(format!("导入规则失败：{e}"));
+                return;
+            }
+        };
+        let imported = match rules::parse_imported_filter(&content, &file_name) {
+            Ok(v) => v,
+            Err(e) => {
+                s.message.set(format!("导入规则失败：{e}"));
+                return;
+            }
+        };
+        if imported.is_empty() {
+            s.message.set("未在该文件中解析出有效的过滤规则".into());
+            return;
+        }
+        let mut applied = 0usize;
+        let mut skipped = 0usize;
+        s.prefs.update(|p| {
+            let (next, ok_n, skip_n) =
+                rules::merge_imported_filter_rules(&p.subtitle_filter.rules, imported);
+            p.subtitle_filter.rules = next;
+            applied = ok_n;
+            skipped = skip_n;
+        });
+        if applied == 0 {
+            s.message.set(format!("已达 {MAX_FILTER_RULES} 条规则上限，未导入新规则"));
+        } else if skipped > 0 {
+            s.message.set(format!("已导入 {applied} 条过滤规则（达 {MAX_FILTER_RULES} 条上限，略过 {skipped} 条）"));
+        } else {
+            s.message.set(format!("已导入 {applied} 条过滤规则"));
+        }
+    });
+}
+fn export_filter_rules(s: Studio) {
+    use nsh_core::file_dialog::{FileFilter, SaveDialog};
+    let config = s.prefs.with_untracked(|p| p.subtitle_filter.clone());
+    if config.rules.is_empty() {
+        return;
+    }
+    spawn(async move {
+        let dialog = SaveDialog::new()
+            .file_name("sayit-subtitle-filter.txt")
+            .filter(FileFilter::new("TXT", ["txt"]))
+            .filter(FileFilter::new("JSON", ["json"]));
+        let path = match pick_save_path(dialog).await {
+            Ok(Some(p)) => p,
+            Ok(None) => return,
+            Err(e) => {
+                s.message.set(format!("导出规则失败：{e}"));
+                return;
+            }
+        };
+        let is_json = path
+            .extension()
+            .and_then(|v| v.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("json"));
+        let data = if is_json {
+            match serde_json::to_string_pretty(&config) {
+                Ok(v) => v,
+                Err(e) => {
+                    s.message.set(format!("导出规则失败：{e}"));
+                    return;
+                }
+            }
+        } else {
+            rules::serialize_filter_text(&config.rules)
+        };
+        match nsh_core::element::blocking(move || std::fs::write(path, data)).await {
+            Ok(Ok(())) => s.message.set("规则已导出".into()),
+            Ok(Err(e)) => s.message.set(format!("导出规则失败：{e}")),
+            Err(e) => s.message.set(format!("导出规则失败：{e}")),
+        }
+    });
+}
+fn trial(s:Studio, target:Target)->View{
     let t=theme();
-    let sample=signal("嗯那个，我我想说的是，这个功能其实挺好的额。".to_string());
+    let default_sample=if target==Target::SubtitleFilter {
+        "输入一句包含大小写、符号变体或手机号的测试字幕，实时查看过滤结果。"
+    } else {
+        "嗯那个，我我想说的是，这个功能其实挺好的额。"
+    };
+    let sample=signal(default_sample.to_string());
     let output=signal(String::new());
     let error=signal(String::new());
     let epoch=signal(0u64);
     effect(move||{
-        let rules=s.prefs.with(|p|p.rule_table.clone());
+        let (rules, mask_mode, custom_mask)=s.prefs.with(|p| match target {
+            Target::Dictation => (p.rule_table.clone(), String::new(), String::new()),
+            Target::SubtitleFilter => (
+                p.subtitle_filter.rules.clone(),
+                p.subtitle_filter.mask_mode.clone(),
+                p.subtitle_filter.custom_mask.clone(),
+            ),
+        });
         let text=sample.get();
         let id=epoch.get_untracked()+1;
         epoch.set(id);
         spawn(async move{
             timer(std::time::Duration::from_millis(180)).await;
             if epoch.try_get()!=Some(id){return}
-            let result=nsh_core::element::blocking(move||rules::run(&text,&rules)).await.map_err(|e|e.to_string()).and_then(|r|r);
+            let result=nsh_core::element::blocking(move|| match target {
+                Target::Dictation => rules::run(&text,&rules),
+                Target::SubtitleFilter => apply_local_rules(
+                    &text,
+                    &rules,
+                    &ApplyOptions::subtitle_filter(&mask_mode, &custom_mask, false, false),
+                ),
+            }).await.map_err(|e|e.to_string()).and_then(|r|r);
             if epoch.try_get()!=Some(id){return}
             match result{
                 Ok(value)=>{error.set(String::new());output.set(value)}
@@ -288,13 +511,183 @@ pub fn panel(s:Studio, dictation:bool)->View{
         .child(dynamic(move||{
             if old.get(){return legacy(s)}
             let popup=s.preview.then(||std::env::args().nth(11)).flatten();
-            let open=match popup.as_deref(){Some("ruleedit")=>Some(0),Some("rulefind")=>s.prefs.with_untracked(|p|p.rule_table.iter().position(LocalRule::is_find_mode)),_=>None};
-            let list=List{s,expanded:signal(open),confirm:signal(None),bulk:signal((popup.as_deref()==Some("rulebulk")).then_some(true)),query:signal(String::new()),limit:signal(50)};
-            view().child(list.section(true)).child(list.section(false)).child(trial(s))
+            let open=match popup.as_deref(){
+                Some("ruleedit")=>s.prefs.with_untracked(|p|p.rule_table.first().map(|r|r.id.clone())),
+                Some("rulefind")=>s.prefs.with_untracked(|p|p.rule_table.iter().find(|r|r.is_find_mode()).map(|r|r.id.clone())),
+                _=>None
+            };
+            let list=List{s,target:Target::Dictation,expanded:signal(open),confirm:signal(None),bulk:signal((popup.as_deref()==Some("rulebulk")).then_some(true)),query:signal(String::new()),limit:signal(50)};
+            view().child(list.section(true)).child(list.section(false)).child(trial(s,Target::Dictation))
                 .child(dynamic(move||match list.bulk.get(){
                     Some(find)=>list.bulk_editor(find),
                     None=>view().into_element()
                 }))
+        }))
+}
+
+pub fn subtitle_filter(s: Studio, compact: bool) -> View {
+    let t = theme();
+    let popup = s.preview.then(|| std::env::args().nth(11)).flatten();
+    let list = List {
+        s,
+        target: Target::SubtitleFilter,
+        expanded: signal(None),
+        confirm: signal(None),
+        bulk: signal((popup.as_deref() == Some("filterbulk")).then_some(true)),
+        query: signal(String::new()),
+        limit: signal(50),
+    };
+    let mask_draft = signal(None::<String>);
+    let commit_mask = move || {
+        let Some(raw) = mask_draft.get_untracked() else {
+            return;
+        };
+        let trimmed: String = raw.trim().chars().take(MAX_FILTER_REPLACEMENT_CHARS).collect();
+        if !trimmed.is_empty() {
+            s.prefs.update(|p| {
+                if p.subtitle_filter.custom_mask != trimmed {
+                    p.subtitle_filter.custom_mask = trimmed;
+                }
+            });
+        }
+        mask_draft.set(None);
+    };
+    cleanup(move || {
+        if let Some(Some(raw)) = mask_draft.try_get() {
+            let trimmed: String = raw.trim().chars().take(MAX_FILTER_REPLACEMENT_CHARS).collect();
+            if !trimmed.is_empty() {
+                s.prefs.update(|p| {
+                    if p.subtitle_filter.custom_mask != trimmed {
+                        p.subtitle_filter.custom_mask = trimmed;
+                    }
+                });
+            }
+        }
+    });
+    let scope_item = move |label: &'static str, read: fn(&application::Preferences) -> bool, toggle: fn(&mut application::Preferences)| {
+        let flip = move || s.prefs.update(toggle);
+        view()
+            .flex_row()
+            .items_center()
+            .gap(px(4.))
+            .child(checkbox(label, move || s.prefs.with(read), flip))
+            .child(action(label, flip).px(px(2.)).child(line(label, 13., t.fg)))
+    };
+    view()
+        .when(!compact, |v| v.child(group("过滤设置")))
+        .child(
+            row(
+                "启用词语过滤",
+                switch(
+                    "启用词语过滤",
+                    move || s.prefs.with(|p| p.subtitle_filter.enabled),
+                    move || {
+                        reveal();
+                        s.prefs.update(|p| p.subtitle_filter.enabled = !p.subtitle_filter.enabled);
+                    },
+                ),
+            )
+            .tooltip(line(
+                "在字幕显示或推送到 OBS 前，本地实时执行查找替换与正则规则。查找替换支持大小写、全半角与词内分隔符变体匹配。",
+                12.,
+                t.fg,
+            )),
+        )
+        .child(when(
+            move || s.prefs.with(|p| p.subtitle_filter.enabled),
+            move || {
+                slide(
+                    view()
+                        .child(
+                            row(
+                                "过滤范围",
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(14.))
+                                    .child(scope_item(
+                                        "原文",
+                                        |p| p.subtitle_filter.filter_original,
+                                        |p| p.subtitle_filter.filter_original = !p.subtitle_filter.filter_original,
+                                    ))
+                                    .child(scope_item(
+                                        "译文",
+                                        |p| p.subtitle_filter.filter_translation,
+                                        |p| p.subtitle_filter.filter_translation = !p.subtitle_filter.filter_translation,
+                                    )),
+                            )
+                            .tooltip(line(
+                                "可分别控制是否过滤原文与译文；双语模式下彼此独立生效。",
+                                12.,
+                                t.fg,
+                            )),
+                        )
+                        .child(
+                            crate::picker::dropdown(s, crate::picker::Picker::FilterMask).tooltip(line(
+                                "查找替换规则的“替换为”留空时使用此默认方式；星号遮挡自动对齐词长（3–6 个星号）。",
+                                12.,
+                                t.fg,
+                            )),
+                        )
+                        .child(when(
+                            move || s.prefs.with(|p| p.subtitle_filter.mask_mode == "custom"),
+                            move || {
+                                slide(
+                                    row(
+                                        "默认替换词",
+                                        editor(
+                                            "默认替换词",
+                                            "[已屏蔽]".to_owned(),
+                                            30.,
+                                            move || {
+                                                mask_draft.get().unwrap_or_else(|| {
+                                                    s.prefs.with(|p| p.subtitle_filter.custom_mask.clone())
+                                                })
+                                            },
+                                            move |v| mask_draft.set(Some(v.into())),
+                                        )
+                                        .w(px(210.))
+                                        .text_size(px(13.))
+                                        .on_blur(commit_mask)
+                                        .on_submit(move |_: &str| commit_mask()),
+                                    ),
+                                    -4.,
+                                    true,
+                                    180.,
+                                )
+                            },
+                        ))
+                        .child(
+                            row(
+                                "流式防闪烁遮挡",
+                                switch(
+                                    "流式防闪烁遮挡",
+                                    move || s.prefs.with(|p| p.subtitle_filter.holdback_enabled),
+                                    move || {
+                                        s.prefs.update(|p| {
+                                            p.subtitle_filter.holdback_enabled = !p.subtitle_filter.holdback_enabled
+                                        })
+                                    },
+                                ),
+                            )
+                            .tooltip(line(
+                                "识别或流式翻译进行中若句尾出现多词或缩写屏蔽词的前半段，暂缓露出直到确认未命中，避免直播画面短暂闪现敏感词。",
+                                12.,
+                                t.fg,
+                            )),
+                        ),
+                    -4.,
+                    true,
+                    180.,
+                )
+            },
+        ))
+        .child(list.section(true))
+        .child(list.section(false))
+        .when(!compact, |v| v.child(trial(s, Target::SubtitleFilter)))
+        .child(dynamic(move || match list.bulk.get() {
+            Some(find) => list.bulk_editor(find),
+            None => view().into_element(),
         }))
 }
 

@@ -1316,7 +1316,7 @@ pub fn caption_style(s: Studio) -> application::CaptionStyle {
 pub fn subtitle_sample(s: Studio) -> [Signal<String>; 2] {
     let source = signal(String::new());
     let translation = signal(String::new());
-    let rules = s.prefs.with(|p| p.subtitle_rules());
+    let filter = s.prefs.with(|p| p.subtitle_filter.clone());
     let style = caption_style(s);
     let lines = if style.scroll == 1 {
         style.lines as usize
@@ -1363,7 +1363,7 @@ pub fn subtitle_sample(s: Studio) -> [Signal<String>; 2] {
                 .chain(std::iter::once(current.as_str()))
                 .collect::<Vec<_>>()
                 .join("\n");
-            match application::caption_text(&current, &rules, partial) {
+            match application::caption_text(&current, &filter, i == 0, partial) {
                 Ok(text) => signal.set(text),
                 Err(message) => s.message.set(message),
             }
