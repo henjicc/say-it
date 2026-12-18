@@ -94,6 +94,11 @@ impl Manager {
         if s.preview {
             return;
         }
+        if nsh_core::element::data_dir()
+            .is_some_and(|root| root.join("connectors/plugins").is_dir())
+        {
+            self.dispatch(Packages::Scan);
+        }
         let section = computed(move || match (s.page.get(), s.tab.get(), s.layout.get()) {
             (Page::Models, tab, layout) if tab == if layout == Layout::Pro { TAB } else { 3 } => {
                 Some(Page::Models)
@@ -139,16 +144,17 @@ impl Manager {
                     .await
                     .map_err(|e| e.to_string())
                     .and_then(|r| r);
-            match response {
-                Ok(PackageResult::Catalog(_)) => {
-                    self.errors.set(vec!["插件管理响应格式不正确".into()])
-                }
-                Ok(_) => self.catalog_error.set("目录响应格式不正确".into()),
-                Err(e) => self.catalog_error.set(e),
-            }
+            self.apply_catalog(response);
             self.refreshing.set(false);
             s.finish_exit();
         });
+    }
+    fn apply_catalog(self, response: Result<PackageResult, String>) {
+        match response {
+            Ok(PackageResult::Catalog(entries)) => self.catalog.set(entries),
+            Ok(_) => self.catalog_error.set("目录响应格式不正确".into()),
+            Err(e) => self.catalog_error.set(e),
+        }
     }
     pub fn refreshing(self) -> bool {
         self.refreshing.get_untracked()
@@ -188,6 +194,14 @@ impl Manager {
         match result {
             Ok(PackageResult::Catalog(_)) => self.errors.set(vec!["插件管理响应格式不正确".into()]),
             Ok(PackageResult::Installed(list, errors)) => {
+                let extensions: Vec<_> = list
+                    .iter()
+                    .filter(|p| p.enabled)
+                    .filter_map(|p| p.extension.clone())
+                    .collect();
+                if s.prefs.with_untracked(|p| p.extensions != extensions) {
+                    s.prefs.update(|p| p.extensions = extensions);
+                }
                 self.installed.set(list);
                 self.errors.set(errors);
             }
@@ -402,6 +416,32 @@ fn item(s: Studio, plugin: Connector, installed: bool, update: Option<Connector>
                     )
                 }),
         )
+        .when(installed && plugin.enabled, |v| {
+            if plugin.extension.is_none() {
+                return v.child(line("测试版暂不支持此插件的登录方式", 12., t.muted));
+            }
+            if let Some(ext) = &plugin.extension
+                && !ext.models.is_empty()
+            {
+                if let Some(id) = &ext.credential_provider {
+                    return v.child(line(
+                        format!(
+                            "使用{}已保存的密钥",
+                            cloud::PROVIDERS
+                                .iter()
+                                .find(|(key, _)| key == id)
+                                .map_or(id.as_str(), |(_, name)| *name)
+                        ),
+                        12.,
+                        t.muted,
+                    ));
+                }
+                if let (Some(id), Some(account)) = (ext.credential_id(), ext.account()) {
+                    return v.child(crate::provider::api_key(s, id, account, None));
+                }
+            }
+            v
+        })
         .child(when(active, move || {
             line(manager.status.get(), 12., t.muted)
         }))
@@ -505,7 +545,36 @@ fn trust(state: &str) -> &'static str {
 
 #[cfg(windows)]
 pub fn sample(s: Studio, mode: &str) {
+    let extension = matches!(mode, "pluginpicker" | "pluginkey").then(|| cloud::wire::Extension {
+        id: "example".into(),
+        provider: "example".into(),
+        digest: "sample".into(),
+        secret: Some("apiKey".into()),
+        models: vec![
+            cloud::wire::ExtensionModel {
+                id: "rt".into(),
+                label: "示例语音服务".into(),
+                category: "realtime".into(),
+                scenes: vec!["dictationRealtime".into(), "subtitles".into()],
+                ..Default::default()
+            },
+            cloud::wire::ExtensionModel {
+                id: "mt".into(),
+                label: "示例翻译服务".into(),
+                category: "translation".into(),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    });
+    if let Some(ext) = &extension {
+        s.prefs.update(|p| {
+            p.asr_keys.insert(ext.credential_id().unwrap());
+            p.extensions = vec![ext.clone()];
+        });
+    }
     let installed = Connector {
+        extension: Some(extension.unwrap_or_default()),
         id: "example".into(),
         name: "示例语音服务".into(),
         description: "连接本地语音服务".into(),
@@ -528,7 +597,7 @@ pub fn sample(s: Studio, mode: &str) {
     };
     let m = s.plugins;
     m.installed.set(vec![installed.clone()]);
-    m.catalog.set(vec![entry.clone()]);
+    m.apply_catalog(Ok(PackageResult::Catalog(vec![entry.clone()])));
     if mode == "pluginremove" {
         m.open(s, Pending::Remove(installed));
     }

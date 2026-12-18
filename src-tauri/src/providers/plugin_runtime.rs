@@ -1805,7 +1805,12 @@ impl JsProviderRuntime {
             sdk,
             host_wake.clone(),
         )));
-        let session = plugin_secrets::load_session(&spec)?;
+        // 只有声明浏览器登录的插件才能接收会话。无界面 SDK 进程仅绑定单次请求凭据。
+        let session = if spec.browser_session.is_some() {
+            plugin_secrets::load_session(&spec)?
+        } else {
+            Value::Null
+        };
         if let Err(reason) = validate_capture_for_runtime(
             spec.browser_session.as_ref(),
             &session,

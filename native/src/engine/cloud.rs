@@ -44,7 +44,105 @@ pub(crate) fn models() -> impl Iterator<Item = &'static registry::ModelInfo> {
 pub(crate) fn by_label(label: &str) -> Option<&'static registry::ModelInfo> {
     models().find(|m| m.label == label)
 }
+impl wire::Extension {
+    pub(crate) fn credential_id(&self) -> Option<String> {
+        let field = self.secret.as_deref()?;
+        if let Some(builtin) = &self.credential_provider {
+            return Some(builtin.clone());
+        }
+        // 重新安装同名但内容不同的连接器不能沿用旧密钥。
+        Some(format!(
+            "plugin:{}:{}:{}:{}",
+            self.id, self.digest, self.provider, field
+        ))
+    }
+    pub(crate) fn account(&self) -> Option<String> {
+        let id = self.credential_id()?;
+        Some(if self.credential_provider.is_some() {
+            account(&id)
+        } else {
+            format!("credential:v1:{id}")
+        })
+    }
+}
+
+pub(crate) struct Choice {
+    pub id: String,
+    pub label: String,
+    pub category: String,
+    pub supports_alignment_timestamps: bool,
+    provider: String,
+    model: String,
+    extension: Option<(String, String)>,
+    account: Option<String>,
+}
+impl Choice {
+    fn builtin(id: &str, label: &str, provider: &str, category: &str, alignment: bool) -> Self {
+        Self {
+            id: id.into(),
+            label: label.into(),
+            category: category.into(),
+            supports_alignment_timestamps: alignment,
+            provider: provider.into(),
+            model: id.into(),
+            extension: None,
+            account: Some(account(provider)),
+        }
+    }
+    fn key(&self, job: &Job) -> Result<String, String> {
+        let Some(id) = &self.account else {
+            return Ok(String::new());
+        };
+        crate::services::credential(job.credentials.clone(), id)?
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| "无法读取该供应商的 API Key".into())
+    }
+    pub(crate) fn supports(&self, code: &str) -> bool {
+        self.extension.is_some() || supports_language(&self.provider, code)
+    }
+}
+fn scene_matches(scenes: &[String], usage: Recognition) -> bool {
+    scenes.iter().any(|scene| match usage {
+        Recognition::Dictation => matches!(scene.as_str(), "dictationRealtime" | "dictationFile"),
+        Recognition::Captions => scene == "subtitles",
+        Recognition::Recording | Recognition::File => scene == "transcription",
+    })
+}
 impl Preferences {
+    pub(crate) fn plugin_choices(
+        &self,
+        usage: Option<Recognition>,
+    ) -> impl Iterator<Item = Choice> + '_ {
+        self.extensions
+            .iter()
+            .filter(|ext| {
+                self.execution != ExecutionMode::Local
+                    && ext
+                        .credential_id()
+                        .is_none_or(|id| self.asr_keys.contains(&id))
+            })
+            .flat_map(move |ext| {
+                ext.models
+                    .iter()
+                    .filter(move |m| match usage {
+                        None => m.category == "translation",
+                        Some(usage) => {
+                            matches!(m.category.as_str(), "file" | "realtime")
+                                && scene_matches(&m.scenes, usage)
+                        }
+                    })
+                    .map(move |m| Choice {
+                        id: format!("plugin:{}:{}:{}", ext.id, ext.digest, m.id),
+                        label: format!("{} · {} / {}", m.label, ext.id, m.id),
+                        category: m.category.clone(),
+                        supports_alignment_timestamps: m.supports_alignment_timestamps,
+                        provider: ext.provider.clone(),
+                        model: m.id.clone(),
+                        extension: Some((ext.id.clone(), ext.digest.clone())),
+                        account: ext.account(),
+                    })
+            })
+    }
     pub(crate) fn visible_asr(&self, m: &registry::ModelInfo) -> bool {
         self.asr_visibility
             .get(&m.id)
@@ -56,24 +154,25 @@ impl Preferences {
         self.execution != ExecutionMode::Local
             && self.asr_keys.contains(&m.provider_id)
             && self.visible_asr(m)
-            && m.scenes.iter().any(|scene| match usage {
-                Recognition::Dictation => {
-                    matches!(scene.as_str(), "dictationRealtime" | "dictationFile")
-                }
-                Recognition::Captions => scene == "subtitles",
-                Recognition::Recording | Recognition::File => scene == "transcription",
-            })
+            && scene_matches(&m.scenes, usage)
     }
-    pub(crate) fn online_asr(
-        &self,
-        usage: Recognition,
-    ) -> Result<Option<&'static registry::ModelInfo>, &'static str> {
+    pub(crate) fn online_asr(&self, usage: Recognition) -> Result<Option<Choice>, &'static str> {
         if self.execution == ExecutionMode::Local {
             return Ok(None);
         }
         if let Some(id) = self.selection.online_asr.get(&usage) {
             return models()
                 .find(|m| m.id == *id && self.offers_asr(m, usage))
+                .map(|m| {
+                    Choice::builtin(
+                        &m.id,
+                        &m.label,
+                        &m.provider_id,
+                        &m.category,
+                        m.supports_alignment_timestamps,
+                    )
+                })
+                .or_else(|| self.plugin_choices(Some(usage)).find(|m| m.id == *id))
                 .map(Some)
                 .ok_or("所选云端模型不可用，请检查密钥和模型显示设置");
         }
@@ -226,17 +325,15 @@ fn sample(s: f32) -> i16 {
     (s.clamp(-1., 1.) * 32767.).round() as i16
 }
 impl Session {
-    pub(super) fn open(job: &Job, m: &registry::ModelInfo) -> Result<Self, String> {
+    pub(super) fn open(job: &Job, m: &Choice) -> Result<Self, String> {
         executable()?;
         let p = &job.settings;
-        let key = crate::services::credential(job.credentials.clone(), &account(&m.provider_id))?
-            .filter(|s| !s.trim().is_empty())
-            .ok_or("无法读取该供应商的 API Key")?;
         let mut req = Request {
+            extension: m.extension.clone(),
             translation: None,
-            model: m.id.clone(),
-            provider: m.provider_id.clone(),
-            key,
+            model: m.model.clone(),
+            provider: m.provider.clone(),
+            key: m.key(job)?,
             audio: None,
             terms: p.hotwords().collect(),
             context: p.context.clone(),
@@ -399,17 +496,15 @@ pub(crate) struct TranslationModel {
     pub provider: &'static str,
 }
 
-impl TranslationModel {
-    pub(crate) fn supports(&self, code: &str) -> bool {
-        static LANGUAGES: std::sync::LazyLock<Vec<String>> = std::sync::LazyLock::new(|| {
-            serde_json::from_str(include_str!(concat!(
-                env!("OUT_DIR"),
-                "/volcengine-languages.json"
-            )))
-            .expect("SDK 导出的翻译语种列表")
-        });
-        self.provider != "volcengine" || LANGUAGES.iter().any(|lang| lang == code)
-    }
+fn supports_language(provider: &str, code: &str) -> bool {
+    static LANGUAGES: std::sync::LazyLock<Vec<String>> = std::sync::LazyLock::new(|| {
+        serde_json::from_str(include_str!(concat!(
+            env!("OUT_DIR"),
+            "/volcengine-languages.json"
+        )))
+        .expect("SDK 导出的翻译语种列表")
+    });
+    provider != "volcengine" || LANGUAGES.iter().any(|lang| lang == code)
 }
 
 pub(crate) fn translations() -> impl Iterator<Item = TranslationModel> {
@@ -438,15 +533,18 @@ impl Preferences {
             && self.asr_keys.contains(model.provider)
             && self.asr_visibility.get(model.id).copied().unwrap_or(true)
     }
-    pub(crate) fn dedicated_translation(&self) -> Option<TranslationModel> {
+    pub(crate) fn dedicated_translation(&self) -> Option<Choice> {
         let route = self.route(Task::Translate)?;
-        translations().find(|m| m.id == route && self.offers_translation(*m))
+        translations()
+            .find(|m| m.id == route && self.offers_translation(*m))
+            .map(|m| Choice::builtin(m.id, m.label, m.provider, "translation", false))
+            .or_else(|| self.plugin_choices(None).find(|m| m.id == route))
     }
     pub(crate) fn online_label(&self, task: Task) -> Option<String> {
         if task == Task::Translate
             && let Some(model) = self.dedicated_translation()
         {
-            return Some(model.label.into());
+            return Some(model.label);
         }
         self.service(task).map(crate::application::Service::title)
     }
@@ -512,14 +610,12 @@ impl<'a> Translator<'a> {
                     target: p.assistant.target.clone(),
                 }
             };
-            let key =
-                crate::services::credential(job.credentials.clone(), &account(model.provider))?
-                    .filter(|s| !s.trim().is_empty())
-                    .ok_or("请检查翻译供应商 API Key")?;
+            let key = model.key(job)?;
             let worker = Process::start(Request {
+                extension: model.extension,
                 translation: Some(pair),
-                model: model.id.into(),
-                provider: model.provider.into(),
+                model: model.model,
+                provider: model.provider,
                 key,
                 audio: None,
                 terms: vec![],
@@ -592,6 +688,55 @@ impl<'a> Translator<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn connector_choices_require_current_package_and_separate_credentials() {
+        let mut p = Preferences::default();
+        let ext = wire::Extension {
+            id: "example".into(),
+            provider: "example-provider".into(),
+            digest: "digest".into(),
+            secret: Some("apiKey".into()),
+            models: vec![
+                wire::ExtensionModel {
+                    id: "speech".into(),
+                    category: "file".into(),
+                    scenes: vec!["transcription".into()],
+                    ..Default::default()
+                },
+                wire::ExtensionModel {
+                    id: "translate".into(),
+                    category: "translation".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        p.extensions.push(ext.clone());
+        p.asr_keys.insert("example-provider".into());
+        assert!(p.plugin_choices(None).next().is_none());
+        p.asr_keys.insert(ext.credential_id().unwrap());
+        assert!(
+            p.plugin_choices(Some(Recognition::Dictation))
+                .next()
+                .is_none()
+        );
+        let file = p.plugin_choices(Some(Recognition::File)).next().unwrap();
+        p.selection.online_asr.insert(Recognition::File, file.id);
+        let mt = p.plugin_choices(None).next().unwrap();
+        p.selection
+            .routes
+            .insert(Task::Translate.usage().into(), mt.id);
+        assert!(p.dedicated_translation().is_some());
+        assert!(p.online_asr(Recognition::File).unwrap().is_some());
+        p.extensions[0].digest = "other".into();
+        assert!(p.dedicated_translation().is_none());
+        assert!(p.online_asr(Recognition::File).is_err());
+        let new_id = p.extensions[0].credential_id().unwrap();
+        p.asr_keys.insert(new_id);
+        assert!(p.dedicated_translation().is_none());
+        p.extensions.clear();
+        assert!(p.online_asr(Recognition::File).is_err());
+    }
     #[test]
     fn legacy_assistant_does_not_authorize_cloud_subtitles() {
         let mut p = Preferences::default();

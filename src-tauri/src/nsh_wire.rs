@@ -24,6 +24,24 @@ pub(crate) static QWEN_MT: std::sync::LazyLock<Vec<Preset>> = std::sync::LazyLoc
         .expect("翻译模型目录无效")
 });
 
+#[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Extension {
+    pub id: String,
+    pub digest: String,
+    pub provider: String,
+    pub credential_provider: Option<String>,
+    pub secret: Option<String>,
+    pub models: Vec<ExtensionModel>,
+}
+
+#[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct ExtensionModel {
+    pub id: String,
+    pub label: String,
+    pub category: String,
+    pub supports_alignment_timestamps: bool,
+    pub scenes: Vec<String>,
+}
 // 插件操作也使用独立的匿名管道，每个请求只返回一条结果。
 #[derive(Serialize, Deserialize)]
 pub(crate) enum Packages {
@@ -52,6 +70,8 @@ pub(crate) enum Packages {
 
 #[derive(Clone, Default, Serialize, Deserialize, PartialEq)]
 pub(crate) struct Connector {
+    #[serde(default)]
+    pub extension: Option<Extension>,
     pub id: String,
     pub name: String,
     pub description: String,
@@ -87,6 +107,8 @@ pub(crate) struct Translation {
 
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Request {
+    #[serde(default)]
+    pub extension: Option<(String, String)>,
     #[serde(default)]
     pub translation: Option<Translation>,
     pub model: String,

@@ -19,14 +19,21 @@ fn url(id: &str) -> &'static str {
         _ => unreachable!(),
     }
 }
-fn api_key(s: Studio, id: &'static str) -> View {
+pub(crate) fn api_key(
+    s: Studio,
+    owner: String,
+    account: String,
+    builtin: Option<&'static str>,
+) -> View {
+    let id = stored(owner);
+    let account = stored(account);
     let t = theme();
     let draft = signal(String::new());
     let generation = signal(0u64);
     let visible = signal(false);
     let field = element_ref();
     let reveal = signal(String::new());
-    let saved = move || s.prefs.with(|p| p.asr_keys.contains(id));
+    let saved = move || s.prefs.with(|p| p.asr_keys.contains(&id.get()));
     let commit = move || {
         let key = zeroize::Zeroizing::new(draft.get_untracked());
         if key.trim().is_empty() {
@@ -34,8 +41,8 @@ fn api_key(s: Studio, id: &'static str) -> View {
         }
         generation.update(|n| *n += 1);
         let mut next = s.prefs.get_untracked();
-        next.asr_keys.insert(id.into());
-        match services::save_credential(s, next, &cloud::account(id), key.trim()) {
+        next.asr_keys.insert(id.get());
+        match services::save_credential(s, next, &account.get(), key.trim()) {
             Ok(()) => {
                 draft.set(String::new());
                 visible.set(false);
@@ -49,17 +56,19 @@ fn api_key(s: Studio, id: &'static str) -> View {
         .items_center()
         .gap(px(8.))
         .child(line("API Key", 13.5, t.fg))
-        .child(
-            action("获取密钥", move || {
-                spawn(async move {
-                    if !nsh_core::element::open_url(url(id)).await {
-                        s.message.set("无法打开密钥页面".into())
-                    }
-                });
-            })
-            .px(px(3.))
-            .child(line("获取密钥 ↗", 12., t.accent)),
-        )
+        .when_some(builtin, |v, id| {
+            v.child(
+                action("获取密钥", move || {
+                    spawn(async move {
+                        if !nsh_core::element::open_url(url(id)).await {
+                            s.message.set("无法打开密钥页面".into())
+                        }
+                    });
+                })
+                .px(px(3.))
+                .child(line("获取密钥 ↗", 12., t.accent)),
+            )
+        })
         .child(view().flex_1())
         .child(
             view()
@@ -127,10 +136,7 @@ fn api_key(s: Studio, id: &'static str) -> View {
                                 return;
                             }
                             if untracked(saved) && !s.preview {
-                                match services::credential(
-                                    services::directory(),
-                                    &cloud::account(id),
-                                ) {
+                                match services::credential(services::directory(), &account.get()) {
                                     Ok(Some(v)) => {
                                         reveal.set(v);
                                         visible.set(true);
@@ -252,7 +258,9 @@ pub fn panel(s: Studio, tab: usize, all: bool) -> View {
         view().children(list.into_iter().map(move |m| model_row(s, m)))
     };
     view()
-        .when(!all, |v| v.child(api_key(s, id)))
+        .when(!all, |v| {
+            v.child(api_key(s, id.into(), cloud::account(id), Some(id)))
+        })
         .child(
             view()
                 .flex_row()

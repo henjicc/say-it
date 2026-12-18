@@ -580,7 +580,7 @@ impl Job {
         };
         let online = self.settings.online_asr(usage)?;
         let open: Box<dyn FnOnce() -> Result<recognition::Session, String> + '_> =
-            if let Some(model) = online {
+            if let Some(model) = online.as_ref() {
                 self.send(Event::Status(if model.category == "file" {
                     "准备云端转写"
                 } else {

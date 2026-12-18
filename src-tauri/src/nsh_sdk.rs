@@ -7,7 +7,7 @@ use crate::providers::{
     credential_store::{CredentialKey, CredentialStore, CredentialStoreHandle},
     registry::{self, BuiltinSdkAsrRoute},
     sdk_runtime::{
-        online::{recognize_sdk_file, BuiltinSdkRuntime, BuiltinSdkScope},
+        online::{BuiltinSdkRuntime, BuiltinSdkScope},
         SDK_FILE_RECOGNITION_LIMITS,
     },
     ProviderProfile, RequestCustomization,
@@ -72,13 +72,13 @@ fn profile_for(req: &Request) -> Result<(ProviderProfile, BuiltinSdkAsrRoute), S
     Ok((profile, route))
 }
 
-fn credentials(id: &str, key: String) -> Result<CredentialStoreHandle, String> {
+fn credentials(id: &str, key: Zeroizing<String>) -> Result<CredentialStoreHandle, String> {
     if key.trim().is_empty() {
         return Err("请填写 API Key".into());
     }
     Ok(CredentialStoreHandle::from_store(Arc::new(SingleKey(
         CredentialKey::provider(id, "apiKey")?,
-        Zeroizing::new(key),
+        key,
     ))))
 }
 
@@ -100,8 +100,7 @@ fn translation_profile(model: &str, provider: &str) -> Result<ProviderProfile, S
 
 // 每句只处理一次。调用方消费译文后才发送下一句，关闭管道即结束任务。
 fn translate(
-    profile: ProviderProfile,
-    keys: CredentialStoreHandle,
+    service: providers::capabilities::TranslationProvider,
     model: String,
     pair: crate::nsh_wire::Translation,
 ) -> Result<(), String> {
@@ -124,13 +123,11 @@ fn translate(
             .read_exact(&mut bytes)
             .map_err(|_| "读取翻译文本失败")?;
         let text = String::from_utf8(bytes).map_err(|_| "翻译文本编码无效")?;
-        let result = tauri::async_runtime::block_on(providers::sdk_runtime::online::translate_sdk(
-            profile.clone(),
-            keys.clone(),
-            model.clone(),
-            text,
-            pair.source.clone(),
-            pair.target.clone(),
+        let result = tauri::async_runtime::block_on(service.translate_streaming(
+            &model,
+            &text,
+            &pair.source,
+            &pair.target,
             tokio_util::sync::CancellationToken::new(),
             |_| {},
         ))
@@ -152,22 +149,73 @@ fn dispatch() -> Result<(), String> {
         Speech(Request),
         Packages(crate::nsh_wire::Packages),
     }
-    let request = match serde_json::from_slice(&header).map_err(|_| "无效的工作任务")? {
+    let mut request = match serde_json::from_slice(&header).map_err(|_| "无效的工作任务")? {
         Command::Speech(task) => task,
         Command::Packages(op) => {
             return send(Reply::Packages(providers::plugin_package::native::run(op)?))
         }
     };
     drop(header);
-    if let Some(pair) = request.translation {
+    let key = Zeroizing::new(std::mem::take(&mut request.key));
+    let active = request
+        .extension
+        .as_ref()
+        .map(|(id, digest)| {
+            providers::plugin_package::native::open(id, digest, &request.provider, &request.model)
+        })
+        .transpose()?;
+    let (mut profile, route) = if let Some(plugin) = &active {
+        let (kind, category) = match (&request.translation, &request.audio) {
+            (Some(_), None) => ("translation", "translation"),
+            (Some(_), Some(_)) => return Err("翻译任务不接受音频".into()),
+            (None, None) => ("speech-recognition", "realtime"),
+            (None, Some(_)) => ("speech-recognition", "file"),
+        };
+        if plugin.model.category != category {
+            return Err("插件模型用途不匹配".into());
+        }
+        plugin
+            .spec
+            .capability_id(&request.model, kind, category == "realtime")?;
+        (plugin.profile.clone(), None)
+    } else if request.translation.is_some() {
         if request.audio.is_some() {
             return Err("翻译任务不接受音频".into());
         }
-        let profile = translation_profile(&request.model, &request.provider)?;
-        let keys = credentials(&profile.id, request.key)?;
-        return translate(profile, keys, request.model, pair);
+        (
+            translation_profile(&request.model, &request.provider)?,
+            None,
+        )
+    } else {
+        let (p, route) = profile_for(&request)?;
+        (p, Some(route))
+    };
+    let (keys, spec) = if let Some(plugin) = &active {
+        let spec = plugin.spec.clone();
+        let field = spec
+            .secret_fields
+            .first()
+            .map(String::as_str)
+            .unwrap_or("apiKey");
+        if !spec.secret_fields.is_empty() && key.trim().is_empty() {
+            return Err("请先配置插件密钥".into());
+        }
+        let scope = match &spec.credential_provider_id {
+            Some(shared) if spec.official_signed => CredentialKey::provider(shared, field)?,
+            Some(_) => return Err("插件不能使用内置供应商密钥".into()),
+            None => CredentialKey::plugin(&spec.plugin_id, &request.provider, field)?,
+        };
+        let keys = CredentialStoreHandle::from_store(Arc::new(SingleKey(scope, key)));
+        (keys.clone(), Some(spec.bind_credentials(keys)))
+    } else {
+        (credentials(&profile.id, key)?, None)
+    };
+    if let Some(pair) = request.translation {
+        let service = providers::capabilities::translation_for_with_plugin(&profile, spec, keys)
+            .map_err(|e| e.to_string())?;
+        return translate(service, request.model, pair);
     }
-    let (mut profile, route) = profile_for(&request)?;
+
     let mut language_hints = Vec::new();
     if profile.id == providers::BAILIAN_PROVIDER_ID {
         let mut options = request.bailian;
@@ -178,14 +226,12 @@ fn dispatch() -> Result<(), String> {
         profile.config = serde_json::to_value(options).map_err(|_| "识别配置无效")?;
     }
     let Request {
-        key,
         model,
         audio,
         terms,
         context,
         ..
     } = request;
-    let credentials = credentials(&profile.id, key)?;
     let prefs = customization::normalize(&CustomizationPrefs {
         hotwords: terms
             .into_iter()
@@ -194,12 +240,18 @@ fn dispatch() -> Result<(), String> {
         context_template: context,
     });
     let custom = RequestCustomization {
-        context: if registry::supports_context(&model) {
+        context: if active.as_ref().map_or_else(
+            || registry::supports_context(&model),
+            |v| v.model.supports_context.unwrap_or(false),
+        ) {
             customization::render_context(&prefs)
         } else {
             String::new()
         },
-        hotwords: if registry::supports_vocabulary(&model) {
+        hotwords: if active.as_ref().map_or_else(
+            || registry::supports_vocabulary(&model),
+            |v| v.model.supports_vocabulary,
+        ) {
             prefs.hotwords
         } else {
             Vec::new()
@@ -207,7 +259,10 @@ fn dispatch() -> Result<(), String> {
     };
     if let Some(path) = audio {
         let size = path.metadata().map_err(|_| "无法读取待识别音频")?.len();
-        if let Some(limits) = SDK_FILE_RECOGNITION_LIMITS.get(&route.module_id) {
+        if let Some(limits) = route
+            .as_ref()
+            .and_then(|r| SDK_FILE_RECOGNITION_LIMITS.get(&r.module_id))
+        {
             if limits.max_bytes > 0 && size > limits.max_bytes {
                 return Err("音频超过该模型的大小限制".into());
             }
@@ -220,16 +275,17 @@ fn dispatch() -> Result<(), String> {
                 return Err("该模型不支持 WAV 音频".into());
             }
         }
-        let result = tauri::async_runtime::block_on(recognize_sdk_file(
-            profile,
-            credentials,
-            path.to_str().ok_or("音频路径无效")?.into(),
-            TranscriptionParams {
+        let service = providers::capabilities::file_recognition_for_with_extensions(
+            &profile, spec, None, keys, custom,
+        )
+        .map_err(|e| e.to_string())?;
+        let result = tauri::async_runtime::block_on(service.recognize_short(
+            path.to_str().ok_or("音频路径无效")?,
+            &TranscriptionParams {
                 model,
                 language_hints,
                 ..Default::default()
             },
-            custom,
             None,
         ))
         .map_err(|_| "云端转写失败，请检查密钥、额度、音频限制与网络")?;
@@ -266,7 +322,7 @@ fn dispatch() -> Result<(), String> {
         send(Reply::Transcript(segments))?;
     } else {
         let rx = providers::plugin_runtime::spawn_js_worker("nsh-asr", move || {
-            stream(profile, credentials, route, model, custom)
+            stream(profile, keys, route, spec, model, custom)
         })?;
         tauri::async_runtime::block_on(rx)
             .map_err(|_| "云端识别线程退出")?
@@ -278,23 +334,58 @@ fn dispatch() -> Result<(), String> {
 fn stream(
     profile: ProviderProfile,
     credentials: CredentialStoreHandle,
-    route: BuiltinSdkAsrRoute,
+    route: Option<BuiltinSdkAsrRoute>,
+    spec: Option<providers::plugin::PluginRuntimeSpec>,
     model: String,
     custom: RequestCustomization,
 ) -> Result<(), String> {
     let id = uuid::Uuid::new_v4().to_string();
-    let runtime = BuiltinSdkRuntime::create(
-        &profile,
-        credentials,
-        BuiltinSdkScope::speech_recognition(&profile)?,
-        id.clone(),
-        Arc::new(crate::cancellation::CancellationFlag::new(false)),
-        Default::default(),
-    )?;
-    let input = crate::commands::asr::sdk_session::realtime_input_with_customization(
-        &profile, &model, &custom,
-    );
-    runtime.realtime_start(&route.source, &route.module_id, input, &id)?;
+    enum Session {
+        Builtin(BuiltinSdkRuntime),
+        Connector(providers::plugin_runtime::JsProviderRuntime),
+    }
+    let cancelled = Arc::new(crate::cancellation::CancellationFlag::new(false));
+    let runtime = if let Some(spec) = spec {
+        let module = spec
+            .capability_id(&model, "speech-recognition", true)?
+            .to_string();
+        let rt = providers::plugin_runtime::create_plugin_capability_runtime(
+            spec,
+            &profile,
+            &id,
+            Duration::from_secs(20),
+            cancelled,
+            Default::default(),
+        )?;
+        let mut input = serde_json::Map::new();
+        input.insert("providerId".into(), serde_json::json!(profile.id));
+        input.insert("model".into(), serde_json::json!(model));
+        input.insert("sampleRate".into(), serde_json::json!(16000));
+        input.insert("config".into(), profile.config);
+        custom.write_into(&mut input);
+        rt.open_capability_session(
+            &module,
+            &serde_json::Value::Object(input),
+            &id,
+            Duration::from_secs(20),
+        )?;
+        Session::Connector(rt)
+    } else {
+        let route = route.ok_or("缺少内置模型信息")?;
+        let rt = BuiltinSdkRuntime::create(
+            &profile,
+            credentials,
+            BuiltinSdkScope::speech_recognition(&profile)?,
+            id.clone(),
+            cancelled,
+            Default::default(),
+        )?;
+        let input = crate::commands::asr::sdk_session::realtime_input_with_customization(
+            &profile, &model, &custom,
+        );
+        rt.realtime_start(&route.source, &route.module_id, input, &id)?;
+        Session::Builtin(rt)
+    };
     send(Reply::Ready)?;
     let (tx, mut rx) = tokio::sync::mpsc::channel(16);
     std::thread::Builder::new()
@@ -322,15 +413,24 @@ fn stream(
         .map_err(|e| e.to_string())?;
     let mut deadline = None;
     loop {
-        runtime.dispatch_host_events()?;
-        for value in runtime.take_events() {
+        let (events, notify) = match &runtime {
+            Session::Builtin(r) => {
+                r.dispatch_host_events()?;
+                (r.take_events(), r.host_events_ready())
+            }
+            Session::Connector(r) => {
+                r.dispatch_host_events()?;
+                (r.take_events(), r.host_events_ready())
+            }
+        };
+        for value in events {
             let e = value.get("event").unwrap_or(&value);
             let text = || e["text"].as_str().unwrap_or_default().to_owned();
             match e["type"].as_str() {
                 Some("final") => send(Reply::Final(text()))?,
                 Some("partial") => send(Reply::Partial(text()))?,
-                Some("completed") if deadline.is_some() => return Ok(()),
-                Some("error" | "completed") => return Err("会话提前结束".into()),
+                Some("completed" | "finished") if deadline.is_some() => return Ok(()),
+                Some("error" | "completed" | "finished") => return Err("会话提前结束".into()),
                 _ => {}
             }
         }
@@ -340,18 +440,31 @@ fn stream(
         let frame = tauri::async_runtime::block_on(async {
             tokio::select! {
                input=rx.recv(),if deadline.is_none()=>Some(input),
-               _=runtime.host_events_ready().notified()=>None,
+               _=notify.notified()=>None,
                _=tokio::time::sleep(Duration::from_millis(250)),if deadline.is_some()=>None,
             }
         });
         match frame {
             Some(Some(data)) if data.is_empty() => {
-                runtime.realtime_finish()?;
+                match &runtime {
+                    Session::Builtin(r) => {
+                        r.realtime_finish()?;
+                    }
+                    Session::Connector(r) => {
+                        r.finish_capability_session(Duration::from_secs(8))?;
+                    }
+                };
                 deadline = Some(Instant::now() + Duration::from_secs(8));
             }
-            Some(Some(data)) => runtime.realtime_audio(data)?,
+            Some(Some(data)) => match &runtime {
+                Session::Builtin(r) => r.realtime_audio(data)?,
+                Session::Connector(r) => r.send_capability_audio(data)?,
+            },
             Some(None) => {
-                runtime.realtime_stop()?;
+                match &runtime {
+                    Session::Builtin(r) => r.realtime_stop()?,
+                    Session::Connector(r) => r.close_capability_session()?,
+                }
                 return Err("识别已取消".into());
             }
             None => {}
@@ -370,6 +483,7 @@ mod tests {
     #[test]
     fn worker_rejects_cross_provider_and_wrong_audio_mode() {
         let mut r = Request {
+            extension: None,
             translation: None,
             model: registry::default_realtime_model().into(),
             provider: "bailian".into(),

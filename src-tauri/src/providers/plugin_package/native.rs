@@ -26,26 +26,160 @@ pub(crate) fn run(op: Packages) -> Result<PackageResult, String> {
                 .collect(),
         ));
     }
+    let root = home()?;
+    fs::create_dir_all(&root).map_err(|e| e.to_string())?;
+    let lock = lock_file(&root)?;
+    if matches!(op, Packages::Scan) {
+        fs2::FileExt::try_lock_shared(&lock)
+    } else {
+        fs2::FileExt::try_lock_exclusive(&lock)
+    }
+    .map_err(|_| "插件正在使用或更新，请稍后重试")?;
+    execute(&root, op)
+}
+
+fn home() -> Result<PathBuf, String> {
     // 与 NSH 桌面端的 support_dir 保持一致，不接受管道传入的写入目录。
     #[cfg(windows)]
     let base = std::env::var_os("APPDATA").map(PathBuf::from);
     #[cfg(not(windows))]
     let base =
         std::env::var_os("HOME").map(|p| PathBuf::from(p).join("Library/Application Support"));
-    let root = base
+    Ok(base
         .filter(|path| path.is_absolute())
         .ok_or("无法定位测试版插件目录")?
         .join("com.henjicc.sayit.nshbeta")
-        .join("connectors");
-    fs::create_dir_all(&root).map_err(|e| e.to_string())?;
-    let lock = fs::OpenOptions::new()
+        .join("connectors"))
+}
+fn lock_file(root: &Path) -> Result<fs::File, String> {
+    fs::OpenOptions::new()
+        .read(true)
         .write(true)
         .create(true)
         .truncate(false)
         .open(root.join("packages.lock"))
-        .map_err(|e| e.to_string())?;
-    fs2::FileExt::try_lock_exclusive(&lock).map_err(|_| "正在管理插件，请稍后重试")?;
-    execute(&root, op)
+        .map_err(|e| e.to_string())
+}
+
+use crate::nsh_wire::{Extension, ExtensionModel};
+fn connector_spec(
+    registry: &plugin::PluginRegistry,
+    id: &str,
+) -> Result<Option<(String, plugin::PluginRuntimeSpec)>, String> {
+    let Some((provider, Some(mut spec))) = registry.runtime_for_provider_id_by_plugin(id)? else {
+        return Ok(None);
+    };
+    if spec.browser_session.is_some() {
+        return Ok(None);
+    }
+    if spec.credential_provider_id.is_some() {
+        // 合并的内置配置可能还包含仅供大模型使用的密钥。
+        if !spec.official_signed || !spec.secret_fields.iter().any(|field| field == "apiKey") {
+            return Ok(None);
+        }
+        spec.secret_fields = vec!["apiKey".into()];
+    } else if spec.secret_fields.len() > 1 {
+        return Ok(None);
+    }
+    Ok(Some((provider, spec)))
+}
+
+fn extension(registry: &plugin::PluginRegistry, id: &str) -> Result<Option<Extension>, String> {
+    let Some((provider, spec)) = connector_spec(registry, id)? else {
+        return Ok(None);
+    };
+    let models = registry
+        .models()
+        .filter(|m| {
+            m.provider_id == provider
+                && matches!(m.category.as_str(), "realtime" | "file" | "translation")
+        })
+        .map(|m| ExtensionModel {
+            id: m.id.clone(),
+            label: m.label.clone(),
+            category: m.category.clone(),
+            supports_alignment_timestamps: m.supports_alignment_timestamps,
+            scenes: m.scenes.clone(),
+        })
+        .collect();
+    Ok(Some(Extension {
+        id: id.to_owned(),
+        digest: fingerprint(&spec.root)?,
+        provider,
+        credential_provider: spec.credential_provider_id,
+        secret: spec.secret_fields.into_iter().next(),
+        models,
+    }))
+}
+
+fn fingerprint(dir: &Path) -> Result<String, String> {
+    let mut paths: Vec<_> = package_files(dir)?.into_iter().collect();
+    paths.push("manifest.json".into());
+    paths.sort();
+    let mut digest = Sha256::new();
+    for name in paths {
+        digest.update((name.len() as u64).to_le_bytes());
+        digest.update(name.as_bytes());
+        digest.update(sha256_file_direct(&safe_package_path(dir, &name)?)?.as_bytes());
+    }
+    Ok(format!("{:x}", digest.finalize()))
+}
+
+pub(crate) struct Active {
+    pub profile: crate::providers::ProviderProfile,
+    pub spec: plugin::PluginRuntimeSpec,
+    pub model: crate::providers::registry::ModelInfo,
+    _lock: fs::File,
+}
+
+pub(crate) fn open(id: &str, digest: &str, provider: &str, model: &str) -> Result<Active, String> {
+    let root = home()?;
+    let lock = lock_file(&root)?;
+    fs2::FileExt::try_lock_shared(&lock).map_err(|_| "插件正在更新，请稍后重试")?;
+    resolve(&root, lock, id, digest, provider, model)
+}
+
+fn resolve(
+    root: &Path,
+    lock: fs::File,
+    id: &str,
+    digest: &str,
+    provider: &str,
+    model: &str,
+) -> Result<Active, String> {
+    plugin::validate_id("插件", id)?;
+    if root
+        .join(format!("disabled-{id}"))
+        .try_exists()
+        .map_err(|e| e.to_string())?
+    {
+        return Err("所选插件已停用".into());
+    }
+    let keys = read_trusted_keys(&root.join(TRUST_FILE))?;
+    let registry = plugin::load_registry_from_with_trust(&root.join("plugins"), &keys)?;
+    let (actual, spec) =
+        connector_spec(&registry, id)?.ok_or("插件不可用，请检查登录方式并重新扫描")?;
+    if actual != provider || fingerprint(&spec.root)? != digest {
+        return Err("插件已变化，请重新选择模型".into());
+    }
+    let mut settings = crate::providers::ProviderSettings::default();
+    registry.merge_provider_profiles(&mut settings);
+    let profile = settings
+        .profiles
+        .into_iter()
+        .find(|p| p.id == provider && p.kind == format!("plugin:{id}"))
+        .ok_or("未找到插件服务")?;
+    let model = registry
+        .model(model)
+        .filter(|m| m.provider_id == provider)
+        .cloned()
+        .ok_or("插件与模型不匹配")?;
+    Ok(Active {
+        profile,
+        spec,
+        model,
+        _lock: lock,
+    })
 }
 
 fn execute(root: &Path, op: Packages) -> Result<PackageResult, String> {
@@ -115,17 +249,20 @@ fn execute(root: &Path, op: Packages) -> Result<PackageResult, String> {
     let installed = snapshot
         .plugins
         .into_iter()
-        .map(|p| Connector {
-            enabled: p.enabled && !root.join(format!("disabled-{}", p.id)).exists(),
-            id: p.id,
-            name: p.name,
-            description: p.description.unwrap_or_default(),
-            version: p.version,
-            capabilities: p.capabilities,
-            trust: p.trust,
-            ..Default::default()
+        .map(|p| {
+            Ok(Connector {
+                extension: extension(&registry, &p.id)?,
+                enabled: p.enabled && !root.join(format!("disabled-{}", p.id)).exists(),
+                id: p.id,
+                name: p.name,
+                description: p.description.unwrap_or_default(),
+                version: p.version,
+                capabilities: p.capabilities,
+                trust: p.trust,
+                ..Default::default()
+            })
         })
-        .collect();
+        .collect::<Result<_, String>>()?;
     Ok(PackageResult::Installed(
         installed,
         snapshot.errors.into_iter().map(|e| e.message).collect(),
@@ -219,6 +356,7 @@ fn prepare(
                             trust,
                             bytes: bytes.len() as u64,
                             enabled: false,
+                            extension: None,
                         },
                     }));
                 }
@@ -322,6 +460,21 @@ mod tests {
         };
         assert!(errors.is_empty(), "{errors:?}");
         assert_eq!(list[0].id, id);
+        let ext = list[0].extension.as_ref().unwrap();
+        let open = |digest: &str| {
+            resolve(
+                &root,
+                lock_file(&root).unwrap(),
+                id,
+                digest,
+                id,
+                &ext.models[0].id,
+            )
+        };
+        assert!(open("changed").is_err());
+        let active = open(&ext.digest).unwrap();
+        assert_eq!(active.model.category, "realtime");
+        drop(active);
         let PackageResult::Installed(list, _) = execute(
             &root,
             Packages::Enable {
@@ -334,6 +487,7 @@ mod tests {
             panic!()
         };
         assert!(!list[0].enabled);
+        assert!(open(&ext.digest).is_err());
         assert!(execute(
             &root,
             Packages::Remove {

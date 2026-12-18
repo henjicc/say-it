@@ -348,7 +348,7 @@ impl Picker {
                         if *code == "auto" {
                             self == Self::SourceLanguage
                         } else {
-                            model.is_none_or(|m| m.supports(code))
+                            model.as_ref().is_none_or(|m| m.supports(code))
                                 && (!local || crate::templates::LOCAL.contains(code))
                         }
                     })
@@ -391,6 +391,7 @@ impl Picker {
                         engine::cloud::translations()
                             .filter(|m| p.offers_translation(*m))
                             .map(|m| m.label.to_owned())
+                            .chain(p.plugin_choices(None).map(|m| m.label))
                             .collect::<Vec<_>>()
                     }));
                 }
@@ -409,6 +410,7 @@ impl Picker {
                             .filter(|m| p.offers_asr(m, usage))
                             .map(|m| m.label.clone()),
                     )
+                    .chain(p.plugin_choices(Some(usage)).map(|m| m.label))
                     .collect()
             })),
             Self::SubtitleModel => Self::Usage(engine::Task::Translate).options(s),
@@ -491,6 +493,13 @@ impl Picker {
                 if self == Self::Usage(engine::Task::Translate) {
                     p.selection.shared_translation = true;
                     p.selection.caption_model = None;
+                    let plugin = p
+                        .plugin_choices(None)
+                        .find(|m| entries.with_untracked(|v| m.label == v[index]));
+                    if let Some(m) = plugin {
+                        p.selection.routes.insert(key.into(), m.id);
+                        return;
+                    }
                     if let Some(m) = engine::cloud::translations().find(|m| {
                         entries.with_untracked(|v| m.label == v[index]) && p.offers_translation(*m)
                     }) {
@@ -541,6 +550,11 @@ impl Picker {
                     engine::cloud::by_label(&name).filter(|m| p.offers_asr(m, usage))
                 {
                     p.selection.online_asr.insert(usage, m.id.clone());
+                } else {
+                    let plugin = p.plugin_choices(Some(usage)).find(|m| m.label == name);
+                    if let Some(m) = plugin {
+                        p.selection.online_asr.insert(usage, m.id);
+                    }
                 }
             }),
             Self::Polish => {
@@ -589,10 +603,25 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
         }
         _ => kind.title(),
     };
+    let plugin_category = move |name: &str| {
+        let usage = match kind {
+            Picker::Asr(usage) => Some(usage),
+            Picker::Usage(engine::Task::Translate) | Picker::SubtitleModel => None,
+            _ => return None,
+        };
+        s.prefs.with(|p| {
+            p.plugin_choices(usage)
+                .find(|m| m.label == name)
+                .map(|m| m.category)
+        })
+    };
     let category = move |v: &str| {
         if let Picker::Asr(usage) = kind {
             if let Some(m) = engine::cloud::by_label(v) {
                 return if m.category == "file" { 2 } else { 1 };
+            }
+            if let Some(category) = plugin_category(v) {
+                return if category == "file" { 2 } else { 1 };
             }
             if usage.uses_file_audio() && v != SpeechModel::Paraformer.title(usage) {
                 return 2;
@@ -661,13 +690,17 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
         &["全部", "本地模型"][..]
     };
     let builtin = matches!(kind, Picker::Asr(_)) || translation;
+    let plugin_source = sources.len() + engine::cloud::PROVIDERS.len();
     let source_count = sources.len()
         + if builtin {
-            engine::cloud::PROVIDERS.len()
+            engine::cloud::PROVIDERS.len() + 1
         } else {
             0
         };
     let source_name = move |i: usize| {
+        if i == plugin_source {
+            return "插件";
+        }
         sources
             .get(i)
             .copied()
@@ -681,6 +714,9 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                 .expect("模型目录供应商")
     };
     let source_of = move |v: &str| {
+        if plugin_category(v).is_some() {
+            return plugin_source;
+        }
         if matches!(kind, Picker::Asr(_))
             && let Some(m) = engine::cloud::by_label(v)
         {
@@ -1374,6 +1410,9 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                             .h(px(32.))
                             .when(active, |v| v.bg(rgb(t.hover)))
                             .when(!compact, |v| {
+                                if i == plugin_source {
+                                    return v.child(glyph(crate::plugins::ICON, t.muted, 14.));
+                                }
                                 if i >= sources.len() {
                                     return v.child(crate::provider::brand(
                                         engine::cloud::PROVIDERS[i - sources.len()].0,

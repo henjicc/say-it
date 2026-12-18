@@ -84,7 +84,7 @@ pub fn popup(s: Studio, kind: picker::Picker) -> bool {
     std::env::args_os().nth(11).is_some_and(|v| {
         v == key
             || (v == "mtpicker" && matches!(kind, SubtitleModel | Usage(engine::Task::Translate)))
-            || (v == "sdkpicker" && key == "model")
+            || ((v == "sdkpicker" || v == "pluginpicker") && key == "model")
             || (v == "cloud" && kind == Usage(engine::Task::Translate))
     })
 }
@@ -309,9 +309,9 @@ fn Preview() -> impl IntoElement {
             s.tools.preview_collection();
         }
         Some("filter") => s.modal.set(Some((Page::Captions, 4))),
-        Some(mode @ ("plugins" | "plugininstall" | "pluginremove")) => {
-            crate::plugins::sample(s, mode)
-        }
+        Some(
+            mode @ ("plugins" | "plugininstall" | "pluginremove" | "pluginpicker" | "pluginkey"),
+        ) => crate::plugins::sample(s, mode),
         Some("bilingual") => s.prefs.update(|p| p.style.translate = true),
         Some("benchmark" | "scene") if page == Page::Developer => benchmark::sample(s, tab == 7),
         Some("records" | "runs") if page == Page::Developer => developer::sample(s),

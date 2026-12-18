@@ -103,6 +103,9 @@ pub struct Preferences {
     pub execution: ExecutionMode,
     #[cfg(any(windows, target_os = "macos"))]
     pub bailian: crate::engine::cloud::Bailian,
+    #[cfg(any(windows, target_os = "macos"))]
+    #[serde(skip)]
+    pub(crate) extensions: Vec<crate::engine::cloud::wire::Extension>,
     pub asr_keys: std::collections::BTreeSet<String>,
     pub asr_visibility: std::collections::BTreeMap<String, bool>,
     #[serde(flatten)]
