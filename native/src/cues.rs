@@ -36,7 +36,7 @@ pub const HOLD: [(u8, &str); 6] = [
 const PLAY: &str = "M6 4v16l14-8z";
 const FILES: [&str; 2] = ["start.wav", "end.wav"];
 pub fn directory() -> Option<PathBuf> {
-    nsh_core::element::data_dir().map(|d| d.join("cues"))
+    crate::settings_ext::effective_data_dir().map(|d| d.join("cues"))
 }
 pub fn hold_label(minutes: u8) -> &'static str {
     HOLD.iter().find(|v| v.0 == minutes).unwrap().1

@@ -3,9 +3,29 @@
 //! 严格仅访问 `nsh_core::element::data_dir()`（测试版独立数据根），绝不读写正式版目录。
 
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use std::path::{Path, PathBuf};
 
+const MCP_CONFIG_FILE: &str = "mcp-config.json";
 const PROPOSAL_FILE: &str = "persona-proposal.json";
+
+pub const ANALYSIS_PROMPT: &str = "请使用 sayit MCP 工具：先调用 get_recent_dictations（读取我最近 30 天的听写记录）和 get_persona_settings（读取当前个性设定），分析我的高频专有名词、行业/工作背景以及常见口误/听错词，然后调用 propose_persona_update 为我生成一份精炼的「常用词 + 个人背景 + 自动替换规则」优化建议。";
+
+#[derive(Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", default)]
+struct McpConfig {
+    enabled: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct McpStatus {
+    pub enabled: bool,
+    pub binary_path: String,
+    pub binary_ready: bool,
+    pub data_dir: String,
+    pub config_json: String,
+    pub pending_proposal: Option<PersonaProposal>,
+}
 
 const MAX_PROPOSAL_FILE_BYTES: u64 = 64 * 1024;
 const MAX_PROPOSAL_HOTWORDS: usize = 50;
@@ -40,7 +60,7 @@ pub struct PersonaProposal {
 }
 
 pub fn data_dir() -> Option<PathBuf> {
-    nsh_core::element::data_dir()
+    crate::settings_ext::effective_data_dir()
 }
 
 pub fn sanitize_proposal(mut proposal: PersonaProposal) -> PersonaProposal {
@@ -100,6 +120,79 @@ pub fn dismiss_proposal(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn resolve_mcp_binary() -> (PathBuf, bool) {
+    let suffix = std::env::consts::EXE_SUFFIX;
+    let bin_name = format!("sayit-mcp{suffix}");
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(parent) = exe.parent()
+    {
+        let sibling = parent.join(&bin_name);
+        if sibling.is_file() {
+            return (sibling, true);
+        }
+    }
+    #[cfg(debug_assertions)]
+    {
+        if let Some(target_dir) = std::env::var_os("CARGO_TARGET_DIR") {
+            let from_env = PathBuf::from(target_dir).join("debug").join(&bin_name);
+            if from_env.is_file() {
+                return (from_env, true);
+            }
+        }
+        let dev_bin = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("src-tauri")
+            .join("target")
+            .join("debug")
+            .join(&bin_name);
+        let ready = dev_bin.is_file();
+        return (dev_bin, ready);
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        (PathBuf::from(bin_name), false)
+    }
+}
+
+pub fn read_enabled(dir: &Path) -> bool {
+    std::fs::read_to_string(dir.join(MCP_CONFIG_FILE))
+        .ok()
+        .and_then(|text| serde_json::from_str::<McpConfig>(&text).ok())
+        .is_some_and(|cfg| cfg.enabled)
+}
+
+pub fn set_enabled(dir: &Path, enabled: bool) -> Result<McpStatus, String> {
+    std::fs::create_dir_all(dir).map_err(|e| format!("创建数据目录失败：{e}"))?;
+    let payload = serde_json::to_vec_pretty(&McpConfig { enabled }).map_err(|e| e.to_string())?;
+    crate::services::write_private_file_atomically(&dir.join(MCP_CONFIG_FILE), &payload)
+        .map_err(|e| format!("保存 MCP 配置失败：{e}"))?;
+    Ok(build_status(dir))
+}
+
+pub fn build_status(dir: &Path) -> McpStatus {
+    let enabled = read_enabled(dir);
+    let (binary_path, binary_ready) = resolve_mcp_binary();
+    let binary_str = binary_path.to_string_lossy().into_owned();
+    let data_str = dir.to_string_lossy().into_owned();
+    let config_json = serde_json::to_string_pretty(&json!({
+        "mcpServers": {
+            "sayit": {
+                "command": binary_str,
+                "args": ["--data-dir", data_str]
+            }
+        }
+    }))
+    .unwrap_or_default();
+    McpStatus {
+        enabled,
+        binary_path: binary_str,
+        binary_ready,
+        data_dir: data_str,
+        config_json,
+        pending_proposal: read_proposal(dir),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -135,6 +228,25 @@ mod tests {
 
         dismiss_proposal(&dir).unwrap();
         assert!(read_proposal(&dir).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mcp_config_toggles_atomically_and_generates_client_json() {
+        let dir = std::env::temp_dir().join(format!("sayit-nsh-mcpcfg-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(!read_enabled(&dir));
+        let st = set_enabled(&dir, true).unwrap();
+        assert!(st.enabled);
+        assert!(read_enabled(&dir));
+        let parsed: serde_json::Value = serde_json::from_str(&st.config_json).unwrap();
+        assert_eq!(parsed["mcpServers"]["sayit"]["args"][0], "--data-dir");
+        assert_eq!(
+            parsed["mcpServers"]["sayit"]["args"][1],
+            dir.to_string_lossy().as_ref()
+        );
+        let st_off = set_enabled(&dir, false).unwrap();
+        assert!(!st_off.enabled);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

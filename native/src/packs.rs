@@ -219,7 +219,7 @@ impl Manager {
             control: stored(control),
         };
         if persist {
-            let root = nsh_core::element::data_dir().map(|d| d.join("model-packs"));
+            let root = crate::settings_ext::effective_data_dir().map(|d| d.join("model-packs"));
             if let Some(dir) = root {
                 ROOT.get_or_init(|| dir);
             }

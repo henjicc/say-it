@@ -167,6 +167,10 @@ pub struct Preferences {
     pub profiles: Vec<Profile>,
     pub caption_bilingual: bool,
     pub ime: ImeSettings,
+    pub ui_locale: String,
+    pub silence: SilenceDisconnect,
+    pub updater: UpdaterPrefs,
+    pub diagnostics_verbose: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -307,12 +311,81 @@ impl Default for Colors {
 pub struct OrbAppearance {
     pub size: i32,
     pub opacity: i32,
+    pub glass_enabled: bool,
+    pub glass_tint: i32,
+    pub glass_border: i32,
 }
 impl Default for OrbAppearance {
     fn default() -> Self {
         Self {
             size: 30,
             opacity: 100,
+            glass_enabled: false,
+            glass_tint: 8,
+            glass_border: 0,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct SilenceDisconnect {
+    pub dictation_enabled: bool,
+    pub dictation_ms: u32,
+    pub dictation_threshold: f32,
+    pub subtitle_enabled: bool,
+    pub subtitle_ms: u32,
+    pub subtitle_threshold: f32,
+}
+
+impl Default for SilenceDisconnect {
+    fn default() -> Self {
+        Self {
+            dictation_enabled: true,
+            dictation_ms: 5000,
+            dictation_threshold: 0.0001,
+            subtitle_enabled: true,
+            subtitle_ms: 5000,
+            subtitle_threshold: 0.0001,
+        }
+    }
+}
+
+impl SilenceDisconnect {
+    pub fn normalize(&mut self) {
+        self.dictation_ms = self.dictation_ms.clamp(1000, 30_000);
+        self.subtitle_ms = self.subtitle_ms.clamp(1000, 30_000);
+        if !self.dictation_threshold.is_finite() {
+            self.dictation_threshold = 0.0001;
+        }
+        self.dictation_threshold = self.dictation_threshold.clamp(0.0001, 0.1);
+        if !self.subtitle_threshold.is_finite() {
+            self.subtitle_threshold = 0.0001;
+        }
+        self.subtitle_threshold = self.subtitle_threshold.clamp(0.0001, 0.1);
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct UpdaterPrefs {
+    pub channel: String,
+    pub auto_check: bool,
+}
+
+impl Default for UpdaterPrefs {
+    fn default() -> Self {
+        Self {
+            channel: "stable".into(),
+            auto_check: true,
+        }
+    }
+}
+
+impl UpdaterPrefs {
+    pub fn normalize(&mut self) {
+        if !matches!(self.channel.as_str(), "stable" | "beta") {
+            self.channel = "stable".into();
         }
     }
 }
@@ -876,6 +949,20 @@ impl Preferences {
             matches!(code.as_str(), "zh" | "en" | "ja") && seen.insert(code.clone())
         });
         self.speaker_count = self.speaker_count.filter(|n| (2..=100).contains(n));
+    }
+    pub fn normalize_settings_ext(&mut self) {
+        if !matches!(
+            self.ui_locale.as_str(),
+            "system" | "zh-Hans" | "zh-Hant" | "en"
+        ) {
+            self.ui_locale = "system".into();
+        }
+        self.orb.size = self.orb.size.clamp(25, 80);
+        self.orb.opacity = self.orb.opacity.clamp(40, 100);
+        self.orb.glass_tint = self.orb.glass_tint.clamp(0, 40);
+        self.orb.glass_border = self.orb.glass_border.clamp(0, 30);
+        self.silence.normalize();
+        self.updater.normalize();
     }
     pub fn hotword_terms(&self) -> Vec<String> {
         if !self.hotwords.is_empty() {

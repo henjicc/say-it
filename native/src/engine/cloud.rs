@@ -470,10 +470,59 @@ enum Input {
         Request,
     ),
 }
+struct SilenceGate {
+    threshold: f32,
+    limit_ms: u64,
+    silent_ms: u64,
+    paused: bool,
+}
+
+impl SilenceGate {
+    fn for_job(job: &Job) -> Option<Self> {
+        let s = &job.settings.silence;
+        match job.page {
+            Page::Dictation if s.dictation_enabled => Some(Self {
+                threshold: s.dictation_threshold,
+                limit_ms: u64::from(s.dictation_ms),
+                silent_ms: 0,
+                paused: false,
+            }),
+            Page::Captions if s.subtitle_enabled => Some(Self {
+                threshold: s.subtitle_threshold,
+                limit_ms: u64::from(s.subtitle_ms),
+                silent_ms: 0,
+                paused: false,
+            }),
+            _ => None,
+        }
+    }
+
+    fn should_send(&mut self, pcm: &[f32]) -> bool {
+        if pcm.is_empty() {
+            return false;
+        }
+        let energy: f32 = pcm.iter().map(|&x| x * x).sum();
+        let rms = (energy / pcm.len() as f32).sqrt();
+        if rms >= self.threshold {
+            self.silent_ms = 0;
+            self.paused = false;
+            return true;
+        }
+        let chunk_ms = (pcm.len() as u64 * 1000) / 16_000;
+        self.silent_ms = self.silent_ms.saturating_add(chunk_ms.max(1));
+        if self.silent_ms >= self.limit_ms {
+            self.paused = true;
+            return false;
+        }
+        true
+    }
+}
+
 pub(super) struct Session {
     input: Input,
     cancel: Arc<crate::cancellation::CancellationFlag>,
     start: u64,
+    silence: Option<SilenceGate>,
 }
 impl Process {
     pub(super) fn interpreter(
@@ -581,10 +630,14 @@ impl Session {
             }
             Input::Live(proc)
         };
+        let silence = matches!(input, Input::Live(_))
+            .then(|| SilenceGate::for_job(job))
+            .flatten();
         Ok(Self {
             input,
             cancel,
             start: 0,
+            silence,
         })
     }
 
@@ -603,7 +656,9 @@ impl Session {
                 while let Ok(reply) = proc.replies.try_recv() {
                     consume(&mut out, &mut self.start, elapsed, reply)?;
                 }
-                proc.audio(pcm)?;
+                if self.silence.as_mut().is_none_or(|gate| gate.should_send(pcm)) {
+                    proc.audio(pcm)?;
+                }
             }
         }
         Ok(out)
@@ -1068,5 +1123,24 @@ mod tests {
         assert_eq!(out.finals[0].0.start, 150);
         assert_eq!(out.finals[0].0.speaker.as_deref(), Some("2"));
         assert_eq!(out.finals[0].1[0].end, 600);
+    }
+
+    #[test]
+    fn silence_gate_pauses_after_limit_and_resumes_on_speech() {
+        let mut gate = SilenceGate {
+            threshold: 0.01,
+            limit_ms: 1000,
+            silent_ms: 0,
+            paused: false,
+        };
+        let quiet = vec![0.001f32; 8_000]; // 500ms
+        let loud = vec![0.1f32; 1_600]; // 100ms
+        assert!(gate.should_send(&quiet));
+        assert!(!gate.paused);
+        assert!(!gate.should_send(&quiet));
+        assert!(gate.paused);
+        assert!(gate.should_send(&loud));
+        assert!(!gate.paused);
+        assert_eq!(gate.silent_ms, 0);
     }
 }

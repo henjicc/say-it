@@ -1618,7 +1618,10 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
         (Page::History, _) => crate::history::page(s),
         (Page::Developer, _) => crate::developer::page(s, tab),
         (Page::Settings, 0) => body
-            .when(pro, |v| v.child(crate::startup::panel(s, true)))
+            .when(pro, |v| {
+                v.child(crate::startup::panel(s, true))
+                    .child(crate::settings_ext::data_root_section(s))
+            })
             .child(
                 view()
                     .mt(px(20.))
@@ -1634,6 +1637,7 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
                     })),
             )
             .child(mode_switch(s))
+            .child(dropdown(s, Picker::UiLocale))
             .child(select(
                 s,
                 if pro { "整体色调" } else { "外观色调" },
@@ -1725,9 +1729,16 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
                         ),
                 )
             })
-            .when(pro, |v| v.child(crate::about::guide(s, true)))
+            .when(pro, |v| {
+                v.child(crate::settings_ext::glass_section(s))
+                    .child(crate::settings_ext::mcp_section(s))
+                    .child(crate::settings_ext::update_section(s))
+                    .child(crate::about::guide(s, true))
+            })
             .when(!pro, |v| {
                 v.child(crate::startup::panel(s, false))
+                    .child(crate::settings_ext::data_root_section(s))
+                    .child(crate::settings_ext::mcp_section(s))
                     .child(crate::history::settings(s, false))
             })
             .when(s.layout.get_untracked() == Layout::Single, |v| {
@@ -1738,7 +1749,10 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
             }),
         (Page::Settings, 1) => body
             .child(crate::cues::panel(s, pro))
-            .when(pro, |v| v.child(crate::lab::panel(s)))
+            .when(pro, |v| {
+                v.child(crate::settings_ext::silence_section(s))
+                    .child(crate::lab::panel(s))
+            })
             .when(!pro, |v| v.child(crate::shortcuts::global(s))),
         (Page::Settings, 3) => body
             .child(group("语音输入"))
@@ -1755,8 +1769,8 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
             "听写历史",
             value("查看", NEXT, move || s.go(Page::History)),
         )),
-        (Page::Settings, _) if pro => crate::about::diagnostics(s),
-        (Page::Settings, _) => crate::about::guide(s, false),
+        (Page::Settings, _) if pro => crate::settings_ext::diagnostics_panel(s),
+        (Page::Settings, _) => crate::about::guide(s, false).child(crate::settings_ext::update_section(s)),
     }
 }
 

@@ -1,0 +1,2429 @@
+//! 设置页扩展能力：独立测试版数据目录迁移、全局系统毛玻璃、本地 MCP 接入、软件更新、静音断流、完整诊断包与隔离重置。
+//!
+//! 所有磁盘与配置操作严格限定于测试版独立目录（`com.henjicc.sayit.nshbeta` 及经校验的 `SayItBetaData`），
+//! 绝不读写正式版目录（`SayItData` / `com.henjicc.sayit`），且绝不移动或删除 `credentials/` 本地凭据库。
+
+use super::*;
+use nsh_core::file_dialog::{FileFilter, OpenDialog, SaveDialog};
+use nsh_core::platform::Lifecycle;
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Component, Path, PathBuf};
+use std::sync::{
+    OnceLock,
+    atomic::{AtomicBool, Ordering},
+};
+use std::time::{Duration, Instant};
+
+pub const UPDATE_DIALOG: (Page, usize) = (Page::Settings, 10);
+pub const CONTENT_DIAG_DIALOG: (Page, usize) = (Page::Settings, 11);
+pub const CLEAR_LOGS_DIALOG: (Page, usize) = (Page::Settings, 12);
+pub const RESET_DATA_DIALOG: (Page, usize) = (Page::Settings, 13);
+
+const RELEASES_PAGE: &str = "https://github.com/henjicc/say-it/releases";
+const RELEASES_LATEST_API: &str = "https://api.github.com/repos/henjicc/say-it/releases/latest";
+const RELEASES_LIST_API: &str =
+    "https://api.github.com/repos/henjicc/say-it/releases?per_page=20";
+const MAX_RELEASE_BODY_BYTES: usize = 2 * 1024 * 1024;
+const CUSTOM_ROOT_SUBDIR: &str = "SayItBetaData";
+const FORBIDDEN_PROD_NAMES: &[&str] = &["SayItData", "com.henjicc.sayit"];
+const POINTER_FILE: &str = "data-root.json";
+const LOGS_DIR: &str = "logs";
+const RUNTIME_LOG_FILE: &str = "runtime.log";
+const CONTENT_LOG_FILE: &str = "say-it-content.log";
+const CONTENT_DIAG_DURATION: Duration = Duration::from_secs(30 * 60);
+const MAX_DIAG_LOG_LINES: usize = 200;
+const MAX_BUNDLE_FILES: usize = 64;
+const MAX_BUNDLE_FILE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_BUNDLE_TOTAL_BYTES: usize = 32 * 1024 * 1024;
+
+/// 可随 `effective_data_dir()` 迁移且重启后实际生效的条目白名单（绝不包含 `credentials/` 与 `data-root.json`）。
+const MIGRATABLE_FILES: &[&str] = &["mcp-config.json", "persona-proposal.json"];
+const MIGRATABLE_DIRS: &[&str] = &["model-packs", "cues", "logs", "meetings", "dev-traces"];
+/// 仅在执行测试版完整重置时额外清理的默认私有目录子项（`sayit-sdk` 固定读取默认私有目录下的插件）。
+const RESETTABLE_DEFAULT_DIRS: &[&str] = &["connectors"];
+
+static ACTIVE_ROOT: OnceLock<PathBuf> = OnceLock::new();
+static MIGRATING: AtomicBool = AtomicBool::new(false);
+
+pub const UI_LOCALES: [(&str, &str); 4] = [
+    ("system", "跟随系统"),
+    ("zh-Hans", "简体中文"),
+    ("zh-Hant", "繁體中文"),
+    ("en", "English"),
+];
+
+pub fn locale_label(code: &str) -> &'static str {
+    UI_LOCALES
+        .iter()
+        .find(|(c, _)| *c == code)
+        .map_or("跟随系统", |(_, l)| *l)
+}
+
+/// 读取主项目统一版本号（来自 `src-tauri/tauri.conf.json`），避免将测试壳 crate 的 `0.1.0` 误判为待更新旧版。
+pub(crate) fn app_version() -> &'static str {
+    static VER: OnceLock<String> = OnceLock::new();
+    VER.get_or_init(|| {
+        serde_json::from_str::<serde_json::Value>(include_str!("../../src-tauri/tauri.conf.json"))
+            .ok()
+            .and_then(|v| v["version"].as_str().map(str::to_owned))
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned())
+    })
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReleaseInfo {
+    pub version: String,
+    pub prerelease: bool,
+    pub published_at: String,
+    pub body: String,
+    pub html_url: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct UpdateSnapshot {
+    pub checking: bool,
+    pub checked: bool,
+    pub available: Option<ReleaseInfo>,
+    pub error: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DataRootStatus {
+    pub active_root: PathBuf,
+    pub configured_root: PathBuf,
+    pub default_root: PathBuf,
+    pub is_custom: bool,
+    pub restart_required: bool,
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+struct PointerFile {
+    root: String,
+}
+
+struct MigrateLock;
+impl MigrateLock {
+    fn acquire() -> Result<Self, String> {
+        MIGRATING
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .map(|_| Self)
+            .map_err(|_| "已有数据目录迁移正在进行，请等待完成".to_owned())
+    }
+}
+impl Drop for MigrateLock {
+    fn drop(&mut self) {
+        MIGRATING.store(false, Ordering::Release);
+    }
+}
+
+fn strip_verbatim(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let s = path.to_string_lossy();
+        if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{rest}"));
+        }
+        if let Some(rest) = s.strip_prefix(r"\\?\") {
+            return PathBuf::from(rest);
+        }
+    }
+    path
+}
+
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
+    }
+    strip_verbatim(out)
+}
+
+fn canonical_or_lexical(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path)
+        .map(strip_verbatim)
+        .unwrap_or_else(|_| normalize_lexical(path))
+}
+
+fn path_eq(a: &Path, b: &Path) -> bool {
+    let a = normalize_lexical(a);
+    let b = normalize_lexical(b);
+    #[cfg(windows)]
+    {
+        a.to_string_lossy()
+            .eq_ignore_ascii_case(&b.to_string_lossy())
+    }
+    #[cfg(not(windows))]
+    {
+        a == b
+    }
+}
+
+fn path_is_inside(child: &Path, parent: &Path) -> bool {
+    let child = normalize_lexical(child);
+    let parent = normalize_lexical(parent);
+    #[cfg(windows)]
+    {
+        let c = child.to_string_lossy().to_ascii_lowercase();
+        let p = parent.to_string_lossy().to_ascii_lowercase();
+        let p_sep = if p.ends_with(['\\', '/']) {
+            p
+        } else {
+            format!("{p}\\")
+        };
+        c.starts_with(&p_sep)
+    }
+    #[cfg(not(windows))]
+    {
+        child.starts_with(&parent) && child != parent
+    }
+}
+
+fn touches_production_dir(path: &Path) -> bool {
+    path.components().any(|comp| {
+        if let Component::Normal(seg) = comp {
+            let text = seg.to_string_lossy();
+            FORBIDDEN_PROD_NAMES
+                .iter()
+                .any(|bad| text.eq_ignore_ascii_case(bad))
+        } else {
+            false
+        }
+    })
+}
+
+fn read_configured_root(default_root: &Path) -> PathBuf {
+    std::fs::read_to_string(default_root.join(POINTER_FILE))
+        .ok()
+        .and_then(|s| serde_json::from_str::<PointerFile>(&s).ok())
+        .map(|p| PathBuf::from(p.root.trim()))
+        .filter(|p| p.is_absolute() && !touches_production_dir(p))
+        .unwrap_or_else(|| default_root.to_path_buf())
+}
+
+/// 返回本进程启动时解析并锁定的有效数据目录（支持自定义迁移目录，失败时安全回退默认测试目录）。
+pub(crate) fn effective_data_dir() -> Option<PathBuf> {
+    let default_root = nsh_core::element::data_dir()?;
+    Some(
+        ACTIVE_ROOT
+            .get_or_init(|| {
+                let candidate = read_configured_root(&default_root);
+                if !path_eq(&candidate, &default_root)
+                    && let Ok(meta) = std::fs::symlink_metadata(&candidate)
+                    && !meta.file_type().is_symlink()
+                    && meta.is_dir()
+                    && let Ok(canon) = std::fs::canonicalize(&candidate).map(strip_verbatim)
+                    && !touches_production_dir(&canon)
+                {
+                    return canon;
+                }
+                default_root
+            })
+            .clone(),
+    )
+}
+
+pub(crate) fn load_data_root_status(default_root: &Path, active_root: &Path) -> DataRootStatus {
+    let configured = read_configured_root(default_root);
+    let is_custom = !path_eq(&configured, default_root);
+    let restart_required = !path_eq(active_root, &configured);
+    DataRootStatus {
+        active_root: active_root.to_path_buf(),
+        configured_root: configured,
+        default_root: default_root.to_path_buf(),
+        is_custom,
+        restart_required,
+    }
+}
+
+pub(crate) fn resolve_target_root(
+    picked: &Path,
+    default_root: &Path,
+    active_root: &Path,
+) -> Result<PathBuf, String> {
+    if !picked.is_absolute() {
+        return Err("请选择有效的绝对目录路径".into());
+    }
+    let meta = std::fs::symlink_metadata(picked).map_err(|_| "所选目录不存在或无法访问")?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err("不支持将符号链接或非目录路径作为数据目录".into());
+    }
+    let canon_picked =
+        std::fs::canonicalize(picked).map(strip_verbatim).map_err(|_| "无法解析目标目录真实路径")?;
+    let canon_default = canonical_or_lexical(default_root);
+    let canon_active = canonical_or_lexical(active_root);
+
+    if touches_production_dir(picked) || touches_production_dir(&canon_picked) {
+        return Err("禁止选择正式版数据目录，请选择独立文件夹".into());
+    }
+
+    let restoring_default = path_eq(&canon_picked, &canon_default);
+    let target = if restoring_default
+        || canon_picked
+            .file_name()
+            .is_some_and(|n| n.eq_ignore_ascii_case(CUSTOM_ROOT_SUBDIR))
+    {
+        canon_picked.clone()
+    } else {
+        canon_picked.join(CUSTOM_ROOT_SUBDIR)
+    };
+
+    if touches_production_dir(&target) {
+        return Err("禁止迁移到正式版数据目录".into());
+    }
+
+    let canon_target = if let Ok(tmeta) = std::fs::symlink_metadata(&target) {
+        if tmeta.file_type().is_symlink() || !tmeta.is_dir() {
+            return Err("目标路径是符号链接或非目录文件，已拒绝迁移".into());
+        }
+        let resolved = std::fs::canonicalize(&target)
+            .map(strip_verbatim)
+            .map_err(|_| "无法解析目标目录真实路径")?;
+        if touches_production_dir(&resolved) {
+            return Err("目标路径指向正式版数据目录，已拒绝迁移".into());
+        }
+        resolved
+    } else {
+        normalize_lexical(&target)
+    };
+
+    if path_eq(&canon_target, &canon_active) {
+        return Err("目标目录与当前存储位置相同".into());
+    }
+    if path_is_inside(&canon_target, &canon_active) || path_is_inside(&canon_active, &canon_target)
+    {
+        return Err("新目录不能位于当前数据目录内部或包含当前目录".into());
+    }
+
+    // 除恢复到默认目录外，要求目标目录为空（或尚不存在），避免覆盖无关文件。
+    if !restoring_default
+        && canon_target.exists()
+        && std::fs::read_dir(&canon_target)
+            .map_err(|e| format!("无法检查目标目录内容：{e}"))?
+            .next()
+            .is_some()
+    {
+        return Err(format!(
+            "目标目录 {} 非空，请选择空目录或其他位置",
+            CUSTOM_ROOT_SUBDIR
+        ));
+    }
+
+    Ok(canon_target)
+}
+
+fn count_dir_files(dir: &Path) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut total = 0;
+    for entry in entries.flatten() {
+        let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_file() {
+            total += 1;
+        } else if meta.is_dir() {
+            total += count_dir_files(&entry.path());
+        }
+    }
+    total
+}
+
+fn copy_dir_recursive(
+    src: &Path,
+    dst: &Path,
+    copied: &mut usize,
+    total: usize,
+    on_progress: &mut impl FnMut(usize, usize),
+) -> Result<(), String> {
+    std::fs::create_dir_all(dst).map_err(|e| format!("创建目录失败：{e}"))?;
+    let entries = std::fs::read_dir(src).map_err(|e| format!("读取目录失败：{e}"))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("枚举文件失败：{e}"))?;
+        let from = entry.path();
+        let meta = std::fs::symlink_metadata(&from).map_err(|e| format!("读取文件属性失败：{e}"))?;
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        let to = dst.join(entry.file_name());
+        if meta.is_dir() {
+            copy_dir_recursive(&from, &to, copied, total, on_progress)?;
+        } else if meta.is_file() {
+            std::fs::copy(&from, &to).map_err(|e| format!("复制文件失败：{e}"))?;
+            *copied += 1;
+            on_progress(*copied, total);
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn migrate_test_data_root(
+    default_root: &Path,
+    active_root: &Path,
+    picked: &Path,
+    mut on_progress: impl FnMut(usize, usize),
+) -> Result<DataRootStatus, String> {
+    let _guard = MigrateLock::acquire()?;
+    let target = resolve_target_root(picked, default_root, active_root)?;
+    let target_existed = target.exists();
+    if !target_existed {
+        std::fs::create_dir_all(&target).map_err(|e| format!("无法创建目标目录：{e}"))?;
+    }
+
+    let mut total = 0usize;
+    for name in MIGRATABLE_FILES {
+        let p = active_root.join(name);
+        if let Ok(meta) = std::fs::symlink_metadata(&p)
+            && !meta.file_type().is_symlink()
+            && meta.is_file()
+        {
+            total += 1;
+        }
+    }
+    for name in MIGRATABLE_DIRS {
+        let p = active_root.join(name);
+        if let Ok(meta) = std::fs::symlink_metadata(&p)
+            && !meta.file_type().is_symlink()
+            && meta.is_dir()
+        {
+            total += count_dir_files(&p);
+        }
+    }
+
+    let mut created_entries: Vec<(PathBuf, bool)> = Vec::new();
+    let mut copied = 0usize;
+    on_progress(0, total);
+
+    let copy_result: Result<(), String> = (|| {
+        for name in MIGRATABLE_FILES {
+            let from = active_root.join(name);
+            if let Ok(meta) = std::fs::symlink_metadata(&from)
+                && !meta.file_type().is_symlink()
+                && meta.is_file()
+            {
+                let dst = target.join(name);
+                let existed = dst.exists();
+                std::fs::copy(&from, &dst).map_err(|e| format!("复制 {name} 失败：{e}"))?;
+                if !existed {
+                    created_entries.push((dst, false));
+                }
+                copied += 1;
+                on_progress(copied, total);
+            }
+        }
+        for name in MIGRATABLE_DIRS {
+            let from = active_root.join(name);
+            if let Ok(meta) = std::fs::symlink_metadata(&from)
+                && !meta.file_type().is_symlink()
+                && meta.is_dir()
+            {
+                let dst = target.join(name);
+                let existed = dst.exists();
+                if !existed {
+                    created_entries.push((dst.clone(), true));
+                }
+                copy_dir_recursive(&from, &dst, &mut copied, total, &mut on_progress)?;
+            }
+        }
+        Ok(())
+    })();
+
+    if let Err(err) = copy_result {
+        // 复制中断时清理本次新建的目标条目，避免残留半成品并保持原目录指针不变。
+        for (path, is_dir) in created_entries.into_iter().rev() {
+            if is_dir {
+                let _ = std::fs::remove_dir_all(&path);
+            } else {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+        if !target_existed {
+            let _ = std::fs::remove_dir(&target);
+        }
+        return Err(err);
+    }
+
+    let pointer = default_root.join(POINTER_FILE);
+    let is_custom = !path_eq(&target, default_root);
+    if is_custom {
+        let payload = serde_json::to_vec_pretty(&PointerFile {
+            root: target.to_string_lossy().into_owned(),
+        })
+        .map_err(|e| e.to_string())?;
+        services::write_private_file_atomically(&pointer, &payload)?;
+    } else if pointer.exists() {
+        std::fs::remove_file(&pointer).map_err(|e| format!("清理目录指针失败：{e}"))?;
+    }
+
+    Ok(DataRootStatus {
+        active_root: active_root.to_path_buf(),
+        configured_root: target,
+        default_root: default_root.to_path_buf(),
+        is_custom,
+        restart_required: true,
+    })
+}
+
+fn clean_whitelisted_entries(root: &Path, include_default_extras: bool) -> Result<(), String> {
+    if !root.exists() || touches_production_dir(root) {
+        return Ok(());
+    }
+    for name in MIGRATABLE_FILES {
+        let p = root.join(name);
+        if let Ok(meta) = std::fs::symlink_metadata(&p)
+            && !meta.file_type().is_symlink()
+            && meta.is_file()
+        {
+            std::fs::remove_file(&p).map_err(|e| format!("删除 {name} 失败：{e}"))?;
+        }
+    }
+    for name in MIGRATABLE_DIRS {
+        let p = root.join(name);
+        if let Ok(meta) = std::fs::symlink_metadata(&p)
+            && !meta.file_type().is_symlink()
+            && meta.is_dir()
+        {
+            std::fs::remove_dir_all(&p).map_err(|e| format!("删除目录 {name} 失败：{e}"))?;
+        }
+    }
+    if include_default_extras {
+        for name in RESETTABLE_DEFAULT_DIRS {
+            let p = root.join(name);
+            if let Ok(meta) = std::fs::symlink_metadata(&p)
+                && !meta.file_type().is_symlink()
+                && meta.is_dir()
+            {
+                std::fs::remove_dir_all(&p).map_err(|e| format!("删除目录 {name} 失败：{e}"))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 严格只清理测试版默认目录与当前激活目录中白名单内的数据条目，绝不触碰 `credentials/` 与正式版目录。
+pub(crate) fn reset_isolated_test_data(
+    default_root: &Path,
+    active_root: &Path,
+) -> Result<(), String> {
+    let _guard = MigrateLock::acquire()?;
+    if !path_eq(active_root, default_root) {
+        clean_whitelisted_entries(active_root, false)?;
+    }
+    clean_whitelisted_entries(default_root, true)?;
+    let pointer = default_root.join(POINTER_FILE);
+    if let Ok(meta) = std::fs::symlink_metadata(&pointer)
+        && !meta.file_type().is_symlink()
+        && meta.is_file()
+    {
+        std::fs::remove_file(&pointer).map_err(|e| format!("清理目录指针失败：{e}"))?;
+    }
+    Ok(())
+}
+
+pub(crate) fn clear_diagnostic_logs(root: &Path) -> Result<usize, String> {
+    let dir = root.join(LOGS_DIR);
+    if !dir.is_dir() {
+        return Ok(0);
+    }
+    let mut removed = 0usize;
+    for entry in std::fs::read_dir(&dir).map_err(|e| format!("读取日志目录失败：{e}"))? {
+        let entry = entry.map_err(|e| format!("枚举日志文件失败：{e}"))?;
+        let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            continue;
+        }
+        std::fs::remove_file(entry.path()).map_err(|e| format!("删除日志文件失败：{e}"))?;
+        removed += 1;
+    }
+    Ok(removed)
+}
+
+fn append_log_line(root: &Path, file_name: &str, line: &str) {
+    let dir = root.join(LOGS_DIR);
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let path = dir.join(file_name);
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
+        let _ = writeln!(f, "{line}");
+    }
+}
+
+/// 记录运行元数据日志；正文仅在用户显式开启且未过期的 30 分钟临时正文日志窗口内写入独立文件。
+pub(crate) fn record_diag(s: Studio, tag: &str, meta: &str, content: Option<&str>) {
+    if s.preview {
+        return;
+    }
+    let stamp = chrono::Local::now().format("%H:%M:%S");
+    let entry = format!("[{stamp}] [{tag}] {meta}");
+    let verbose = s.prefs.with_untracked(|p| p.diagnostics_verbose);
+    if s.developer.get_untracked() || verbose {
+        s.diag_log.update(|lines| {
+            lines.push(entry.clone());
+            if lines.len() > MAX_DIAG_LOG_LINES {
+                let drop_n = lines.len() - MAX_DIAG_LOG_LINES;
+                lines.drain(..drop_n);
+            }
+        });
+    }
+    let content_allowed = s
+        .content_diag_until
+        .get_untracked()
+        .is_some_and(|deadline| Instant::now() < deadline);
+    let content_line = if content_allowed {
+        content
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(|t| format!("[{stamp}] [{tag}] {t}"))
+    } else {
+        None
+    };
+    if let Some(root) = effective_data_dir() {
+        spawn(async move {
+            let _ = nsh_core::element::blocking(move || {
+                append_log_line(&root, RUNTIME_LOG_FILE, &entry);
+                if let Some(body) = content_line {
+                    append_log_line(&root, CONTENT_LOG_FILE, &body);
+                }
+            })
+            .await;
+        });
+    }
+}
+
+fn crc32_ieee(data: &[u8]) -> u32 {
+    let mut crc = 0xffff_ffffu32;
+    for &b in data {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+/// 零外部依赖的标准 PKZIP（STORE 模式）写入器，用于打包诊断包。
+pub(crate) fn write_zip_store(entries: &[(&str, &[u8])]) -> Result<Vec<u8>, String> {
+    let entry_count = u16::try_from(entries.len()).map_err(|_| "诊断包文件数超过 ZIP 限制")?;
+    let mut out = Vec::new();
+    let mut central = Vec::new();
+    // 有效 DOS 日期：1980-01-01（0x0021），时间 00:00:00（0x0000）。
+    let dos_time: u16 = 0x0000;
+    let dos_date: u16 = 0x0021;
+
+    for &(name, data) in entries {
+        let name_bytes = name.as_bytes();
+        let name_len = u16::try_from(name_bytes.len()).map_err(|_| "日志文件名过长")?;
+        let crc = crc32_ieee(data);
+        let size = u32::try_from(data.len()).map_err(|_| "单个日志文件超出 ZIP 上限")?;
+        let offset = u32::try_from(out.len()).map_err(|_| "诊断包体积超出 ZIP 上限")?;
+
+        // Local file header (30 bytes + name + data)
+        out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+        out.extend_from_slice(&20u16.to_le_bytes());
+        out.extend_from_slice(&0x0800u16.to_le_bytes()); // UTF-8 filename flag
+        out.extend_from_slice(&0u16.to_le_bytes()); // STORE
+        out.extend_from_slice(&dos_time.to_le_bytes());
+        out.extend_from_slice(&dos_date.to_le_bytes());
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&size.to_le_bytes());
+        out.extend_from_slice(&size.to_le_bytes());
+        out.extend_from_slice(&name_len.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(name_bytes);
+        out.extend_from_slice(data);
+
+        // Central directory header (46 bytes + name)
+        central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+        central.extend_from_slice(&20u16.to_le_bytes());
+        central.extend_from_slice(&20u16.to_le_bytes());
+        central.extend_from_slice(&0x0800u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&dos_time.to_le_bytes());
+        central.extend_from_slice(&dos_date.to_le_bytes());
+        central.extend_from_slice(&crc.to_le_bytes());
+        central.extend_from_slice(&size.to_le_bytes());
+        central.extend_from_slice(&size.to_le_bytes());
+        central.extend_from_slice(&name_len.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u32.to_le_bytes());
+        central.extend_from_slice(&offset.to_le_bytes());
+        central.extend_from_slice(name_bytes);
+    }
+
+    let cd_offset = u32::try_from(out.len()).map_err(|_| "诊断包体积超出 ZIP 上限")?;
+    let cd_size = u32::try_from(central.len()).map_err(|_| "诊断包目录区超出 ZIP 上限")?;
+    out.extend_from_slice(&central);
+
+    // End of central directory record (22 bytes)
+    out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&entry_count.to_le_bytes());
+    out.extend_from_slice(&entry_count.to_le_bytes());
+    out.extend_from_slice(&cd_size.to_le_bytes());
+    out.extend_from_slice(&cd_offset.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    Ok(out)
+}
+
+fn read_tail_capped(path: &Path, max_bytes: usize) -> std::io::Result<Vec<u8>> {
+    let mut file = std::fs::File::open(path)?;
+    let len = file.metadata()?.len();
+    let max = max_bytes as u64;
+    if len > max {
+        file.seek(SeekFrom::End(-(max as i64)))?;
+    }
+    let mut buf = Vec::with_capacity(len.min(max) as usize);
+    file.take(max).read_to_end(&mut buf)?;
+    Ok(buf)
+}
+
+fn is_content_log_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with("content-") || lower.starts_with("say-it-content-")
+}
+
+pub(crate) fn build_diagnostic_bundle(
+    root: Option<&Path>,
+    meta_json: &[u8],
+    include_content: bool,
+) -> Result<Vec<u8>, String> {
+    let mut owned: Vec<(String, Vec<u8>)> = vec![("meta.json".into(), meta_json.to_vec())];
+    let mut total_bytes = meta_json.len();
+    if let Some(root) = root {
+        let logs_dir = root.join(LOGS_DIR);
+        if let Ok(entries) = std::fs::read_dir(&logs_dir) {
+            let mut files: Vec<_> = entries.flatten().collect();
+            files.sort_by_key(|e| e.file_name());
+            for entry in files {
+                if owned.len() >= MAX_BUNDLE_FILES || total_bytes >= MAX_BUNDLE_TOTAL_BYTES {
+                    break;
+                }
+                let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
+                    continue;
+                };
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    continue;
+                }
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if !include_content && is_content_log_name(&name) {
+                    continue;
+                }
+                let remaining = MAX_BUNDLE_TOTAL_BYTES.saturating_sub(total_bytes);
+                let budget = MAX_BUNDLE_FILE_BYTES.min(remaining);
+                if budget == 0 {
+                    break;
+                }
+                if let Ok(bytes) = read_tail_capped(&entry.path(), budget) {
+                    total_bytes += bytes.len();
+                    owned.push((format!("logs/{name}"), bytes));
+                }
+            }
+        }
+    }
+    let refs: Vec<(&str, &[u8])> = owned
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_slice()))
+        .collect();
+    write_zip_store(&refs)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SemVer {
+    core: Vec<u64>,
+    pre: Option<Vec<String>>,
+}
+
+fn parse_semver(raw: &str) -> Option<SemVer> {
+    let trimmed = raw.trim().trim_start_matches(['v', 'V']);
+    let without_build = trimmed.split('+').next()?.trim();
+    if without_build.is_empty() {
+        return None;
+    }
+    let (core_str, pre_str) = match without_build.split_once('-') {
+        Some((c, p)) => (c, Some(p)),
+        None => (without_build, None),
+    };
+    let core: Option<Vec<u64>> = core_str.split('.').map(|s| s.parse::<u64>().ok()).collect();
+    let core = core?;
+    if core.is_empty() {
+        return None;
+    }
+    let pre = pre_str.map(|p| {
+        p.split('.')
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    });
+    Some(SemVer { core, pre })
+}
+
+fn cmp_semver(a: &SemVer, b: &SemVer) -> std::cmp::Ordering {
+    let max_len = a.core.len().max(b.core.len());
+    for i in 0..max_len {
+        let av = a.core.get(i).copied().unwrap_or(0);
+        let bv = b.core.get(i).copied().unwrap_or(0);
+        match av.cmp(&bv) {
+            std::cmp::Ordering::Equal => {}
+            ord => return ord,
+        }
+    }
+    match (&a.pre, &b.pre) {
+        (None, None) => std::cmp::Ordering::Equal,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (Some(ap), Some(bp)) => {
+            for (ai, bi) in ap.iter().zip(bp.iter()) {
+                let ord = match (ai.parse::<u64>(), bi.parse::<u64>()) {
+                    (Ok(an), Ok(bn)) => an.cmp(&bn),
+                    (Ok(_), Err(_)) => std::cmp::Ordering::Less,
+                    (Err(_), Ok(_)) => std::cmp::Ordering::Greater,
+                    (Err(_), Err(_)) => ai.cmp(bi),
+                };
+                if ord != std::cmp::Ordering::Equal {
+                    return ord;
+                }
+            }
+            ap.len().cmp(&bp.len())
+        }
+    }
+}
+
+pub(crate) fn is_newer_semver(candidate: &str, current: &str) -> bool {
+    let (Some(cand), Some(curr)) = (parse_semver(candidate), parse_semver(current)) else {
+        return false;
+    };
+    cmp_semver(&cand, &curr) == std::cmp::Ordering::Greater
+}
+
+pub(crate) fn parse_latest_release(
+    releases: &[serde_json::Value],
+    channel: &str,
+    current_version: &str,
+) -> Option<ReleaseInfo> {
+    let allow_pre = channel == "beta";
+    let mut best: Option<(SemVer, ReleaseInfo)> = None;
+    for item in releases {
+        if item["draft"].as_bool().unwrap_or(false) {
+            continue;
+        }
+        let pre = item["prerelease"].as_bool().unwrap_or(false);
+        if pre && !allow_pre {
+            continue;
+        }
+        let tag = item["tag_name"].as_str().unwrap_or("").trim();
+        let ver = tag.trim_start_matches(['v', 'V']);
+        if !is_newer_semver(ver, current_version) {
+            continue;
+        }
+        let Some(parsed) = parse_semver(ver) else {
+            continue;
+        };
+        if best
+            .as_ref()
+            .is_some_and(|(cur, _)| cmp_semver(&parsed, cur) != std::cmp::Ordering::Greater)
+        {
+            continue;
+        }
+        let html_url = item["html_url"]
+            .as_str()
+            .filter(|u| u.starts_with("https://"))
+            .unwrap_or(RELEASES_PAGE)
+            .to_owned();
+        let published_at = item["published_at"]
+            .as_str()
+            .unwrap_or("")
+            .split('T')
+            .next()
+            .unwrap_or("")
+            .to_owned();
+        let body = item["body"].as_str().unwrap_or("").trim().to_owned();
+        best = Some((
+            parsed,
+            ReleaseInfo {
+                version: ver.to_owned(),
+                prerelease: pre,
+                published_at,
+                body,
+                html_url,
+            },
+        ));
+    }
+    best.map(|(_, info)| info)
+}
+
+async fn fetch_latest_release(channel: String) -> Result<Option<ReleaseInfo>, String> {
+    let version = app_version();
+    let policy = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 5 {
+            return attempt.error("重定向次数过多");
+        }
+        if attempt.url().scheme() != "https" {
+            return attempt.error("已拒绝非 HTTPS 重定向");
+        }
+        attempt.follow()
+    });
+    let client = reqwest::Client::builder()
+        .redirect(policy)
+        .timeout(Duration::from_secs(10))
+        .user_agent(format!("SayIt-NSH/{version}"))
+        .build()
+        .map_err(|_| "无法初始化更新检查客户端")?;
+    let url = if channel == "beta" {
+        RELEASES_LIST_API
+    } else {
+        RELEASES_LATEST_API
+    };
+    let mut resp = client
+        .get(url)
+        .header("Accept", "application/vnd.github+json")
+        .send()
+        .await
+        .map_err(|e| {
+            if e.is_timeout() {
+                "检查更新超时，请稍后重试".to_owned()
+            } else {
+                "无法连接更新服务器，请检查网络".to_owned()
+            }
+        })?;
+    if !resp.status().is_success() {
+        return Err(format!("检查更新失败（HTTP {}）", resp.status().as_u16()));
+    }
+    if resp
+        .content_length()
+        .is_some_and(|n| n > MAX_RELEASE_BODY_BYTES as u64)
+    {
+        return Err("更新响应体积超出限制".into());
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|_| "读取更新响应失败")? {
+        if buf.len().saturating_add(chunk.len()) > MAX_RELEASE_BODY_BYTES {
+            return Err("更新响应体积超出限制".into());
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    let val: serde_json::Value = serde_json::from_slice(&buf).map_err(|_| "更新信息格式不正确")?;
+    let list = match val {
+        serde_json::Value::Array(arr) => arr,
+        obj @ serde_json::Value::Object(_) => vec![obj],
+        _ => return Err("更新信息格式不正确".into()),
+    };
+    Ok(parse_latest_release(&list, &channel, version))
+}
+
+/// 启动后若开启「自动检查更新」，静默执行一次版本查询（网络失败不弹窗打扰）。
+pub fn watch_updates(s: Studio) {
+    if s.preview {
+        return;
+    }
+    spawn(async move {
+        timer(Duration::from_secs(4)).await;
+        if !s.prefs.with_untracked(|p| p.updater.auto_check) {
+            return;
+        }
+        if s.update_check.with_untracked(|u| u.checking || u.checked) {
+            return;
+        }
+        let channel = s.prefs.with_untracked(|p| p.updater.channel.clone());
+        s.update_check.update(|u| u.checking = true);
+        let res = fetch_latest_release(channel).await;
+        s.update_check.update(|u| {
+            u.checking = false;
+            if let Ok(avail) = res {
+                u.checked = true;
+                u.available = avail;
+                u.error.clear();
+            }
+        });
+    });
+}
+
+pub fn data_root_section(s: Studio) -> View {
+    let t = theme();
+    let initial = if s.preview {
+        DataRootStatus {
+            active_root: PathBuf::from(r"C:\Users\example\AppData\Local\com.henjicc.sayit.nshbeta"),
+            configured_root: PathBuf::from(
+                r"C:\Users\example\AppData\Local\com.henjicc.sayit.nshbeta",
+            ),
+            default_root: PathBuf::from(r"C:\Users\example\AppData\Local\com.henjicc.sayit.nshbeta"),
+            is_custom: false,
+            restart_required: false,
+        }
+    } else if let (Some(default_root), Some(active_root)) =
+        (nsh_core::element::data_dir(), effective_data_dir())
+    {
+        load_data_root_status(&default_root, &active_root)
+    } else {
+        DataRootStatus::default()
+    };
+    let status = signal(initial);
+    let migrating = signal(false);
+    let progress = signal((0usize, 0usize));
+    let message = signal(String::new());
+    let is_error = signal(false);
+
+    let run_migrate = move |target: PathBuf| {
+        if s.preview || migrating.get_untracked() {
+            return;
+        }
+        let st = status.get_untracked();
+        if st.restart_required {
+            return;
+        }
+        migrating.set(true);
+        progress.set((0, 0));
+        message.set(String::new());
+        is_error.set(false);
+        let default_root = st.default_root.clone();
+        let active_root = st.active_root.clone();
+        spawn(async move {
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let work = nsh_core::element::blocking(move || {
+                migrate_test_data_root(&default_root, &active_root, &target, |c, tot| {
+                    let _ = tx.send((c, tot));
+                })
+            });
+            tokio::pin!(work);
+            let res = loop {
+                tokio::select! {
+                    Some(p) = rx.recv() => progress.set(p),
+                    done = &mut work => break done.map_err(|e| e.to_string()).and_then(|r| r),
+                }
+            };
+            while let Ok(p) = rx.try_recv() {
+                progress.set(p);
+            }
+            migrating.set(false);
+            match res {
+                Ok(next) => {
+                    status.set(next);
+                    is_error.set(false);
+                    message.set("测试版数据目录迁移完成，重启测试版后生效。".into());
+                }
+                Err(err) => {
+                    is_error.set(true);
+                    message.set(format!("迁移失败：{err}"));
+                }
+            }
+        });
+    };
+
+    view()
+        .child(group("数据目录").pt(px(22.)).pb(px(6.)))
+        .child(
+            view()
+                .child(
+                    row(
+                        "存储位置",
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(
+                                secondary("更改位置", move || {
+                                    if s.preview || migrating.get_untracked() {
+                                        return;
+                                    }
+                                    spawn(async move {
+                                        if let Ok(Some(paths)) =
+                                            pick_paths(OpenDialog::folders()).await
+                                            && let Some(picked) = paths.into_iter().next()
+                                        {
+                                            run_migrate(picked);
+                                        }
+                                    });
+                                })
+                                .disabled(move || {
+                                    migrating.get() || status.with(|st| st.restart_required)
+                                }),
+                            )
+                            .child(when(
+                                move || status.with(|st| st.is_custom && !st.restart_required),
+                                move || {
+                                    secondary("恢复默认位置", move || {
+                                        let def = status.with_untracked(|st| st.default_root.clone());
+                                        run_migrate(def);
+                                    })
+                                    .disabled(move || migrating.get())
+                                },
+                            )),
+                    )
+                    .tooltip(line(
+                        "测试版模型包、提示音、录音、日志与 MCP 配置保存在独立文件夹中，与正式版完全隔离；本地偏好、历史记录、插件包与加密凭据留在测试版默认私有目录。",
+                        12.,
+                        t.fg,
+                    )),
+                )
+                .child(dynamic(move || {
+                    let st = status.get();
+                    let path_text = st.configured_root.to_string_lossy().into_owned();
+                    let msg = message.get();
+                    let err = is_error.get();
+                    let busy = migrating.get();
+                    let (copied, total) = progress.get();
+                    view()
+                        .gap(px(4.))
+                        .when(!s.preview && !path_text.is_empty(), |v| {
+                            v.child(
+                                text(path_text)
+                                    .font_family("Consolas, monospace")
+                                    .text_size(px(11.5))
+                                    .text_color(rgb(t.subtle)),
+                            )
+                        })
+                        .when(st.restart_required, |v| {
+                            v.child(
+                                text("上一次更改尚未生效，重启测试版后才会切换到该目录；在此之前无法再次更改位置。")
+                                    .font_family(FONT)
+                                    .text_size(px(12.))
+                                    .text_color(rgb(0xd97706)),
+                            )
+                        })
+                        .when(busy, |v| {
+                            let ratio = if total > 0 {
+                                (copied as f32 / total as f32).clamp(0.05, 1.0)
+                            } else {
+                                0.15
+                            };
+                            v.child(
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(10.))
+                                    .py(px(4.))
+                                    .child(
+                                        view()
+                                            .flex_1()
+                                            .h(px(6.))
+                                            .rounded_full()
+                                            .bg(rgb(t.strong))
+                                            .child(
+                                                view()
+                                                    .h_full()
+                                                    .w(relative(ratio))
+                                                    .rounded_full()
+                                                    .bg(rgb(t.accent)),
+                                            ),
+                                    )
+                                    .child(line(
+                                        if total > 0 {
+                                            format!("{copied}/{total} 个文件")
+                                        } else {
+                                            "准备中…".into()
+                                        },
+                                        12.,
+                                        t.subtle,
+                                    )),
+                            )
+                        })
+                        .when(!msg.is_empty(), |v| {
+                            v.child(line(msg, 12., if err { RED } else { t.subtle }))
+                        })
+                })),
+        )
+}
+
+pub fn glass_section(s: Studio) -> View {
+    let t = theme();
+    view()
+        .child(group("系统毛玻璃").pt(px(22.)).pb(px(6.)))
+        .child(
+            toggle(
+                "全局系统毛玻璃",
+                move || s.prefs.with(|p| p.orb.glass_enabled),
+                move || s.prefs.update(|p| p.orb.glass_enabled = !p.orb.glass_enabled),
+            )
+            .tooltip(line(
+                "开启后，测试版悬浮球将应用半透明底色与边框强度参数；不修改系统桌面或正式版窗口特效。",
+                12.,
+                t.fg,
+            )),
+        )
+        .child(when(
+            move || s.prefs.with(|p| p.orb.glass_enabled),
+            move || {
+                slide(
+                    view()
+                        .child(row("材质", line("简单材质系统", 13., t.muted)))
+                        .child(panels::slider(
+                            "底色强度",
+                            (0, 40, 1),
+                            8,
+                            move || s.prefs.with(|p| p.orb.glass_tint),
+                            move |v| s.prefs.update(|p| p.orb.glass_tint = v),
+                            1,
+                            |v| format!("{v}%"),
+                        ))
+                        .child(panels::slider(
+                            "边框强度",
+                            (0, 30, 1),
+                            0,
+                            move || s.prefs.with(|p| p.orb.glass_border),
+                            move |v| s.prefs.update(|p| p.orb.glass_border = v),
+                            1,
+                            |v| format!("{v}%"),
+                        )),
+                    -4.,
+                    true,
+                    160.,
+                )
+            },
+        ))
+}
+
+pub fn mcp_section(s: Studio) -> View {
+    let t = theme();
+    let initial = if s.preview {
+        crate::mcp::McpStatus {
+            enabled: false,
+            binary_path: "sayit-mcp.exe".into(),
+            binary_ready: true,
+            data_dir: r"C:\Users\example\AppData\Local\com.henjicc.sayit.nshbeta".into(),
+            config_json: String::new(),
+            pending_proposal: None,
+        }
+    } else if let Some(dir) = crate::mcp::data_dir() {
+        crate::mcp::build_status(&dir)
+    } else {
+        crate::mcp::McpStatus {
+            enabled: false,
+            binary_path: String::new(),
+            binary_ready: false,
+            data_dir: String::new(),
+            config_json: String::new(),
+            pending_proposal: None,
+        }
+    };
+    let status = signal(initial);
+
+    view()
+        .child(group("外部 AI 连接（MCP）").pt(px(22.)).pb(px(6.)))
+        .child(
+            row(
+                "启用本地 MCP 服务",
+                switch(
+                    "启用本地 MCP 服务",
+                    move || status.with(|st| st.enabled),
+                    move || {
+                        let next = !status.with_untracked(|st| st.enabled);
+                        if s.preview {
+                            status.update(|st| st.enabled = next);
+                            return;
+                        }
+                        let Some(dir) = crate::mcp::data_dir() else {
+                            s.message.set("无法定位测试版数据目录".into());
+                            return;
+                        };
+                        match crate::mcp::set_enabled(&dir, next) {
+                            Ok(updated) => {
+                                status.set(updated);
+                                s.message.set(
+                                    if next {
+                                        "已开启外部 AI 连接（MCP）"
+                                    } else {
+                                        "已关闭外部 AI 连接（MCP）"
+                                    }
+                                    .into(),
+                                );
+                            }
+                            Err(err) => s.message.set(err),
+                        }
+                    },
+                ),
+            )
+            .tooltip(line(
+                "在测试版隔离数据目录中写入 MCP 开关配置与客户端连接片段，供外部 AI 通过本地 stdio 提交「个性设定」提案，不访问正式版数据。",
+                12.,
+                t.fg,
+            )),
+        )
+        .child(dynamic(move || {
+            let st = status.get();
+            if st.enabled && !st.binary_ready {
+                text("尚未检测到 sayit-mcp 可执行文件，开发环境下运行 cargo build --bin sayit-mcp 后即可使用。")
+                    .font_family(FONT)
+                    .text_size(px(12.))
+                    .line_height(nsh_core::LineHeight::Multiple(1.5))
+                    .text_color(rgb(0xd97706))
+                    .into_element()
+            } else if st.pending_proposal.is_some() {
+                line(
+                    "收到一条外部 AI 的个性设定建议，请打开「个性设定」或「词库」查看并应用。",
+                    12.,
+                    t.accent,
+                )
+                .into_element()
+            } else {
+                view().into_element()
+            }
+        }))
+        .child(when(
+            move || status.with(|st| st.enabled),
+            move || {
+                slide(
+                    view()
+                        .child(
+                            row(
+                                "客户端配置",
+                                action("复制配置 JSON", move || {
+                                    let json = status.with_untracked(|st| st.config_json.clone());
+                                    if json.is_empty() {
+                                        return;
+                                    }
+                                    spawn(async move {
+                                        match set_clipboard_text(json).await {
+                                            ClipboardWrite::Failed => {
+                                                s.message.set("无法复制到系统剪贴板".into())
+                                            }
+                                            ClipboardWrite::Written | ClipboardWrite::Requested => {
+                                                s.message.set("已复制 MCP 配置 JSON".into())
+                                            }
+                                        }
+                                    });
+                                })
+                                .gap(px(5.))
+                                .px(px(6.))
+                                .child(glyph(
+                                    "M8 8h10v12H8zM6 16H4V4h10v2",
+                                    t.muted,
+                                    13.,
+                                ))
+                                .child(line("复制配置 JSON", 12.5, t.fg)),
+                            )
+                            .tooltip(line(
+                                "复制到 Claude Desktop、Cursor、Antigravity 或 Claude Code 的 mcpServers 配置中即可连接。",
+                                12.,
+                                t.fg,
+                            )),
+                        )
+                        .child(
+                            row(
+                                "一键分析提示词",
+                                action("复制提示词", move || {
+                                    spawn(async move {
+                                        match set_clipboard_text(crate::mcp::ANALYSIS_PROMPT).await {
+                                            ClipboardWrite::Failed => {
+                                                s.message.set("无法复制到系统剪贴板".into())
+                                            }
+                                            ClipboardWrite::Written | ClipboardWrite::Requested => {
+                                                s.message.set(
+                                                    "已复制分析提示词，粘贴给外部 AI 即可生成个性设定建议"
+                                                        .into(),
+                                                )
+                                            }
+                                        }
+                                    });
+                                })
+                                .gap(px(5.))
+                                .px(px(6.))
+                                .child(glyph(icon_path(Page::Assistant), t.muted, 13.))
+                                .child(line("复制提示词", 12.5, t.fg)),
+                            )
+                            .tooltip(line(
+                                "连上后把这段提示词发给外部 AI，它会自动分析你的历史听写并生成个性设定建议。",
+                                12.,
+                                t.fg,
+                            )),
+                        ),
+                    -4.,
+                    true,
+                    160.,
+                )
+            },
+        ))
+}
+
+pub fn update_section(s: Studio) -> View {
+    let t = theme();
+    let version = app_version();
+    let check_now = move || {
+        if s.preview || s.update_check.with_untracked(|u| u.checking) {
+            return;
+        }
+        let channel = s.prefs.with_untracked(|p| p.updater.channel.clone());
+        s.update_check.update(|u| {
+            u.checking = true;
+            u.error.clear();
+        });
+        spawn(async move {
+            let res = fetch_latest_release(channel).await;
+            s.update_check.update(|u| {
+                u.checking = false;
+                u.checked = true;
+                match res {
+                    Ok(avail) => {
+                        u.available = avail;
+                        u.error.clear();
+                    }
+                    Err(e) => u.error = e,
+                }
+            });
+        });
+    };
+
+    view()
+        .child(group("软件更新").pt(px(22.)).pb(px(6.)))
+        .child(dynamic(move || {
+            let snap = s.update_check.get();
+            view()
+                .child(row(
+                    "当前版本",
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(line(format!("v{version}"), 13., t.muted))
+                        .child(
+                            view()
+                                .rounded(px(4.))
+                                .border_1()
+                                .border_color(rgb(t.line))
+                                .bg(rgb(t.surface))
+                                .px(px(6.))
+                                .py(px(1.))
+                                .child(line("测试版", 11., t.muted)),
+                        )
+                        .child(if let Some(rel) = snap.available.clone() {
+                            button(&format!("查看 v{}", rel.version), true, move || {
+                                s.modal.set(Some(UPDATE_DIALOG));
+                            })
+                        } else {
+                            secondary(
+                                if snap.checking {
+                                    "检查中…"
+                                } else {
+                                    "检查更新"
+                                },
+                                check_now,
+                            )
+                            .disabled(snap.checking)
+                        }),
+                ))
+                .when(!snap.error.is_empty(), |v| {
+                    v.child(line(snap.error.clone(), 12., RED))
+                })
+                .when(
+                    snap.error.is_empty() && snap.checked && snap.available.is_none(),
+                    |v| v.child(line("软件已是当前通道最新", 12., t.subtle)),
+                )
+                .when_some(
+                    snap.error.is_empty().then_some(snap.available).flatten(),
+                    |v, rel| {
+                        v.child(line(
+                            format!("发现新版本 v{}，点击查看更新说明", rel.version),
+                            12.,
+                            t.accent,
+                        ))
+                    },
+                )
+        }))
+        .child(
+            row(
+                "更新通道",
+                segments(
+                    &["正式版", "测试版"],
+                    move || usize::from(s.prefs.with(|p| p.updater.channel == "beta")),
+                    move |i| {
+                        let next = if i == 1 { "beta" } else { "stable" };
+                        let changed = s.prefs.with_untracked(|p| p.updater.channel != next);
+                        s.prefs.update(|p| p.updater.channel = next.into());
+                        if changed {
+                            s.update_check.set(UpdateSnapshot::default());
+                        }
+                    },
+                )
+                .w(px(152.)),
+            )
+            .tooltip(line(
+                "正式版仅接收稳定发行版；测试版可提前体验 beta 版本，同时也会收到更新的正式版。",
+                12.,
+                t.fg,
+            )),
+        )
+        .child(
+            toggle(
+                "自动检查更新",
+                move || s.prefs.with(|p| p.updater.auto_check),
+                move || s.prefs.update(|p| p.updater.auto_check = !p.updater.auto_check),
+            )
+            .tooltip(line(
+                "默认开启。启动后静默检查新版本并提示，不会在后台强制替换测试版或正式版程序。",
+                12.,
+                t.fg,
+            )),
+        )
+}
+
+pub fn update_dialog(s: Studio) -> View {
+    let t = theme();
+    let version = app_version();
+    let snap = s.update_check.get();
+    let close = move || s.modal.set(None);
+    let mut body = view().gap(px(14.));
+    if let Some(rel) = snap.available {
+        let url = rel.html_url.clone();
+        body = body
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        line(format!("当前 v{version} → v{}", rel.version), 13.5, t.fg)
+                            .font_weight(FontWeight::MEDIUM),
+                    )
+                    .when(rel.prerelease, |v| {
+                        v.child(
+                            view()
+                                .rounded(px(4.))
+                                .border_1()
+                                .border_color(rgb(t.line))
+                                .bg(rgb(t.surface))
+                                .px(px(6.))
+                                .py(px(1.))
+                                .child(line("测试版", 11., t.muted)),
+                        )
+                    })
+                    .when(!rel.published_at.is_empty(), |v| {
+                        v.child(line(format!("发布于 {}", rel.published_at), 12., t.subtle))
+                    }),
+            )
+            .child(
+                text(if rel.body.is_empty() {
+                    "暂无文字更新说明，可前往发布页查看完整变更。".to_owned()
+                } else {
+                    rel.body
+                })
+                .font_family(FONT)
+                .text_size(px(13.))
+                .line_height(nsh_core::LineHeight::Multiple(1.6))
+                .text_color(rgb(t.muted)),
+            )
+            .child(line(
+                "原生测试版不执行自动覆盖安装，以避免影响正在运行的正式版。",
+                12.,
+                t.subtle,
+            ))
+            .child(
+                view()
+                    .flex_row()
+                    .justify_end()
+                    .gap(px(8.))
+                    .child(secondary("关闭", close))
+                    .child(button("网页下载", true, move || {
+                        let link = url.clone();
+                        spawn(async move {
+                            if !nsh_core::element::open_url(&link).await {
+                                s.message.set("无法打开发布页面".into());
+                            }
+                        });
+                    })),
+            );
+    } else {
+        body = body
+            .child(line("全部已是最新版本", 14., t.fg))
+            .child(
+                view()
+                    .flex_row()
+                    .justify_end()
+                    .child(button("关闭", true, close)),
+            );
+    }
+    body
+}
+
+fn level_bar_row(level: Signal<f32>, threshold: impl Fn() -> f32 + Copy + 'static) -> View {
+    let t = theme();
+    row(
+        "实时电平",
+        view()
+            .flex_row()
+            .items_center()
+            .gap(px(10.))
+            .child(
+                view()
+                    .relative()
+                    .w(px(184.))
+                    .h(px(6.))
+                    .rounded_full()
+                    .bg(rgb(t.strong))
+                    .child(
+                        view()
+                            .h_full()
+                            .w(move || {
+                                Length::from(relative((level.get() * 10.0).clamp(0.0, 1.0)))
+                            })
+                            .rounded_full()
+                            .bg(move || {
+                                let v = level.get();
+                                rgb(if v >= threshold() {
+                                    t.success
+                                } else {
+                                    t.accent
+                                })
+                            })
+                            .transition()
+                            .duration(duration(80.)),
+                    )
+                    .child(
+                        view()
+                            .absolute()
+                            .top(px(-2.))
+                            .left(move || {
+                                Length::from(px((threshold() * 10.0).clamp(0.0, 1.0) * 182.))
+                            })
+                            .w(px(2.))
+                            .h(px(10.))
+                            .rounded_full()
+                            .bg(rgb(t.fg)),
+                    ),
+            )
+            .child(
+                view()
+                    .w(px(62.))
+                    .items_end()
+                    .child(dynamic(move || {
+                        line(format!("{:.4}", level.get()), 12., t.subtle)
+                    })),
+            ),
+    )
+}
+
+pub fn silence_section(s: Studio) -> View {
+    let t = theme();
+    let level = signal(0.0f32);
+
+    if !s.preview {
+        let active = computed(move || {
+            let enabled = s
+                .prefs
+                .with(|p| p.silence.dictation_enabled || p.silence.subtitle_enabled);
+            (enabled
+                && s.busy.get().is_none()
+                && s.page.get() == Page::Settings
+                && s.tab.get() == 1
+                && desk::window_state().is_some_and(|w| w.visible)
+                && lifecycle() != Lifecycle::Background)
+                .then(|| s.prefs.with(|p| (p.mic.clone(), p.dsp.clone())))
+        });
+        effect(move || {
+            level.set(0.0);
+            let Some((device, params)) = active.get() else {
+                return;
+            };
+            let Ok(mut rx) = s.input.get().meter(device, params) else {
+                return;
+            };
+            spawn(async move {
+                while rx.changed().await.is_ok() {
+                    match rx.borrow_and_update().clone() {
+                        Ok(v) => level.set((v * 0.1).clamp(0.0, 1.0)),
+                        Err(_) => {
+                            level.set(0.0);
+                            break;
+                        }
+                    }
+                }
+            });
+        });
+    }
+
+    view()
+        .child(
+            group("静音断流")
+                .pt(px(26.))
+                .pb(px(4.))
+                .tooltip(line(
+                    "开启后，有声音时才向云端流式识别上传音频；持续安静达到设定时间后会暂停上传，再次有声音时自动恢复。本地识别模型不断开。",
+                    12.,
+                    t.fg,
+                )),
+        )
+        .child(toggle(
+            "语音输入",
+            move || s.prefs.with(|p| p.silence.dictation_enabled),
+            move || {
+                s.prefs
+                    .update(|p| p.silence.dictation_enabled = !p.silence.dictation_enabled)
+            },
+        ))
+        .child(when(
+            move || s.prefs.with(|p| p.silence.dictation_enabled),
+            move || {
+                slide(
+                    view()
+                        .child(panels::slider(
+                            "静音时间",
+                            (1000, 30_000, 500),
+                            5000,
+                            move || s.prefs.with(|p| p.silence.dictation_ms as i32),
+                            move |v| s.prefs.update(|p| p.silence.dictation_ms = v as u32),
+                            1000,
+                            |v| format!("{:.1} 秒", v as f32 / 1000.),
+                        ))
+                        .child(panels::slider(
+                            "静音阈值",
+                            (1, 1000, 1),
+                            1,
+                            move || {
+                                s.prefs
+                                    .with(|p| (p.silence.dictation_threshold * 10_000.).round() as i32)
+                            },
+                            move |v| {
+                                s.prefs
+                                    .update(|p| p.silence.dictation_threshold = v as f32 / 10_000.)
+                            },
+                            10_000,
+                            |v| format!("{:.4}", v as f32 / 10_000.),
+                        ))
+                        .child(level_bar_row(level, move || {
+                            s.prefs.with(|p| p.silence.dictation_threshold)
+                        })),
+                    -4.,
+                    true,
+                    160.,
+                )
+            },
+        ))
+        .child(
+            view().pt(px(8.)).child(toggle(
+                "实时字幕",
+                move || s.prefs.with(|p| p.silence.subtitle_enabled),
+                move || {
+                    s.prefs
+                        .update(|p| p.silence.subtitle_enabled = !p.silence.subtitle_enabled)
+                },
+            )),
+        )
+        .child(when(
+            move || s.prefs.with(|p| p.silence.subtitle_enabled),
+            move || {
+                slide(
+                    view()
+                        .child(panels::slider(
+                            "静音时间",
+                            (1000, 30_000, 500),
+                            5000,
+                            move || s.prefs.with(|p| p.silence.subtitle_ms as i32),
+                            move |v| s.prefs.update(|p| p.silence.subtitle_ms = v as u32),
+                            1000,
+                            |v| format!("{:.1} 秒", v as f32 / 1000.),
+                        ))
+                        .child(panels::slider(
+                            "静音阈值",
+                            (1, 1000, 1),
+                            1,
+                            move || {
+                                s.prefs
+                                    .with(|p| (p.silence.subtitle_threshold * 10_000.).round() as i32)
+                            },
+                            move |v| {
+                                s.prefs
+                                    .update(|p| p.silence.subtitle_threshold = v as f32 / 10_000.)
+                            },
+                            10_000,
+                            |v| format!("{:.4}", v as f32 / 10_000.),
+                        ))
+                        .child(level_bar_row(level, move || {
+                            s.prefs.with(|p| p.silence.subtitle_threshold)
+                        })),
+                    -4.,
+                    true,
+                    160.,
+                )
+            },
+        ))
+}
+
+fn danger_button(label: &'static str, click: impl Fn() + 'static) -> View {
+    let t = theme();
+    let tint = blend(t.bg, RED, 10);
+    let hover_bg = blend(t.bg, RED, 18);
+    action(label, click)
+        .h(px(28.))
+        .px(px(12.))
+        .rounded(px(6.))
+        .border_1()
+        .border_color(rgb(blend(t.bg, RED, 32)))
+        .bg(rgb(tint))
+        .hover(move |v| v.bg(rgb(hover_bg)))
+        .child(line(label, 12.5, RED))
+}
+
+pub fn diagnostics_panel(s: Studio) -> View {
+    let t = theme();
+    let doc = s.document(Page::Dictation);
+    let include_content = signal(false);
+    let tick = signal(0u64);
+
+    if !s.preview {
+        effect(move || {
+            let Some(deadline) = s.content_diag_until.get() else {
+                return;
+            };
+            let _ = tick.get();
+            if Instant::now() >= deadline {
+                s.content_diag_until.set(None);
+                return;
+            }
+            spawn(async move {
+                timer(Duration::from_secs(15)).await;
+                if s.content_diag_until.get_untracked().is_some() {
+                    tick.update(|n| *n += 1);
+                }
+            });
+        });
+    }
+
+    let remaining_minutes = move || -> Option<u64> {
+        let _ = tick.get();
+        let deadline = s.content_diag_until.get()?;
+        let left = deadline.checked_duration_since(Instant::now())?;
+        Some((left.as_secs() + 59) / 60)
+    };
+
+    view()
+        .gap(px(22.))
+        .child(
+            view()
+                .child(group("诊断日志").pt(px(4.)).pb(px(6.)))
+                .child(toggle(
+                    "详细元数据日志",
+                    move || s.prefs.with(|p| p.diagnostics_verbose),
+                    move || {
+                        s.prefs
+                            .update(|p| p.diagnostics_verbose = !p.diagnostics_verbose)
+                    },
+                ))
+                .child(
+                    view()
+                        .child(
+                            row(
+                                "临时正文日志",
+                                switch(
+                                    "临时正文日志",
+                                    move || remaining_minutes().is_some(),
+                                    move || {
+                                        if s.content_diag_until.get_untracked().is_some() {
+                                            s.content_diag_until.set(None);
+                                        } else {
+                                            s.modal.set(Some(CONTENT_DIAG_DIALOG));
+                                        }
+                                    },
+                                ),
+                            )
+                            .tooltip(line(
+                                "默认关闭；开启后记录输入文本，30 分钟后自动关闭，重启不会恢复。",
+                                12.,
+                                t.fg,
+                            )),
+                        )
+                        .child(dynamic(move || {
+                            if let Some(mins) = remaining_minutes() {
+                                line(
+                                    format!("包含输入文本，将在 {mins} 分钟内自动关闭。"),
+                                    12.,
+                                    0xd97706,
+                                )
+                                .into_element()
+                            } else {
+                                view().into_element()
+                            }
+                        })),
+                )
+                .child(row(
+                    "日志目录",
+                    secondary("打开日志目录", move || {
+                        if s.preview {
+                            return;
+                        }
+                        let Some(root) = effective_data_dir() else {
+                            s.message.set("无法定位测试版日志目录".into());
+                            return;
+                        };
+                        let dir = root.join(LOGS_DIR);
+                        if let Err(e) = std::fs::create_dir_all(&dir) {
+                            s.message.set(format!("无法创建日志目录：{e}"));
+                            return;
+                        }
+                        spawn(async move {
+                            if let Err(e) = nsh_core::element::open_path(dir).await {
+                                s.message.set(format!("无法打开日志目录：{e}"));
+                            }
+                        });
+                    }),
+                ))
+                .child(row(
+                    "清空日志",
+                    danger_button("清空诊断日志", move || {
+                        s.modal.set(Some(CLEAR_LOGS_DIALOG));
+                    }),
+                ))
+                .child(
+                    view()
+                        .child(
+                            row(
+                                "导出诊断包",
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(10.))
+                                    .child(
+                                        view()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(4.))
+                                            .child(checkbox(
+                                                "包含正文日志",
+                                                move || include_content.get(),
+                                                move || include_content.update(|v| *v = !*v),
+                                            ))
+                                            .child(line("包含正文日志", 12.5, t.fg)),
+                                    )
+                                    .child(secondary("导出诊断包", move || {
+                                        if s.preview {
+                                            return;
+                                        }
+                                        let with_content = include_content.get_untracked();
+                                        let meta = serde_json::json!({
+                                            "app": "sayit-nsh",
+                                            "version": app_version(),
+                                            "os": std::env::consts::OS,
+                                            "arch": std::env::consts::ARCH,
+                                            "verboseLogging": s.prefs.with_untracked(|p| p.diagnostics_verbose),
+                                            "includeContentLogs": with_content,
+                                            "proLayout": s.prefs.with_untracked(|p| p.pro),
+                                            "executionMode": format!("{:?}", s.prefs.with_untracked(|p| p.execution)),
+                                        });
+                                        let meta_bytes =
+                                            serde_json::to_vec_pretty(&meta).unwrap_or_default();
+                                        spawn(async move {
+                                            let dialog = SaveDialog::new()
+                                                .file_name("say-it-diagnostics.zip")
+                                                .filter(FileFilter::new("ZIP 压缩包", ["zip"]));
+                                            let Ok(Some(dest)) = pick_save_path(dialog).await else {
+                                                return;
+                                            };
+                                            let root = effective_data_dir();
+                                            let res = nsh_core::element::blocking(move || {
+                                                let bytes = build_diagnostic_bundle(
+                                                    root.as_deref(),
+                                                    &meta_bytes,
+                                                    with_content,
+                                                )?;
+                                                let mut f = std::fs::File::create(&dest)
+                                                    .map_err(|e| format!("写入诊断包失败：{e}"))?;
+                                                f.write_all(&bytes)
+                                                    .map_err(|e| format!("写入诊断包失败：{e}"))
+                                            })
+                                            .await
+                                            .map_err(|e| e.to_string())
+                                            .and_then(|r| r);
+                                            match res {
+                                                Ok(()) => s.message.set(
+                                                    if with_content {
+                                                        "诊断包已导出，其中包含输入文本"
+                                                    } else {
+                                                        "诊断包已导出"
+                                                    }
+                                                    .into(),
+                                                ),
+                                                Err(e) => s.message.set(e),
+                                            }
+                                        });
+                                    })),
+                            )
+                            .tooltip(line(
+                                "默认仅包含版本、平台、不含隐私的设置和运行日志，不包含历史记录、密钥、音频或截图。",
+                                12.,
+                                t.fg,
+                            )),
+                        )
+                        .child(when(
+                            move || include_content.get(),
+                            move || line("风险：导出包包含输入文本", 12., RED),
+                        )),
+                ),
+        )
+        .child(when(
+            move || s.developer.get(),
+            move || {
+                view()
+                    .child(group("语音输入调试").pt(px(0.)).pb(px(6.)))
+                    .child(
+                        row(
+                            "当前软件上下文",
+                            secondary("打开调试窗口", move || {
+                                if s.try_go(Page::Developer) {
+                                    s.tab.set(2);
+                                }
+                            }),
+                        )
+                        .tooltip(line(
+                            "前往开发者运行记录检查软件上下文与听写诊断信息。",
+                            12.,
+                            t.fg,
+                        )),
+                    )
+                    .child(dynamic(move || {
+                        let busy = s.busy.get();
+                        let recording = busy == Some((Page::Dictation, Activity::Mic));
+                        let st = s.status.get();
+                        let status_line = if st.trim().is_empty() {
+                            "语音输入未激活".to_owned()
+                        } else {
+                            st
+                        };
+                        view()
+                            .child(row(
+                                "手动语音输入",
+                                if recording {
+                                    stop_button("停止并输入", 28., move || s.stop())
+                                } else {
+                                    button("手动开始", true, move || {
+                                        s.start(Page::Dictation, engine::Source::Live)
+                                    })
+                                    .disabled(busy.is_some())
+                                },
+                            ))
+                            .child(line(status_line, 12., t.subtle))
+                    }))
+                    .child(
+                        view()
+                            .mt(px(10.))
+                            .gap(px(8.))
+                            .child(
+                                editor(
+                                    "最近识别",
+                                    "最近一次识别的完整文本会显示在这里",
+                                    80.,
+                                    move || doc.text.get(),
+                                    |_| {},
+                                )
+                                .readonly(true),
+                            )
+                            .child(
+                                view().flex_row().child(secondary("清空日志", move || {
+                                    s.diag_log.set(Vec::new());
+                                })),
+                            )
+                            .child(
+                                view()
+                                    .min_h(px(30.))
+                                    .rounded(px(6.))
+                                    .border_1()
+                                    .border_color(rgb(t.line))
+                                    .bg(rgb(t.surface))
+                                    .px(px(10.))
+                                    .py(px(6.))
+                                    .child(dynamic(move || {
+                                        let lines = s.diag_log.get();
+                                        if lines.is_empty() {
+                                            view().into_element()
+                                        } else {
+                                            text(lines.join("\n"))
+                                                .font_family("Consolas, monospace")
+                                                .text_size(px(11.5))
+                                                .text_color(rgb(t.muted))
+                                                .into_element()
+                                        }
+                                    })),
+                            ),
+                    )
+            },
+        ))
+        .child(
+            view()
+                .child(group("重置数据").pt(px(0.)).pb(px(6.)))
+                .child(row(
+                    "重置全部数据",
+                    danger_button("重置测试版数据", move || {
+                        s.modal.set(Some(RESET_DATA_DIALOG));
+                    }),
+                ))
+                .child(
+                    text("清空测试版设置、历史记录、已安装插件和本地模型等全部本地数据，恢复到刚安装时的状态；已保存的 API 密钥/凭据与正式版数据不受影响。不可撤销，请谨慎操作。")
+                        .font_family(FONT)
+                        .text_size(px(12.))
+                        .line_height(nsh_core::LineHeight::Multiple(1.5))
+                        .text_color(rgb(t.subtle)),
+                ),
+        )
+}
+
+pub fn content_diag_dialog(s: Studio) -> View {
+    let t = theme();
+    let close = move || s.modal.set(None);
+    view()
+        .gap(px(16.))
+        .child(
+            text("临时正文日志会记录输入文本，可能包含隐私内容。确定开启 30 分钟吗？")
+                .font_family(FONT)
+                .text_size(px(14.))
+                .line_height(nsh_core::LineHeight::Multiple(1.6))
+                .text_color(rgb(t.muted)),
+        )
+        .child(
+            view()
+                .flex_row()
+                .justify_end()
+                .gap(px(8.))
+                .child(secondary("取消", close))
+                .child(button("开启 30 分钟", true, move || {
+                    s.content_diag_until
+                        .set(Some(Instant::now() + CONTENT_DIAG_DURATION));
+                    close();
+                })),
+        )
+}
+
+pub fn clear_logs_dialog(s: Studio) -> View {
+    let t = theme();
+    let close = move || s.modal.set(None);
+    view()
+        .gap(px(16.))
+        .child(
+            text("将清空测试版全部诊断日志，包括正文日志。此操作不可撤销。")
+                .font_family(FONT)
+                .text_size(px(14.))
+                .line_height(nsh_core::LineHeight::Multiple(1.6))
+                .text_color(rgb(t.muted)),
+        )
+        .child(
+            view()
+                .flex_row()
+                .justify_end()
+                .gap(px(8.))
+                .child(secondary("取消", close))
+                .child(
+                    action("清空日志", move || {
+                        close();
+                        if s.preview {
+                            return;
+                        }
+                        if let Some(root) = effective_data_dir() {
+                            match clear_diagnostic_logs(&root) {
+                                Ok(_) => {
+                                    s.content_diag_until.set(None);
+                                    s.diag_log.set(Vec::new());
+                                    s.message.set("诊断日志已清空".into());
+                                }
+                                Err(err) => s.message.set(err),
+                            }
+                        }
+                    })
+                    .h(px(30.))
+                    .px(px(14.))
+                    .rounded(px(6.))
+                    .bg(rgb(RED))
+                    .child(line("清空日志", 13., 0xffffff)),
+                ),
+        )
+}
+
+pub fn reset_data_dialog(s: Studio) -> View {
+    let t = theme();
+    let err_msg = signal(String::new());
+    let close = move || {
+        if !s.resetting.get_untracked() {
+            s.modal.set(None);
+        }
+    };
+    view()
+        .gap(px(16.))
+        .child(
+            text("将清空测试版设置、历史记录、已安装插件和本地模型等全部本地数据，恢复到刚安装时的状态；已保存的 API 密钥/凭据与正式版数据不受影响。此操作不可撤销。")
+                .font_family(FONT)
+                .text_size(px(14.))
+                .line_height(nsh_core::LineHeight::Multiple(1.6))
+                .text_color(rgb(t.muted)),
+        )
+        .child(when(
+            move || !err_msg.with(String::is_empty),
+            move || {
+                text(move || err_msg.get())
+                    .font_family(FONT)
+                    .text_size(px(13.))
+                    .text_color(rgb(RED))
+            },
+        ))
+        .child(
+            view()
+                .flex_row()
+                .justify_end()
+                .gap(px(8.))
+                .child(
+                    secondary("确认重置", move || {
+                        if s.resetting.get_untracked() {
+                            return;
+                        }
+                        if s.preview {
+                            close();
+                            return;
+                        }
+                        if s.busy.get_untracked().is_some()
+                            || s.downloads.progress.get_untracked().is_some()
+                        {
+                            err_msg.set("请先结束当前录音、转写或模型下载任务后再重置".into());
+                            return;
+                        }
+                        let (Some(default_root), Some(active_root)) =
+                            (nsh_core::element::data_dir(), effective_data_dir())
+                        else {
+                            err_msg.set("无法定位测试版数据目录".into());
+                            return;
+                        };
+                        s.resetting.set(true);
+                        err_msg.set(String::new());
+                        spawn(async move {
+                            let res = nsh_core::element::blocking(move || {
+                                reset_isolated_test_data(&default_root, &active_root)
+                            })
+                            .await
+                            .map_err(|e| e.to_string())
+                            .and_then(|r| r);
+                            match res {
+                                Ok(()) => {
+                                    let _ = nsh_core::storage::Storage::remove_item("preferences");
+                                    s.history.reset_all();
+                                    let fresh = crate::settings::fresh_install_preferences(true);
+                                    let models = engine::Models::detect(&fresh);
+                                    s.prefs.set(fresh);
+                                    s.available.set(models);
+                                    s.developer.set(false);
+                                    s.diag_log.set(Vec::new());
+                                    s.content_diag_until.set(None);
+                                    s.update_check.set(UpdateSnapshot::default());
+                                    s.resetting.set(false);
+                                    s.modal.set(None);
+                                    s.message.set(
+                                        "测试版本地数据已重置；若曾更改数据目录，重启测试版后完全生效"
+                                            .into(),
+                                    );
+                                }
+                                Err(err) => {
+                                    s.resetting.set(false);
+                                    err_msg.set(format!("重置失败：{err}"));
+                                }
+                            }
+                        });
+                    })
+                    .hover(|v| v.border_color(rgb(RED)))
+                    .disabled(move || s.resetting.get()),
+                )
+                .child(button("取消", true, close).disabled(move || s.resetting.get())),
+        )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("sayit-nsh-{tag}-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn read_u16(b: &[u8], off: usize) -> u16 {
+        u16::from_le_bytes([b[off], b[off + 1]])
+    }
+    fn read_u32(b: &[u8], off: usize) -> u32 {
+        u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
+    }
+
+    fn parse_zip_entries(zip: &[u8]) -> Vec<(String, Vec<u8>)> {
+        assert!(zip.len() >= 22);
+        let eocd = zip.len() - 22;
+        assert_eq!(read_u32(zip, eocd), 0x0605_4b50);
+        let count = read_u16(zip, eocd + 10) as usize;
+        let cd_size = read_u32(zip, eocd + 12) as usize;
+        let cd_off = read_u32(zip, eocd + 16) as usize;
+        assert_eq!(cd_off + cd_size, eocd);
+
+        let mut pos = cd_off;
+        let mut entries = Vec::with_capacity(count);
+        for _ in 0..count {
+            assert_eq!(read_u32(zip, pos), 0x0201_4b50);
+            assert_eq!(read_u16(zip, pos + 14), 0x0021); // valid DOS date 1980-01-01
+            let crc = read_u32(zip, pos + 16);
+            let comp = read_u32(zip, pos + 20) as usize;
+            let uncomp = read_u32(zip, pos + 24) as usize;
+            assert_eq!(comp, uncomp);
+            let nlen = read_u16(zip, pos + 28) as usize;
+            let local_off = read_u32(zip, pos + 42) as usize;
+            let name = String::from_utf8(zip[pos + 46..pos + 46 + nlen].to_vec()).unwrap();
+            pos += 46 + nlen;
+
+            assert_eq!(read_u32(zip, local_off), 0x0403_4b50);
+            let lnlen = read_u16(zip, local_off + 26) as usize;
+            assert_eq!(lnlen, nlen);
+            let data_start = local_off + 30 + lnlen;
+            let payload = zip[data_start..data_start + comp].to_vec();
+            assert_eq!(crc32_ieee(&payload), crc);
+            entries.push((name, payload));
+        }
+        assert_eq!(pos, eocd);
+        entries
+    }
+
+    #[test]
+    fn zip_diagnostic_bundle_is_valid_pkzip_filters_content_logs_and_never_includes_credentials() {
+        let root = temp_dir("diagzip");
+        std::fs::create_dir_all(root.join("logs")).unwrap();
+        std::fs::create_dir_all(root.join("credentials")).unwrap();
+        std::fs::write(root.join("logs/runtime.log"), b"ok-line").unwrap();
+        std::fs::write(root.join("logs/content-2026.log"), b"secret-a").unwrap();
+        std::fs::write(root.join("logs/Say-It-Content-2026.log"), b"secret-b").unwrap();
+        std::fs::write(root.join("credentials/vault.enc"), b"master-secret").unwrap();
+
+        let no_content = build_diagnostic_bundle(Some(&root), br#"{"ok":true}"#, false).unwrap();
+        let parsed_nc = parse_zip_entries(&no_content);
+        let names_nc: Vec<_> = parsed_nc.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names_nc, vec!["meta.json", "logs/runtime.log"]);
+        assert_eq!(parsed_nc[1].1, b"ok-line");
+
+        let with_content = build_diagnostic_bundle(Some(&root), br#"{"ok":true}"#, true).unwrap();
+        let parsed_wc = parse_zip_entries(&with_content);
+        assert_eq!(parsed_wc.len(), 4);
+        assert!(parsed_wc.iter().any(|(n, d)| n == "logs/content-2026.log" && d == b"secret-a"));
+        assert!(parsed_wc
+            .iter()
+            .any(|(n, d)| n == "logs/Say-It-Content-2026.log" && d == b"secret-b"));
+        assert!(!parsed_wc.iter().any(|(n, _)| n.contains("credentials")));
+
+        assert_eq!(clear_diagnostic_logs(&root).unwrap(), 3);
+        assert!(root.join("credentials/vault.enc").is_file());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn isolated_migration_and_reset_reject_prod_nonempty_nested_and_unlock_after_restart() {
+        let default_root = temp_dir("dataroot-src");
+        let target_parent = temp_dir("dataroot-dst");
+        let prod_dir = temp_dir("dataroot-prod").join("SayItData");
+        std::fs::create_dir_all(&prod_dir).unwrap();
+        std::fs::create_dir_all(default_root.join("credentials")).unwrap();
+        std::fs::create_dir_all(default_root.join("logs")).unwrap();
+        std::fs::create_dir_all(default_root.join("model-packs")).unwrap();
+        std::fs::create_dir_all(default_root.join("connectors")).unwrap();
+        std::fs::write(default_root.join("credentials/vault.enc"), b"keep-me").unwrap();
+        std::fs::write(default_root.join("mcp-config.json"), b"{\"enabled\":true}").unwrap();
+        std::fs::write(default_root.join("logs/app.log"), b"hello").unwrap();
+        std::fs::write(default_root.join("model-packs/m.bin"), b"weights").unwrap();
+        std::fs::write(default_root.join("connectors/p.json"), b"{}").unwrap();
+
+        // 禁止迁移到正式版目录或自身子目录。
+        assert!(resolve_target_root(&prod_dir, &default_root, &default_root).is_err());
+        let nested = default_root.join("sub");
+        std::fs::create_dir_all(&nested).unwrap();
+        assert!(resolve_target_root(&nested, &default_root, &default_root).is_err());
+
+        // 禁止迁移到非空的 SayItBetaData 目录。
+        let nonempty_parent = temp_dir("dataroot-nonempty");
+        let nonempty_sub = nonempty_parent.join(CUSTOM_ROOT_SUBDIR);
+        std::fs::create_dir_all(&nonempty_sub).unwrap();
+        std::fs::write(nonempty_sub.join("other.txt"), b"existing").unwrap();
+        assert!(resolve_target_root(&nonempty_parent, &default_root, &default_root).is_err());
+
+        // 正常迁移创建独立的 SayItBetaData 子目录，且 credentials 留在默认私有目录。
+        let mut last_progress = (0, 0);
+        let st = migrate_test_data_root(&default_root, &default_root, &target_parent, |c, t| {
+            last_progress = (c, t);
+        })
+        .unwrap();
+        assert!(st.is_custom);
+        assert!(st.restart_required);
+        assert_eq!(last_progress, (3, 3));
+        let expected_dst = canonical_or_lexical(&target_parent).join(CUSTOM_ROOT_SUBDIR);
+        assert!(expected_dst.join("mcp-config.json").is_file());
+        assert!(expected_dst.join("logs/app.log").is_file());
+        assert!(expected_dst.join("model-packs/m.bin").is_file());
+        assert!(!expected_dst.join("credentials").exists());
+        assert!(default_root.join("credentials/vault.enc").is_file());
+
+        // 模拟重启后 active_root == configured_root，应自动解除锁定并允许恢复默认位置。
+        let restarted = load_data_root_status(&default_root, &expected_dst);
+        assert!(restarted.is_custom);
+        assert!(!restarted.restart_required);
+
+        // 重置清理默认与自定义两处目录的白名单数据（含 model-packs 和 connectors），绝不触碰 credentials。
+        reset_isolated_test_data(&default_root, &expected_dst).unwrap();
+        assert!(!expected_dst.join("model-packs").exists());
+        assert!(!default_root.join("mcp-config.json").exists());
+        assert!(!default_root.join("connectors").exists());
+        assert!(!default_root.join(POINTER_FILE).exists());
+        assert!(default_root.join("credentials/vault.enc").is_file());
+
+        let _ = std::fs::remove_dir_all(&default_root);
+        let _ = std::fs::remove_dir_all(&target_parent);
+        let _ = std::fs::remove_dir_all(&nonempty_parent);
+        let _ = std::fs::remove_dir_all(prod_dir.parent().unwrap());
+    }
+
+    #[test]
+    fn semver_and_parse_latest_release_never_suggest_downgrade() {
+        assert!(is_newer_semver("2.2.6", "2.2.5"));
+        assert!(is_newer_semver("2.3.0-beta.1", "2.2.5"));
+        assert!(is_newer_semver("2.3.0", "2.3.0-beta.1"));
+        assert!(is_newer_semver("2.3.0-beta.10", "2.3.0-beta.2"));
+        assert!(!is_newer_semver("2.2.6", "2.3.0-beta.1"));
+        assert!(!is_newer_semver("2.2.5", "2.2.5"));
+
+        let releases = vec![
+            serde_json::json!({
+                "tag_name": "v2.4.0-draft",
+                "draft": true,
+                "prerelease": false,
+                "body": "draft"
+            }),
+            serde_json::json!({
+                "tag_name": "v2.3.0-beta.1",
+                "draft": false,
+                "prerelease": true,
+                "published_at": "2026-12-01T10:00:00Z",
+                "html_url": "https://github.com/henjicc/say-it/releases/tag/v2.3.0-beta.1",
+                "body": "beta notes"
+            }),
+            serde_json::json!({
+                "tag_name": "v2.2.6",
+                "draft": false,
+                "prerelease": false,
+                "published_at": "2026-11-20T10:00:00Z",
+                "html_url": "https://github.com/henjicc/say-it/releases/tag/v2.2.6",
+                "body": "stable notes"
+            }),
+        ];
+        let stable = parse_latest_release(&releases, "stable", "2.2.5").unwrap();
+        assert_eq!(stable.version, "2.2.6");
+        assert!(!stable.prerelease);
+        let beta = parse_latest_release(&releases, "beta", "2.2.5").unwrap();
+        assert_eq!(beta.version, "2.3.0-beta.1");
+        assert!(beta.prerelease);
+        // beta 用户切回 stable 通道时，不会误提示降级到 2.2.6。
+        assert!(parse_latest_release(&releases, "stable", "2.3.0-beta.1").is_none());
+        assert!(parse_latest_release(&releases, "stable", "2.2.6").is_none());
+    }
+}

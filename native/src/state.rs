@@ -3,7 +3,7 @@ use crate::engine::{Event as Update, Job, Source, Task};
 use nsh_core::prelude::*;
 use std::sync::{Arc, atomic::Ordering};
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Activity {
     Preparing,
     Mic,
@@ -388,6 +388,10 @@ pub struct Studio {
     pub pending_remove_provider: Signal<Option<String>>,
     pub llm_picker_provider: Signal<Option<String>>,
     pub acp_probing: Signal<std::collections::BTreeSet<String>>,
+    pub content_diag_until: Signal<Option<std::time::Instant>>,
+    pub diag_log: Signal<Vec<String>>,
+    pub update_check: Signal<crate::settings_ext::UpdateSnapshot>,
+    pub resetting: Signal<bool>,
     source_file: Stored<Option<std::path::PathBuf>>,
     waveform: Stored<Vec<f32>>,
     pub developer: Signal<bool>,
@@ -640,6 +644,10 @@ impl Studio {
             pending_remove_provider: signal(None),
             llm_picker_provider: signal(None),
             acp_probing: signal(std::collections::BTreeSet::new()),
+            content_diag_until: signal(None),
+            diag_log: signal(Vec::new()),
+            update_check: signal(crate::settings_ext::UpdateSnapshot::default()),
+            resetting: signal(false),
             source_file: stored(None),
             waveform: stored(Vec::new()),
             developer: signal(false),
@@ -909,7 +917,7 @@ impl Studio {
         }
     }
     pub fn meetings_dir(self) -> Option<std::path::PathBuf> {
-        let dir = nsh_core::element::data_dir().map(|root| root.join("meetings"));
+        let dir = crate::settings_ext::effective_data_dir().map(|root| root.join("meetings"));
         if dir.is_none() {
             self.message.set("找不到测试版数据目录".into())
         }
@@ -1073,6 +1081,12 @@ impl Studio {
             self.tools.begin(page, matches!(source, Source::Live));
         }
         self.busy.set(Some((page, activity)));
+        crate::settings_ext::record_diag(
+            self,
+            "task",
+            &format!("start page={} activity={activity:?}", page.name()),
+            None,
+        );
         self.message.set(String::new());
         self.partial.set(String::new());
         self.status.set("准备中".into());
@@ -1663,6 +1677,16 @@ impl Studio {
                 }
                 match result {
                     Ok(text) => {
+                        crate::settings_ext::record_diag(
+                            self,
+                            "task",
+                            &format!(
+                                "complete page={} chars={}",
+                                page.name(),
+                                text.chars().count()
+                            ),
+                            Some(&text),
+                        );
                         if page == Page::Transcript && activity == Activity::Processing {
                             doc.recording.update(|r| r.summary = text.clone());
                         } else if page == Page::Assistant {
@@ -1684,15 +1708,20 @@ impl Studio {
                         }
                     }
                     Err(e) => {
-                        self.remember(
+                        let status_kind =
                             if self.cancel.get().load(Ordering::Acquire) || e.starts_with("已取消")
                             {
                                 "已取消"
                             } else {
                                 "失败"
-                            },
-                            String::new(),
+                            };
+                        crate::settings_ext::record_diag(
+                            self,
+                            "task",
+                            &format!("end page={} status={status_kind} err={e}", page.name()),
+                            None,
                         );
+                        self.remember(status_kind, String::new());
                         self.message.set(e)
                     }
                 }

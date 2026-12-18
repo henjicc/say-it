@@ -94,6 +94,7 @@ pub enum Picker {
     ImePageSize,
     #[cfg(windows)]
     ImeRanking,
+    UiLocale,
     Font,
     Anchor,
     HistoryType,
@@ -204,6 +205,7 @@ impl Picker {
             Self::ImePageSize => "每页候选词数量",
             #[cfg(windows)]
             Self::ImeRanking => "候选排序",
+            Self::UiLocale => "界面语言",
             Self::Template(_) => "当前模板",
             Self::Reasoning => "深度思考",
             Self::Font => "字体",
@@ -301,6 +303,9 @@ impl Picker {
             Self::ImeRanking => s
                 .prefs
                 .with(|p| crate::ime_panel::ranking_label(&p.ime).into()),
+            Self::UiLocale => s
+                .prefs
+                .with(|p| crate::settings_ext::locale_label(&p.ui_locale).into()),
             Self::Reasoning => s.prefs.with(|p| p.assistant.reasoning.label().into()),
             Self::Template(tab) => s.prefs.with(|p| {
                 let c = &p.assistant.templates[tab];
@@ -442,6 +447,10 @@ impl Picker {
                 .collect()),
             #[cfg(windows)]
             Self::ImeRanking => Ok(crate::ime_panel::RANKING_MODES
+                .iter()
+                .map(|(_, l)| (*l).to_owned())
+                .collect()),
+            Self::UiLocale => Ok(crate::settings_ext::UI_LOCALES
                 .iter()
                 .map(|(_, l)| (*l).to_owned())
                 .collect()),
@@ -589,6 +598,16 @@ impl Picker {
             Self::ImeRanking => {
                 let mode = crate::ime_panel::RANKING_MODES[index].0;
                 s.prefs.update(|p| p.ime.ranking_mode = mode.into());
+            }
+            Self::UiLocale => {
+                let code = crate::settings_ext::UI_LOCALES[index].0;
+                s.prefs.update(|p| p.ui_locale = code.into());
+                if matches!(code, "zh-Hant" | "en") {
+                    s.message.set(
+                        "已保存界面语言偏好；原生测试版当前文案以简体中文为主，完整多语言资源将随后续版本同步"
+                            .into(),
+                    );
+                }
             }
             Self::Reasoning => s
                 .prefs

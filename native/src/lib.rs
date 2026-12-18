@@ -93,6 +93,8 @@ mod search;
 #[cfg(any(windows, target_os = "macos"))]
 mod services;
 mod settings;
+#[cfg(any(windows, target_os = "macos"))]
+mod settings_ext;
 pub mod snippets;
 #[cfg(any(windows, target_os = "macos"))]
 mod snippet_panel;
@@ -219,6 +221,7 @@ fn desktop_app() -> AnyElement {
     #[cfg(windows)]
     cleanup(system_mute::restore_system_mute_if_active);
     cues::configure(s);
+    settings_ext::watch_updates(s);
     let microphone = computed(move || s.prefs.with(|p| (p.mic.clone(), p.mic_hold)));
     effect(move || {
         let (name, hold) = microphone.get();
@@ -395,8 +398,21 @@ fn desktop_app() -> AnyElement {
 
 #[cfg(any(windows, target_os = "macos"))]
 fn orb_button(s: Studio, side: f32, active: bool, start: impl Fn() + 'static) -> View {
-    let control = Control::new(s.prefs.with(|p| p.colors.accent));
+    let (accent_color, orb) = s.prefs.with(|p| (p.colors.accent, p.orb.clone()));
+    let control = Control::new(accent_color);
     let face = if active { RED } else { control.bg };
+    let border_alpha = if orb.glass_enabled && orb.glass_border > 0 {
+        ((orb.glass_border as f32 / 30.0) * 180.0).round() as u32
+    } else {
+        0
+    };
+    let glass_alpha = if orb.glass_enabled && !active {
+        let base_a = (orb.opacity as f32 / 100.0).clamp(0.4, 1.0);
+        let tint_factor = 0.55 + (orb.glass_tint as f32 / 40.0) * 0.45;
+        (base_a * tint_factor).clamp(0.35, 1.0)
+    } else {
+        orb.opacity as f32 / 100.
+    };
     action("开始或结束听写", start)
         .window_drag(true)
         .focusable(false)
@@ -405,8 +421,12 @@ fn orb_button(s: Studio, side: f32, active: bool, start: impl Fn() + 'static) ->
         .h(px(side))
         .rounded_full()
         .bg(rgb(face))
+        .when(border_alpha > 0, |v| {
+            v.border_1()
+                .border_color(rgba((0xffffff << 8) | border_alpha))
+        })
         .hover(move |v| v.bg(rgb(face)))
-        .opacity(s.prefs.with(|p| p.orb.opacity) as f32 / 100.)
+        .opacity(glass_alpha)
         .child(icon(
             Page::Dictation,
             if active { 0xffffff } else { control.fg },

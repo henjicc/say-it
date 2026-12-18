@@ -233,6 +233,11 @@ impl History {
         });
         self.commit(items, write, message);
     }
+    pub fn reset_all(self) {
+        let _ = Storage::remove_item(KEY);
+        self.profile.draft.set(String::new());
+        self.items.set(Vec::new());
+    }
 }
 
 fn deletion(s: Studio, id: Option<Uuid>) -> View {

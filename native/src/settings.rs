@@ -39,6 +39,7 @@ fn decode(value: &str) -> serde_json::Result<Preferences> {
         prefs.upgrade_hotwords(has_hotwords);
         prefs.normalize_transcription();
         prefs.ime.normalize();
+        prefs.normalize_settings_ext();
         prefs.snippets = crate::snippets::normalize_snippets(std::mem::take(&mut prefs.snippets));
         crate::rules::upgrade(&mut prefs);
         prefs.sync_provider_services();
@@ -51,6 +52,7 @@ fn decode(value: &str) -> serde_json::Result<Preferences> {
         prefs.upgrade_hotwords(has_hotwords);
         prefs.normalize_transcription();
         prefs.ime.normalize();
+        prefs.normalize_settings_ext();
         prefs.snippets = crate::snippets::normalize_snippets(std::mem::take(&mut prefs.snippets));
         Ok(prefs)
     }
@@ -239,33 +241,49 @@ fn ime_settings_decode_defaults_normalize_and_roundtrip() {
     assert_eq!(roundtrip.ime, partial.ime);
 }
 
-pub fn preferences(persist: bool, message: Signal<String>) -> (Signal<Preferences>, bool) {
-    let loaded = if persist {
-        Storage::get_item("preferences")
-    } else {
-        None
-    }
-    .map(|value| decode(&value))
-    .transpose();
-    let mut prefs = loaded
-        .as_ref()
-        .ok()
-        .and_then(|v| v.clone())
-        .unwrap_or(Preferences {
-            #[cfg(any(windows, target_os = "macos"))]
-            needs_setup: persist && loaded.is_ok(),
-            #[cfg(any(windows, target_os = "macos"))]
-            rule_table:crate::rules::CATALOG.defaults.clone(),
-            // 已保存偏好缺少此字段时沿用每次处理，首次设置采用桌面端的长度门槛。
-            polish_min_chars: Preferences::DEFAULT_POLISH_MIN,
-            app_levels: Some([0, 1]),
-            digits: true,
-            paste: cfg!(windows),
-            history: true,
-            snippets_enabled: true,
-            snippets_homophone_match: true,
-            ..Default::default()
-        });
+#[cfg(test)]
+#[test]
+fn settings_ext_defaults_clamp_and_roundtrip() {
+    let empty = decode("{}").unwrap();
+    assert_eq!(empty.ui_locale, "system");
+    assert!(!empty.orb.glass_enabled);
+    assert_eq!(empty.orb.glass_tint, 8);
+    assert_eq!(empty.orb.glass_border, 0);
+    assert!(empty.silence.dictation_enabled);
+    assert_eq!(empty.silence.dictation_ms, 5000);
+    assert!((empty.silence.dictation_threshold - 0.0001).abs() < 1e-6);
+    assert!(empty.silence.subtitle_enabled);
+    assert_eq!(empty.updater.channel, "stable");
+    assert!(empty.updater.auto_check);
+    assert!(!empty.diagnostics_verbose);
+
+    let clamped = decode(
+        r#"{"ui_locale":"fr","orb":{"size":5,"opacity":200,"glass_enabled":true,"glass_tint":99,"glass_border":-5},"silence":{"dictation_enabled":false,"dictation_ms":999999,"dictation_threshold":5.0,"subtitle_ms":10,"subtitle_threshold":-1.0},"updater":{"channel":"nightly","auto_check":false},"diagnostics_verbose":true}"#,
+    )
+    .unwrap();
+    assert_eq!(clamped.ui_locale, "system");
+    assert_eq!(clamped.orb.size, 25);
+    assert_eq!(clamped.orb.opacity, 100);
+    assert!(clamped.orb.glass_enabled);
+    assert_eq!(clamped.orb.glass_tint, 40);
+    assert_eq!(clamped.orb.glass_border, 0);
+    assert!(!clamped.silence.dictation_enabled);
+    assert_eq!(clamped.silence.dictation_ms, 30_000);
+    assert!((clamped.silence.dictation_threshold - 0.1).abs() < 1e-6);
+    assert_eq!(clamped.silence.subtitle_ms, 1000);
+    assert!((clamped.silence.subtitle_threshold - 0.0001).abs() < 1e-6);
+    assert_eq!(clamped.updater.channel, "stable");
+    assert!(!clamped.updater.auto_check);
+    assert!(clamped.diagnostics_verbose);
+
+    let roundtrip = decode(&serde_json::to_string(&clamped).unwrap()).unwrap();
+    assert_eq!(roundtrip.orb, clamped.orb);
+    assert_eq!(roundtrip.silence, clamped.silence);
+    assert_eq!(roundtrip.updater, clamped.updater);
+    assert_eq!(roundtrip.diagnostics_verbose, true);
+}
+
+fn normalize_preferences(prefs: &mut Preferences) {
     #[cfg(any(windows, target_os = "macos"))]
     crate::cues::normalize(&mut prefs.cues);
     #[cfg(any(windows, target_os = "macos"))]
@@ -279,8 +297,8 @@ pub fn preferences(persist: bool, message: Signal<String>) -> (Signal<Preference
     prefs.theme = prefs.theme.min(2);
     prefs.level = prefs.level.min(2);
     prefs.polish_min_chars = prefs.polish_min_chars.min(Preferences::MAX_POLISH_MIN);
-    prefs.orb.size = prefs.orb.size.clamp(25, 80);
-    prefs.orb.opacity = prefs.orb.opacity.clamp(40, 100);
+    prefs.ime.normalize();
+    prefs.normalize_settings_ext();
     if let Some(old) = prefs.legacy_size.take() {
         prefs.style.size = [26, 34, 42][old.min(2)]
     }
@@ -302,6 +320,42 @@ pub fn preferences(persist: bool, message: Signal<String>) -> (Signal<Preference
     style.motion_curve = style.motion_curve.min(3);
     style.fade_curve = style.fade_curve.min(3);
     prefs.summary_style = prefs.summary_style.min(2);
+}
+
+pub(crate) fn fresh_install_preferences(needs_setup: bool) -> Preferences {
+    let mut prefs = Preferences {
+        #[cfg(any(windows, target_os = "macos"))]
+        needs_setup,
+        #[cfg(any(windows, target_os = "macos"))]
+        rule_table: crate::rules::CATALOG.defaults.clone(),
+        // 已保存偏好缺少此字段时沿用每次处理，首次设置采用桌面端的长度门槛。
+        polish_min_chars: Preferences::DEFAULT_POLISH_MIN,
+        app_levels: Some([0, 1]),
+        digits: true,
+        paste: cfg!(windows),
+        history: true,
+        snippets_enabled: true,
+        snippets_homophone_match: true,
+        ..Default::default()
+    };
+    normalize_preferences(&mut prefs);
+    prefs
+}
+
+pub fn preferences(persist: bool, message: Signal<String>) -> (Signal<Preferences>, bool) {
+    let loaded = if persist {
+        Storage::get_item("preferences")
+    } else {
+        None
+    }
+    .map(|value| decode(&value))
+    .transpose();
+    let mut prefs = loaded
+        .as_ref()
+        .ok()
+        .and_then(|v| v.clone())
+        .unwrap_or_else(|| fresh_install_preferences(persist && loaded.is_ok()));
+    normalize_preferences(&mut prefs);
     let signal = signal(prefs);
     let writable = persist && loaded.is_ok();
     if let Err(error) = loaded {

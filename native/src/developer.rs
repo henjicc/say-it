@@ -6,7 +6,7 @@ use std::sync::{
 };
 use std::time::Instant;
 fn directory() -> Option<std::path::PathBuf> {
-    nsh_core::element::data_dir().map(|d| d.join("dev-traces"))
+    crate::settings_ext::effective_data_dir().map(|d| d.join("dev-traces"))
 }
 fn trial_source(task: Page, visible: Page, external: bool) -> bool {
     task == Page::Dictation && visible == Page::Dictation && !external

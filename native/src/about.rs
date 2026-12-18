@@ -2,7 +2,6 @@ use super::*;
 use application::Recognition;
 use std::time::{Duration, Instant};
 
-const VERSION: &str = env!("CARGO_PKG_VERSION");
 const PROJECT: &str = "https://github.com/henjicc/say-it";
 
 pub fn about(s: Studio) -> View {
@@ -77,7 +76,7 @@ pub fn about(s: Studio) -> View {
                 .font_weight(FontWeight::SEMIBOLD)
                 .mt(px(16.)),
         )
-        .child(line(format!("版本 {VERSION} · 测试版"), 13., t.muted).mt(px(4.)))
+        .child(line(format!("版本 {} · 测试版", crate::settings_ext::app_version()), 13., t.muted).mt(px(4.)))
         .child(
             view()
                 .mt(px(8.))
@@ -456,7 +455,17 @@ pub fn guide(s: Studio, pro: bool) -> View {
         )
     };
     if pro {
-        return view().mt(px(32.)).child(guide());
+        return view().mt(px(24.)).child(row(
+            "使用引导",
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(8.))
+                .child(secondary("环境状态", launch))
+                .child(secondary("重新运行使用引导", move || {
+                    s.modal.set(Some(crate::onboarding::DIALOG))
+                })),
+        ));
     }
     view()
         .child(group("环境与引导"))
@@ -489,81 +498,9 @@ pub fn guide(s: Studio, pro: bool) -> View {
         .child(guide())
         .child(group("软件信息"))
         .child(row(
-            &format!("说吧! v{VERSION}"),
+            &format!("说吧! v{}", crate::settings_ext::app_version()),
             secondary("关于说吧!", move || {
                 s.modal.set(Some((Page::Settings, 0)))
             }),
-        ))
-}
-pub fn diagnostics(s: Studio) -> View {
-    let t = theme();
-    let doc = s.document(Page::Dictation);
-    view()
-        .child(group("诊断日志"))
-        .child(row(
-            "运行环境状态",
-            secondary("查看详情", move || {
-                s.modal.set(Some((Page::Settings, 1)))
-            }),
-        ))
-        .child(
-            row(
-                "导出诊断包",
-                secondary("导出诊断包", move || {
-                    let mut report = format!(
-                        "SayIt NSH {VERSION}\n{} {}\n",
-                        std::env::consts::OS,
-                        std::env::consts::ARCH
-                    );
-                    for item in checks(s, false) {
-                        report.push_str(&format!(
-                            "{} · {}\n",
-                            item.title,
-                            if item.ok { "可用" } else { "待处理" }
-                        ));
-                    }
-                    s.save_text("say-it-diagnostics.txt".into(), report);
-                })
-                .disabled(move || s.checking.get() || s.mic_status.get().is_none()),
-            )
-            .tooltip(line(
-                "仅包含测试版版本、系统类型和环境检查状态，不包含录音、正文和配置内容。",
-                12.,
-                t.fg,
-            )),
-        )
-        .child(when(
-            move || s.developer.get(),
-            move || {
-                view()
-                    .child(group("语音输入调试"))
-                    .child(dynamic(move || {
-                        let busy = s.busy.get();
-                        let recording = busy == Some((Page::Dictation, Activity::Mic));
-                        row(
-                            "手动语音输入",
-                            if recording {
-                                stop_button("停止听写", 28., move || s.stop())
-                            } else {
-                                button("手动开始", true, move || {
-                                    s.start(Page::Dictation, engine::Source::Live)
-                                })
-                                .disabled(busy.is_some())
-                            },
-                        )
-                    }))
-                    .child(dynamic(move || line(s.status.get(), 12., t.muted)))
-                    .child(
-                        editor(
-                            "最近识别",
-                            "最近一次识别的完整文本会显示在这里",
-                            84.,
-                            move || doc.text.get(),
-                            |_| {},
-                        )
-                        .readonly(true)
-                        .mt(px(12.)),
-                    )
-            },
         ))
 }

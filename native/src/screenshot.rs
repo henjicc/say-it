@@ -71,6 +71,7 @@ pub fn popup(s: Studio, kind: picker::Picker) -> bool {
         ImeScheme => "imescheme",
         ImePageSize => "imepagesize",
         ImeRanking => "imeranking",
+        UiLocale => "uilocale",
         Template(_) => "template",
         Reasoning => "reasoning",
         Font => "font",
@@ -718,6 +719,30 @@ fn Preview() -> impl IntoElement {
                 p.ime.shuangpin_scheme = Some("double_pinyin_flypy".into());
                 p.ime.ranking_mode = "hybrid".into();
             });
+        }
+        Some("devdiag") => {
+            s.developer.set(true);
+        }
+        Some("glass") => {
+            s.prefs.update(|p| p.orb.glass_enabled = true);
+        }
+        Some("resetmodal") => {
+            s.modal.set(Some(crate::settings_ext::RESET_DATA_DIALOG));
+        }
+        Some("updatemodal") => {
+            s.update_check.set(crate::settings_ext::UpdateSnapshot {
+                checking: false,
+                checked: true,
+                available: Some(crate::settings_ext::ReleaseInfo {
+                    version: "2.3.0-beta.1".into(),
+                    prerelease: true,
+                    published_at: "2026-12-18".into(),
+                    body: "- 原生 NSH 主界面设置页与诊断工具完善\n- 新增 Windows TSF 输入法（Beta）隔离配置面板\n- 优化云端多密钥与 ACP Agent 管理".into(),
+                    html_url: "https://github.com/henjicc/say-it/releases".into(),
+                }),
+                error: String::new(),
+            });
+            s.modal.set(Some(crate::settings_ext::UPDATE_DIALOG));
         }
         Some("script" | "aligned") => {
             s.script.set("第一段测试字幕\n第二段测试字幕".into());
