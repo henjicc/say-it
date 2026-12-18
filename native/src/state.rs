@@ -53,14 +53,27 @@ pub struct Recording {
     pub summary: String,
 }
 
+// 撤销只保存变化区间，长录音的波形和未修改字幕不随每次按键复制。
+struct Revision {
+    range: std::ops::Range<usize>,
+    cues: Vec<Cue>,
+    words: Vec<Vec<Cue>>,
+    offset: i64,
+}
+#[derive(Default)]
+struct Revisions {
+    undo: std::collections::VecDeque<Revision>,
+    redo: Vec<Revision>,
+}
 #[derive(Clone, Copy)]
 pub struct Document {
     pub edit: Signal<Option<CueEdit>>,
     pub text: Signal<String>,
     pub original: Signal<String>,
-    track: Signal<Vec<Cue>>,
+    pub(crate) track: Signal<Vec<Cue>>,
     pub recording: Signal<Recording>,
     previous: Signal<Option<Draft>>,
+    changes: Stored<Revisions>,
 }
 
 impl Document {
@@ -72,6 +85,7 @@ impl Document {
             track: signal(Vec::new()),
             recording: signal(Recording::default()),
             previous: signal(None),
+            changes: stored(Revisions::default()),
         }
     }
 
@@ -110,7 +124,7 @@ impl Document {
         match result {
             Ok(cues) => {
                 self.edit.set(None);
-                self.edit_track(cues);
+                self.revise(cues);
                 true
             }
             Err(e) => {
@@ -122,23 +136,123 @@ impl Document {
     pub fn track(self) -> Vec<Cue> {
         self.track.get()
     }
-    pub fn edit_track(self, track: Vec<Cue>) {
-        let mut recording = self.recording.get_untracked();
-        if !recording.words.is_empty() {
-            let old = self.track.get_untracked();
-            recording.words = track
-                .iter()
-                .map(|cue| {
-                    old.binary_search_by_key(&cue.start, |v| v.start)
-                        .ok()
-                        .filter(|&i| old[i] == *cue)
-                        .and_then(|i| recording.words.get(i).cloned())
-                        .unwrap_or_default()
-                })
-                .collect();
+    pub fn revise(self, track: Vec<Cue>) {
+        self.revise_at(track, 0)
+    }
+    fn revise_at(self, track: Vec<Cue>, delta: i64) {
+        let before = self.track.get_untracked();
+        let start = before
+            .iter()
+            .zip(&track)
+            .take_while(|(a, b)| a == b)
+            .count();
+        if start == before.len() && start == track.len() {
+            return;
         }
+        let same = before[start..]
+            .iter()
+            .rev()
+            .zip(track[start..].iter().rev())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let range = start..before.len() - same;
+        let cues = track[start..track.len() - same].to_vec();
+        let (words, offset) = self.recording.with_untracked(|r| {
+            let mut words = Vec::new();
+            if !r.words.is_empty() {
+                for c in &cues {
+                    let mut tokens = before
+                        .binary_search_by_key(&c.start.saturating_add_signed(-delta), |v| v.start)
+                        .ok()
+                        .filter(|&i| {
+                            before[i].text == c.text
+                                && before[i].end.saturating_add_signed(delta) == c.end
+                        })
+                        .and_then(|i| r.words.get(i).cloned())
+                        .unwrap_or_default();
+                    for token in &mut tokens {
+                        token.start = token.start.saturating_add_signed(delta);
+                        token.end = token.end.saturating_add_signed(delta);
+                    }
+                    words.push(tokens)
+                }
+            }
+            (words, r.offset_ms + delta)
+        });
+        let undo = self.apply_revision(Revision {
+            range,
+            cues,
+            words,
+            offset,
+        });
+        self.changes.with(|h| {
+            h.redo.clear();
+            h.undo.push_back(undo);
+            if h.undo.len() > 100 {
+                h.undo.pop_front();
+            }
+        });
+    }
+    fn apply_revision(self, change: Revision) -> Revision {
+        let Revision {
+            range,
+            cues,
+            words,
+            offset,
+        } = change;
+        let mut inverse = Revision {
+            range: range.start..range.start + cues.len(),
+            cues: vec![],
+            words: vec![],
+            offset: 0,
+        };
+        self.track
+            .update(|v| inverse.cues = v.splice(range.clone(), cues).collect());
+        self.recording.update(|r| {
+            if !r.words.is_empty() {
+                inverse.words = r.words.splice(range, words).collect()
+            }
+            inverse.offset = std::mem::replace(&mut r.offset_ms, offset);
+        });
+        let text = self.track.with_untracked(|v| Self::track_text(v));
+        self.text.set(text.clone());
+        self.original.set(text);
+        inverse
+    }
+    pub fn can_revert(self, redo: bool) -> bool {
+        self.track.with(|_| {
+            self.changes.with(|h| {
+                if redo {
+                    !h.redo.is_empty()
+                } else {
+                    !h.undo.is_empty()
+                }
+            })
+        })
+    }
+    pub fn revert(self, redo: bool) {
+        let next = self.changes.with(|h| {
+            if redo {
+                h.redo.pop()
+            } else {
+                h.undo.pop_back()
+            }
+        });
+        if let Some(change) = next {
+            let inverse = self.apply_revision(change);
+            self.changes.with(|h| {
+                if redo {
+                    h.undo.push_back(inverse)
+                } else {
+                    h.redo.push(inverse)
+                }
+            });
+        }
+    }
+    fn edit_track(self, track: Vec<Cue>) {
+        let recording = self.recording.get_untracked();
         self.replace_track(track);
-        self.recording.set(recording)
+        self.recording.set(recording);
     }
     pub fn replace_track(self, track: Vec<Cue>) {
         self.replace(Self::track_text(&track));
@@ -152,6 +266,7 @@ impl Document {
             .join("\n")
     }
     pub fn replace(self, text: String) {
+        self.changes.replace(Revisions::default());
         let old = self.snapshot();
         if !old.text.is_empty() || !old.original.is_empty() {
             self.previous.set(Some(old))
@@ -178,6 +293,7 @@ impl Document {
             &self.text.get_untracked(),
         ) {
             Ok(old) => {
+                self.changes.replace(Revisions::default());
                 let text = Self::track_text(&next);
                 self.original.set(text.clone());
                 self.text.set(text);
@@ -195,6 +311,7 @@ impl Document {
     }
     pub fn swap(self) {
         if let Some(draft) = self.previous.get_untracked() {
+            self.changes.replace(Revisions::default());
             self.previous.set(Some(self.snapshot()));
             self.edit.set(draft.edit);
             self.text.set(draft.text);
@@ -215,6 +332,8 @@ pub struct Studio {
     last_tab: Stored<std::collections::HashMap<(Page, bool), usize>>,
     pub draft: Document,
     pub captions: Document,
+    pub imported: Document,
+    pub live: Document,
     pub transcript: Document,
     pub command: Signal<String>,
     voice: Stored<Option<usize>>,
@@ -415,6 +534,8 @@ impl Studio {
             last_tab: stored(Default::default()),
             draft: Document::new(),
             captions: Document::new(),
+            imported: Document::new(),
+            live: Document::new(),
             transcript: Document::new(),
             script: signal(String::new()),
             align_file: stored(None),
@@ -516,9 +637,11 @@ impl Studio {
                             (page, next == Layout::Pro),
                         )
                     });
-                    let editing =
-                        page == Page::Captions && s.captions.edit.get_untracked().is_some();
-                    s.tab.set(if editing { 2 } else { target });
+                    if page != Page::Captions || s.finish_caption() {
+                        s.tab.set(target);
+                    } else {
+                        return;
+                    }
                 }
                 if page == Page::Assistant && before == Layout::Pro {
                     s.more.set(true)
@@ -602,13 +725,26 @@ impl Studio {
             self.tab.set(tab);
             self.trying.set(false);
         }
+        if page != Page::Captions {
+            self.preview_before_mic.replace(false);
+            if self.busy.get_untracked() != Some((Page::Captions, Activity::Mic)) {
+                self.floating.set(false)
+            }
+        }
         self.page.set(page);
         true
     }
 
+    pub fn caption_document(self, tab: usize) -> Document {
+        match tab {
+            2 => self.imported,
+            0 | 7 => self.captions,
+            _ => self.live,
+        }
+    }
     pub fn document(self, page: Page) -> Document {
         match page {
-            Page::Captions => self.captions,
+            Page::Captions => self.caption_document(self.tab.get()),
             Page::Transcript => self.transcript,
             Page::Assistant => self
                 .responses
@@ -973,6 +1109,12 @@ impl Studio {
         };
         let doc = if page == Page::Assistant {
             self.responses[self.job_tab.get()]
+        } else if page == Page::Captions {
+            if activity == Activity::Mic {
+                self.live
+            } else {
+                self.captions
+            }
         } else {
             self.document(page)
         };
@@ -1340,14 +1482,34 @@ impl Studio {
     }
 
     pub fn finish_caption(self) -> bool {
-        self.captions
-            .commit_cue(crate::application::Change::Save, self.message)
+        for doc in [self.imported, self.captions] {
+            if !doc.commit_cue(crate::application::Change::Save, self.message) {
+                return false;
+            }
+            if doc.track.with_untracked(|v| !v.is_empty())
+                && doc
+                    .text
+                    .with_untracked(|v| doc.original.with_untracked(|orig| orig != v))
+            {
+                match crate::application::edited_track(
+                    &doc.track.get_untracked(),
+                    &doc.text.get_untracked(),
+                ) {
+                    Ok(track) => doc.revise(track),
+                    Err(e) => {
+                        self.message.set(e);
+                        return false;
+                    }
+                }
+            }
+        }
+        true
     }
     pub fn offset(self, ms: i64) {
         if !self.finish_caption() {
             return;
         }
-        let doc = self.captions;
+        let doc = self.imported;
         match crate::application::edited_track(&doc.track(), &doc.text.get_untracked()) {
             Ok(mut cues) => {
                 let delta = crate::application::shift_track(&mut cues, ms);
@@ -1355,16 +1517,7 @@ impl Studio {
                     self.message.set("已到达时间轴边界".into());
                     return;
                 }
-                let mut recording = doc.recording.get_untracked();
-                for words in &mut recording.words {
-                    for word in words {
-                        word.start = word.start.saturating_add_signed(delta);
-                        word.end = word.end.saturating_add_signed(delta);
-                    }
-                }
-                recording.offset_ms += delta;
-                doc.replace_track(cues);
-                doc.recording.set(recording)
+                doc.revise_at(cues, delta)
             }
             Err(e) => self.message.set(e),
         }
@@ -1409,7 +1562,9 @@ impl Studio {
     }
     fn run_alignment(self, script: String, origin: Alignment) {
         let doc = self.captions;
-        let before = doc.snapshot();
+        let from_import = origin == Alignment::Manual && doc.track.with_untracked(Vec::is_empty);
+        let input = if from_import { self.imported } else { doc };
+        let before = input.snapshot();
         let cancel = Arc::new(crate::cancellation::CancellationFlag::new(false));
         self.cancel.replace(cancel.clone());
         self.status.set("正在对齐文稿…".into());
@@ -1438,7 +1593,7 @@ impl Studio {
             let cancelled = cancel.load(Ordering::Acquire);
             let result = if cancelled {
                 Err("已取消文稿对齐".into())
-            } else if before != doc.snapshot() {
+            } else if before != input.snapshot() {
                 Err("字幕已更改，请重新对齐".into())
             } else {
                 result
@@ -1447,6 +1602,10 @@ impl Studio {
                 Ok([exact, corrected]) => {
                     doc.edit_track(exact);
                     doc.recording.update(|r| {
+                        if from_import {
+                            *r = before.recording;
+                            r.subtitle_file = None;
+                        }
                         r.words.clear();
                         r.alignment = (origin != Alignment::Model && !corrected.is_empty())
                             .then_some((0, corrected, r.offset_ms));
@@ -1470,7 +1629,7 @@ impl Studio {
         }
         let prefs = self.prefs.get_untracked();
         let fmt = typography.then(|| prefs.typography());
-        let doc = self.captions;
+        let doc = self.caption_document(self.tab.get_untracked());
         let result = crate::application::edited_track(&doc.track(), &doc.text.get_untracked())
             .and_then(|mut cues| {
                 let mut changed = 0;
@@ -1493,7 +1652,7 @@ impl Studio {
                     }
                 }
                 if changed > 0 {
-                    doc.edit_track(cues)
+                    doc.revise(cues)
                 }
                 Ok(if typography {
                     "已应用智能排版".to_string()
@@ -1509,7 +1668,7 @@ impl Studio {
         if !self.finish_caption() {
             return;
         }
-        let doc = self.captions;
+        let doc = self.imported;
         let before = doc.snapshot();
         spawn(async move {
             let file = match pick_paths(nsh_core::file_dialog::OpenDialog::files()).await {
@@ -1575,7 +1734,7 @@ impl Studio {
             self.message.set("请导入 SRT 或 VTT 字幕文件".into());
             return;
         }
-        let before = self.captions.snapshot();
+        let before = self.imported.snapshot();
         spawn(async move {
             let path = file.clone();
             let result = nsh_core::element::blocking(move || {
@@ -1586,18 +1745,18 @@ impl Studio {
             .await
             .map_err(|e| e.to_string())
             .and_then(|v| v);
-            if self.busy.get_untracked().is_some() || self.captions.snapshot() != before {
+            if self.busy.get_untracked().is_some() || self.imported.snapshot() != before {
                 self.message.set("字幕正在处理或已更改，请重新导入".into());
                 return;
             }
             match result {
                 Ok(cues) => {
                     let paired = before.track.is_empty() && before.recording.file.is_some();
-                    self.captions.replace_track(cues);
+                    self.imported.replace_track(cues);
                     if paired {
-                        self.captions.recording.set(before.recording);
+                        self.imported.recording.set(before.recording);
                     }
-                    self.captions
+                    self.imported
                         .recording
                         .update(|r| r.subtitle_file = Some(file));
                 }
@@ -1632,7 +1791,7 @@ impl Studio {
 
     pub fn save_captions(self) {
         let Some(path) = self
-            .captions
+            .imported
             .recording
             .with_untracked(|r| r.subtitle_file.clone())
         else {
@@ -1660,6 +1819,7 @@ impl Studio {
             Export::Srt => "字幕.srt",
             Export::Vtt => "字幕.vtt",
             Export::Text => "转写.txt",
+            Export::Lrc => "歌词.lrc",
         };
         self.export_file(page, format, name.into());
     }
@@ -1817,6 +1977,34 @@ mod tests {
             doc.select_alignment(0, message);
             assert_eq!(doc.text.get(), "修改");
             assert!(doc.edit.get().is_some());
+        });
+        owner.dispose();
+    }
+    #[test]
+    fn cue_undo_redo_restores_boundaries_words_and_offset() {
+        let runtime = nsh_core::element::Runtime::default();
+        let _guard = runtime.enter();
+        let (owner, ()) = nsh_core::element::create_root(|| {
+            let doc = Document::new();
+            let original = crate::application::parse_subtitles(
+                "00:00.000 --> 00:01.000\n甲\n\n00:01.000 --> 00:02.000\n乙",
+            )
+            .unwrap();
+            doc.replace_track(original.clone());
+            doc.recording
+                .update(|r| r.words = original.iter().cloned().map(|c| vec![c]).collect());
+            let mut shifted = original.clone();
+            crate::application::shift_track(&mut shifted, 100);
+            doc.revise_at(shifted.clone(), 100);
+            doc.revise(shifted[..1].to_vec());
+            doc.revert(false);
+            doc.revert(false);
+            assert_eq!(doc.track(), original);
+            assert_eq!(doc.recording.get().offset_ms, 0);
+            doc.revert(true);
+            assert_eq!(doc.recording.get().words[1][0].start, 1100);
+            doc.revise(shifted[1..].to_vec());
+            assert!(!doc.can_revert(true));
         });
         owner.dispose();
     }

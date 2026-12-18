@@ -354,6 +354,12 @@ fn workspace_body(s: Studio, page: Page, mode: Layout, split: Signal<f32>) -> Vi
                                             return view()
                                                 .flex_row()
                                                 .gap(px(8.))
+                                                .child(when(
+                                                    move || s.live.text.with(|v| !v.is_empty()),
+                                                    move || {
+                                                        crate::timeline::exports(s, true, false)
+                                                    },
+                                                ))
                                                 .child(
                                                     button(
                                                         if s.floating.get() {
@@ -411,7 +417,7 @@ fn workspace_body(s: Studio, page: Page, mode: Layout, split: Signal<f32>) -> Vi
                     && (page == Dictation
                         || page == Transcript && (id == 1 || id == 2)
                         || page == Assistant && id == 3
-                        || page == Captions && id == 5)
+                        || page == Captions && matches!(id, 1 | 3 | 4 | 5 | 6))
                 {
                     return view();
                 }
@@ -486,6 +492,14 @@ fn workspace_body(s: Studio, page: Page, mode: Layout, split: Signal<f32>) -> Vi
                     )
             } else {
                 let stage_panel = move |id| {
+                    if page == Captions && id != 1 {
+                        return view()
+                            .flex_1()
+                            .min_h(px(0.))
+                            .bg(rgb(t.bg))
+                            .child(stage(s, page, false, id))
+                            .into_element();
+                    }
                     scroll()
                         .flex_1()
                         .bg(rgb(if page == Transcript || page == Captions && id != 1 {
@@ -500,6 +514,7 @@ fn workspace_body(s: Studio, page: Page, mode: Layout, split: Signal<f32>) -> Vi
                                 .py(px(if page == Transcript { 0. } else { 28. }))
                                 .child(stage(s, page, false, id)),
                         )
+                        .into_element()
                 };
                 view()
                     .flex_1()
@@ -961,14 +976,30 @@ fn nodes(s: Studio, page: Page, target: search::Target) -> View {
                                         )
                                     })
                                     .when(page == Captions && matches!(id, 0 | 1), |v| {
-                                        v.child(
-                                            group(if id == 1 {
-                                                "实时字幕"
-                                            } else {
-                                                "生成字幕"
-                                            })
-                                            .mb(px(6.)),
-                                        )
+                                        v.child(if id == 1 {
+                                            view()
+                                                .flex_row()
+                                                .items_center()
+                                                .justify_between()
+                                                .pt(px(14.))
+                                                .mb(px(6.))
+                                                .child(line("实时字幕", 12., t.faint))
+                                                .child(dynamic(move || {
+                                                    let running = s.busy.get()
+                                                        == Some((Captions, Activity::Mic));
+                                                    line(
+                                                        if running {
+                                                            "运行中"
+                                                        } else {
+                                                            "未运行"
+                                                        },
+                                                        12.,
+                                                        if running { t.accent } else { t.faint },
+                                                    )
+                                                }))
+                                        } else {
+                                            group("生成字幕").mb(px(6.))
+                                        })
                                     })
                                     .child(
                                         node(name, active, glyph(art, color, 15.), move || {
@@ -1289,7 +1320,11 @@ fn stage(s: Studio, page: Page, inline: bool, tab: usize) -> View {
     if !matches!(page, Transcript | Captions) {
         return document_editor(s, page, inline);
     }
-    let doc = s.document(page);
+    let doc = if page == Captions {
+        s.caption_document(tab)
+    } else {
+        s.document(page)
+    };
     let empty = computed(move || {
         doc.text.with(String::is_empty)
             && doc.original.with(String::is_empty)
@@ -1297,7 +1332,7 @@ fn stage(s: Studio, page: Page, inline: bool, tab: usize) -> View {
             && !s.busy.get().is_some_and(|v| v.0 == page)
     });
     view().flex_1().child(dynamic(move || {
-        let live = page == Captions && matches!(tab, 1 | 5 | 6);
+        let live = page == Captions && tab == 1 && !inline;
         if page == Transcript
             && matches!(
                 s.busy.get(),
@@ -1347,7 +1382,7 @@ fn stage(s: Studio, page: Page, inline: bool, tab: usize) -> View {
             );
         }
         if page == Captions && !empty.get() && matches!(tab, 0 | 2 | 7) && s.busy.get().is_none() {
-            return timeline_editor(s);
+            return crate::timeline::workbench(s, doc, tab, inline);
         }
         if empty.get() && s.layout.get() == Layout::Pro && tab != 2 {
             return view();
@@ -1740,250 +1775,4 @@ pub fn dialog(s: Studio) -> AnyElement {
             )
             .into_element()
     })
-}
-
-fn timeline_editor(s: Studio) -> View {
-    let t = theme();
-    let doc = s.captions;
-    let index = signal(
-        doc.edit
-            .with_untracked(|e| e.as_ref().map_or(0, |e| e.index)),
-    );
-    let raw = signal(false);
-    let player = transcript::Transport::new(s, doc);
-    use application::Change;
-    let value = signal(String::new());
-    let start = signal(String::new());
-    let end = signal(String::new());
-    let current = computed(move || application::edited_track(&doc.track(), &doc.text.get()));
-    let position = computed(move || {
-        index
-            .get()
-            .min(current.with(|v| v.as_ref().map_or(0, |v| v.len() - 1)))
-    });
-    effect(move || {
-        if let Ok(cues) = current.get() {
-            let i = position.get().min(cues.len() - 1);
-            if let Some(edit) = doc.edit.get_untracked()
-                && edit.index == i
-            {
-                value.set(edit.text);
-                start.set(edit.start);
-                end.set(edit.end);
-            } else {
-                let cue = &cues[i];
-                value.set(cue.text.replace('\u{2028}', "\n"));
-                start.set(cue.start.to_string());
-                end.set(cue.end.to_string());
-            }
-        }
-    });
-    let pending = move || {
-        doc.edit.set(Some(state::CueEdit {
-            index: position.get_untracked(),
-            text: value.get_untracked(),
-            start: start.get_untracked(),
-            end: end.get_untracked(),
-        }))
-    };
-    let commit = move |change| {
-        if raw.get_untracked() {
-            return true;
-        }
-        if change != Change::Save {
-            pending()
-        }
-        doc.commit_cue(change, s.message)
-    };
-    view()
-        .gap(px(12.))
-        .child(when(
-            move || s.timed_subtitles() && s.prefs.with(|p| p.uses_service(engine::Task::Optimize)),
-            move || {
-                line(
-                    "AI 优化会分段发送字幕和热词到云端，可能产生费用。",
-                    12.,
-                    theme().muted,
-                )
-            },
-        ))
-        .child(when(
-            move || doc.recording.with(|r| r.alignment.is_some()),
-            move || {
-                segments(
-                    &["完全按文稿", "识别修正"],
-                    move || {
-                        doc.recording
-                            .with(|r| r.alignment.as_ref().map_or(0, |a| a.0))
-                    },
-                    move |i| doc.select_alignment(i, s.message),
-                )
-                .w(px(190.))
-            },
-        ))
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .flex_wrap()
-                .child(
-                    segments(
-                        &["时间轴", "全文"],
-                        move || raw.get() as usize,
-                        move |i| {
-                            if commit(Change::Save) {
-                                raw.set(i == 1)
-                            }
-                        },
-                    )
-                    .w(px(140.)),
-                )
-                .child(
-                    view()
-                        .flex_row()
-                        .child(when(
-                            move || doc.has_previous(),
-                            move || {
-                                tool("切换至上一份草稿", UNDO, move || {
-                                    if commit(Change::Save) {
-                                        doc.swap()
-                                    }
-                                })
-                            },
-                        ))
-                        .child(crate::picker::optimize(s))
-                        .child(button("SRT", false, move || {
-                            if commit(Change::Save) {
-                                s.export(Captions, Export::Srt)
-                            }
-                        }))
-                        .child(button("VTT", false, move || {
-                            if commit(Change::Save) {
-                                s.export(Captions, Export::Vtt)
-                            }
-                        }))
-                        .child(copy_button(
-                            move || {
-                                if commit(Change::Save) {
-                                    doc.text.get_untracked().replace('\u{2028}', "\n")
-                                } else {
-                                    String::new()
-                                }
-                            },
-                            s.message,
-                        )),
-                ),
-        )
-        .child(dynamic(move || {
-            if raw.get() {
-                return document_editor(s, Captions, true);
-            }
-            let Ok(cues) = current.get() else {
-                return view().child(line(
-                    "当前稿件与时间轴行数不同，请在全文模式校正。",
-                    13.,
-                    t.muted,
-                ));
-            };
-            let n = cues.len();
-            let i = position.get();
-            let field = |label: &str, number: Signal<String>| {
-                view()
-                    .flex_1()
-                    .min_w(px(0.))
-                    .gap(px(4.))
-                    .child(line(label, 12., t.muted))
-                    .child(editor(
-                        label,
-                        "毫秒",
-                        32.,
-                        move || number.get(),
-                        move |v| {
-                            number.set(v.into());
-                            pending()
-                        },
-                    ))
-            };
-            view()
-                .gap(px(12.))
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            button("上一条", false, move || {
-                                if commit(Change::Save) {
-                                    index.set(i.saturating_sub(1))
-                                }
-                            })
-                            .disabled(i == 0),
-                        )
-                        .child(line(format!("{} / {n}", i + 1), 13., t.muted))
-                        .when_some(player, |v, p| {
-                            v.child(button("回听", false, move || {
-                                if commit(Change::Save)
-                                    && let Ok(ms) = start.get_untracked().parse()
-                                {
-                                    p.play_from(ms)
-                                }
-                            }))
-                        })
-                        .child(
-                            button("下一条", false, move || {
-                                if commit(Change::Save) {
-                                    index.set(i + 1)
-                                }
-                            })
-                            .disabled(i + 1 >= n),
-                        ),
-                )
-                .child(
-                    view()
-                        .flex_row()
-                        .gap(px(12.))
-                        .child(field("开始时间（毫秒）", start))
-                        .child(field("结束时间（毫秒）", end)),
-                )
-                .child(editor(
-                    "字幕内容",
-                    "字幕内容",
-                    108.,
-                    move || value.get(),
-                    move |v| {
-                        value.set(v.into());
-                        pending()
-                    },
-                ))
-                .child(
-                    view()
-                        .flex_row()
-                        .flex_wrap()
-                        .gap(px(8.))
-                        .child(button("保存", true, move || {
-                            commit(Change::Save);
-                        }))
-                        .child(button("按换行拆分", false, move || {
-                            commit(Change::Split);
-                        }))
-                        .child(
-                            button("合并下一条", false, move || {
-                                commit(Change::Join);
-                            })
-                            .disabled(i + 1 >= n),
-                        ),
-                )
-        }))
-        .when_some(player, |v, p| v.child(p.bar(doc)))
-        .when(player.is_none(), |v| {
-            v.child(
-                line(
-                    "纯字幕编辑模式 · 关联对应音视频后将自动启用底部波形播放器",
-                    12.,
-                    t.subtle,
-                )
-                .text_center(),
-            )
-        })
 }

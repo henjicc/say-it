@@ -352,11 +352,30 @@ fn Preview() -> impl IntoElement {
                     .update(|r| r.alignment = Some((0, corrected, 0)));
             }
         }
-        Some("track") => {
-            s.captions.replace_track(application::parse_subtitles("1\n00:00:01,250 --> 00:00:03,600\n第一段测试字幕\n\n2\n00:00:04,000 --> 00:00:06,500\n第二段测试字幕").expect("字幕预览样本"));
-            s.captions
-                .recording
-                .update(|r| r.subtitle_file = Some("字幕示例.srt".into()));
+        Some("track" | "captionexport" | "cueedit" | "cuewave") => {
+            let doc = s.caption_document(s.tab.get_untracked());
+            doc.replace_track(application::parse_subtitles("1\n00:00:01,250 --> 00:00:03,600\n第一段测试字幕\n\n2\n00:00:04,000 --> 00:00:06,500\n第二段测试字幕").expect("字幕预览样本"));
+            let preview = std::env::args().nth(11);
+            if tab == 2 {
+                doc.recording
+                    .update(|r| r.subtitle_file = Some("字幕示例.srt".into()));
+            }
+            if preview.as_deref() == Some("cueedit") {
+                doc.edit.set(Some(state::CueEdit {
+                    index: 0,
+                    start: "1250".into(),
+                    end: "3600".into(),
+                    text: "第一段测试字幕".into(),
+                }));
+            }
+            if preview.as_deref() == Some("cuewave") {
+                doc.recording.update(|r| {
+                    r.duration = 6500;
+                    r.peaks = (0..128)
+                        .map(|i| 0.65 * (i as f32 * 0.21).sin().abs())
+                        .collect();
+                })
+            }
         }
         Some("model" | "detail" | "language") if page == Page::Assistant => s.more.set(true),
         Some("real") if page == Page::Captions => s.floating.set(true),

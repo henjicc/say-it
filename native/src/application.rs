@@ -891,6 +891,7 @@ pub enum Change {
     Save,
     Split,
     Join,
+    Delete,
 }
 
 pub fn change_cue(
@@ -925,8 +926,32 @@ pub fn change_cue(
     };
     match change {
         Change::Save => {}
+        Change::Delete => {
+            if track.len() == 1 {
+                return Err("至少保留一条字幕".into());
+            }
+            track.remove(i);
+        }
         Change::Split => {
-            let (first, rest) = text.split_once('\n').ok_or("请在要拆分的位置换行")?;
+            let (first, rest) = match text.split_once('\n') {
+                Some(parts) => parts,
+                None => {
+                    let n = text.chars().count();
+
+                    let mid = text
+                        .char_indices()
+                        .skip(1)
+                        .filter(|(i, _)| {
+                            !text[..*i].ends_with(|c: char| c.is_ascii_alphanumeric())
+                                || !text[*i..].starts_with(|c: char| c.is_ascii_alphanumeric())
+                        })
+                        .min_by_key(|(i, _)| i.abs_diff(text.len() / 2))
+                        .or_else(|| text.char_indices().nth(n / 2).filter(|v| v.0 > 0))
+                        .ok_or("当前字幕过短，无法拆分")?
+                        .0;
+                    text.split_at(mid)
+                }
+            };
             if b - a < 2 {
                 return Err("时间过短，无法拆分".into());
             }
@@ -1091,6 +1116,7 @@ pub enum Export {
     Text,
     Srt,
     Vtt,
+    Lrc,
 }
 
 pub fn export_text(cues: &[Cue], edited: &str, format: Export) -> Result<String, String> {
@@ -1098,6 +1124,21 @@ pub fn export_text(cues: &[Cue], edited: &str, format: Export) -> Result<String,
         return Ok(edited.replace('\u{2028}', "\n"));
     }
     let track = edited_track(cues, edited)?;
+    if format == Export::Lrc {
+        return Ok(track
+            .iter()
+            .map(|cue| {
+                format!(
+                    "[{:02}:{:02}.{:02}]{}",
+                    cue.start / 60000,
+                    cue.start / 1000 % 60,
+                    cue.start / 10 % 100,
+                    cue.text.replace('\u{2028}', " ")
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n"));
+    }
     let sep = if format == Export::Vtt { '.' } else { ',' };
     let stamp = |ms: u64| {
         format!(
@@ -1365,6 +1406,36 @@ mod tests {
         p.snippets_enabled = true;
         assert_eq!(p.snippet("演示短语。").as_deref(), Some("示例"));
         assert!(p.snippet("这是演示短语").is_none());
+    }
+    #[test]
+    fn split_at_word_boundary_and_delete_without_overlapping() {
+        let original = vec![Cue {
+            start: 0,
+            end: 2000,
+            text: "字幕 Rust 测试".into(),
+        }];
+        let parts = change_cue(original, 0, "0", "2000", "字幕 Rust 测试", Change::Split).unwrap();
+        assert!(parts.iter().any(|p| p.text.contains("Rust")));
+        assert_eq!(parts[0].end, parts[1].start);
+        let other = parts[1].clone();
+        let text = parts[0].text.clone();
+        let end = parts[0].end.to_string();
+        assert_eq!(
+            change_cue(parts, 0, "0", &end, &text, Change::Delete).unwrap(),
+            vec![other]
+        );
+    }
+    #[test]
+    fn timed_lyrics_use_total_minutes_and_truncate_centiseconds() {
+        let track = vec![Cue {
+            start: 3723999,
+            end: 3725000,
+            text: "示例".into(),
+        }];
+        assert_eq!(
+            export_text(&track, "改稿", Export::Lrc).unwrap(),
+            "[62:03.99]改稿"
+        )
     }
     #[test]
     fn edited_cues_keep_timing() {

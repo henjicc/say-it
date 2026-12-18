@@ -66,6 +66,8 @@ mod template_panel;
 #[cfg(any(windows, target_os = "macos"))]
 mod templates;
 #[cfg(any(windows, target_os = "macos"))]
+mod timeline;
+#[cfg(any(windows, target_os = "macos"))]
 mod transcript;
 #[cfg(any(windows, target_os = "macos"))]
 mod workspace;

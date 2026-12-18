@@ -280,7 +280,7 @@ pub fn form(s: Studio, modal: bool) -> View {
                 })
                 .when(!modal, |v| {
                     v.child(when(
-                        move || !s.captions.track().is_empty(),
+                        move || !s.captions.track().is_empty() || !s.imported.track().is_empty(),
                         move || {
                             button("按已有字幕对齐", false, move || s.align()).disabled(move || {
                                 locked() || s.script.with(|v| v.trim().is_empty())

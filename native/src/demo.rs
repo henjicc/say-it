@@ -1728,12 +1728,23 @@ pub fn subtitles(s: Studio) -> View {
         .gap(px(14.))
         .child(stage)
         .child(
-            segments(
-                &["快速预览", "真实预览"],
-                move || s.floating.get() as usize,
-                move |i| s.floating.set(i == 1),
-            )
-            .w(px(164.)),
+            view()
+                .flex_row()
+                .gap(px(8.))
+                .items_center()
+                .justify_center()
+                .child(
+                    segments(
+                        &["快速预览", "真实预览"],
+                        move || s.floating.get() as usize,
+                        move |i| s.floating.set(i == 1),
+                    )
+                    .w(px(164.)),
+                )
+                .child(when(
+                    move || s.live.text.with(|v| !v.is_empty()),
+                    move || crate::timeline::exports(s, true, true),
+                )),
         )
 }
 

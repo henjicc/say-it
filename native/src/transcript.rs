@@ -16,9 +16,9 @@ enum Command {
 #[derive(Clone, Copy)]
 pub(super) struct Transport {
     tx: Stored<tokio::sync::mpsc::UnboundedSender<Command>>,
-    position: Signal<u64>,
+    pub(super) position: Signal<u64>,
     duration: Signal<u64>,
-    playing: Signal<bool>,
+    pub(super) playing: Signal<bool>,
     muted: Signal<bool>,
     rate: Signal<usize>,
     message: Signal<String>,
@@ -103,6 +103,12 @@ impl Transport {
         Some(ctl)
     }
 
+    pub(super) fn seek(self, ms: u64) {
+        self.send(Command::Seek(ms, false))
+    }
+    pub(super) fn toggle(self) {
+        self.send(Command::Toggle)
+    }
     pub(super) fn play_from(self, ms: u64) {
         self.send(Command::Seek(ms, true))
     }

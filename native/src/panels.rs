@@ -78,7 +78,6 @@ pub fn sections(page: Page) -> Vec<(usize, &'static str, &'static str)> {
             (6, "输出", VOLUME),
             (0, "从录音识别", icon_path(Transcript)),
             (7, "按文稿对齐", "M3 5h18M3 10h11M3 15h18M3 20h9"),
-            (2, "字幕编辑", EDIT),
         ],
         Transcript => vec![
             (1, "会议", icon_path(Dictation)),
@@ -573,16 +572,16 @@ pub fn dropzone(s: Studio, page: Page, edit: bool) -> View {
         })
         .child(dynamic(move || {
             if edit {
-                if let Some(file) = s.captions.recording.with(|r| r.subtitle_file.clone()) {
+                if let Some(file) = s.imported.recording.with(|r| r.subtitle_file.clone()) {
                     let format = file
                         .extension()
                         .unwrap_or_default()
                         .to_string_lossy()
                         .to_ascii_uppercase();
-                    let count = s.captions.track().len();
+                    let count = s.imported.track().len();
                     return action("导入字幕文件", pick)
                         .px(px(14.))
-                        .h(px(70.))
+                        .h(px(64.))
                         .gap(px(10.))
                         .bg(rgb(t.surface))
                         .border_1()
@@ -606,7 +605,16 @@ pub fn dropzone(s: Studio, page: Page, edit: bool) -> View {
                                 )
                                 .child(line(format!("{format} · {count} 条字幕"), 11.5, t.subtle)),
                         )
-                        .child(line("导入", 12., t.accent));
+                        .child(
+                            view()
+                                .border_1()
+                                .border_color(rgb(t.edge))
+                                .rounded(px(6.))
+                                .px(px(10.))
+                                .h(px(28.))
+                                .justify_center()
+                                .child(line("导入", 12., t.fg)),
+                        );
                 }
             } else if let Some(file) = path.get() {
                 return row(
@@ -992,30 +1000,14 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
             .child(line("使用本地模型翻译当前字幕，保留时间轴。", 12., t.muted)),
         (Page::Captions, 4) => filters(s),
         (Page::Captions, 5) => style(s),
-        (Page::Captions, 6) => body
-            .child(toggle(
-                "桌面字幕窗口",
-                move || s.floating.get(),
-                move || s.floating.update(|v| *v = !*v),
-            ))
-            .child(group("导出字幕"))
-            .children(
-                [
-                    ("SRT", crate::application::Export::Srt),
-                    ("VTT", crate::application::Export::Vtt),
-                    ("纯文本", crate::application::Export::Text),
-                ]
-                .map(|(name, format)| {
-                    row(
-                        name,
-                        button("导出", false, move || s.export(Page::Captions, format))
-                            .disabled(move || s.captions.text.with(String::is_empty)),
-                    )
-                }),
-            ),
+        (Page::Captions, 6) => body.child(toggle(
+            "桌面字幕窗口",
+            move || s.floating.get(),
+            move || s.floating.update(|v| *v = !*v),
+        )),
         (Page::Captions, 7) => crate::script::form(s, !pro),
         (Page::Captions, _) => {
-            let doc = s.captions;
+            let doc = s.imported;
             let disabled = move || s.busy.get().is_some() || doc.text.with(String::is_empty);
             body.child(dropzone(s, page, true))
                 .child(group("配对与批量调整"))
@@ -1553,8 +1545,8 @@ pub fn primary(s: Studio, page: Page, tab: usize) -> AnyElement {
             _ => s.start(page, Source::Live),
         };
         let disabled = (editing
-            && (s.captions.recording.with(|r| r.subtitle_file.is_none())
-                || s.captions.text.with(String::is_empty)))
+            && (s.imported.recording.with(|r| r.subtitle_file.is_none())
+                || s.imported.text.with(String::is_empty)))
             || (align && crate::script::disabled(s))
             || (file && s.media(page).with(Option::is_none))
             || (page == Page::Assistant && tab == 1 && s.command.with(|v| v.trim().is_empty()))
