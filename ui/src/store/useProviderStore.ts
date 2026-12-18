@@ -1,4 +1,6 @@
 import { create } from "zustand";
+import { hydrateModelOptions } from "@/features/asr/modelOptions";
+import { loadModelCatalog } from "@/features/asr/modelRegistry";
 import { t } from "@/i18n";
 import { localizeProviderName } from "@/i18n/catalog";
 import { CMD, cmd } from "@/lib/tauri";
@@ -198,6 +200,10 @@ export const useProviderStore = create<ProviderState>((set, get) => ({
     const existingIds = new Set(get().profiles.map((profile) => profile.id));
     const response = await cmd<ProviderResponse>(CMD.addLlmProvider, { request });
     set({ ...normalize(response), statusText: t("models.providerStore.llmAdded"), statusTone: "ok" });
+    // 可添加大模型供应商（如 DeepSeek / MiMo / 智谱 / Gemini）同时挂载官方语音识别模型，新增后需同步刷新目录。
+    await loadModelCatalog().then(() => hydrateModelOptions()).catch((error) => {
+      console.warn("刷新模型目录失败", error);
+    });
     const profile = response.profiles?.find((item) => !existingIds.has(item.id));
     if (!profile) throw new Error(t("models.providerStore.llmAddedNotFound"));
     return profile;
@@ -249,6 +255,9 @@ export const useProviderStore = create<ProviderState>((set, get) => ({
   removeLlmProvider: async (providerId) => {
     const response = await cmd<ProviderResponse>(CMD.removeLlmProvider, { providerId });
     set({ ...normalize(response), statusText: t("models.providerStore.llmRemoved"), statusTone: "ok" });
+    await loadModelCatalog().then(() => hydrateModelOptions()).catch((error) => {
+      console.warn("刷新模型目录失败", error);
+    });
   },
 
   setOverride: (capability, providerId) => {

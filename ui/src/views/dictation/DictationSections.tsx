@@ -218,10 +218,14 @@ export function AsrModelRow({ label, hint }: { label?: string; hint?: string } =
   useModelCatalogRevision();
   const asrModel = useDictPrefs((s) => s.prefs.asrModel);
   const patch = useDictPrefs((s) => s.patch);
-  // 整段识别的模型也能用于语音输入，但下拉框只列实时模型，免得列表过长；已选的整段识别模型照常保留。
+  // 语音输入优先列实时模型，避免同时提供实时与文件模型的供应商（如百炼、本地模型包）重复列出；
+  // 仅提供整段识别的供应商（如 DeepSeek、MiMo、智谱、Groq、硅基流动及同类插件）与当前已选模型照常保留。
+  const realtimeProviders = new Set(REALTIME_ASR_MODEL_OPTIONS.map((option) => option.providerId));
   const options = useOfferedAsrOptions([
     ...REALTIME_ASR_MODEL_OPTIONS,
-    ...DICTATION_FILE_ASR_MODEL_OPTIONS.filter((option) => option.value === asrModel),
+    ...DICTATION_FILE_ASR_MODEL_OPTIONS.filter(
+      (option) => option.value === asrModel || !realtimeProviders.has(option.providerId),
+    ),
   ], asrModel);
   const issue = useAsrUsageIssue(asrModel, DICTATION_SCENES);
   return (

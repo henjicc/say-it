@@ -4,8 +4,13 @@ import { ModelPicker, type ModelPickerOption } from "./ModelPicker";
 import { FOLLOW_DEFAULT_LLM_OPTION, llmModelPickerOptions, localPolishModelOptions, unavailableLlmLabel } from "./llmModelOptions";
 import { LOCAL_SOURCE_KEY, useProviderOrderStore } from "./providerOrder";
 import { useUsageIssue } from "./usage";
+import { hydrateModelOptions } from "@/features/asr/modelOptions";
+import { loadModelCatalog } from "@/features/asr/modelRegistry";
+import * as tauri from "@/lib/tauri";
+import { useDictPrefs } from "@/store/useDictPrefs";
 import { useProviderStore, type ProviderProfile } from "@/store/useProviderStore";
 import { useUiStore } from "@/store/useUiStore";
+import { AsrModelRow } from "@/views/dictation/DictationSections";
 
 const asrOptions: ModelPickerOption[] = [
   { value: "apple", label: "Apple 系统本地识别", providerId: "apple", providerLabel: "Apple", filterProviderId: "local", filterProviderLabel: "本地", mode: "realtime" },
@@ -345,6 +350,140 @@ describe("ModelPicker", () => {
     } finally {
       useProviderStore.setState({ profiles: prevProviders.profiles, defaults: prevProviders.defaults });
       useUiStore.setState({ view: prevUi.view, modelsSection: prevUi.modelsSection, simpleSettingsSection: prevUi.simpleSettingsSection });
+    }
+  });
+
+  it("keeps file-only ASR providers like DeepSeek selectable in AsrModelRow after switching to another model", async () => {
+    const prevProviders = useProviderStore.getState();
+    const prevDict = useDictPrefs.getState().prefs;
+    const bailian: ProviderProfile = {
+      id: "bailian",
+      kind: "sdk:bailian",
+      displayName: "阿里云百炼",
+      authKind: "api-key",
+      capabilities: ["asr"],
+      enabled: true,
+      config: {},
+      status: { configured: true, hasApiKey: true, configuredSecrets: ["apiKey"] },
+    };
+    const deepseek: ProviderProfile = {
+      id: "llm-deepseek",
+      kind: "llm:deepseek",
+      displayName: "DeepSeek",
+      authKind: "api-key",
+      capabilities: ["llm", "asr"],
+      enabled: true,
+      config: {},
+      status: { configured: true, hasApiKey: true, configuredSecrets: ["apiKey"] },
+    };
+    const localPack: ProviderProfile = {
+      id: "local-sensevoice",
+      kind: "model-pack:sherpa",
+      displayName: "本地 SenseVoice",
+      authKind: "none",
+      capabilities: ["asr"],
+      enabled: true,
+      config: {},
+    };
+    vi.spyOn(tauri, "cmd").mockResolvedValue({
+      version: 5,
+      defaultRealtimeModel: "qwen-audio-3.1-asr-flash-streaming",
+      defaultFileModel: "qwen-audio-3.1-asr-flash-filetrans",
+      pricing: { capabilities: {}, llm: {} },
+      models: [
+        {
+          id: "qwen-audio-3.1-asr-flash-streaming",
+          label: "Qwen-Audio-3.1-ASR-Flash-Streaming",
+          providerId: "bailian",
+          category: "realtime",
+          protocol: "dashscope-duplex",
+          supportsVocabulary: true,
+          supportsContext: false,
+          supportsAlignmentTimestamps: false,
+          emitsPartialResults: true,
+          shownByDefault: true,
+          scenes: ["dictationRealtime", "subtitles"],
+          isDefaultRealtime: true,
+          isDefaultFile: false,
+          isQwenRealtime: false,
+          isQwenFile: false,
+          isQwenShortAudioFile: false,
+          isFunasrFlashFile: false,
+        },
+        {
+          id: "qwen-audio-3.1-asr-flash-filetrans",
+          label: "Qwen-Audio-3.1-ASR-Flash-Filetrans",
+          providerId: "bailian",
+          category: "file",
+          protocol: "file-async-oss",
+          supportsVocabulary: true,
+          supportsContext: false,
+          supportsAlignmentTimestamps: true,
+          emitsPartialResults: false,
+          shownByDefault: true,
+          scenes: ["dictationFile", "transcription"],
+          isDefaultRealtime: false,
+          isDefaultFile: true,
+          isQwenRealtime: false,
+          isQwenFile: false,
+          isQwenShortAudioFile: false,
+          isFunasrFlashFile: false,
+        },
+        {
+          id: "local-sensevoice-sentence-int8",
+          label: "SenseVoice Small 整句 INT8",
+          providerId: "local-sensevoice",
+          category: "realtime",
+          protocol: "local-sherpa-offline",
+          supportsVocabulary: false,
+          supportsContext: false,
+          supportsAlignmentTimestamps: false,
+          emitsPartialResults: true,
+          shownByDefault: true,
+          scenes: ["dictationRealtime", "subtitles"],
+          isDefaultRealtime: false,
+          isDefaultFile: false,
+          isQwenRealtime: false,
+          isQwenFile: false,
+          isQwenShortAudioFile: false,
+          isFunasrFlashFile: false,
+        },
+        {
+          id: "deepseek-asr",
+          label: "DeepSeek-ASR",
+          providerId: "llm-deepseek",
+          category: "file",
+          protocol: "sdk-capability-file",
+          supportsVocabulary: false,
+          supportsContext: false,
+          supportsAlignmentTimestamps: false,
+          emitsPartialResults: false,
+          shownByDefault: true,
+          scenes: ["dictationFile"],
+          isDefaultRealtime: false,
+          isDefaultFile: false,
+          isQwenRealtime: false,
+          isQwenFile: false,
+          isQwenShortAudioFile: false,
+          isFunasrFlashFile: false,
+        },
+      ],
+      providers: { profiles: [bailian, deepseek, localPack] },
+    });
+    await loadModelCatalog();
+    hydrateModelOptions();
+    useProviderStore.setState({ profiles: [bailian, deepseek, localPack] });
+    useDictPrefs.setState({ prefs: { ...prevDict, asrModel: "local-sensevoice-sentence-int8" } });
+    try {
+      render(<AsrModelRow />);
+      fireEvent.click(screen.getByRole("combobox", { name: "识别模型" }));
+      const listbox = screen.getByRole("listbox");
+      expect(within(listbox).getByRole("option", { name: /DeepSeek-ASR/ })).toBeInTheDocument();
+      // 同时拥有实时模型的百炼不会把文件转写模型重复列进听写下拉框
+      expect(within(listbox).queryByRole("option", { name: /Filetrans/ })).toBeNull();
+    } finally {
+      useProviderStore.setState({ profiles: prevProviders.profiles, defaults: prevProviders.defaults });
+      useDictPrefs.setState({ prefs: prevDict });
     }
   });
 });

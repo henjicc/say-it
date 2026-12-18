@@ -755,22 +755,15 @@ fn build_local_target_snapshot(
     providers: &ProviderSettings,
 ) -> (ExecutionModeSnapshot, ExecutionModeWarnings) {
     let mut warnings = ExecutionModeWarnings::default();
-    let dictation_asr = pick_local_asr_model(
-        registry,
-        providers,
-        remembered.and_then(|s| s.dictation_asr_model.as_deref()),
-        "dictationRealtime",
-        true,
-    )
-    .or_else(|| {
-        pick_local_asr_model(
-            registry,
-            providers,
-            remembered.and_then(|s| s.dictation_asr_model.as_deref()),
-            "dictationFile",
-            false,
-        )
-    });
+    let remembered_dictation = remembered.and_then(|s| s.dictation_asr_model.as_deref());
+    let dictation_asr = remembered_dictation
+        .filter(|id| {
+            is_ready_local_asr_model(registry, providers, id, "dictationRealtime")
+                || is_ready_local_asr_model(registry, providers, id, "dictationFile")
+        })
+        .map(str::to_string)
+        .or_else(|| pick_local_asr_model(registry, providers, None, "dictationRealtime", true))
+        .or_else(|| pick_local_asr_model(registry, providers, None, "dictationFile", false));
     let subtitle_asr = pick_local_asr_model(
         registry,
         providers,
@@ -847,24 +840,19 @@ fn build_cloud_target_snapshot(
     credentials: &CredentialStoreHandle,
 ) -> (ExecutionModeSnapshot, ExecutionModeWarnings) {
     let mut warnings = ExecutionModeWarnings::default();
-    let dictation_asr = pick_cloud_asr_model(
-        registry,
-        providers,
-        credentials,
-        remembered.and_then(|s| s.dictation_asr_model.as_deref()),
-        "dictationRealtime",
-        true,
-    )
-    .or_else(|| {
-        pick_cloud_asr_model(
-            registry,
-            providers,
-            credentials,
-            remembered.and_then(|s| s.dictation_asr_model.as_deref()),
-            "dictationFile",
-            false,
-        )
-    });
+    let remembered_dictation = remembered.and_then(|s| s.dictation_asr_model.as_deref());
+    let dictation_asr = remembered_dictation
+        .filter(|id| {
+            is_ready_cloud_asr_model(registry, providers, credentials, id, "dictationRealtime")
+                || is_ready_cloud_asr_model(registry, providers, credentials, id, "dictationFile")
+        })
+        .map(str::to_string)
+        .or_else(|| {
+            pick_cloud_asr_model(registry, providers, credentials, None, "dictationRealtime", true)
+        })
+        .or_else(|| {
+            pick_cloud_asr_model(registry, providers, credentials, None, "dictationFile", false)
+        });
     let subtitle_asr = pick_cloud_asr_model(
         registry,
         providers,
@@ -1523,5 +1511,39 @@ mod tests {
         assert_eq!(snapshot.default_llm_provider_id.as_deref(), Some("acp-codex-1"));
         assert_eq!(snapshot.subtitle_optimize_provider_id.as_deref(), Some("bailian"));
         assert_eq!(snapshot.translation_llm_provider_id.as_deref(), Some("bailian"));
+    }
+
+    #[test]
+    fn cloud_mode_preserves_remembered_dictation_file_asr_model_like_deepseek() {
+        let dir = TempTestDir::new();
+        let registry = load_registry_from(dir.path()).unwrap();
+        let mut providers = normalize_settings(ProviderSettings::default());
+        providers.profiles.push(ProviderProfile {
+            id: "llm-deepseek".into(),
+            kind: "llm:deepseek".into(),
+            display_name: "DeepSeek".into(),
+            auth_kind: "api-key".into(),
+            capabilities: vec!["llm".into(), "asr".into()],
+            enabled: true,
+            keep_loaded: false,
+            config: json!({ "model": "deepseek-flash" }),
+            config_fields: vec![],
+            actions: vec![],
+        });
+        let credentials = memory_credentials();
+        credentials
+            .write_verified(&CredentialKey::provider("bailian", "apiKey").unwrap(), "sk-bailian")
+            .unwrap();
+        credentials
+            .write_verified(&CredentialKey::provider("llm-deepseek", "apiKey").unwrap(), "sk-deepseek")
+            .unwrap();
+
+        let remembered = ExecutionModeSnapshot {
+            dictation_asr_model: Some("deepseek-asr".into()),
+            ..Default::default()
+        };
+        let (snapshot, _) =
+            build_cloud_target_snapshot(Some(&remembered), &registry, &providers, &credentials);
+        assert_eq!(snapshot.dictation_asr_model.as_deref(), Some("deepseek-asr"));
     }
 }
