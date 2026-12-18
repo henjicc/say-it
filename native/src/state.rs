@@ -223,6 +223,8 @@ pub struct Studio {
     #[cfg(windows)]
     pub output: Signal<Option<(crate::delivery::Target, crate::delivery::Origin)>>,
     #[cfg(windows)]
+    previous: Stored<Option<crate::delivery::Previous>>,
+    #[cfg(windows)]
     pub gestures: Signal<crate::gestures::Options>,
     #[cfg(windows)]
     pub auto_enter: Signal<bool>,
@@ -428,6 +430,8 @@ impl Studio {
             #[cfg(windows)]
             output: signal(None),
             #[cfg(windows)]
+            previous: stored(None),
+            #[cfg(windows)]
             gestures: signal(Default::default()),
             #[cfg(windows)]
             auto_enter: signal(false),
@@ -502,6 +506,9 @@ impl Studio {
         });
         #[cfg(windows)]
         effect(move || {
+            if !crate::delivery::Origin::Assistant(1).enabled(s) {
+                s.previous.replace(None);
+            }
             if s.output.get().is_some_and(|(_, origin)| !origin.enabled(s)) {
                 s.cancel.get().store(true, Ordering::Release);
                 s.stop();
@@ -727,6 +734,15 @@ impl Studio {
         #[cfg(windows)]
         let output = self.output.get_untracked();
         #[cfg(windows)]
+        let remember = untracked(|| crate::delivery::Origin::Assistant(1).enabled(self));
+        #[cfg(windows)]
+        let previous =
+            if remember && matches!(output, Some((_, crate::delivery::Origin::Assistant(1)))) {
+                self.previous.get()
+            } else {
+                None
+            };
+        #[cfg(windows)]
         let enter = self.auto_enter.get_untracked();
         let result = std::thread::Builder::new()
             .name("sayit-local".into())
@@ -740,13 +756,14 @@ impl Studio {
                     #[cfg(windows)]
                     None => match output {
                         Some((target, crate::delivery::Origin::Assistant(tab))) => {
-                            crate::delivery::assistant(job, target, tab)
+                            crate::delivery::assistant(job, target, tab, previous, remember)
                                 .unwrap_or_else(|error| Update::Complete(Err(error)))
                         }
                         Some((target, origin)) => Update::Complete(crate::delivery::run(
                             &job,
                             target,
                             enter && origin != crate::delivery::Origin::Shortcut,
+                            remember,
                         )),
                         None => Update::Complete(job.run()),
                     },
@@ -862,6 +879,12 @@ impl Studio {
             self.document(page)
         };
         match event {
+            #[cfg(windows)]
+            Update::Delivered(previous) => {
+                if untracked(|| crate::delivery::Origin::Assistant(1).enabled(self)) {
+                    self.previous.replace(previous);
+                }
+            }
             #[cfg(windows)]
             Update::AssistantDraft { text, command } => {
                 self.tools.finish("待确认");

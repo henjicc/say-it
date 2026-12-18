@@ -184,6 +184,8 @@ impl Stage {
 }
 pub enum Event {
     #[cfg(windows)]
+    Delivered(Option<crate::delivery::Previous>),
+    #[cfg(windows)]
     AssistantDraft {
         text: String,
         command: String,

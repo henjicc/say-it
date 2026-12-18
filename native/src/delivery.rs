@@ -9,8 +9,8 @@ use windows::Win32::{
     },
     UI::Accessibility::{
         CUIAutomation8, IUIAutomation2, IUIAutomationElement, IUIAutomationTextPattern,
-        IUIAutomationTextRange, IUIAutomationValuePattern, UIA_EditControlTypeId,
-        UIA_TextPatternId, UIA_ValuePatternId,
+        IUIAutomationTextRange, IUIAutomationValuePattern, TextPatternRangeEndpoint_Start,
+        TextUnit_Character, UIA_EditControlTypeId, UIA_TextPatternId, UIA_ValuePatternId,
     },
 };
 
@@ -103,7 +103,142 @@ impl Selection {
     }
 }
 
-pub fn assistant(mut job: Job, target: Target, tab: usize) -> Result<Event, String> {
+// 运行时 ID 区分共用 HWND 的输入框。只保留整数，COM 对象不跨录音线程。
+fn runtime_id(field: &IUIAutomationElement) -> Option<Vec<i32>> {
+    use windows::Win32::System::Ole::*;
+    let array = unsafe { field.GetRuntimeId().ok()? };
+    if array.is_null() {
+        return None;
+    }
+    let id = (|| unsafe {
+        if SafeArrayGetDim(array) != 1 || SafeArrayGetElemsize(array) != 4 {
+            return None;
+        }
+        let low = SafeArrayGetLBound(array, 1).ok()?;
+        let high = SafeArrayGetUBound(array, 1).ok()?;
+        if !(0..64).contains(&high.checked_sub(low)?) {
+            return None;
+        }
+        (low..=high)
+            .map(|index| {
+                let mut part = 0i32;
+                SafeArrayGetElement(array, &index, (&raw mut part).cast()).ok()?;
+                Some(part)
+            })
+            .collect()
+    })();
+    unsafe {
+        SafeArrayDestroy(array).ok()?;
+    }
+    id
+}
+
+const NO_SELECTION: &str = "请先选中需要修改的文本";
+const MOVED: &str = "上次输入后光标或文字已改变，请先选择要修改的文字";
+#[derive(Clone, PartialEq, Eq)]
+struct Anchor {
+    target: Target,
+    field: Vec<i32>,
+    offset: i32,
+}
+impl Anchor {
+    fn read(
+        field: &IUIAutomationElement,
+        target: Target,
+        range: &IUIAutomationTextRange,
+    ) -> Option<Self> {
+        let probe = unsafe { range.Clone().ok()? };
+        // 只计数，不读取输入框前面的内容。超出范围时无法确认绝对位置。
+        let offset = unsafe {
+            probe
+                .MoveEndpointByUnit(TextPatternRangeEndpoint_Start, TextUnit_Character, -12001)
+                .ok()?
+        }
+        .checked_neg()?;
+        if !(0..=12000).contains(&offset) {
+            return None;
+        }
+        Some(Self {
+            target,
+            field: runtime_id(field)?,
+            offset,
+        })
+    }
+}
+
+#[derive(Clone)]
+pub struct Previous {
+    start: Anchor,
+    length: i32,
+    digest: [u8; 32],
+}
+impl Previous {
+    fn new(start: Anchor, text: &str) -> Option<Self> {
+        use sha2::{Digest, Sha256};
+        let text = text.trim_end_matches(['\n', '\r']);
+        let length = text.chars().count();
+        if text.trim().is_empty() || length > 1000 {
+            return None;
+        }
+        Some(Self {
+            start,
+            length: length as i32,
+            digest: Sha256::digest(text.as_bytes()).into(),
+        })
+    }
+    fn matches(&self, anchor: &Anchor, text: &str) -> bool {
+        use sha2::{Digest, Sha256};
+        self.start == *anchor && self.digest == <[u8; 32]>::from(Sha256::digest(text.as_bytes()))
+    }
+    fn before(
+        &self,
+        target: Target,
+        field: &IUIAutomationElement,
+        caret: &Selection,
+    ) -> Result<Selection, &'static str> {
+        if !caret.text.is_empty()
+            || target != self.start.target
+            || runtime_id(field).as_ref() != Some(&self.start.field)
+        {
+            return Err(NO_SELECTION);
+        }
+        let range = unsafe { caret.range.Clone() }.map_err(|_| MOVED)?;
+        let moved = unsafe {
+            range.MoveEndpointByUnit(
+                TextPatternRangeEndpoint_Start,
+                TextUnit_Character,
+                -self.length,
+            )
+        }
+        .map_err(|_| MOVED)?;
+        if moved != -self.length {
+            return Err(MOVED);
+        }
+        let start = Anchor::read(field, target, &range).ok_or(MOVED)?;
+        let value = unsafe { range.GetText(2001) }.map_err(|_| MOVED)?;
+        let text = String::from_utf16(value.as_wide()).map_err(|_| MOVED)?;
+        if !self.matches(&start, &text) {
+            return Err(MOVED);
+        }
+        Ok(Selection { range, text })
+    }
+}
+fn remember(job: &Job, anchor: Option<Anchor>, text: &str) -> Result<(), String> {
+    if let Some(previous) = anchor.and_then(|start| Previous::new(start, text)) {
+        job.tx
+            .send(Event::Delivered(Some(previous)))
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+pub fn assistant(
+    mut job: Job,
+    target: Target,
+    tab: usize,
+    previous: Option<Previous>,
+    track: bool,
+) -> Result<Event, String> {
     use engine::Task;
     let task = Task::assistant(tab).ok_or("未知助手操作")?;
     let session = inspect(target).ok_or("请在支持辅助功能的非密码输入框内使用助手")?;
@@ -112,9 +247,25 @@ pub fn assistant(mut job: Job, target: Target, tab: usize) -> Result<Event, Stri
         return Err("输入焦点已改变".into());
     }
     let initial = Selection::read(field)?;
-    if task == Task::Edit && initial.text.trim().is_empty() {
-        return Err("请先选择要修改的文字".into());
+    if task == Task::Edit && !initial.text.is_empty() && initial.text.trim().is_empty() {
+        return Err(NO_SELECTION.into());
     }
+    let prior = if task == Task::Edit && initial.text.is_empty() {
+        Some(
+            previous
+                .as_ref()
+                .ok_or(NO_SELECTION)?
+                .before(target, field, &initial)?,
+        )
+    } else {
+        None
+    };
+    let source = prior.as_ref().unwrap_or(&initial);
+    let anchor = if track && task != Task::Ask {
+        Anchor::read(field, target, &source.range)
+    } else {
+        None
+    };
     if task == Task::Translate && !initial.text.is_empty() {
         return Err("翻译输入前请先取消选区，避免覆盖文字".into());
     }
@@ -126,7 +277,7 @@ pub fn assistant(mut job: Job, target: Target, tab: usize) -> Result<Event, Stri
     if cancelled() {
         return Err("已取消处理".into());
     }
-    let (text, command) = task.input(initial.text.clone(), spoken);
+    let (text, command) = task.input(source.text.clone(), spoken);
     // 云端任务必须回到助手检查实际文本和费用提示，再由用户手动提交。
     if task == Task::Ask || job.settings.uses_service(task) {
         return Ok(Event::AssistantDraft { text, command });
@@ -136,6 +287,14 @@ pub fn assistant(mut job: Job, target: Target, tab: usize) -> Result<Event, Stri
     job.tx
         .send(Event::Processing(engine::Stage::Output))
         .map_err(|e| e.to_string())?;
+    let focused = || {
+        editable(client, target).is_some_and(|now| unsafe {
+            client
+                .CompareElements(field, &now)
+                .is_ok_and(|v| v.as_bool())
+                && field.CurrentHasKeyboardFocus().is_ok_and(|v| v.as_bool())
+        })
+    };
     let write = || -> Result<(), &'static str> {
         if result.trim().is_empty() {
             return Err("模型没有返回文字");
@@ -150,7 +309,44 @@ pub fn assistant(mut job: Job, target: Target, tab: usize) -> Result<Event, Stri
         if cancelled() {
             return Err("已取消处理");
         }
-        target.deliver(&events)
+        if let Some(prior) = &prior {
+            // 生成期间不改变用户选区。写入前再从光标回读，逐字核对本次要替换的内容。
+            let verified = previous.as_ref().ok_or(NO_SELECTION)?.before(
+                target,
+                &current,
+                &Selection::read(&current)?,
+            )?;
+            if verified.text != prior.text || !initial.unchanged(&current) {
+                return Err(MOVED);
+            }
+            if !focused() {
+                return Err(MOVED);
+            }
+            target.ready()?;
+            if cancelled() {
+                return Err("已取消处理");
+            }
+            unsafe { verified.range.Select() }.map_err(|_| "无法选中上次输入")?;
+            let write = || {
+                if !verified.unchanged(&current) || !focused() || cancelled() {
+                    return Err(MOVED);
+                }
+                target.deliver(&job, &events)
+            };
+            let result = write();
+            if result.is_err()
+                && Target::foreground() == Some(target)
+                && verified.unchanged(&current)
+                && focused()
+            {
+                unsafe { initial.range.Select() }.map_err(|_| "请检查当前选区")?;
+            }
+            return result;
+        }
+        if !focused() || cancelled() {
+            return Err(MOVED);
+        }
+        target.deliver(&job, &events)
     };
     if let Err(e) = write() {
         if cancelled() {
@@ -159,16 +355,25 @@ pub fn assistant(mut job: Job, target: Target, tab: usize) -> Result<Event, Stri
         job.tx
             .send(Event::Notice(format!("{e}，结果已保留在助手中")))
             .map_err(|e| e.to_string())?;
+    } else {
+        remember(&job, anchor, &result)?;
     }
     Ok(Event::Complete(Ok(result)))
 }
 
-pub fn run(job: &Job, target: Target, auto_enter: bool) -> Result<String, String> {
+pub fn run(job: &Job, target: Target, auto_enter: bool, track: bool) -> Result<String, String> {
     let initial = inspect(target).filter(|_| Target::foreground() == Some(target));
     let empty = auto_enter
         && initial
             .as_ref()
             .is_some_and(|(_, field, _)| field_is(field, ""));
+    let selection = initial
+        .as_ref()
+        .filter(|_| track)
+        .and_then(|(_, field, _)| Selection::read(field).ok());
+    let anchor = initial
+        .as_ref()
+        .and_then(|(_, field, _)| Anchor::read(field, target, &selection.as_ref()?.range));
     let text = job.run()?;
     job.tx
         .send(Event::Processing(engine::Stage::Output))
@@ -185,8 +390,12 @@ pub fn run(job: &Job, target: Target, auto_enter: bool) -> Result<String, String
     if job.cancel.load(Ordering::Acquire) {
         return Err("已取消处理".into());
     }
-    let result = if matched().is_some() && !job.cancel.load(Ordering::Acquire) {
-        unicode_events(&text).and_then(|events| target.deliver(&events))
+    let result = if matched()
+        .is_some_and(|field| selection.as_ref().is_none_or(|v| v.unchanged(&field)))
+        && matched().is_some()
+        && !job.cancel.load(Ordering::Acquire)
+    {
+        unicode_events(&text).and_then(|events| target.deliver(job, &events))
     } else {
         Err("无法确认原输入框")
     };
@@ -201,14 +410,17 @@ pub fn run(job: &Job, target: Target, auto_enter: bool) -> Result<String, String
         let verified = empty
             && matched().is_some_and(|field| field_is(&field, expected))
             && matched().is_some();
-        if !verified
-            || job.cancel.load(Ordering::Acquire)
-            || target.deliver(&return_events()).is_err()
-        {
+        let submit = verified && !job.cancel.load(Ordering::Acquire);
+        if !submit {
+            remember(job, anchor, &text)?;
+        }
+        if !submit || target.deliver(job, &return_events()).is_err() {
             job.tx
                 .send(Event::Notice("未自动回车，请检查输入框后手动发送。".into()))
                 .map_err(|e| e.to_string())?;
         }
+    } else {
+        remember(job, anchor, &text)?;
     }
     Ok(text)
 }
@@ -264,10 +476,7 @@ impl Target {
         })
     }
 
-    fn deliver(self, events: &[INPUT]) -> Result<(), &'static str> {
-        if events.is_empty() {
-            return Ok(());
-        }
+    fn ready(self) -> Result<(), &'static str> {
         if [VK_CONTROL, VK_MENU, VK_SHIFT, VK_LWIN, VK_RWIN]
             .iter()
             .any(|key| unsafe { GetAsyncKeyState(i32::from(key.0)) } < 0)
@@ -277,7 +486,22 @@ impl Target {
         if Self::foreground() != Some(self) {
             return Err("输入焦点已改变");
         }
+        Ok(())
+    }
+    fn deliver(self, job: &Job, events: &[INPUT]) -> Result<(), &'static str> {
+        if events.is_empty() {
+            return Ok(());
+        }
+        self.ready()?;
+        if job.cancel.load(Ordering::Acquire) {
+            return Err("已取消处理");
+        }
         let sent = unsafe { SendInput(events, size_of::<INPUT>() as i32) };
+        if sent != 0 {
+            job.tx
+                .send(Event::Delivered(None))
+                .map_err(|_| "窗口已退出")?;
+        }
         if sent as usize != events.len() {
             return Err("系统未接受全部文字");
         }
@@ -437,6 +661,28 @@ pub fn capsule(s: Studio) -> View {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn previous_delivery_checks_control_position_and_exact_text() {
+        let mut start = Anchor {
+            target: Target {
+                process: 3,
+                window: 10,
+                focus: 12,
+            },
+            field: vec![3, 1],
+            offset: 4,
+        };
+        let previous = Previous::new(start.clone(), "文字🎤\r\n").unwrap();
+        assert!(previous.matches(&start, "文字🎤"));
+        assert!(!previous.matches(&start, "文字🎧"));
+        start.offset += 1;
+        assert!(!previous.matches(&start, "文字🎤"));
+        start.offset -= 1;
+        start.field[1] += 1;
+        assert!(!previous.matches(&start, "文字🎤"));
+        assert!(Previous::new(start, &"字".repeat(1001)).is_none());
+    }
     #[test]
     fn assistant_keeps_voice_instructions_separate_from_selected_text() {
         use engine::Task;

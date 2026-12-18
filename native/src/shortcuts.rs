@@ -282,7 +282,9 @@ pub fn assistant_access(s: Studio, index: usize) -> View {
     let unavailable = move || !s.external_ready(index);
     let name = match index {
         0 => "仅本次运行。本地翻译将单行译文输入原输入框，云端翻译需手动提交。",
-        1 => "仅本次运行。读取选中文本，使用本地模型时替换原选区。云端编辑需手动提交。",
+        1 => {
+            "仅本次运行。选中文字后说出修改要求，未选中时修改原输入框内的上一次输入。云端编辑需手动提交。"
+        }
         _ => "仅本次运行。读取输入框中的选区作为提问上下文，需手动提交。",
     };
     view()
