@@ -81,15 +81,11 @@ pub fn workspace(s: Studio) -> View {
                 .child(if slide == 0. {
                     body
                 } else {
-                    widgets::slide(
-                        body,
+                    cross_slide(
+                        body.bg(rgb(t.bg)),
                         slide,
                         vertical,
-                        if vertical || last_page == page {
-                            280.
-                        } else {
-                            320.
-                        },
+                        !vertical && last_page != page,
                     )
                 })
         }))
@@ -339,15 +335,15 @@ fn workspace_body(
                     }
                 };
                 let delta = if pro { 12. } else { 16. };
-                widgets::slide(
-                    content,
+                cross_slide(
+                    content.bg(rgb(t.bg)),
                     if rank(selected) > rank(last) {
                         delta
                     } else {
                         -delta
                     },
                     pro,
-                    280.,
+                    false,
                 )
             }
         }))

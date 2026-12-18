@@ -246,6 +246,30 @@ fn Preview() -> impl IntoElement {
         Some("history") => s.modal.set(Some((Page::History, 0))),
         Some("rules") => s.modal.set(Some((Page::Lexicon, 1))),
         Some("persona") => s.modal.set(Some((Page::Lexicon, 0))),
+        Some("navigate" | "switchtab") => {
+            let navigation = std::env::args_os().nth(11).is_some_and(|v| v == "navigate");
+            if navigation {
+                s.go(if page == Page::Dictation {
+                    Page::Settings
+                } else {
+                    Page::Dictation
+                });
+            } else {
+                s.tab.set(if tab == 0 && panels::tabs(page).len() > 1 {
+                    1
+                } else {
+                    0
+                });
+            }
+            spawn(async move {
+                timer(Duration::from_millis(400)).await;
+                s.go(page);
+                s.tab.set(tab);
+                if page == Page::Assistant {
+                    s.more.set(tab != 0)
+                }
+            });
+        }
         Some("try") => s.trying.set(true),
         Some("processing") => {
             s.trying.set(true);

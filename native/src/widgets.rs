@@ -221,16 +221,35 @@ pub fn reveal() {
 
 // 入场只在换页时创建，输入、波形和状态刷新沿用原来的视图。
 pub fn entrance(v: View, dx: f32) -> View {
-    slide(v, dx, false, 280.)
+    cross_slide(v, dx, false, false)
+}
+
+// 退场由原生视图树保留上一帧，避免为了淡出重复挂载输入框、快捷键和设备订阅。
+pub fn cross_slide(v: View, offset: f32, vertical: bool, main_tab: bool) -> View {
+    if reduce_motion() {
+        return v;
+    }
+    let (enter, leave) = if main_tab { (320., 260.) } else { (280., 230.) };
+    animate_layout(LayoutAnimation {
+        delete: Some(LayoutTransition::new(
+            // NSH 的删除层压在新内容上。合并旧层淡出与前景遮盖的透明度，避免文字叠印。
+            LayoutCurve::bezier(0.18, 1., 0.24, 1.),
+            leave,
+        )),
+        ..Default::default()
+    });
+    slide(v, offset, vertical, enter)
 }
 pub fn slide(v: View, offset: f32, vertical: bool, ms: f32) -> View {
     if reduce_motion() {
         return v;
     }
-    let phase = animated_value(0.);
-    let _ = phase.timing(1., ms, Easing::Bezier(0.22, 1., 0.36, 1.));
-    let shift = phase.interpolate(&[0., 1.], &[offset, 0.]);
-    let v = v.bind_opacity(&phase.interpolate(&[0., 0.55, 1.], &[0., 1., 1.]));
+    let ease = Easing::Bezier(0.22, 1., 0.36, 1.);
+    let opacity = animated_value(0.);
+    let shift = animated_value(offset);
+    let _ = opacity.timing(1., ms * 0.55, ease);
+    let _ = shift.timing(0., ms, ease);
+    let v = v.bind_opacity(&opacity);
     if vertical {
         v.bind_translate_y(&shift)
     } else {
