@@ -1044,6 +1044,7 @@ fn resize_native_orb(app: &tauri::AppHandle, size_percent: u16) -> Result<(), St
 /// 原生悬浮球开始拖拽（原生窗口过程调用）：抑制主窗口重开并标记
 /// 「这次位置变化是用户亲手拖出来的」。
 pub(crate) fn native_orb_drag_started(app: &tauri::AppHandle) {
+    crate::desktop::native_orb_menu::native_orb_menu_hide();
     mark_floating_orb_interaction(app);
     app.state::<RuntimeState>()
         .floating_orb_runtime
@@ -1318,6 +1319,17 @@ pub(crate) fn sync_floating_orb_window(app: &tauri::AppHandle) -> Result<(), Str
             let _ = dismiss_floating_orb_menu_window(&menu);
         }
         crate::desktop::native_orb_menu::native_orb_menu_hide();
+        let runtime = &app.state::<RuntimeState>().floating_orb_runtime;
+        if runtime.armed.swap(false, Ordering::AcqRel) {
+            runtime.armed_generation.fetch_add(1, Ordering::AcqRel);
+            runtime.transition_generation.fetch_add(1, Ordering::AcqRel);
+            if let Ok(mut target) = runtime.armed_target.lock() {
+                *target = None;
+            }
+            runtime.transient.store(false, Ordering::Release);
+            emit_state(app, "idle", None);
+            crate::desktop::mouse_gesture::resume_detection(app);
+        }
         if use_native_orb() {
             if !app
                 .state::<RuntimeState>()
@@ -1692,6 +1704,14 @@ pub(crate) fn hide_floating_orb_menu(app: tauri::AppHandle) -> Result<(), String
         dismiss_floating_orb_menu_window(&menu)?;
     }
     Ok(())
+}
+
+fn is_floating_orb_menu_visible(app: &tauri::AppHandle) -> bool {
+    if use_native_orb() {
+        return crate::desktop::native_orb_menu::native_orb_menu_is_visible();
+    }
+    app.get_webview_window(FLOATING_ORB_MENU_LABEL)
+        .is_some_and(|window| window.is_visible().unwrap_or(false))
 }
 
 fn floating_orb_open_main_window_inner(app: tauri::AppHandle) -> Result<(), String> {
@@ -2308,6 +2328,7 @@ async fn prepare_transient_orb(
     initial_message: Option<&str>,
     initial_interactive: bool,
 ) -> Result<OrbUi, String> {
+    let _ = hide_floating_orb_menu(app.clone());
     let state = app.state::<RuntimeState>();
     state
         .floating_orb_runtime
@@ -2370,7 +2391,12 @@ async fn start_mouse_gesture_dictation(
     crate::application::dictation::start_from_mouse_gesture(app, target, target_confirmed).await
 }
 
-/// 将已经可见的临时悬浮球原地切入待命态（鼠标停留常驻，离开 2s 自动收起，单击直接开始下一轮语音输入）。
+/// 手势唤出待命球只要指针停在球上、正在拖动或右键设置面板仍打开，就视为使用中不触发自动收起。
+fn is_armed_orb_engaged(cursor_over_orb: bool, dragging: bool, menu_visible: bool) -> bool {
+    cursor_over_orb || dragging || menu_visible
+}
+
+/// 将已经可见的临时悬浮球原地切入待命态（鼠标停留或打开菜单期间常驻，离开 2s 自动收起，单击直接开始下一轮语音输入）。
 fn arm_transient_orb_in_place(
     app: &tauri::AppHandle,
     ui: &OrbUi,
@@ -2403,10 +2429,12 @@ fn arm_transient_orb_in_place(
             {
                 return;
             }
-            // 拖动期间原生悬浮球的矩形要到松手才更新，指针判定会落空，单独算作停留。
-            if is_cursor_over_floating_orb(&watch_app)
-                || runtime.dragged_by_user.load(Ordering::Acquire)
-            {
+            // 拖动期间原生悬浮球的矩形要到松手才更新，指针判定会落空；打开右键菜单时指针会移到面板上，均算作停留。
+            if is_armed_orb_engaged(
+                is_cursor_over_floating_orb(&watch_app),
+                runtime.dragged_by_user.load(Ordering::Acquire),
+                is_floating_orb_menu_visible(&watch_app),
+            ) {
                 last_engaged = Instant::now();
             } else if last_engaged.elapsed() >= Duration::from_millis(ORB_ARMED_LEAVE_DISMISS_MS) {
                 if runtime.armed.swap(false, Ordering::AcqRel) {
@@ -2561,6 +2589,7 @@ pub(crate) fn emit_floating_orb_waveform(app: &tauri::AppHandle, level: f32, pea
 
 #[tauri::command]
 pub(crate) async fn floating_orb_activate(app: tauri::AppHandle) -> Result<(), String> {
+    let _ = hide_floating_orb_menu(app.clone());
     let runtime = &app.state::<RuntimeState>().floating_orb_runtime;
     let was_armed = runtime.armed.swap(false, Ordering::AcqRel);
     let is_transient = runtime.transient.load(Ordering::Acquire);
@@ -2717,15 +2746,15 @@ pub(crate) async fn floating_orb_dismiss_error(app: tauri::AppHandle) -> Result<
 }
 
 /// 临时悬浮球在快捷回车窗口内右键时，先放弃回车并原地退回麦克风待命态以便续录；
-/// 待命态再次右键（或常驻球/其他收尾态）则直接收起/归位。
+/// 其它识别收尾反馈态（或常驻球）右键则直接收起/归位。
 fn should_rearm_transient_on_dismiss_submit(transient: bool, had_active_submit: bool) -> bool {
     transient && had_active_submit
 }
 
 /// 听写完成、悬浮球正显示"可点击发送回车"时，右键放弃回车：
-/// - 临时悬浮球原地切回待命态（麦克风图标，左键可直接续录，再次右键关闭）；
+/// - 临时悬浮球原地切回待命态（麦克风图标，左键可直接续录，右键可打开设置面板，移开 2s 自动收起）；
 /// - 常驻悬浮球直接回到 idle（麦克风图标）；
-/// - 临时悬浮球在待命态或其它收尾态右键时立即关闭/归位。
+/// - 临时悬浮球在其它识别收尾反馈态右键时立即关闭/归位。
 #[tauri::command]
 pub(crate) fn floating_orb_dismiss_submit_enter(app: tauri::AppHandle) -> Result<(), String> {
     let runtime = &app.state::<RuntimeState>().floating_orb_runtime;
@@ -3300,6 +3329,14 @@ mod tests {
         assert!(should_ignore_mouse_gesture_while_armed(true, true));
         assert!(!should_ignore_mouse_gesture_while_armed(true, false));
         assert!(!should_ignore_mouse_gesture_while_armed(false, true));
+    }
+
+    #[test]
+    fn armed_orb_stays_visible_while_hovered_dragged_or_menu_open() {
+        assert!(is_armed_orb_engaged(true, false, false));
+        assert!(is_armed_orb_engaged(false, true, false));
+        assert!(is_armed_orb_engaged(false, false, true));
+        assert!(!is_armed_orb_engaged(false, false, false));
     }
 
     #[test]

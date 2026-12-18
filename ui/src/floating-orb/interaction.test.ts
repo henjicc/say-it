@@ -58,7 +58,8 @@ describe("floating orb interaction", () => {
     }
     expect(floatingOrbContextAction("success", true, false)).toBe("dismissSubmit");
     expect(floatingOrbContextAction("success", false, false)).toBeNull();
-    expect(floatingOrbContextAction("armed", false, true)).toBe("dismissSubmit");
+    expect(floatingOrbContextAction("armed", false, true)).toBe("menu");
+    expect(floatingOrbContextAction("armed", false, false)).toBe("menu");
     expect(floatingOrbContextAction("submitted", false, true)).toBe("dismissSubmit");
     expect(floatingOrbContextAction("idle", false, false)).toBe("menu");
     expect(floatingOrbContextAction("idle", false, true)).toBeNull();

@@ -346,11 +346,12 @@ pub fn orb_context_action(
     if phase == "success" && can_submit {
         return Some(OrbContextAction::DismissSubmit);
     }
-    // 临时手势球在待命/已完成/已发送回车等态下，右键可直接秒收起，不必等离开超时。
-    if transient && matches!(phase, "armed" | "submitted" | "success" | "fallback" | "cancelled") {
+    // 临时手势球仅在触发识别后的收尾反馈态下右键立刻收起；
+    // 尚未触发识别的待命态（armed）与常驻空闲态（idle）一样打开右键设置面板。
+    if transient && matches!(phase, "submitted" | "success" | "fallback" | "cancelled") {
         return Some(OrbContextAction::DismissSubmit);
     }
-    if phase == "idle" && !transient {
+    if (phase == "idle" && !transient) || phase == "armed" {
         return Some(OrbContextAction::Menu);
     }
     None
@@ -464,11 +465,16 @@ mod tests {
             orb_context_action("idle", false, false),
             Some(OrbContextAction::Menu)
         );
-        // 瞬时球（鼠标手势）的 idle 不打开菜单，armed/submitted 等右键可直接秒收起。
+        // 瞬时球（鼠标手势）的 idle 不打开菜单；未触发识别的 armed 打开右键菜单，
+        // 识别收尾反馈态（如 submitted）右键可直接秒收起。
         assert_eq!(orb_context_action("idle", false, true), None);
         assert_eq!(
             orb_context_action("armed", false, true),
-            Some(OrbContextAction::DismissSubmit)
+            Some(OrbContextAction::Menu)
+        );
+        assert_eq!(
+            orb_context_action("armed", false, false),
+            Some(OrbContextAction::Menu)
         );
         assert_eq!(
             orb_context_action("submitted", false, true),
@@ -1478,8 +1484,7 @@ mod model_tests {
                             Some(OrbContextAction::Cancel)
                         }
                         OrbPhase::Success if can_submit => Some(OrbContextAction::DismissSubmit),
-                        OrbPhase::Armed
-                        | OrbPhase::Submitted
+                        OrbPhase::Submitted
                         | OrbPhase::Success
                         | OrbPhase::Fallback
                         | OrbPhase::Cancelled
@@ -1487,6 +1492,7 @@ mod model_tests {
                         {
                             Some(OrbContextAction::DismissSubmit)
                         }
+                        OrbPhase::Armed => Some(OrbContextAction::Menu),
                         OrbPhase::Idle if !transient => Some(OrbContextAction::Menu),
                         _ => None,
                     };

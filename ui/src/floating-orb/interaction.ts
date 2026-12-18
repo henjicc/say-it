@@ -144,15 +144,14 @@ export function floatingOrbContextAction(
   if (phase === "success" && canSubmit) return "dismissSubmit";
   if (
     transient &&
-    (phase === "armed" ||
-      phase === "submitted" ||
+    (phase === "submitted" ||
       phase === "success" ||
       phase === "fallback" ||
       phase === "cancelled")
   ) {
     return "dismissSubmit";
   }
-  if (phase === "idle" && !transient) return "menu";
+  if ((phase === "idle" && !transient) || phase === "armed") return "menu";
   return null;
 }
 
