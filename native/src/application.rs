@@ -79,6 +79,8 @@ pub struct Preferences {
     #[serde(rename = "caption_size", skip_serializing)]
     pub legacy_size: Option<usize>,
     pub style: CaptionStyle,
+    #[cfg(any(windows, target_os = "macos"))]
+    pub broadcast: crate::broadcast::Settings,
     pub filter_captions: bool,
     pub filtered_words: String,
     pub summary_style: usize,

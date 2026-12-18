@@ -66,6 +66,7 @@ pub enum Picker {
     CueHold,
     MicHold,
     CaptionSource,
+    ObsScene,
     Motion,
     Fade,
     Language,
@@ -157,6 +158,7 @@ impl Picker {
             Self::CueHold => "保持时长",
             Self::MicHold => "麦克风保活",
             Self::CaptionSource => "声音来源",
+            Self::ObsScene => "安装场景",
             Self::Motion => "位移曲线",
             Self::Fade => "淡入曲线",
             Self::Language => "翻译成",
@@ -212,6 +214,7 @@ impl Picker {
             Self::Motion => s.prefs.with(|p| CURVES[p.style.motion_curve].into()),
             Self::Fade => s.prefs.with(|p| CURVES[p.style.fade_curve].into()),
             Self::HistoryType => HISTORY_TYPES[s.history_kind.get()].into(),
+            Self::ObsScene => s.broadcast.scene_label(),
             Self::HistoryStatus => HISTORY_STATUS[s.history_status.get()].into(),
             #[cfg(windows)]
             Self::Probe(index, _) => format!("{} 秒", crate::pointer::SECONDS[index.get()]),
@@ -300,6 +303,7 @@ impl Picker {
                 unreachable!("系统设备和字体由后台加载")
             }
             Self::HistoryType => Ok(HISTORY_TYPES.map(str::to_owned).to_vec()),
+            Self::ObsScene => Ok(s.broadcast.scenes.get()),
             Self::HistoryStatus => Ok(HISTORY_STATUS.map(str::to_owned).to_vec()),
             #[cfg(windows)]
             Self::Probe(..) => Ok(crate::pointer::SECONDS.map(|v| format!("{v} 秒")).to_vec()),
@@ -406,6 +410,7 @@ impl Picker {
             Self::Fade => s.prefs.update(|p| p.style.fade_curve = index),
             Self::HistoryType => s.history_kind.set(index),
             Self::HistoryStatus => s.history_status.set(index),
+            Self::ObsScene => s.broadcast.scene.set(index),
             Self::Setup(model) => model.set(SpeechModel::ALL[index]),
             #[cfg(windows)]
             Self::Probe(duration, _) => duration.set(index),
@@ -582,6 +587,8 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
         }
         loading.get()
             || kind.paused(s)
+            || kind == Picker::Anchor && s.prefs.with(|p| p.broadcast.mode != 0)
+            || kind == Picker::ObsScene && !s.broadcast.can_select()
             || compare && s.busy.get().is_some()
             || kind == Picker::CueHold && !s.prefs.with(|p| p.cues.hold)
             || matches!(kind, Picker::CaptionSource | Picker::Asr(_))

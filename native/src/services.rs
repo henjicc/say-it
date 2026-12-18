@@ -10,6 +10,24 @@ use reqwest::Url;
 use std::path::PathBuf;
 use zeroize::Zeroizing;
 
+pub(crate) fn credential(dir: Option<PathBuf>, key: &str) -> Result<Option<String>, String> {
+    LocalCredentialVault::open(dir.ok_or("无法定位测试版凭据目录")?)?.get(key)
+}
+pub(crate) fn save_credential(
+    s: Studio,
+    next: Preferences,
+    key: &str,
+    secret: &str,
+) -> Result<(), String> {
+    change_service(s, next, |vault| {
+        if secret.is_empty() {
+            vault.delete(key)
+        } else {
+            vault.write_verified(key, secret)
+        }
+    })
+}
+
 // 先检查普通偏好的存储容量，密钥操作失败时恢复原有服务清单。
 fn change_service(
     s: Studio,
@@ -372,7 +390,7 @@ pub fn form(s: Studio) -> View {
         if !next.services.contains(&service) {
             next.services.push(service)
         }
-        change_service(s, next, |vault| vault.write_verified(&account, key.trim()))?;
+        save_credential(s, next, &account, key.trim())?;
         secret.set(String::new());
         s.modal.set(None);
         Ok(())
@@ -464,8 +482,7 @@ pub fn list(s: Studio) -> View {
                             }
                             let mut next = s.prefs.get_untracked();
                             next.remove_service(&id);
-                            if let Err(e) = change_service(s, next, |vault| vault.delete(&account))
-                            {
+                            if let Err(e) = save_credential(s, next, &account, "") {
                                 s.message.set(e)
                             }
                         };

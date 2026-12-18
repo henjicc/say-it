@@ -52,9 +52,7 @@ use windows::Win32::System::Threading::{
     CreateMutexA, CreateSemaphoreA, ReleaseMutex, ReleaseSemaphore, WaitForSingleObject,
 };
 
-/// 固定的 Spout2 发送端名称：纯 ASCII，兼容所有 Windows 区域设置的 ANSI 共享内存名，
-/// OBS 里选定一次后重启可直接复用。
-pub(crate) const SPOUT_SENDER_NAME: &str = "SayIt Live Captions";
+use super::{PRESERVE_ACTIVE_SENDER, SPOUT_SENDER_NAME};
 
 const SPOUT_SENDER_NAMES_MAP: &str = "SpoutSenderNames";
 const SPOUT_ACTIVE_SENDER_MAP: &str = "ActiveSenderName";
@@ -95,7 +93,7 @@ const _: () = {
     assert!(offset_of!(SharedTextureInfo, partner_id) == 276);
 };
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct SpoutSubtitleStatus {
     pub(crate) supported: bool,
@@ -426,6 +424,13 @@ impl SpoutIpc {
         };
         if let Some(mut guard) = map.lock() {
             let buf = guard.as_mut_slice();
+            if PRESERVE_ACTIVE_SENDER {
+                // 在同一把锁下检查和写入，避免覆盖另一个进程刚选中的发送端。
+                let end = buf.iter().position(|b| *b == 0).unwrap_or(buf.len());
+                if end != 0 && &buf[..end] != self.sender_name.as_bytes() {
+                    return;
+                }
+            }
             buf.fill(0);
             let bytes = name.as_bytes();
             let len = bytes.len().min(SPOUT_MAX_NAME_LEN - 1);

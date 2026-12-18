@@ -24,6 +24,8 @@ mod audio_dsp;
 #[cfg(any(windows, target_os = "macos"))]
 mod benchmark;
 #[cfg(any(windows, target_os = "macos"))]
+mod broadcast;
+#[cfg(any(windows, target_os = "macos"))]
 #[path = "../../src-tauri/src/application/learning/correction.rs"]
 mod correction;
 #[cfg(any(windows, target_os = "macos"))]
@@ -57,6 +59,8 @@ mod shortcuts;
 mod startup;
 #[cfg(any(windows, target_os = "macos"))]
 mod state;
+#[cfg(windows)]
+mod texture;
 mod widgets;
 
 #[cfg(any(windows, target_os = "macos"))]
@@ -192,14 +196,19 @@ fn desktop_app() -> AnyElement {
     panel.transparent = Some(true);
     panel.activate = Some(false);
     panel.resizable = Some(false);
+    let desktop_caption = broadcast::route(s);
     let caption = desk::window()
         .id("captions")
         .title("实时字幕 · 测试版")
         .kind(WindowKind::Panel)
         .attributes(panel.clone())
         .default_size(size(px(720.), px(118.)))
-        .open(s.floating)
-        .on_open_change(move |e| s.floating.set(e.open))
+        .open(desktop_caption)
+        .on_open_change(move |e| {
+            if !e.open && desktop_caption.get_untracked() {
+                s.floating.set(false)
+            }
+        })
         .content(move || workspace::caption(s));
     let position = desk::displays()
         .into_iter()

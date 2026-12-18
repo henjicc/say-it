@@ -70,6 +70,10 @@ pub fn preferences(persist: bool, message: Signal<String>) -> (Signal<Preference
     if let Some(old) = prefs.legacy_size.take() {
         prefs.style.size = [26, 34, 42][old.min(2)]
     }
+    #[cfg(any(windows, target_os = "macos"))]
+    if prefs.broadcast.mode > if cfg!(windows) { 2 } else { 1 } {
+        prefs.broadcast.mode = 0
+    }
     let style = &mut prefs.style;
     style.translation_layout = style.translation_layout.min(2);
     style.scroll = style.scroll.min(1);

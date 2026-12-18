@@ -69,7 +69,7 @@ pub fn popup(s: Studio, kind: picker::Picker) -> bool {
         HistoryType => "type",
         HistoryStatus => "status",
         Run => "runs",
-        BenchScene => "scene",
+        BenchScene | ObsScene => "scene",
         Probe(..) => "duration",
         Setup(_) => "setupmodel",
         Compare(0) => "model",
@@ -351,6 +351,21 @@ fn Preview() -> impl IntoElement {
                     .recording
                     .update(|r| r.alignment = Some((0, corrected, 0)));
             }
+        }
+        Some("scene") if page == Page::Captions => {
+            s.broadcast
+                .scenes
+                .set(vec!["测试场景".into(), "备用场景".into()]);
+            s.prefs.update(|p| p.broadcast.mode = 1);
+        }
+        Some("obsposition") => {
+            s.prefs.update(|p| p.broadcast.mode = 1);
+            s.modal.set(Some((Page::Captions, 6)));
+        }
+        Some("spout" | "obs") => {
+            let spout = std::env::args().nth(11).as_deref() == Some("spout");
+            s.prefs
+                .update(|p| p.broadcast.mode = if spout { 2 } else { 1 });
         }
         Some("track" | "captionexport" | "cueedit" | "cuewave") => {
             let doc = s.caption_document(s.tab.get_untracked());

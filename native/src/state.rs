@@ -376,6 +376,7 @@ pub struct Studio {
     pub history_kind: Signal<usize>,
     pub history_status: Signal<usize>,
     task_name: Stored<&'static str>,
+    pub broadcast: crate::broadcast::Output,
     pub floating: Signal<bool>,
     pub orb: Signal<bool>,
     caption_media: Signal<Option<std::path::PathBuf>>,
@@ -585,6 +586,10 @@ impl Studio {
             history_kind: signal(0),
             history_status: signal(0),
             task_name: stored(""),
+            broadcast: crate::broadcast::Output::new(
+                prefs.with_untracked(|p| p.broadcast.clone()),
+                !persist,
+            ),
             floating: signal(false),
             orb: signal(false),
             caption_media: signal(None),
@@ -1008,8 +1013,9 @@ impl Studio {
         }
         self.finish_exit();
     }
-    fn finish_exit(self) {
+    pub(crate) fn finish_exit(self) {
         if self.exiting.get()
+            && !self.broadcast.busy.get_untracked()
             && self.busy.get_untracked().is_none()
             && self.downloads.progress.get_untracked().is_none()
         {

@@ -1,0 +1,907 @@
+use super::*;
+use application::CaptionStyle;
+use client::{ObsConnectionRequest, ObsOverlayLayoutRequest};
+use obws::requests::inputs::InputId;
+use serde::{Deserialize, Serialize};
+use server::{
+    ObsOverlayRuntime, ObsOverlaySettings, ObsOverlaySnapshot, ObsOverlayStyle, overlay_url,
+};
+use std::time::Duration;
+use tokio::sync::oneshot;
+use uuid::Uuid;
+
+#[path = "../../src-tauri/src/obs_overlay/client.rs"]
+mod client;
+#[path = "../../src-tauri/src/obs_overlay/server.rs"]
+mod server;
+
+const PORT: u16 = 57322;
+const TOKEN: &str = "obs:caption:token";
+fn format_error_chain(e: &(dyn std::error::Error + 'static)) -> String {
+    std::iter::successors(Some(e), |v| v.source())
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("：")
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Source {
+    input: Uuid,
+    scene: Uuid,
+    name: String,
+    size: (u32, u32),
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub mode: usize,
+    host: String,
+    port: u16,
+    canvas: [u32; 2],
+    source: Option<Source>,
+}
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            mode: 0,
+            host: server::default_obs_host(),
+            port: server::default_obs_port(),
+            canvas: [
+                server::default_obs_canvas_width(),
+                server::default_obs_canvas_height(),
+            ],
+            source: None,
+        }
+    }
+}
+impl Settings {
+    fn account(&self) -> String {
+        format!("obs:socket:{}:{}", self.host, self.port)
+    }
+    fn fields(&self, token: String) -> ObsOverlaySettings {
+        ObsOverlaySettings {
+            token,
+            port: PORT,
+            obs_host: self.host.clone(),
+            obs_port: self.port,
+            obs_canvas_width: self.canvas[0],
+            obs_canvas_height: self.canvas[1],
+            input_uuid: self.source.as_ref().map(|v| v.input.to_string()),
+            scene_uuid: self.source.as_ref().map(|v| v.scene.to_string()),
+            source_name: self.source.as_ref().map(|v| v.name.clone()),
+            ..Default::default()
+        }
+    }
+}
+
+fn token(s: Studio) -> Result<String, String> {
+    if let Some(v) = services::credential(services::directory(), TOKEN)? {
+        Uuid::parse_str(&v).map_err(|_| "测试版字幕服务凭据无效。")?;
+        return Ok(v);
+    }
+    let value = Uuid::new_v4().simple().to_string();
+    services::save_credential(s, s.prefs.get_untracked(), TOKEN, &value)?;
+    Ok(value)
+}
+pub(super) fn style(p: &CaptionStyle) -> ObsOverlayStyle {
+    let curves = ["ease-out", "ease-in-out", "linear", "ease-in"];
+    ObsOverlayStyle {
+        display_mode: if p.scroll == 1 { "scroll" } else { "replace" }.into(),
+        font_family: p.font.clone(),
+        font_size: (1080. * p.size as f64 / 1000.).round() as u32,
+        font_size_percent: p.size as f64 / 10.,
+        line_count: p.lines as u32,
+        width_percent: p.width as f64,
+        text_color: format!("#{:06x}", p.ink),
+        background_color: format!(
+            "rgba({}, {}, {}, {:.2})",
+            p.back >> 16,
+            (p.back >> 8) & 255,
+            p.back & 255,
+            p.opacity as f32 / 100.
+        ),
+        rounded: p.radius as u32,
+        motion_enabled: p.motion,
+        motion_duration_ms: p.motion_ms as u32,
+        motion_easing: curves[p.motion_curve].into(),
+        fade_enabled: p.fade,
+        fade_duration_ms: p.fade_ms as u32,
+        fade_easing: curves[p.fade_curve].into(),
+        translation_enabled: p.translate,
+        translation_layout: if p.translation_layout == 2 {
+            "translationOnly"
+        } else {
+            "bilingual"
+        }
+        .into(),
+        translation_order: if p.translation_layout == 0 {
+            "translationFirst"
+        } else {
+            "originalFirst"
+        }
+        .into(),
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Output {
+    pub scene: Signal<usize>,
+    pub scenes: Signal<Vec<String>>,
+    host: Signal<String>,
+    port: Signal<String>,
+    password: Signal<Option<String>>,
+    saved: Signal<bool>,
+    pub busy: Signal<bool>,
+    owner: Owner,
+    token: Signal<String>,
+    error: Signal<String>,
+    service_error: Signal<String>,
+    requested: Signal<bool>,
+    connected: Signal<bool>,
+    confirm: Signal<bool>,
+}
+impl Output {
+    pub fn new(settings: Settings, preview: bool) -> Self {
+        Self {
+            scene: signal(0),
+            scenes: signal(vec![]),
+            host: signal(settings.host),
+            port: signal(settings.port.to_string()),
+            password: signal(None),
+            saved: signal(false),
+            busy: signal(false),
+            owner: Owner::current(),
+            token: signal(if preview {
+                "example".into()
+            } else {
+                String::new()
+            }),
+            error: signal(String::new()),
+            service_error: signal(String::new()),
+            requested: signal(false),
+            connected: signal(false),
+            confirm: signal(false),
+        }
+    }
+    fn prepare(self, s: Studio) -> Result<(), String> {
+        if self.token.with_untracked(|v| !v.is_empty()) {
+            return Ok(());
+        }
+        let key = s.prefs.with_untracked(|p| p.broadcast.account());
+        self.saved
+            .set(services::credential(services::directory(), &key)?.is_some());
+        self.token.set(token(s)?);
+        Ok(())
+    }
+    pub fn can_select(self) -> bool {
+        !self.busy.get() && self.scenes.with(|v| !v.is_empty())
+    }
+    pub fn scene_label(self) -> String {
+        self.scenes
+            .with(|v| v.get(self.scene.get()).cloned())
+            .unwrap_or_else(|| "请先连接 OBS".into())
+    }
+    fn invalidate(self) {
+        self.scenes.set(vec![]);
+        self.confirm.set(false);
+        self.error.set(String::new());
+    }
+    fn url(self, s: Studio) -> String {
+        let token = self.token.get();
+        if token.is_empty() || self.service_error.with(|e| !e.is_empty()) {
+            return String::new();
+        }
+        overlay_url(&s.prefs.with(|p| p.broadcast.fields(token)))
+    }
+}
+
+// OBS 的常驻浏览器源需要能在切换输出后重新连接。监听器仅由输出设置或已启用的浏览器源启动。
+fn serve(s: Studio) -> Result<tokio::sync::watch::Sender<ObsOverlaySnapshot>, String> {
+    let o = s.broadcast;
+    o.prepare(s)?;
+    let settings = s
+        .prefs
+        .with_untracked(|p| p.broadcast.fields(o.token.get_untracked()));
+    let runtime = ObsOverlayRuntime::default();
+    let app = runtime.router(&settings);
+    let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, PORT))
+        .map_err(|e| format!("本地字幕服务无法监听端口 {PORT}：{e}"))?;
+    listener.set_nonblocking(true).map_err(|e| e.to_string())?;
+    let rt = engine::local_runtime()?;
+    let (stop, stopped) = oneshot::channel::<()>();
+    let (end, ended) = oneshot::channel();
+    let worker = std::thread::Builder::new()
+        .name("caption-source".into())
+        .spawn(move || {
+            let result = rt.block_on(async move {
+                let listener = tokio::net::TcpListener::from_std(listener)?;
+                tokio::select! {
+                    _=stopped=>Ok(()),
+                    result=axum::serve(listener,app).into_future()=>result
+                }
+            });
+            let _ = end.send(result);
+        })
+        .map_err(|e| e.to_string())?;
+    spawn(async move {
+        let err = match ended.await {
+            Ok(Ok(())) => return,
+            Ok(Err(e)) => e.to_string(),
+            Err(e) => e.to_string(),
+        };
+        o.connected.set(false);
+        o.service_error.set(format!("本地字幕服务已中断：{err}"))
+    });
+    cleanup(move || {
+        let _ = stop.send(());
+        if worker.join().is_err() {
+            eprintln!("字幕服务线程异常退出")
+        }
+    });
+    Ok(runtime.snapshot_tx)
+}
+
+pub fn route(s: Studio) -> Memo<bool> {
+    let mode = computed(move || s.prefs.with(|p| p.broadcast.mode));
+    let o = s.broadcast;
+    let pending = computed(move || {
+        s.prefs.with(|p| {
+            let source = p.broadcast.source.as_ref()?;
+            let size = dimensions(p.broadcast.canvas, &style(&p.style));
+            (source.size != size).then_some(size)
+        })
+    });
+    effect(move || {
+        if mode.get() != 1
+            || pending.get().is_none()
+            || o.busy.get()
+            || o.error.with(|v| !v.is_empty())
+            || !(o.connected.get() || o.can_select())
+        {
+            return;
+        }
+        set_timeout(Duration::from_millis(300), move || {
+            o.send(s, Action::Resize)
+        });
+    });
+    let active = computed(move || s.busy.get() == Some((Page::Captions, Activity::Mic)));
+    let appearance = computed(move || demo::caption_style(s));
+    effect(move || {
+        if mode.get() == 1 {
+            o.requested.set(true)
+        }
+    });
+    effect(move || {
+        if !o.requested.get() {
+            return;
+        }
+        let tx = match serve(s) {
+            Ok(tx) => tx,
+            Err(e) => {
+                o.service_error.set(e.clone());
+                s.message.set(e);
+                return;
+            }
+        };
+        let monitor = tx.clone();
+        set_interval(Duration::from_millis(250), move || {
+            let live = monitor.receiver_count() > 0;
+            if o.connected.get_untracked() != live {
+                o.connected.set(live)
+            }
+        });
+        effect(move || {
+            if mode.get() != 1 {
+                tx.send_replace(ObsOverlaySnapshot::default());
+                return;
+            }
+            let tx = tx.clone();
+            stream(s, active, move |original_text, translation_text| {
+                tx.send_replace(ObsOverlaySnapshot {
+                    original_text,
+                    translation_text,
+                    style: style(&appearance.get()),
+                });
+            });
+        });
+    });
+    #[cfg(windows)]
+    effect(move || {
+        if mode.get() != 2 {
+            return;
+        }
+        crate::texture::start(appearance);
+        stream(s, active, move |original, translation| {
+            crate::texture::publish(original, translation, &appearance.get())
+        });
+    });
+    computed(move || {
+        s.floating.get()
+            && match mode.get() {
+                1 => !o.connected.get(),
+                2 => !cfg!(windows),
+                _ => true,
+            }
+    })
+}
+
+fn stream(s: Studio, active: Memo<bool>, send: impl Fn(String, String) + 'static) {
+    let send = std::rc::Rc::new(send);
+    effect(move || {
+        let phrase = if !s.floating.get() {
+            None
+        } else if active.get() {
+            Some([s.live_caption, s.translated])
+        } else {
+            Some(demo::subtitle_sample(s))
+        };
+        let send = send.clone();
+        effect(move || {
+            let [original, translation] =
+                phrase.map(|v| v.map(|line| line.get())).unwrap_or_default();
+            send(original, translation)
+        });
+    })
+}
+#[derive(Clone, Copy, PartialEq)]
+enum Action {
+    Connect,
+    Install,
+    Remove,
+    Resize,
+}
+
+struct Request {
+    action: Action,
+    reuse_password: bool,
+    directory: Option<std::path::PathBuf>,
+    next: Settings,
+    password: Option<String>,
+    token: String,
+    scene: String,
+    style: ObsOverlayStyle,
+}
+struct Reply {
+    next: Settings,
+    password: Option<String>,
+    scenes: Option<Vec<String>>,
+    notice: String,
+}
+fn dimensions(canvas: [u32; 2], p: &ObsOverlayStyle) -> (u32, u32) {
+    client::overlay_source_dimensions(
+        canvas[0],
+        canvas[1],
+        &ObsOverlayLayoutRequest {
+            display_mode: p.display_mode.clone(),
+            width_percent: p.width_percent,
+            font_size_percent: p.font_size_percent,
+            line_count: p.line_count,
+            translation_enabled: p.translation_enabled,
+            translation_layout: p.translation_layout.clone(),
+        },
+    )
+}
+fn endpoint(settings: &mut Settings, host: &str, port: &str) -> Result<(), String> {
+    let host = host.trim();
+    if host.is_empty()
+        || !host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+    {
+        return Err("请填写 IP 地址或主机名。".into());
+    }
+    let port = port
+        .trim()
+        .parse::<u16>()
+        .ok()
+        .filter(|v| *v != 0)
+        .ok_or("端口必须在 1 到 65535 之间。")?;
+    if settings.source.is_some() && (settings.host != host || settings.port != port) {
+        return Err("请先在已连接的 OBS 上卸载测试版字幕源，再切换地址。".into());
+    }
+    settings.host = host.to_owned();
+    settings.port = port;
+    Ok(())
+}
+
+fn owns_url(url: &str, token: &str) -> bool {
+    !token.is_empty()
+        && url.split('&').next()
+            == Some(&format!(
+                "http://127.0.0.1:{PORT}/obs/overlay?token={token}"
+            ))
+}
+
+impl Request {
+    async fn execute(mut self) -> Result<Reply, String> {
+        let mut settings = self.next.fields(self.token);
+        let auth = ObsConnectionRequest {
+            host: self.next.host.clone(),
+            port: self.next.port,
+            password: match &self.password {
+                Some(v) => Some(v.clone()),
+                None if self.reuse_password => {
+                    services::credential(self.directory, &self.next.account())?
+                }
+                None => None,
+            },
+        };
+        let mut scenes = None;
+        let notice = if self.action == Action::Connect {
+            let status = client::inspect(&auth).await?;
+            if !status.browser_source_available {
+                return Err("OBS 已连接，但未检测到 Browser Source，无法自动安装字幕源。".into());
+            }
+            self.next.canvas = [status.canvas_width, status.canvas_height];
+            scenes = Some(status.scenes.into_iter().map(|s| s.name).collect());
+            format!("已连接 OBS {}", status.obs_version)
+        } else {
+            let conn = client::connect(&auth).await?;
+            let mut present = false;
+            if let Some(source) = &self.next.source {
+                let inputs = conn.inputs().list(None).await.map_err(client::obs_error)?;
+                if let Some(input) = inputs.iter().find(|v| v.id.uuid == source.input) {
+                    let current = conn
+                        .inputs()
+                        .settings::<serde_json::Value>(InputId::Uuid(source.input))
+                        .await
+                        .map_err(client::obs_error)?;
+                    if current.kind != client::OBS_BROWSER_SOURCE_KIND
+                        || !current.settings["url"]
+                            .as_str()
+                            .is_some_and(|v| owns_url(v, &settings.token))
+                    {
+                        if self.action == Action::Remove {
+                            self.next.source = None;
+                            return Ok(Reply {
+                                next: self.next,
+                                password: None,
+                                scenes: None,
+                                notice: "来源已被更换，仅解除关联，未修改 OBS。".into(),
+                            });
+                        }
+                        return Err("该来源已被更换，未修改 OBS。确认卸载可解除本地关联。".into());
+                    }
+                    present = true;
+                    settings.source_name = Some(input.id.name.clone());
+                }
+            }
+            if self.action == Action::Remove {
+                if present {
+                    client::remove(&conn, &mut settings).await?
+                }
+                self.next.source = None;
+                "已卸载字幕源".into()
+            } else {
+                let video = conn
+                    .config()
+                    .video_settings()
+                    .await
+                    .map_err(client::obs_error)?;
+                self.next.canvas = [video.base_width, video.base_height];
+                let (source_width, source_height) = dimensions(self.next.canvas, &self.style);
+                if self.action == Action::Resize {
+                    let Some(source) = self.next.source.as_ref().filter(|_| present) else {
+                        return Err("字幕源不存在，请重新安装。".into());
+                    };
+                    let values = client::browser_source_settings(
+                        &overlay_url(&self.next.fields(settings.token)),
+                        source_width,
+                        source_height,
+                    );
+                    conn.inputs()
+                        .set_settings(obws::requests::inputs::SetSettings {
+                            input: InputId::Uuid(source.input),
+                            settings: &values,
+                            overlay: Some(true),
+                        })
+                        .await
+                        .map_err(client::obs_error)?;
+                    if let Some(source) = &mut self.next.source {
+                        source.size = (source_width, source_height)
+                    }
+                    String::new()
+                } else {
+                    let request = client::ObsInstallRequest {
+                        connection: auth,
+                        scene_name: self.scene,
+                        source_width,
+                        source_height,
+                    };
+                    client::install(&conn, &request, &mut settings, "说吧!实时字幕 · 测试版")
+                        .await?;
+                    let id = |v: Option<String>| {
+                        v.and_then(|v| v.parse::<Uuid>().ok())
+                            .ok_or("OBS 返回的来源编号无效")
+                    };
+                    self.next.source = Some(Source {
+                        size: (source_width, source_height),
+                        input: id(settings.input_uuid)?,
+                        scene: id(settings.scene_uuid)?,
+                        name: settings.source_name.ok_or("字幕源名称为空")?,
+                    });
+                    self.next.canvas = [settings.obs_canvas_width, settings.obs_canvas_height];
+                    "字幕源已放到画布底部".into()
+                }
+            }
+        };
+        Ok(Reply {
+            next: self.next,
+            password: self.password,
+            scenes,
+            notice,
+        })
+    }
+}
+
+impl Output {
+    fn send(self, s: Studio, action: Action) {
+        if s.preview || self.busy.get_untracked() {
+            return;
+        }
+        if !s.can_save {
+            self.error.set("偏好不可保存，无法更改 OBS 配置。".into());
+            return;
+        }
+        if action == Action::Remove && !self.confirm.get_untracked() {
+            self.confirm.set(true);
+            return;
+        }
+        if action != Action::Resize {
+            self.confirm.set(false)
+        }
+        let mut next = s.prefs.with_untracked(|p| p.broadcast.clone());
+        if action != Action::Resize
+            && let Err(err) = endpoint(
+                &mut next,
+                &self.host.get_untracked(),
+                &self.port.get_untracked(),
+            )
+        {
+            self.error.set(err);
+            return;
+        }
+        let changed = next.account() != s.prefs.with_untracked(|p| p.broadcast.account());
+        let request = Request {
+            next,
+            action,
+            password: if action == Action::Resize {
+                None
+            } else {
+                self.password.get_untracked()
+            },
+            reuse_password: !changed,
+            directory: services::directory(),
+            token: self.token.get_untracked(),
+            scene: self.scene_label(),
+            style: s.prefs.with_untracked(|p| style(&p.style)),
+        };
+        if action == Action::Connect {
+            self.invalidate()
+        }
+        self.error.set(String::new());
+        self.busy.set(true);
+        let (tx, rx) = oneshot::channel();
+        let launch = std::thread::Builder::new()
+            .name("obs-control".into())
+            .spawn(move || {
+                let result = engine::local_runtime().and_then(|rt| {
+                    rt.block_on(async {
+                        tokio::time::timeout(Duration::from_secs(15), request.execute())
+                            .await
+                            .map_err(|_| "OBS 操作超时，请检查连接。")?
+                    })
+                });
+                let _ = tx.send(result);
+            });
+        if let Err(e) = launch {
+            self.busy.set(false);
+            self.error.set(e.to_string());
+            return;
+        }
+        // 切页会销毁面板，连接回执需在工作台作用域保存。
+        self.owner.run(|| {
+            spawn(async move {
+                let result = rx
+                    .await
+                    .map_err(|e| e.to_string())
+                    .and_then(|v| v)
+                    .and_then(|reply| self.apply(s, reply));
+                if let Err(e) = result {
+                    self.error.set(e.clone());
+                    s.message.set(e);
+                }
+                self.busy.set(false);
+                s.finish_exit();
+            })
+        });
+    }
+    fn apply(self, s: Studio, mut reply: Reply) -> Result<(), String> {
+        let mut prefs = s.prefs.get_untracked();
+        let changed = prefs.broadcast.account() != reply.next.account();
+        reply.next.mode = prefs.broadcast.mode;
+        prefs.broadcast = reply.next;
+        if let Some(secret) = reply.password {
+            let key = prefs.broadcast.account();
+            services::save_credential(s, prefs, &key, &secret)?;
+            self.saved.set(!secret.is_empty());
+            self.password.set(None);
+        } else {
+            if changed {
+                self.saved.set(false)
+            }
+            s.prefs.set(prefs)
+        }
+        if let Some(scenes) = reply.scenes {
+            let label = self.scene_label();
+            self.scene
+                .set(scenes.iter().position(|v| *v == label).unwrap_or_default());
+            self.scenes.set(scenes);
+        }
+        if !reply.notice.is_empty() {
+            s.message.set(reply.notice)
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn copy_row(s: Studio, label: &str, read: impl Fn() -> String + Copy + 'static) -> View {
+    let t = theme();
+    row(
+        label,
+        view()
+            .flex_row()
+            .items_center()
+            .w(px(256.))
+            .h(px(30.))
+            .bg(rgb(t.surface))
+            .rounded(px(7.))
+            .border_1()
+            .border_color(rgb(t.line))
+            .pl(px(12.))
+            .pr(px(4.))
+            .child(
+                text(read)
+                    .font_family(FONT)
+                    .text_size(px(13.))
+                    .text_color(rgb(t.fg))
+                    .flex_1()
+                    .min_w(px(0.))
+                    .truncate(),
+            )
+            .child(copy_button(read, s.message).disabled(move || read().is_empty())),
+    )
+}
+
+pub(super) fn group_header(label: &str, hint: &str, action: View) -> View {
+    view()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .pt(px(26.))
+        .pb(px(5.))
+        .child(
+            line(label, 12., theme().muted)
+                .font_weight(FontWeight::MEDIUM)
+                .tooltip(line(hint, 12., theme().fg).max_w(px(320.))),
+        )
+        .child(action)
+}
+
+fn browser(s: Studio) -> View {
+    let o = s.broadcast;
+    if !s.preview {
+        o.requested.set(true)
+    }
+    let field = move |label: &'static str, value: Signal<String>, width: f32| {
+        row(
+            label,
+            editor(
+                label,
+                "",
+                30.,
+                move || value.get(),
+                move |v| {
+                    value.set(v.to_owned());
+                    o.invalidate();
+                    o.password.set(None);
+                },
+            )
+            .readonly(o.busy)
+            .text_size(px(13.))
+            .w(px(width)),
+        )
+    };
+    let visible = signal(false);
+    let installed = computed(move || s.prefs.with(|p| p.broadcast.source.is_some()));
+    view()
+        .gap(px(2.))
+        .child(
+            group("本地字幕服务").pt(px(30.)).pb(px(9.)).tooltip(
+                line(
+                    "添加浏览器来源后，选择 OBS 输出即可显示字幕。字体、颜色和背景跟随字幕样式。",
+                    12.,
+                    theme().fg,
+                )
+                .max_w(px(330.)),
+            ),
+        )
+        .child(copy_row(s, "字幕源 URL", move || o.url(s)))
+        .child(group_header(
+            "连接 OBS",
+            "安装后，字幕样式会自动同步到 OBS。",
+            button("连接 OBS", false, move || o.send(s, Action::Connect)).disabled(o.busy),
+        ))
+        .child(field("地址", o.host, 256.))
+        .child(field("端口", o.port, 128.))
+        .child(row(
+            "密码",
+            view()
+                .w(px(256.))
+                .relative()
+                .justify_center()
+                .child(
+                    editor(
+                        "OBS 密码",
+                        move || {
+                            if o.saved.get()
+                                && o.password.with(Option::is_none)
+                                && s.prefs.with(|p| {
+                                    p.broadcast.host == o.host.get()
+                                        && p.broadcast.port.to_string() == o.port.get()
+                                })
+                            {
+                                "输入新密码可覆盖当前配置".to_owned()
+                            } else {
+                                "未启用认证可留空".to_owned()
+                            }
+                        },
+                        30.,
+                        move || o.password.get().unwrap_or_default(),
+                        move |v| {
+                            o.password.set(Some(v.into()));
+                            o.invalidate()
+                        },
+                    )
+                    .masked(move || !visible.get())
+                    .readonly(o.busy)
+                    .pr(px(40.))
+                    .text_size(px(13.)),
+                )
+                .child(
+                    tool(
+                        "显示或隐藏密码",
+                        "M2 12Q6 4 12 4T22 12Q18 20 12 20T2 12ZM15 12a3 3 0 1 1-6 0 3 3 0 1 1 6 0",
+                        move || visible.update(|v| *v = !*v),
+                    )
+                    .absolute()
+                    .right(px(5.)),
+                ),
+        ))
+        .child(picker::dropdown(s, picker::Picker::ObsScene))
+        .child(row(
+            "字幕源",
+            view()
+                .flex_row()
+                .gap(px(8.))
+                .child(dynamic(move || {
+                    let t = theme();
+                    action("卸载字幕源", move || o.send(s, Action::Remove))
+                        .child(line(
+                            if o.confirm.get() {
+                                "确认卸载"
+                            } else {
+                                "卸载字幕源"
+                            },
+                            12.,
+                            RED,
+                        ))
+                        .bg(rgb(blend(t.surface, RED, 10)))
+                        .border_1()
+                        .border_color(rgb(blend(t.surface, RED, 18)))
+                        .h(px(26.))
+                        .disabled(move || o.busy.get() || !installed.get())
+                }))
+                .child(dynamic(move || {
+                    button(
+                        if installed.get() {
+                            "更新字幕源"
+                        } else {
+                            "安装字幕源"
+                        },
+                        true,
+                        move || o.send(s, Action::Install),
+                    )
+                    .h(px(26.))
+                    .disabled(move || {
+                        !o.can_select()
+                            || o.token.with(String::is_empty)
+                            || o.service_error.with(|e| !e.is_empty())
+                    })
+                })),
+        ))
+        .child(when(
+            move || o.confirm.get(),
+            move || {
+                row(
+                    "将从 OBS 移除测试版字幕源",
+                    button("取消", false, move || o.confirm.set(false)),
+                )
+            },
+        ))
+        .child(
+            text(move || {
+                [o.service_error.get(), o.error.get()]
+                    .into_iter()
+                    .filter(|v| !v.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .text_size(px(12.))
+            .font_family(FONT)
+            .text_color(rgb(RED)),
+        )
+}
+pub fn panel(s: Studio) -> View {
+    let mode = computed(move || s.prefs.with(|p| p.broadcast.mode));
+    let names = if cfg!(windows) {
+        &["桌面", "OBS 浏览器源", "OBS (Spout2)"][..]
+    } else {
+        &["桌面", "OBS"][..]
+    };
+    view().child(row("显示在",segments(names,move||mode.get(),move|i|s.prefs.update(|p|p.broadcast.mode=i)).w(px(if cfg!(windows){274.}else{116.})))
+        .tooltip(line(if cfg!(windows){"桌面显示悬浮字幕。OBS 浏览器源断连时回到桌面。Spout2 共享透明纹理，桌面始终隐藏。"}else{"选择 OBS 时通过本地网页输出，断连后回到桌面。"},12.,theme().fg).max_w(px(320.))))
+        .child(dynamic(move||{
+            #[cfg(windows)]
+            if mode.get()==2{return crate::texture::panel(s)}
+            browser(s)
+        }))
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn beta_source_is_bound_to_its_loopback_port_and_exact_token() {
+        let prefs = Settings::default();
+        let url = overlay_url(&prefs.fields("sample".into()));
+        assert!(owns_url(&url, "sample"));
+        assert!(!owns_url(&url, "sam"));
+        assert!(!owns_url(&url.replace("57322", "57321"), "sample"));
+        assert!(!owns_url(
+            &url.replace("127.0.0.1", "example.org"),
+            "sample"
+        ));
+        assert!(!serde_json::to_string(&prefs).unwrap().contains("sample"));
+    }
+    #[test]
+    fn changing_endpoint_never_reuses_another_servers_password() {
+        let mut target = Settings::default();
+        let key = target.account();
+        assert!(endpoint(&mut target, "localhost/path", "4455").is_err());
+        endpoint(&mut target, "127.0.0.1", "4456").unwrap();
+        assert_ne!(key, target.account());
+        target.source = Some(Source {
+            input: Uuid::nil(),
+            scene: Uuid::nil(),
+            name: "example".into(),
+            size: (800, 120),
+        });
+        assert!(endpoint(&mut target, "127.0.0.1", "4455").is_err());
+    }
+    #[test]
+    fn caption_style_preserves_order_and_translation_only_height() {
+        let mut p = CaptionStyle {
+            translate: true,
+            scroll: 1,
+            lines: 3,
+            ..Default::default()
+        };
+        let pair = style(&p);
+        assert_eq!(pair.translation_order, "translationFirst");
+        p.translation_layout = 2;
+        let single = style(&p);
+        assert_eq!(single.translation_layout, "translationOnly");
+        assert!(dimensions([1920, 1080], &pair).1 > dimensions([1920, 1080], &single).1);
+        assert_eq!(single.background_color, "rgba(5, 7, 10, 0.72)");
+    }
+}

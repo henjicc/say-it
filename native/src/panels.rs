@@ -1000,11 +1000,7 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
             .child(line("使用本地模型翻译当前字幕，保留时间轴。", 12., t.muted)),
         (Page::Captions, 4) => filters(s),
         (Page::Captions, 5) => style(s),
-        (Page::Captions, 6) => body.child(toggle(
-            "桌面字幕窗口",
-            move || s.floating.get(),
-            move || s.floating.update(|v| *v = !*v),
-        )),
+        (Page::Captions, 6) => crate::broadcast::panel(s),
         (Page::Captions, 7) => crate::script::form(s, !pro),
         (Page::Captions, _) => {
             let doc = s.imported;
@@ -1736,31 +1732,80 @@ fn style(s: Studio) -> View {
         )
     };
     let placement = move || {
-        view()
-            .child(
-                if pro || s.prefs.with_untracked(|p| p.style.position == 1) {
-                    dropdown(s, Picker::Anchor)
-                } else {
-                    row(
-                        "位置",
-                        segments(
-                            &["底部", "顶部"],
-                            move || s.prefs.with(|p| usize::from(p.style.position == 2)),
-                            move |i| s.prefs.update(|p| p.style.position = i * 2),
-                        )
-                        .w(px(110.)),
-                    )
+        let locked = computed(move || s.prefs.with(|p| p.broadcast.mode != 0));
+        let guard = move |v: View| {
+            view().relative().child(v).child(when(
+                move || locked.get(),
+                move || {
+                    view()
+                        .absolute()
+                        .inset(px(0.))
+                        .focusable(true)
+                        .role(AccessibilityRole::Button)
+                        .label("请在 OBS 中调整字幕位置")
+                        .tooltip(line(
+                            "当前输出到 OBS，请在 OBS 画布中调整字幕的位置。",
+                            12.,
+                            theme().fg,
+                        ))
+                        .on_press(move || s.modal.set(Some((Page::Captions, 6))))
                 },
-            )
-            .child(range(
-                s,
-                "位置偏移",
-                (-34, 40, 1),
-                |p| &mut p.offset,
-                |v| format!("{:.1}%", v as f32 / 2.),
+            ))
+        };
+        let center = computed(move || s.prefs.with(|p| p.style.position == 1));
+        let position = view().child(dynamic(move || {
+            if pro || center.get() {
+                dropdown(s, Picker::Anchor)
+            } else {
+                row(
+                    "位置",
+                    segments(
+                        &["底部", "顶部"],
+                        move || s.prefs.with(|p| usize::from(p.style.position == 2)),
+                        move |i| {
+                            if !locked.get_untracked() {
+                                s.prefs.update(|p| p.style.position = i * 2)
+                            }
+                        },
+                    )
+                    .w(px(110.))
+                    .disabled(move || locked.get()),
+                )
+            }
+        }));
+        view()
+            .gap(px(2.))
+            .child(guard(position))
+            .child(when(
+                move || locked.get(),
+                move || {
+                    line(
+                        "字幕位置请在 OBS 中调整，其他样式会自动同步。",
+                        12.,
+                        theme().muted,
+                    )
+                    .mb(px(8.))
+                },
+            ))
+            .child(guard(
+                slider(
+                    "位置偏移",
+                    (-34, 40, 1),
+                    12,
+                    move || s.prefs.with(|p| p.style.offset),
+                    move |v| {
+                        if !locked.get_untracked() {
+                            s.prefs.update(|p| p.style.offset = v)
+                        }
+                    },
+                    |v| format!("{:.1}%", v as f32 / 2.),
+                )
+                .opacity(move || if locked.get() { 0.5_f32 } else { 1. }),
             ))
     };
+    let title = |label: &str| group(label).pt(px(30.)).pb(px(7.));
     view()
+        .gap(px(2.))
         .child(select(
             s,
             "更新方式",
@@ -1769,7 +1814,7 @@ fn style(s: Studio) -> View {
         ))
         .when(!pro, |v| v.child(line_count()).child(placement()))
         .when(pro, |v| {
-            v.child(group("文字")).child(dropdown(s, Picker::Font))
+            v.child(title("文字")).child(dropdown(s, Picker::Font))
         })
         .child(range(
             s,
@@ -1780,7 +1825,7 @@ fn style(s: Studio) -> View {
         ))
         .when(pro, |v| {
             v.child(color_row(s, "字体颜色", |p| &mut p.ink))
-                .child(group("字幕框"))
+                .child(title("字幕框"))
         })
         .child(range(
             s,
@@ -1809,9 +1854,16 @@ fn style(s: Studio) -> View {
         ))
         .when(!pro, |v| v.child(presets(s)))
         .when(pro, |v| {
-            v.child(group("位置"))
-                .child(placement())
-                .child(group("动画"))
+            v.child(title("位置")).child(placement()).child(
+                title("动画").tooltip(
+                    line(
+                        "位移动画控制字幕切换和滚动时的移动效果，淡入动画让新出现的文字逐渐显示。",
+                        12.,
+                        theme().fg,
+                    )
+                    .max_w(px(320.)),
+                ),
+            )
         })
         .child(pref(s, "位移动画", |p| &mut p.style.motion))
         .when(pro, |v| {
@@ -2088,7 +2140,7 @@ fn color_picker(s: Studio, name: &'static str, key: ColorSetting, small: bool) -
         editor(
             name,
             "#FFFFFF",
-            28.,
+            if changing_theme { 28. } else { 30. },
             move || code.get(),
             move |v| {
                 code.set(v.into());
@@ -2128,7 +2180,7 @@ fn color_picker(s: Studio, name: &'static str, key: ColorSetting, small: bool) -
     } else if changing_theme {
         28.
     } else {
-        32.
+        30.
     };
     let face = action(name, move || opened.update(|v| *v = !*v))
         .element_ref(&anchor)
@@ -2153,6 +2205,7 @@ fn color_picker(s: Studio, name: &'static str, key: ColorSetting, small: bool) -
         .flex_row()
         .items_center()
         .gap(px(8.))
+        .when(!changing_theme, |v| v.flex_row_reverse())
         .when(!small, |v| {
             let saved = signal(current.get_untracked());
             effect(move || saved.set(current.get()));

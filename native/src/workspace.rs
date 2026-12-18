@@ -1623,11 +1623,13 @@ pub fn dialog(s: Studio) -> AnyElement {
             s.modal.set(parent.then_some((Settings, 3)));
         };
         let about = page == Settings && tab == 0;
+        let position = (page, tab) == (Captions, 6);
         let script = (page, tab) == (Captions, 7);
         let title = match (page, tab) {
             (Settings, 1) => "环境状态",
             (Settings, 2) => "选择提示音",
             (Settings, 3) => "音频与提示音设置",
+            (Captions, 6) => "请在 OBS 中调整字幕位置",
             (Captions, 4) => "实时字幕词语过滤",
             (Captions, _) => "文稿对齐",
             (Lexicon, 3) => "快捷短语",
@@ -1671,7 +1673,7 @@ pub fn dialog(s: Studio) -> AnyElement {
             .child(
                 view()
                     .w_full()
-                    .max_w(px(if script {
+                    .max_w(px(if position{448.}else if script {
                         600.
                     } else if about {
                         340.
@@ -1690,7 +1692,7 @@ pub fn dialog(s: Studio) -> AnyElement {
                         0.8
                     }))
                     .max_h(move || {
-                        Length::from(px(if script {
+                        Length::from(px(if position{216.}else if script {
                             580.
                         } else if about {
                             if s.developer.get() { 456. } else { 414. }
@@ -1737,7 +1739,7 @@ pub fn dialog(s: Studio) -> AnyElement {
                                         },
                                     ))
                                 })
-                                .child(tool("关闭", CLOSE, close).w(px(26.)).h(px(26.))),
+                                .when(!position,|v|v.child(tool("关闭", CLOSE, close).w(px(26.)).h(px(26.)))),
                         )
                         .when(script, |v| v.child(crate::script::form(s, true)))
                         .when(!script, |v| {
@@ -1750,7 +1752,10 @@ pub fn dialog(s: Studio) -> AnyElement {
                                         (Settings, _) => 4.,
                                         _ => 20.,
                                     }))
-                                    .child(if page == Settings && tab == 2 {
+                                    .child(if position{
+                                        view().gap(px(22.)).child(text("当前字幕输出目标为 OBS，因此“位置”和“位置偏移”由 OBS 画布控制。请在 OBS 中选中字幕源后，通过拖动、缩放或变换设置调整位置。").font_family(FONT).text_size(px(14.)).text_color(rgb(t.muted)).line_height(nsh_core::LineHeight::Multiple(1.7)))
+                                        .child(view().flex_row().justify_end().child(button("关闭",true,close)))
+                                    }else if page == Settings && tab == 2 {
                                         crate::cues::picker(s)
                                     } else if page == Settings && tab == 3 {
                                         crate::cues::sound(s, true)
