@@ -121,7 +121,7 @@ pub(super) fn punctuate(p: &Preferences, text: &str) -> Result<String, String> {
 
 #[derive(Default)]
 pub(super) struct Output {
-    pub finals: Vec<Cue>,
+    pub finals: Vec<(Cue, Vec<Cue>)>,
     pub partial: Option<String>,
 }
 impl Output {
@@ -137,7 +137,7 @@ impl Output {
                     text,
                 };
                 *start = end;
-                cue
+                (cue, Vec::new())
             })
             .collect();
         Self {
@@ -152,7 +152,11 @@ pub(super) enum Session {
     Sentence(Sentence),
 }
 impl Session {
-    pub fn new(p: &Preferences, usage: Recognition) -> Result<Self, String> {
+    pub fn new(
+        p: &Preferences,
+        usage: Recognition,
+        cancel: Arc<crate::cancellation::CancellationFlag>,
+    ) -> Result<Self, String> {
         let model = p.speech_model(usage);
         let pack = Pack::speech(p, model)?;
         match model {
@@ -169,8 +173,11 @@ impl Session {
                     0,
                 ))
             }
-            SpeechModel::SenseVoice | SpeechModel::FunAsr => Ok(Self::Sentence(Sentence::new(
+            _ => Ok(Self::Sentence(Sentence::new(
+                p,
+                model,
                 pack,
+                cancel,
                 !usage.uses_file_audio(),
             )?)),
         }
@@ -208,8 +215,110 @@ impl Session {
     }
 }
 
+enum Decoder {
+    Sherpa(OfflineRecognizer),
+    Gguf(Box<Gguf>),
+}
+
+struct Gguf {
+    model: transcribe::TranscribeRecognizer,
+    words: Vec<String>,
+    context: String,
+    recent: String,
+    draft: String,
+    cancel: Arc<crate::cancellation::CancellationFlag>,
+}
+
+impl Gguf {
+    fn run(
+        &mut self,
+        samples: &[f32],
+        live: bool,
+        partial: bool,
+    ) -> Result<transcribe::TranscribeOutput, String> {
+        let mode = if live {
+            transcribe::RunMode::Realtime
+        } else {
+            transcribe::RunMode::File
+        };
+        let result = self.model.recognize(
+            samples,
+            mode,
+            self.words.iter().map(String::as_str),
+            &self.context,
+            &[],
+            &self.recent,
+            (!self.draft.is_empty()).then_some(self.draft.as_str()),
+            Some(&self.cancel),
+        )?;
+        if partial {
+            self.draft.clone_from(&result.raw_text);
+        } else {
+            self.draft.clear();
+            transcribe::append_rolling_context(
+                &mut self.recent,
+                &result.text,
+                transcribe::MAX_ROLLING_CONTEXT_CHARS,
+            );
+        }
+        Ok(result)
+    }
+}
+
+impl Decoder {
+    fn preview(&self) -> bool {
+        match self {
+            Self::Sherpa(_) => true,
+            Self::Gguf(g) => g.model.fast_enough_for_preview(),
+        }
+    }
+    fn decode(
+        &mut self,
+        pcm: &[f32],
+        live: bool,
+        partial: bool,
+        start: u64,
+        end: u64,
+    ) -> Result<(String, Vec<words::LocalWord>), String> {
+        let mut padded;
+        let samples = if live && matches!(self, Self::Sherpa(_)) {
+            padded = vec![0.; RATE * 160 / 1000];
+            padded.extend_from_slice(pcm);
+            padded.resize(padded.len() + RATE * 320 / 1000, 0.);
+            padded.as_slice()
+        } else {
+            pcm
+        };
+        match self {
+            Self::Gguf(g) => {
+                let result = g.run(samples, live, partial)?;
+                let words = if live {
+                    Vec::new()
+                } else {
+                    words::words_from_timed_words(&result.words, &result.text, start, end)
+                };
+                Ok((result.text, words))
+            }
+            Self::Sherpa(recognizer) => {
+                let stream = recognizer.create_stream();
+                stream.accept_waveform(RATE as i32, samples);
+                recognizer.decode(&stream);
+                let result = stream.get_result().ok_or("离线模型未返回识别结果")?;
+                let words = match result.timestamps {
+                    Some(starts) if !live && starts.len() == result.tokens.len() => {
+                        let tokens = result.tokens.into_iter().zip(starts).collect::<Vec<_>>();
+                        words::words_from_tokens(&tokens, start, end)
+                    }
+                    _ => Vec::new(),
+                };
+                Ok((result.text.trim().to_owned(), words))
+            }
+        }
+    }
+}
+
 pub(super) struct Sentence {
-    recognizer: OfflineRecognizer,
+    recognizer: Decoder,
     vad: VoiceActivityDetector,
     live: bool,
     window: usize,
@@ -222,18 +331,42 @@ pub(super) struct Sentence {
 const RATE: usize = TARGET_SAMPLE_RATE as usize;
 const PREVIEW: usize = RATE * 8 / 10;
 impl Sentence {
-    fn new(pack: Pack, live: bool) -> Result<Self, String> {
+    fn new(
+        p: &Preferences,
+        model: SpeechModel,
+        pack: Pack,
+        cancel: Arc<crate::cancellation::CancellationFlag>,
+        live: bool,
+    ) -> Result<Self, String> {
         let params = &pack.params;
-        let mut config = OfflineRecognizerConfig::default();
-        config.model_config.sense_voice = OfflineSenseVoiceModelConfig {
-            model: Some(pack.path("model")?),
-            language: Some(online::string_param(params, "language", "auto")),
-            use_itn: params["useItn"].as_bool().unwrap_or(true),
+        let manifest = Package::Speech(model).manifest();
+        let recognizer = if manifest.data.engine == "transcribe-cpp" {
+            Decoder::Gguf(Box::new(Gguf {
+                model: transcribe::create_recognizer(&pack.path("model")?, params, &manifest.name)?,
+                words: if manifest.hotwords() {
+                    p.hotwords().collect()
+                } else {
+                    Vec::new()
+                },
+                context: p.context.clone(),
+                recent: String::new(),
+                draft: String::new(),
+                cancel,
+            }))
+        } else {
+            let mut config = OfflineRecognizerConfig::default();
+            config.model_config.sense_voice = OfflineSenseVoiceModelConfig {
+                model: Some(pack.path("model")?),
+                language: Some(online::string_param(params, "language", "auto")),
+                use_itn: params["useItn"].as_bool().unwrap_or(true),
+            };
+            config.model_config.tokens = Some(pack.path("tokens")?);
+            config.model_config.num_threads = online::int_param(params, "numThreads", 4);
+            config.model_config.provider = Some("cpu".into());
+            let recognizer = OfflineRecognizer::create(&config).ok_or("无法启动整句识别模型")?;
+
+            Decoder::Sherpa(recognizer)
         };
-        config.model_config.tokens = Some(pack.path("tokens")?);
-        config.model_config.num_threads = online::int_param(params, "numThreads", 4);
-        config.model_config.provider = Some("cpu".into());
-        let recognizer = OfflineRecognizer::create(&config).ok_or("无法启动整句识别模型")?;
         let window = online::int_param(params, "vadWindowSize", 512);
         let silence = online::float_param(params, "vadMinSilenceDuration", 1.2);
         let speech = online::float_param(params, "vadMinSpeechDuration", 0.25);
@@ -261,36 +394,32 @@ impl Sentence {
             next_preview: PREVIEW,
         })
     }
-    fn decode(&self, pcm: &[f32]) -> Result<String, String> {
-        let stream = self.recognizer.create_stream();
-        if self.live {
-            // 实时语音的首尾补静音，保留短句的起音和松开按键前的尾音。
-            let mut padded = vec![0.; RATE * 160 / 1000];
-            padded.extend_from_slice(pcm);
-            padded.resize(padded.len() + RATE * 320 / 1000, 0.);
-            stream.accept_waveform(RATE as i32, &padded);
-        } else {
-            stream.accept_waveform(RATE as i32, pcm)
-        }
-        self.recognizer.decode(&stream);
-        Ok(stream
-            .get_result()
-            .ok_or("离线模型未返回识别结果")?
-            .text
-            .trim()
-            .to_owned())
-    }
     fn drain(&mut self, out: &mut Output) -> Result<(), String> {
         while let Some(segment) = self.vad.front() {
-            let text = self.decode(segment.samples())?;
-            let start = self.base + segment.start().max(0) as u64;
-            let end = (start + segment.n().max(0) as u64).min(self.samples);
+            let first = self.base + segment.start().max(0) as u64;
+            let last = (first + segment.n().max(0) as u64).min(self.samples);
+            let start = first * 1000 / RATE as u64;
+            let end = last * 1000 / RATE as u64;
+            let (text, timing) =
+                self.recognizer
+                    .decode(segment.samples(), self.live, false, start, end)?;
             if !text.is_empty() && end > start {
-                out.finals.push(Cue {
-                    start: start * 1000 / RATE as u64,
-                    end: end * 1000 / RATE as u64,
-                    text,
-                });
+                let mut cue = Cue { start, end, text };
+                let words = timing
+                    .into_iter()
+                    .map(|w| Cue {
+                        start: w.begin_ms,
+                        end: w.end_ms,
+                        text: w.text,
+                    })
+                    .collect::<Vec<_>>();
+                if let (Some(first), Some(last)) = (words.first(), words.last()) {
+                    if first.start < last.end {
+                        cue.start = first.start;
+                        cue.end = last.end;
+                    }
+                }
+                out.finals.push((cue, words));
             }
             drop(segment);
             self.vad.pop();
@@ -318,7 +447,7 @@ impl Sentence {
                 self.vad.reset();
                 self.base = self.samples;
             }
-            if !self.live || stop.load(Ordering::Acquire) {
+            if !self.live || !self.recognizer.preview() || stop.load(Ordering::Acquire) {
                 continue;
             }
             self.preview.extend_from_slice(chunk);
@@ -328,7 +457,7 @@ impl Sentence {
             }
             if speech && self.preview.len() >= self.next_preview {
                 let begin = std::time::Instant::now();
-                let text = self.decode(&self.preview)?;
+                let text = self.recognizer.decode(&self.preview, true, true, 0, 0)?.0;
                 self.next_preview = self.preview.len()
                     + PREVIEW.max((begin.elapsed().as_secs_f32() * RATE as f32 * 4.) as usize);
                 if !text.is_empty() {
@@ -344,6 +473,47 @@ impl Sentence {
 mod tests {
     use super::*;
     #[test]
+    fn gguf_catalog_matches_its_decoders_and_scope() {
+        for model in SpeechModel::ALL {
+            let pack = Package::Speech(model).manifest();
+            let params = &pack.data.params;
+            assert_eq!(
+                model.built_in_punctuation(),
+                pack.data.engine == "transcribe-cpp"
+            );
+            if !model.built_in_punctuation() {
+                continue;
+            }
+            assert_eq!(pack.word_timing(), params["wordTimestamps"] == true);
+            for key in ["model", "vadModel"] {
+                assert!(
+                    pack.data
+                        .files
+                        .iter()
+                        .any(|entry| entry.path == params[key])
+                );
+            }
+        }
+    }
+    #[test]
+    #[ignore = "需要本地 GGUF 语音模型及 Silero VAD"]
+    fn gguf_local_session_accepts_silence_without_emitting_text() {
+        let mut prefs = Preferences::default();
+        for model in [SpeechModel::CohereNano, SpeechModel::Qwen06] {
+            prefs.selection.recognition.insert(Recognition::File, model);
+            let mut session = Session::new(&prefs, Recognition::File, Arc::default()).unwrap();
+            let stop = AtomicBool::new(false);
+            assert!(
+                session
+                    .accept(&[0.; RATE], 1000, &stop)
+                    .unwrap()
+                    .finals
+                    .is_empty()
+            );
+            assert!(session.finish(1000).unwrap().finals.is_empty());
+        }
+    }
+    #[test]
     #[ignore = "需要本地 Fun-ASR-Nano 模型文件"]
     fn fun_asr_offline_accepts_silent_audio() {
         let mut prefs = Preferences::default();
@@ -351,7 +521,7 @@ mod tests {
             .selection
             .recognition
             .insert(Recognition::File, SpeechModel::FunAsr);
-        let mut session = Session::new(&prefs, Recognition::File).unwrap();
+        let mut session = Session::new(&prefs, Recognition::File, Arc::default()).unwrap();
         let stop = AtomicBool::new(false);
         assert!(
             session
@@ -370,7 +540,7 @@ mod tests {
             .selection
             .recognition
             .insert(Recognition::File, SpeechModel::SenseVoice);
-        let mut session = Session::new(&prefs, Recognition::File).unwrap();
+        let mut session = Session::new(&prefs, Recognition::File, Arc::default()).unwrap();
         let silence = [0f32; RATE];
         let stop = AtomicBool::new(false);
         for _ in 0..61 {

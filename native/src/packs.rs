@@ -31,11 +31,27 @@ struct Document {
 pub struct Manifest {
     pub name: String,
     pub version: String,
+    models: Vec<Capability>,
     #[serde(rename = "modelPack")]
     pub data: Data,
 }
+#[derive(Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+struct Capability {
+    supports_alignment_timestamps: bool,
+    supports_vocabulary: bool,
+}
+impl Manifest {
+    pub fn word_timing(&self) -> bool {
+        self.models.iter().any(|m| m.supports_alignment_timestamps)
+    }
+    pub fn hotwords(&self) -> bool {
+        self.models.iter().any(|m| m.supports_vocabulary)
+    }
+}
 #[derive(Deserialize)]
 pub struct Data {
+    pub engine: String,
     pub params: serde_json::Value,
     pub files: Vec<Entry>,
 }
@@ -53,7 +69,11 @@ struct Download {
 }
 
 impl Pack {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 11] = [
+        Self::Speech(SpeechModel::Cohere),
+        Self::Speech(SpeechModel::Qwen17),
+        Self::Speech(SpeechModel::CohereNano),
+        Self::Speech(SpeechModel::Qwen06),
         Self::Speech(SpeechModel::FunAsr),
         Self::Speech(SpeechModel::SenseVoice),
         Self::Speech(SpeechModel::Paraformer),
@@ -64,6 +84,22 @@ impl Pack {
     ];
     fn source(self) -> (&'static str, &'static str) {
         match self {
+            Self::Speech(SpeechModel::Cohere) => (
+                "cohere-transcribe-2.0",
+                include_str!("../../model-packs/cohere-transcribe-2.0-q5.json"),
+            ),
+            Self::Speech(SpeechModel::Qwen17) => (
+                "qwen3-asr-1.7b",
+                include_str!("../../model-packs/qwen3-asr-1.7b-q5.json"),
+            ),
+            Self::Speech(SpeechModel::CohereNano) => (
+                "cohere-transcribe-2.0-nano",
+                include_str!("../../model-packs/cohere-transcribe-2.0-nano-q8.json"),
+            ),
+            Self::Speech(SpeechModel::Qwen06) => (
+                "qwen3-asr-0.6b",
+                include_str!("../../model-packs/qwen3-asr-0.6b-q5.json"),
+            ),
             Self::Speech(SpeechModel::FunAsr) => (
                 "funasr-nano-ctc",
                 include_str!("../../model-packs/funasr-nano-ctc-int8.json"),

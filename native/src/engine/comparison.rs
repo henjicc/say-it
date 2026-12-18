@@ -12,7 +12,7 @@ fn emit(job: &Job, model: SpeechModel, out: recognition::Output) -> Result<(), S
     let finals = out
         .finals
         .into_iter()
-        .map(|c| c.text)
+        .map(|(c, _)| c.text)
         .collect::<Vec<_>>()
         .join("\n");
     job.send(Event::Compared(
@@ -65,7 +65,7 @@ impl Job {
                 return Err("已取消对比".into());
             }
             prefs.selection.recognition.insert(usage, model);
-            match recognition::Session::new(&prefs, usage) {
+            match recognition::Session::new(&prefs, usage, self.cancel.clone()) {
                 Ok(session) => sessions.push((model, session)),
                 Err(e) => self.send(Event::Compared(model, Compared::Error(e)))?,
             }
@@ -115,7 +115,7 @@ impl Job {
             };
             self.send(Event::Compared(model, state))?
         }
-        Ok(())
+        self.check_file_cancelled()
     }
 }
 #[cfg(test)]

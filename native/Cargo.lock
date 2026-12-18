@@ -464,6 +464,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "cmake"
+version = "0.1.58"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c0f78a02292a74a88ac736019ab962ece0bc380e3f977bf72e376c5d78ff0678"
+dependencies = [
+ "cc",
+]
+
+[[package]]
 name = "color_quant"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2907,6 +2916,7 @@ dependencies = [
  "similar",
  "symphonia",
  "tokio",
+ "transcribe-cpp",
  "uuid",
  "windows 0.58.0",
  "windows 0.62.2",
@@ -3690,6 +3700,31 @@ name = "tracing-core"
 version = "0.1.37"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "35ce68ad442924d0ecb5b35745e9f6c4acff2825ebb76cfccafacef9eed5315f"
+
+[[package]]
+name = "transcribe-cpp"
+version = "0.6.0"
+source = "git+https://github.com/henjicc/transcribe.cpp.git?rev=d26e83911a12888872a93607a3aa84363a13619c#d26e83911a12888872a93607a3aa84363a13619c"
+dependencies = [
+ "log",
+ "thiserror 2.0.21",
+ "transcribe-cpp-sys",
+ "transcribe-cpp-types",
+]
+
+[[package]]
+name = "transcribe-cpp-sys"
+version = "0.6.0"
+source = "git+https://github.com/henjicc/transcribe.cpp.git?rev=d26e83911a12888872a93607a3aa84363a13619c#d26e83911a12888872a93607a3aa84363a13619c"
+dependencies = [
+ "cmake",
+ "serde_json",
+]
+
+[[package]]
+name = "transcribe-cpp-types"
+version = "0.6.0"
+source = "git+https://github.com/henjicc/transcribe.cpp.git?rev=d26e83911a12888872a93607a3aa84363a13619c#d26e83911a12888872a93607a3aa84363a13619c"
 
 [[package]]
 name = "transpose"

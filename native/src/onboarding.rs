@@ -278,7 +278,7 @@ impl Guide {
         let mut packs = vec![Pack::Speech(self.speech.get())];
         if self.full.get() {
             packs.push(Pack::Text(self.polish.get()))
-        } else {
+        } else if !self.speech.get().built_in_punctuation() {
             packs.push(Pack::Punctuation)
         }
         packs
@@ -343,14 +343,7 @@ impl Guide {
                         )),
                     ),
             )
-            .child(row(
-                "听写底座",
-                view().w(px(342.)).max_w(relative(0.77)).child(segments(
-                    &["Paraformer", "SenseVoice", "Fun-ASR"],
-                    move || self.speech.get() as usize,
-                    move |i| self.speech.set(SpeechModel::ALL[i]),
-                )),
-            ))
+            .child(dropdown(s, Picker::Setup(self.speech)))
             .child(
                 view()
                     .border_t_1()
@@ -669,7 +662,9 @@ pub fn show(s: Studio) -> AnyElement {
     #[cfg(windows)]
     if s.preview {
         let arg = std::env::args().nth(11).unwrap_or_default();
-        if arg == "guideslide" {
+        if arg == "setupmodel" {
+            step.set(3);
+        } else if arg == "guideslide" {
             spawn(async move {
                 crate::screenshot::transition().await;
                 step.set(1);

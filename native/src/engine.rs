@@ -29,6 +29,15 @@ use tokio::sync::mpsc::UnboundedSender;
 mod decode;
 #[path = "../../src-tauri/src/providers/local_asr/online.rs"]
 mod online;
+#[path = "../../src-tauri/src/providers/local_asr/transcribe.rs"]
+mod transcribe;
+#[path = "../../src-tauri/src/providers/local_asr/words.rs"]
+mod words;
+
+// 诊断仅记录事件类型，识别内容和热词不进入日志。
+fn transcribe_event(level: &str, name: &str, _details: Value) {
+    eprintln!("[{level}] {name}");
+}
 #[path = "../../src-tauri/src/providers/local_llm/prompt.rs"]
 mod prompt;
 #[path = "../../src-tauri/src/audio_prep/resampler.rs"]
@@ -135,6 +144,13 @@ impl Task {
 }
 
 impl Preferences {
+    fn hotwords(&self) -> impl Iterator<Item = String> + '_ {
+        self.vocabulary
+            .split(['\n', '，', ',', '、'])
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    }
     pub fn check_source(&self, page: Page, source: &Source) -> Result<(), &'static str> {
         if let Source::Benchmark(request) = source {
             if page != Page::Developer {
@@ -199,7 +215,7 @@ pub enum Event {
     Processing(Stage),
     Level(f32, u64),
     Partial(String),
-    Sentence(Cue),
+    Sentence(Cue, Vec<Cue>),
     Translation(u64, String),
     TranslationError(String),
     Notice(String),
@@ -428,7 +444,21 @@ pub fn devices(captions: bool) -> Result<Vec<Device>, String> {
 
 impl Job {
     fn send(&self, event: Event) -> Result<(), String> {
+        self.check_file_cancelled()?;
         self.tx.send(event).map_err(|_| "窗口已退出".into())
+    }
+
+    fn check_file_cancelled(&self) -> Result<(), String> {
+        if matches!(self.source, Source::File(..)) && self.cancel.load(Ordering::Acquire) {
+            Err(if self.page == Page::Models {
+                "已取消对比"
+            } else {
+                "已取消转写"
+            }
+            .into())
+        } else {
+            Ok(())
+        }
     }
 
     pub fn run(&self) -> Result<String, String> {
@@ -495,7 +525,7 @@ impl Job {
             Source::File(_, usage) => *usage,
             _ => Recognition::for_source(self.page, false),
         };
-        let mut session = recognition::Session::new(&self.settings, usage)?;
+        let mut session = recognition::Session::new(&self.settings, usage, self.cancel.clone())?;
         let mut samples = 0u64;
         let mut lines = Vec::new();
         let filter = self.settings.subtitle_rules();
@@ -536,13 +566,22 @@ impl Job {
             }
         };
         let mut receive = |out: recognition::Output| -> Result<(), String> {
-            for Cue { start, end, text } in out.finals {
-                let text = render(text, false)?;
-                self.send(Event::Sentence(Cue {
-                    start,
-                    end,
-                    text: text.clone(),
-                }))?;
+            for (mut cue, mut words) in out.finals {
+                let start = cue.start;
+                let text = render(cue.text.clone(), false)?;
+                if text != cue.text && !words.is_empty() {
+                    // 排版的空格和标点可以沿用原时间，替换和屏蔽的文字不能参与文稿匹配。
+                    let content = |s: &str| {
+                        s.chars()
+                            .filter(|c| c.is_alphanumeric())
+                            .collect::<String>()
+                    };
+                    if content(&text) != content(&cue.text) {
+                        words.clear();
+                    }
+                }
+                cue.text.clone_from(&text);
+                self.send(Event::Sentence(cue, words))?;
                 if let Some((tx, cancel)) = &translate
                     && let Err(e) = tx.try_send((start, text.clone()))
                 {
@@ -577,6 +616,7 @@ impl Job {
             self.send(Event::Processing(Stage::Recognize))?;
         }
         receive(session.finish(samples * 1000 / TARGET_SAMPLE_RATE as u64)?)?;
+        self.check_file_cancelled()?;
         if lines.is_empty() {
             return Err("没有识别到语音".into());
         }
@@ -594,7 +634,9 @@ impl Job {
             self.transform(Task::Polish, &raw)
         } else {
             self.send(Event::Processing(Stage::Process))?;
-            let raw = if !self.settings.disable_punctuation {
+            let raw = if !self.settings.disable_punctuation
+                && !self.settings.speech_model(usage).built_in_punctuation()
+            {
                 match recognition::punctuate(&self.settings, &raw) {
                     Ok(value) => value,
                     Err(e) => {
@@ -787,14 +829,7 @@ impl Job {
             && matches!(self.source, Source::Live)
             && p.auto_intent
             && kind == Model::Current;
-        let hotwords: Vec<_> = p
-            .vocabulary
-            .split(['\n', '，', ',', '、'])
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .take(MAX_HOTWORDS)
-            .map(str::to_owned)
-            .collect();
+        let hotwords = p.hotwords().take(prompt::MAX_HOTWORDS).collect::<Vec<_>>();
         let (head, body, tail) = match task {
             Task::Summary => summarize_prompt(
                 text,

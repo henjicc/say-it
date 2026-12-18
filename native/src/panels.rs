@@ -813,6 +813,12 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
             .when(pro, |v| {
                 v.child(dropdown(s, Picker::Asr(Recognition::Dictation)))
                     .child(dynamic(move || {
+                        if s.prefs.with(|p| {
+                            p.speech_model(Recognition::Dictation)
+                                .built_in_punctuation()
+                        }) {
+                            return view();
+                        }
                         if !s.available.get().punctuation {
                             return row(
                                 "自动加标点",

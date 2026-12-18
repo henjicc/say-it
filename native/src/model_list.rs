@@ -17,13 +17,29 @@ const DOWNLOAD: &str = "M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5";
 
 fn describe(pack: Pack) -> (usize, &'static str) {
     match pack {
+        Pack::Speech(SpeechModel::Cohere) => (
+            0,
+            "高精度 14 语种本地识别，自带标点、听写自动去口水词，支持逐字时间和文稿对齐，不支持热词。",
+        ),
+        Pack::Speech(SpeechModel::Qwen17) => (
+            0,
+            "自带标点，支持热词和上下文，仅提供分段时间，可按句对齐。",
+        ),
+        Pack::Speech(SpeechModel::CohereNano) => (
+            0,
+            "轻量 14 语种本地识别，纯处理器也流畅，自带标点、去口水词与逐字时间，支持字幕与文稿对齐。",
+        ),
+        Pack::Speech(SpeechModel::Qwen06) => (
+            0,
+            "1.7B 的轻量版，显存小也能跑，支持热词和上下文，仅提供分段时间，可按句对齐。",
+        ),
         Pack::Speech(SpeechModel::FunAsr) => (
             0,
-            "没有显卡时的首选，速度快，带分段时间、能生成字幕，不带标点。",
+            "没有显卡时的首选，速度快，带逐字时间、能生成字幕，不带标点。",
         ),
         Pack::Speech(SpeechModel::SenseVoice) => (
             0,
-            "多语种识别，还能听粤语、日语和韩语，带分段时间、能生成字幕，不带标点。",
+            "多语种识别，还能听粤语、日语和韩语，带逐字时间、能生成字幕，不带标点。",
         ),
         Pack::Speech(SpeechModel::Paraformer) => (0, "边说边出字，适合实时字幕，准确率较低。"),
         Pack::Text(Polish::Light) => (
@@ -270,8 +286,17 @@ pub fn list(s: Studio, pro: bool) -> View {
                     describe(p).0 == category
                         && (category != 0
                             || match filter.get() {
-                                1 => p != Pack::Speech(SpeechModel::Paraformer),
-                                2 => false,
+                                1 => p.manifest().word_timing(),
+                                2 => p.manifest().hotwords(),
+                                3 => matches!(
+                                    p,
+                                    Pack::Speech(
+                                        SpeechModel::Paraformer
+                                            | SpeechModel::FunAsr
+                                            | SpeechModel::SenseVoice
+                                            | SpeechModel::CohereNano
+                                    )
+                                ),
                                 _ => true,
                             })
                 })

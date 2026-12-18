@@ -33,12 +33,14 @@ audiopus = "0.2.0"
 symphonia = { version = "0.6.0", features = ["mp3", "aac", "isomp4"] }
 
 [target.'cfg(windows)'.dependencies]
+transcribe-cpp = { git = "https://github.com/henjicc/transcribe.cpp.git", rev = "d26e83911a12888872a93607a3aa84363a13619c", default-features = false, features = ["vulkan", "dynamic-backends"] }
 png = "0.18"
 windows = { version = "0.58", features = ["Win32_UI_Input_KeyboardAndMouse","Win32_UI_WindowsAndMessaging","Win32_System_LibraryLoader","Win32_Graphics_Gdi","Win32_UI_Accessibility","Win32_Media_Audio_Endpoints","Win32_System_Ole","Win32_System_Com","Win32_Security_Authorization","Win32_System_Threading","Win32_Storage_FileSystem"] }
 windows_nsh = { package = "windows", version = "0.62", features = ["Win32_Storage_FileSystem", "Win32_Graphics_Gdi", "Win32_Graphics_Dwm", "Win32_Storage_Xps", "Win32_UI_WindowsAndMessaging", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_Ole"] }
 nsh-platform-windows = { version = "=0.9.0", default-features = false, features = ["svg","media"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+transcribe-cpp = { git = "https://github.com/henjicc/transcribe.cpp.git", rev = "d26e83911a12888872a93607a3aa84363a13619c", default-features = false, features = ["metal"] }
 nsh-macos-app = { version = "=0.9.0", default-features = false, features = ["svg"] }
 
 [profile.dev]

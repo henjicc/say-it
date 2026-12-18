@@ -9,12 +9,10 @@ use transcribe_cpp::{
     SessionOptions, TimestampKind, Transcript, TranscriptStyle,
 };
 
-use super::{
-    bool_param, check_cancel, ensure_ready, int_param, param_path, string_param, SAMPLE_RATE,
-};
+use super::online::{check_cancel, int_param, string_param, SAMPLE_RATE};
+use super::transcribe_event;
 use crate::cancellation::CancellationFlag;
-use crate::providers::plugin::LocalModelSpec;
-use crate::providers::RequestCustomization;
+use serde_json::Value;
 
 const CANCELLED: &str = "本地语音识别已取消";
 
@@ -36,7 +34,7 @@ pub struct TranscribeRecognizer {
     session: Mutex<Session>,
     cancel: CancelToken,
     language: Option<String>,
-    on_gpu: bool,
+    pub(super) on_gpu: bool,
     cpu_preview: bool,
     supports_vocabulary: bool,
     supports_context: bool,
@@ -57,27 +55,30 @@ fn init_backends() -> Result<(), String> {
     .clone()
 }
 
-pub(super) fn create_recognizer(spec: &LocalModelSpec) -> Result<TranscribeRecognizer, String> {
-    ensure_ready(spec)?;
+pub(super) fn create_recognizer(
+    path: &str,
+    params: &Value,
+    plugin_id: &str,
+) -> Result<TranscribeRecognizer, String> {
     init_backends()?;
     // 显卡驱动异常或显存不足时仍要能用，只是慢一些。
-    open(spec, Backend::Auto).or_else(|gpu_error| {
-        let recognizer = open(spec, Backend::Cpu)?;
-        crate::application::diagnostics::event(
+    open(path, params, Backend::Auto).or_else(|gpu_error| {
+        let recognizer = open(path, params, Backend::Cpu)?;
+        transcribe_event(
             "warn",
             "localAsr.gpuFallback",
-            serde_json::json!({ "pluginId": spec.plugin_id, "message": gpu_error }),
+            serde_json::json!({ "pluginId": plugin_id, "message": gpu_error }),
         );
         Ok(recognizer)
     })
 }
 
-fn open(spec: &LocalModelSpec, backend: Backend) -> Result<TranscribeRecognizer, String> {
+fn open(path: &str, params: &Value, backend: Backend) -> Result<TranscribeRecognizer, String> {
     let options = ModelOptions {
         backend,
         ..Default::default()
     };
-    let model = Model::load_with(param_path(spec, "model")?, &options)
+    let model = Model::load_with(path, &options)
         .map_err(|error| format!("加载本地模型失败：{error}"))?;
     let device = model
         .device()
@@ -94,30 +95,30 @@ fn open(spec: &LocalModelSpec, backend: Backend) -> Result<TranscribeRecognizer,
     });
     let mut session = model
         .session_with(&SessionOptions {
-            n_threads: int_param(&spec.params, "numThreads", 0),
+            n_threads: int_param(params, "numThreads", 0),
             ..Default::default()
         })
         .map_err(|error| format!("创建本地识别会话失败：{error}"))?;
     let cancel = CancelToken::new();
     session.set_cancel_token(&cancel);
-    let language = Some(string_param(&spec.params, "language", "auto")).filter(|v| v != "auto");
+    let language = Some(string_param(params, "language", "auto")).filter(|v| v != "auto");
     let recognizer = TranscribeRecognizer {
         session: Mutex::new(session),
         cancel,
         language,
         on_gpu,
-        cpu_preview: bool_param(&spec.params, "cpuPreview", false),
+        cpu_preview: params["cpuPreview"].as_bool().unwrap_or(false),
         supports_vocabulary,
         supports_context,
         supports_transcript_style,
         supports_word_timestamps,
         realtime_style: parse_transcript_style(&string_param(
-            &spec.params,
+            params,
             "realtimeTranscriptStyle",
             "default",
         )),
         file_style: parse_transcript_style(&string_param(
-            &spec.params,
+            params,
             "fileTranscriptStyle",
             "default",
         )),
@@ -150,11 +151,12 @@ impl TranscribeRecognizer {
 
     /// `draft` 是同一句话上一次识别的原始输出：支持草稿验证的模型一次前向验证多个 token，结果不变，只是更快。
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn recognize(
+    pub(super) fn recognize<'a>(
         &self,
         samples: &[f32],
         mode: RunMode,
-        customization: &RequestCustomization,
+        hotwords: impl Iterator<Item = &'a str>,
+        context: &str,
         dynamic_vocab: &[String],
         rolling_context: &str,
         draft: Option<&str>,
@@ -162,7 +164,6 @@ impl TranscribeRecognizer {
     ) -> Result<TranscribeOutput, String> {
         let mut session = self.session.lock().map_err(|_| "本地识别器锁失败")?;
         check_cancel(cancel)?;
-        let _gpu_turn = self.on_gpu.then(crate::providers::local_llm::asr_gpu_turn);
         let want_words = mode == RunMode::File && self.supports_word_timestamps;
         let timestamps = if want_words {
             TimestampKind::Word
@@ -178,15 +179,12 @@ impl TranscribeRecognizer {
             TranscriptStyle::Default
         };
         let vocabulary = if self.supports_vocabulary {
-            merge_vocabulary(
-                customization.hotwords.iter().map(|item| item.text.as_str()),
-                dynamic_vocab,
-            )
+            merge_vocabulary(hotwords, dynamic_vocab)
         } else {
             Vec::new()
         };
         let prompt = if self.supports_context {
-            merge_prompt_context(&customization.context, rolling_context)
+            merge_prompt_context(context, rolling_context)
         } else {
             None
         };
@@ -206,16 +204,16 @@ impl TranscribeRecognizer {
             if let Some(reason) = detect_prompt_echo(
                 &output.text,
                 &options.vocabulary,
-                &customization.context,
+                context,
                 rolling_context,
             ) {
-                crate::application::diagnostics::event(
+                transcribe_event(
                     "warn",
                     "localAsr.vocabEchoRetry",
                     serde_json::json!({
                         "reason": reason,
                         "vocabCount": options.vocabulary.len(),
-                        "contextChars": customization.context.chars().count(),
+                        "contextChars": context.chars().count(),
                         "rollingContextChars": rolling_context.chars().count(),
                         "echoChars": output.text.chars().count(),
                     }),
@@ -330,7 +328,7 @@ fn run_session_once(
         Err(Error::Aborted { .. }) => Err(CANCELLED.into()),
         // 生成预算用尽或输出开始重复时，已得到的部分仍是有效文本。
         Err(error @ (Error::OutputTruncated { .. } | Error::OutputRepetition { .. })) => {
-            crate::application::diagnostics::event(
+            transcribe_event(
                 "warn",
                 "localAsr.incompleteOutput",
                 serde_json::json!({ "message": error.to_string() }),
@@ -599,6 +597,44 @@ fn longest_increasing_subsequence(nums: &[usize]) -> usize {
         }
     }
     tails.len()
+}
+
+/// 跨句段传递给本地识别模型的近期文本窗口上限（按字符数截断），保持术语与语境连贯同时控制提示长度。
+pub(super) const MAX_ROLLING_CONTEXT_CHARS: usize = 80;
+
+pub(super) fn append_rolling_context(buf: &mut String, segment_text: &str, max_chars: usize) {
+    let text = segment_text.trim();
+    if text.is_empty() || max_chars == 0 {
+        return;
+    }
+    if buf.chars().last().is_some_and(|ch| ch.is_ascii_alphanumeric())
+        && text.chars().next().is_some_and(|ch| ch.is_ascii_alphanumeric())
+    {
+        buf.push(' ');
+    }
+    buf.push_str(text);
+    let total = buf.chars().count();
+    if total > max_chars {
+        if let Some((byte_idx, _)) = buf.char_indices().nth(total - max_chars) {
+            buf.drain(..byte_idx);
+        }
+        // 若截断点落在一句话中间，尽量推进到前 20 字内的子句分隔符后，避免向 ASR 注入残词开头。
+        let min_keep = max_chars / 2;
+        if let Some(cut_after) = buf
+            .char_indices()
+            .take(20)
+            .find_map(|(idx, ch)| {
+                matches!(ch, '。' | '？' | '！' | '，' | '；' | '\n')
+                    .then_some(idx + ch.len_utf8())
+            })
+        {
+            let rest = buf[cut_after..].trim_start();
+            if rest.chars().count() >= min_keep {
+                let trim_offset = buf.len() - rest.len();
+                buf.drain(..trim_offset);
+            }
+        }
+    }
 }
 
 pub(super) fn merge_prompt_context(base: &str, rolling: &str) -> Option<String> {

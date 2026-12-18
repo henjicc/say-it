@@ -82,6 +82,7 @@ pub enum Picker {
     HistoryStatus,
     Run,
     BenchScene,
+    Setup(Signal<SpeechModel>),
     Asr(Recognition),
     Compare(usize),
     Polish,
@@ -169,6 +170,7 @@ impl Picker {
             Self::HistoryStatus => "结果状态",
             Self::Run => "选择运行记录",
             Self::BenchScene => "场景",
+            Self::Setup(_) => "听写底座",
             Self::Asr(_) => "识别模型",
             Self::Compare(_) => "选择语音识别模型",
             Self::Polish => "润色模型",
@@ -207,6 +209,7 @@ impl Picker {
             Self::HistoryType => HISTORY_TYPES[s.history_kind.get()].into(),
             Self::HistoryStatus => HISTORY_STATUS[s.history_status.get()].into(),
             Self::Run => s.tools.selection(),
+            Self::Setup(model) => packs::Pack::Speech(model.get()).manifest().name.clone(),
             Self::BenchScene => crate::engine::bench::SCENES[s.tools.bench[1].scene.get()]
                 .1
                 .into(),
@@ -292,6 +295,10 @@ impl Picker {
             Self::HistoryType => Ok(HISTORY_TYPES.map(str::to_owned).to_vec()),
             Self::HistoryStatus => Ok(HISTORY_STATUS.map(str::to_owned).to_vec()),
             Self::Run => Ok(s.tools.labels()),
+            Self::Setup(_) => Ok(SpeechModel::ALL
+                .into_iter()
+                .map(|m| packs::Pack::Speech(m).manifest().name.clone())
+                .collect()),
             Self::BenchScene => Ok(crate::engine::bench::SCENES
                 .map(|v| v.1.to_owned())
                 .to_vec()),
@@ -390,6 +397,7 @@ impl Picker {
             Self::Fade => s.prefs.update(|p| p.style.fade_curve = index),
             Self::HistoryType => s.history_kind.set(index),
             Self::HistoryStatus => s.history_status.set(index),
+            Self::Setup(model) => model.set(SpeechModel::ALL[index]),
             Self::BenchScene => s.tools.bench[1].scene.set(index),
             Self::Run => {
                 let picked = entries.with_untracked(|items| items[index].clone());

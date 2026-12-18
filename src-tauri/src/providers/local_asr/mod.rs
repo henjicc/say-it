@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
+use crate::application::diagnostics::event as transcribe_event;
 use crate::cancellation::CancellationFlag;
 
 use serde_json::Value;
@@ -26,6 +27,7 @@ pub(crate) mod opening;
 mod punctuation;
 pub(crate) mod screen_vocab;
 mod transcribe;
+use transcribe::{append_rolling_context, MAX_ROLLING_CONTEXT_CHARS};
 mod words;
 pub(crate) use file::recognize_audio_file;
 pub(crate) use itn::apply_chinese_itn;
@@ -41,14 +43,7 @@ pub struct LocalSegment {
     pub words: Vec<LocalWord>,
 }
 
-/// 句段内的一个字（英文为一个词），时间是整段音频里的毫秒。
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LocalWord {
-    pub text: String,
-    pub begin_ms: u64,
-    pub end_ms: u64,
-    pub punctuation: Option<String>,
-}
+pub use words::LocalWord;
 
 /// 整句识别的文字与时间粒度（引擎给不出时为空）。
 struct Recognized {
@@ -192,10 +187,12 @@ impl OfflineEngine {
                     .as_ref()
                     .and_then(|slot| slot.lock().ok().map(|guard| guard.clone()))
                     .unwrap_or_default();
+                let _gpu_turn = recognizer.on_gpu.then(crate::providers::local_llm::asr_gpu_turn);
                 let output = recognizer.recognize(
                     samples,
                     mode,
-                    &self.customization,
+                    self.customization.hotwords.iter().map(|item| item.text.as_str()),
+                    &self.customization.context,
                     &dynamic_terms,
                     rolling_context,
                     draft,
@@ -220,8 +217,11 @@ fn create_segment_recognizer(spec: &LocalModelSpec) -> Result<SegmentRecognizer,
     match spec.engine.as_str() {
         "sherpa-onnx-offline" => create_offline_recognizer(spec)
             .map(|value| SegmentRecognizer::Sherpa(Arc::new(Mutex::new(value)))),
-        "transcribe-cpp" => transcribe::create_recognizer(spec)
-            .map(|value| SegmentRecognizer::Transcribe(Arc::new(value))),
+        "transcribe-cpp" => {
+            ensure_ready(spec)?;
+            transcribe::create_recognizer(&param_path(spec, "model")?, &spec.params, &spec.plugin_id)
+                .map(|value| SegmentRecognizer::Transcribe(Arc::new(value)))
+        }
         engine => Err(format!("模型引擎 {engine} 不是整句 ASR")),
     }
 }
@@ -337,9 +337,6 @@ fn pad_silence_for_sherpa(samples: &[f32]) -> Vec<f32> {
     padded.resize(padded.len() + REALTIME_TRAIL_SILENCE_SAMPLES, 0.0);
     padded
 }
-
-/// 跨句段传递给本地识别模型的近期文本窗口上限（按字符数截断），保持术语与语境连贯同时控制提示长度。
-const MAX_ROLLING_CONTEXT_CHARS: usize = 80;
 
 impl OfflineVadSession {
     pub fn create_realtime(
@@ -593,41 +590,6 @@ fn recognize_file_segments(
     }
     results.extend(session.finish(None)?);
     Ok(results)
-}
-
-fn append_rolling_context(buf: &mut String, segment_text: &str, max_chars: usize) {
-    let text = segment_text.trim();
-    if text.is_empty() || max_chars == 0 {
-        return;
-    }
-    if buf.chars().last().is_some_and(|ch| ch.is_ascii_alphanumeric())
-        && text.chars().next().is_some_and(|ch| ch.is_ascii_alphanumeric())
-    {
-        buf.push(' ');
-    }
-    buf.push_str(text);
-    let total = buf.chars().count();
-    if total > max_chars {
-        if let Some((byte_idx, _)) = buf.char_indices().nth(total - max_chars) {
-            buf.drain(..byte_idx);
-        }
-        // 若截断点落在一句话中间，尽量推进到前 20 字内的子句分隔符后，避免向 ASR 注入残词开头。
-        let min_keep = max_chars / 2;
-        if let Some(cut_after) = buf
-            .char_indices()
-            .take(20)
-            .find_map(|(idx, ch)| {
-                matches!(ch, '。' | '？' | '！' | '，' | '；' | '\n')
-                    .then_some(idx + ch.len_utf8())
-            })
-        {
-            let rest = buf[cut_after..].trim_start();
-            if rest.chars().count() >= min_keep {
-                let trim_offset = buf.len() - rest.len();
-                buf.drain(..trim_offset);
-            }
-        }
-    }
 }
 
 fn samples_to_ms(samples: u64) -> u64 {

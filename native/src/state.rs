@@ -34,6 +34,7 @@ struct Draft {
 
 #[derive(Clone, PartialEq, Default)]
 pub struct Recording {
+    words: Vec<Vec<Cue>>,
     pub subtitle_file: Option<std::path::PathBuf>,
     pub offset_ms: i64,
     pub file: Option<std::path::PathBuf>,
@@ -113,7 +114,20 @@ impl Document {
         self.track.get()
     }
     pub fn edit_track(self, track: Vec<Cue>) {
-        let recording = self.recording.get_untracked();
+        let mut recording = self.recording.get_untracked();
+        if !recording.words.is_empty() {
+            let old = self.track.get_untracked();
+            recording.words = track
+                .iter()
+                .map(|cue| {
+                    old.binary_search_by_key(&cue.start, |v| v.start)
+                        .ok()
+                        .filter(|&i| old[i] == *cue)
+                        .and_then(|i| recording.words.get(i).cloned())
+                        .unwrap_or_default()
+                })
+                .collect();
+        }
         self.replace_track(track);
         self.recording.set(recording)
     }
@@ -854,7 +868,7 @@ impl Studio {
         if self
             .busy
             .get_untracked()
-            .is_some_and(|v| v.1 == Activity::Processing)
+            .is_some_and(|v| matches!(v.1, Activity::Processing | Activity::File))
         {
             self.cancel.get().store(true, Ordering::Release);
         }
@@ -888,6 +902,20 @@ impl Studio {
     fn receive(self, event: Update) {
         let Some((page, activity)) = self.busy.get_untracked() else {
             return;
+        };
+        // 文件解码器可能已经把末句和完成事件排进队列，取消后不再接收。
+        let event = if activity == Activity::File && self.cancel.get().load(Ordering::Acquire) {
+            if !matches!(event, Update::Complete(_)) {
+                return;
+            }
+            Update::Complete(Err(if page == Page::Models {
+                "已取消对比"
+            } else {
+                "已取消转写"
+            }
+            .into()))
+        } else {
+            event
         };
         let doc = if page == Page::Assistant {
             self.responses[self.job_tab.get()]
@@ -1006,8 +1034,8 @@ impl Studio {
                 }
                 self.partial.set(text)
             }
-            Update::Sentence(cue) if page == Page::Assistant => self.partial.set(cue.text),
-            Update::Sentence(cue) => {
+            Update::Sentence(cue, _) if page == Page::Assistant => self.partial.set(cue.text),
+            Update::Sentence(cue, words) => {
                 self.partial.set(String::new());
                 if self.cues.with(|v| v.is_empty()) {
                     doc.replace(String::new());
@@ -1025,6 +1053,9 @@ impl Studio {
                     }
                     text.push_str(&cue.text);
                 });
+                if page == Page::Captions && activity == Activity::File {
+                    doc.recording.update(|r| r.words.push(words));
+                }
                 self.cues.with(|v| v.push(cue));
             }
             Update::Recorded(..) | Update::Complete(_) if self.exiting.get() => {
@@ -1270,7 +1301,12 @@ impl Studio {
             let source = before.clone();
             let original_script = script.clone();
             let result = nsh_core::element::blocking(move || {
-                crate::application::align(&source.track, &source.text, &script)
+                crate::application::align(
+                    &source.track,
+                    &source.recording.words,
+                    &source.text,
+                    &script,
+                )
             })
             .await
             .map_err(|e| e.to_string())

@@ -357,6 +357,10 @@ pub enum SpeechModel {
     Paraformer,
     SenseVoice,
     FunAsr,
+    Cohere,
+    Qwen17,
+    CohereNano,
+    Qwen06,
 }
 
 impl Recognition {
@@ -420,10 +424,32 @@ impl Comparison {
 }
 
 impl SpeechModel {
-    pub const ALL: [Self; 3] = [Self::Paraformer, Self::SenseVoice, Self::FunAsr];
+    pub const ALL: [Self; 7] = [
+        Self::Paraformer,
+        Self::SenseVoice,
+        Self::FunAsr,
+        Self::Cohere,
+        Self::Qwen17,
+        Self::CohereNano,
+        Self::Qwen06,
+    ];
+    pub fn built_in_punctuation(self) -> bool {
+        matches!(
+            self,
+            Self::Cohere | Self::Qwen17 | Self::CohereNano | Self::Qwen06
+        )
+    }
     pub fn title(self, usage: Recognition) -> &'static str {
         match self {
             Self::Paraformer => "Paraformer Online",
+            Self::Cohere if usage.uses_file_audio() => "Cohere Transcribe 2 文件识别",
+            Self::Cohere => "Cohere Transcribe 2 整句",
+            Self::Qwen17 if usage.uses_file_audio() => "Qwen3-ASR-1.7B 文件识别",
+            Self::Qwen17 => "Qwen3-ASR-1.7B 整句",
+            Self::CohereNano if usage.uses_file_audio() => "Cohere Transcribe 2 Nano 文件识别",
+            Self::CohereNano => "Cohere Transcribe 2 Nano 整句",
+            Self::Qwen06 if usage.uses_file_audio() => "Qwen3-ASR-0.6B 文件识别",
+            Self::Qwen06 => "Qwen3-ASR-0.6B 整句",
             Self::FunAsr if usage.uses_file_audio() => "Fun-ASR-Nano CTC 文件识别 INT8（无标点）",
             Self::FunAsr => "Fun-ASR-Nano CTC 整句 INT8（无标点）",
             Self::SenseVoice if usage.uses_file_audio() => "SenseVoice Small 文件识别 INT8",
@@ -967,13 +993,24 @@ pub fn transcript_text(
     Ok(out)
 }
 
-pub fn align(track: &[Cue], text: &str, script: &str) -> Result<Vec<Cue>, String> {
-    let words = edited_track(track, text)?
-        .into_iter()
+pub fn align(
+    track: &[Cue],
+    timing: &[Vec<Cue>],
+    text: &str,
+    script: &str,
+) -> Result<Vec<Cue>, String> {
+    let edited = edited_track(track, text)?;
+    let words = edited
+        .iter()
+        .enumerate()
+        .flat_map(|(i, cue)| match timing.get(i) {
+            Some(words) if !words.is_empty() && *cue == track[i] => words.as_slice(),
+            _ => std::slice::from_ref(cue),
+        })
         .map(|cue| text_align::AlignWord {
             begin_time: cue.start,
             end_time: cue.end,
-            text: cue.text,
+            text: cue.text.clone(),
         })
         .collect::<Vec<_>>();
     let lines = script
@@ -1179,13 +1216,31 @@ mod tests {
     #[test]
     fn alignment_uses_corrected_subtitles_and_preserves_script_lines() {
         let track = parse_subtitles("1\n00:00:01,000 --> 00:00:03,000\n示例字幕").unwrap();
-        let result = align(&track, "示例文稿", "示例\n文稿").unwrap();
+        let result = align(&track, &[], "示例文稿", "示例\n文稿").unwrap();
         assert_eq!(
             result.iter().map(|c| c.text.as_str()).collect::<Vec<_>>(),
             ["示例", "文稿"]
         );
         assert!(result[0].start < result[0].end && result[0].end <= result[1].start);
-        assert!(align(&track, "示例\n文稿", "示例文稿").is_err());
+        assert!(align(&track, &[], "示例\n文稿", "示例文稿").is_err());
+        let timing = vec![vec![
+            Cue {
+                start: 1000,
+                end: 1200,
+                text: "示例".into(),
+            },
+            Cue {
+                start: 2600,
+                end: 3000,
+                text: "字幕".into(),
+            },
+        ]];
+        let exact = align(&track, &timing, "示例字幕", "示例\n字幕").unwrap();
+        assert_eq!(exact[1].start, 2600);
+        assert_eq!(
+            align(&track, &timing, "示例文稿", "示例\n文稿").unwrap(),
+            result
+        );
     }
     #[test]
     fn snippets_require_the_full_utterance_and_an_enabled_switch() {

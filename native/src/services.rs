@@ -494,7 +494,11 @@ pub fn list(s: Studio) -> View {
 mod tests {
     use super::*;
     const INSTALLED: engine::Models = engine::Models {
-        speech: [false, false, true],
+        speech: {
+            let mut ready = [false; SpeechModel::ALL.len()];
+            ready[SpeechModel::FunAsr as usize] = true;
+            ready
+        },
         polish: [
             engine::Model::Current,
             engine::Model::Missing,

@@ -70,6 +70,7 @@ pub fn popup(s: Studio, kind: picker::Picker) -> bool {
         HistoryStatus => "status",
         Run => "runs",
         BenchScene => "scene",
+        Setup(_) => "setupmodel",
         Compare(0) => "model",
         Compare(_) => "",
         Asr(application::Recognition::File) if s.page.get_untracked() == Page::Models => "model",
@@ -241,17 +242,19 @@ fn Preview() -> impl IntoElement {
                 command: packs::Command::Run,
             }));
         }
-        Some(label @ ("sensevoice" | "funasr")) => s.prefs.update(|p| {
+        Some("setupmodel") => s.modal.set(Some(crate::onboarding::DIALOG)),
+        Some(label @ ("sensevoice" | "funasr" | "cohere" | "qwen")) => s.prefs.update(|p| {
             let usage = application::Recognition::for_source(
                 page,
                 matches!(page, Page::Transcript | Page::Captions) && tab == 0,
             );
             p.selection.recognition.insert(
                 usage,
-                if label == "funasr" {
-                    application::SpeechModel::FunAsr
-                } else {
-                    application::SpeechModel::SenseVoice
+                match label {
+                    "cohere" => application::SpeechModel::CohereNano,
+                    "qwen" => application::SpeechModel::Qwen17,
+                    "funasr" => application::SpeechModel::FunAsr,
+                    _ => application::SpeechModel::SenseVoice,
                 },
             );
         }),
