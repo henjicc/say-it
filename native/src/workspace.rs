@@ -290,6 +290,7 @@ fn workspace_body(
                                     if page == Assistant
                                         && selected < 3
                                         && idle
+                                        && s.composing.get()
                                         && s.assistant.text.with(String::is_empty)
                                         || page == Transcript
                                             && selected == 1
@@ -415,7 +416,19 @@ fn workspace_body(
                     .pt(px(14.))
                     .pb(px(18.))
                     .child(dynamic(move || {
-                        if page == Dictation && s.busy.get().is_none() {
+                        if page == Assistant
+                            && tab.get() < 3
+                            && !s.composing.get()
+                            && s.busy.get().is_none()
+                        {
+                            view()
+                                .flex_row()
+                                .gap(px(8.))
+                                .items_center()
+                                .child(about::readiness(s).flex_1())
+                                .child(panels::compose_button(s))
+                                .into_element()
+                        } else if page == Dictation && s.busy.get().is_none() {
                             about::readiness(s).into_element()
                         } else {
                             primary(s, page, tab.get())

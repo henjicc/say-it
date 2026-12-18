@@ -1133,67 +1133,97 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
             };
             body.when(task == Task::Polish, |v| v.child(intensity(s)))
                 .when(task == Task::Summary, |v| v.child(summary_style(s)))
-                .when(tab < 3, |v| {
-                    v.child(row(
-                        if tab == 1 {
-                            "语音指令"
-                        } else {
-                            "语音输入"
-                        },
-                        button("开始录音", false, move || s.voice_input(tab))
-                            .disabled(move || s.cloud_only() || s.busy.get().is_some()),
-                    ))
-                })
-                .when(task == Task::Edit, |v| {
-                    v.child(group("修改要求")).child(editor(
-                        "修改要求",
-                        "例如，改得正式一点",
-                        36.,
-                        move || s.command.get(),
-                        move |v| s.command.set(v.into()),
-                    ))
-                })
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .child(group(if task == Task::Ask {
-                            "问题"
-                        } else {
-                            "原文"
-                        }))
-                        .child(when(
-                            move || s.assistant.has_previous(),
-                            move || button("切换草稿", false, move || s.assistant.swap()),
-                        )),
-                )
-                .child(editor(
-                    "助手输入",
-                    "输入或粘贴文本",
-                    144.,
-                    move || s.assistant.text.get(),
-                    move |v| s.assistant.text.set(v.into()),
-                ))
                 .child(when(
-                    move || s.prefs.with(|p| p.service(task).is_some()),
+                    move || tab >= 3 || s.composing.get(),
                     move || {
-                        text(move || {
-                            s.prefs.with(|p| {
-                                p.service(task)
-                                    .map(|service| {
-                                        format!(
-                                            "提交后会将文本和指令发送给 {}，可能收费。",
-                                            service.title()
+                        let editor_panel = view()
+                            .when(tab < 3, |v| {
+                                v.child(row(
+                                    if tab == 1 {
+                                        "语音指令"
+                                    } else {
+                                        "语音输入"
+                                    },
+                                    view()
+                                        .flex_row()
+                                        .items_center()
+                                        .child(
+                                            button("开始录音", false, move || {
+                                                s.voice_input(tab)
+                                            })
+                                            .disabled(move || {
+                                                s.cloud_only() || s.busy.get().is_some()
+                                            }),
                                         )
-                                    })
-                                    .unwrap_or_default()
+                                        .child(
+                                            button("收起输入", false, move || {
+                                                s.composing.set(false)
+                                            })
+                                            .disabled(move || s.busy.get().is_some()),
+                                        ),
+                                ))
                             })
-                        })
-                        .font_family(FONT)
-                        .text_size(px(12.))
-                        .text_color(rgb(t.muted))
-                        .mt(px(8.))
+                            .when(task == Task::Edit, |v| {
+                                v.child(group("修改要求")).child(editor(
+                                    "修改要求",
+                                    "例如，改得正式一点",
+                                    36.,
+                                    move || s.command.get(),
+                                    move |v| s.command.set(v.into()),
+                                ))
+                            })
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(group(if task == Task::Ask {
+                                        "问题"
+                                    } else {
+                                        "原文"
+                                    }))
+                                    .child(when(
+                                        move || s.assistant.has_previous(),
+                                        move || {
+                                            button("切换草稿", false, move || {
+                                                s.assistant.swap()
+                                            })
+                                        },
+                                    )),
+                            )
+                            .child(editor(
+                                "助手输入",
+                                "输入或粘贴文本",
+                                144.,
+                                move || s.assistant.text.get(),
+                                move |v| s.assistant.text.set(v.into()),
+                            ))
+                            .child(when(
+                                move || s.prefs.with(|p| p.service(task).is_some()),
+                                move || {
+                                    text(move || {
+                                        s.prefs.with(|p| {
+                                            p.service(task)
+                                                .map(|service| {
+                                                    format!(
+                                                        "提交后会将文本和指令发送给 {}，可能收费。",
+                                                        service.title()
+                                                    )
+                                                })
+                                                .unwrap_or_default()
+                                        })
+                                    })
+                                    .font_family(FONT)
+                                    .text_size(px(12.))
+                                    .text_color(rgb(t.muted))
+                                    .mt(px(8.))
+                                },
+                            ));
+                        if tab < 3 {
+                            slide(editor_panel, 6., true, 180.)
+                        } else {
+                            editor_panel
+                        }
                     },
                 ))
         }
@@ -1415,6 +1445,9 @@ pub fn primary(s: Studio, page: Page, tab: usize) -> AnyElement {
             };
             return stop_button(label, height, move || s.stop());
         }
+        if page == Page::Assistant && tab < 3 && !s.composing.get() {
+            return compose_button(s);
+        }
         let task = Task::assistant(tab);
         if page == Page::Assistant && task.is_none()
             || page == Page::Transcript && tab == 2
@@ -1497,6 +1530,17 @@ pub fn primary(s: Studio, page: Page, tab: usize) -> AnyElement {
     })
 }
 
+pub fn compose_button(s: Studio) -> View {
+    secondary(
+        if s.composing.get() {
+            "收起输入"
+        } else {
+            "手动输入"
+        },
+        move || s.composing.update(|v| *v = !*v),
+    )
+    .h(px(26.))
+}
 pub fn more(s: Studio) -> View {
     let t = theme();
     let card = move |i: usize, label: &str, description: &str, path: &str| {

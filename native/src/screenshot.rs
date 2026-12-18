@@ -324,7 +324,13 @@ fn Preview() -> impl IntoElement {
                 s.modal.set(Some((Page::Assistant, tab)))
             }
         }
+        Some("compose") if page == Page::Assistant => {
+            s.composing.set(true);
+            s.more.set(true);
+            s.assistant.replace("这是用于检查输入框的示例。".into());
+        }
         Some("assistantkey") => {
+            s.more.set(true);
             s.prefs.update(|p| {
                 p.assistant_keys = [
                     "ctrl+shift+u".into(),

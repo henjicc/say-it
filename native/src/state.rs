@@ -209,6 +209,7 @@ pub struct Studio {
     pub modal: Signal<Option<(Page, usize)>>,
     pub trying: Signal<bool>,
     pub more: Signal<bool>,
+    pub composing: Signal<bool>,
 
     pub downloads: crate::packs::Manager,
     pub available: Signal<crate::engine::Models>,
@@ -414,6 +415,7 @@ impl Studio {
             ),
             trying: signal(false),
             more: signal(false),
+            composing: signal(false),
 
             exiting: stored(false),
             global_key: signal(false),
@@ -557,6 +559,7 @@ impl Studio {
             self.assistant.replace(text)
         }
         self.tab.set(0);
+        self.composing.set(true);
         self.more.set(true);
         true
     }
@@ -571,6 +574,7 @@ impl Studio {
                 }
                 self.tab.set(tab);
                 self.more.set(true);
+                self.composing.set(true);
                 self.voice.replace(Some(tab));
                 self.start(Page::Assistant, Source::Live)
             }
@@ -857,6 +861,7 @@ impl Studio {
                 }
                 let tab = self.job_tab.get();
                 self.assistant.replace(text);
+                self.composing.set(true);
                 if tab == 1 {
                     self.command.set(command);
                 }

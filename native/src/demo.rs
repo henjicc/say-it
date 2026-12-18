@@ -83,7 +83,11 @@ fn wave(clock: AnimatedValue, small: bool) -> View {
 }
 fn capsule(clock: AnimatedValue) -> View {
     let t = theme();
-    let sound = envelope(clock, 15., 57.);
+    let sound = clock.interpolate(&[0., 54., 57., 100.], &[1., 1., 0., 0.]);
+    let visible = clock.interpolate(
+        &[0., 15., 16., 17., 19., 63., 64., 65., 67., 100.],
+        &[0., 0., 0.77, 0.96, 1., 1., 0.23, 0.04, 0., 0.],
+    );
     let processing = envelope(clock, 55., 66.);
     view()
         .relative()
@@ -91,11 +95,8 @@ fn capsule(clock: AnimatedValue) -> View {
         .justify_center()
         .w(px(96.))
         .h(px(32.))
-        .bind_opacity(&envelope(clock, 15., 67.))
-        .bind_translate_y(&clock.interpolate(
-            &[0., 15., 19., 63., 67., 100.],
-            &[10., 10., 0., 0., 10., 10.],
-        ))
+        .bind_opacity(&visible)
+        .bind_translate_y(&visible.mul(-10.).add(10.))
         .child(
             view()
                 .absolute()
@@ -106,7 +107,10 @@ fn capsule(clock: AnimatedValue) -> View {
                 .border_color(rgb(t.edge))
                 .bind_transform(
                     TransformKind::ScaleX,
-                    &clock.interpolate(&[0., 55., 59., 100.], &[1., 1., 0.875, 0.875]),
+                    &clock.interpolate(
+                        &[0., 55., 56., 57., 59., 100.],
+                        &[1., 1., 0.904, 0.88, 0.875, 0.875],
+                    ),
                 ),
         )
         .child(wave(clock, false).bind_opacity(&sound))
@@ -120,13 +124,13 @@ fn capsule(clock: AnimatedValue) -> View {
                 .gap(px(5.))
                 .bind_opacity(&processing)
                 .children((0..7).map(|i| {
-                    let phase = clock.add((7 - i) as f32 * 1.3).modulo(12.);
+                    let phase = clock.add(15. - i as f32 * 1.5).modulo(15.);
                     view()
                         .rounded_full()
                         .w(px(3.))
                         .h(px(3.))
                         .bg(rgb(t.fg))
-                        .bind_opacity(&phase.interpolate(&[0., 4., 12.], &[0.22, 1., 0.22]))
+                        .bind_opacity(&phase.interpolate(&[0., 4.5, 15.], &[0.25, 1., 0.25]))
                 })),
         )
 }
@@ -137,15 +141,11 @@ fn words(clock: AnimatedValue, phrase: &str, from: f32, to: f32, color: u32, siz
         .items_center()
         .children(phrase.chars().enumerate().map(|(i, c)| {
             let time = from + (to - from) * i as f32 / count;
-            let visible =
-                clock.interpolate(&[0., time, time + 2., 96., 100.], &[0., 0., 1., 1., 0.]);
-            view()
-                .bind_opacity(&visible)
-                .bind_translate_y(&visible.mul(-2.).add(2.))
-                .child(
-                    line(c.to_string(), size, color)
-                        .when(size >= 20., |v| v.font_weight(FontWeight::SEMIBOLD)),
-                )
+            let visible = clock.interpolate(&[0., time, time + 2.5, 100.], &[0., 0., 1., 1.]);
+            view().bind_opacity(&visible).child(
+                line(c.to_string(), size, color)
+                    .when(size >= 20., |v| v.font_weight(FontWeight::SEMIBOLD)),
+            )
         }))
 }
 fn steps(
@@ -332,7 +332,7 @@ fn shortcut(s: Studio, clock: AnimatedValue, live: bool) -> View {
             line(
                 if s.page.get() == Page::Assistant {
                     shortcuts::assistant_label(s, s.tab.get())
-                        .unwrap_or_else(|| "开始录音".to_owned())
+                        .unwrap_or_else(|| "快捷键".to_owned())
                 } else {
                     shortcuts::key_label(s)
                 },
@@ -1740,7 +1740,7 @@ pub fn subtitles(s: Studio) -> View {
 pub fn assistant(s: Studio, id: usize) -> View {
     let shortcut_label = computed(move || shortcuts::assistant_label(s, id));
     view().child(dynamic(move || {
-        let key = shortcut_label.get().unwrap_or_else(|| "开始录音".into());
+        let key = shortcut_label.get().unwrap_or_else(|| "快捷键".into());
         #[cfg(windows)]
         let external = delivery::Origin::Assistant(id).enabled(s);
         #[cfg(not(windows))]
@@ -1757,28 +1757,29 @@ fn assistant_scene(s: Studio, id: usize, key: &str, external: bool, automatic: b
     let t = theme();
     let clock = timeline(s, 8000., 85.);
     let say = ["明天下午把方案发你", "改得正式一点", "这段代码在做什么？"][id];
-    let press = format!("按 {key}");
-    let edit = if external {
+    let press = format!("按一下 {key}");
+    let edit = if external || key == "快捷键" {
         format!("选中文字，{press}")
     } else {
         format!("粘贴原文，{press}")
     };
+    let automatic = automatic || key == "快捷键";
     let labels = match id {
         1 => [
             edit.as_str(),
-            "说出修改要求",
+            "说出修改要求，再按一下结束",
             if automatic {
-                "替换选区"
+                "原文被替换"
             } else {
                 "提交后查看改写"
             },
         ],
-        2 => [press.as_str(), "说出问题", "提交后查看回答"],
+        2 => [press.as_str(), "说出问题，再按一下结束", "提交后查看回答"],
         _ => [
             press.as_str(),
-            "说出原文",
+            "说话，再按一下结束",
             if automatic {
-                "译文上屏"
+                "译文出现在输入框"
             } else {
                 "提交后查看译文"
             },
@@ -1880,11 +1881,8 @@ fn assistant_scene(s: Studio, id: usize, key: &str, external: bool, automatic: b
         };
         demo_field(s, 0, false).child(content).child(send(done))
     };
-    let label_width = labels
-        .iter()
-        .map(|v| measure_text(&format!("12px {FONT}"), v).0 + 24.)
-        .sum::<f32>()
-        + 48.;
+    let labels = labels.map(str::to_owned);
+    let compact = computed(move || pro || layout.get().0 <= 1.);
     demo_stage(pro, layout)
         .child(
             view()
@@ -1901,14 +1899,27 @@ fn assistant_scene(s: Studio, id: usize, key: &str, external: bool, automatic: b
                 .child(shortcut(s, clock, false))
                 .child(speech_overlay(clock, say)),
         )
-        .child(
+        .child(dynamic(move || {
+            let small = compact.get();
+            let font = if small { 12. } else { 13. };
+            let label_width = labels
+                .iter()
+                .map(|v| measure_text(&format!("{font}px {FONT}"), v).0 + 24.)
+                .sum::<f32>()
+                + if small { 32. } else { 48. };
             view()
                 .absolute()
                 .bottom(px(if pro { 10. } else { 12. }))
-                .w(px(label_width))
-                .scale(move || layout.get().0.min(1.) * (440. / label_width).min(1.))
-                .child(steps(clock, labels, 0, true, None)),
-        )
+                .w(px(label_width + 2.))
+                .scale(move || (440. * layout.get().0 / (label_width + 2.)).min(1.))
+                .child(steps(
+                    clock,
+                    labels.each_ref().map(String::as_str),
+                    0,
+                    small,
+                    None,
+                ))
+        }))
 }
 pub fn overview(s: Studio, page: Page) -> AnyElement {
     let filled = computed(move || s.document(page).text.with(|v| !v.is_empty()));
