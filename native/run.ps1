@@ -1,7 +1,8 @@
 # Windows development launcher. Use -Screenshot <new.png> for a hidden preview.
 param(
     [switch]$Tray,
-    [string]$Screenshot,
+    [ValidateNotNullOrEmpty()][string]$Screenshot,
+    [switch]$BuildOnly,
     [ValidateSet('simple','pro','compact','narrow','phone','recorder','indicator')][string]$Mode = 'simple',
     [ValidateSet('dictation','captions','assistant','transcript','settings','models','history','lexicon','developer')][string]$Page = 'dictation',
     [ValidateRange(0,16)][int]$Tab = 0,
@@ -13,43 +14,53 @@ param(
     [switch]$Dark
 )
 $ErrorActionPreference = 'Stop'
+if ($BuildOnly -and ($Tray -or $Screenshot)) { throw 'BuildOnly cannot launch the tray or a preview.' }
 if ($Screenshot -and $Mode -eq 'phone' -and $Page -ne 'dictation') { throw 'Phone preview only supports the dictation page.' }
 $common = git -C $PSScriptRoot rev-parse --path-format=absolute --git-common-dir
 if ($LASTEXITCODE -ne 0) { throw 'Cannot locate the main checkout.' }
 $root = Split-Path $common
-$env:CARGO_TARGET_DIR = Join-Path $root 'src-tauri/target'
-$env:SAYIT_DEV_MODELS = Join-Path $root 'model-packs/files'
-$target = Join-Path $env:CARGO_TARGET_DIR 'nsh'
-$localTarget = Join-Path $PSScriptRoot 'target'
-# On installations which ignore CARGO_TARGET_DIR, keep artifacts on the same volume.
-if (!(Test-Path -LiteralPath $localTarget)) {
-    [IO.Directory]::CreateDirectory($target) | Out-Null
-    New-Item -ItemType Junction -Path $localTarget -Target $target | Out-Null
-}
-$manifest = Join-Path $PSScriptRoot 'Cargo.toml'
-cargo build --locked --manifest-path $manifest --target-dir $target --message-format=json |
-    ForEach-Object {
-        $item = $_ | ConvertFrom-Json
-        if ($item.reason -eq 'build-script-executed' -and $item.package_id -match '#transcribe-cpp-sys@') {
-            $asrRuntime = Join-Path $item.out_dir 'bin'
-        }
-        if ($item.reason -eq 'compiler-message' -and $item.message.level -eq 'error') { Write-Host $item.message.rendered }
-        if ($item.reason -eq 'compiler-artifact' -and $item.target.name -eq 'sayit-nsh' -and $item.executable) { $exe = $item.executable }
+$previousTarget = $env:CARGO_TARGET_DIR
+$previousModels = $env:SAYIT_DEV_MODELS
+$exe = $worker = $asrRuntime = $null
+try {
+    $env:CARGO_TARGET_DIR = Join-Path $root 'src-tauri/target'
+    $env:SAYIT_DEV_MODELS = Join-Path $root 'model-packs/files'
+    $target = Join-Path $env:CARGO_TARGET_DIR 'nsh'
+    $localTarget = Join-Path $PSScriptRoot 'target'
+    # On installations which ignore CARGO_TARGET_DIR, keep artifacts on the same volume.
+    if (!(Test-Path -LiteralPath $localTarget)) {
+        [IO.Directory]::CreateDirectory($target) | Out-Null
+        New-Item -ItemType Junction -Path $localTarget -Target $target | Out-Null
     }
-if ($LASTEXITCODE -ne 0 -or !$exe) { throw 'NSH build failed.' }
-$dir = Split-Path $exe
-$runtime = Join-Path $env:CARGO_TARGET_DIR 'debug'
-if (!$Screenshot) {
-    # SDK 与桌面后端共用源码。只复制本次构建的程序，工作进程入口在窗口初始化前返回。
-    $backend = Join-Path $PSScriptRoot '../src-tauri/Cargo.toml'
-    cargo build --locked --manifest-path $backend --bin say-it --message-format=json |
+    $manifest = Join-Path $PSScriptRoot 'Cargo.toml'
+    cargo build --locked --manifest-path $manifest --target-dir $target --message-format=json |
         ForEach-Object {
             $item = $_ | ConvertFrom-Json
+            if ($item.reason -eq 'build-script-executed' -and $item.package_id -match '#transcribe-cpp-sys@') {
+                $asrRuntime = Join-Path $item.out_dir 'bin'
+            }
             if ($item.reason -eq 'compiler-message' -and $item.message.level -eq 'error') { Write-Host $item.message.rendered }
-            if ($item.reason -eq 'compiler-artifact' -and $item.target.name -eq 'say-it' -and $item.executable) { $worker = $item.executable }
+            if ($item.reason -eq 'compiler-artifact' -and $item.target.name -eq 'sayit-nsh' -and $item.executable) { $exe = $item.executable }
         }
-    if ($LASTEXITCODE -ne 0 -or !$worker) { throw 'SDK worker build failed.' }
-    Copy-Item -LiteralPath $worker -Destination (Join-Path $dir 'sayit-sdk.exe')
+    if ($LASTEXITCODE -ne 0 -or !$exe) { throw 'NSH build failed.' }
+    $dir = Split-Path $exe
+    $runtime = Join-Path $env:CARGO_TARGET_DIR 'debug'
+    if (!$Screenshot) {
+        # SDK 与桌面后端共用源码。只复制本次构建的程序，工作进程入口在窗口初始化前返回。
+        $backend = Join-Path $PSScriptRoot '../src-tauri/Cargo.toml'
+        $workerTarget = Join-Path $target 'sdk'
+        cargo build --locked --manifest-path $backend --bin say-it --target-dir $workerTarget --message-format=json |
+            ForEach-Object {
+                $item = $_ | ConvertFrom-Json
+                if ($item.reason -eq 'compiler-message' -and $item.message.level -eq 'error') { Write-Host $item.message.rendered }
+                if ($item.reason -eq 'compiler-artifact' -and $item.target.name -eq 'say-it' -and $item.executable) { $worker = $item.executable }
+            }
+        if ($LASTEXITCODE -ne 0 -or !$worker) { throw 'SDK worker build failed.' }
+        Copy-Item -LiteralPath $worker -Destination (Join-Path $dir 'sayit-sdk.exe')
+    }
+} finally {
+    $env:CARGO_TARGET_DIR = $previousTarget
+    $env:SAYIT_DEV_MODELS = $previousModels
 }
 $libraries = @('sherpa-onnx-c-api.dll','onnxruntime.dll','onnxruntime_providers_shared.dll','sayit-llm.exe','transcribe.dll','ggml.dll','ggml-base.dll')
 if (!$asrRuntime) { throw 'Cannot find the compiled transcribe.cpp runtime.' }
@@ -68,6 +79,10 @@ foreach ($name in $libraries) {
     } elseif ($name -ne 'sayit-llm.exe' -and !(Test-Path -LiteralPath $dest)) {
         throw "Missing $name in src-tauri/target/debug. Prepare the Windows speech runtime first."
     }
+}
+if ($BuildOnly) {
+    Write-Output $exe
+    return
 }
 if ($Screenshot) {
     $out = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Screenshot)
