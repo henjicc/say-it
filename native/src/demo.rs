@@ -621,7 +621,7 @@ fn polished(s: Studio, clock: AnimatedValue) -> View {
 
 pub fn live_capsule(s: Studio) -> View {
     let t = theme();
-    let processing = s.busy.get() == Some((Page::Dictation, Activity::Processing));
+    let processing = matches!(s.busy.get(), Some((_, Activity::Processing)));
     let shell = view().items_center();
     let capsule = view()
         .h(px(32.))
@@ -1741,20 +1741,48 @@ pub fn assistant(s: Studio, id: usize) -> View {
     let shortcut_label = computed(move || shortcuts::assistant_label(s, id));
     view().child(dynamic(move || {
         let key = shortcut_label.get().unwrap_or_else(|| "开始录音".into());
-        untracked(|| assistant_scene(s, id, &key))
+        #[cfg(windows)]
+        let external = delivery::Origin::Assistant(id).enabled(s);
+        #[cfg(not(windows))]
+        let external = false;
+        let automatic = external
+            && !s
+                .prefs
+                .with(|p| p.uses_service(engine::Task::assistant(id).expect("助手任务")));
+        untracked(|| assistant_scene(s, id, &key, external, automatic))
     }))
 }
 
-fn assistant_scene(s: Studio, id: usize, key: &str) -> View {
+fn assistant_scene(s: Studio, id: usize, key: &str, external: bool, automatic: bool) -> View {
     let t = theme();
     let clock = timeline(s, 8000., 85.);
     let say = ["明天下午把方案发你", "改得正式一点", "这段代码在做什么？"][id];
     let press = format!("按 {key}");
-    let edit = format!("粘贴原文，{press}");
+    let edit = if external {
+        format!("选中文字，{press}")
+    } else {
+        format!("粘贴原文，{press}")
+    };
     let labels = match id {
-        1 => [edit.as_str(), "说出修改要求", "提交后查看改写"],
+        1 => [
+            edit.as_str(),
+            "说出修改要求",
+            if automatic {
+                "替换选区"
+            } else {
+                "提交后查看改写"
+            },
+        ],
         2 => [press.as_str(), "说出问题", "提交后查看回答"],
-        _ => [press.as_str(), "说出原文", "提交后查看译文"],
+        _ => [
+            press.as_str(),
+            "说出原文",
+            if automatic {
+                "译文上屏"
+            } else {
+                "提交后查看译文"
+            },
+        ],
     };
     let done = clock.interpolate(&[0., 65.9, 66., 100.], &[0., 0., 1., 1.]);
     let answer = clock.interpolate(&[0., 63., 65., 67., 100.], &[0., 0., 0.88, 1., 1.]);

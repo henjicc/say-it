@@ -142,29 +142,45 @@ pub fn prompt(s: Studio) -> String {
 
 pub fn bind(s: Studio, global: bool) {
     let keys = computed(move || s.prefs.with(|p| p.shortcuts.clone()));
-    if !global {
-        let assistants = computed(move || s.prefs.with(|p| p.assistant_keys.clone()));
-        effect(move || {
-            if s.recording_key.get().is_some() || s.modal.get().is_some() {
-                return;
+    let assistants = computed(move || s.prefs.with(|p| p.assistant_keys.clone()));
+    effect(move || {
+        if s.recording_key.get().is_some() || s.modal.get().is_some() {
+            return;
+        }
+        let entries = assistants.get();
+        if let Err(e) = validate_hotkeys(&keys.get(), &entries, os()) {
+            s.message.set(e);
+            return;
+        }
+        for (i, key) in entries.iter().enumerate().filter(|(_, v)| !v.is_empty()) {
+            #[cfg(windows)]
+            if delivery::Origin::Assistant(i).enabled(s) {
+                if global && !s.preview {
+                    let registered = desk::register_global_shortcut(key, move || {
+                        delivery::trigger_assistant(s, i)
+                    });
+                    spawn(async move {
+                        if !registered.await {
+                            s.global_assistant.update(|enabled| enabled[i] = false);
+                            s.message.set("助手快捷键已被占用，请换一个组合键".into());
+                        }
+                    });
+                }
+                continue;
             }
-            let entries = assistants.get();
-            if let Err(e) = validate_hotkeys(&keys.get(), &entries, os()) {
-                s.message.set(e);
-                return;
+            if global {
+                continue;
             }
-            for (i, key) in entries.iter().enumerate().filter(|(_, v)| !v.is_empty()) {
-                on_key_with(
-                    key,
-                    KeyOptions {
-                        when: When::Always,
-                        ..Default::default()
-                    },
-                    move |_| s.voice_input(i),
-                )
-            }
-        })
-    }
+            on_key_with(
+                key,
+                KeyOptions {
+                    when: When::Always,
+                    ..Default::default()
+                },
+                move |_| s.voice_input(i),
+            )
+        }
+    });
     effect(move || {
         if global != s.global_key.get() || s.recording_key.get().is_some() {
             return;
@@ -259,6 +275,39 @@ pub fn assistant_label(s: Studio, index: usize) -> Option<String> {
 }
 pub fn assistant_row(s: Studio, index: usize, title: &str) -> View {
     row(title, recorder(s, Shortcuts::LIMIT + index, false))
+}
+#[cfg(windows)]
+pub fn assistant_access(s: Studio, index: usize) -> View {
+    let label = "全局快捷键";
+    let unavailable = move || !s.external_ready(index);
+    let name = match index {
+        0 => "仅本次运行。本地翻译将单行译文输入原输入框，云端翻译需手动提交。",
+        1 => "仅本次运行。读取选中文本，使用本地模型时替换原选区。云端编辑需手动提交。",
+        _ => "仅本次运行。读取输入框中的选区作为提问上下文，需手动提交。",
+    };
+    view()
+        .child(row(
+            label,
+            switch(
+                label,
+                move || s.global_assistant.get()[index] && !unavailable(),
+                move || s.global_assistant.update(|a| a[index] = !a[index]),
+            )
+            .disabled(move || {
+                unavailable() || s.busy.get().is_some() || assistant_label(s, index).is_none()
+            }),
+        ))
+        .child(dynamic(move || {
+            line(
+                if unavailable() {
+                    "请先配置本地语音识别和助手模型。"
+                } else {
+                    name
+                },
+                12.,
+                theme().subtle,
+            )
+        }))
 }
 pub fn guide_key(key: &str) -> String {
     if key.is_empty() {
@@ -379,6 +428,9 @@ fn recorder(s: Studio, i: usize, guide: bool) -> View {
             {
                 Err(e) => s.message.set(e),
                 Ok(()) => {
+                    #[cfg(windows)]
+                    s.global_assistant
+                        .update(|a| a[i - Shortcuts::LIMIT] = false);
                     s.prefs.update(|p| p.assistant_keys = keys);
                     s.message.set(String::new());
                     cancel()

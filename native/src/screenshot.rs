@@ -324,6 +324,23 @@ fn Preview() -> impl IntoElement {
                 s.modal.set(Some((Page::Assistant, tab)))
             }
         }
+        Some("assistantkey") => {
+            s.prefs.update(|p| {
+                p.assistant_keys = [
+                    "ctrl+shift+u".into(),
+                    "ctrl+shift+e".into(),
+                    "ctrl+shift+j".into(),
+                ]
+            });
+            effect(move || {
+                s.available.update(|models| {
+                    models.speech[0] = true;
+                    models.text_engine = true;
+                    models.polish[application::Polish::Balanced as usize] = engine::Model::Current;
+                })
+            });
+            s.global_assistant.set([true, true, false]);
+        }
         Some("shortcut") => s.recording_key.set(Some(0)),
         Some("backup") => s.prefs.update(|p| {
             p.shortcuts.0.push(application::Binding {

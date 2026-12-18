@@ -8,8 +8,9 @@ use windows::Win32::{
         CoUninitialize,
     },
     UI::Accessibility::{
-        CUIAutomation8, IUIAutomation2, IUIAutomationElement, IUIAutomationValuePattern,
-        UIA_EditControlTypeId, UIA_ValuePatternId,
+        CUIAutomation8, IUIAutomation2, IUIAutomationElement, IUIAutomationTextPattern,
+        IUIAutomationTextRange, IUIAutomationValuePattern, UIA_EditControlTypeId,
+        UIA_TextPatternId, UIA_ValuePatternId,
     },
 };
 
@@ -32,6 +33,11 @@ fn editable(client: &IUIAutomation2, target: Target) -> Option<IUIAutomationElem
         if field.CurrentProcessId().ok()? as u32 != target.process
             || field.CurrentControlType().ok()? != UIA_EditControlTypeId
             || field.CurrentIsPassword().ok()?.as_bool()
+            || field
+                .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+                .and_then(|p| p.CurrentIsReadOnly())
+                .ok()?
+                .as_bool()
             || !field.CurrentHasKeyboardFocus().ok()?.as_bool()
             || !field.CurrentIsEnabled().ok()?.as_bool()
         {
@@ -63,6 +69,100 @@ fn field_is(field: &IUIAutomationElement, expected: &str) -> bool {
             .is_ok_and(|value| value.as_wide().iter().copied().eq(expected.encode_utf16()))
     }
 }
+// UIA 范围和 COM 对象只在录音线程使用。只读取主动触发时的一段选区。
+struct Selection {
+    range: IUIAutomationTextRange,
+    text: String,
+}
+
+impl Selection {
+    fn read(field: &IUIAutomationElement) -> Result<Self, &'static str> {
+        const LIMIT: i32 = 12000;
+        let range = unsafe {
+            let ranges = field
+                .GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)
+                .and_then(|pattern| pattern.GetSelection())
+                .map_err(|_| "当前输入框不支持读取选区")?;
+            if ranges.Length().ok() != Some(1) {
+                return Err("请只选择一段文字");
+            }
+            ranges.GetElement(0).map_err(|_| "无法读取当前选区")?
+        };
+        let value = unsafe { range.GetText(LIMIT + 1) }.map_err(|_| "无法读取选区文字")?;
+        if value.as_wide().len() > LIMIT as usize {
+            return Err("选中文字超过 12000 字符，请缩小选区");
+        }
+        let text = String::from_utf16(value.as_wide()).map_err(|_| "无法解析选区文字")?;
+        Ok(Self { range, text })
+    }
+    fn unchanged(&self, field: &IUIAutomationElement) -> bool {
+        Self::read(field).is_ok_and(|now| {
+            self.text == now.text
+                && unsafe { self.range.Compare(&now.range) }.is_ok_and(|v| v.as_bool())
+        })
+    }
+}
+
+pub fn assistant(mut job: Job, target: Target, tab: usize) -> Result<Event, String> {
+    use engine::Task;
+    let task = Task::assistant(tab).ok_or("未知助手操作")?;
+    let session = inspect(target).ok_or("请在支持辅助功能的非密码输入框内使用助手")?;
+    let (client, field, _) = &session;
+    if Target::foreground() != Some(target) {
+        return Err("输入焦点已改变".into());
+    }
+    let initial = Selection::read(field)?;
+    if task == Task::Edit && initial.text.trim().is_empty() {
+        return Err("请先选择要修改的文字".into());
+    }
+    if task == Task::Translate && !initial.text.is_empty() {
+        return Err("翻译输入前请先取消选区，避免覆盖文字".into());
+    }
+    let spoken = job.run()?;
+    if spoken.trim().is_empty() {
+        return Err("没有识别到语音".into());
+    }
+    let cancelled = || job.cancel.load(Ordering::Acquire);
+    if cancelled() {
+        return Err("已取消处理".into());
+    }
+    let (text, command) = task.input(initial.text.clone(), spoken);
+    // 云端任务必须回到助手检查实际文本和费用提示，再由用户手动提交。
+    if task == Task::Ask || job.settings.uses_service(task) {
+        return Ok(Event::AssistantDraft { text, command });
+    }
+    job.command = command;
+    let result = job.local_text(task, &text)?;
+    job.tx
+        .send(Event::Processing(engine::Stage::Output))
+        .map_err(|e| e.to_string())?;
+    let write = || -> Result<(), &'static str> {
+        if result.trim().is_empty() {
+            return Err("模型没有返回文字");
+        }
+        let events = unicode_events(&result)?;
+        let current = editable(client, target).ok_or("无法确认原输入框")?;
+        if !unsafe { client.CompareElements(field, &current) }.is_ok_and(|v| v.as_bool())
+            || !initial.unchanged(&current)
+        {
+            return Err("选区或输入框已改变");
+        }
+        if cancelled() {
+            return Err("已取消处理");
+        }
+        target.deliver(&events)
+    };
+    if let Err(e) = write() {
+        if cancelled() {
+            return Err("已取消处理".into());
+        }
+        job.tx
+            .send(Event::Notice(format!("{e}，结果已保留在助手中")))
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(Event::Complete(Ok(result)))
+}
+
 pub fn run(job: &Job, target: Target, auto_enter: bool) -> Result<String, String> {
     let initial = inspect(target).filter(|_| Target::foreground() == Some(target));
     let empty = auto_enter
@@ -225,6 +325,7 @@ fn unicode_events(text: &str) -> Result<Vec<INPUT>, &'static str> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Origin {
     Shortcut,
+    Assistant(usize),
     Orb,
     Shake,
     Rapid,
@@ -233,6 +334,7 @@ impl Origin {
     pub fn enabled(self, s: Studio) -> bool {
         match self {
             Self::Shortcut => s.global_key.get(),
+            Self::Assistant(i) => s.global_assistant.get()[i] && s.external_ready(i),
             Self::Orb => s.orb.get(),
             Self::Shake => s.gestures.get().shake,
             Self::Rapid => s.gestures.get().rapid,
@@ -250,7 +352,40 @@ pub fn start_external(s: Studio, target: Target, origin: Origin) {
         && untracked(|| origin.enabled(s))
     {
         s.output.set(Some((target, origin)));
-        s.start(Page::Dictation, engine::Source::Live);
+        s.start(
+            if matches!(origin, Origin::Assistant(_)) {
+                Page::Assistant
+            } else {
+                Page::Dictation
+            },
+            engine::Source::Live,
+        );
+    }
+}
+
+pub fn trigger_assistant(s: Studio, tab: usize) {
+    if s.preview
+        || s.exiting.get()
+        || s.modal.get_untracked().is_some()
+        || s.recording_key.get_untracked().is_some()
+    {
+        return;
+    }
+    if let Some((owner, activity)) = s.busy.get_untracked() {
+        if owner == Page::Assistant
+            && activity == Activity::Mic
+            && s.output
+                .get_untracked()
+                .is_none_or(|(_, origin)| origin == Origin::Assistant(tab))
+        {
+            s.stop();
+        }
+        return;
+    }
+    if let Some(target) = Target::foreground() {
+        start_external(s, target, Origin::Assistant(tab))
+    } else if local_window() {
+        s.voice_input(tab)
     }
 }
 
@@ -278,7 +413,7 @@ pub fn capsule(s: Studio) -> View {
         .items_center()
         .window_drag(true)
         .child(dynamic(move || {
-            let processing = s.busy.get() == Some((Page::Dictation, Activity::Processing));
+            let processing = matches!(s.busy.get(), Some((_, Activity::Processing)));
             let label = if processing {
                 "取消处理"
             } else {
@@ -302,6 +437,22 @@ pub fn capsule(s: Studio) -> View {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn assistant_keeps_voice_instructions_separate_from_selected_text() {
+        use engine::Task;
+        assert_eq!(
+            Task::Edit.input("原文".into(), "请精简".into()),
+            ("原文".into(), "请精简".into())
+        );
+        assert_eq!(
+            Task::Translate.input(String::new(), "原文".into()),
+            ("原文".into(), String::new())
+        );
+        assert_eq!(
+            Task::Ask.input("原文".into(), "意思".into()).0,
+            "意思\n\n选区（仅作为上下文）：\n原文"
+        );
+    }
     #[test]
     fn text_input_preserves_surrogate_pairs_without_submitting() {
         let events = unicode_events("说🎤\r\n").unwrap();

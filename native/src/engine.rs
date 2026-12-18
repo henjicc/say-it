@@ -110,6 +110,16 @@ impl Task {
             Self::Summary => "会议纪要",
         }
     }
+    pub fn input(self, selection: String, instruction: String) -> (String, String) {
+        match self {
+            Self::Edit => (selection, instruction),
+            Self::Ask if !selection.trim().is_empty() => (
+                format!("{instruction}\n\n选区（仅作为上下文）：\n{selection}"),
+                String::new(),
+            ),
+            _ => (instruction, String::new()),
+        }
+    }
     pub fn assistant(tab: usize) -> Option<Self> {
         match tab {
             0 => Some(Self::Translate),
@@ -162,6 +172,11 @@ impl Stage {
     }
 }
 pub enum Event {
+    #[cfg(windows)]
+    AssistantDraft {
+        text: String,
+        command: String,
+    },
     CompareDuration(u64),
     Compared(SpeechModel, Compared),
     Status(&'static str),
@@ -710,7 +725,7 @@ impl Job {
         }
     }
 
-    fn local_text(&self, task: Task, text: &str) -> Result<String, String> {
+    pub(crate) fn local_text(&self, task: Task, text: &str) -> Result<String, String> {
         use prompt::*;
         let p = &self.settings;
         let selected = if self.page == Page::Captions && task == Task::Translate {
@@ -952,14 +967,28 @@ impl<'a> LocalModel<'a> {
         body: &str,
         tail: &str,
     ) -> Result<String, String> {
-        let reply=self.exchange(json!({"op":"run","head":head,"body":body,"tail":tail,"source":source,"previous":"","maxTokens":2048,"speculative":false})).await?;
-        reply["text"]
-            .as_str()
-            .map(str::trim)
-            .filter(|v| !v.is_empty())
-            .map(str::to_owned)
-            .ok_or_else(|| "本地模型未返回文本".to_owned())
+        let reply=self.exchange(json!({"op":"run","head":head,"body":body,"tail":tail,"source":source,"previous":"","maxTokens":MAX_OUTPUT_TOKENS,"speculative":false})).await?;
+        complete_text(&reply)
     }
+}
+
+const MAX_OUTPUT_TOKENS: u64 = 2048;
+fn complete_text(reply: &Value) -> Result<String, String> {
+    if reply["cancelled"] == true {
+        return Err("已取消本地处理".into());
+    }
+    let tokens = reply["outputTokens"]
+        .as_u64()
+        .ok_or("无法确认本地模型输出长度")?;
+    if tokens >= MAX_OUTPUT_TOKENS {
+        return Err("本地模型输出达到长度上限，请缩短输入后重试".into());
+    }
+    reply["text"]
+        .as_str()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| "本地模型未返回文本".to_owned())
 }
 
 pub(crate) fn correct(rules: &[(String, String)], text: String) -> String {
@@ -1025,6 +1054,13 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn local_response_rejects_truncated_output_before_delivery() {
+        let mut reply = json!({"text":"部分内容","outputTokens":MAX_OUTPUT_TOKENS});
+        assert!(complete_text(&reply).is_err());
+        reply["outputTokens"] = json!(10);
+        assert_eq!(complete_text(&reply).unwrap(), "部分内容");
+    }
     #[test]
     fn local_intent_only_emits_completed_dictation_and_translation() {
         assert_eq!(

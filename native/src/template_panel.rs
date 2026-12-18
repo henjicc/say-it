@@ -28,14 +28,9 @@ impl Trial {
     pub fn input(self, tab: usize) -> (String, String) {
         let instruction = self.instruction.get_untracked();
         let selection = self.selection.get_untracked();
-        match tab {
-            1 => (selection, instruction),
-            2 if !selection.trim().is_empty() => (
-                format!("{instruction}\n\n选区（仅作为上下文）：\n{selection}"),
-                String::new(),
-            ),
-            _ => (instruction, String::new()),
-        }
+        Task::assistant(tab)
+            .expect("助手任务")
+            .input(selection, instruction)
     }
     fn panel(self, s: Studio, tab: usize) -> View {
         let t = theme();
@@ -355,6 +350,11 @@ pub fn controls(s: Studio, tab: usize, pro: bool) -> View {
                 .child(dropdown(s, Picker::TargetLanguage))
         })
         .child(dropdown(s, Picker::Usage(task)));
+    #[cfg(windows)]
+    let body = body.child(when(
+        move || shortcuts::assistant_label(s, tab).is_some(),
+        move || shortcuts::assistant_access(s, tab),
+    ));
     if pro {
         body.child(manage(s, tab, false))
             .child(s.trials[tab].panel(s, tab))

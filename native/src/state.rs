@@ -215,6 +215,8 @@ pub struct Studio {
     pub exiting: Stored<bool>,
     pub global_key: Signal<bool>,
     #[cfg(windows)]
+    pub global_assistant: Signal<[bool; 3]>,
+    #[cfg(windows)]
     pub held: Signal<Option<(u16, bool, Option<crate::delivery::Target>)>>,
     #[cfg(windows)]
     pub output: Signal<Option<(crate::delivery::Target, crate::delivery::Origin)>>,
@@ -303,6 +305,25 @@ impl Studio {
         }
         self.prefs
             .update(|p| p.switch_execution(mode, self.available.get_untracked()))
+    }
+    pub fn assistant_ready(self, task: Task) -> bool {
+        if self.prefs.with(|p| p.uses_service(task)) {
+            return self.prefs.with(|p| p.service(task).is_some());
+        }
+        match task {
+            Task::Ask => false,
+            Task::Polish => self.local_status(Some(task)) != crate::engine::Model::Missing,
+            _ => self.local_status(Some(task)) == crate::engine::Model::Current,
+        }
+    }
+    #[cfg(windows)]
+    pub fn external_ready(self, index: usize) -> bool {
+        !self.cloud_only()
+            && self
+                .available
+                .get()
+                .has(self.prefs.with(|p| p.speech_model(Recognition::Dictation)))
+            && Task::assistant(index).is_some_and(|task| self.assistant_ready(task))
     }
     pub fn local_status(self, task: Option<Task>) -> crate::engine::Model {
         if self.cloud_only() {
@@ -396,6 +417,8 @@ impl Studio {
 
             exiting: stored(false),
             global_key: signal(false),
+            #[cfg(windows)]
+            global_assistant: signal([false; 3]),
             #[cfg(windows)]
             held: signal(None),
             #[cfg(windows)]
@@ -618,7 +641,13 @@ impl Studio {
                 self.trials[*tab].result.set(String::new());
                 self.trial.set(Some(*tab))
             }
-            self.job_tab.replace(self.tab.get_untracked());
+            let tab = self.tab.get_untracked();
+            #[cfg(windows)]
+            let tab = match self.output.get_untracked() {
+                Some((_, crate::delivery::Origin::Assistant(i))) => i,
+                _ => tab,
+            };
+            self.job_tab.replace(tab);
         }
         self.source_file
             .replace(if let Source::File(path, _) = &source {
@@ -633,6 +662,9 @@ impl Studio {
         );
         self.task_name.replace(match &source {
             Source::Text(task, _) if page != Page::Captions => task.usage(),
+            Source::Live if page == Page::Assistant => {
+                Task::assistant(self.job_tab.get()).map_or(page.name(), Task::usage)
+            }
             _ => page.name(),
         });
         self.live_caption.set(String::new());
@@ -674,29 +706,35 @@ impl Studio {
             tx: self.tx.get(),
         };
         #[cfg(windows)]
-        let output = self.output.get_untracked().map(|(target, origin)| {
-            (
-                target,
-                origin != crate::delivery::Origin::Shortcut && self.auto_enter.get_untracked(),
-            )
-        });
+        let output = self.output.get_untracked();
+        #[cfg(windows)]
+        let enter = self.auto_enter.get_untracked();
         let result = std::thread::Builder::new()
             .name("sayit-local".into())
             .spawn(move || {
+                let tx = job.tx.clone();
                 let event = match meeting {
                     Some(dir) => match job.record_meeting(&dir) {
                         Ok((path, warning)) => Update::Recorded(path, warning),
                         Err(e) => Update::Complete(Err(e)),
                     },
                     #[cfg(windows)]
-                    None => Update::Complete(output.map_or_else(
-                        || job.run(),
-                        |(target, auto_enter)| crate::delivery::run(&job, target, auto_enter),
-                    )),
+                    None => match output {
+                        Some((target, crate::delivery::Origin::Assistant(tab))) => {
+                            crate::delivery::assistant(job, target, tab)
+                                .unwrap_or_else(|error| Update::Complete(Err(error)))
+                        }
+                        Some((target, origin)) => Update::Complete(crate::delivery::run(
+                            &job,
+                            target,
+                            enter && origin != crate::delivery::Origin::Shortcut,
+                        )),
+                        None => Update::Complete(job.run()),
+                    },
                     #[cfg(not(windows))]
                     None => Update::Complete(job.run()),
                 };
-                let _ = job.tx.send(event);
+                let _ = tx.send(event);
             });
         if let Err(e) = result {
             self.receive(Update::Complete(Err(e.to_string())))
@@ -804,6 +842,35 @@ impl Studio {
             self.document(page)
         };
         match event {
+            #[cfg(windows)]
+            Update::AssistantDraft { text, command } => {
+                self.busy.set(None);
+                self.output.set(None);
+                self.partial.set(String::new());
+                self.status.set(String::new());
+                if self.exiting.get() {
+                    self.finish_exit();
+                    return;
+                }
+                if self.cancel.get().load(Ordering::Acquire) {
+                    return;
+                }
+                let tab = self.job_tab.get();
+                self.assistant.replace(text);
+                if tab == 1 {
+                    self.command.set(command);
+                }
+                if self.try_go(Page::Assistant) {
+                    self.tab.set(tab);
+                    self.more.set(true);
+                    self.message
+                        .set("请检查内容后手动提交，尚未发送给服务商。".into());
+                } else {
+                    self.message
+                        .update(|msg| msg.push_str("；助手草稿已保留，尚未发送。"));
+                }
+                crate::studio_window(self);
+            }
             Update::Recording => {
                 self.busy.set(Some((page, Activity::Mic)));
                 self.status.set("正在录制会议".into());
@@ -927,8 +994,16 @@ impl Studio {
                 self.status.set(String::new());
                 self.partial.set(String::new());
                 #[cfg(windows)]
-                if page == Page::Dictation {
+                {
+                    let external = self.output.get_untracked().is_some();
                     self.output.set(None);
+                    if external && page == Page::Assistant && self.try_go(Page::Assistant) {
+                        self.tab.set(self.job_tab.get());
+                        self.more.set(true);
+                        if result.is_err() || !self.message.get_untracked().is_empty() {
+                            crate::studio_window(self)
+                        }
+                    }
                 }
                 if let Some(tab) = self.trial.get_untracked() {
                     self.trial.set(None);

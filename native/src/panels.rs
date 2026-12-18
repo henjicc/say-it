@@ -1422,14 +1422,7 @@ pub fn primary(s: Studio, page: Page, tab: usize) -> AnyElement {
         {
             return view();
         }
-        if page == Page::Assistant
-            && task.is_some_and(|task| {
-                s.prefs.with(|p| p.service(task).is_none())
-                    && (s.prefs.with(|p| p.uses_service(task))
-                        || task == Task::Ask
-                        || (task != Task::Polish && s.local_status(Some(task)) != Model::Current))
-            })
-        {
+        if page == Page::Assistant && task.is_some_and(|task| !s.assistant_ready(task)) {
             return primary_face(action("配置模型", move || s.go(Page::Models)))
                 .h(px(height))
                 .child(icon(Page::Models, on_accent(), 16.))
