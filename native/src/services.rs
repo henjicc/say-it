@@ -85,11 +85,147 @@ impl Service {
         format!("{}:{}:{}", self.id.len(), self.id, self.endpoint)
     }
     pub fn title(&self) -> String {
+        if let Some(agent) = self.endpoint.strip_prefix("acp:") {
+            let label = if agent.is_empty() { "ACP" } else { agent };
+            return format!("{} · {}", self.model, label);
+        }
         let host = Url::parse(&self.endpoint)
             .ok()
             .and_then(|v| v.host_str().map(str::to_owned))
             .unwrap_or_default();
-        format!("{} · {}", self.model, host)
+        if host.is_empty() {
+            self.model.clone()
+        } else {
+            format!("{} · {}", self.model, host)
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AskCapabilities {
+    pub is_deepseek: bool,
+    pub is_acp: bool,
+    pub reasoning: bool,
+    pub web_search: bool,
+    pub vision: bool,
+    pub tts: bool,
+    pub model_name: String,
+    pub display_label: String,
+}
+
+fn host_matches(host: &str, domain: &str) -> bool {
+    host == domain
+        || host
+            .strip_suffix(domain)
+            .is_some_and(|prefix| prefix.ends_with('.'))
+}
+
+fn service_adapter(service: &Service) -> &'static str {
+    if service.endpoint.starts_with("acp:") {
+        return "acp";
+    }
+    let host = Url::parse(&service.endpoint)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
+        .unwrap_or_default();
+    if host_matches(&host, "deepseek.com") {
+        "deepseek"
+    } else if host_matches(&host, "dashscope.aliyuncs.com") {
+        "bailian"
+    } else if host_matches(&host, "volces.com") {
+        "volcengine"
+    } else if host_matches(&host, "openai.com") {
+        "openai"
+    } else if host_matches(&host, "anthropic.com") {
+        "anthropic"
+    } else if host_matches(&host, "generativelanguage.googleapis.com") {
+        "gemini"
+    } else if host_matches(&host, "moonshot.cn") || host_matches(&host, "moonshot.ai") {
+        "kimi"
+    } else if host_matches(&host, "bigmodel.cn") {
+        "bigmodel"
+    } else if host_matches(&host, "xiaomimimo.com") {
+        "mimo"
+    } else if host_matches(&host, "minimaxi.com") || host_matches(&host, "minimax.chat") {
+        "minimax"
+    } else {
+        "custom"
+    }
+}
+
+/// 仅当原生 HTTP 协议实际支持并下发联网参数时返回 true（阿里云百炼 Chat 模式仅 qwen*/deepseek* 支持 enable_search）。
+pub(crate) fn supports_native_web_search(service: &Service) -> bool {
+    if service_adapter(service) != "bailian" {
+        return false;
+    }
+    let lower = service.model.trim().to_ascii_lowercase();
+    lower.starts_with("qwen") || lower.starts_with("deepseek")
+}
+
+pub(crate) fn service_ask_capabilities(service: &Service, tts: bool) -> AskCapabilities {
+    let adapter = service_adapter(service);
+    let lower_model = service.model.trim().to_ascii_lowercase();
+    let is_acp = adapter == "acp";
+    let is_deepseek = adapter == "deepseek";
+    let reasoning = is_acp
+        || matches!(
+            adapter,
+            "deepseek"
+                | "openai"
+                | "anthropic"
+                | "gemini"
+                | "bailian"
+                | "volcengine"
+                | "kimi"
+                | "bigmodel"
+                | "mimo"
+                | "minimax"
+        );
+    let web_search = if is_acp {
+        true
+    } else {
+        match adapter {
+            "minimax" => matches!(lower_model.as_str(), "minimax-m3" | "minimax-m4"),
+            "deepseek"
+            | "openai"
+            | "gemini"
+            | "bailian"
+            | "volcengine"
+            | "kimi"
+            | "bigmodel"
+            | "mimo" => true,
+            _ => false,
+        }
+    };
+    let vision = if is_acp {
+        true
+    } else if is_deepseek {
+        lower_model.contains("flash")
+    } else {
+        lower_model.contains("gpt-4o")
+            || lower_model.contains("gpt-4.1")
+            || lower_model.contains("gpt-5")
+            || lower_model.contains("claude")
+            || lower_model.contains("gemini")
+            || lower_model.contains("glm-5v")
+            || lower_model.contains("glm-5.4")
+            || lower_model.contains("glm-5-4")
+            || lower_model.contains("qwen4-max")
+            || lower_model.contains("qwen4-35b-a3b")
+            || lower_model.contains("minimax-m4")
+            || lower_model.contains("minimax-m3.1-flash")
+            || lower_model.contains("omni")
+            || lower_model.contains("vl")
+    };
+    AskCapabilities {
+        is_deepseek,
+        is_acp,
+        reasoning,
+        web_search,
+        vision,
+        tts,
+        model_name: service.model.clone(),
+        display_label: service.title(),
     }
 }
 
@@ -97,6 +233,14 @@ pub const DICTATION_POLISH: &str = "语音输入整理";
 pub const DEFAULT_MODEL: &str = "默认大模型";
 pub const FOLLOW: &str = "跟随默认大模型";
 impl Preferences {
+    pub(crate) fn ask_capabilities(&self) -> Option<AskCapabilities> {
+        let service = self.service(Task::Ask)?;
+        #[cfg(windows)]
+        let tts = self.voice().is_some();
+        #[cfg(not(windows))]
+        let tts = false;
+        Some(service_ask_capabilities(service, tts))
+    }
     #[cfg(windows)]
     pub(crate) fn voice(&self) -> Option<(engine::cloud::wire::VoiceProvider, String)> {
         use engine::cloud::wire::VoiceProvider::*;
@@ -372,8 +516,11 @@ pub async fn request(
     command: &str,
     p: &Preferences,
 ) -> Result<String, String> {
+    let web_search =
+        task == Task::Ask && p.assistant.web_search_enabled && supports_native_web_search(service);
     let system = match task {
-        Task::Ask | Task::Edit | Task::Translate => p.assistant.system(task, command),
+        Task::Ask => p.assistant.system_with_web(task, command, web_search),
+        Task::Edit | Task::Translate => p.assistant.system(task, command),
         Task::Summary => format!(
             "将录音转写内容整理为{}，仅使用原文提供的信息。",
             ["会议纪要", "简报", "待办事项"][p.summary_style]
@@ -381,7 +528,7 @@ pub async fn request(
         Task::Polish => polish_prompt(p),
         Task::Optimize => return Err("请从字幕编辑器启动 AI 优化".into()),
     };
-    complete(service, dir, &system, text).await
+    complete_with_web(service, dir, &system, text, web_search).await
 }
 
 pub async fn complete(
@@ -390,7 +537,17 @@ pub async fn complete(
     system: &str,
     text: &str,
 ) -> Result<String, String> {
-    let mut response = chat(service, dir, system, text, None).await?;
+    complete_with_web(service, dir, system, text, false).await
+}
+
+async fn complete_with_web(
+    service: &Service,
+    dir: Option<PathBuf>,
+    system: &str,
+    text: &str,
+    web_search: bool,
+) -> Result<String, String> {
+    let mut response = chat_with_options(service, dir, system, text, None, web_search).await?;
     let value = read_response(&mut response).await?;
     response_text(&value)
 }
@@ -401,6 +558,17 @@ pub(crate) async fn chat(
     system: &str,
     text: &str,
     stream: Option<Thinking>,
+) -> Result<reqwest::Response, String> {
+    chat_with_options(service, dir, system, text, stream, false).await
+}
+
+pub(crate) async fn chat_with_options(
+    service: &Service,
+    dir: Option<PathBuf>,
+    system: &str,
+    text: &str,
+    stream: Option<Thinking>,
+    web_search: bool,
 ) -> Result<reqwest::Response, String> {
     let url = endpoint(&service.endpoint)?;
     let vault = LocalCredentialVault::open(dir.ok_or("无法定位测试版凭据目录")?)?;
@@ -414,6 +582,9 @@ pub(crate) async fn chat(
     let mut request = serde_json::json!({
         "model":service.model,"messages":[{"role":"system","content":system},{"role":"user","content":text}]
     });
+    if web_search && supports_native_web_search(service) {
+        request["enable_search"] = true.into();
+    }
     if let Some(effort) = stream {
         request["stream"] = true.into();
         request["stream_options"] = serde_json::json!({"include_usage":true});

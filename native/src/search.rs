@@ -56,6 +56,22 @@ const ITEMS: &[Hit] = &[
         "提问 失焦 回答窗",
     ),
     hit(
+        Page::Assistant,
+        2,
+        "默认联网与读网页",
+        "智能助手",
+        "默认联网与读网页",
+        "联网 检索 搜索 读网页 web search",
+    ),
+    hit(
+        Page::Assistant,
+        2,
+        "提问时允许看屏截图",
+        "智能助手",
+        "提问时允许看屏截图",
+        "看屏 视觉 截图 screen vision",
+    ),
+    hit(
         Dictation,
         0,
         "自动识别意图",

@@ -380,6 +380,7 @@ pub struct Studio {
     job_tab: Stored<usize>,
     pub trials: [crate::template_panel::Trial; 3],
     pub trial: Signal<Option<usize>>,
+    pub pending_vision_switch: Signal<Option<(String, String, String)>>,
     source_file: Stored<Option<std::path::PathBuf>>,
     waveform: Stored<Vec<f32>>,
     pub developer: Signal<bool>,
@@ -626,6 +627,7 @@ impl Studio {
             job_tab: stored(0),
             trials: std::array::from_fn(crate::template_panel::Trial::new),
             trial: signal(None),
+            pending_vision_switch: signal(None),
             source_file: stored(None),
             waveform: stored(Vec::new()),
             developer: signal(false),
@@ -1085,6 +1087,13 @@ impl Studio {
                 if page == Page::Developer && matches!(source, Source::Text(..) | Source::Replay(_))
                 {
                     self.tools.apply_context(&mut settings);
+                }
+                #[cfg(windows)]
+                if page == Page::Assistant
+                    && matches!(source, Source::Text(Task::Ask, _))
+                    && self.answer.with(|c| c.active())
+                {
+                    settings.assistant.web_search_enabled = self.answer.with(|c| c.web_enabled());
                 }
                 settings
             },

@@ -238,6 +238,28 @@ impl Languages {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AcpPermissionMode {
+    NoTools,
+    Conservative,
+    #[default]
+    Auto,
+    Bypass,
+}
+
+impl AcpPermissionMode {
+    pub const ALL: [Self; 4] = [Self::NoTools, Self::Conservative, Self::Auto, Self::Bypass];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::NoTools => "仅对话",
+            Self::Conservative => "保守",
+            Self::Auto => "自动批准（默认）",
+            Self::Bypass => "完全放开",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Assistant {
@@ -245,10 +267,15 @@ pub struct Assistant {
     #[serde(flatten)]
     pub languages: Languages,
     pub auto_fold: bool,
+    pub web_search_enabled: bool,
+    pub screen_vision_enabled: bool,
+    pub screen_vision_notice_dismissed: bool,
     #[cfg(windows)]
     pub auto_speak: Option<String>,
     #[serde(default)]
     pub reasoning: crate::services::Thinking,
+    pub acp_permission_mode: AcpPermissionMode,
+    pub acp_workspace_dir: String,
 }
 impl Default for Assistant {
     fn default() -> Self {
@@ -260,9 +287,14 @@ impl Default for Assistant {
             }),
             languages: Languages::default(),
             auto_fold: true,
+            web_search_enabled: true,
+            screen_vision_enabled: true,
+            screen_vision_notice_dismissed: false,
             #[cfg(windows)]
             auto_speak: None,
             reasoning: crate::services::Thinking::Low,
+            acp_permission_mode: AcpPermissionMode::Auto,
+            acp_workspace_dir: String::new(),
         }
     }
 }
@@ -277,10 +309,24 @@ impl Assistant {
                 c.active = 0
             }
         }
+        let trimmed = self.acp_workspace_dir.trim();
+        if trimmed.len() != self.acp_workspace_dir.len() || trimmed.chars().count() > 1024 {
+            self.acp_workspace_dir = trimmed.chars().take(1024).collect();
+        }
     }
     pub fn system(&self, task: Task, command: &str) -> String {
+        self.system_with_web(task, command, false)
+    }
+    pub fn system_with_web(&self, task: Task, command: &str, web_search: bool) -> String {
         let (tab, instruction) = match task {
-            Task::Ask => (2, "请回答用户的问题。".to_owned()),
+            Task::Ask => (
+                2,
+                if web_search {
+                    "请回答用户的问题。如需最新信息或核实事实，可使用内置联网检索能力。".to_owned()
+                } else {
+                    "请回答用户的问题。".to_owned()
+                },
+            ),
             Task::Edit => (
                 1,
                 format!("按以下指令编辑用户提供的文本，仅输出修改结果。指令：{command}"),
@@ -317,5 +363,86 @@ mod tests {
         assert!(!a.system(Task::Ask, "").contains("测试格式"));
         assert_eq!(a.languages.local_languages().unwrap(), ("auto", "zh"));
         assert_eq!(p.caption_languages.target, "zh");
+        assert!(a.web_search_enabled);
+        assert!(a.screen_vision_enabled);
+        assert!(!a.screen_vision_notice_dismissed);
+        assert_eq!(a.acp_permission_mode, AcpPermissionMode::Auto);
+        assert!(a.system_with_web(Task::Ask, "", true).contains("联网检索"));
+        assert!(!a.system_with_web(Task::Ask, "", false).contains("联网检索"));
+    }
+
+    #[test]
+    fn ask_capabilities_detect_reasoning_web_vision_tts_and_acp() {
+        use crate::application::{ExecutionMode, Service};
+        let check = |endpoint: &str, model: &str| {
+            let service = Service {
+                id: "s1".into(),
+                endpoint: endpoint.into(),
+                model: model.into(),
+            };
+            let native_web = crate::services::supports_native_web_search(&service);
+            let mut p = crate::application::Preferences {
+                execution: ExecutionMode::Cloud,
+                services: vec![service],
+                ..Default::default()
+            };
+            p.selection
+                .routes
+                .insert(Task::Ask.usage().into(), "s1".into());
+            (p.ask_capabilities().unwrap(), native_web)
+        };
+        let (ds_flash, ds_web) = check(
+            "https://api.deepseek.com/v1/chat/completions",
+            "deepseek-flash",
+        );
+        assert!(
+            ds_flash.is_deepseek && ds_flash.reasoning && ds_flash.web_search && ds_flash.vision
+        );
+        assert!(!ds_web);
+        #[cfg(windows)]
+        assert!(ds_flash.tts);
+        let (ds_spoof, _) = check(
+            "https://api.deepseek.com.example.org/v1/chat/completions",
+            "deepseek-flash",
+        );
+        assert!(!ds_spoof.is_deepseek && !ds_spoof.web_search && !ds_spoof.tts);
+        let (ds_chat, _) = check(
+            "https://api.deepseek.com/v1/chat/completions",
+            "deepseek-chat",
+        );
+        assert!(ds_chat.web_search && !ds_chat.vision);
+        let (bailian_vl, bailian_qwen_web) = check(
+            "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions",
+            "qwen4-max",
+        );
+        assert!(bailian_vl.reasoning && bailian_vl.web_search && bailian_vl.vision);
+        assert!(bailian_qwen_web);
+        assert!(
+            check(
+                "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions",
+                "deepseek-v3",
+            )
+            .1
+        );
+        assert!(
+            !check(
+                "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions",
+                "glm-4.5",
+            )
+            .1
+        );
+        assert!(
+            !check(
+                "https://dashscope.aliyuncs.com.proxy.example/compatible-mode/v1/chat/completions",
+                "qwen-plus",
+            )
+            .1
+        );
+        let (mm_m4, mm_web) = check("https://api.minimaxi.com/v1/chat/completions", "minimax-m4");
+        assert!(mm_m4.web_search && mm_m4.vision && !mm_web);
+        let (mm_m2, _) = check("https://api.minimaxi.com/v1/chat/completions", "minimax-m2");
+        assert!(!mm_m2.web_search && !mm_m2.vision);
+        let (acp, _) = check("acp:codex", "gpt-5-codex");
+        assert!(acp.is_acp && acp.reasoning && acp.web_search && acp.vision && !acp.tts);
     }
 }

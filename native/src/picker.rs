@@ -546,55 +546,93 @@ impl Picker {
             Self::SubtitleModel => {
                 Self::Usage(engine::Task::Translate).choose(s, index, entries, devices)
             }
-            Self::Polish | Self::DefaultModel | Self::Usage(_) => s.update_models(|p| {
-                let key = if self == Self::Polish {
-                    services::DICTATION_POLISH
-                } else {
-                    self.title()
-                };
-                if self == Self::Usage(engine::Task::Translate) {
-                    p.selection.shared_translation = true;
-                    p.selection.caption_model = None;
-                    let plugin = p
-                        .plugin_choices(None)
-                        .find(|m| entries.with_untracked(|v| m.label == v[index]));
-                    if let Some(m) = plugin {
-                        p.selection.routes.insert(key.into(), m.id);
-                        return;
-                    }
-                    if let Some(m) = engine::cloud::translations().find(|m| {
-                        entries.with_untracked(|v| m.label == v[index]) && p.offers_translation(*m)
-                    }) {
-                        p.selection.routes.insert(key.into(), m.id.into());
+            Self::Polish | Self::DefaultModel | Self::Usage(_) => {
+                if matches!(self, Self::DefaultModel | Self::Usage(engine::Task::Ask)) {
+                    let key = self.title();
+                    let pending = s.prefs.with_untracked(|p| {
+                        if !p.assistant.screen_vision_enabled
+                            || p.assistant.screen_vision_notice_dismissed
+                        {
+                            return None;
+                        }
+                        let route_val = if let Some(service) = p
+                            .services
+                            .iter()
+                            .find(|v| entries.with_untracked(|list| v.title() == list[index]))
+                        {
+                            service.id.clone()
+                        } else if entries.with_untracked(|list| list[index] == services::FOLLOW) {
+                            services::FOLLOW.to_owned()
+                        } else {
+                            return None;
+                        };
+                        let mut candidate = p.clone();
+                        candidate.selection.routes.insert(key.to_owned(), route_val.clone());
+                        let target = candidate.service(engine::Task::Ask)?;
+                        if p.service(engine::Task::Ask) == Some(target) {
+                            return None;
+                        }
+                        crate::services::service_ask_capabilities(target, false)
+                            .vision
+                            .then(|| (key.to_owned(), route_val, target.title()))
+                    });
+                    if let Some(item) = pending {
+                        s.pending_vision_switch.set(Some(item));
+                        s.modal.set(Some(crate::template_panel::VISION_NOTICE));
                         return;
                     }
                 }
-                if let Some(service) = p
-                    .services
-                    .iter()
-                    .find(|v| entries.with_untracked(|list| v.title() == list[index]))
-                {
-                    p.selection
-                        .routes
-                        .insert(key.to_owned(), service.id.clone());
-                } else if entries.with_untracked(|list| list[index] == services::FOLLOW) {
-                    p.selection
-                        .routes
-                        .insert(key.to_owned(), services::FOLLOW.to_owned());
-                } else if let Some(model) = Polish::ALL
-                    .into_iter()
-                    .find(|m| entries.with_untracked(|items| items[index] == m.label()))
-                {
-                    p.selection.routes.remove(key);
-                    if self == Self::Polish {
-                        p.selection.local_polish = model;
-                    } else if let Self::Usage(task) = self {
+                s.update_models(|p| {
+                    let key = if self == Self::Polish {
+                        services::DICTATION_POLISH
+                    } else {
+                        self.title()
+                    };
+                    if self == Self::Usage(engine::Task::Translate) {
+                        p.selection.shared_translation = true;
+                        p.selection.caption_model = None;
+                        let plugin = p
+                            .plugin_choices(None)
+                            .find(|m| entries.with_untracked(|v| m.label == v[index]));
+                        if let Some(m) = plugin {
+                            p.selection.routes.insert(key.into(), m.id);
+                            return;
+                        }
+                        if let Some(m) = engine::cloud::translations().find(|m| {
+                            entries.with_untracked(|v| m.label == v[index])
+                                && p.offers_translation(*m)
+                        }) {
+                            p.selection.routes.insert(key.into(), m.id.into());
+                            return;
+                        }
+                    }
+                    if let Some(service) = p
+                        .services
+                        .iter()
+                        .find(|v| entries.with_untracked(|list| v.title() == list[index]))
+                    {
                         p.selection
-                            .assistant_models
-                            .insert(task.usage().into(), model);
+                            .routes
+                            .insert(key.to_owned(), service.id.clone());
+                    } else if entries.with_untracked(|list| list[index] == services::FOLLOW) {
+                        p.selection
+                            .routes
+                            .insert(key.to_owned(), services::FOLLOW.to_owned());
+                    } else if let Some(model) = Polish::ALL
+                        .into_iter()
+                        .find(|m| entries.with_untracked(|items| items[index] == m.label()))
+                    {
+                        p.selection.routes.remove(key);
+                        if self == Self::Polish {
+                            p.selection.local_polish = model;
+                        } else if let Self::Usage(task) = self {
+                            p.selection
+                                .assistant_models
+                                .insert(task.usage().into(), model);
+                        }
                     }
-                }
-            }),
+                })
+            }
             Self::Compare(i) => s.prefs.update(|p| {
                 let usage = p.comparison.usage();
                 if let Some(slot) = p.comparison.slots.get_mut(i) {

@@ -173,11 +173,25 @@ pub(super) async fn cloud(
     system: &str,
     text: &str,
     thinking: services::Thinking,
+    progress: impl FnMut(Measurement, &str, &str),
+) -> Result<Measurement, String> {
+    cloud_with_web(service, dir, system, text, thinking, false, progress).await
+}
+
+pub(super) async fn cloud_with_web(
+    service: &Service,
+    dir: Option<PathBuf>,
+    system: &str,
+    text: &str,
+    thinking: services::Thinking,
+    web_search: bool,
     mut progress: impl FnMut(Measurement, &str, &str),
 ) -> Result<Measurement, String> {
     let start = Instant::now();
     let elapsed = || start.elapsed().as_millis() as u64;
-    let mut response = services::chat(service, dir, system, text, Some(thinking)).await?;
+    let mut response =
+        services::chat_with_options(service, dir, system, text, Some(thinking), web_search)
+            .await?;
     if response
         .headers()
         .get("content-type")

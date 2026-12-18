@@ -427,6 +427,34 @@ fn Preview() -> impl IntoElement {
                 .insert(engine::Task::Ask.usage().into(), "preview".into());
             p.assistant.auto_speak = Some("preview".into());
         }),
+        Some(op @ ("askcaps" | "askvisionnotice" | "askacp" | "askacpbypass")) => {
+            s.prefs.update(|p| {
+                let (endpoint, model) = if matches!(op, "askacp" | "askacpbypass") {
+                    ("acp:codex", "gpt-5-codex")
+                } else {
+                    (
+                        "https://api.deepseek.com/v1/chat/completions",
+                        "deepseek-flash",
+                    )
+                };
+                p.services.push(application::Service {
+                    id: "preview".into(),
+                    endpoint: endpoint.into(),
+                    model: model.into(),
+                });
+                p.selection
+                    .routes
+                    .insert(engine::Task::Ask.usage().into(), "preview".into());
+                p.assistant.web_search_enabled = true;
+                p.assistant.screen_vision_enabled = op != "askvisionnotice";
+                p.assistant.acp_workspace_dir = "D:\\Workspace\\Demo".into();
+            });
+            if op == "askvisionnotice" {
+                s.modal.set(Some(crate::template_panel::VISION_NOTICE));
+            } else if op == "askacpbypass" {
+                s.modal.set(Some(crate::template_panel::ACP_BYPASS));
+            }
+        }
         Some("cloud" | "defaultmodel") => s.prefs.update(|p| {
             p.services.push(application::Service {
                 id: "preview".into(),

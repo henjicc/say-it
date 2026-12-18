@@ -1707,6 +1707,7 @@ pub fn dialog(s: Studio) -> AnyElement {
         }
         let t = theme();
         let close = move || {
+            s.pending_vision_switch.set(None);
             let parent = page == Settings && tab == 2 && s.layout.get_untracked() != Layout::Pro;
             s.modal.set(parent.then_some((Settings, 3)));
         };
@@ -1727,6 +1728,8 @@ pub fn dialog(s: Studio) -> AnyElement {
             (page, tab),
             crate::context_panel::NOTICE | crate::context_panel::REDACTION
         );
+        let vision_notice = (page, tab) == crate::template_panel::VISION_NOTICE;
+        let acp_bypass = (page, tab) == crate::template_panel::ACP_BYPASS;
         let title = match (page, tab) {
             (Settings, 1) => "环境状态",
             (Settings, 2) => "选择提示音",
@@ -1764,6 +1767,14 @@ pub fn dialog(s: Studio) -> AnyElement {
             }
             crate::context_panel::REDACTION => "关闭屏幕内容脱敏",
             (History, _) => "听写历史",
+            (Assistant, 5) => {
+                if s.pending_vision_switch.with_untracked(Option::is_some) {
+                    "提问时将附带窗口截图"
+                } else {
+                    "开启提问时看屏截图"
+                }
+            }
+            (Assistant, 6) => "确认开启完全放开（Bypass）？",
             (Assistant, 7) => "导出同声传译内容",
             (Assistant, 8) => "清空当前记录",
             (Assistant, 9) => "OBS 独立译音源",
@@ -1795,7 +1806,9 @@ pub fn dialog(s: Studio) -> AnyElement {
             let _ = offset.timing(dy, duration(ms), easing);
         });
         let close_button = element_ref();
-        let pending_focus = stored(intent || page == Assistant && tab >= 7 && !s.preview);
+        let pending_focus = stored(
+            (intent || vision_notice || acp_bypass || (page == Assistant && tab >= 7)) && !s.preview,
+        );
         overlay()
             .absolute()
             .inset(px(0.))
@@ -1819,7 +1832,7 @@ pub fn dialog(s: Studio) -> AnyElement {
                     .w_full()
                     .when(scenes, |v|v.w(relative(0.8)))
                     .when(templates,|v|v.w(relative(0.86)))
-                    .max_w(px(if matches!((page,tab),(Lexicon,1)|(Lexicon,3)|(Captions,4)){672.}else if persona{540.}else if page==Assistant && tab>=7{if tab==9{480.}else{460.}}else if intent{512.}else if notice{472.}else if templates{980.}else if scenes{820.}else if remove_plugin{430.}else if guide{660.}else if position{448.}else if script {
+                    .max_w(px(if matches!((page,tab),(Lexicon,1)|(Lexicon,3)|(Captions,4)){672.}else if persona{540.}else if page==Assistant && tab>=7{if tab==9{480.}else{460.}}else if intent{512.}else if notice || vision_notice{472.}else if acp_bypass{448.}else if templates{980.}else if scenes{820.}else if remove_plugin{430.}else if guide{660.}else if position{448.}else if script {
                         600.
                     } else if about {
                         340.
@@ -1838,7 +1851,7 @@ pub fn dialog(s: Studio) -> AnyElement {
                         0.8
                     }))
                     .max_h(move || {
-                        Length::from(px(if matches!((page,tab),(Lexicon,1)|(Lexicon,3)|(Captions,4)){680.}else if persona{560.}else if page==Assistant && tab>=7{crate::interpret::dialog_height(s,tab)}else if intent {if detailed{542.+s.prefs.with(|p|p.intent_scope.ignored.len().min(6)) as f32*34.}else{352.}}else if notice{if (page,tab)==crate::context_panel::REDACTION {212.} else {238.}}else if position{216.}else if script {
+                        Length::from(px(if matches!((page,tab),(Lexicon,1)|(Lexicon,3)|(Captions,4)){680.}else if persona{560.}else if page==Assistant && tab>=7{crate::interpret::dialog_height(s,tab)}else if intent {if detailed{542.+s.prefs.with(|p|p.intent_scope.ignored.len().min(6)) as f32*34.}else{352.}}else if notice{if (page,tab)==crate::context_panel::REDACTION {212.} else {238.}}else if vision_notice{268.}else if acp_bypass{228.}else if position{216.}else if script {
                             580.
                         } else if about {
                             if s.developer.get() { 456. } else { 414. }
@@ -1916,6 +1929,10 @@ pub fn dialog(s: Studio) -> AnyElement {
                                         about::environment(s)
                                     } else if guide {
                                         view().child(dynamic(move||crate::interpret::guide(lang.get()==1)))
+                                    } else if vision_notice {
+                                        crate::template_panel::vision_notice_dialog(s)
+                                    } else if acp_bypass {
+                                        crate::template_panel::acp_bypass_dialog(s)
                                     } else if page==Assistant && tab>=7{crate::interpret::dialog(s,tab)
                                     } else if page == Assistant {
                                         crate::template_panel::manage(s, tab, true)

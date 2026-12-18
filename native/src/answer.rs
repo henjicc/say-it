@@ -248,7 +248,16 @@ impl Session {
                 return;
             }
         };
-        self.view.tts_supported = s.prefs.with_untracked(|p| self.supports_speech(p));
+        let (tts, web_supported) = s.prefs.with_untracked(|p| {
+            (self.supports_speech(p), self.supports_web(p))
+        });
+        self.view.tts_supported = tts;
+        self.view.vision_supported = false;
+        self.view.has_screen = false;
+        self.view.web_supported = web_supported;
+        if !web_supported {
+            self.view.has_web = false;
+        }
         self.monitor = Some(m);
         let mut pointer = m.pointer;
         let mut motion = MotionKind::Appear;
@@ -375,6 +384,13 @@ impl Session {
         self.view = fresh("智能助手");
         self.view.is_blank = true;
         self.view.can_follow_up = self.service.is_some();
+        s.prefs.with_untracked(|p| {
+            let web = self.supports_web(p);
+            self.view.vision_supported = false;
+            self.view.has_screen = false;
+            self.view.web_supported = web;
+            self.view.has_web = web && p.assistant.web_search_enabled;
+        });
         if let Some(service) = &self.service {
             self.view.label = format!("{} · 发送可能收费", service.title())
         } else {
@@ -394,6 +410,9 @@ impl Session {
 
     pub fn active(&self) -> bool {
         self.pending != Pending::None
+    }
+    pub fn web_enabled(&self) -> bool {
+        self.view.has_web
     }
     pub fn manual(&mut self, s: Studio, text: &str) {
         if let Err(e) = self.park() {
@@ -424,6 +443,11 @@ impl Session {
         self.service.is_some()
             && p.service(Task::Ask) == self.service.as_ref()
             && p.voice().is_some()
+    }
+    fn supports_web(&self, p: &crate::application::Preferences) -> bool {
+        self.service
+            .as_ref()
+            .is_some_and(|s| p.service(Task::Ask) == Some(s) && crate::services::supports_native_web_search(s))
     }
 
     pub(crate) fn stop_speech(&mut self) {
@@ -796,7 +820,15 @@ impl Session {
             }
             ToggleTts if !busy => self.speak(s)?,
             ToggleTts => return Err("请先结束当前任务。".into()),
-            ToggleScreen | ToggleWeb | Insert | RespondPermission { .. } => {
+            ToggleWeb => {
+                self.check_service(s)?;
+                if !self.view.web_supported {
+                    return Err("当前模型不支持此操作。".into());
+                }
+                self.view.has_web = !self.view.has_web;
+                self.update();
+            }
+            ToggleScreen | Insert | RespondPermission { .. } => {
                 return Err("当前模型不支持此操作。".into());
             }
         }
@@ -918,12 +950,21 @@ pub fn attach(s: Studio) {
         s.prefs.with(|p| {
             s.answer.with(|c| {
                 let supported = c.supports_speech(p);
+                let web_supported = c.supports_web(p);
                 let stopping = c.view.tts_playing && !supported;
                 if stopping {
                     c.stop_speech();
                 }
-                if stopping || c.view.tts_supported != supported {
-                    c.view.tts_supported = supported;
+                let mut changed = stopping || c.view.tts_supported != supported;
+                c.view.tts_supported = supported;
+                if c.view.web_supported != web_supported {
+                    c.view.web_supported = web_supported;
+                    if !web_supported {
+                        c.view.has_web = false;
+                    }
+                    changed = true;
+                }
+                if changed {
                     c.update()
                 }
             })
