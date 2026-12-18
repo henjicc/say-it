@@ -53,6 +53,8 @@ pub fn popup(s: Studio, kind: picker::Picker) -> bool {
         Fade => "fade",
         Language | TargetLanguage => "language",
         SourceLanguage => "source",
+        ClickCount => "clicks",
+        GestureMode => "gesture",
         Template(_) => "template",
         Font => "font",
         Anchor => "anchor",
@@ -184,6 +186,13 @@ fn Preview() -> impl IntoElement {
         s.orb.set(true)
     }
     match std::env::args().nth(11).as_deref() {
+        Some(mode @ ("clicks" | "gesture" | "direct" | "shake")) if page == Page::Dictation => {
+            s.gestures.update(|v| {
+                v.rapid = true;
+                v.shake = true;
+                v.direct = mode == "direct"
+            })
+        }
         Some(mode @ ("compare" | "comparisonfile" | "compareprogress")) => {
             use application::SpeechModel::*;
             s.prefs.update(|p| {

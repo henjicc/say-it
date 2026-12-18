@@ -118,6 +118,8 @@ fn toggle_dictation(s: Studio) {
 #[cfg(windows)]
 mod delivery;
 #[cfg(windows)]
+mod gestures;
+#[cfg(windows)]
 mod screenshot;
 #[cfg(windows)]
 pub use screenshot::render_snapshot;
@@ -217,6 +219,10 @@ fn desktop_app() -> AnyElement {
         })
         .content(move || workspace::recorder(s));
     #[cfg(windows)]
+    {
+        panel.focusable = Some(false);
+    }
+    #[cfg(windows)]
     let indicator = {
         let mut attrs = panel.clone();
         attrs.min_size = Some(Some(size(px(96.), px(32.))));
@@ -247,6 +253,8 @@ fn desktop_app() -> AnyElement {
             })
             .content(move || delivery::capsule(s))
     };
+    #[cfg(windows)]
+    gestures::bind(s, panel.clone());
     let orb = desk::window()
         .id("orb")
         .title("说吧！悬浮球 · 测试版")
@@ -281,22 +289,16 @@ fn desktop_app() -> AnyElement {
             dynamic(move || {
                 let side = extent.get();
                 let active = matches!(s.busy.get(), Some((Page::Dictation, Activity::Mic)));
-                let control = Control::new(s.prefs.with(|p| p.colors.accent));
-                let face = if active { RED } else { control.bg };
-                action("开始或结束听写", move || toggle_dictation(s))
-                    .px(px(0.))
-                    .w(px(side))
-                    .h(px(side))
-                    .window_drag(true)
-                    .rounded_full()
-                    .bg(rgb(face))
-                    .hover(move |v| v.bg(rgb(face)))
-                    .opacity(s.prefs.with(|p| p.orb.opacity) as f32 / 100.)
-                    .child(icon(
-                        Page::Dictation,
-                        if active { 0xffffff } else { control.fg },
-                        side * 0.48,
-                    ))
+                orb_button(s, side, active, move || {
+                    #[cfg(windows)]
+                    if s.busy.get_untracked().is_none() {
+                        if let Some(target) = delivery::Target::foreground() {
+                            delivery::start_external(s, target, delivery::Origin::Orb);
+                            return;
+                        }
+                    }
+                    toggle_dictation(s)
+                })
             })
         });
     let windows = view();
@@ -307,4 +309,25 @@ fn desktop_app() -> AnyElement {
         .child(recorder)
         .child(orb)
         .into_element()
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+fn orb_button(s: Studio, side: f32, active: bool, start: impl Fn() + 'static) -> View {
+    let control = Control::new(s.prefs.with(|p| p.colors.accent));
+    let face = if active { RED } else { control.bg };
+    action("开始或结束听写", start)
+        .window_drag(true)
+        .focusable(false)
+        .px(px(0.))
+        .w(px(side))
+        .h(px(side))
+        .rounded_full()
+        .bg(rgb(face))
+        .hover(move |v| v.bg(rgb(face)))
+        .opacity(s.prefs.with(|p| p.orb.opacity) as f32 / 100.)
+        .child(icon(
+            Page::Dictation,
+            if active { 0xffffff } else { control.fg },
+            side * 0.48,
+        ))
 }

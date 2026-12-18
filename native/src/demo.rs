@@ -207,11 +207,52 @@ fn steps(
         }))
 }
 
-fn orb(clock: AnimatedValue) -> View {
-    let speaking = envelope(clock, 20., 50.);
-    let tap = clock.interpolate(
-        &[0., 17., 20., 23., 45., 48., 51., 100.],
-        &[1., 1., 0.88, 1., 1., 0.88, 1., 1.],
+fn cursor(clock: AnimatedValue, shake: bool, direct: bool, rapid: Option<u8>) -> View {
+    let (dx, dy) = if rapid.is_some() {
+        (clock.mul(0.), clock.mul(0.))
+    } else if shake {
+        let times = if direct {
+            [0., 2., 4., 6., 8., 10., 100.]
+        } else {
+            [0., 3., 6.5, 10., 13.5, 16., 100.]
+        };
+        let amount = clock.interpolate(&times, &[0., -1., 1., -1., 1., 0., 0.]);
+        (amount.mul(44.), amount.mul(6.))
+    } else {
+        let amount = clock.interpolate(
+            &[0., 4., 9., 14., 18., 100.],
+            &[1., 0.90, 0.5, 0.10, 0., 0.],
+        );
+        (amount.mul(-180.), amount.mul(-60.))
+    };
+    let src = nsh_core::element::ImageSrc::svg_markup(&format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="18" height="22" viewBox="0 0 18 22"><path fill="#{:06x}" stroke="#{:06x}" d="M1 1 L1 17 L5.5 13 L8.5 20 L11 19 L8 12.2 L14 12.2 Z" stroke-width="1.2" stroke-linejoin="round"/></svg>"##,
+        theme().fg,
+        theme().bg
+    ));
+    view()
+        .absolute()
+        .left(px(if direct { 340. } else { 250. }))
+        .top(px(if direct { 96. } else { 80. }))
+        .bind_translate_x(&dx)
+        .bind_translate_y(&dy)
+        .when_some(rapid, |v, n| {
+            let period = 16. / n as f32;
+            let pulse = clock
+                .modulo(period)
+                .interpolate(&[0., period * 0.4, period], &[0., -0.28, 0.]);
+            let active = clock.interpolate(&[0., 16., 16.1, 100.], &[1., 1., 0., 0.]);
+            v.bind_scale(&pulse.mul(&active).add(1.))
+        })
+        .pointer_events(PointerEvents::None)
+        .child(svg(src).w(px(18.)).h(px(22.)))
+}
+
+fn orb(clock: AnimatedValue, shake: bool) -> View {
+    let speaking = clock.interpolate(&[0., 21., 23., 47., 49., 100.], &[0., 0., 1., 1., 0., 0.]);
+    let pop = clock.interpolate(
+        &[0., 16., 17., 18., 20., 100.],
+        &[0., 0., 0.72, 0.94, 1., 1.],
     );
     view()
         .relative()
@@ -223,7 +264,7 @@ fn orb(clock: AnimatedValue) -> View {
         )
         .items_center()
         .justify_center()
-        .bind_scale(&tap)
+        .when(shake, |v| v.bind_scale(&pop).bind_opacity(&pop))
         .child(view().bind_opacity(&speaking.mul(-1.).add(1.)).child(icon(
             Page::Dictation,
             theme().fg,
@@ -235,21 +276,30 @@ fn orb(clock: AnimatedValue) -> View {
                 .inset(px(0.))
                 .bind_opacity(&speaking),
         )
-        .child(
-            view()
-                .absolute()
-                .top(px(26.))
-                .left(px(26.))
-                .bind_translate_x(&clock.interpolate(
-                    &[0., 12., 18., 27., 50., 54., 58., 70., 100.],
-                    &[50., 0., 0., 22., 22., 0., 0., 48., 50.],
-                ))
-                .bind_translate_y(&clock.interpolate(
-                    &[0., 13., 18., 30., 52., 55., 70., 100.],
-                    &[38., 0., 0., 14., 14., 0., 36., 38.],
-                ))
-                .bind_opacity(&envelope(clock, 1., 70.))
-                .child(glyph("M4 3l16 9-7 1 4 7-3 2-4-7-5 5z", theme().fg, 22.)),
+        .children(
+            [if shake { 22. } else { 20. }, 48.]
+                .into_iter()
+                .map(|start| {
+                    let spread = clock.interpolate(
+                        &[0., start, start + 0.5, start + 3., start + 6., 100.],
+                        &[0.4, 0.4, 0.4, 1.34, 1.8, 1.8],
+                    );
+                    let alpha = clock.interpolate(
+                        &[0., start, start + 0.5, start + 3., start + 6., 100.],
+                        &[0., 0., 1., 0.32, 0., 0.],
+                    );
+                    view()
+                        .absolute()
+                        .left(px(2.))
+                        .top(px(2.))
+                        .w(px(36.))
+                        .h(px(36.))
+                        .rounded_full()
+                        .border(px(2.))
+                        .border_color(rgb(accent()))
+                        .bind_scale(&spread)
+                        .bind_opacity(&alpha)
+                }),
         )
 }
 
@@ -464,15 +514,22 @@ fn speech_overlay(clock: AnimatedValue, say: &str) -> View {
         )
 }
 
-fn spoken(s: Studio, clock: AnimatedValue, tab: usize) -> View {
-    let ball = tab == 2;
+fn spoken(
+    s: Studio,
+    clock: AnimatedValue,
+    tab: usize,
+    shake: bool,
+    direct: bool,
+    rapid: Option<u8>,
+) -> View {
+    let ball = tab == 2 && !direct;
     let end = if ball { 54. } else { 66. };
     let delivered = clock.interpolate(&[0., end - 0.1, end, 100.], &[0., 0., 1., 1.]);
     view()
         .w_full()
         .h_full()
         .child(
-            demo_field(s, tab, false)
+            demo_field(s, if direct { 0 } else { tab }, false)
                 .child(output_text(
                     clock,
                     delivered.clone(),
@@ -482,18 +539,19 @@ fn spoken(s: Studio, clock: AnimatedValue, tab: usize) -> View {
                 .child(send(delivered)),
         )
         .when(!ball, |v| {
-            v.child(shortcut(s, clock, false))
+            v.when(!direct, |v| v.child(shortcut(s, clock, false)))
                 .child(speech_overlay(clock, PHRASE))
         })
         .when(ball, |v| {
             v.child(
-                orb(clock)
+                orb(clock, shake)
                     .absolute()
                     .left(px(230.))
                     .top(px(60.))
                     .pointer_events(PointerEvents::None),
             )
         })
+        .when(tab == 2, |v| v.child(cursor(clock, shake, direct, rapid)))
 }
 
 // 每段文字的位置只由前面已删去或替换的字宽决定，动画期间不触发布局重排。
@@ -641,13 +699,23 @@ pub fn live_capsule(s: Studio) -> View {
         ),
     )
 }
-fn live_scene(s: Studio, tab: usize, clock: AnimatedValue) -> View {
+fn live_scene(s: Studio, tab: usize, clock: AnimatedValue, shake: bool, direct: bool) -> View {
     let t = theme();
     let busy = move || s.busy.get().is_some_and(|v| v.0 == Page::Dictation);
     let text = s.draft.text;
+    #[cfg(windows)]
+    let external = s.output.get_untracked().is_some();
+    #[cfg(not(windows))]
+    let external = false;
     let prompt = shortcuts::prompt(s);
     let hint = match tab {
         1 => format!("{prompt}，带口头语随口说一句试试润色…"),
+        #[cfg(windows)]
+        2 if s.gestures.get().rapid && !s.gestures.get().shake => {
+            format!("左键快速连击 {} 次…", s.gestures.get().count)
+        }
+        2 if direct => "快速左右晃动鼠标直接开始说话…".to_owned(),
+        2 if shake => "晃动鼠标唤出悬浮球，点击开始说话…".to_owned(),
         2 => "点桌面悬浮球开始说话…".to_owned(),
         _ => format!("{prompt}，直接开始说话…"),
     };
@@ -668,7 +736,7 @@ fn live_scene(s: Studio, tab: usize, clock: AnimatedValue) -> View {
         .w_full()
         .h_full()
         .child(
-            demo_field(s, tab, true)
+            demo_field(s, if direct { 0 } else { tab }, true)
                 .child(
                     nsh_core::element::input()
                         .flex_1()
@@ -679,7 +747,7 @@ fn live_scene(s: Studio, tab: usize, clock: AnimatedValue) -> View {
                         .text_color(rgb(t.fg))
                         .label("现场试说")
                         .placeholder(hint)
-                        .auto_focus(!s.preview)
+                        .auto_focus(!s.preview && !external)
                         .value(move || text.get())
                         .on_change(move |value: &str| text.set(value.into()))
                         .readonly(busy)
@@ -704,7 +772,7 @@ fn live_scene(s: Studio, tab: usize, clock: AnimatedValue) -> View {
             dynamic(move || live_capsule(s).absolute().top(px(118.)).w_full())
         }))
         .child(when(
-            move || tab == 0 && busy() && s.partial.with(|v| !v.is_empty()),
+            move || (tab == 0 || direct) && busy() && s.partial.with(|v| !v.is_empty()),
             move || {
                 view()
                     .absolute()
@@ -1040,6 +1108,24 @@ pub fn scene(s: Studio) -> AnyElement {
     demo_stage(pro, layout)
         .child(dynamic(move || {
             let tab = s.tab.get().min(2);
+            #[cfg(windows)]
+            let (shake, direct, rapid) = {
+                let settings = s.gestures.get();
+                let shake = if pro {
+                    s.tab.get() == 6
+                } else {
+                    tab == 2 && settings.shake
+                };
+                let rapid =
+                    tab == 2 && (!pro || s.tab.get() == 6) && !settings.shake && settings.rapid;
+                (
+                    shake || rapid,
+                    (shake || rapid) && settings.direct,
+                    rapid.then_some(settings.count),
+                )
+            };
+            #[cfg(not(windows))]
+            let (shake, direct, rapid) = (false, false, None::<u8>);
             let live = s.trying.get() || matches!(s.busy.get(), Some((Page::Dictation, _)));
             let clock = if live {
                 let clock = animated_value(0.);
@@ -1058,14 +1144,22 @@ pub fn scene(s: Studio) -> AnyElement {
                 });
                 clock
             } else {
-                timeline(s, [8000., 6500., 5000.][tab], [50., 82., 37.][tab])
+                timeline(
+                    s,
+                    if direct {
+                        8000.
+                    } else {
+                        [8000., 6500., 5000.][tab]
+                    },
+                    [50., 82., 37.][tab],
+                )
             };
             let field = if live {
-                live_scene(s, tab, clock)
+                live_scene(s, tab, clock, shake, direct)
             } else if tab == 1 {
                 polished(s, clock)
             } else {
-                spoken(s, clock, tab)
+                spoken(s, clock, tab, shake, direct, rapid)
             };
             let first = shortcuts::prompt(s);
             let end = if shortcuts::hold(s) {
@@ -1073,9 +1167,22 @@ pub fn scene(s: Studio) -> AnyElement {
             } else {
                 "说话，再按一下结束"
             };
+            let clicks = rapid
+                .map(|n| format!("左键连击 {n} 次"))
+                .unwrap_or_default();
             let labels = match tab {
+                2 if rapid.is_some() && direct => {
+                    [&clicks[..], "说话，再次连击", "文字出现在输入框"]
+                }
+                2 if rapid.is_some() => [&clicks[..], "点球说话，再点一下", "文字出现在输入框"],
                 1 if live => [first.as_str(), end, "润色后的文字出现在框内"],
                 1 => ["口语原话", "删掉口头语、改写措辞", "整理好的文字"],
+                2 if direct => ["晃动鼠标", "说话", "文字出现在输入框"],
+                2 if shake => [
+                    "晃动鼠标，点出现的悬浮球",
+                    "说话，再点一下",
+                    "文字出现在输入框",
+                ],
                 2 => ["点悬浮球", "说话，再点一下", "文字出现在输入框"],
                 _ => [first.as_str(), end, "文字出现在输入框"],
             };
@@ -1115,7 +1222,7 @@ pub fn scene(s: Studio) -> AnyElement {
                             steps(
                                 clock,
                                 labels.each_ref().map(String::as_str),
-                                tab,
+                                if direct { 0 } else { tab },
                                 scale <= 1.,
                                 current,
                             )

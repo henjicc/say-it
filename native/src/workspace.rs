@@ -333,7 +333,7 @@ fn workspace_body(
                             .child(group("触发"))
                             .child(demo::scene(s))
                     })
-                    .when(page == Dictation && selected == 2, |v| {
+                    .when(page == Dictation && matches!(selected, 2 | 6), |v| {
                         v.child(demo::scene(s))
                     })
                     .when(page == Assistant && selected < 3, |v| {

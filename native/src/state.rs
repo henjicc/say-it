@@ -217,7 +217,11 @@ pub struct Studio {
     #[cfg(windows)]
     pub held: Signal<Option<(u16, bool, Option<crate::delivery::Target>)>>,
     #[cfg(windows)]
-    pub output: Signal<Option<crate::delivery::Target>>,
+    pub output: Signal<Option<(crate::delivery::Target, crate::delivery::Origin)>>,
+    #[cfg(windows)]
+    pub gestures: Signal<crate::gestures::Options>,
+    #[cfg(windows)]
+    pub auto_enter: Signal<bool>,
     pub recording_key: Signal<Option<usize>>,
 
     tx: Stored<tokio::sync::mpsc::UnboundedSender<Update>>,
@@ -378,6 +382,10 @@ impl Studio {
             held: signal(None),
             #[cfg(windows)]
             output: signal(None),
+            #[cfg(windows)]
+            gestures: signal(Default::default()),
+            #[cfg(windows)]
+            auto_enter: signal(false),
             recording_key: signal(None),
             available,
             downloads,
@@ -446,7 +454,7 @@ impl Studio {
         });
         #[cfg(windows)]
         effect(move || {
-            if s.output.get().is_some() && !s.global_key.get() {
+            if s.output.get().is_some_and(|(_, origin)| !origin.enabled(s)) {
                 s.cancel.get().store(true, Ordering::Release);
                 s.stop();
             }
@@ -638,7 +646,12 @@ impl Studio {
             tx: self.tx.get(),
         };
         #[cfg(windows)]
-        let output = self.output.get_untracked();
+        let output = self.output.get_untracked().map(|(target, origin)| {
+            (
+                target,
+                origin != crate::delivery::Origin::Shortcut && self.auto_enter.get_untracked(),
+            )
+        });
         let result = std::thread::Builder::new()
             .name("sayit-local".into())
             .spawn(move || {
@@ -648,10 +661,10 @@ impl Studio {
                         Err(e) => Update::Complete(Err(e)),
                     },
                     #[cfg(windows)]
-                    None => Update::Complete(
-                        output
-                            .map_or_else(|| job.run(), |target| crate::delivery::run(&job, target)),
-                    ),
+                    None => Update::Complete(output.map_or_else(
+                        || job.run(),
+                        |(target, auto_enter)| crate::delivery::run(&job, target, auto_enter),
+                    )),
                     #[cfg(not(windows))]
                     None => Update::Complete(job.run()),
                 };

@@ -52,6 +52,8 @@ pub fn sections(page: Page) -> Vec<(usize, &'static str, &'static str)> {
         Dictation => vec![
             (0, "基础", icon_path(Settings)),
             (2, "悬浮球", ORB),
+            #[cfg(windows)]
+            (6, "鼠标手势", "M4 3l16 7-7 3-3 7z"),
             (1, "智能处理", icon_path(Assistant)),
             (3, "本地规则", icon_path(Lexicon)),
             (4, "快捷短语", EDIT),
@@ -608,40 +610,72 @@ fn trigger(s: Studio) -> View {
         }))
 }
 
+#[cfg(windows)]
+fn auto_enter(s: Studio, pro: bool) -> View {
+    let name = if pro {
+        "自动回车"
+    } else {
+        "说完自动回车"
+    };
+    view().child(row(
+        name,
+        switch(
+            name,
+            move || s.auto_enter.get(),
+            move || s.auto_enter.update(|v| *v = !*v),
+        )
+        .disabled(move || s.output.get().is_some()),
+    )
+    .tooltip(line(
+        "仅本次运行。悬浮球或鼠标手势听写后，在可核验的空输入框中自动按回车，可能直接发送消息。",
+        12.,
+        theme().fg,
+    ))).child(when(move ||s.auto_enter.get(),move ||line("悬浮球和手势听写后会自动回车，可能直接发送消息。",12.,theme().muted)))
+}
 fn orb_options(s: Studio, pro: bool) -> View {
     let defaults = crate::application::OrbAppearance::default();
-    view()
-        .child(toggle(
-            if pro {
-                "启用悬浮球"
-            } else {
-                "常驻桌面悬浮球"
-            },
-            move || s.orb.get(),
-            move || s.orb.update(|v| *v = !*v),
-        ))
-        .child(when(
-            move || s.orb.get(),
-            move || {
-                view()
-                    .child(slider(
-                        "大小",
-                        (25, 80, 1),
-                        defaults.size,
-                        move || s.prefs.with(|p| p.orb.size),
-                        move |n| s.prefs.update(|p| p.orb.size = n),
-                        |n| format!("{:.1}%", n as f32 / 10.),
-                    ))
-                    .child(slider(
-                        "不透明度",
-                        (40, 100, 1),
-                        defaults.opacity,
-                        move || s.prefs.with(|p| p.orb.opacity),
-                        move |n| s.prefs.update(|p| p.orb.opacity = n),
-                        |n| format!("{n}%"),
-                    ))
-            },
-        ))
+    let body = view();
+    #[cfg(windows)]
+    let body = body.when(!pro, |v| {
+        v.child(crate::gestures::controls(s, false))
+            .child(auto_enter(s, false))
+    });
+    body.child(toggle(
+        if pro {
+            "启用悬浮球"
+        } else {
+            "常驻桌面悬浮球"
+        },
+        move || s.orb.get(),
+        move || s.orb.update(|v| *v = !*v),
+    ))
+    .child(when(
+        move || s.orb.get(),
+        move || {
+            view()
+                .child(slider(
+                    "大小",
+                    (25, 80, 1),
+                    defaults.size,
+                    move || s.prefs.with(|p| p.orb.size),
+                    move |n| s.prefs.update(|p| p.orb.size = n),
+                    |n| format!("{:.1}%", n as f32 / 10.),
+                ))
+                .child(slider(
+                    "不透明度",
+                    (40, 100, 1),
+                    defaults.opacity,
+                    move || s.prefs.with(|p| p.orb.opacity),
+                    move |n| s.prefs.update(|p| p.orb.opacity = n),
+                    |n| format!("{n}%"),
+                ))
+                .when(pro, |v| {
+                    #[cfg(windows)]
+                    let v = v.child(auto_enter(s, true));
+                    v
+                })
+        },
+    ))
 }
 
 pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
@@ -719,6 +753,11 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
         (Page::Dictation, 3) => rules(s),
         (Page::Dictation, 4) => snippets(s),
         (Page::Dictation, 5) => profiles(s),
+        #[cfg(windows)]
+        (Page::Dictation, 6) => crate::gestures::controls(s, true).child(when(
+            move || s.gestures.get().active() || s.auto_enter.get(),
+            move || auto_enter(s, true),
+        )),
         (Page::Dictation, _) => orb_options(s, pro),
 
         (Page::Transcript, 0) if pro => dropzone(s, page, false),

@@ -72,6 +72,10 @@ pub enum Picker {
     SourceLanguage,
     TargetLanguage,
     Template(usize),
+    #[cfg(windows)]
+    ClickCount,
+    #[cfg(windows)]
+    GestureMode,
     Font,
     Anchor,
     HistoryType,
@@ -148,6 +152,10 @@ impl Picker {
             Self::Language => "翻译成",
             Self::SourceLanguage => "源语言",
             Self::TargetLanguage => "目标语言",
+            #[cfg(windows)]
+            Self::ClickCount => "连击次数",
+            #[cfg(windows)]
+            Self::GestureMode => "唤出后",
             Self::Template(_) => "当前模板",
             Self::Font => "字体",
             Self::Anchor => "位置",
@@ -179,6 +187,10 @@ impl Picker {
             Self::Language => s.prefs.with(|p| application::LANGUAGES[p.language].into()),
             Self::SourceLanguage => s.prefs.with(|p| p.assistant.source_name().into()),
             Self::TargetLanguage => s.prefs.with(|p| p.assistant.target_name().into()),
+            #[cfg(windows)]
+            Self::ClickCount => format!("连击 {} 次", s.gestures.get().count),
+            #[cfg(windows)]
+            Self::GestureMode => gestures::MODES[s.gestures.get().direct as usize].into(),
             Self::Template(tab) => s.prefs.with(|p| {
                 let c = &p.assistant.templates[tab];
                 c.label(c.active)
@@ -258,6 +270,13 @@ impl Picker {
                     .collect();
                 Ok(list)
             }
+            #[cfg(windows)]
+            Self::ClickCount => Ok((gestures::MIN_MOUSE_RAPID_CLICK_COUNT
+                ..=gestures::MAX_MOUSE_RAPID_CLICK_COUNT)
+                .map(|n| format!("连击 {n} 次"))
+                .collect()),
+            #[cfg(windows)]
+            Self::GestureMode => Ok(gestures::MODES.map(String::from).to_vec()),
             Self::Template(tab) => Ok(s.prefs.with_untracked(|p| {
                 let c = &p.assistant.templates[tab];
                 (0..c.items.len()).map(|i| c.label(i)).collect()
@@ -335,6 +354,12 @@ impl Picker {
                     }
                 })
             }
+            #[cfg(windows)]
+            Self::ClickCount => s
+                .gestures
+                .update(|v| v.count = index as u8 + gestures::MIN_MOUSE_RAPID_CLICK_COUNT),
+            #[cfg(windows)]
+            Self::GestureMode => s.gestures.update(|v| v.direct = index == 1),
             Self::Template(tab) => s
                 .prefs
                 .update(|p| p.assistant.templates[tab].active = index),
@@ -421,6 +446,9 @@ pub fn dropdown(s: Studio, kind: Picker) -> View {
         }
         _ => 1,
     };
+    let inline = matches!(kind, Picker::Template(_));
+    #[cfg(windows)]
+    let inline = inline || kind == Picker::ClickCount;
     let compare = matches!(kind, Picker::Compare(_));
     let standalone = compare || matches!(kind, Picker::HistoryType | Picker::HistoryStatus);
     let model = matches!(
@@ -789,7 +817,7 @@ pub fn dropdown(s: Studio, kind: Picker) -> View {
                 .max_w(relative(1.))
                 .h(px(32.))
                 .justify_between()
-        } else if matches!(kind, Picker::Template(_)) {
+        } else if inline {
             trigger.max_w(relative(1.))
         } else if standalone {
             trigger

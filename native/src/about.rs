@@ -274,10 +274,10 @@ pub fn readiness(s: Studio) -> View {
     if s.mic_status.get().is_none() {
         return view();
     }
-    let pending = checks(s, s.orb.get())
-        .iter()
-        .filter(|item| !item.ok)
-        .count();
+    let trigger = s.orb.get();
+    #[cfg(windows)]
+    let trigger = trigger || s.gestures.get().active();
+    let pending = checks(s, trigger).iter().filter(|item| !item.ok).count();
     if pending == 0 {
         if pro {
             return view();
