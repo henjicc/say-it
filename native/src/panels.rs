@@ -254,7 +254,7 @@ fn intensity(s: Studio) -> View {
 
 fn uses(s: Studio) -> View {
     view()
-        .child(group("语音识别"))
+        .child(group("识别"))
         .children(
             [
                 Recognition::Dictation,
@@ -264,7 +264,8 @@ fn uses(s: Studio) -> View {
             ]
             .map(|usage| dropdown(s, Picker::Asr(usage))),
         )
-        .child(group("听写"))
+        .child(group("文本处理"))
+        .child(dropdown(s, Picker::DefaultModel))
         .child(dropdown(s, Picker::Polish))
         .child(dropdown(s, Picker::SubtitleModel))
         .child(group("手动处理"))
@@ -1086,11 +1087,21 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
                 .child(when(
                     move || s.prefs.with(|p| p.service(task).is_some()),
                     move || {
-                        line(
-                            "提交后会将文本和指令发送给所选服务，可能收费。",
-                            12.,
-                            t.muted,
-                        )
+                        text(move || {
+                            s.prefs.with(|p| {
+                                p.service(task)
+                                    .map(|service| {
+                                        format!(
+                                            "提交后会将文本和指令发送给 {}，可能收费。",
+                                            service.title()
+                                        )
+                                    })
+                                    .unwrap_or_default()
+                            })
+                        })
+                        .font_family(FONT)
+                        .text_size(px(12.))
+                        .text_color(rgb(t.muted))
                         .mt(px(8.))
                     },
                 ))

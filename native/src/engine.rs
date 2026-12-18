@@ -672,10 +672,7 @@ impl Job {
         let output = if self.page == Page::Assistant && p.routes.contains_key(task.usage()) {
             let service = p.service(task).ok_or("请重新选择模型")?;
             self.send(Event::Status("正在请求模型"))?;
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .map_err(|e| e.to_string())?;
+            let runtime = local_runtime()?;
             runtime.block_on(async {
                 tokio::select! {
                     biased;
@@ -734,7 +731,11 @@ impl Job {
                     scene: "general",
                     level: ["", "light", "high"][p.level],
                     hotwords,
-                    note: p.context.clone(),
+                    note: if self.page == Page::Dictation && p.history && !p.expression.is_empty() {
+                        format!("{}\n表达偏好：{}", p.context, p.expression)
+                    } else {
+                        p.context.clone()
+                    },
                     screen: String::new(),
                     intent: (editing || automatic).then(|| IntentInput {
                         editable: true,
@@ -852,7 +853,7 @@ fn dictated_output(response: &str) -> Option<&str> {
     (matches!(intent, Intent::Dictate | Intent::Translate) && !text.is_empty()).then_some(text)
 }
 
-fn local_runtime() -> Result<tokio::runtime::Runtime, String> {
+pub(crate) fn local_runtime() -> Result<tokio::runtime::Runtime, String> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

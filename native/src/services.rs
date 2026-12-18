@@ -75,9 +75,18 @@ impl Service {
     }
 }
 
+pub const DEFAULT_MODEL: &str = "默认大模型";
+pub const FOLLOW: &str = "跟随默认大模型";
 impl Preferences {
+    pub fn default_service(&self) -> Option<&Service> {
+        let id = self.routes.get(DEFAULT_MODEL)?;
+        self.services.iter().find(|s| s.id == *id)
+    }
     pub fn service(&self, task: Task) -> Option<&Service> {
         let id = self.routes.get(task.usage())?;
+        if id == FOLLOW {
+            return self.default_service();
+        }
         self.services.iter().find(|v| &v.id == id)
     }
 }
@@ -90,9 +99,6 @@ pub async fn request(
     command: &str,
     p: &Preferences,
 ) -> Result<String, String> {
-    let url = endpoint(&service.endpoint)?;
-    let vault = LocalCredentialVault::open(dir.ok_or("无法定位测试版凭据目录")?)?;
-    let key = Zeroizing::new(vault.get(&service.account())?.ok_or("请重新填写 API Key")?);
     let system = match task {
         Task::Ask | Task::Edit | Task::Translate => p.assistant.system(task, command),
         Task::Summary => format!(
@@ -104,6 +110,18 @@ pub async fn request(
             ["标准", "轻度", "深度"][p.level]
         ),
     };
+    complete(service, dir, &system, text).await
+}
+
+pub async fn complete(
+    service: &Service,
+    dir: Option<PathBuf>,
+    system: &str,
+    text: &str,
+) -> Result<String, String> {
+    let url = endpoint(&service.endpoint)?;
+    let vault = LocalCredentialVault::open(dir.ok_or("无法定位测试版凭据目录")?)?;
+    let key = Zeroizing::new(vault.get(&service.account())?.ok_or("请重新填写 API Key")?);
     let client = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
@@ -261,7 +279,9 @@ pub fn list(s: Studio) -> View {
                                 return;
                             }
                             let mut next = s.prefs.get_untracked();
-                            next.routes.retain(|_, v| v != &id);
+                            let default = next.routes.get(DEFAULT_MODEL) == Some(&id);
+                            next.routes
+                                .retain(|_, v| v != &id && !(default && v == FOLLOW));
                             next.services.retain(|v| v.id != id);
                             if let Err(e) = change_service(s, next, |vault| vault.delete(&account))
                             {
@@ -320,6 +340,22 @@ mod tests {
         let first = service.account();
         service.endpoint = "https://example.org".into();
         assert_ne!(first, service.account());
+    }
+
+    #[test]
+    fn default_service_only_applies_to_explicit_followers() {
+        let mut p = Preferences::default();
+        p.services.push(Service {
+            id: "mock".into(),
+            model: "test".into(),
+            endpoint: "https://example.org".into(),
+        });
+        p.routes.insert(DEFAULT_MODEL.into(), "mock".into());
+        p.routes.insert(Task::Ask.usage().into(), FOLLOW.into());
+        assert!(p.service(Task::Polish).is_none());
+        assert_eq!(p.service(Task::Ask), p.services.first());
+        p.routes.remove(DEFAULT_MODEL);
+        assert!(p.service(Task::Ask).is_none());
     }
 
     #[test]

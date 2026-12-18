@@ -465,11 +465,11 @@ impl Guide {
             }
             if enable {
                 let draft = self.assistant.prefs.get_untracked();
-                let Some(service) = draft.service(Task::Ask) else {
+                let key = Task::Ask.usage();
+                if draft.service(Task::Ask).is_none() {
                     return;
-                };
-                p.routes
-                    .insert(Task::Ask.usage().to_owned(), service.id.clone());
+                }
+                p.routes.insert(key.to_owned(), draft.routes[key].clone());
                 p.assistant_keys[2] = draft.assistant_keys[2].clone();
             }
             p.needs_setup = false;

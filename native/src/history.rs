@@ -10,6 +10,12 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::correction::classify_correction;
+#[path = "expression.rs"]
+mod expression;
+#[cfg(windows)]
+pub(crate) fn preview_learning(s: Studio, mode: &str) {
+    expression::preview(s, mode)
+}
 
 #[derive(Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
 enum Learning {
@@ -96,6 +102,7 @@ impl Record {
 #[derive(Clone, Copy)]
 pub struct History {
     items: Signal<Vec<Record>>,
+    profile: expression::Profile,
     writable: bool,
 }
 fn encode(entries: &[Record]) -> Result<String, String> {
@@ -121,8 +128,10 @@ impl History {
                 (Vec::new(), false)
             }
         };
+        let items = signal(items);
         Self {
-            items: signal(items),
+            items,
+            profile: expression::Profile::new(items, message),
             writable,
         }
     }
@@ -138,6 +147,14 @@ impl History {
                 message.set(format!("历史保存失败：{e}"));
                 return false;
             }
+        }
+        if !self.profile.draft.with_untracked(String::is_empty)
+            && self
+                .items
+                .with_untracked(|v| expression::Evidence::collect(v))
+                != expression::Evidence::collect(&items)
+        {
+            self.profile.draft.set(String::new())
         }
         self.items.set(items);
         true
@@ -202,7 +219,7 @@ fn deletion(s: Studio, id: Option<Uuid>) -> View {
                         if id.is_some() {
                             "将删除本条记录及对应规则，无法撤销。"
                         } else {
-                            "将清空全部记录及对应规则，无法撤销。"
+                            "将清空全部记录及对应规则，无法撤销。单独保存的表达偏好会保留。"
                         },
                         12.,
                         RED,
@@ -325,8 +342,8 @@ fn learning(s: Studio) -> View {
         let (summary,rules)=s.history.items.with(|items|{
             let active=active_rules(items).len();
             let pending=items.iter().filter(|e|e.learning==Learning::Pending).count();
-            let entries=items.iter().filter(|e|e.learning==Learning::Active).count();
-            let samples=items.iter().filter(|e|e.learning==Learning::Active).map(|e|e.pairs.len()).sum::<usize>();
+            let evidence=expression::Evidence::collect(items);
+            let (samples,entries)=(evidence.samples,evidence.entries);
             let mut seen=std::collections::HashSet::new();
             let rules=items.iter().filter(|e|matches!(e.learning,Learning::Active|Learning::Disabled))
                 .map(|e|{
@@ -343,6 +360,7 @@ fn learning(s: Studio) -> View {
                 .child(glyph("M12 5C9-1 4 4 5 7C0 8 1 13 3 15C1 20 8 24 12 20M12 5C15-1 20 4 19 7C24 8 23 13 21 15C23 20 16 24 12 20V5M7 10q4 1 5 5m0 0q1-4 5-5",t.subtle,14.))
                 .child(line(summary,12.,t.subtle).min_w(px(0.)).flex_1())
                 .tooltip(line("在历史里修正听写文字，确认后用于本机听写。删除记录会一并移除对应规则。",12.,t.fg)))
+            .child(expression::panel(s))
             .children(rules.into_iter().map(move|(id,mode,pairs)|{
                 let active=mode==Learning::Active;
                 view().flex_row().items_center().gap(px(8.))
@@ -566,21 +584,25 @@ pub fn page(s: Studio) -> View {
     });
     view()
         .gap(px(16.))
-        .child(dynamic(move || {
-            if !s.history.items.with(|v| {
-                v.iter()
-                    .any(|e| e.kind == Page::Dictation.name() && e.status == "已完成")
-            }) {
-                return view();
-            }
-            view()
-                .child(line(s.history.items.with(|v| usage(v)), 12., t.subtle))
-                .tooltip(line(
-                    "按现有听写记录统计，节省时间按每分钟输入 40 个汉字或英文单词估算。",
-                    12.,
-                    t.fg,
-                ))
-        }))
+        .child(when(
+            move || {
+                s.history.items.with(|v| {
+                    v.iter()
+                        .any(|e| e.kind == Page::Dictation.name() && e.status == "已完成")
+                })
+            },
+            move || {
+                text(move || s.history.items.with(|v| usage(v)))
+                    .font_family(FONT)
+                    .text_size(px(12.))
+                    .text_color(rgb(t.subtle))
+                    .tooltip(line(
+                        "按现有听写记录统计，节省时间按每分钟输入 40 个汉字或英文单词估算。",
+                        12.,
+                        t.fg,
+                    ))
+            },
+        ))
         .child(learning(s))
         .child(
             view()

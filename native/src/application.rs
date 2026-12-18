@@ -82,6 +82,8 @@ pub struct Preferences {
     pub summary_style: usize,
     pub history: bool,
     pub save_history: bool,
+    #[cfg(any(windows, target_os = "macos"))]
+    pub expression: String,
     pub mic: String,
     pub caption_output: Option<String>,
     pub models: String,

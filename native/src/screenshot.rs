@@ -58,6 +58,7 @@ pub fn popup(s: Studio, kind: picker::Picker) -> bool {
         Template(_) => "template",
         Font => "font",
         Anchor => "anchor",
+        DefaultModel => "defaultmodel",
         HistoryType => "type",
         HistoryStatus => "status",
         Compare(0) => "model",
@@ -266,7 +267,19 @@ fn Preview() -> impl IntoElement {
                 s.history.insert(entry, false, s.message)
             }
         }
-        Some("cloud") => s.prefs.update(|p| {
+        Some(mode @ ("learning" | "draft" | "evidence")) if page == Page::History => {
+            s.prefs.update(|p| {
+                p.services.push(application::Service {
+                    id: "preview".into(),
+                    endpoint: "https://example.com/v1".into(),
+                    model: "测试模型".into(),
+                });
+                p.routes
+                    .insert(services::DEFAULT_MODEL.into(), "preview".into());
+            });
+            history::preview_learning(s, mode)
+        }
+        Some("cloud" | "defaultmodel") => s.prefs.update(|p| {
             p.services.push(application::Service {
                 id: "preview".into(),
                 endpoint: "https://example.com/v1/chat/completions".into(),

@@ -84,6 +84,7 @@ pub enum Picker {
     Compare(usize),
     Polish,
     SubtitleModel,
+    DefaultModel,
     Usage(engine::Task),
 }
 pub const HISTORY_TYPES: [&str; 9] = [
@@ -165,6 +166,7 @@ impl Picker {
             Self::Compare(_) => "选择语音识别模型",
             Self::Polish => "润色模型",
             Self::SubtitleModel => "字幕翻译模型",
+            Self::DefaultModel => services::DEFAULT_MODEL,
             Self::Usage(task) => task.usage(),
         }
     }
@@ -212,9 +214,23 @@ impl Picker {
                     String::new()
                 }
             }
+            Self::DefaultModel => s.prefs.with(|p| {
+                p.default_service()
+                    .map(application::Service::title)
+                    .unwrap_or_default()
+            }),
             Self::Usage(task) => s
                 .prefs
-                .with(|p| p.service(task).map(application::Service::title))
+                .with(|p| {
+                    if p.routes
+                        .get(task.usage())
+                        .is_some_and(|v| v == services::FOLLOW)
+                    {
+                        Some(services::FOLLOW.to_string())
+                    } else {
+                        p.service(task).map(application::Service::title)
+                    }
+                })
                 .unwrap_or_else(|| {
                     let selected = s.prefs.with(|p| p.local_model(Some(task)).label());
                     local_options(s, task)
@@ -281,8 +297,14 @@ impl Picker {
                 let c = &p.assistant.templates[tab];
                 (0..c.items.len()).map(|i| c.label(i)).collect()
             })),
+            Self::DefaultModel => Ok(s
+                .prefs
+                .with_untracked(|p| p.services.iter().map(application::Service::title).collect())),
             Self::Usage(task) => {
                 let mut list = local_options(s, task);
+                if s.prefs.with_untracked(|p| p.default_service().is_some()) {
+                    list.insert(0, services::FOLLOW.into())
+                }
                 list.extend(s.prefs.with(|p| {
                     p.services
                         .iter()
@@ -363,15 +385,18 @@ impl Picker {
             Self::Template(tab) => s
                 .prefs
                 .update(|p| p.assistant.templates[tab].active = index),
-            Self::Usage(task) => s.prefs.update(|p| {
+            Self::DefaultModel | Self::Usage(_) => s.prefs.update(|p| {
+                let key = self.title();
                 if let Some(service) = p
                     .services
                     .iter()
                     .find(|v| entries.with_untracked(|list| v.title() == list[index]))
                 {
-                    p.routes.insert(task.usage().to_owned(), service.id.clone());
-                } else {
-                    p.routes.remove(task.usage());
+                    p.routes.insert(key.to_owned(), service.id.clone());
+                } else if entries.with_untracked(|list| list[index] == services::FOLLOW) {
+                    p.routes.insert(key.to_owned(), services::FOLLOW.to_owned());
+                } else if let Self::Usage(task) = self {
+                    p.routes.remove(key);
                     if let Some(model) = Polish::ALL
                         .into_iter()
                         .find(|m| entries.with_untracked(|items| items[index] == m.label()))
@@ -457,6 +482,7 @@ pub fn dropdown(s: Studio, kind: Picker) -> View {
             | Picker::Compare(_)
             | Picker::Polish
             | Picker::SubtitleModel
+            | Picker::DefaultModel
             | Picker::Usage(_)
     );
     let (enter_ms, leave_ms) = if model { (220., 170.) } else { (150., 115.) };
@@ -478,13 +504,15 @@ pub fn dropdown(s: Studio, kind: Picker) -> View {
     let query = signal(String::new());
     let filter = signal(0usize);
     let provider = signal(0usize);
-    let sources = if matches!(kind, Picker::Usage(_)) {
+    let sources = if matches!(kind, Picker::Usage(_) | Picker::DefaultModel) {
         &["全部", "本地模型", "大模型服务"][..]
     } else {
         &["全部", "本地模型"][..]
     };
     let source_of = move |v: &str| {
-        if matches!(kind, Picker::Usage(_)) && !Polish::ALL.iter().any(|m| m.label() == v) {
+        if matches!(kind, Picker::Usage(_) | Picker::DefaultModel)
+            && !Polish::ALL.iter().any(|m| m.label() == v)
+        {
             2
         } else {
             1
@@ -1168,11 +1196,16 @@ pub fn dropdown(s: Studio, kind: Picker) -> View {
                                         v.child(button("管理模型", false, move || {
                                             close();
                                             if s.try_go(Page::Models) {
-                                                s.tab.set(if matches!(kind, Picker::Usage(_)) {
-                                                    2
-                                                } else {
-                                                    1
-                                                })
+                                                s.tab.set(
+                                                    if matches!(
+                                                        kind,
+                                                        Picker::Usage(_) | Picker::DefaultModel
+                                                    ) {
+                                                        2
+                                                    } else {
+                                                        1
+                                                    },
+                                                )
                                             }
                                         }))
                                     },
