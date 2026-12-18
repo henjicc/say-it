@@ -160,6 +160,22 @@ impl Preferences {
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
     }
+    pub(crate) fn asr_hotwords(&self) -> Vec<String> {
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        for term in self.hotwords().chain(crate::snippets::collect_hotwords(
+            &self.snippets,
+            self.snippets_enabled,
+        )) {
+            if out.len() >= 500 {
+                break;
+            }
+            if seen.insert(term.clone()) {
+                out.push(term);
+            }
+        }
+        out
+    }
     pub fn check_source(&self, page: Page, source: &Source) -> Result<(), &'static str> {
         if let Source::Interpret(_) = source {
             return self.interpreter().map(|_| ());

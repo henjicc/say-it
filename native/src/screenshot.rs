@@ -476,7 +476,33 @@ fn Preview() -> impl IntoElement {
             }
             s.modal.set(Some(crate::polish_panel::DIALOG))
         }
-        Some("snippet") => s.modal.set(Some((Page::Dictation, 0))),
+        Some(op @ ("snippet" | "snippetedit" | "snippettry" | "snippetsmodal" | "snippetslist")) => {
+            s.prefs.update(|p| {
+                p.snippets_enabled = true;
+                p.snippets_homophone_match = true;
+                p.snippets = vec![
+                    application::Snippet {
+                        id: "snip-1".into(),
+                        enabled: true,
+                        trigger: "公司地址".into(),
+                        aliases: vec!["办公地址".into(), "邮寄地址".into()],
+                        shortcut_code: "gsdz".into(),
+                        content: "上海市浦东新区示例路 88 号\nA 座 12 层".into(),
+                    },
+                    application::Snippet {
+                        id: "snip-2".into(),
+                        enabled: false,
+                        trigger: "日报模板".into(),
+                        aliases: vec![],
+                        shortcut_code: "rb".into(),
+                        content: "日期：{{date}} {{weekday}}\n今日进展：".into(),
+                    },
+                ];
+            });
+            if op == "snippetsmodal" {
+                s.modal.set(Some((Page::Lexicon, 3)));
+            }
+        }
         Some("provider") => s.modal.set(Some((Page::Models, 0))),
         Some("dialogue" | "export" | "summary") => {
             s.media(Page::Transcript).set(Some("测试会议.wav".into()));

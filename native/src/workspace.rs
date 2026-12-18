@@ -316,6 +316,9 @@ fn workspace_body(s: Studio, page: Page, mode: Layout, split: Signal<f32>) -> Vi
                                 .when(page == Dictation && selected == 3, |v| {
                                     v.child(switch("本地规则",move||s.prefs.with(|p|p.rules),move||s.prefs.update(|p|p.rules=!p.rules)))
                                 })
+                                .when(page == Dictation && selected == 4, |v| {
+                                    v.child(switch("启用快捷短语",move||s.prefs.with(|p|p.snippets_enabled),move||s.prefs.update(|p|p.snippets_enabled=!p.snippets_enabled)))
+                                })
                                 .when(page == Dictation && selected == 1, |v| {
                                     v.child(panels::polish_switch(s))
                                 })
@@ -1084,18 +1087,28 @@ fn nodes(s: Studio, page: Page, target: search::Target) -> View {
                                                 )
                                             },
                                         )
-                                        .when(
-                                            s.prefs.with(|p| match (page, id) {
-                                                (Dictation, 1) => !p.polish,
-                                                (Dictation, 3) => !p.rules,
-                                                (Dictation, 4) => !p.snippets_enabled,
-                                                (Captions, 3) => !p.style.translate,
-                                                (Captions, 4) => !p.subtitle_filter.enabled,
-                                                _ => false,
+                                        .when_some(
+                                            s.prefs.with(|p| {
+                                                let off = match (page, id) {
+                                                    (Dictation, 1) => !p.polish,
+                                                    (Dictation, 3) => !p.rules,
+                                                    (Dictation, 4) => !p.snippets_enabled,
+                                                    (Captions, 3) => !p.style.translate,
+                                                    (Captions, 4) => !p.subtitle_filter.enabled,
+                                                    _ => false,
+                                                };
+                                                if off {
+                                                    Some("已关闭".to_owned())
+                                                } else if (page, id) == (Dictation, 4) {
+                                                    let n = p.snippets.iter().filter(|v| v.enabled).count();
+                                                    (n > 0).then(|| n.to_string())
+                                                } else {
+                                                    None
+                                                }
                                             }),
-                                            |v| {
+                                            |v, badge| {
                                                 v.child(view().flex_1()).child(line(
-                                                    "已关闭",
+                                                    badge,
                                                     11.,
                                                     t.faint,
                                                 ))
@@ -1757,8 +1770,6 @@ pub fn dialog(s: Studio) -> AnyElement {
                 }
             }
             crate::context_panel::REDACTION => "关闭屏幕内容脱敏",
-            (Dictation, 0) => "新增快捷短语",
-            (Dictation, _) => "编辑快捷短语",
             (History, _) => "听写历史",
             (Assistant, 7) => "导出同声传译内容",
             (Assistant, 8) => "清空当前记录",
@@ -1815,7 +1826,7 @@ pub fn dialog(s: Studio) -> AnyElement {
                     .w_full()
                     .when(scenes, |v|v.w(relative(0.8)))
                     .when(templates,|v|v.w(relative(0.86)))
-                    .max_w(px(if matches!((page,tab),(Lexicon,1)|(Captions,4)){672.}else if page==Assistant && tab>=7{if tab==9{480.}else{460.}}else if intent{512.}else if notice{472.}else if templates{980.}else if scenes{820.}else if remove_plugin{430.}else if guide{660.}else if position{448.}else if script {
+                    .max_w(px(if matches!((page,tab),(Lexicon,1)|(Lexicon,3)|(Captions,4)){672.}else if page==Assistant && tab>=7{if tab==9{480.}else{460.}}else if intent{512.}else if notice{472.}else if templates{980.}else if scenes{820.}else if remove_plugin{430.}else if guide{660.}else if position{448.}else if script {
                         600.
                     } else if about {
                         340.
@@ -1826,7 +1837,7 @@ pub fn dialog(s: Studio) -> AnyElement {
                     } else {
                         768.
                     }))
-                    .h(relative(if matches!((page,tab),(Lexicon,1)|(Captions,4)){0.84}else if intent{0.90}else if templates{0.82}else if guide { 0.92 } else if script {
+                    .h(relative(if matches!((page,tab),(Lexicon,1)|(Lexicon,3)|(Captions,4)){0.84}else if intent{0.90}else if templates{0.82}else if guide { 0.92 } else if script {
                         0.68
                     } else if about || page == Settings && tab == 2 {
                         1.
@@ -1834,7 +1845,7 @@ pub fn dialog(s: Studio) -> AnyElement {
                         0.8
                     }))
                     .max_h(move || {
-                        Length::from(px(if matches!((page,tab),(Lexicon,1)|(Captions,4)){680.}else if page==Assistant && tab>=7{crate::interpret::dialog_height(s,tab)}else if intent {if detailed{542.+s.prefs.with(|p|p.intent_scope.ignored.len().min(6)) as f32*34.}else{352.}}else if notice{if (page,tab)==crate::context_panel::REDACTION {212.} else {238.}}else if position{216.}else if script {
+                        Length::from(px(if matches!((page,tab),(Lexicon,1)|(Lexicon,3)|(Captions,4)){680.}else if page==Assistant && tab>=7{crate::interpret::dialog_height(s,tab)}else if intent {if detailed{542.+s.prefs.with(|p|p.intent_scope.ignored.len().min(6)) as f32*34.}else{352.}}else if notice{if (page,tab)==crate::context_panel::REDACTION {212.} else {238.}}else if position{216.}else if script {
                             580.
                         } else if about {
                             if s.developer.get() { 456. } else { 414. }
@@ -1915,7 +1926,7 @@ pub fn dialog(s: Studio) -> AnyElement {
                                     } else if page == Assistant {
                                         crate::template_panel::manage(s, tab, true)
                                     } else if page == Lexicon && tab == 3 {
-                                        panels::snippets(s)
+                                        crate::snippet_panel::panel(s, true)
                                     } else if page == Models && tab == 3 {
                                         crate::plugins::dialog(s)
                                     } else if page == Models && tab == 2 {
@@ -1927,8 +1938,6 @@ pub fn dialog(s: Studio) -> AnyElement {
                                         crate::provider::panel(s,if all{tab-engine::cloud::PROVIDERS.len()}else{tab},all)
                                     } else if page == Models {
                                         services::form(s)
-                                    } else if page == Dictation {
-                                        panels::snippet_form(s, tab)
                                     } else {
                                         controls(s, page, tab, false)
                                     }),
@@ -1940,6 +1949,13 @@ pub fn dialog(s: Studio) -> AnyElement {
                                 .when(show_toggle,|v|v.child(view().flex_row().items_center().gap(px(8.)).flex_1()
                                     .child(switch("启用本地规则",move||s.prefs.with(|p|p.rules),move||s.prefs.update(|p|p.rules=!p.rules)))
                                     .child(text(move||if s.prefs.with(|p|p.rules){"已开启"}else{"已关闭"}).font_family(FONT).text_size(px(12.)).text_color(rgb(t.muted)))))
+                                .child(button("完成",true,close)))
+                        })
+                        .when((page,tab)==(Lexicon,3),|v|{
+                            v.child(view().flex_row().items_center().justify_end().gap(px(8.)).px(px(20.)).py(px(12.)).border_t_1().border_color(rgb(t.line))
+                                .child(view().flex_row().items_center().gap(px(8.)).flex_1()
+                                    .child(switch("启用快捷短语",move||s.prefs.with(|p|p.snippets_enabled),move||s.prefs.update(|p|p.snippets_enabled=!p.snippets_enabled)))
+                                    .child(text(move||if s.prefs.with(|p|p.snippets_enabled){"已开启"}else{"已关闭"}).font_family(FONT).text_size(px(12.)).text_color(rgb(t.muted))))
                                 .child(button("完成",true,close)))
                         })
                         .when((page,tab)==(Captions,4),|v|{

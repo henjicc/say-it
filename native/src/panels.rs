@@ -67,7 +67,7 @@ pub fn sections(page: Page) -> Vec<(usize, &'static str, &'static str)> {
             (6, "鼠标手势", "M4 3l16 7-7 3-3 7z"),
             (1, "智能处理", icon_path(Assistant)),
             (3, "本地规则", icon_path(Lexicon)),
-            (4, "快捷短语", EDIT),
+            (4, "快捷短语", "M19 21l-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"),
             (5, "听写方案", GRID),
         ],
         Captions => vec![
@@ -315,18 +315,43 @@ fn ai(s: Studio, pro: bool) -> View {
                 )
             }),
         ))
-        .child(row(
-            "快捷短语",
-            dynamic(move || {
-                let count = s.prefs.with(|p| p.snippets.len());
-                let label = if count > 0 {
-                    format!("{count} 条")
+        .child(
+            row(
+                "快捷短语",
+                dynamic(move || {
+                    let t = theme();
+                    let (enabled, active) = s.prefs.with(|p| {
+                        (
+                            p.snippets_enabled,
+                            p.snippets.iter().filter(|v| v.enabled).count(),
+                        )
+                    });
+                    let (label, color) = if !enabled {
+                        ("已关闭".to_owned(), t.muted)
+                    } else if active > 0 {
+                        (format!("{active} 条"), t.accent)
+                    } else {
+                        ("去添加".to_owned(), t.muted)
+                    };
+                    action(&label, move || s.modal.set(Some((Page::Lexicon, 3))))
+                        .px(px(6.))
+                        .mr(px(-6.))
+                        .gap(px(6.))
+                        .hover(move |v| v.bg(rgb(t.surface)))
+                        .child(line(label, 13., color).min_w(px(0.)).truncate())
+                        .child(glyph(NEXT, t.muted, 14.))
+                }),
+            )
+            .tooltip(line(
+                if cfg!(target_os = "macos") {
+                    "说出自定义触发词，跳过润色直接展开整段多行内容。"
                 } else {
-                    "去添加".into()
-                };
-                value(&label, NEXT, move || s.modal.set(Some((Page::Lexicon, 3))))
-            }),
-        ))
+                    "说出自定义触发词或在说吧输入法中敲打字短码，直接展开整段多行内容。"
+                },
+                12.,
+                theme().fg,
+            )),
+        )
 }
 
 fn execution_mode(s: Studio) -> View {
@@ -1038,7 +1063,7 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
             }),
         (Page::Dictation, 1) => ai(s, pro),
         (Page::Dictation, 3) => crate::rule_panel::panel(s,true),
-        (Page::Dictation, 4) => snippets(s),
+        (Page::Dictation, 4) => crate::snippet_panel::panel(s, false),
         (Page::Dictation, 5) => profiles(s),
         #[cfg(windows)]
         (Page::Dictation, 6) => crate::gestures::controls(s, true).child(when(
@@ -2605,151 +2630,6 @@ fn remove(label: &str, delete: impl Fn() + 'static + Copy) -> View {
             }
         }))
         .label(label.to_owned())
-}
-pub fn snippets(s: Studio) -> View {
-    let t = theme();
-    let search = signal(String::new());
-    let test = signal(String::new());
-    let items = computed(move || s.prefs.with(|p| p.snippets.clone()));
-    view()
-        .gap(px(8.))
-        .child(pref(s, "启用快捷短语", |p| &mut p.snippets_enabled))
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .gap(px(8.))
-                .child(
-                    editor(
-                        "搜索短语",
-                        "搜索短语",
-                        32.,
-                        move || search.get(),
-                        move |v| search.set(v.into()),
-                    )
-                    .flex_1(),
-                )
-                .child(button("新增短语", true, move || {
-                    s.modal.set(Some((Page::Dictation, 0)))
-                })),
-        )
-        .child(dynamic(move || {
-            let filter = search.get();
-            view().children(
-                items
-                    .get()
-                    .into_iter()
-                    .enumerate()
-                    .filter(|(_, v)| v.trigger.contains(&filter) || v.content.contains(&filter))
-                    .map(move |(i, item)| {
-                        view()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(8.))
-                            .py(px(8.))
-                            .child(
-                                view()
-                                    .flex_1()
-                                    .min_w(px(0.))
-                                    .child(line(item.trigger, 13.5, t.fg))
-                                    .child(line(item.content, 12., t.muted).truncate()),
-                            )
-                            .child(tool("编辑", EDIT, move || {
-                                s.modal.set(Some((Page::Dictation, i + 1)))
-                            }))
-                            .child(remove("删除短语", move || {
-                                s.prefs.update(|p| {
-                                    p.snippets.remove(i);
-                                })
-                            }))
-                    }),
-            )
-        }))
-        .child(group("匹配测试"))
-        .child(editor(
-            "测试短语",
-            "输入识别结果",
-            34.,
-            move || test.get(),
-            move |v| test.set(v.into()),
-        ))
-        .child(
-            text(move || {
-                let value = test.get();
-                if value.is_empty() {
-                    String::new()
-                } else {
-                    s.prefs
-                        .with(|p| p.snippet(&value))
-                        .unwrap_or_else(|| "未匹配".into())
-                }
-            })
-            .font_family(FONT)
-            .text_color(rgb(t.muted))
-            .text_size(px(13.)),
-        )
-}
-pub fn snippet_form(s: Studio, tab: usize) -> View {
-    let index = tab.checked_sub(1);
-    let current = index.and_then(|i| s.prefs.with_untracked(|p| p.snippets.get(i).cloned()));
-    let trigger = signal(
-        current
-            .as_ref()
-            .map(|v| v.trigger.clone())
-            .unwrap_or_default(),
-    );
-    let content = signal(current.map(|v| v.content).unwrap_or_default());
-    let error = signal(String::new());
-    let save = move || {
-        let trigger = trigger.get_untracked().trim().to_owned();
-        if s.prefs.with_untracked(|p| {
-            p.snippets
-                .iter()
-                .enumerate()
-                .any(|(i, v)| Some(i) != index && v.trigger == trigger)
-        }) {
-            error.set("触发词已存在".into());
-            return;
-        }
-        let item = crate::application::Snippet {
-            trigger,
-            content: content.get_untracked(),
-        };
-        s.prefs.update(|p| {
-            if let Some(i) = index {
-                p.snippets[i] = item
-            } else {
-                p.snippets.push(item)
-            }
-        });
-        s.modal.set(None)
-    };
-    view()
-        .gap(px(10.))
-        .child(group("触发词"))
-        .child(editor(
-            "触发词",
-            "说出此词时插入短语",
-            34.,
-            move || trigger.get(),
-            move |v| trigger.set(v.into()),
-        ))
-        .child(group("短语内容"))
-        .child(editor(
-            "短语内容",
-            "输入完整内容",
-            156.,
-            move || content.get(),
-            move |v| content.set(v.into()),
-        ))
-        .child(
-            text(move || error.get())
-                .text_color(rgb(RED))
-                .font_family(FONT),
-        )
-        .child(button("保存", true, save).disabled(move || {
-            trigger.with(|v| v.trim().is_empty()) || content.with(|v| v.trim().is_empty())
-        }))
 }
 fn profiles(s: Studio) -> View {
     let name = signal(String::new());

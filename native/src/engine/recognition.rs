@@ -347,7 +347,7 @@ impl Sentence {
             Decoder::Gguf(Box::new(Gguf {
                 model: transcribe::create_recognizer(&pack.path("model")?, params, &manifest.name)?,
                 words: if manifest.hotwords() {
-                    p.hotwords().collect()
+                    p.asr_hotwords()
                 } else {
                     Vec::new()
                 },

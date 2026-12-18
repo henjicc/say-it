@@ -141,6 +141,8 @@ pub struct Preferences {
     pub saved_choices: std::collections::BTreeMap<ExecutionMode, ModelChoices>,
     pub snippets: Vec<Snippet>,
     pub snippets_enabled: bool,
+    #[serde(default = "default_true")]
+    pub snippets_homophone_match: bool,
     pub profiles: Vec<Profile>,
     pub caption_bilingual: bool,
 }
@@ -377,10 +379,35 @@ pub struct Service {
     pub model: String,
 }
 
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct Snippet {
+    pub id: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
     pub trigger: String,
+    #[serde(default)]
+    pub aliases: Vec<String>,
+    #[serde(default)]
+    pub shortcut_code: String,
     pub content: String,
+}
+
+impl Default for Snippet {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            enabled: true,
+            trigger: String::new(),
+            aliases: Vec::new(),
+            shortcut_code: String::new(),
+            content: String::new(),
+        }
+    }
 }
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Profile {
@@ -568,13 +595,21 @@ impl Preferences {
         if !self.snippets_enabled {
             return None;
         }
-        let key = raw
-            .trim()
-            .trim_end_matches(['。', '！', '？', '.', '!', '?']);
-        self.snippets
-            .iter()
-            .find(|v| v.trigger.trim() == key && !key.is_empty())
-            .map(|v| v.content.clone())
+        let hit = crate::snippets::match_voice(raw, &self.snippets, self.snippets_homophone_match)
+            .or_else(|| {
+                if !self.digits {
+                    return None;
+                }
+                let converted = itn::apply_chinese_itn(raw);
+                (converted != raw).then(|| {
+                    crate::snippets::match_voice(
+                        &converted,
+                        &self.snippets,
+                        self.snippets_homophone_match,
+                    )
+                })?
+            })?;
+        Some(crate::snippets::render_content(&hit.snippet.content))
     }
     pub fn process(&self, raw: &str) -> Result<String, String> {
         let text = if self.digits {
@@ -1639,13 +1674,26 @@ mod tests {
     #[test]
     fn snippets_require_the_full_utterance_and_an_enabled_switch() {
         let mut p = Preferences::default();
+        p.snippets_homophone_match = true;
+        p.digits = true;
         p.snippets.push(Snippet {
+            id: "s1".into(),
             trigger: "演示短语".into(),
+            aliases: vec!["短语测试".into()],
             content: "示例".into(),
+            ..Default::default()
+        });
+        p.snippets.push(Snippet {
+            id: "s2".into(),
+            trigger: "地址108号".into(),
+            content: "一号楼".into(),
+            ..Default::default()
         });
         assert!(p.snippet("演示短语").is_none());
         p.snippets_enabled = true;
-        assert_eq!(p.snippet("演示短语。").as_deref(), Some("示例"));
+        assert_eq!(p.snippet("呃，演示短语啊。").as_deref(), Some("示例"));
+        assert_eq!(p.snippet("短语测试！").as_deref(), Some("示例"));
+        assert_eq!(p.snippet("地址一百零八号").as_deref(), Some("一号楼"));
         assert!(p.snippet("这是演示短语").is_none());
     }
     #[test]

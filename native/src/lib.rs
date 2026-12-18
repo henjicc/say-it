@@ -87,6 +87,9 @@ mod search;
 #[cfg(any(windows, target_os = "macos"))]
 mod services;
 mod settings;
+pub mod snippets;
+#[cfg(any(windows, target_os = "macos"))]
+mod snippet_panel;
 #[cfg(any(windows, target_os = "macos"))]
 mod shortcuts;
 #[cfg(any(windows, target_os = "macos"))]

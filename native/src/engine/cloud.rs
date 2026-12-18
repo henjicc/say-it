@@ -426,7 +426,7 @@ impl Session {
             provider: m.provider.clone(),
             key: m.key(job)?,
             audio: None,
-            terms: p.hotwords().collect(),
+            terms: p.asr_hotwords(),
             context: p.context.clone(),
             bailian: p.bailian.clone(),
         };

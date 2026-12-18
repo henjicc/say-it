@@ -35,6 +35,7 @@ fn decode(value: &str) -> serde_json::Result<Preferences> {
         }
         prefs.caption_languages.normalize();
         prefs.upgrade_subtitle_filter(has_subtitle_filter);
+        prefs.snippets = crate::snippets::normalize_snippets(std::mem::take(&mut prefs.snippets));
         crate::rules::upgrade(&mut prefs);
         Ok(prefs)
     }
@@ -42,6 +43,7 @@ fn decode(value: &str) -> serde_json::Result<Preferences> {
     {
         let mut prefs: Preferences = serde_json::from_value(raw)?;
         prefs.upgrade_subtitle_filter(has_subtitle_filter);
+        prefs.snippets = crate::snippets::normalize_snippets(std::mem::take(&mut prefs.snippets));
         Ok(prefs)
     }
 }
@@ -120,6 +122,26 @@ fn subtitle_filter_migrates_legacy_words_and_sanitizes_config() {
     assert!(custom.subtitle_filter.rules.is_empty());
 }
 
+#[cfg(all(test, any(windows, target_os = "macos")))]
+#[test]
+fn snippets_migrate_legacy_entries_and_preserve_defaults() {
+    let p = decode(
+        r#"{"snippets_enabled":true,"snippets":[{"trigger":" 我的邮箱 ","content":"user@example.com"}]}"#,
+    )
+    .unwrap();
+    assert!(p.snippets_enabled);
+    assert!(p.snippets_homophone_match);
+    assert_eq!(p.snippets.len(), 1);
+    assert_eq!(p.snippets[0].id, "snippet-1");
+    assert!(p.snippets[0].enabled);
+    assert_eq!(p.snippets[0].trigger, "我的邮箱");
+    assert!(p.snippets[0].aliases.is_empty());
+    assert!(p.snippets[0].shortcut_code.is_empty());
+    let roundtrip = decode(&serde_json::to_string(&p).unwrap()).unwrap();
+    assert_eq!(roundtrip.snippets, p.snippets);
+    assert!(roundtrip.snippets_homophone_match);
+}
+
 pub fn preferences(persist: bool, message: Signal<String>) -> (Signal<Preferences>, bool) {
     let loaded = if persist {
         Storage::get_item("preferences")
@@ -143,6 +165,8 @@ pub fn preferences(persist: bool, message: Signal<String>) -> (Signal<Preference
             digits: true,
             paste: cfg!(windows),
             history: true,
+            snippets_enabled: true,
+            snippets_homophone_match: true,
             ..Default::default()
         });
     #[cfg(any(windows, target_os = "macos"))]
