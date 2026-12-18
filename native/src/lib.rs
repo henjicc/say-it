@@ -124,6 +124,10 @@ mod delivery;
 #[cfg(windows)]
 mod gestures;
 #[cfg(windows)]
+mod ocr;
+#[cfg(windows)]
+mod pointer;
+#[cfg(windows)]
 mod screenshot;
 #[cfg(windows)]
 pub use screenshot::render_snapshot;

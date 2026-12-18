@@ -82,6 +82,8 @@ pub enum Picker {
     HistoryStatus,
     Run,
     BenchScene,
+    #[cfg(windows)]
+    Probe(Signal<usize>, Signal<bool>),
     Setup(Signal<SpeechModel>),
     Asr(Recognition),
     Compare(usize),
@@ -169,6 +171,8 @@ impl Picker {
             Self::HistoryType => "任务类型",
             Self::HistoryStatus => "结果状态",
             Self::Run => "选择运行记录",
+            #[cfg(windows)]
+            Self::Probe(..) => "测试时长",
             Self::BenchScene => "场景",
             Self::Setup(_) => "听写底座",
             Self::Asr(_) => "识别模型",
@@ -208,6 +212,8 @@ impl Picker {
             Self::Fade => s.prefs.with(|p| CURVES[p.style.fade_curve].into()),
             Self::HistoryType => HISTORY_TYPES[s.history_kind.get()].into(),
             Self::HistoryStatus => HISTORY_STATUS[s.history_status.get()].into(),
+            #[cfg(windows)]
+            Self::Probe(index, _) => format!("{} 秒", crate::pointer::SECONDS[index.get()]),
             Self::Run => s.tools.selection(),
             Self::Setup(model) => packs::Pack::Speech(model.get()).manifest().name.clone(),
             Self::BenchScene => crate::engine::bench::SCENES[s.tools.bench[1].scene.get()]
@@ -294,6 +300,8 @@ impl Picker {
             }
             Self::HistoryType => Ok(HISTORY_TYPES.map(str::to_owned).to_vec()),
             Self::HistoryStatus => Ok(HISTORY_STATUS.map(str::to_owned).to_vec()),
+            #[cfg(windows)]
+            Self::Probe(..) => Ok(crate::pointer::SECONDS.map(|v| format!("{v} 秒")).to_vec()),
             Self::Run => Ok(s.tools.labels()),
             Self::Setup(_) => Ok(SpeechModel::ALL
                 .into_iter()
@@ -398,6 +406,8 @@ impl Picker {
             Self::HistoryType => s.history_kind.set(index),
             Self::HistoryStatus => s.history_status.set(index),
             Self::Setup(model) => model.set(SpeechModel::ALL[index]),
+            #[cfg(windows)]
+            Self::Probe(duration, _) => duration.set(index),
             Self::BenchScene => s.tools.bench[1].scene.set(index),
             Self::Run => {
                 let picked = entries.with_untracked(|items| items[index].clone());
@@ -556,6 +566,10 @@ pub fn dropdown(s: Studio, kind: Picker) -> View {
     let devices = stored(Vec::<engine::Device>::new());
     let loading = signal(false);
     let disabled = move || {
+        #[cfg(windows)]
+        if matches!(kind, Picker::Probe(_,active) if active.get()) {
+            return true;
+        }
         loading.get()
             || kind.paused(s)
             || compare && s.busy.get().is_some()

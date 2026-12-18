@@ -91,6 +91,7 @@ pub(crate) fn automation() -> Result<IUIAutomation, String> {
 
 pub(crate) fn info(element: &IUIAutomationElement) -> Result<ElementInfo, String> {
     unsafe {
+        ensure_readable(element)?;
         let rect = element.CurrentBoundingRectangle().map_err(|error| format!("读控件边框失败：{error}"))?;
         let text = |value: windows::core::Result<windows::core::BSTR>| -> String {
             value.map(|value| value.to_string().chars().take(NAME_CHARS).collect()).unwrap_or_default()
@@ -104,6 +105,13 @@ pub(crate) fn info(element: &IUIAutomationElement) -> Result<ElementInfo, String
     }
 }
 
+fn ensure_readable(element: &IUIAutomationElement) -> Result<(), String> {
+    if unsafe { element.CurrentIsPassword() }.map_or(true, |value| value.as_bool()) {
+        return Err("已跳过受保护的控件".into());
+    }
+    Ok(())
+}
+
 /// 光标下的元素；在本应用自己的窗口上时不取。
 pub(crate) fn element_at(automation: &IUIAutomation, x: i32, y: i32) -> Result<IUIAutomationElement, String> {
     unsafe {
@@ -113,6 +121,7 @@ pub(crate) fn element_at(automation: &IUIAutomation, x: i32, y: i32) -> Result<I
         if element.CurrentProcessId().ok() == Some(std::process::id() as i32) {
             return Err("光标在说吧自己的窗口上".into());
         }
+        ensure_readable(&element)?;
         Ok(element)
     }
 }
@@ -144,6 +153,7 @@ pub(crate) fn line_at(automation: &IUIAutomation, x: i32, y: i32) -> Result<Line
         let walker = automation.ControlViewWalker().map_err(|error| format!("取控件树失败：{error}"))?;
         let mut element = element_at(automation, x, y)?;
         for _ in 0..TEXT_PATTERN_DEPTH {
+            ensure_readable(&element)?;
             if let Ok(pattern) = element.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId) {
                 let at = pattern
                     .RangeFromPoint(POINT { x, y })
@@ -217,43 +227,43 @@ unsafe fn safe_array_f64(array: *mut SAFEARRAY) -> Result<Vec<f64>, String> {
         return Ok(Vec::new());
     }
     let _destroy_guard = SafeArrayGuard(array);
-    let lower = SafeArrayGetLBound(array, 1).unwrap_or(0);
-    let upper = SafeArrayGetUBound(array, 1).unwrap_or(lower - 1);
+    if unsafe { (*array).cDims != 1 || (*array).cbElements != 8 } {
+        return Err("文字范围边框不是一维浮点数数组".into());
+    }
+    let lower = unsafe { SafeArrayGetLBound(array, 1) }.map_err(|e| e.to_string())?;
+    let upper = unsafe { SafeArrayGetUBound(array, 1) }.map_err(|e| e.to_string())?;
     let count = if upper >= lower {
-        (upper - lower + 1) as usize
+        (i64::from(upper) - i64::from(lower) + 1) as usize
     } else {
         0
     };
     let mut data: *mut c_void = std::ptr::null_mut();
-    SafeArrayAccessData(array, &mut data)
+    unsafe { SafeArrayAccessData(array, &mut data) }
         .map_err(|error| format!("读文字范围边框失败：{error}"))?;
     let _access_guard = SafeArrayAccessGuard(array);
     if count == 0 || data.is_null() {
         return Ok(Vec::new());
     }
-    Ok(std::slice::from_raw_parts(data.cast::<f64>(), count).to_vec())
+    Ok(unsafe { std::slice::from_raw_parts(data.cast::<f64>(), count) }.to_vec())
 }
 
-/// 前两级：按坐标取整行再截光标所在的一小段；不行就用光标下小控件的名称。都不行时返回 `None`，
-/// 同时给出光标下的元素，调用方截图 OCR 时用它限制截取范围。
-pub(crate) fn pointed_by_uia(x: i32, y: i32) -> (Option<(String, PointSource)>, Option<ElementInfo>) {
+/// 前两级：按坐标取整行再截光标所在的一小段；不行就用光标下小控件的名称。允许取图时返回控件边界。
+/// 外层 None 表示无法确认读取权限，调用方不能用截图绕过。
+pub(crate) fn pointed_by_uia(x: i32, y: i32) -> Option<(Option<(String, PointSource)>, ElementInfo)> {
     let _com = ComScope::enter();
-    let Ok(automation) = automation() else { return (None, None) };
-    let leaf = element_at(&automation, x, y).ok().and_then(|element| info(&element).ok());
+    let automation = automation().ok()?;
+    let leaf = info(&element_at(&automation, x, y).ok()?).ok()?;
     if let Ok(line) = line_at(&automation, x, y) {
         if let Some(phrase) = super::dynamic::phrase_around(&line.line, line.offset) {
-            return (Some((phrase, PointSource::Text)), leaf);
+            return Some((Some((phrase, PointSource::Text)), leaf));
         }
     }
-    let control = leaf.as_ref().filter(|leaf| {
-        leaf.contains(x, y) && leaf.rect[3] - leaf.rect[1] <= CONTROL_MAX_HEIGHT && !leaf.name.trim().is_empty()
-    });
-    if let Some(leaf) = control {
+    if leaf.contains(x, y) && leaf.rect[3] - leaf.rect[1] <= CONTROL_MAX_HEIGHT && !leaf.name.trim().is_empty() {
         let width = (leaf.rect[2] - leaf.rect[0]).max(1) as f32;
         let ratio = (x - leaf.rect[0]) as f32 / width;
         if let Some(phrase) = super::dynamic::phrase_at(leaf.name.trim(), ratio) {
-            return (Some((phrase, PointSource::Control)), Some(leaf.clone()));
+            return Some((Some((phrase, PointSource::Control)), leaf));
         }
     }
-    (None, leaf)
+    Some((None, leaf))
 }

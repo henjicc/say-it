@@ -712,6 +712,8 @@ pub fn page(s: Studio, tab: usize) -> View {
         3 => smart(s),
         4 => s.tools.bench[0].view(s),
         5 => windows(s),
+        #[cfg(windows)]
+        6 => crate::pointer::page(s),
         _ => s.tools.bench[1].view(s),
     }
 }
