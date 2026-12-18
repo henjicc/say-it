@@ -65,6 +65,8 @@ pub fn preferences(persist: bool, message: Signal<String>) -> (Signal<Preference
     #[cfg(any(windows, target_os = "macos"))]
     prefs.assistant.normalize();
     #[cfg(any(windows, target_os = "macos"))]
+    prefs.polish_templates.normalize();
+    #[cfg(any(windows, target_os = "macos"))]
     crate::audio_dsp::normalize(&mut prefs.dsp);
     prefs.theme = prefs.theme.min(2);
     prefs.language = prefs.language.min(crate::application::LANGUAGES.len() - 1);

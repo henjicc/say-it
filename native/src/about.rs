@@ -269,7 +269,29 @@ fn checks(s: Studio, orb_trigger: bool) -> Vec<Check> {
             .into(),
         },
     ];
-    if polish && cloud {
+    if polish && !cloud && !s.prefs.with(|p| p.supports_polish_template()) {
+        list.push(Check {
+            title: "智能润色",
+            ok: false,
+            detail: "请切换为场景感知润色或通用润色".into(),
+        });
+    } else if polish
+        && cloud
+        && s.prefs.with(|p| {
+            p.dictation_service().is_some()
+                && !p
+                    .polish_templates
+                    .current()
+                    .prompt
+                    .contains(crate::smart_prompt::TEXT_PLACEHOLDER)
+        })
+    {
+        list.push(Check {
+            title: "智能润色",
+            ok: false,
+            detail: "润色模板缺少 {{text}}".into(),
+        });
+    } else if polish && cloud {
         let service = s
             .prefs
             .with(|p| p.dictation_service().map(application::Service::title));

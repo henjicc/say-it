@@ -148,7 +148,7 @@ impl Task {
 }
 
 impl Preferences {
-    fn hotwords(&self) -> impl Iterator<Item = String> + '_ {
+    pub(crate) fn hotwords(&self) -> impl Iterator<Item = String> + '_ {
         self.vocabulary
             .split(['\n', '，', ',', '、'])
             .map(str::trim)
@@ -688,7 +688,14 @@ impl Job {
         if let Some(original) = original {
             original.clone_from(&raw);
         }
-        let result = if self.settings.should_polish(&raw) {
+        let polish = self.settings.should_polish(&raw);
+        let unsupported = polish && !self.settings.supports_polish_template();
+        if unsupported {
+            self.send(Event::Notice(
+                "本地整理模型只支持场景感知润色和通用润色，已使用识别结果".into(),
+            ))?;
+        }
+        let result = if polish && !unsupported {
             self.transform(Task::Polish, &raw)
         } else {
             self.send(Event::Processing(Stage::Process))?;
@@ -941,7 +948,14 @@ impl Job {
                 tokio::select! {
                     biased;
                     _ = self.cancel.cancelled() => Err("已取消处理".into()),
-                    response = crate::services::request(service, self.credentials.clone(), task, text, &self.command,p) => response
+                    response = async {
+                        if self.page==Page::Dictation {
+                            let prompt=p.render_dictation(text,service)?;
+                            crate::services::complete(service,self.credentials.clone(),crate::smart_prompt::SYSTEM_PROMPT,&prompt).await
+                        }else{
+                            crate::services::request(service, self.credentials.clone(), task, text, &self.command,p).await
+                        }
+                    } => response
                 }
             });
             match response {
@@ -994,7 +1008,7 @@ impl Job {
                 let editing = task == Task::Edit;
                 let (head, body) = PolishInput {
                     scene: crate::scene_apps::scene_tag(p.dictation_scene.unwrap_or("通用")),
-                    level: ["", "light", "high"][p.level],
+                    level: p.polish_level().tag(),
                     hotwords,
                     note: if self.page == Page::Dictation && p.history && !p.expression.is_empty() {
                         format!("{}\n表达偏好：{}", p.context, p.expression)
@@ -1339,7 +1353,7 @@ mod tests {
             let (mut conn, _) = listener.accept().unwrap();
             conn.set_read_timeout(Some(std::time::Duration::from_secs(3)))
                 .unwrap();
-            let mut input = [0; 4096];
+            let mut input = [0; 16384];
             let mut size = 0;
             while !input[..size].windows(7).any(|s| s == b"example") {
                 let n = conn.read(&mut input[size..]).unwrap();

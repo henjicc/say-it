@@ -110,13 +110,13 @@ impl Preferences {
     // 在其他页面更改模型时，不能把已开启的实时翻译直接交给另一家服务。
     pub(crate) fn change_models(&mut self, change: impl FnOnce(&mut Self)) -> bool {
         let before = self.caption_service_id().map(str::to_owned);
-        let dictation = self.dictation_service().map(|s| s.id.clone());
+        let dictation = self.dictation_service().cloned();
         change(self);
-        if self
-            .dictation_service()
-            .is_some_and(|s| Some(&s.id) != dictation.as_ref())
-        {
-            self.polish = false;
+        if self.dictation_service() != dictation.as_ref() {
+            self.polish_consent = None;
+            if self.dictation_service().is_some() {
+                self.polish = false;
+            }
         }
         if self.style.translate
             && self
@@ -726,12 +726,14 @@ pub(crate) mod tests {
         });
         assert!(!p.polish);
         p.polish = true;
+        p.polish_consent = p.dictation_service().cloned();
         p.change_models(|p| {
             p.selection
                 .routes
                 .insert(DEFAULT_MODEL.into(), "two".into());
         });
         assert!(!p.polish);
+        assert!(p.polish_consent.is_none());
         assert_eq!(p.dictation_service().unwrap().id, "two");
         p.execution = ExecutionMode::Local;
         assert!(p.dictation_service().is_none());

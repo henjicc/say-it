@@ -255,6 +255,9 @@ pub fn polish_switch(s: Studio) -> View {
                     return;
                 }
                 p.polish = !p.polish;
+                if !p.polish {
+                    p.polish_consent = None
+                }
             });
         },
     )
@@ -294,6 +297,7 @@ fn ai(s: Studio, pro: bool) -> View {
                     )
                 },
             ))
+            .child(crate::polish_panel::controls(s))
             .child(row(
                 "热词与全局上下文",
                 button("前往词库", false, move || s.go(Page::Lexicon)),
@@ -774,7 +778,8 @@ fn trigger(s: Studio) -> View {
     let polish = computed(move || s.prefs.with(|p| p.polish));
     let usable = computed(move || {
         polish.get()
-            && s.prefs.with(|p| p.dictation_route().is_none())
+            && s.prefs
+                .with(|p| p.dictation_route().is_none() && p.supports_polish_template())
             && s.local_status(None) == Model::Current
     });
     view()
@@ -790,7 +795,12 @@ fn trigger(s: Studio) -> View {
         ))
         .child(dynamic(move || {
             if !usable.get() {
-                let (message, label) = if polish.get() {
+                let template = polish.get()
+                    && s.prefs
+                        .with(|p| p.dictation_route().is_none() && !p.supports_polish_template());
+                let (message, label) = if template {
+                    ("请选择本地整理模型支持的润色模板。", "去选择")
+                } else if polish.get() {
                     ("需要本地 SayIt Polish v2.2。", "去配置")
                 } else {
                     ("开启智能润色后可用。", "去开启")
@@ -803,7 +813,7 @@ fn trigger(s: Studio) -> View {
                     .child(line(message, 12., t.subtle))
                     .child(
                         action(label, move || {
-                            if polish.get_untracked() {
+                            if !template && polish.get_untracked() {
                                 s.go(Page::Models)
                             } else {
                                 s.tab.set(1)
@@ -2811,6 +2821,7 @@ fn profiles(s: Studio) -> View {
                                 p.level = profile.level.min(2);
                                 p.app_levels = profile.app_levels;
                                 p.digits = profile.digits;
+                                if !p.polish || p.context!=profile.context {p.polish_consent=None;}
                                 p.context = profile.context.clone();
                             })
                         };
@@ -2818,7 +2829,7 @@ fn profiles(s: Studio) -> View {
                             &profile.name,
                             view()
                                 .flex_row()
-                                .child(button("应用", false, apply))
+                                .child(button("应用", false, apply).disabled(move||s.mode_locked()))
                                 .child(remove("删除方案", move || {
                                     s.prefs.update(|p| {
                                         p.profiles.remove(i);

@@ -63,6 +63,7 @@ fn matches(entries: &[String], query: &str) -> Vec<usize> {
 #[derive(Clone, Copy, PartialEq)]
 pub enum Picker {
     PolishTiming,
+    PolishTemplate,
     Microphone,
     CueHold,
     MicHold,
@@ -166,6 +167,7 @@ impl Picker {
         match self {
             Self::Microphone => "麦克风",
             Self::PolishTiming => "处理时机",
+            Self::PolishTemplate => "润色模板",
             Self::CueHold => "保持时长",
             Self::MicHold => "麦克风保活",
             Self::CaptionSource => "声音来源",
@@ -216,6 +218,7 @@ impl Picker {
             Self::CueHold => s
                 .prefs
                 .with(|p| crate::cues::hold_label(p.cues.minutes).into()),
+            Self::PolishTemplate => s.prefs.with(|p| p.polish_templates.current().label()),
             Self::PolishTiming => s
                 .prefs
                 .with(|p| Self::TIMING[usize::from(p.polish_min_chars > 0)].into()),
@@ -335,6 +338,9 @@ impl Picker {
             Self::CueHold => Ok(crate::cues::HOLD
                 .map(|(_, label)| label.to_owned())
                 .to_vec()),
+            Self::PolishTemplate => Ok(s
+                .prefs
+                .with_untracked(|p| p.polish_templates.items.iter().map(|t| t.label()).collect())),
             Self::PolishTiming => Ok(Self::TIMING.map(str::to_owned).to_vec()),
             Self::MicHold => Ok(application::MicHold::ALL
                 .map(|v| v.label().to_owned())
@@ -462,6 +468,7 @@ impl Picker {
             Self::MicHold => s
                 .prefs
                 .update(|p| p.mic_hold = application::MicHold::ALL[index]),
+            Self::PolishTemplate => s.prefs.update(|p| p.polish_templates.active = index),
             Self::PolishTiming => {
                 reveal();
                 s.prefs.update(|p| {
@@ -659,7 +666,7 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
         }
         1
     };
-    let inline = matches!(kind, Picker::Template(_));
+    let inline = matches!(kind, Picker::Template(_) | Picker::PolishTemplate);
     #[cfg(windows)]
     let inline = inline || kind == Picker::ClickCount;
     let compare = matches!(kind, Picker::Compare(_));
@@ -692,7 +699,10 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
         }
         loading.get()
             || kind.paused(s)
-            || matches!(kind, Picker::Polish | Picker::DefaultModel) && s.mode_locked()
+            || matches!(
+                kind,
+                Picker::Polish | Picker::PolishTemplate | Picker::DefaultModel
+            ) && s.mode_locked()
             || matches!(
                 kind,
                 Picker::Usage(engine::Task::Translate) | Picker::SubtitleModel
@@ -808,6 +818,7 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
     });
     let pending = signal(None::<usize>);
     let chosen = move |i: usize, items: &[String], current: &str| match kind {
+        Picker::PolishTemplate => s.prefs.with(|p| p.polish_templates.active == i),
         Picker::Template(tab) => s.prefs.with(|p| p.assistant.templates[tab].active == i),
         _ => items[i] == current,
     };
@@ -1175,10 +1186,15 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
             v.child(dynamic(move || {
                 s.prefs.with(|p| {
                     if let Some(provider) = p.dictation_service() {
-                        let action = if p.polish {
-                            "润色时会将听写文字发送到"
+                        let data = if p.share_vocabulary() {
+                            "听写文字和模板引用的热词、全局上下文"
                         } else {
-                            "开启智能润色后，听写文字会发送到"
+                            "听写文字"
+                        };
+                        let action = if p.polish {
+                            format!("润色时会将{data}发送到")
+                        } else {
+                            format!("开启智能润色后，{data}会发送到")
                         };
                         view().child(line(
                             format!("{action}{}，可能收费。", provider.title()),

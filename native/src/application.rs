@@ -56,6 +56,11 @@ pub struct Preferences {
     pub dsp: crate::audio_dsp::DspParams,
     #[cfg(any(windows, target_os = "macos"))]
     pub assistant: crate::templates::Assistant,
+    #[cfg(any(windows, target_os = "macos"))]
+    pub polish_templates: crate::polish::Catalog,
+    #[cfg(any(windows, target_os = "macos"))]
+    #[serde(skip)]
+    pub polish_consent: Option<Service>,
     pub pro: bool,
     pub silent_start: bool,
     pub split_width: Option<u32>,

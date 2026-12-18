@@ -1709,6 +1709,7 @@ pub fn dialog(s: Studio) -> AnyElement {
         let position = (page, tab) == (Captions, 6);
         let script = (page, tab) == (Captions, 7);
         let scenes = (page, tab) == crate::scenes::DIALOG;
+        let templates = (page, tab) == crate::polish_panel::DIALOG;
         let title = match (page, tab) {
             (Settings, 1) => "环境状态",
             (Settings, 2) => "选择提示音",
@@ -1729,6 +1730,7 @@ pub fn dialog(s: Studio) -> AnyElement {
             }
             (Models, _) => "添加大模型服务",
             crate::scenes::DIALOG => "软件场景名单",
+            crate::polish_panel::DIALOG => "管理模板",
             (Dictation, 0) => "新增快捷短语",
             (Dictation, _) => "编辑快捷短语",
             (History, _) => "听写历史",
@@ -1754,7 +1756,7 @@ pub fn dialog(s: Studio) -> AnyElement {
             .closing(move || s.modal.get().is_none())
             .items_center()
             .justify_center()
-            .p(px(if scenes {0.}else{24.}))
+            .p(px(if scenes || templates {0.}else{24.}))
             .when(about, |v| v.pt(px(66.)))
             .child(
                 view()
@@ -1769,7 +1771,8 @@ pub fn dialog(s: Studio) -> AnyElement {
                 view()
                     .w_full()
                     .when(scenes, |v|v.w(relative(0.8)))
-                    .max_w(px(if scenes{820.}else if remove_plugin{430.}else if guide{660.}else if position{448.}else if script {
+                    .when(templates,|v|v.w(relative(0.86)))
+                    .max_w(px(if templates{980.}else if scenes{820.}else if remove_plugin{430.}else if guide{660.}else if position{448.}else if script {
                         600.
                     } else if about {
                         340.
@@ -1780,7 +1783,7 @@ pub fn dialog(s: Studio) -> AnyElement {
                     } else {
                         768.
                     }))
-                    .h(relative(if guide { 0.92 } else if script {
+                    .h(relative(if templates{0.82}else if guide { 0.92 } else if script {
                         0.68
                     } else if about || page == Settings && tab == 2 {
                         1.
@@ -1839,7 +1842,8 @@ pub fn dialog(s: Studio) -> AnyElement {
                         )
                         .when(script, |v| v.child(crate::script::form(s, true)))
                         .when(scenes, |v|v.child(crate::scenes::dialog(s)))
-                        .when(!script && !scenes, |v| {
+                        .when(templates,|v|v.child(crate::polish_panel::dialog(s)))
+                        .when(!script && !scenes && !templates, |v| {
                             v.child(scroll_fade(
                                 s.preview,
                                 view()

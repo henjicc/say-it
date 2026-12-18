@@ -505,6 +505,7 @@ impl Guide {
             3 => s.prefs.update(|p| {
                 p.select_local_asr(Recognition::Dictation, self.speech.get_untracked());
                 p.selection.routes.remove(crate::services::DICTATION_POLISH);
+                p.polish_consent = None;
                 p.polish = self.full.get_untracked();
                 if p.polish {
                     p.selection.local_polish = self.polish.get_untracked()

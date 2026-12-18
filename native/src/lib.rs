@@ -55,6 +55,10 @@ mod panels;
 mod picker;
 #[cfg(any(windows, target_os = "macos"))]
 mod plugins;
+#[cfg(any(windows, target_os = "macos"))]
+mod polish;
+#[cfg(any(windows, target_os = "macos"))]
+mod polish_panel;
 #[cfg(windows)]
 #[path = "../../src-tauri/src/active_app_context/process_name.rs"]
 mod process;
@@ -74,6 +78,9 @@ mod services;
 mod settings;
 #[cfg(any(windows, target_os = "macos"))]
 mod shortcuts;
+#[cfg(any(windows, target_os = "macos"))]
+#[path = "../../src-tauri/src/application/smart_prompt.rs"]
+mod smart_prompt;
 #[cfg(any(windows, target_os = "macos"))]
 mod startup;
 #[cfg(any(windows, target_os = "macos"))]

@@ -109,7 +109,7 @@ const DEFAULTS: [&[(&str, &str, &str)]; 3] = [
 ];
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Template {
-    id: String,
+    pub(crate) id: String,
     pub name: String,
     pub prompt: String,
 }

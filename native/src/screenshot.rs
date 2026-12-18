@@ -55,6 +55,7 @@ pub fn popup(s: Studio, kind: picker::Picker) -> bool {
     let key = match kind {
         Microphone | CaptionSource => "microphone",
         PolishTiming => "timing",
+        PolishTemplate => "polishtemplate",
         CueHold => "hold",
         MicHold => "keepalive",
         Motion => "motion",
@@ -362,6 +363,19 @@ fn Preview() -> impl IntoElement {
             })
         }),
         Some("sceneapps" | "scenelist") => s.modal.set(Some(crate::scenes::DIALOG)),
+        Some(op @ ("polishmanage" | "polishtrash" | "polishcopy")) => {
+            if op != "polishmanage" {
+                s.prefs.update(|p| {
+                    let i = p.polish_templates.add(Some(0));
+                    if op == "polishtrash" {
+                        p.polish_templates.remove(i);
+                    } else {
+                        p.polish_templates.active = i;
+                    }
+                });
+            }
+            s.modal.set(Some(crate::polish_panel::DIALOG))
+        }
         Some("snippet") => s.modal.set(Some((Page::Dictation, 0))),
         Some("provider") => s.modal.set(Some((Page::Models, 0))),
         Some("dialogue" | "export" | "summary") => {

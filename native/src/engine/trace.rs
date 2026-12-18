@@ -106,7 +106,8 @@ impl Job {
         let time = chrono::Local::now().timestamp_millis();
         let id = format!("{}-{}", time, uuid::Uuid::new_v4());
         let mut errors = Vec::new();
-        let polished = self.settings.should_polish(&raw);
+        let polished =
+            self.settings.should_polish(&raw) && self.settings.supports_polish_template();
         if trace.samples
             && !(polished && self.settings.dictation_service().is_some())
             && matches!(self.settings.online_asr(Recognition::Dictation), Ok(None))
