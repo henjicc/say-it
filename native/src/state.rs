@@ -48,6 +48,7 @@ pub struct Recording {
     pub peaks: Vec<f32>,
     pub duration: u64,
     pub stars: std::collections::BTreeSet<u64>,
+    pub speaker_names: std::collections::BTreeMap<String, String>,
     pub summary: String,
 }
 
@@ -144,6 +145,7 @@ impl Document {
                         start: 0,
                         end: 0,
                         text: String::new(),
+                        speaker: None,
                     },
                 );
             }
@@ -381,6 +383,7 @@ pub struct Studio {
     pub trials: [crate::template_panel::Trial; 3],
     pub trial: Signal<Option<usize>>,
     pub pending_vision_switch: Signal<Option<(String, String, String)>>,
+    pub renaming_speaker: Signal<Option<String>>,
     source_file: Stored<Option<std::path::PathBuf>>,
     waveform: Stored<Vec<f32>>,
     pub developer: Signal<bool>,
@@ -628,6 +631,7 @@ impl Studio {
             trials: std::array::from_fn(crate::template_panel::Trial::new),
             trial: signal(None),
             pending_vision_switch: signal(None),
+            renaming_speaker: signal(None),
             source_file: stored(None),
             waveform: stored(Vec::new()),
             developer: signal(false),
@@ -1725,11 +1729,14 @@ impl Studio {
     }
 
     pub fn transform(self, task: Task, source: Signal<String>) {
+        self.transform_text(task, source.get_untracked())
+    }
+
+    pub fn transform_text(self, task: Task, text: String) {
         if self.busy.get_untracked().is_some() {
             self.message.set("请先结束当前任务".into());
             return;
         }
-        let text = source.get_untracked();
         if text.trim().is_empty() {
             self.message.set("请先输入文本".into());
             return;
@@ -2210,6 +2217,7 @@ mod tests {
                         start: 0,
                         end: 400,
                         text: "简化".into(),
+                        speaker: None,
                     },
                     vec![],
                 ));
@@ -2317,7 +2325,8 @@ mod tests {
                 Cue {
                     start: 2000,
                     end: 2400,
-                    text: "新字幕".into()
+                    text: "新字幕".into(),
+                    speaker: None,
                 }
             );
             doc.revert(false);
@@ -2336,6 +2345,7 @@ mod tests {
                 start: 10,
                 end: 900,
                 text: "原文".into(),
+                speaker: None,
             }]);
             doc.edit.set(Some(CueEdit {
                 insert: false,
@@ -2367,6 +2377,7 @@ mod tests {
                     start: 100,
                     end: 400,
                     text: text.into(),
+                    speaker: None,
                 }]
             };
             doc.replace_track(track("识别"));
@@ -2403,7 +2414,7 @@ mod tests {
         let _guard=runtime.enter();
         let(owner,())=nsh_core::element::create_root(||{
             let doc=Document::new();
-            let cue=Cue{start:0,end:800,text:"嗯".into()};
+            let cue=Cue{start:0,end:800,text:"嗯".into(),speaker:None};
             doc.replace_track(vec![cue.clone()]);
             doc.recording.update(|r|r.words=vec![vec![cue.clone()]]);
             doc.revise(vec![]);
@@ -2454,6 +2465,7 @@ mod tests {
                 start: 1000,
                 end: 2000,
                 text: "原句".into(),
+                speaker: None,
             }]);
             doc.text.set("手改稿".into());
             doc.recording.update(|r| {

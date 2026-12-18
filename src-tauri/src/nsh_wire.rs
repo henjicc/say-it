@@ -177,6 +177,12 @@ pub(crate) struct Request {
     pub bailian: Bailian,
     #[serde(default)]
     pub bailian_vocab_ids: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    pub language_hints: Option<Vec<String>>,
+    #[serde(default)]
+    pub diarization_enabled: bool,
+    #[serde(default)]
+    pub speaker_count: Option<u32>,
 }
 #[derive(Serialize, Deserialize)]
 pub(crate) enum Reply {
@@ -197,4 +203,6 @@ pub(crate) struct Segment {
     pub end: u64,
     pub text: String,
     pub words: Vec<(u64, u64, String)>,
+    #[serde(default)]
+    pub speaker_id: Option<String>,
 }

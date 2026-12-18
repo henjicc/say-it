@@ -410,6 +410,9 @@ impl Process {
             weighted_terms: job.settings.asr_hotwords_weighted(),
             bailian: Default::default(),
             bailian_vocab_ids: job.settings.bailian_vocab_ids.clone(),
+            language_hints: None,
+            diarization_enabled: false,
+            speaker_count: None,
         })?;
         if !matches!(
             worker.next(
@@ -456,6 +459,12 @@ impl Session {
             context: p.render_context_preview(),
             bailian: p.bailian.clone(),
             bailian_vocab_ids: p.bailian_vocab_ids.clone(),
+            language_hints: (job.page == Page::Transcript)
+                .then(|| p.transcription_language_hints.clone()),
+            diarization_enabled: job.page == Page::Transcript && p.diarization_enabled,
+            speaker_count: (job.page == Page::Transcript && p.diarization_enabled)
+                .then_some(p.speaker_count)
+                .flatten(),
         };
         let cancel = job.cancel.clone();
         if cancel.load(Ordering::Acquire) {
@@ -554,6 +563,7 @@ fn consume(out: &mut Output, start: &mut u64, elapsed: u64, reply: Reply) -> Res
                         start: *start,
                         end,
                         text,
+                        speaker: None,
                     },
                     vec![],
                 ));
@@ -570,7 +580,12 @@ fn consume(out: &mut Output, start: &mut u64, elapsed: u64, reply: Reply) -> Res
                     .words
                     .into_iter()
                     .filter(|(a, b, v)| a < b && !v.is_empty())
-                    .map(|(start, end, text)| Cue { start, end, text })
+                    .map(|(start, end, text)| Cue {
+                        start,
+                        end,
+                        text,
+                        speaker: None,
+                    })
                     .collect::<Vec<_>>();
                 let begin = if s.end > s.start {
                     s.start
@@ -587,6 +602,7 @@ fn consume(out: &mut Output, start: &mut u64, elapsed: u64, reply: Reply) -> Res
                         start: begin,
                         end,
                         text: s.text,
+                        speaker: s.speaker_id,
                     },
                     words,
                 ));
@@ -755,6 +771,9 @@ impl<'a> Translator<'a> {
                 context: String::new(),
                 bailian: Default::default(),
                 bailian_vocab_ids: Default::default(),
+                language_hints: None,
+                diarization_enabled: false,
+                speaker_count: None,
             })?;
             if !matches!(
                 worker.next(cancel, Instant::now() + Duration::from_secs(15))?,
@@ -951,10 +970,12 @@ mod tests {
                 end: 0,
                 text: "示例".into(),
                 words: vec![(150, 600, "示例".into())],
+                speaker_id: Some("2".into()),
             }]),
         )
         .unwrap();
         assert_eq!(out.finals[0].0.start, 150);
+        assert_eq!(out.finals[0].0.speaker.as_deref(), Some("2"));
         assert_eq!(out.finals[0].1[0].end, 600);
     }
 }

@@ -583,19 +583,32 @@ fn Preview() -> impl IntoElement {
             }
         }
         Some("provider") => s.modal.set(Some((Page::Models, 0))),
-        Some("dialogue" | "export" | "summary") => {
+        Some(op @ ("dialogue" | "export" | "summary" | "speakers" | "renamespeaker")) => {
             s.media(Page::Transcript).set(Some("测试会议.wav".into()));
-            s.transcript.replace_track(application::parse_subtitles("1\n00:00:01,000 --> 00:00:04,000\n今天讨论新版本的测试计划。\n\n2\n00:00:05,000 --> 00:00:09,000\n先检查窗口缩放，再核对录音导出。\n\n3\n00:00:10,000 --> 00:00:14,500\n明天下午三点汇总反馈。").expect("转写样本"));
+            let mut cues = application::parse_subtitles("1\n00:00:01,000 --> 00:00:04,000\n今天讨论新版本的测试计划。\n\n2\n00:00:05,000 --> 00:00:09,000\n先检查窗口缩放，再核对录音导出。\n\n3\n00:00:10,000 --> 00:00:14,500\n明天下午三点汇总反馈。").expect("转写样本");
+            if matches!(op, "speakers" | "renamespeaker") {
+                cues[0].speaker = Some("1".into());
+                cues[1].speaker = Some("2".into());
+                cues[2].speaker = Some("1".into());
+            }
+            s.transcript.replace_track(cues);
             s.transcript.recording.update(|r| {
                 r.duration = 15000;
                 r.stars.insert(5000);
                 r.peaks = (0..150).map(|i| ((i * 37 % 83) as f32) / 100.).collect();
-                if std::env::args().nth(11).as_deref() == Some("summary") {
+                if matches!(op, "speakers" | "renamespeaker") {
+                    r.speaker_names.insert("1".into(), "张总".into());
+                }
+                if op == "summary" {
                     r.summary =
                         "会议摘要\n\n检查窗口缩放和录音导出。\n\n待办事项\n\n明天下午三点汇总反馈。"
                             .into()
                 }
             });
+            if op == "renamespeaker" {
+                s.renaming_speaker.set(Some("2".into()));
+                s.modal.set(Some(crate::transcript::RENAME_SPEAKER));
+            }
         }
         Some("script" | "aligned") => {
             s.script.set("第一段测试字幕\n第二段测试字幕".into());

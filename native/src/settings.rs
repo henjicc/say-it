@@ -37,6 +37,7 @@ fn decode(value: &str) -> serde_json::Result<Preferences> {
         prefs.caption_languages.normalize();
         prefs.upgrade_subtitle_filter(has_subtitle_filter);
         prefs.upgrade_hotwords(has_hotwords);
+        prefs.normalize_transcription();
         prefs.snippets = crate::snippets::normalize_snippets(std::mem::take(&mut prefs.snippets));
         crate::rules::upgrade(&mut prefs);
         Ok(prefs)
@@ -46,6 +47,7 @@ fn decode(value: &str) -> serde_json::Result<Preferences> {
         let mut prefs: Preferences = serde_json::from_value(raw)?;
         prefs.upgrade_subtitle_filter(has_subtitle_filter);
         prefs.upgrade_hotwords(has_hotwords);
+        prefs.normalize_transcription();
         prefs.snippets = crate::snippets::normalize_snippets(std::mem::take(&mut prefs.snippets));
         Ok(prefs)
     }
@@ -177,6 +179,28 @@ fn hotwords_migrate_legacy_vocabulary_and_render_context_preview() {
     let mut long_ctx = Preferences::default();
     long_ctx.context = "中".repeat(500);
     assert_eq!(long_ctx.render_context_preview().chars().count(), 400);
+}
+
+#[cfg(test)]
+#[test]
+fn transcription_diarization_settings_sanitize_and_roundtrip() {
+    let p = decode(
+        r#"{"diarization_enabled":true,"speaker_count":150,"transcription_language_hints":["zh","fr","zh","ja"]}"#,
+    )
+    .unwrap();
+    assert!(p.diarization_enabled);
+    assert_eq!(p.speaker_count, None);
+    assert_eq!(p.transcription_language_hints, vec!["zh", "ja"]);
+
+    let valid = decode(
+        r#"{"diarization_enabled":true,"speaker_count":4,"transcription_language_hints":["en"]}"#,
+    )
+    .unwrap();
+    assert_eq!(valid.speaker_count, Some(4));
+    let saved = decode(&serde_json::to_string(&valid).unwrap()).unwrap();
+    assert_eq!(saved.diarization_enabled, true);
+    assert_eq!(saved.speaker_count, Some(4));
+    assert_eq!(saved.transcription_language_hints, vec!["en"]);
 }
 
 pub fn preferences(persist: bool, message: Signal<String>) -> (Signal<Preferences>, bool) {

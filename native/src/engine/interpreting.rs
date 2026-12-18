@@ -525,7 +525,12 @@ impl Record {
                 let text = turn
                     .text(if options.translated { 2 } else { 0 })
                     .replace(['\r', '\n'], "\u{2028}");
-                (!text.is_empty()).then_some(Cue { start, end, text })
+                (!text.is_empty()).then_some(Cue {
+                    start,
+                    end,
+                    text,
+                    speaker: None,
+                })
             })
             .collect::<Vec<_>>();
         let plain = cues

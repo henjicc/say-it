@@ -125,6 +125,9 @@ pub struct Preferences {
     #[serde(default)]
     pub subtitle_filter: local_rules_schema::SubtitleFilterConfig,
     pub summary_style: usize,
+    pub transcription_language_hints: Vec<String>,
+    pub diarization_enabled: bool,
+    pub speaker_count: Option<u32>,
     pub history: bool,
     pub save_history: bool,
     #[cfg(any(windows, target_os = "macos"))]
@@ -654,6 +657,13 @@ impl Preferences {
         self.bailian_vocab_ids
             .retain(|k, v| !k.trim().is_empty() && !v.trim().is_empty());
     }
+    pub fn normalize_transcription(&mut self) {
+        let mut seen = std::collections::HashSet::new();
+        self.transcription_language_hints.retain(|code| {
+            matches!(code.as_str(), "zh" | "en" | "ja") && seen.insert(code.clone())
+        });
+        self.speaker_count = self.speaker_count.filter(|n| (2..=100).contains(n));
+    }
     pub fn hotword_terms(&self) -> Vec<String> {
         if !self.hotwords.is_empty() {
             return self
@@ -849,6 +859,55 @@ pub struct Cue {
     pub start: u64,
     pub end: u64,
     pub text: String,
+    pub speaker: Option<String>,
+}
+
+pub fn speaker_keys(cues: &[Cue]) -> Vec<String> {
+    let mut keys = Vec::new();
+    for cue in cues {
+        if let Some(key) = cue.speaker.as_deref().map(str::trim).filter(|v| !v.is_empty())
+            && !keys.iter().any(|existing| existing == key)
+        {
+            keys.push(key.to_owned());
+        }
+    }
+    keys
+}
+
+pub fn speaker_label(
+    key: &str,
+    names: &std::collections::BTreeMap<String, String>,
+) -> String {
+    names
+        .get(key)
+        .map(|v| v.trim())
+        .filter(|v| !v.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("说话人 {key}"))
+}
+
+pub fn transcript_plain_with_speakers(
+    cues: &[Cue],
+    edited: &str,
+    names: &std::collections::BTreeMap<String, String>,
+) -> String {
+    if speaker_keys(cues).is_empty() {
+        return edited.to_owned();
+    }
+    let Ok(track) = edited_track(cues, edited) else {
+        return edited.to_owned();
+    };
+    track
+        .iter()
+        .map(|cue| {
+            let body = cue.text.replace('\u{2028}', "\n");
+            match cue.speaker.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+                Some(key) => format!("{}：{body}", speaker_label(key, names)),
+                None => body,
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n")
 }
 
 // 与转写页的 KNOWN_TERM_CASING 对齐，热词可以覆盖默认拼写。
@@ -1080,7 +1139,12 @@ pub fn parse_subtitles(input: &str) -> Result<Vec<Cue>, String> {
         }
         // 编辑器用换行分隔条目，条目内换行保留为 Unicode 行分隔符。
         let text = lines.collect::<Vec<_>>().join("\u{2028}");
-        (!text.is_empty() && !text.contains("-->")).then_some(Cue { start, end, text })
+        (!text.is_empty() && !text.contains("-->")).then_some(Cue {
+            start,
+            end,
+            text,
+            speaker: None,
+        })
     }
     let mut cues = Vec::new();
     for (i, block) in normalized.split("\n\n").map(str::trim).enumerate() {
@@ -1135,6 +1199,7 @@ pub fn edited_track(track: &[Cue], edited: &str) -> Result<Vec<Cue>, String> {
             start: cue.start,
             end: cue.end,
             text: line.into(),
+            speaker: cue.speaker.clone(),
         })
         .collect())
 }
@@ -1250,10 +1315,12 @@ pub fn change_cue(
     {
         return Err("请检查起止时间及相邻字幕是否重叠".into());
     }
+    let speaker = track[i].speaker.clone();
     track[i] = Cue {
         start: a,
         end: b,
         text: text.replace('\n', "\u{2028}"),
+        speaker: speaker.clone(),
     };
     match change {
         Change::Save => {}
@@ -1280,6 +1347,7 @@ pub fn change_cue(
                     start: mid,
                     end: b,
                     text: rest.replace('\n', "\u{2028}"),
+                    speaker,
                 },
             );
         }
@@ -1319,6 +1387,8 @@ pub fn transcript_text(
     edited: &str,
     markdown: bool,
     timestamps: bool,
+    include_speakers: bool,
+    speaker_names: &std::collections::BTreeMap<String, String>,
 ) -> Result<String, String> {
     if edited.trim().is_empty() {
         return Err("请先转写音频".into());
@@ -1328,20 +1398,32 @@ pub fn transcript_text(
     } else {
         String::new()
     };
-    if timestamps {
-        let track =
-            edited_track(cues, edited).map_err(|_| "请保留每个识别片段一行，或取消包含时间戳")?;
+    let has_speakers = include_speakers && !speaker_keys(cues).is_empty();
+    if timestamps || has_speakers {
+        let track = edited_track(cues, edited).map_err(|_| match (timestamps, has_speakers) {
+            (true, true) => "请保留每个识别片段一行，或取消包含时间戳与说话人",
+            (true, false) => "请保留每个识别片段一行，或取消包含时间戳",
+            _ => "请保留每个识别片段一行，或取消包含说话人",
+        })?;
         for (i, cue) in track.iter().enumerate() {
             if i > 0 {
                 out.push_str("\n\n")
             }
-            let at = short_clock(cue.start);
-            if markdown {
-                out.push_str(&format!("**[{at}]** "))
-            } else {
-                out.push_str(&format!("[{at}]："))
+            let speaker = has_speakers
+                .then(|| cue.speaker.as_deref().map(str::trim).filter(|v| !v.is_empty()))
+                .flatten()
+                .map(|key| speaker_label(key, speaker_names));
+            let at = timestamps.then(|| short_clock(cue.start));
+            let body = cue.text.replace('\u{2028}', "\n");
+            match (markdown, speaker, at) {
+                (true, Some(sp), Some(at)) => out.push_str(&format!("**{sp}** `{at}`\n{body}")),
+                (true, Some(sp), None) => out.push_str(&format!("**{sp}**\n{body}")),
+                (true, None, Some(at)) => out.push_str(&format!("**[{at}]** {body}")),
+                (false, Some(sp), Some(at)) => out.push_str(&format!("{sp} [{at}]：{body}")),
+                (false, Some(sp), None) => out.push_str(&format!("{sp}：{body}")),
+                (false, None, Some(at)) => out.push_str(&format!("[{at}]：{body}")),
+                (_, None, None) => out.push_str(&body),
             }
-            out.push_str(&cue.text.replace('\u{2028}', "\n"))
         }
     } else {
         out.push_str(
@@ -1390,6 +1472,7 @@ pub fn align(
             start: v.begin_ms,
             end: v.end_ms,
             text: v.text,
+            speaker: None,
         })
         .collect();
     let mut corrected = Vec::new();
@@ -1405,6 +1488,7 @@ pub fn align(
                     text,
                     start: begin_ms,
                     end: end_ms,
+                    speaker: None,
                 });
             }
             text_align::OptimizedSegment::Asr {
@@ -1552,6 +1636,7 @@ mod tests {
             start: 0,
             end: 4000,
             text: text.into(),
+            speaker: None,
         };
         let words = text
             .chars()
@@ -1561,6 +1646,7 @@ mod tests {
                 start: i as u64 * 200,
                 end: i as u64 * 200 + 150,
                 text: c.to_string(),
+                speaker: None,
             })
             .collect();
         let lines = subtitle_lines::layout(cue, words, p.line_width());
@@ -1605,6 +1691,7 @@ mod tests {
             start: 0,
             end: 2000,
             text: "甲乙".into(),
+            speaker: Some("1".into()),
         }];
         let result = change_cue(
             cues,
@@ -1654,7 +1741,8 @@ mod tests {
             Cue {
                 start: 1200,
                 end: 3200,
-                text: "hello world".into()
+                text: "hello world".into(),
+                speaker: None,
             }
         );
     }
@@ -1662,19 +1750,67 @@ mod tests {
     #[test]
     fn transcript_export_uses_the_edited_dialogue_and_optional_clock() {
         let track = parse_subtitles("01:02:03.400 --> 01:02:05.000\n初稿").unwrap();
+        let empty = std::collections::BTreeMap::new();
         assert_eq!(
-            transcript_text("会议", &track, "校对", true, true).unwrap(),
+            transcript_text("会议", &track, "校对", true, true, true, &empty).unwrap(),
             "# 会议\n\n**[1:02:03]** 校对\n"
         );
         assert_eq!(
-            transcript_text("会议", &track, "校对", false, true).unwrap(),
+            transcript_text("会议", &track, "校对", false, true, true, &empty).unwrap(),
             "[1:02:03]：校对\n"
         );
-        assert!(transcript_text("会议", &track, "校\n对", false, true).is_err());
+        assert!(transcript_text("会议", &track, "校\n对", false, true, true, &empty).is_err());
         assert_eq!(
-            transcript_text("会议", &track, "校\n对", false, false).unwrap(),
+            transcript_text("会议", &track, "校\n对", false, false, false, &empty).unwrap(),
             "校\n\n对\n"
         );
+    }
+
+    #[test]
+    fn speaker_labels_and_export_preserve_renames_and_normalize_params() {
+        let track = vec![
+            Cue {
+                start: 1000,
+                end: 3000,
+                text: "大家好".into(),
+                speaker: Some("1".into()),
+            },
+            Cue {
+                start: 4000,
+                end: 6000,
+                text: "请看方案".into(),
+                speaker: Some("2".into()),
+            },
+        ];
+        assert_eq!(speaker_keys(&track), vec!["1", "2"]);
+        let mut names = std::collections::BTreeMap::new();
+        names.insert("1".into(), "张总".into());
+        assert_eq!(speaker_label("1", &names), "张总");
+        assert_eq!(speaker_label("2", &names), "说话人 2");
+        let plain = transcript_plain_with_speakers(&track, "大家好\n请看方案", &names);
+        assert_eq!(plain, "张总：大家好\n\n说话人 2：请看方案");
+        let md = transcript_text("例会", &track, "大家好\n请看方案", true, true, true, &names)
+            .unwrap();
+        assert_eq!(
+            md,
+            "# 例会\n\n**张总** `00:01`\n大家好\n\n**说话人 2** `00:04`\n请看方案\n"
+        );
+        let txt = transcript_text("例会", &track, "大家好\n请看方案", false, false, true, &names)
+            .unwrap();
+        assert_eq!(txt, "张总：大家好\n\n说话人 2：请看方案\n");
+
+        let mut p = Preferences {
+            transcription_language_hints: vec!["zh".into(), "bad".into(), "zh".into(), "en".into()],
+            diarization_enabled: true,
+            speaker_count: Some(1),
+            ..Default::default()
+        };
+        p.normalize_transcription();
+        assert_eq!(p.transcription_language_hints, vec!["zh", "en"]);
+        assert_eq!(p.speaker_count, None);
+        p.speaker_count = Some(8);
+        p.normalize_transcription();
+        assert_eq!(p.speaker_count, Some(8));
     }
     #[test]
     fn resizing_preserves_preference_without_chatter() {
@@ -1730,11 +1866,13 @@ mod tests {
                 start: 1000,
                 end: 1200,
                 text: "示例".into(),
+                speaker: None,
             },
             Cue {
                 start: 2600,
                 end: 3000,
                 text: "字幕".into(),
+                speaker: None,
             },
         ]];
         let [exact, corrected] = align(&track, &timing, "示例字幕", "示例\n字幕", 22).unwrap();
@@ -1755,6 +1893,7 @@ mod tests {
                 start: 0,
                 end: 4000,
                 text: spoken.into(),
+                speaker: None,
             }];
             let [exact, corrected] = align(&track, &[], spoken, script, 22).unwrap();
             assert_eq!(
@@ -1812,6 +1951,7 @@ mod tests {
             start: 0,
             end: 2000,
             text: "字幕 Rust 测试".into(),
+            speaker: None,
         }];
         let parts = change_cue(
             original,
@@ -1841,6 +1981,7 @@ mod tests {
             start: 3723999,
             end: 3725000,
             text: "示例".into(),
+            speaker: None,
         }];
         assert_eq!(
             export_text(&track, "改稿", Export::Lrc).unwrap(),
@@ -1853,6 +1994,7 @@ mod tests {
             start: 3723004,
             end: 3723999,
             text: "示例".into(),
+            speaker: None,
         }];
         assert!(
             export_text(&cues, "改稿", Export::Srt)
@@ -1867,6 +2009,7 @@ mod tests {
             start,
             end,
             text: text.into(),
+            speaker: None,
         };
         let track = [cue(100, 900, "例句")];
         let words = [vec![cue(100, 260, "例"), cue(500, 900, "句")]];
@@ -1892,6 +2035,7 @@ mod tests {
             text: "甲乙丙丁戊己庚辛壬癸甲测试词乙丙丁戊己庚辛壬癸甲".into(),
             start: 0,
             end: 4000,
+            speaker: None,
         };
         let lines = subtitle_lines::format(
             cue.clone(),

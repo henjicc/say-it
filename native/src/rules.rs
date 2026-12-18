@@ -519,11 +519,11 @@ mod tests {
     fn caption_presets_do_not_change_user_switches_or_retime_remaining_lines(){
         let mut p=Preferences {rules:true,substitutions:"示列 → 示例".into(),..Default::default()};
         upgrade(&mut p);
-        let mut track=vec![Cue{start:100,end:500,text:"嗯".into()},Cue{start:700,end:1100,text:"呃，我我想说示列".into()}];
+        let mut track=vec![Cue{start:100,end:500,text:"嗯".into(),speaker:None},Cue{start:700,end:1100,text:"呃，我我想说示列".into(),speaker:Some("1".into())}];
         for preset in &CATALOG.presets{
             adjust(&mut track,&p,Adjustment::Preset(preset)).unwrap();
         }
-        assert_eq!(track,vec![Cue{start:700,end:1100,text:"我想说示例".into()}]);
+        assert_eq!(track,vec![Cue{start:700,end:1100,text:"我想说示例".into(),speaker:Some("1".into())}]);
         assert_eq!(p.process("嗯示列").unwrap(),"嗯示例");
         assert_eq!(p.rule_table.iter().filter(|r|r.enabled).count(),1);
     }

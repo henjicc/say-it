@@ -133,6 +133,7 @@ fn wrap(words: &[AlignWord], limit: f64, mut emit: impl FnMut(Cue, &[AlignWord])
                 text: full[starts[i]..starts[j]].trim().into(),
                 start: words[i].begin_time,
                 end: words[j - 1].end_time,
+                speaker: None,
             },
             &words[i..j],
         );
@@ -178,6 +179,7 @@ pub(crate) fn layout(cue: Cue, timing: Vec<Cue>, limit: i32) -> Vec<(Cue, Vec<Cu
         if line.end <= line.start {
             line.end = line.start + text_align::MIN_LINE_DURATION_MS
         }
+        line.speaker = cue.speaker.clone();
         end = line.end;
         let tokens = if !matched {
             Vec::new()
@@ -188,6 +190,7 @@ pub(crate) fn layout(cue: Cue, timing: Vec<Cue>, limit: i32) -> Vec<(Cue, Vec<Cu
                     start: item.begin_time,
                     end: item.end_time,
                     text: item.text.clone(),
+                    speaker: None,
                 })
                 .collect()
         };

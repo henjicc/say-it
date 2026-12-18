@@ -1078,6 +1078,15 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
                     }))
             })
             .child(dropdown(s, Picker::Asr(Recognition::File)))
+            .when(page == Page::Transcript && !pro, |v| {
+                v.child(
+                    pref(s, "区分说话人", |p| &mut p.diarization_enabled).tooltip(line(
+                        "自动识别并区分不同发言人，方便会议与电话录音按对话阅读与批量改名。",
+                        12.,
+                        t.fg,
+                    )),
+                )
+            })
             .when(page == Page::Captions, |v| {
                 v.when(pro, |v| v.child(dropdown(s, Picker::Usage(Task::Optimize))))
                     .when(!pro, |v| v.child(crate::script::load_row(s)))
@@ -1240,13 +1249,139 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
                         ),
                 ))
         }
-        (Page::Transcript, 2) => body
-            .child(dropdown(s, Picker::Asr(Recognition::File)))
-            .child(dropdown(s, Picker::Asr(Recognition::Recording)))
-            .child(dropdown(s, Picker::Microphone))
-            .child(group("AI 纪要"))
-            .child(dropdown(s, Picker::Usage(Task::Summary)))
-            .child(summary_style(s)),
+        (Page::Transcript, 2) => {
+            let lang_check = move |code: &'static str, label: &'static str| {
+                let checked = move || {
+                    s.prefs.with(|p| {
+                        if code.is_empty() {
+                            p.transcription_language_hints.is_empty()
+                        } else {
+                            p.transcription_language_hints
+                                .iter()
+                                .any(|item| item == code)
+                        }
+                    })
+                };
+                let flip = move || {
+                    s.prefs.update(|p| {
+                        if code.is_empty() {
+                            p.transcription_language_hints.clear();
+                        } else if let Some(pos) = p
+                            .transcription_language_hints
+                            .iter()
+                            .position(|item| item == code)
+                        {
+                            p.transcription_language_hints.remove(pos);
+                        } else {
+                            p.transcription_language_hints.push(code.to_owned());
+                        }
+                    })
+                };
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(4.))
+                    .child(checkbox(label, checked, flip).ml(px(-9.)))
+                    .child(
+                        view()
+                            .cursor_pointer()
+                            .on_press(flip)
+                            .child(line(label, 13., t.fg)),
+                    )
+            };
+            let saved_count = computed(move || s.prefs.with(|p| p.speaker_count));
+            let speaker_draft = signal(
+                saved_count
+                    .get_untracked()
+                    .map(|n| n.to_string())
+                    .unwrap_or_default(),
+            );
+            effect(move || {
+                let saved = saved_count
+                    .get()
+                    .map(|n| n.to_string())
+                    .unwrap_or_default();
+                if speaker_draft.get_untracked() != saved {
+                    speaker_draft.set(saved);
+                }
+            });
+            let commit_speakers = move || {
+                let raw = speaker_draft.get_untracked();
+                let trimmed = raw.trim();
+                let next = if trimmed.is_empty() {
+                    None
+                } else if let Some(parsed) = trimmed.parse::<u32>().ok().filter(|n| *n > 0) {
+                    Some(parsed.clamp(2, 100))
+                } else {
+                    // 非法非数字输入回退至原已保存值，避免静默清空有效人数。
+                    s.prefs.with_untracked(|p| p.speaker_count)
+                };
+                let display = next.map(|n| n.to_string()).unwrap_or_default();
+                speaker_draft.set(display);
+                if s.prefs.with_untracked(|p| p.speaker_count != next) {
+                    s.prefs.update(|p| p.speaker_count = next);
+                }
+            };
+            let diarization_off = move || s.prefs.with(|p| !p.diarization_enabled);
+            body.child(dropdown(s, Picker::Asr(Recognition::File)))
+                .child(
+                    row(
+                        "语种提示",
+                        view()
+                            .flex_row()
+                            .flex_wrap()
+                            .justify_end()
+                            .items_center()
+                            .gap(px(14.))
+                            .child(lang_check("", "自动"))
+                            .child(lang_check("zh", "中文"))
+                            .child(lang_check("en", "英文"))
+                            .child(lang_check("ja", "日语")),
+                    )
+                    .tooltip(line(
+                        "指定录音中的主要语言可提升识别准确度；多语混说或不确定时保持「自动」即可。",
+                        12.,
+                        t.fg,
+                    )),
+                )
+                .child(group("说话人"))
+                .child(
+                    pref(s, "说话人分离", |p| &mut p.diarization_enabled).tooltip(line(
+                        "自动区分不同发言人并在转写结果中按说话人分段标注，适合会议与访谈录音。",
+                        12.,
+                        t.fg,
+                    )),
+                )
+                .child(
+                    row(
+                        "说话人数",
+                        editor(
+                            "说话人数",
+                            "自动",
+                            32.,
+                            move || speaker_draft.get(),
+                            move |v| speaker_draft.set(v.to_owned()),
+                        )
+                        .w(px(128.))
+                        .max_length(4u32)
+                        .text_size(px(13.))
+                        .disabled(diarization_off)
+                        .on_blur(commit_speakers)
+                        .on_submit(move |_: &str| commit_speakers()),
+                    )
+                    .opacity(move || if diarization_off() { 0.45_f32 } else { 1. })
+                    .tooltip(line(
+                        "留空自动判断；开启说话人分离后可填 2 到 100。",
+                        12.,
+                        t.fg,
+                    )),
+                )
+                .child(group("会议与纪要"))
+                .child(dropdown(s, Picker::Asr(Recognition::Recording)))
+                .child(dropdown(s, Picker::Microphone))
+                .child(dropdown(s, Picker::Usage(Task::Summary)))
+                .child(summary_style(s))
+        }
         (Page::Transcript, _) => body
             .when(!pro, |v| {
                 v.child(group("实时会议录音").pt(px(2.)))
@@ -1258,6 +1393,13 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
                         )),
                     )
                     .child(dropdown(s, Picker::Asr(Recognition::Recording)))
+                    .child(
+                        pref(s, "录后区分说话人", |p| &mut p.diarization_enabled).tooltip(line(
+                            "停止录制后自动以文件模式转写并区分发言人。",
+                            12.,
+                            t.fg,
+                        )),
+                    )
             })
             .when(pro, |v| {
                 v.child(
@@ -1290,6 +1432,22 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
                     )
                     .tooltip(line(MEETING_HINT, 12., t.fg)),
                 )
+                .child(row(
+                    "区分说话人",
+                    action("区分说话人", move || s.tab.set(2))
+                        .h(px(26.))
+                        .child(dynamic(move || {
+                            line(
+                                if s.prefs.with(|p| p.diarization_enabled) {
+                                    "已开启"
+                                } else {
+                                    "未开启"
+                                },
+                                12.,
+                                t.muted,
+                            )
+                        })),
+                ))
             })
             .child(row(
                 if pro {

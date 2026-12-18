@@ -1,5 +1,5 @@
 use super::*;
-use Page::{Dictation, Models, Settings};
+use Page::{Dictation, Models, Settings, Transcript};
 use nsh_core::overlay::{Align, Placement};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -111,6 +111,30 @@ const ITEMS: &[Hit] = &[
         "智能处理",
         "处理时机",
         "润色模型 智能润色 每次语音输入 达到指定长度 最少文本长度 门槛 polish timing",
+    ),
+    hit(
+        Transcript,
+        2,
+        "语种提示",
+        "识别",
+        "语种提示",
+        "录音 转写 会议 中文 英文 日语 自动 language hints transcription",
+    ),
+    hit(
+        Transcript,
+        2,
+        "说话人分离",
+        "说话人",
+        "说话人分离",
+        "多说话人 区分说话人 说话人数 会议 访谈 diarization speaker count",
+    ),
+    hit(
+        Transcript,
+        2,
+        "说话人数",
+        "说话人",
+        "说话人数",
+        "说话人分离 预期说话人数 会议 人数 diarization speaker count",
     ),
     hit(
         Models,

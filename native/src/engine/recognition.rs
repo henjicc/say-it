@@ -135,6 +135,7 @@ impl Output {
                     start: *start,
                     end,
                     text,
+                    speaker: None,
                 };
                 *start = end;
                 (cue, Vec::new())
@@ -407,13 +408,19 @@ impl Sentence {
                 self.recognizer
                     .decode(segment.samples(), self.live, false, start, end)?;
             if !text.is_empty() && end > start {
-                let mut cue = Cue { start, end, text };
+                let mut cue = Cue {
+                    start,
+                    end,
+                    text,
+                    speaker: None,
+                };
                 let words = timing
                     .into_iter()
                     .map(|w| Cue {
                         start: w.begin_ms,
                         end: w.end_ms,
                         text: w.text,
+                        speaker: None,
                     })
                     .collect::<Vec<_>>();
                 if let (Some(first), Some(last)) = (words.first(), words.last()) {

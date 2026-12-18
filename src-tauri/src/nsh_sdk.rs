@@ -504,8 +504,18 @@ fn dispatch() -> Result<(), String> {
         audio,
         weighted_terms,
         context,
+        interpret,
+        language_hints: req_language_hints,
+        diarization_enabled,
+        speaker_count,
         ..
     } = request;
+    let (file_language_hints, speaker_count) = resolve_file_params(
+        req_language_hints,
+        language_hints,
+        diarization_enabled,
+        speaker_count,
+    );
     let hotwords = weighted_terms
         .into_iter()
         .map(|(text, weight)| HotwordEntry {
@@ -535,7 +545,7 @@ fn dispatch() -> Result<(), String> {
             Vec::new()
         },
     };
-    if let Some(options) = request.interpret {
+    if let Some(options) = interpret {
         let rx = providers::plugin_runtime::spawn_js_worker("nsh-interpret", move || {
             stream(profile, keys, route, spec, model, custom, Some(options))
         })?;
@@ -570,7 +580,9 @@ fn dispatch() -> Result<(), String> {
             path.to_str().ok_or("音频路径无效")?,
             &TranscriptionParams {
                 model,
-                language_hints,
+                language_hints: file_language_hints,
+                diarization_enabled: Some(diarization_enabled),
+                speaker_count,
                 ..Default::default()
             },
             None,
@@ -584,6 +596,7 @@ fn dispatch() -> Result<(), String> {
                     end: result.duration_ms.unwrap_or_default(),
                     text: track.text,
                     words: vec![],
+                    speaker_id: None,
                 });
             } else {
                 segments.extend(track.sentences.into_iter().map(|s| {
@@ -602,6 +615,7 @@ fn dispatch() -> Result<(), String> {
                                 )
                             })
                             .collect(),
+                        speaker_id: speaker_id_to_string(s.speaker_id),
                     }
                 }));
             }
@@ -855,6 +869,37 @@ fn stream(
         }
     }
 }
+fn resolve_file_params(
+    req_language_hints: Option<Vec<String>>,
+    bailian_language_hints: Vec<String>,
+    diarization_enabled: bool,
+    speaker_count: Option<u32>,
+) -> (Vec<String>, Option<u32>) {
+    let hints = match req_language_hints {
+        Some(list) => list
+            .into_iter()
+            .filter(|v| matches!(v.as_str(), "zh" | "en" | "ja"))
+            .collect(),
+        None => bailian_language_hints,
+    };
+    let count = diarization_enabled
+        .then_some(speaker_count)
+        .flatten()
+        .filter(|n| (2..=100).contains(n));
+    (hints, count)
+}
+
+fn speaker_id_to_string(value: Option<serde_json::Value>) -> Option<String> {
+    match value {
+        Some(serde_json::Value::String(v)) => {
+            let trimmed = v.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        }
+        Some(serde_json::Value::Number(n)) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -898,6 +943,9 @@ mod tests {
             context: String::new(),
             bailian: Default::default(),
             bailian_vocab_ids: Default::default(),
+            language_hints: None,
+            diarization_enabled: false,
+            speaker_count: None,
         };
         assert!(profile_for(&r).is_ok());
         r.audio = Some("example.wav".into());
@@ -905,5 +953,26 @@ mod tests {
         r.audio = None;
         r.provider = "siliconflow".into();
         assert!(profile_for(&r).is_err());
+    }
+
+    #[test]
+    fn file_params_keep_explicit_auto_hints_and_sanitize_speakers() {
+        // 显式「自动」（Some([])）不回退百炼配置；未指定（None）才沿用百炼配置。
+        assert_eq!(
+            resolve_file_params(Some(vec![]), vec!["zh".into()], false, Some(4)),
+            (Vec::<String>::new(), None)
+        );
+        assert_eq!(
+            resolve_file_params(None, vec!["zh".into()], true, Some(4)),
+            (vec!["zh".into()], Some(4))
+        );
+        assert_eq!(
+            resolve_file_params(Some(vec!["en".into(), "bad".into()]), vec![], true, Some(1)),
+            (vec!["en".into()], None)
+        );
+        assert_eq!(speaker_id_to_string(Some(serde_json::json!(2))), Some("2".into()));
+        assert_eq!(speaker_id_to_string(Some(serde_json::json!("  A "))), Some("A".into()));
+        assert_eq!(speaker_id_to_string(Some(serde_json::json!("   "))), None);
+        assert_eq!(speaker_id_to_string(Some(serde_json::Value::Null)), None);
     }
 }

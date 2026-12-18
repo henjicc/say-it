@@ -6,6 +6,92 @@ use nsh_core::{
 };
 use std::time::Duration;
 
+pub const RENAME_SPEAKER: (Page, usize) = (Page::Transcript, 5);
+const SPEAKER_COLORS: [u32; 6] = [0x2563eb, 0x059669, 0xd97706, 0x7c3aed, 0xe11d48, 0x0891b2];
+
+fn speaker_color(key: &str, all_keys: &[String]) -> u32 {
+    let idx = all_keys.iter().position(|k| k == key).unwrap_or(0);
+    SPEAKER_COLORS[idx % SPEAKER_COLORS.len()]
+}
+
+fn cue_speaker(cue: &application::Cue) -> Option<&str> {
+    cue.speaker
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+}
+
+pub fn rename_speaker_dialog(s: Studio) -> View {
+    let t = theme();
+    let draft = signal(String::new());
+    let input_ref = element_ref();
+    let pending_focus = stored(!s.preview);
+    effect(move || {
+        if let Some(key) = s.renaming_speaker.get() {
+            let label = s
+                .transcript
+                .recording
+                .with_untracked(|r| application::speaker_label(&key, &r.speaker_names));
+            draft.set(label);
+            if !s.preview {
+                pending_focus.replace(true);
+            }
+        }
+    });
+    let close = move || {
+        s.renaming_speaker.set(None);
+        s.modal.set(None);
+    };
+    let commit = move || {
+        if let Some(target) = s.renaming_speaker.get_untracked() {
+            let trimmed = draft.get_untracked().trim().to_owned();
+            s.transcript.recording.update(|r| {
+                if trimmed.is_empty() || trimmed == format!("说话人 {target}") {
+                    r.speaker_names.remove(&target);
+                } else {
+                    r.speaker_names.insert(target, trimmed);
+                }
+            });
+        }
+        close();
+    };
+    view()
+        .gap(px(12.))
+        .child(line(
+            "修改后将同步更新本篇转写中该发言人的全部段落，并在导出与生成 AI 纪要时生效。",
+            12.,
+            t.subtle,
+        ))
+        .child(
+            editor(
+                "重命名说话人",
+                "输入姓名或角色",
+                32.,
+                move || draft.get(),
+                move |v| draft.set(v.to_owned()),
+            )
+            .element_ref(&input_ref)
+            .on_layout(move |_: &Bounds<Points>| {
+                if pending_focus.replace(false) && s.modal.get_untracked() == Some(RENAME_SPEAKER) {
+                    input_ref.focus();
+                }
+            })
+            .max_length(40u32)
+            .text_size(px(13.))
+            .on_submit(move |_: &str| commit()),
+        )
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .justify_end()
+                .gap(px(8.))
+                .pt(px(4.))
+                .child(secondary("取消", close))
+                .child(button("确定", true, commit)),
+        )
+}
+
 enum Command {
     Toggle,
     Seek(u64, bool),
@@ -393,16 +479,19 @@ fn export_menu(s: Studio, summary: Signal<bool>, editing: Signal<bool>) -> View 
     let doc = s.transcript;
     let opened = signal(s.preview && std::env::args().nth(11).as_deref() == Some("export"));
     let timestamp = signal(true);
+    let include_speaker = signal(true);
     let close = move || opened.set(false);
     let export = move |md: bool| {
         close();
-        let title = doc.recording.with_untracked(|r| {
-            r.file
+        let (title, speaker_names) = doc.recording.with_untracked(|r| {
+            let title = r
+                .file
                 .as_ref()
                 .and_then(|p| p.file_stem())
                 .and_then(|v| v.to_str())
                 .unwrap_or("录音转写")
-                .to_owned()
+                .to_owned();
+            (title, r.speaker_names.clone())
         });
         let (filename, data) = if summary.get_untracked() {
             (
@@ -416,6 +505,8 @@ fn export_menu(s: Studio, summary: Signal<bool>, editing: Signal<bool>) -> View 
                 &doc.text.get_untracked(),
                 md,
                 timestamp.get_untracked(),
+                include_speaker.get_untracked(),
+                &speaker_names,
             ) {
                 Ok(data) => (title, data),
                 Err(e) => {
@@ -443,6 +534,7 @@ fn export_menu(s: Studio, summary: Signal<bool>, editing: Signal<bool>) -> View 
             if !opened.get() || outgoing() {
                 return view().into_element();
             }
+            let has_speakers = !application::speaker_keys(&doc.track()).is_empty();
             let item = move |name: &'static str, extension: &'static str, md| {
                 action(name, move || export(md))
                     .px(px(8.))
@@ -473,6 +565,20 @@ fn export_menu(s: Studio, summary: Signal<bool>, editing: Signal<bool>) -> View 
                                     move || glyph(CHECK, t.accent, 14.),
                                 )),
                         )
+                        .when(has_speakers, |v| {
+                            v.child(
+                                action("包含说话人", move || {
+                                    include_speaker.update(|v| *v = !*v)
+                                })
+                                .px(px(8.))
+                                .justify_between()
+                                .child(line("包含说话人", 12., t.fg))
+                                .child(when(
+                                    move || include_speaker.get(),
+                                    move || glyph(CHECK, t.accent, 14.),
+                                )),
+                            )
+                        })
                 })
                 .when(editing.get(), |v| {
                     v.child(button("SRT", false, move || {
@@ -521,17 +627,21 @@ fn summary_panel(s: Studio) -> View {
                 .child(panels::summary_style(s))
                 .child(
                     button("生成 AI 纪要", true, move || {
+                        let speaker_names =
+                            doc.recording.with_untracked(|r| r.speaker_names.clone());
+                        let formatted = application::transcript_plain_with_speakers(
+                            &doc.track(),
+                            &doc.text.get_untracked(),
+                            &speaker_names,
+                        );
                         if s.prefs
                             .with_untracked(|p| p.uses_service(engine::Task::Summary))
                         {
-                            s.transform(engine::Task::Summary, doc.text)
+                            s.transform_text(engine::Task::Summary, formatted)
                         } else {
                             s.start(
                                 Page::Transcript,
-                                engine::Source::Text(
-                                    engine::Task::Summary,
-                                    doc.text.get_untracked(),
-                                ),
+                                engine::Source::Text(engine::Task::Summary, formatted),
                             )
                         }
                     })
@@ -562,53 +672,232 @@ fn dialogue_rows(s: Studio, query: Signal<String>, player: Option<Transport>) ->
     let t = theme();
     let only = signal(false);
     let stars = computed(move || doc.recording.with(|r| r.stars.clone()));
+    let names = computed(move || doc.recording.with(|r| r.speaker_names.clone()));
     let rows = computed(move || {
         application::edited_track(&doc.track(), &doc.text.get()).unwrap_or_default()
     });
+    let speakers = computed(move || application::speaker_keys(&rows.get()));
     let visible = computed(move || {
         let filter = query.get().trim().to_lowercase();
+        let name_map = names.get();
         let mut cues = rows.get();
         cues.retain(|cue| {
-            (!only.get() || stars.with(|set| set.contains(&cue.start)))
-                && cue.text.to_lowercase().contains(&filter)
+            let star_ok = !only.get() || stars.with(|set| set.contains(&cue.start));
+            if !star_ok {
+                return false;
+            }
+            if filter.is_empty() {
+                return true;
+            }
+            cue.text.to_lowercase().contains(&filter)
+                || cue_speaker(cue).is_some_and(|k| {
+                    application::speaker_label(k, &name_map)
+                        .to_lowercase()
+                        .contains(&filter)
+                })
         });
         cues
     });
-    view().px(px(24.)).py(px(16.)).gap(px(10.))
-    .child(dynamic(move||{
-        let count=stars.with(|set|set.len());
-        view().items_start().when(count>0,|v|v.child(button(&format!("只看重点 ({count})"),false,move||only.update(|v|*v=!*v)).when(only.get(),|v|v.bg(rgb(t.soft)))))
-    }))
-    .child(dynamic(move||{
-        let cues=visible.get();
-        view().gap(px(10.)).when(cues.is_empty(),|v|v.child(line("没有匹配的发言段落",12.,t.muted).text_center().mt(px(48.))))
-        .children(cues.into_iter().map(move|cue|{
-            let at=cue.start;
-            let playing=move||player.is_some_and(|p|p.playing.get() && p.position.get()>=at && p.position.get()<cue.end);
-            let play=move||if let Some(p)=player{p.play_from(at)};
-            let hovered=signal(false);
-            let starred=move||stars.with(|set|set.contains(&at));
-            view().rounded(px(8.)).border_1().px(px(16.)).py(px(12.)).gap(px(6.)).transition_colors().duration(duration(150.))
-            .bg(move||if playing(){rgb(t.soft)}else{rgb(t.bg)})
-            .border_color(move||if playing(){rgb(t.soft_border)}else{rgb(t.bg)})
-            .hover(move|v|v.bg(rgb(t.hover)))
-            .on_mouse_enter(move|_:&MouseEvent|hovered.set(true)).on_mouse_leave(move|_:&MouseEvent|hovered.set(false))
-            .child(view().flex_row().items_center().justify_between()
-                .child(action("点击从此句回放原声",play).bg(rgb(t.well)).h(px(21.)).px(px(6.)).disabled(player.is_none()).child(line(short_clock(at),11.,t.subtle)))
-                .child(dynamic(move||{
-                    let marked=starred();
-                    action(if marked{"取消重点"}else{"标记重点"},move||{
-                        doc.recording.update(|r|{
-                            if !r.stars.remove(&at){r.stars.insert(at);}
-                            if r.stars.is_empty(){only.set(false)}
+    let open_rename = move |key: String| {
+        s.renaming_speaker.set(Some(key));
+        s.modal.set(Some(RENAME_SPEAKER));
+    };
+    view()
+        .px(px(24.))
+        .py(px(16.))
+        .gap(px(10.))
+        .child(dynamic(move || {
+            let count = stars.with(|set| set.len());
+            let all_speakers = speakers.get();
+            let name_map = names.get();
+            if all_speakers.is_empty() && count == 0 {
+                return view();
+            }
+            let speaker_pills = view()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(6.))
+                .when(!all_speakers.is_empty(), |v| {
+                    v.child(line("说话人（点击改名）：", 12., t.subtle))
+                })
+                .children(all_speakers.iter().cloned().map({
+                    let all_keys = all_speakers.clone();
+                    let name_map = name_map.clone();
+                    move |key| {
+                        let color = speaker_color(&key, &all_keys);
+                        let label = application::speaker_label(&key, &name_map);
+                        let rename_key = key.clone();
+                        action(&label, move || open_rename(rename_key.clone()))
+                            .h(px(24.))
+                            .px(px(8.))
+                            .gap(px(6.))
+                            .max_w(px(180.))
+                            .rounded(px(4.))
+                            .border_1()
+                            .border_color(rgb(t.line))
+                            .bg(rgb(t.surface))
+                            .child(
+                                view()
+                                    .flex_none()
+                                    .w(px(7.))
+                                    .h(px(7.))
+                                    .rounded_full()
+                                    .bg(rgb(color)),
+                            )
+                            .child(
+                                line(label, 11.5, t.fg)
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .min_w(px(0.))
+                                    .truncate(),
+                            )
+                    }
+                }));
+            view()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(8.))
+                .child(speaker_pills)
+                .when(count > 0, |v| {
+                    v.child(
+                        button(&format!("只看重点 ({count})"), false, move || {
+                            only.update(|v| *v = !*v)
                         })
-                    }).w(px(24.)).h(px(24.)).px(px(0.)).opacity(move||if marked||hovered.get(){1f32}else{0f32})
-                    .focus_visible(|v|v.opacity(1.))
-                    .child(glyph("M12 2l3.1 6.4 6.9 1-5 4.9 1.2 6.9L12 18l-6.2 3.2L7 14.3 2 9.4l6.9-1z",if marked{0xd97706}else{t.subtle},14.))
-                })))
-            .child(view().when(player.is_some(),|v|v.cursor_pointer().on_press(play)).child(line(cue.text,13.5,t.fg).line_height(nsh_core::LineHeight::Multiple(1.7))))
+                        .when(only.get(), |v| v.bg(rgb(t.soft))),
+                    )
+                })
         }))
-    }))
+        .child(dynamic(move || {
+            let cues = visible.get();
+            let all_speakers = speakers.get();
+            let name_map = names.get();
+            view()
+                .gap(px(10.))
+                .when(cues.is_empty(), |v| {
+                    v.child(line("没有匹配的发言段落", 12., t.muted).text_center().mt(px(48.)))
+                })
+                .children(cues.into_iter().map(move |cue| {
+                    let at = cue.start;
+                    let playing = move || {
+                        player.is_some_and(|p| {
+                            p.playing.get() && p.position.get() >= at && p.position.get() < cue.end
+                        })
+                    };
+                    let play = move || {
+                        if let Some(p) = player {
+                            p.play_from(at)
+                        }
+                    };
+                    let hovered = signal(false);
+                    let starred = move || stars.with(|set| set.contains(&at));
+                    let speaker_badge = cue_speaker(&cue).map(|key| {
+                        let color = speaker_color(key, &all_speakers);
+                        let label = application::speaker_label(key, &name_map);
+                        let rename_key = key.to_owned();
+                        action(&label, move || open_rename(rename_key.clone()))
+                            .h(px(22.))
+                            .px(px(4.))
+                            .gap(px(5.))
+                            .max_w(px(220.))
+                            .min_w(px(0.))
+                            .child(
+                                view()
+                                    .flex_none()
+                                    .w(px(7.))
+                                    .h(px(7.))
+                                    .rounded_full()
+                                    .bg(rgb(color)),
+                            )
+                            .child(
+                                line(label, 12., t.fg)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .min_w(px(0.))
+                                    .truncate(),
+                            )
+                    });
+                    view()
+                        .rounded(px(8.))
+                        .border_1()
+                        .px(px(16.))
+                        .py(px(12.))
+                        .gap(px(6.))
+                        .transition_colors()
+                        .duration(duration(150.))
+                        .bg(move || if playing() { rgb(t.soft) } else { rgb(t.bg) })
+                        .border_color(move || {
+                            if playing() {
+                                rgb(t.soft_border)
+                            } else {
+                                rgb(t.bg)
+                            }
+                        })
+                        .hover(move |v| v.bg(rgb(t.hover)))
+                        .on_mouse_enter(move |_: &MouseEvent| hovered.set(true))
+                        .on_mouse_leave(move |_: &MouseEvent| hovered.set(false))
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    view()
+                                        .flex_row()
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .items_center()
+                                        .gap(px(8.))
+                                        .when_some(speaker_badge, |v, badge| v.child(badge))
+                                        .child(
+                                            action("点击从此句回放原声", play)
+                                                .flex_none()
+                                                .bg(rgb(t.well))
+                                                .h(px(21.))
+                                                .px(px(6.))
+                                                .disabled(player.is_none())
+                                                .child(line(short_clock(at), 11., t.subtle)),
+                                        ),
+                                )
+                                .child(dynamic(move || {
+                                    let marked = starred();
+                                    action(
+                                        if marked { "取消重点" } else { "标记重点" },
+                                        move || {
+                                            doc.recording.update(|r| {
+                                                if !r.stars.remove(&at) {
+                                                    r.stars.insert(at);
+                                                }
+                                                if r.stars.is_empty() {
+                                                    only.set(false)
+                                                }
+                                            })
+                                        },
+                                    )
+                                    .w(px(24.))
+                                    .h(px(24.))
+                                    .px(px(0.))
+                                    .opacity(move || {
+                                        if marked || hovered.get() { 1f32 } else { 0f32 }
+                                    })
+                                    .focus_visible(|v| v.opacity(1.))
+                                    .child(glyph(
+                                        "M12 2l3.1 6.4 6.9 1-5 4.9 1.2 6.9L12 18l-6.2 3.2L7 14.3 2 9.4l6.9-1z",
+                                        if marked { 0xd97706 } else { t.subtle },
+                                        14.,
+                                    ))
+                                })),
+                        )
+                        .child(
+                            view()
+                                .when(player.is_some(), |v| v.cursor_pointer().on_press(play))
+                                .child(
+                                    line(cue.text, 13.5, t.fg)
+                                        .line_height(nsh_core::LineHeight::Multiple(1.7)),
+                                ),
+                        )
+                }))
+        }))
 }
 
 pub fn dialogue(s: Studio, inline: bool) -> View {
@@ -660,13 +949,13 @@ pub fn dialogue(s: Studio, inline: bool) -> View {
                 .gap(px(4.))
                 .child(when(normal, move || {
                     editor(
-                        "搜索原话",
-                        "搜索原话",
+                        "搜索原话或说话人",
+                        "搜索原话或说话人",
                         28.,
                         move || query.get(),
                         move |v| query.set(v.into()),
                     )
-                    .w(px(130.))
+                    .w(px(156.))
                     .text_size(px(12.))
                 }))
                 .child(when(
@@ -702,7 +991,12 @@ pub fn dialogue(s: Studio, inline: bool) -> View {
                         if summary.get_untracked() {
                             doc.recording.with_untracked(|r| r.summary.clone())
                         } else {
-                            doc.text.get_untracked()
+                            let names = doc.recording.with_untracked(|r| r.speaker_names.clone());
+                            application::transcript_plain_with_speakers(
+                                &doc.track(),
+                                &doc.text.get_untracked(),
+                                &names,
+                            )
                         }
                     },
                     s.message,
