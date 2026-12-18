@@ -75,7 +75,7 @@ fn penalty(left: &AlignWord, right: &AlignWord) -> f64 {
 }
 
 // 与字幕编辑器共用的可见宽度、停顿和行长均衡代价。拉丁词内部不切分。
-pub(super) fn split(words: &[AlignWord], limit: f64, out: &mut Vec<Cue>) {
+fn wrap(words: &[AlignWord], limit: f64, mut emit: impl FnMut(Cue, &[AlignWord])) {
     let mut full = String::new();
     let mut starts = Vec::new();
     let mut widths = vec![0.];
@@ -128,12 +128,110 @@ pub(super) fn split(words: &[AlignWord], limit: f64, out: &mut Vec<Cue>) {
     let mut i = 0;
     while i < count {
         let j = next[i];
-        out.push(Cue {
-            text: full[starts[i]..starts[j]].trim().into(),
-            start: words[i].begin_time,
-            end: words[j - 1].end_time,
-        });
+        emit(
+            Cue {
+                text: full[starts[i]..starts[j]].trim().into(),
+                start: words[i].begin_time,
+                end: words[j - 1].end_time,
+            },
+            &words[i..j],
+        );
         i = j;
+    }
+}
+
+pub(super) fn split(words: &[AlignWord], limit: f64, out: &mut Vec<Cue>) {
+    wrap(words, limit, |cue, _| out.push(cue))
+}
+
+// 用句子正文保留标点和间距。只有识别词与正文逐项对应时才回填真实时间。
+pub(crate) fn layout(cue: Cue, timing: Vec<Cue>, limit: i32) -> Vec<(Cue, Vec<Cue>)> {
+    if width(&cue.text) <= limit as f64 {
+        return vec![(cue, timing)];
+    }
+    let mut parts = words(&cue);
+    let times = timing.iter().flat_map(words).collect::<Vec<_>>();
+    let canon = |s: &str| {
+        s.chars()
+            .filter(|c| c.is_alphanumeric())
+            .collect::<String>()
+            .to_lowercase()
+    };
+    if parts.is_empty() {
+        return vec![(cue, vec![])];
+    }
+    let matched = parts.len() == times.len()
+        && parts
+            .iter()
+            .zip(&times)
+            .all(|(a, b)| canon(&a.text) == canon(&b.text));
+    if matched {
+        for (part, time) in parts.iter_mut().zip(times) {
+            part.begin_time = time.begin_time;
+            part.end_time = time.end_time;
+        }
+    }
+    let mut lines = vec![];
+    let mut end = cue.start;
+    wrap(&parts, limit as f64, |mut line, items| {
+        line.start = line.start.max(end);
+        if line.end <= line.start {
+            line.end = line.start + text_align::MIN_LINE_DURATION_MS
+        }
+        end = line.end;
+        let tokens = if !matched {
+            Vec::new()
+        } else {
+            items
+                .iter()
+                .map(|item| Cue {
+                    start: item.begin_time,
+                    end: item.end_time,
+                    text: item.text.clone(),
+                })
+                .collect()
+        };
+        lines.push((line, tokens));
+    });
+    lines
+}
+
+// 先在整句上完成替换与屏蔽，避免跨断行位置的规则漏匹配。
+pub(crate) fn format(
+    mut cue: Cue,
+    mut timing: Vec<Cue>,
+    rules: &[super::LocalRule],
+    fmt: Option<&super::Typography>,
+    limit: i32,
+) -> Result<Vec<(Cue, Vec<Cue>)>, String> {
+    let mut text = super::caption_text(&cue.text, rules, false)?;
+    if let Some(fmt) = fmt {
+        let formatted = fmt.format(&text);
+        if formatted != text {
+            text = super::caption_text(&formatted, rules, false)?;
+        }
+    }
+    if cue.text != text {
+        if !cue
+            .text
+            .chars()
+            .filter(|c| c.is_alphanumeric())
+            .eq(text.chars().filter(|c| c.is_alphanumeric()))
+        {
+            timing.clear()
+        }
+        cue.text = text;
+    }
+    if let Some(fmt) = fmt {
+        let mut lines = layout(cue, timing, limit);
+        if lines.len() > 1 {
+            for (line, _) in &mut lines {
+                line.text = fmt.trim(&line.text).to_owned()
+            }
+        }
+        Ok(lines)
+    } else {
+        Ok(vec![(cue, timing)])
     }
 }
 

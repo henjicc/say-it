@@ -532,71 +532,54 @@ impl Job {
         let format = (self.page == Page::Captions
             && matches!(self.source, Source::File(..))
             && !self.settings.disable_caption_format)
-            .then(|| crate::application::Typography::new(&self.settings.vocabulary));
-        let render = |text: String, partial: bool| {
-            let text =
-                if self.settings.media_rules && !partial && matches!(self.source, Source::File(..))
-                {
-                    let value = self.settings.apply_rules(&text)?;
+            .then(|| self.settings.typography());
+        let mut receive = |out: recognition::Output| -> Result<(), String> {
+            for (mut cue, mut words) in out.finals {
+                if self.settings.media_rules && matches!(self.source, Source::File(..)) {
+                    let value = self.settings.apply_rules(&cue.text)?;
                     if value.trim().is_empty() || value.contains(['\n', '\r']) {
                         return Err("本地规则处理后出现空行或多行，请调整规则以保留时间轴".into());
                     }
-                    value
-                } else {
-                    text
-                };
-            let filter_text = |text: String| {
-                if self.page == Page::Captions && !filter.is_empty() {
-                    crate::application::caption_text(&text, &filter, partial)
-                } else {
-                    Ok(text)
-                }
-            };
-            let text = filter_text(text)?;
-            match &format {
-                Some(fmt) if !partial => {
-                    let formatted = fmt.format(&text);
-                    if formatted != text {
-                        filter_text(formatted)
-                    } else {
-                        Ok(text)
-                    }
-                }
-                _ => Ok(text),
-            }
-        };
-        let mut receive = |out: recognition::Output| -> Result<(), String> {
-            for (mut cue, mut words) in out.finals {
-                let start = cue.start;
-                let text = render(cue.text.clone(), false)?;
-                if text != cue.text && !words.is_empty() {
-                    // 排版的空格和标点可以沿用原时间，替换和屏蔽的文字不能参与文稿匹配。
-                    let content = |s: &str| {
-                        s.chars()
-                            .filter(|c| c.is_alphanumeric())
-                            .collect::<String>()
-                    };
-                    if content(&text) != content(&cue.text) {
+                    if value != cue.text {
                         words.clear();
+                        cue.text = value;
                     }
                 }
-                cue.text.clone_from(&text);
-                self.send(Event::Sentence(cue, words))?;
-                if let Some((tx, cancel)) = &translate
-                    && let Err(e) = tx.try_send((start, text.clone()))
-                {
-                    if matches!(e, tokio::sync::mpsc::error::TrySendError::Full(_)) {
-                        cancel.store(true, Ordering::Release);
-                        self.send(Event::TranslationError(
-                            "翻译速度跟不上语音，已暂停翻译，原文字幕继续运行".into(),
-                        ))?;
+                let rendered = if self.page == Page::Captions {
+                    crate::application::subtitle_lines::format(
+                        cue,
+                        words,
+                        &filter,
+                        format.as_ref(),
+                        self.settings.line_width(),
+                    )?
+                } else {
+                    vec![(cue, words)]
+                };
+                for (cue, words) in rendered {
+                    let start = cue.start;
+                    let text = cue.text.clone();
+                    self.send(Event::Sentence(cue, words))?;
+                    if let Some((tx, cancel)) = &translate
+                        && let Err(e) = tx.try_send((start, text.clone()))
+                    {
+                        if matches!(e, tokio::sync::mpsc::error::TrySendError::Full(_)) {
+                            cancel.store(true, Ordering::Release);
+                            self.send(Event::TranslationError(
+                                "翻译速度跟不上语音，已暂停翻译，原文字幕继续运行".into(),
+                            ))?;
+                        }
+                        translate = None;
                     }
-                    translate = None;
+                    lines.push(text);
                 }
-                lines.push(text);
             }
             if let Some(s) = out.partial {
-                self.send(Event::Partial(render(s, true)?))?;
+                self.send(Event::Partial(if self.page == Page::Captions {
+                    crate::application::caption_text(&s, &filter, true)?
+                } else {
+                    s
+                }))?;
             }
             Ok(())
         };

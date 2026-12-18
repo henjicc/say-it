@@ -54,6 +54,7 @@ pub struct Preferences {
     pub split_width: Option<u32>,
     pub shortcuts: Shortcuts,
     pub assistant_keys: [String; 3],
+    pub caption_key: String,
     pub theme: usize,
     #[serde(alias = "accent", deserialize_with = "read_colors")]
     pub colors: Colors,
@@ -61,6 +62,8 @@ pub struct Preferences {
     pub media_rules: bool,
     pub disable_punctuation: bool,
     pub disable_caption_format: bool,
+    pub caption_width: Option<i32>,
+    pub keep_caption_punctuation: bool,
     pub rules: bool,
     pub substitutions: String,
     pub vocabulary: String,
@@ -606,7 +609,19 @@ pub struct Cue {
 }
 
 // 与转写页的 KNOWN_TERM_CASING 对齐，热词可以覆盖默认拼写。
+impl Preferences {
+    pub fn line_width(&self) -> i32 {
+        self.caption_width.unwrap_or(22).clamp(12, 32)
+    }
+    pub fn typography(&self) -> Typography {
+        let mut fmt = Typography::new(&self.vocabulary);
+        fmt.keep_punctuation = self.keep_caption_punctuation;
+        fmt
+    }
+}
+
 pub struct Typography {
+    keep_punctuation: bool,
     words: std::collections::HashMap<String, String>,
     phrases: Vec<String>,
 }
@@ -705,7 +720,20 @@ impl Typography {
             .map(|(_, name)| name.clone())
             .collect();
         phrases.sort_by_key(|s| std::cmp::Reverse(s.len()));
-        Self { words, phrases }
+        Self {
+            words,
+            phrases,
+            keep_punctuation: false,
+        }
+    }
+    pub(super) fn trim<'a>(&self, text: &'a str) -> &'a str {
+        if self.keep_punctuation {
+            return text;
+        }
+        let trimmed = text
+            .trim_end_matches(['，', ',', '。', '．', '、', '；', ';'])
+            .trim_end();
+        if trimmed.is_empty() { text } else { trimmed }
     }
     pub fn format(&self, text: &str) -> String {
         let cjk = |c| matches!(c,'\u{3400}'..='\u{9fff}'|'\u{f900}'..='\u{faff}');
@@ -723,12 +751,7 @@ impl Typography {
             spaced.push(c);
             prev = c;
         }
-        let mut rest = spaced
-            .trim_end_matches(['，', ',', '。', '．', '、', '；', ';'])
-            .trim_end();
-        if rest.is_empty() {
-            return spaced;
-        }
+        let mut rest = self.trim(&spaced);
         let mut result = String::new();
         let mut boundary = true;
         while let Some(c) = rest.chars().next() {
@@ -831,7 +854,7 @@ pub fn parse_subtitles(input: &str) -> Result<Vec<Cue>, String> {
 }
 
 #[path = "subtitle_lines.rs"]
-mod subtitle_lines;
+pub(crate) mod subtitle_lines;
 #[path = "../../src-tauri/src/text_align/mod.rs"]
 mod text_align;
 
@@ -1000,6 +1023,7 @@ pub fn align(
     timing: &[Vec<Cue>],
     text: &str,
     script: &str,
+    max_width: i32,
 ) -> Result<[Vec<Cue>; 2], String> {
     let edited = edited_track(track, text)?;
     let words = edited
@@ -1049,7 +1073,11 @@ pub fn align(
                 word_begin,
                 word_end,
             } => {
-                subtitle_lines::split(&words[word_begin..=word_end], 22., &mut corrected);
+                subtitle_lines::split(
+                    &words[word_begin..=word_end],
+                    max_width as f64,
+                    &mut corrected,
+                );
             }
         }
     }
@@ -1150,6 +1178,39 @@ mod tests {
         );
     }
     #[test]
+    fn caption_width_respects_word_times_and_punctuation_setting() {
+        let mut p: Preferences = serde_json::from_str("{}").unwrap();
+        assert_eq!(p.line_width(), 22);
+        p.caption_width = Some(12);
+        p.keep_caption_punctuation = true;
+        let text = "这是一段测试字幕，另一段字幕也在这里。";
+        let cue = Cue {
+            start: 0,
+            end: 4000,
+            text: text.into(),
+        };
+        let words = text
+            .chars()
+            .filter(|c| c.is_alphanumeric())
+            .enumerate()
+            .map(|(i, c)| Cue {
+                start: i as u64 * 200,
+                end: i as u64 * 200 + 150,
+                text: c.to_string(),
+            })
+            .collect();
+        let lines = subtitle_lines::layout(cue, words, p.line_width());
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[1].0.start, 1600);
+        assert_eq!(
+            lines
+                .iter()
+                .map(|(c, _)| p.typography().format(&c.text))
+                .collect::<String>(),
+            text
+        );
+    }
+    #[test]
     fn caption_font_names_survive_reordering_the_system_list() {
         let old: CaptionStyle = serde_json::from_str(r#"{"font":1}"#).unwrap();
         assert_eq!(old.font, COMMON_FONTS[1]);
@@ -1241,13 +1302,13 @@ mod tests {
     #[test]
     fn alignment_uses_corrected_subtitles_and_preserves_script_lines() {
         let track = parse_subtitles("1\n00:00:01,000 --> 00:00:03,000\n示例字幕").unwrap();
-        let [result, _] = align(&track, &[], "示例文稿", "示例\n文稿").unwrap();
+        let [result, _] = align(&track, &[], "示例文稿", "示例\n文稿", 22).unwrap();
         assert_eq!(
             result.iter().map(|c| c.text.as_str()).collect::<Vec<_>>(),
             ["示例", "文稿"]
         );
         assert!(result[0].start < result[0].end && result[0].end <= result[1].start);
-        assert!(align(&track, &[], "示例\n文稿", "示例文稿").is_err());
+        assert!(align(&track, &[], "示例\n文稿", "示例文稿", 22).is_err());
         let timing = vec![vec![
             Cue {
                 start: 1000,
@@ -1260,11 +1321,11 @@ mod tests {
                 text: "字幕".into(),
             },
         ]];
-        let [exact, corrected] = align(&track, &timing, "示例字幕", "示例\n字幕").unwrap();
+        let [exact, corrected] = align(&track, &timing, "示例字幕", "示例\n字幕", 22).unwrap();
         assert_eq!(exact[1].start, 2600);
         assert_eq!(corrected[1].start, 2600);
         assert_eq!(
-            align(&track, &timing, "示例文稿", "示例\n文稿").unwrap()[0],
+            align(&track, &timing, "示例文稿", "示例\n文稿", 22).unwrap()[0],
             result
         );
     }
@@ -1279,7 +1340,7 @@ mod tests {
                 end: 4000,
                 text: spoken.into(),
             }];
-            let [exact, corrected] = align(&track, &[], spoken, script).unwrap();
+            let [exact, corrected] = align(&track, &[], spoken, script, 22).unwrap();
             assert_eq!(
                 corrected
                     .iter()
@@ -1318,6 +1379,36 @@ mod tests {
                 .contains("01:02:03,004 --> 01:02:03,999\r\n改稿")
         );
         assert!(export_text(&cues, "甲\n乙", Export::Srt).is_err());
+    }
+    #[test]
+    fn masking_precedes_line_breaks_and_drops_unfiltered_word_times() {
+        let p = Preferences {
+            filter_captions: true,
+            filtered_words: "测试词".into(),
+            ..Default::default()
+        };
+        let cue = Cue {
+            text: "甲乙丙丁戊己庚辛壬癸甲测试词乙丙丁戊己庚辛壬癸甲".into(),
+            start: 0,
+            end: 4000,
+        };
+        let lines = subtitle_lines::format(
+            cue.clone(),
+            vec![cue],
+            &p.subtitle_rules(),
+            Some(&p.typography()),
+            12,
+        )
+        .unwrap();
+        assert!(lines.len() > 1);
+        assert!(lines.iter().all(|(_, words)| words.is_empty()));
+        assert!(
+            lines
+                .iter()
+                .map(|(c, _)| c.text.as_str())
+                .collect::<String>()
+                .contains("***")
+        );
     }
     #[test]
     fn captions_mask_final_and_in_progress_text() {

@@ -342,6 +342,7 @@ fn Preview() -> impl IntoElement {
                     &[],
                     &s.script.get_untracked(),
                     &s.script.get_untracked(),
+                    s.prefs.with_untracked(|p| p.line_width()),
                 )
                 .expect("对齐预览");
                 s.captions.replace_track(exact);

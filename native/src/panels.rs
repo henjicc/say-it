@@ -903,6 +903,32 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
                                 .update(|p| p.disable_caption_format = !p.disable_caption_format)
                         },
                     ))
+                    .when(pro, |v| {
+                        v.child(when(
+                            move || s.prefs.with(|p| !p.disable_caption_format),
+                            move || {
+                                view()
+                                    .child(slider(
+                                        "单行字数",
+                                        (12, 32, 1),
+                                        22,
+                                        move || s.prefs.with(|p| p.line_width()),
+                                        move |n| s.prefs.update(|p| p.caption_width = Some(n)),
+                                        |n| format!("{n} 字"),
+                                    ))
+                                    .child(toggle(
+                                        "去除行尾标点",
+                                        move || s.prefs.with(|p| !p.keep_caption_punctuation),
+                                        move || {
+                                            s.prefs.update(|p| {
+                                                p.keep_caption_punctuation =
+                                                    !p.keep_caption_punctuation
+                                            })
+                                        },
+                                    ))
+                            },
+                        ))
+                    })
             })
             .child(row(
                 "本地规则",
@@ -922,7 +948,11 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
                 v.child(view().mt(px(30.)).child(dropzone(s, page, false)))
             }),
         (Page::Captions, 1) => body
-            .child(group("识别").pt(px(if pro { 22. } else { 0. })))
+            .when(pro, |v| {
+                v.child(group("触发").pt(px(12.)))
+                    .child(crate::shortcuts::caption_row(s))
+            })
+            .child(group("识别").pt(px(if pro { 30. } else { 0. })))
             .child(dropdown(s, Picker::CaptionSource))
             .child(dropdown(s, Picker::Asr(Recognition::Captions)))
             .when(!pro, |v| {
@@ -1396,6 +1426,8 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
             .child(group("语音输入"))
             .child(crate::shortcuts::rows(s))
             .child(crate::shortcuts::global(s))
+            .child(group("实时字幕"))
+            .child(crate::shortcuts::caption_row(s))
             .child(group("智能助手"))
             .children(
                 (0..3)

@@ -64,16 +64,24 @@ fn bindings(entries: &Shortcuts, platform: Os) -> Result<Vec<(Keystroke, Trigger
     Ok(groups)
 }
 
+const CAPTION_KEY: usize = Shortcuts::LIMIT + 3;
+
 fn validate_hotkeys(
     dictation: &Shortcuts,
     assistant: &[String; 3],
+    caption: &str,
     platform: Os,
 ) -> Result<(), String> {
     let mut used = bindings(dictation, platform)?
         .into_iter()
         .map(|v| v.0)
         .collect::<Vec<_>>();
-    for entry in assistant.iter().filter(|s| !s.is_empty()) {
+    for entry in assistant
+        .iter()
+        .map(String::as_str)
+        .chain([caption])
+        .filter(|s| !s.is_empty())
+    {
         let key = parse(entry, platform)?;
         if used.contains(&key) {
             return Err("这个组合键已分配给其他功能".into());
@@ -88,7 +96,7 @@ fn set_binding(s: Studio, i: usize, update: impl FnOnce(&mut Binding)) -> bool {
     update(&mut next.0[i]);
     match s
         .prefs
-        .with_untracked(|p| validate_hotkeys(&next, &p.assistant_keys, os()))
+        .with_untracked(|p| validate_hotkeys(&next, &p.assistant_keys, &p.caption_key, os()))
     {
         Ok(()) => {
             if next.0.iter().all(|v| v.key.is_empty()) {
@@ -143,14 +151,33 @@ pub fn prompt(s: Studio) -> String {
 pub fn bind(s: Studio, global: bool) {
     let keys = computed(move || s.prefs.with(|p| p.shortcuts.clone()));
     let assistants = computed(move || s.prefs.with(|p| p.assistant_keys.clone()));
+    let caption = computed(move || s.prefs.with(|p| p.caption_key.clone()));
     effect(move || {
         if s.recording_key.get().is_some() || s.modal.get().is_some() {
             return;
         }
         let entries = assistants.get();
-        if let Err(e) = validate_hotkeys(&keys.get(), &entries, os()) {
+        let subtitle = caption.get();
+        if let Err(e) = validate_hotkeys(&keys.get(), &entries, &subtitle, os()) {
             s.message.set(e);
             return;
+        }
+        if global && !s.preview && !subtitle.is_empty() {
+            let registered =
+                desk::register_global_shortcut(&subtitle, move || match s.busy.get_untracked() {
+                    Some((Page::Captions, Activity::Mic)) => s.stop(),
+                    None if s.modal.get_untracked().is_none()
+                        && s.recording_key.get_untracked().is_none() =>
+                    {
+                        s.start(Page::Captions, engine::Source::Live)
+                    }
+                    _ => {}
+                });
+            spawn(async move {
+                if !registered.await && caption.get_untracked() == subtitle {
+                    s.message.set("字幕快捷键已被占用，请换一个组合键".into())
+                }
+            });
         }
         for (i, key) in entries.iter().enumerate().filter(|(_, v)| !v.is_empty()) {
             #[cfg(windows)]
@@ -272,6 +299,13 @@ pub fn assistant_label(s: Studio, index: usize) -> Option<String> {
             .filter(|v| !v.is_empty())
             .map(|v| label(v))
     })
+}
+pub fn caption_row(s: Studio) -> View {
+    row("快捷键", recorder(s, CAPTION_KEY, false)).tooltip(line(
+        "按一下开始实时字幕，再按一下结束",
+        12.,
+        theme().fg,
+    ))
 }
 pub fn assistant_row(s: Studio, index: usize, title: &str) -> View {
     row(title, recorder(s, Shortcuts::LIMIT + index, false))
@@ -422,18 +456,29 @@ fn recorder(s: Studio, i: usize, guide: bool) -> View {
     });
     let save = move |key: String| {
         if i >= Shortcuts::LIMIT {
-            let mut keys = s.prefs.with_untracked(|p| p.assistant_keys.clone());
-            keys[i - Shortcuts::LIMIT] = key;
+            let (mut keys, mut caption) = s
+                .prefs
+                .with_untracked(|p| (p.assistant_keys.clone(), p.caption_key.clone()));
+            if i == CAPTION_KEY {
+                caption = key
+            } else {
+                keys[i - Shortcuts::LIMIT] = key
+            }
             match s
                 .prefs
-                .with_untracked(|p| validate_hotkeys(&p.shortcuts, &keys, os()))
+                .with_untracked(|p| validate_hotkeys(&p.shortcuts, &keys, &caption, os()))
             {
                 Err(e) => s.message.set(e),
                 Ok(()) => {
                     #[cfg(windows)]
-                    s.global_assistant
-                        .update(|a| a[i - Shortcuts::LIMIT] = false);
-                    s.prefs.update(|p| p.assistant_keys = keys);
+                    if i != CAPTION_KEY {
+                        s.global_assistant
+                            .update(|a| a[i - Shortcuts::LIMIT] = false)
+                    }
+                    s.prefs.update(|p| {
+                        p.assistant_keys = keys;
+                        p.caption_key = caption;
+                    });
                     s.message.set(String::new());
                     cancel()
                 }
@@ -545,6 +590,8 @@ fn recorder(s: Studio, i: usize, guide: bool) -> View {
                                 format!("{}（重录）", label(key))
                             }
                         })
+                    } else if i == CAPTION_KEY {
+                        s.prefs.with(|p| label(&p.caption_key))
                     } else if i >= Shortcuts::LIMIT {
                         assistant_label(s, i - Shortcuts::LIMIT)
                             .unwrap_or_else(|| "点击设置".into())
@@ -570,7 +617,9 @@ fn recorder(s: Studio, i: usize, guide: bool) -> View {
             move || {
                 !guide
                     && !active.get()
-                    && if i >= Shortcuts::LIMIT {
+                    && if i == CAPTION_KEY {
+                        s.prefs.with(|p| !p.caption_key.is_empty())
+                    } else if i >= Shortcuts::LIMIT {
                         assistant_label(s, i - Shortcuts::LIMIT).is_some()
                     } else {
                         s.prefs
@@ -709,7 +758,12 @@ mod tests {
         assert!(parse("d", Os::Windows).is_err());
         p.shortcuts.0[1].key = "ctrl+alt+k".into();
         assert!(bindings(&p.shortcuts, Os::Windows).is_ok());
+        assert!(
+            validate_hotkeys(&p.shortcuts, &p.assistant_keys, "mod+alt+k", Os::Windows).is_err()
+        );
         p.assistant_keys[1] = "mod+alt+k".into();
-        assert!(validate_hotkeys(&p.shortcuts, &p.assistant_keys, Os::Windows).is_err());
+        assert!(
+            validate_hotkeys(&p.shortcuts, &p.assistant_keys, &p.caption_key, Os::Windows).is_err()
+        );
     }
 }

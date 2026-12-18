@@ -1361,12 +1361,14 @@ impl Studio {
         self.busy.set(Some((Page::Captions, Activity::Processing)));
         spawn(async move {
             let source = before.clone();
+            let width = self.prefs.with_untracked(|p| p.line_width());
             let result = nsh_core::element::blocking(move || {
                 crate::application::align(
                     &source.track,
                     &source.recording.words,
                     &source.text,
                     &script,
+                    width,
                 )
             })
             .await
@@ -1412,7 +1414,7 @@ impl Studio {
             return;
         }
         let prefs = self.prefs.get_untracked();
-        let fmt = typography.then(|| crate::application::Typography::new(&prefs.vocabulary));
+        let fmt = typography.then(|| prefs.typography());
         let doc = self.captions;
         let result = crate::application::edited_track(&doc.track(), &doc.text.get_untracked())
             .and_then(|mut cues| {
