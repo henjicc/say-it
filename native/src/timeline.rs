@@ -6,7 +6,26 @@ use nsh_core::overlay::{Align, Placement};
 
 const SPLIT: &str =
     "M9 5a3 3 0 1 1-6 0 3 3 0 1 1 6 0M9 19a3 3 0 1 1-6 0 3 3 0 1 1 6 0M8 7l13 14M8 17L21 3";
-const ROW: f32 = 48.;
+fn precise_clock(ms: u64) -> String {
+    format!("{}.{:03}", short_clock(ms), ms % 1000)
+}
+fn parse_clock(value: &str) -> Option<u64> {
+    let clean = value.trim().replace(',', ".");
+    let mut seconds = 0.;
+    for (i, part) in clean.split(':').enumerate() {
+        let part = part.trim();
+        if i > 2
+            || !part.starts_with(|c: char| c.is_ascii_digit())
+            || !part.ends_with(|c: char| c.is_ascii_digit())
+            || !part.chars().all(|c| c.is_ascii_digit() || c == '.')
+        {
+            return None;
+        }
+        seconds = 60. * seconds + part.parse::<f64>().ok()?;
+    }
+    let ms = (seconds * 1000.).round();
+    (ms < 360_000_000.).then_some(ms as u64)
+}
 const SCALE: f32 = 60.;
 const ZOOM: [f32; 6] = [0.5, 0.75, 1., 1.5, 2., 3.];
 
@@ -65,20 +84,35 @@ struct Timeline {
     doc: Document,
     player: Option<Transport>,
     position: Signal<u64>,
+    full: bool,
+    row: Signal<f32>,
     zoom: Signal<usize>,
+    amplitude: Signal<usize>,
     selected: Signal<Option<usize>>,
     list: ElementRef,
     ruler: ElementRef,
 }
 
 impl Timeline {
+    fn row_height(self) -> f32 {
+        self.row.get()
+    }
+
     fn select(self, i: usize, ms: u64, seek: bool) {
+        let inserted_before = self
+            .doc
+            .edit
+            .with_untracked(|v| v.as_ref().is_some_and(|e| e.insert && e.index < i));
         if !self.s.finish_caption() {
             return;
         }
+        let i = i + usize::from(inserted_before);
         self.selected.set(Some(i));
         self.list.scroll_to(
-            point(px(0.), px((i as f32 * ROW - ROW).max(0.))),
+            point(
+                px(0.),
+                px((i as f32 * self.row_height() - self.row_height()).max(0.)),
+            ),
             !reduce_motion(),
         );
         if seek {
@@ -101,10 +135,203 @@ impl Timeline {
         }
         self.position.set(ms);
     }
+    fn controls(self) -> View {
+        let t = theme();
+        let gap = signal("500".to_string());
+        let attach = |text: &'static str, index: Signal<usize>, hint: &'static str| {
+            view()
+                .rounded_full()
+                .border_1()
+                .border_color(rgb(t.line))
+                .px(px(8.))
+                .py(px(4.))
+                .tooltip(line(hint, 12., t.fg))
+                .child(
+                    nsh_core::prelude::text(move || {
+                        format!("{} {:.0}%", text, 100. * ZOOM[index.get()])
+                    })
+                    .text_size(px(11.))
+                    .text_color(rgb(t.subtle)),
+                )
+        };
+        let apply = move || {
+            let Ok(threshold) = gap.get_untracked().parse::<u64>() else {
+                self.s.message.set("间隙应为非负整数毫秒".into());
+                return;
+            };
+            if self.s.finish_caption() {
+                let mut cues = self.doc.track.get_untracked();
+                crate::application::close_gaps(&mut cues, threshold);
+                self.selected.set(None);
+                self.doc.revise(cues);
+            }
+        };
+        let media = self.player;
+        view()
+            .flex_row()
+            .items_center()
+            .flex_wrap()
+            .gap(px(10.))
+            .px(px(16.))
+            .pt(px(12.))
+            .child(dynamic(move || {
+                button(
+                    if media.is_some_and(|p| p.playing.get()) {
+                        "暂停"
+                    } else {
+                        "播放"
+                    },
+                    true,
+                    move || {
+                        if let Some(p) = media {
+                            p.toggle()
+                        }
+                    },
+                )
+                .w(px(64.))
+                .h(px(26.))
+                .disabled(media.is_none())
+            }))
+            .children(
+                [("−5s", -5000), ("+5s", 5000)]
+                    .into_iter()
+                    .map(move |(name, delta)| {
+                        button(name, false, move || {
+                            if let Some(p) = media {
+                                p.jump(delta)
+                            }
+                        })
+                        .px(px(5.))
+                        .disabled(media.is_none())
+                    }),
+            )
+            .when_some(media, |v, p| v.child(p.rate_button()))
+            .when(media.is_none(), |v| {
+                v.child(line("1×", 12., t.faint).mx(px(6.)))
+            })
+            .child(attach(
+                "时间轴",
+                self.zoom,
+                "按住 Ctrl 并滚动鼠标滚轮可缩放时间轴。",
+            ))
+            .child(attach(
+                "波形",
+                self.amplitude,
+                "按住 Alt 并滚动鼠标滚轮可缩放波形。",
+            ))
+            .child(
+                view()
+                    .flex_row()
+                    .gap(px(6.))
+                    .items_center()
+                    .rounded_full()
+                    .border_1()
+                    .border_color(rgb(t.line))
+                    .px(px(8.))
+                    .py(px(4.))
+                    .tooltip(line(
+                        "把短暂的字幕空白接起来：前一句延长到后一句开始，避免字幕忽隐忽现。",
+                        12.,
+                        t.fg,
+                    ))
+                    .child(line("间隙 ≤", 11., t.subtle))
+                    .child(
+                        editor(
+                            "间隙阈值",
+                            "0",
+                            24.,
+                            move || gap.get(),
+                            move |v| gap.set(v.into()),
+                        )
+                        .text_size(px(11.))
+                        .px(px(6.))
+                        .py(px(2.))
+                        .w(px(56.))
+                        .rounded(px(4.))
+                        .on_key_down(move |e: &KeyEvent| {
+                            let delta = match e.key.as_ref() {
+                                "ArrowDown" => -10,
+                                "ArrowUp" => 10,
+                                _ => return,
+                            };
+                            if let Ok(ms) = gap.get_untracked().parse::<u64>() {
+                                gap.set(ms.saturating_add_signed(delta).to_string())
+                            }
+                        }),
+                    )
+                    .child(line("ms", 11., t.subtle)),
+            )
+            .child(
+                secondary("合并字幕间隙", apply)
+                    .disabled(move || self.doc.track.with(|v| v.len() < 2)),
+            )
+    }
+
+    fn progress(self) -> View {
+        let t = theme();
+        let width = signal(1f32);
+        let length = computed(move || {
+            self.doc
+                .track
+                .with(|track| track.last().map_or(0, |c| c.end))
+                .max(self.doc.recording.with(|r| r.duration))
+        });
+        let seek = move |x: f32| {
+            self.seek(
+                (x / width.get_untracked().max(1.) * length.get_untracked() as f32)
+                    .clamp(0., length.get_untracked() as f32) as u64,
+            )
+        };
+        view()
+            .flex_1()
+            .min_w(px(180.))
+            .items_center()
+            .flex_row()
+            .gap(px(12.))
+            .child(
+                text(move || {
+                    format!(
+                        "{} / {}",
+                        precise_clock(self.position.get()),
+                        precise_clock(length.get())
+                    )
+                })
+                .text_color(rgb(t.subtle))
+                .text_size(px(12.)),
+            )
+            .child(
+                view()
+                    .flex_1()
+                    .h(px(22.))
+                    .items_center()
+                    .justify_center()
+                    .label("播放进度")
+                    .cursor_pointer()
+                    .pointer_events(PointerEvents::BoxOnly)
+                    .on_layout(move |b: &Bounds<Points>| width.set(b.size.width.0))
+                    .claim_touches(TouchClaim::on_move())
+                    .on_responder_move(move |e: &ResponderEvent| seek(e.location.x.0))
+                    .on_press(move |e: &PressEvent| seek(e.position.x.0))
+                    .child(
+                        view()
+                            .w_full()
+                            .h(px(4.))
+                            .rounded_full()
+                            .bg(rgb(t.line))
+                            .child(view().h_full().rounded_full().bg(rgb(t.accent)).w(move || {
+                                Length::from(relative(
+                                    (self.position.get() as f32 / length.get().max(1) as f32)
+                                        .min(1.),
+                                ))
+                            })),
+                    ),
+            )
+    }
+
     fn ruler(self) -> View {
         let t = theme();
         let width = signal(620f32);
-        let amplitude = signal(2usize);
+        let amplitude = self.amplitude;
         let offset = signal(0.);
         let tracks = computed(move || self.doc.track());
         let left = move || self.position.get() as f32 * self.scale() / 1000.;
@@ -122,6 +349,7 @@ impl Timeline {
         }
         view()
             .h(px(119.))
+            .bg(rgb(t.bg))
             .flex_none()
             .border_b_1()
             .border_color(rgb(t.line))
@@ -231,6 +459,21 @@ impl Timeline {
                                                 )
                                             })
                                     }))
+                                    .when(self.full, |v| {
+                                        v.children([(24., 52.), (82., 26.)].into_iter().map(
+                                            move |(top, h)| {
+                                                view()
+                                                    .absolute()
+                                                    .top(px(top))
+                                                    .left(px(0.))
+                                                    .h(px(h))
+                                                    .w(px(length as f32 * scale + 80.))
+                                                    .border_1()
+                                                    .border_color(rgb(t.line))
+                                                    .rounded(px(8.))
+                                            },
+                                        ))
+                                    })
                                     .children(peaks.into_iter().map(move |(x, h)| {
                                         view()
                                             .absolute()
@@ -265,13 +508,17 @@ impl Timeline {
             )
     }
 
+    fn playing(self, start: u64, end: u64) -> bool {
+        self.player.is_some_and(|p| p.playing.get()) && (start..end).contains(&self.position.get())
+    }
+
     fn block(self, i: usize, c: &Cue, scale: f32) -> View {
         let t = theme();
         let start = c.start;
         let end = c.end;
         let bounds = signal((start, end));
         let handle = stored(0i32);
-        let selected = move || self.selected.get() == Some(i);
+        let selected = move || self.selected.get() == Some(i) || self.playing(start, end);
         let doc = self.doc;
         let limits = doc.track.with_untracked(|v| {
             (
@@ -356,19 +603,125 @@ impl Timeline {
             .child(line(c.text.replace('\u{2028}', " "), 11., t.muted).truncate())
     }
 
-    fn edit(self, i: usize, c: Cue) -> View {
+    fn time_control(self, i: usize, start: bool, value: u64) -> View {
+        let t = theme();
+        let label = if start {
+            "开始时间"
+        } else {
+            "结束时间"
+        };
+        let draft = signal(None::<String>);
+        let apply = move |ms: u64| {
+            if self
+                .doc
+                .edit
+                .with_untracked(|v| v.as_ref().is_some_and(|d| d.insert))
+                || !self.s.finish_caption()
+            {
+                return;
+            }
+            let mut track = self.doc.track.get_untracked();
+            let Some(cue) = track.get(i) else {
+                return;
+            };
+            let min = if i > 0 { track[i - 1].end } else { 0 };
+            let max = track.get(i + 1).map_or(359999999, |next| next.start);
+            if cue.start < min || cue.end > max {
+                self.s.message.set("请先处理字幕重叠".into());
+                return;
+            }
+            let duration = 100.min(cue.end - cue.start);
+            if start {
+                track[i].start = ms.clamp(min, cue.end - duration)
+            } else {
+                track[i].end = ms.clamp(cue.start + duration, max)
+            }
+            self.doc.revise(track);
+        };
+        let commit = move || {
+            if let Some(text) = draft.get_untracked() {
+                draft.set(None);
+                if let Some(ms) = parse_clock(&text) {
+                    apply(ms)
+                } else {
+                    self.s
+                        .message
+                        .set("请输入有效的字幕时间，例如 00:01.250".into())
+                }
+            }
+        };
+        let reference = element_ref();
+        view()
+            .flex_row()
+            .gap(px(2.))
+            .items_center()
+            .child(
+                editor(
+                    label,
+                    "00:00.000",
+                    28.,
+                    move || draft.get().unwrap_or_else(|| precise_clock(value)),
+                    move |text| draft.set(Some(text.into())),
+                )
+                .element_ref(&reference)
+                .select_text_on_focus(true)
+                .w(px(92.))
+                .px(px(4.))
+                .py(px(3.))
+                .rounded(px(4.))
+                .text_center()
+                .text_size(px(12.))
+                .text_color(rgb(t.muted))
+                .on_submit(move |_: &str| reference.blur())
+                .on_blur(commit)
+                .on_key_down(move |e: &KeyEvent| {
+                    if e.key.as_ref() == "Escape" {
+                        draft.set(None);
+                        reference.blur()
+                    }
+                }),
+            )
+            .children(
+                [
+                    (
+                        "设为播放头",
+                        "M12 2v5m0 10v5M2 12h5m10 0h5M19 12a7 7 0 1 1-14 0 7 7 0 0 1 14 0",
+                        0i64,
+                    ),
+                    ("提前 100 毫秒", "M5 12h14", -100),
+                    ("推后 100 毫秒", "M5 12h14M12 5v14", 100),
+                ]
+                .into_iter()
+                .map(move |(name, path, delta)| {
+                    tool(&format!("{label}{name}"), path, move || {
+                        apply(if delta == 0 {
+                            self.position.get_untracked()
+                        } else {
+                            value.saturating_add_signed(delta)
+                        })
+                    })
+                    .w(px(24.))
+                    .h(px(28.))
+                }),
+            )
+    }
+
+    fn edit(self, i: usize, c: Cue, active: bool) -> View {
         let t = theme();
         let doc = self.doc;
         let initial = doc
             .edit
             .get_untracked()
-            .filter(|v| v.index == i)
+            .filter(|v| v.index == i && active)
             .unwrap_or_else(|| CueEdit {
+                insert: false,
                 index: i,
                 start: c.start.to_string(),
                 end: c.end.to_string(),
                 text: c.text.replace('\u{2028}', "\n"),
             });
+        let inserting = initial.insert;
+        let caret = stored(0u32);
         let draft = signal(initial);
         let update = move |which: usize, value: &str| {
             draft.update(|d| {
@@ -382,11 +735,22 @@ impl Timeline {
             doc.edit.set(Some(draft.get_untracked()));
         };
         let save = move |change| {
+            if !active
+                && (doc
+                    .edit
+                    .with_untracked(|e| e.as_ref().is_some_and(|v| v.insert))
+                    || !self.s.finish_caption())
+            {
+                return;
+            }
             if change != Change::Save {
                 doc.edit.set(Some(draft.get_untracked()))
             }
             if doc.commit_cue(change, self.s.message) {
                 self.selected.set(None);
+                if matches!(change, Change::Split { .. }) {
+                    self.select(i + 1, 0, false);
+                }
                 reveal();
             }
         };
@@ -410,64 +774,135 @@ impl Timeline {
             .text_size(px(12.))
         };
         view()
-            .p(px(10.))
+            .px(px(if self.full { 16. } else { 10. }))
+            .py(px(10.))
             .gap(px(6.))
-            .bg(rgb(t.well))
+            .border_b_1()
+            .border_color(rgb(t.line))
+            .bg(move || {
+                rgb(if active {
+                    t.well
+                } else if self.playing(c.start, c.end) {
+                    t.soft
+                } else {
+                    t.surface
+                })
+            })
             .child(
                 view()
                     .flex_row()
                     .items_center()
                     .gap(px(5.))
                     .flex_wrap()
-                    .child(field("开始时间（毫秒）", 0))
-                    .child(line("–", 12., t.muted))
-                    .child(field("结束时间（毫秒）", 1))
+                    .when(self.full && !inserting, |v| {
+                        v.child(
+                            action("跳转到字幕", move || self.select(i, c.start, true))
+                                .px(px(2.))
+                                .w(px(28.))
+                                .child(line((i + 1).to_string(), 12., t.subtle)),
+                        )
+                        .child(self.time_control(i, true, c.start))
+                        .child(line("→", 12., t.faint))
+                        .child(self.time_control(i, false, c.end))
+                    })
+                    .when(!self.full || inserting, |v| {
+                        v.child(field("开始时间（毫秒）", 0))
+                            .child(line("–", 12., t.muted))
+                            .child(field("结束时间（毫秒）", 1))
+                    })
                     .child(view().flex_1())
                     .child(
                         view()
                             .flex_row()
                             .items_center()
                             .gap(px(4.))
-                            .when_some(self.player, |v, p| {
-                                v.child(tool("回听", "M6 4l13 8-13 8z", move || {
-                                    p.play_from(c.start)
-                                }))
+                            .when(!inserting, |v| {
+                                v.when_some(self.player.filter(|_| !self.full), |v, p| {
+                                    v.child(tool("回听", "M6 4l13 8-13 8z", move || {
+                                        p.play_from(c.start)
+                                    }))
+                                })
+                                .child(tool(
+                                    "拆分字幕，换行可指定拆分位置",
+                                    SPLIT,
+                                    move || {
+                                        save(Change::Split {
+                                            caret: caret.get(),
+                                            playhead: self.position.get_untracked(),
+                                        })
+                                    },
+                                ))
+                                .child(
+                                    tool(
+                                        "合并下一条",
+                                        "M3 4h3l6 7v10m6-17h3m-3 0-6 7",
+                                        move || save(Change::Join),
+                                    )
+                                    .disabled(move || doc.track.with(|v| i + 1 >= v.len())),
+                                )
+                                .child(tool(
+                                    "在下方插入一条",
+                                    "M12 4v16M4 12h16",
+                                    move || {
+                                        doc.insert_below(i, self.s.message);
+                                        if doc.edit.with_untracked(|d| {
+                                            d.as_ref().is_some_and(|v| v.insert)
+                                        }) {
+                                            self.selected.set(Some(i));
+                                        }
+                                    },
+                                ))
+                                .child(
+                                    tool(
+                                        "删除字幕",
+                                        "M3 6h18M9 3h6M5 6l1 15h12l1-15",
+                                        move || save(Change::Delete),
+                                    )
+                                    .disabled(move || doc.track.with(|v| v.len() < 2)),
+                                )
                             })
-                            .child(tool(
-                                "拆分字幕，换行可指定拆分位置",
-                                SPLIT,
-                                move || save(Change::Split),
-                            ))
-                            .child(
-                                tool(
-                                    "合并下一条",
-                                    "M3 4h3l6 7v10m6-17h3m-3 0-6 7",
-                                    move || save(Change::Join),
-                                )
-                                .disabled(move || doc.track.with(|v| i + 1 >= v.len())),
-                            )
-                            .child(
-                                tool(
-                                    "删除字幕",
-                                    "M3 6h18M9 3h6M5 6l1 15h12l1-15",
-                                    move || save(Change::Delete),
-                                )
-                                .disabled(move || doc.track.with(|v| v.len() < 2)),
-                            )
-                            .child(tool("取消编辑", CLOSE, move || {
-                                doc.edit.set(None);
-                                self.selected.set(None)
-                            }))
-                            .child(tool("保存", CHECK, move || save(Change::Save))),
+                            .when(active, |v| {
+                                v.child(tool("取消编辑", CLOSE, move || {
+                                    doc.edit.set(None);
+                                    self.selected.set(None)
+                                }))
+                                .child(tool(
+                                    "保存",
+                                    CHECK,
+                                    move || save(Change::Save),
+                                ))
+                            }),
                     ),
             )
-            .child(editor(
-                "字幕内容",
-                "字幕内容",
-                56.,
-                move || draft.with(|d| d.text.clone()),
-                move |v| update(2, v),
-            ))
+            .when(!active, |v| {
+                v.child(
+                    action("编辑字幕", move || self.select(i, c.start, false))
+                        .px(px(6.))
+                        .justify_start()
+                        .child(
+                            line(c.text.replace('\u{2028}', " "), 14., t.fg)
+                                .flex_1()
+                                .truncate(),
+                        ),
+                )
+            })
+            .when(active, |v| {
+                v.child(
+                    editor(
+                        "字幕内容",
+                        "字幕内容",
+                        56.,
+                        move || draft.with(|d| d.text.clone()),
+                        move |v| update(2, v),
+                    )
+                    .auto_focus(true)
+                    .on_selection_change(
+                        move |e: &nsh_core::element::Selection| {
+                            caret.replace(e.start);
+                        },
+                    ),
+                )
+            })
     }
 
     fn rows(self, inline: bool) -> View {
@@ -478,6 +913,10 @@ impl Timeline {
         let page = computed(move || first.get() / 10);
         let doc = self.doc;
         let player = self.player;
+        let inserting = computed(move || {
+            doc.edit
+                .with(|edit| edit.as_ref().filter(|e| e.insert).map(|e| e.index))
+        });
         let playing = computed(move || {
             if !player.is_some_and(|p| p.playing.get()) {
                 return None;
@@ -493,15 +932,35 @@ impl Timeline {
                 && self.selected.get_untracked().is_none()
             {
                 let start = first.get_untracked();
-                if i < start || (i - start + 1) as f32 * ROW > height.get_untracked() {
-                    self.list
-                        .scroll_to(point(px(0.), px((i as f32 * ROW - ROW).max(0.))), false)
+                if i < start || (i - start + 1) as f32 * self.row_height() > height.get_untracked()
+                {
+                    self.list.scroll_to(
+                        point(
+                            px(0.),
+                            px((i as f32 * self.row_height() - self.row_height()).max(0.)),
+                        ),
+                        false,
+                    )
                 }
             }
         });
         view()
             .min_h(px(0.))
-            .when(inline, |v| v.h(px(286.)))
+            .when(inline, |v| {
+                v.h(move || {
+                    let row = self.row_height();
+                    let extra = if inserting.get().is_some() {
+                        124.
+                    } else if self.selected.get().is_some() {
+                        (if compact.get() { 160. } else { 124. }) - row
+                    } else {
+                        0.
+                    };
+                    Length::from(px((self.doc.track.with(|list| list.len()) as f32 * row
+                        + extra)
+                        .min(480.)))
+                })
+            })
             .when(!inline, |v| v.flex_1())
             .child(
                 scroll()
@@ -509,109 +968,144 @@ impl Timeline {
                     .element_ref(&self.list)
                     .on_layout(move |b: &Bounds<Points>| {
                         height.set(b.size.height.0);
-                        compact.set(b.size.width.0 < 450.)
+                        compact.set(b.size.width.0 < if self.full { 660. } else { 478. });
+                        if self.full {
+                            self.row.set(if b.size.width.0 < 616. { 124. } else { 86. });
+                        }
                     })
-                    .on_scroll(move |e: &ScrollEvent| first.set((e.offset.y.0 / ROW) as usize))
+                    .on_scroll(move |e: &ScrollEvent| {
+                        first.set((e.offset.y.0 / self.row_height()) as usize)
+                    })
                     .child(dynamic(move || {
                         let start = (page.get() * 10).saturating_sub(10);
                         let edit_height = if compact.get() { 160. } else { 124. };
-                        let end = start + (height.get() / ROW).ceil() as usize + 32;
+                        let inserting = inserting.get();
+                        let end = start + (height.get() / self.row_height()).ceil() as usize + 32;
                         let selected = self.selected.get();
                         doc.track.with(|track| {
                             let extra = |n| {
                                 if selected.is_some_and(|i| i < n) {
-                                    edit_height - ROW
+                                    if inserting.is_some() {
+                                        edit_height
+                                    } else {
+                                        edit_height - self.row_height()
+                                    }
                                 } else {
                                     0.
                                 }
                             };
-                            let h = track.len() as f32 * ROW + extra(track.len());
-                            view().h(px(h)).relative().children(
-                                track
-                                    .iter()
-                                    .enumerate()
-                                    .take(end)
-                                    .skip(start)
-                                    .map(|(i, c)| {
-                                        let y = i as f32 * ROW + extra(i);
-                                        let start = c.start;
-                                        if selected == Some(i) {
-                                            return self
-                                                .edit(i, c.clone())
+                            let h = track.len() as f32 * self.row_height() + extra(track.len());
+                            view()
+                                .h(px(h))
+                                .relative()
+                                .when_some(inserting, |v, i| {
+                                    if let Some(c) = track.get(i) {
+                                        v.child(
+                                            self.edit(i, c.clone(), true)
+                                                .absolute()
+                                                .top(px((i + 1) as f32 * self.row_height()))
+                                                .w_full()
+                                                .min_h(px(edit_height)),
+                                        )
+                                    } else {
+                                        v
+                                    }
+                                })
+                                .children(
+                                    track
+                                        .iter()
+                                        .enumerate()
+                                        .take(end)
+                                        .skip(start)
+                                        .map(|(i, c)| {
+                                            let y = i as f32 * self.row_height() + extra(i);
+                                            let start = c.start;
+                                            if selected == Some(i) && inserting.is_none() {
+                                                return self
+                                                    .edit(i, c.clone(), true)
+                                                    .absolute()
+                                                    .top(px(y))
+                                                    .w_full()
+                                                    .min_h(px(edit_height));
+                                            }
+                                            if self.full {
+                                                return self
+                                                    .edit(i, c.clone(), false)
+                                                    .absolute()
+                                                    .top(px(y))
+                                                    .w_full()
+                                                    .h(px(self.row_height()))
+                                                    .disabled(inserting.is_some());
+                                            }
+                                            view()
                                                 .absolute()
                                                 .top(px(y))
                                                 .w_full()
-                                                .min_h(px(edit_height));
-                                        }
-                                        view()
-                                            .absolute()
-                                            .top(px(y))
-                                            .w_full()
-                                            .h(px(ROW))
-                                            .flex_row()
-                                            .items_center()
-                                            .border_b_1()
-                                            .border_color(rgb(t.line))
-                                            .gap(px(12.))
-                                            .px(px(20.))
-                                            .bg(move || {
-                                                rgb(if playing.get() == Some(i) {
-                                                    t.soft
-                                                } else {
-                                                    t.bg
+                                                .h(px(self.row_height()))
+                                                .flex_row()
+                                                .items_center()
+                                                .border_b_1()
+                                                .border_color(rgb(t.line))
+                                                .gap(px(12.))
+                                                .px(px(20.))
+                                                .bg(move || {
+                                                    rgb(if playing.get() == Some(i) {
+                                                        t.soft
+                                                    } else {
+                                                        t.bg
+                                                    })
                                                 })
-                                            })
-                                            .hover(move |v| v.bg(rgb(t.well)))
-                                            .child(
-                                                action("跳转到字幕", move || {
-                                                    self.seek(start);
-                                                    self.ruler.scroll_to(
-                                                        point(
-                                                            px((start as f32 * self.scale()
-                                                                / 1000.
-                                                                - 84.)
-                                                                .max(0.)),
-                                                            px(0.),
-                                                        ),
-                                                        false,
-                                                    )
-                                                })
-                                                .px(px(8.))
-                                                .h(px(22.))
-                                                .bg(rgb(t.well))
-                                                .rounded(px(4.))
-                                                .child(line(
-                                                    format!(
-                                                        "{} – {}",
-                                                        short_clock(start),
-                                                        short_clock(c.end)
-                                                    ),
-                                                    11.,
-                                                    t.muted,
-                                                )),
-                                            )
-                                            .child(
-                                                action("编辑字幕", move || {
-                                                    self.select(i, start, false)
-                                                })
-                                                .flex_1()
-                                                .min_w(px(0.))
-                                                .justify_start()
-                                                .px(px(6.))
-                                                .h(px(36.))
+                                                .hover(move |v| v.bg(rgb(t.well)))
                                                 .child(
-                                                    line(
-                                                        c.text.replace('\u{2028}', " "),
-                                                        14.,
-                                                        t.fg,
-                                                    )
-                                                    .truncate()
-                                                    .flex_1(),
-                                                ),
-                                            )
-                                    })
-                                    .collect::<Vec<_>>(),
-                            )
+                                                    action("跳转到字幕", move || {
+                                                        self.seek(start);
+                                                        self.ruler.scroll_to(
+                                                            point(
+                                                                px((start as f32 * self.scale()
+                                                                    / 1000.
+                                                                    - 84.)
+                                                                    .max(0.)),
+                                                                px(0.),
+                                                            ),
+                                                            false,
+                                                        )
+                                                    })
+                                                    .px(px(8.))
+                                                    .h(px(22.))
+                                                    .bg(rgb(t.well))
+                                                    .rounded(px(4.))
+                                                    .child(line(
+                                                        format!(
+                                                            "{} – {}",
+                                                            short_clock(start),
+                                                            short_clock(c.end)
+                                                        ),
+                                                        11.,
+                                                        t.muted,
+                                                    )),
+                                                )
+                                                .child(
+                                                    action("编辑字幕", move || {
+                                                        self.select(i, start, false)
+                                                    })
+                                                    .flex_1()
+                                                    .min_w(px(0.))
+                                                    .justify_start()
+                                                    .px(px(6.))
+                                                    .h(px(36.))
+                                                    .child(
+                                                        line(
+                                                            c.text.replace('\u{2028}', " "),
+                                                            14.,
+                                                            t.fg,
+                                                        )
+                                                        .truncate()
+                                                        .flex_1(),
+                                                    ),
+                                                )
+                                        })
+                                        .collect::<Vec<_>>(),
+                                )
                         })
                     })),
             )
@@ -668,7 +1162,10 @@ pub fn workbench(s: Studio, doc: Document, tab: usize, inline: bool) -> View {
         doc,
         player,
         position: player.map(|p| p.position).unwrap_or_else(|| signal(0)),
+        full: s.layout.get_untracked() == Layout::Pro,
+        row: signal(48.),
         zoom: signal(2),
+        amplitude: signal(2),
         selected: signal(doc.edit.with_untracked(|v| v.as_ref().map(|e| e.index))),
         list: element_ref(),
         ruler: element_ref(),
@@ -682,6 +1179,7 @@ pub fn workbench(s: Studio, doc: Document, tab: usize, inline: bool) -> View {
         })
     });
     let imported = tab == 2;
+    let full = ctl.full;
     let undo = move |redo: bool| {
         if s.finish_caption() {
             ctl.selected.set(None);
@@ -721,6 +1219,7 @@ pub fn workbench(s: Studio, doc: Document, tab: usize, inline: bool) -> View {
         .min_h(px(46.))
         .border_b_1()
         .border_color(rgb(t.line))
+        .when(full, |v| v.child(ctl.progress()))
         .child(dynamic(move || {
             let align = doc.recording.with(|r| r.alignment.as_ref().map(|v| v.0));
             if let Some(idx) = align {
@@ -735,6 +1234,9 @@ pub fn workbench(s: Studio, doc: Document, tab: usize, inline: bool) -> View {
                     },
                 )
                 .w(px(190.));
+            }
+            if full {
+                return view();
             }
             let name = doc.recording.with(|r| {
                 r.subtitle_file
@@ -768,7 +1270,7 @@ pub fn workbench(s: Studio, doc: Document, tab: usize, inline: bool) -> View {
                         ),
                 )
         }))
-        .child(view().flex_1())
+        .when(!full, |v| v.child(view().flex_1()))
         .child(when(
             move || doc.can_revert(false) || doc.has_previous() && !doc.can_revert(true),
             move || tool("撤销", UNDO, move || undo(false)),
@@ -816,7 +1318,7 @@ pub fn workbench(s: Studio, doc: Document, tab: usize, inline: bool) -> View {
                 })
             },
         ))
-        .child(exports(s, false, false));
+        .when(!full, |v| v.child(exports(s, false, false)));
     view()
         .min_h(px(0.))
         .when(!inline, |v| v.flex_1())
@@ -836,6 +1338,14 @@ pub fn workbench(s: Studio, doc: Document, tab: usize, inline: bool) -> View {
                 .mt(px(6.))
             },
         ))
+        .when(full, |v| {
+            v.bg(rgb(t.surface))
+                .rounded(px(8.))
+                .border_1()
+                .border_color(rgb(t.line))
+                .overflow_hidden()
+                .child(ctl.controls())
+        })
         .child(header)
         .child(dynamic(move || {
             if raw.get() || !valid.get() {
@@ -889,12 +1399,48 @@ pub fn workbench(s: Studio, doc: Document, tab: usize, inline: bool) -> View {
                     .child(button("关联音视频", false, move || s.link_media())),
             )
         })
-        .when_some(player, |v, p| v.child(p.bar(doc)))
+        .when(full, |v| {
+            v.child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.))
+                    .px(px(16.))
+                    .py(px(10.))
+                    .border_t_1()
+                    .border_color(rgb(t.line))
+                    .child(
+                        text(move || doc.track.with(|track| format!("共 {} 条字幕", track.len())))
+                            .text_size(px(12.))
+                            .text_color(rgb(t.subtle)),
+                    )
+                    .child(view().flex_1())
+                    .child(copy_text_button(
+                        move || {
+                            if s.finish_caption() {
+                                doc.text.get_untracked().replace('\u{2028}', "\n")
+                            } else {
+                                String::new()
+                            }
+                        },
+                        s.message,
+                    ))
+                    .child(exports(s, false, true)),
+            )
+        })
+        .when_some(player.filter(|_| !full), |v, p| v.child(p.bar(doc)))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::drag;
+    use super::{drag, parse_clock, precise_clock};
+    #[test]
+    fn time_input_accepts_fractional_seconds_and_hours() {
+        assert_eq!(parse_clock(&precise_clock(3723456)), Some(3723456));
+        assert_eq!(parse_clock("1:02,5"), Some(62500));
+        assert_eq!(parse_clock("7.25"), Some(7250));
+        assert_eq!(parse_clock("-1"), None);
+    }
     #[test]
     fn dragging_snaps_at_neighbors_and_keeps_positive_duration() {
         let change = |handle, delta| drag((500, 1000), (100, 1500), handle, delta, 80);

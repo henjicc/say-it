@@ -112,10 +112,13 @@ fn workspace_body(s: Studio, page: Page, mode: Layout, split: Signal<f32>) -> Vi
     let target = search::Target::new();
     #[cfg(windows)]
     if s.preview
-        && let Some(kind @ ("lab" | "tuning" | "templates" | "trial" | "injection")) =
-            std::env::args().nth(11).as_deref()
+        && let Some(
+            kind @ ("lab" | "tuning" | "templates" | "trial" | "injection" | "track" | "cuewave"
+            | "cueedit" | "cueinsert"),
+        ) = std::env::args().nth(11).as_deref()
+        && (mode == Layout::Pro || !matches!(kind, "track" | "cuewave" | "cueedit" | "cueinsert"))
     {
-        let y = if matches!(kind, "lab" | "trial" | "injection") {
+        let y = if !matches!(kind, "tuning" | "templates") {
             2000.
         } else {
             415.
@@ -1381,7 +1384,15 @@ fn stage(s: Studio, page: Page, inline: bool, tab: usize) -> View {
             );
         }
         if page == Captions && !empty.get() && matches!(tab, 0 | 2 | 7) && s.busy.get().is_none() {
-            return crate::timeline::workbench(s, doc, tab, inline);
+            let editor = crate::timeline::workbench(s, doc, tab, inline);
+            return if s.layout.get() == Layout::Pro {
+                view()
+                    .gap(px(8.))
+                    .child(line("字幕", 12., theme().muted).font_weight(FontWeight::MEDIUM))
+                    .child(editor)
+            } else {
+                editor
+            };
         }
         if empty.get() && s.layout.get() == Layout::Pro && tab != 2 {
             return view();

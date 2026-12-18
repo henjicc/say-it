@@ -901,9 +901,87 @@ pub fn edited_track(track: &[Cue], edited: &str) -> Result<Vec<Cue>, String> {
 #[derive(Clone, Copy, PartialEq)]
 pub enum Change {
     Save,
-    Split,
+    Split { caret: u32, playhead: u64 },
     Join,
     Delete,
+}
+
+/// NSH 的光标索引使用 UTF-16，Rust 字符串切片使用字节位置。
+fn split_caption(
+    text: &str,
+    start: u64,
+    end: u64,
+    caret: u32,
+    playhead: u64,
+) -> Result<(&str, &str, u64), String> {
+    let span = end - start;
+    let margin = 100.min(span / 2);
+    let at_head = playhead > start + 100 && playhead + 100 < end;
+    let at = if at_head {
+        (playhead - start) as f64 / span as f64
+    } else {
+        0.5
+    };
+    let total = text.encode_utf16().count() as f64;
+    let mut units = 0;
+    let mut best = None;
+    let mut fallback = None;
+    let mut score = f64::INFINITY;
+    let mut exact = None;
+    for (byte, ch) in text.char_indices() {
+        if byte != 0 {
+            let left = &text[..byte];
+            if units == caret {
+                exact = Some(byte);
+                break;
+            }
+            let distance = (units as f64 / total - at).abs();
+            if fallback.is_none_or(|(_, d)| distance < d) {
+                fallback = Some((byte, distance));
+            }
+            if !left.ends_with(|c: char| c.is_ascii_alphanumeric()) || !ch.is_ascii_alphanumeric() {
+                let cost = distance
+                    - if ch == '\n' {
+                        1.
+                    } else if left
+                        .ends_with(['。', '，', '！', '？', '；', ',', '.', '!', '?', ';'])
+                    {
+                        0.1
+                    } else {
+                        0.
+                    };
+                if cost < score {
+                    best = Some(byte);
+                    score = cost;
+                }
+            }
+        }
+        units += ch.len_utf16() as u32;
+    }
+    let byte = exact
+        .or(best)
+        .or_else(|| fallback.map(|(idx, _)| idx))
+        .ok_or("当前字幕过短，无法拆分")?;
+    let (left, right) = text.split_at(byte);
+    let first = left.trim();
+    let rest = right.trim();
+    let mid = if exact.is_none() && at_head {
+        playhead
+    } else {
+        let n = first.encode_utf16().count() as u64;
+        let k = n + rest.encode_utf16().count() as u64;
+        start + (span * n + k / 2) / k
+    };
+    Ok((first, rest, mid.clamp(start + margin, end - margin)))
+}
+
+pub fn close_gaps(track: &mut [Cue], threshold: u64) {
+    for i in 1..track.len() {
+        let gap = track[i].start.saturating_sub(track[i - 1].end);
+        if gap > 0 && gap < threshold {
+            track[i - 1].end = track[i].start;
+        }
+    }
 }
 
 pub fn change_cue(
@@ -944,35 +1022,17 @@ pub fn change_cue(
             }
             track.remove(i);
         }
-        Change::Split => {
-            let (first, rest) = match text.split_once('\n') {
-                Some(parts) => parts,
-                None => {
-                    let n = text.chars().count();
-
-                    let mid = text
-                        .char_indices()
-                        .skip(1)
-                        .filter(|(i, _)| {
-                            !text[..*i].ends_with(|c: char| c.is_ascii_alphanumeric())
-                                || !text[*i..].starts_with(|c: char| c.is_ascii_alphanumeric())
-                        })
-                        .min_by_key(|(i, _)| i.abs_diff(text.len() / 2))
-                        .or_else(|| text.char_indices().nth(n / 2).filter(|v| v.0 > 0))
-                        .ok_or("当前字幕过短，无法拆分")?
-                        .0;
-                    text.split_at(mid)
-                }
-            };
+        Change::Split { caret, playhead } => {
             if b - a < 2 {
                 return Err("时间过短，无法拆分".into());
             }
-            let first = first.trim();
-            let rest = rest.trim();
-            let n = first.chars().count() as u64;
-            let mid = a + ((b - a) * n / (n + rest.chars().count() as u64)).clamp(1, b - a - 1);
+            let leading = value[..value.len() - value.trim_start().len()]
+                .encode_utf16()
+                .count() as u32;
+            let (first, rest, mid) =
+                split_caption(&text, a, b, caret.saturating_sub(leading), playhead)?;
             track[i].end = mid;
-            track[i].text = first.into();
+            track[i].text = first.replace('\n', "\u{2028}");
             track.insert(
                 i + 1,
                 Cue {
@@ -1277,12 +1337,64 @@ mod tests {
         );
     }
     #[test]
+    fn split_uses_utf16_caret_then_playhead_and_keeps_short_cues_positive() {
+        assert_eq!(
+            split_caption("🎤第一句", 0, 1000, 2, 700).unwrap(),
+            ("🎤", "第一句", 400)
+        );
+        assert_eq!(
+            split_caption("hello world", 0, 1000, 0, 580).unwrap(),
+            ("hello", "world", 580)
+        );
+        assert_eq!(split_caption("你好", 10, 12, 1, 0).unwrap().2, 11);
+    }
+    #[test]
+    fn splitting_after_embedded_newline_preserves_one_track_entry_per_cue() {
+        let cues = vec![Cue {
+            start: 0,
+            end: 2000,
+            text: "甲乙".into(),
+        }];
+        let result = change_cue(
+            cues,
+            0,
+            "0",
+            "2000",
+            "甲\n乙丙",
+            Change::Split {
+                caret: 3,
+                playhead: 0,
+            },
+        )
+        .unwrap();
+        assert_eq!(result[0].text, "甲\u{2028}乙");
+        assert_eq!(result[1].text, "丙");
+    }
+    #[test]
+    fn close_only_positive_gaps_below_threshold() {
+        let mut track = parse_subtitles("00:01.000 --> 00:02.000\n甲\n\n00:02.499 --> 00:03.000\n乙\n\n00:03.500 --> 00:04.000\n丙").unwrap();
+        close_gaps(&mut track, 500);
+        assert_eq!(track[0].end, 2499);
+        assert_eq!(track[1].end, 3000);
+    }
+    #[test]
     fn split_and_join_keep_edited_time_and_word_boundaries() {
         let before =
             parse_subtitles("00:01.000 --> 00:03.000\nhello world\n\n00:04.000 --> 00:05.000\nend")
                 .unwrap();
         assert!(change_cue(before.clone(), 0, "1000", "4300", "bad", Change::Save).is_err());
-        let split = change_cue(before, 0, "1200", "3200", "hello\r\nworld", Change::Split).unwrap();
+        let split = change_cue(
+            before,
+            0,
+            "1200",
+            "3200",
+            "hello\r\nworld",
+            Change::Split {
+                caret: 0,
+                playhead: 0,
+            },
+        )
+        .unwrap();
         assert_eq!(split[0].end, 2200);
         assert_eq!(split[1].start, 2200);
         let joined = change_cue(split, 0, "1200", "2200", "hello", Change::Join).unwrap();
@@ -1426,7 +1538,18 @@ mod tests {
             end: 2000,
             text: "字幕 Rust 测试".into(),
         }];
-        let parts = change_cue(original, 0, "0", "2000", "字幕 Rust 测试", Change::Split).unwrap();
+        let parts = change_cue(
+            original,
+            0,
+            "0",
+            "2000",
+            "字幕 Rust 测试",
+            Change::Split {
+                caret: 0,
+                playhead: 0,
+            },
+        )
+        .unwrap();
         assert!(parts.iter().any(|p| p.text.contains("Rust")));
         assert_eq!(parts[0].end, parts[1].start);
         let other = parts[1].clone();

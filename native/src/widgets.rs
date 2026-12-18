@@ -381,9 +381,19 @@ pub fn tool(label: &str, path: &str, f: impl Fn() + 'static) -> View {
 }
 
 pub fn copy_button(read: impl Fn() -> String + 'static, message: Signal<String>) -> View {
+    copy_action(read, message, false)
+}
+pub fn copy_text_button(read: impl Fn() -> String + 'static, message: Signal<String>) -> View {
+    copy_action(read, message, true)
+}
+fn copy_action(
+    read: impl Fn() -> String + 'static,
+    message: Signal<String>,
+    labeled: bool,
+) -> View {
     let t = theme();
     let copied = signal(false);
-    action("复制", move || {
+    let face = action(if labeled { "复制文本" } else { "复制" }, move || {
         let value = read();
         if value.is_empty() {
             return;
@@ -398,17 +408,36 @@ pub fn copy_button(read: impl Fn() -> String + 'static, message: Signal<String>)
                 }
             }
         });
-    })
-    .tooltip(line("复制", 12., t.fg))
-    .px(px(0.))
-    .w(px(if is_desktop() { 30. } else { 44. }))
-    .child(dynamic(move || {
-        if copied.get() {
-            glyph(CHECK, t.success, 16.)
-        } else {
-            glyph(COPY, t.muted, 16.)
-        }
-    }))
+    });
+    if labeled {
+        return face
+            .bg(rgb(t.surface))
+            .border_1()
+            .border_color(rgb(t.edge))
+            .shadow_sm()
+            .h(px(28.))
+            .child(dynamic(move || {
+                line(
+                    if copied.get() {
+                        "已复制"
+                    } else {
+                        "复制文本"
+                    },
+                    12.,
+                    t.fg,
+                )
+            }));
+    }
+    face.tooltip(line("复制", 12., t.fg))
+        .px(px(0.))
+        .w(px(if is_desktop() { 30. } else { 44. }))
+        .child(dynamic(move || {
+            if copied.get() {
+                glyph(CHECK, t.success, 16.)
+            } else {
+                glyph(COPY, t.muted, 16.)
+            }
+        }))
 }
 
 pub fn row(label: &str, control: impl IntoElement) -> View {

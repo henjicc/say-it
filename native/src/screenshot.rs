@@ -367,7 +367,7 @@ fn Preview() -> impl IntoElement {
             s.prefs
                 .update(|p| p.broadcast.mode = if spout { 2 } else { 1 });
         }
-        Some("track" | "captionexport" | "cueedit" | "cuewave") => {
+        Some("track" | "captionexport" | "cueedit" | "cueinsert" | "cuewave") => {
             let doc = s.caption_document(s.tab.get_untracked());
             doc.replace_track(application::parse_subtitles("1\n00:00:01,250 --> 00:00:03,600\n第一段测试字幕\n\n2\n00:00:04,000 --> 00:00:06,500\n第二段测试字幕").expect("字幕预览样本"));
             let preview = std::env::args().nth(11);
@@ -375,8 +375,12 @@ fn Preview() -> impl IntoElement {
                 doc.recording
                     .update(|r| r.subtitle_file = Some("字幕示例.srt".into()));
             }
+            if preview.as_deref() == Some("cueinsert") {
+                doc.insert_below(0, s.message);
+            }
             if preview.as_deref() == Some("cueedit") {
                 doc.edit.set(Some(state::CueEdit {
+                    insert: false,
                     index: 0,
                     start: "1250".into(),
                     end: "3600".into(),

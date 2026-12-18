@@ -25,6 +25,32 @@ pub(super) struct Transport {
 }
 const RATES: [f32; 5] = [0.75, 1., 1.25, 1.5, 2.];
 
+// 播放器每 250 毫秒报告一次进度，帧间按倍速推进，误差以最多 15% 的速度差平滑追齐。
+#[derive(Default)]
+struct Playhead {
+    displayed: f64,
+    audio: f64,
+}
+
+impl Playhead {
+    fn reset(&mut self, ms: u64) {
+        self.audio = ms as f64;
+        self.displayed = self.audio;
+    }
+
+    fn advance(&mut self, step: f64) -> u64 {
+        self.audio += step;
+        self.displayed += step;
+        let drift = self.audio - self.displayed;
+        self.displayed += if drift.abs() > 300. {
+            drift
+        } else {
+            drift.clamp(-step * 0.15, step * 0.15)
+        };
+        self.displayed.round() as u64
+    }
+}
+
 impl Transport {
     pub(super) fn new(s: Studio, doc: state::Document) -> Option<Self> {
         let file = computed(move || doc.recording.with(|r| r.file.clone()));
@@ -43,6 +69,28 @@ impl Transport {
             message: s.message,
         };
         if s.preview {
+            #[cfg(windows)]
+            if std::env::args().nth(11).as_deref() == Some("cuewave") {
+                ctl.playing.set(true);
+                let length = ctl.duration.get_untracked();
+                if let Some(percent) = crate::screenshot::frame() {
+                    ctl.position.set((percent * length as f32 / 100.) as u64);
+                } else {
+                    spawn(async move {
+                        let mut frame = std::time::Instant::now();
+                        let mut clock = Playhead::default();
+                        while ctl.position.get_untracked() < length {
+                            let now = nsh_core::element::next_frame().await;
+                            let ms = clock.advance(
+                                now.saturating_duration_since(frame).as_secs_f64() * 1000.,
+                            );
+                            ctl.position.set(ms.min(length));
+                            frame = now;
+                        }
+                        ctl.playing.set(false)
+                    });
+                }
+            }
             return Some(ctl);
         }
         let Ok(src) = reqwest::Url::from_file_path(path?) else {
@@ -54,18 +102,30 @@ impl Transport {
             player.preload();
             let mut pending = None;
             let mut loaded = false;
+            let mut clock = Playhead::default();
+            let mut frame = std::time::Instant::now();
+            let mut buffering = false;
             loop {
                 tokio::select! {
+                    now=async{nsh_core::element::next_frame().await},if ctl.playing.get_untracked() && !buffering=>{
+                        let step=now.saturating_duration_since(frame).as_secs_f64()*1000.*f64::from(RATES[ctl.rate.get_untracked()]);
+                        frame=now;
+                        let ms=clock.advance(step);
+                        let limit=ctl.duration.get_untracked();
+                        ctl.position.set(if limit==0 {ms} else {ms.min(limit)});
+                    },
                     command=rx.recv()=>match command{
                         None=>break,
                         Some(Command::Toggle)=>{
                             if ctl.playing.get_untracked(){player.pause()}else{
-                                if ctl.position.get_untracked()>=ctl.duration.get_untracked(){player.seek(Duration::ZERO)}
+                                if ctl.position.get_untracked()>=ctl.duration.get_untracked(){player.seek(Duration::ZERO);clock.reset(0);ctl.position.set(0)}
                                 player.play()
                             }
                         },
                         Some(Command::Seek(ms,play))=>{
                             if loaded{player.seek(Duration::from_millis(ms))}else{pending=Some(ms)}
+                            clock.reset(ms);
+                            frame=std::time::Instant::now();
                             ctl.position.set(ms);
                             if play{player.play()}
                         },
@@ -86,12 +146,25 @@ impl Transport {
                     },
                     event=player.next()=>match event{
                         None=>break,
-                        Some(AudioEvent::Playing)=>ctl.playing.set(true),
+                        Some(AudioEvent::Playing)=>{
+                            frame=std::time::Instant::now();
+                            ctl.playing.set(true)
+                        },
+                        Some(AudioEvent::Buffer{buffering:waiting})=>{
+                            buffering=waiting;
+                            frame=std::time::Instant::now();
+                        },
                         Some(AudioEvent::Paused)=>ctl.playing.set(false),
                         Some(AudioEvent::Ended)=>{ctl.playing.set(false);ctl.position.set(ctl.duration.get_untracked())},
                         Some(AudioEvent::Load{duration})=>{loaded=true;if let Some(d)=duration{ctl.duration.set(d.as_millis() as u64)} if let Some(ms)=pending.take(){player.seek(Duration::from_millis(ms))}},
                         Some(AudioEvent::Progress{position,duration})=>{
-                            ctl.position.set(position.as_millis() as u64);
+                            let ms=position.as_millis() as u64;
+                            if ctl.playing.get_untracked() && !buffering {
+                                clock.audio=ms as f64;
+                            } else {
+                                clock.reset(ms);
+                                ctl.position.set(ms);
+                            }
                             if let Some(d)=duration{ctl.duration.set(d.as_millis() as u64)}
                         },
                         Some(AudioEvent::Failed{message,..})=>{loaded=false;ctl.playing.set(false);s.message.set(format!("无法播放音频：{message}"))},
@@ -117,7 +190,7 @@ impl Transport {
             self.message.set("播放器已关闭".into())
         }
     }
-    fn jump(self, delta: i64) {
+    pub(super) fn jump(self, delta: i64) {
         self.send(Command::Seek(
             self.position
                 .get_untracked()
@@ -125,6 +198,16 @@ impl Transport {
                 .min(self.duration.get_untracked()),
             false,
         ))
+    }
+    pub(super) fn rate_button(self) -> View {
+        let t = theme();
+        action("倍速", move || self.send(Command::Rate))
+            .px(px(3.))
+            .child(
+                text(move || format!("{}×", RATES[self.rate.get()]))
+                    .text_size(px(11.5))
+                    .text_color(rgb(t.muted)),
+            )
     }
     pub(super) fn bar(self, doc: state::Document) -> View {
         let t = theme();
@@ -276,15 +359,7 @@ impl Transport {
             .child(time(self.position))
             .child(scrubber)
             .child(time(self.duration))
-            .child(
-                action("倍速", move || self.send(Command::Rate))
-                    .px(px(3.))
-                    .child(
-                        text(move || format!("{}×", RATES[self.rate.get()]))
-                            .text_size(px(11.5))
-                            .text_color(rgb(t.muted)),
-                    ),
-            )
+            .child(self.rate_button())
             .child(dynamic(move || {
                 let muted = self.muted.get();
                 tool(
@@ -299,6 +374,19 @@ impl Transport {
             }))
     }
 }
+#[cfg(test)]
+#[test]
+fn playhead_smooths_jitter_and_snaps_on_seek() {
+    let mut clock = Playhead::default();
+    clock.reset(1200);
+    clock.audio = 1190.;
+    assert_eq!(clock.advance(20.), 1217);
+    clock.audio = 1250.;
+    assert_eq!(clock.advance(20.), 1240);
+    clock.audio = 200.;
+    assert_eq!(clock.advance(20.), 220);
+}
+
 fn export_menu(s: Studio, summary: Signal<bool>, editing: Signal<bool>) -> View {
     let t = theme();
     let anchor = element_ref();

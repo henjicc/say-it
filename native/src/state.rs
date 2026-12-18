@@ -25,6 +25,7 @@ enum Alignment {
 #[derive(Clone, PartialEq)]
 pub struct CueEdit {
     pub index: usize,
+    pub insert: bool,
     pub start: String,
     pub end: String,
     pub text: String,
@@ -77,6 +78,31 @@ pub struct Document {
 }
 
 impl Document {
+    pub fn insert_below(self, index: usize, message: Signal<String>) {
+        if !self.commit_cue(crate::application::Change::Save, message) {
+            return;
+        }
+        let draft = self.track.with_untracked(|track| {
+            let start = track[index].end;
+            let end = track
+                .get(index + 1)
+                .map_or(359_999_999, |next| next.start)
+                .min(start + 2000);
+            (end > start).then(|| CueEdit {
+                index,
+                insert: true,
+                start: start.to_string(),
+                end: end.to_string(),
+                text: String::new(),
+            })
+        });
+        if let Some(draft) = draft {
+            self.edit.set(Some(draft))
+        } else {
+            message.set("下方没有空隙，请先缩短这条字幕。".into())
+        }
+    }
+
     fn new() -> Self {
         Self {
             edit: signal(None),
@@ -108,18 +134,23 @@ impl Document {
             &self.track.get_untracked(),
             &self.text.get_untracked(),
         )
-        .and_then(|cues| {
+        .and_then(|mut cues| {
             if edit.index >= cues.len() {
                 return Err("当前字幕已更改，请重新选择".into());
             }
-            crate::application::change_cue(
-                cues,
-                edit.index,
-                &edit.start,
-                &edit.end,
-                &edit.text,
-                change,
-            )
+            // 插入行只在提交时进入轨道，取消与校验失败不会留下空白字幕或撤销记录。
+            let index = edit.index + usize::from(edit.insert);
+            if edit.insert {
+                cues.insert(
+                    index,
+                    Cue {
+                        start: 0,
+                        end: 0,
+                        text: String::new(),
+                    },
+                );
+            }
+            crate::application::change_cue(cues, index, &edit.start, &edit.end, &edit.text, change)
         });
         match result {
             Ok(cues) => {
@@ -1917,6 +1948,37 @@ mod tests {
     }
 
     #[test]
+    fn inserted_caption_stays_a_draft_and_undo_removes_only_that_row() {
+        let runtime = nsh_core::element::Runtime::default();
+        let _guard = runtime.enter();
+        let (owner, ()) = nsh_core::element::create_root(|| {
+            let doc = Document::new();
+            let message = signal(String::new());
+            let original = crate::application::parse_subtitles(
+                "00:01.000 --> 00:02.000\n甲\n\n00:02.400 --> 00:03.000\n乙",
+            )
+            .unwrap();
+            doc.replace_track(original.clone());
+            doc.insert_below(0, message);
+            assert!(!doc.commit_cue(crate::application::Change::Save, message));
+            assert_eq!(doc.track(), original);
+            doc.edit
+                .update(|edit| edit.as_mut().unwrap().text = "新字幕".into());
+            assert!(doc.commit_cue(crate::application::Change::Save, message));
+            assert_eq!(
+                doc.track()[1],
+                Cue {
+                    start: 2000,
+                    end: 2400,
+                    text: "新字幕".into()
+                }
+            );
+            doc.revert(false);
+            assert_eq!(doc.track(), original);
+        });
+        owner.dispose();
+    }
+    #[test]
     fn batch_actions_commit_unapplied_cue_edits_and_reject_invalid_times() {
         let runtime = nsh_core::element::Runtime::default();
         let _guard = runtime.enter();
@@ -1929,6 +1991,7 @@ mod tests {
                 text: "原文".into(),
             }]);
             doc.edit.set(Some(CueEdit {
+                insert: false,
                 index: 0,
                 start: "1100".into(),
                 end: "900".into(),
@@ -1975,6 +2038,7 @@ mod tests {
             doc.select_alignment(1, message);
             assert_eq!(doc.text.get(), "修改");
             doc.edit.set(Some(CueEdit {
+                insert: false,
                 index: 0,
                 start: "600".into(),
                 end: "400".into(),
