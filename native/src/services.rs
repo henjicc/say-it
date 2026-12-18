@@ -96,6 +96,31 @@ impl Service {
 pub const DEFAULT_MODEL: &str = "默认大模型";
 pub const FOLLOW: &str = "跟随默认大模型";
 impl Preferences {
+    fn caption_service_id(&self) -> Option<&str> {
+        if !self.cloud_captions() {
+            return None;
+        }
+        match self.route(Task::Translate)? {
+            FOLLOW => self.default_service().map(|s| s.id.as_str()),
+            id => Some(id),
+        }
+    }
+
+    // 在其他页面更改模型时，不能把已开启的实时翻译直接交给另一家服务。
+    pub(crate) fn change_models(&mut self, change: impl FnOnce(&mut Self)) -> bool {
+        let before = self.caption_service_id().map(str::to_owned);
+        change(self);
+        if self.style.translate
+            && self
+                .caption_service_id()
+                .is_some_and(|id| Some(id) != before.as_deref())
+        {
+            self.style.translate = false;
+            return true;
+        }
+        false
+    }
+
     pub fn switch_execution(&mut self, target: ExecutionMode, models: engine::Models) {
         if self.execution == target {
             return;
@@ -426,7 +451,7 @@ pub fn form(s: Studio) -> View {
             .masked(true),
         )
         .child(line(
-            "同一服务与模型再次保存会更新密钥。仅在手动提交时发送文本，服务商可能收费。",
+            "同一服务与模型再次保存会更新密钥。助手在提交时发送文本，开启云端实时翻译后会逐句发送字幕。服务商可能收费。",
             12.,
             t.muted,
         ))
@@ -532,6 +557,18 @@ mod tests {
         punctuation: false,
         text_engine: true,
     };
+    #[test]
+    fn switching_a_shared_model_does_not_start_uploading_live_captions() {
+        let mut p = Preferences::default();
+        p.style.translate = true;
+        assert!(p.change_models(|p| {
+            p.selection.shared_translation = true;
+            p.selection
+                .routes
+                .insert(Task::Translate.usage().into(), "example".into());
+        }));
+        assert!(!p.style.translate);
+    }
     #[test]
     fn execution_cloud_pauses_recording_and_never_falls_back_to_local() {
         let mut p = Preferences::default();
@@ -642,19 +679,36 @@ mod tests {
 
     #[test]
     fn cancelling_optimization_stops_before_next_chunk() {
+        check_cancel(Task::Optimize, "已取消字幕优化");
+    }
+
+    #[test]
+    fn cancelling_translation_stops_before_the_next_line() {
+        check_cancel(Task::Translate, "已取消翻译");
+    }
+
+    fn check_cancel(task: Task, expected: &str) {
         use std::io::{BufRead, BufReader, Write};
         let (listener, service, dir) = mock_service();
         let mut settings = Preferences::default();
+        settings.selection.shared_translation = task == Task::Translate;
         settings
             .selection
             .routes
-            .insert(Task::Optimize.usage().into(), service.id.clone());
+            .insert(task.usage().into(), service.id.clone());
         settings.services.push(service);
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let job = engine::Job {
             corrections: Vec::new(),
             page: Page::Captions,
-            source: engine::Source::Text(Task::Optimize, "演示字幕。".repeat(500)),
+            source: engine::Source::Text(
+                task,
+                if task == Task::Translate {
+                    "示例一\n示例二".into()
+                } else {
+                    "演示字幕。".repeat(500)
+                },
+            ),
             settings,
             command: String::new(),
             cue_dir: None,
@@ -686,7 +740,7 @@ mod tests {
         let result = job.run();
         let listener = worker.join().unwrap();
         std::fs::remove_dir_all(dir).unwrap();
-        assert_eq!(result.unwrap_err(), "已取消字幕优化");
+        assert_eq!(result.unwrap_err(), expected);
         listener.set_nonblocking(true).unwrap();
         assert_eq!(
             listener.accept().unwrap_err().kind(),

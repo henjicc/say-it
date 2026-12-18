@@ -87,7 +87,7 @@ impl Job {
                 let mut i = 0;
                 while i < sessions.len() {
                     let (model, session) = &mut sessions[i];
-                    match session.accept(pcm, elapsed, &self.stop) {
+                    match session.accept(pcm, elapsed, &self.stop.capture) {
                         Ok(out) => {
                             emit(self, *model, out)?;
                             i += 1;

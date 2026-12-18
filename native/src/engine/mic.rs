@@ -333,7 +333,7 @@ mod tests {
                         .unwrap();
                     assert!(matches!(events.blocking_recv(), Some(Event::Recording)));
                     assert!(matches!(events.blocking_recv(), Some(Event::Level(_, _))));
-                    job.stop.store(true, Ordering::Release);
+                    job.stop.request();
                     assert!(matches!(
                         commands.recv_timeout(Duration::from_secs(2)),
                         Ok(Command::End)

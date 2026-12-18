@@ -72,6 +72,73 @@ fn profile_for(req: &Request) -> Result<(ProviderProfile, BuiltinSdkAsrRoute), S
     Ok((profile, route))
 }
 
+fn credentials(id: &str, key: String) -> Result<CredentialStoreHandle, String> {
+    if key.trim().is_empty() {
+        return Err("请填写 API Key".into());
+    }
+    Ok(CredentialStoreHandle::from_store(Arc::new(SingleKey(
+        CredentialKey::provider(id, "apiKey")?,
+        Zeroizing::new(key),
+    ))))
+}
+
+fn translation_profile(model: &str, provider: &str) -> Result<ProviderProfile, String> {
+    if provider == providers::BAILIAN_PROVIDER_ID
+        && crate::nsh_wire::QWEN_MT
+            .iter()
+            .any(|m| m.value == model && !m.label.is_empty())
+    {
+        return Ok(providers::bailian_profile());
+    }
+    if provider == providers::VOLCENGINE_PROVIDER_ID
+        && registry::builtin_translation_model(model).is_some_and(|m| m.provider_id == provider)
+    {
+        return Ok(providers::volcengine_profile());
+    }
+    Err("供应商与翻译模型不匹配".into())
+}
+
+// 每句只处理一次。调用方消费译文后才发送下一句，关闭管道即结束任务。
+fn translate(
+    profile: ProviderProfile,
+    keys: CredentialStoreHandle,
+    model: String,
+    pair: crate::nsh_wire::Translation,
+) -> Result<(), String> {
+    send(Reply::Ready)?;
+    let mut reader = io::stdin().lock();
+    loop {
+        let mut size = [0; 4];
+        if let Err(e) = reader.read_exact(&mut size) {
+            if e.kind() == io::ErrorKind::UnexpectedEof {
+                return Ok(());
+            }
+            return Err("翻译输入中断".into());
+        }
+        let len = u32::from_le_bytes(size) as usize;
+        if len == 0 || len > MAX_HEADER as usize {
+            return Err("翻译文本长度无效".into());
+        }
+        let mut bytes = vec![0; len];
+        reader
+            .read_exact(&mut bytes)
+            .map_err(|_| "读取翻译文本失败")?;
+        let text = String::from_utf8(bytes).map_err(|_| "翻译文本编码无效")?;
+        let result = tauri::async_runtime::block_on(providers::sdk_runtime::online::translate_sdk(
+            profile.clone(),
+            keys.clone(),
+            model.clone(),
+            text,
+            pair.source.clone(),
+            pair.target.clone(),
+            tokio_util::sync::CancellationToken::new(),
+            |_| {},
+        ))
+        .map_err(|_| "翻译失败，请检查语言组合、密钥、额度与网络")?;
+        send(Reply::Translated(result))?;
+    }
+}
+
 fn dispatch() -> Result<(), String> {
     let mut header = Zeroizing::new(Vec::new());
     io::stdin()
@@ -81,6 +148,14 @@ fn dispatch() -> Result<(), String> {
         .map_err(|_| "读取任务失败")?;
     let request: Request = serde_json::from_slice(&header).map_err(|_| "无效的识别任务")?;
     drop(header);
+    if let Some(pair) = request.translation {
+        if request.audio.is_some() {
+            return Err("翻译任务不接受音频".into());
+        }
+        let profile = translation_profile(&request.model, &request.provider)?;
+        let keys = credentials(&profile.id, request.key)?;
+        return translate(profile, keys, request.model, pair);
+    }
     let (mut profile, route) = profile_for(&request)?;
     let mut language_hints = Vec::new();
     if profile.id == providers::BAILIAN_PROVIDER_ID {
@@ -99,13 +174,7 @@ fn dispatch() -> Result<(), String> {
         context,
         ..
     } = request;
-    if key.trim().is_empty() {
-        return Err("请填写 API Key".into());
-    }
-    let credentials = CredentialStoreHandle::from_store(Arc::new(SingleKey(
-        CredentialKey::provider(&profile.id, "apiKey")?,
-        Zeroizing::new(key),
-    )));
+    let credentials = credentials(&profile.id, key)?;
     let prefs = customization::normalize(&CustomizationPrefs {
         hotwords: terms
             .into_iter()
@@ -282,8 +351,15 @@ fn stream(
 mod tests {
     use super::*;
     #[test]
+    fn translation_only_accepts_catalogued_models_for_their_provider() {
+        assert!(translation_profile("qwen-mt-lite", "bailian").is_ok());
+        assert!(translation_profile("qwen-mt-lite", "volcengine").is_err());
+        assert!(translation_profile("seed-asr-realtime-2.0", "volcengine").is_err());
+    }
+    #[test]
     fn worker_rejects_cross_provider_and_wrong_audio_mode() {
         let mut r = Request {
+            translation: None,
             model: registry::default_realtime_model().into(),
             provider: "bailian".into(),
             key: String::new(),

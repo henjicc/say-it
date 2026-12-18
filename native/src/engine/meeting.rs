@@ -101,7 +101,7 @@ fn samples(time: Duration) -> usize {
 
 impl Job {
     pub fn record_meeting(&self, dir: &Path) -> Result<(PathBuf, String), String> {
-        let stopped = || self.stop.load(Ordering::Acquire);
+        let stopped = || self.stop.requested();
         if stopped() {
             return Err("已取消录音".into());
         }

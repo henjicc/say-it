@@ -10,7 +10,8 @@ fn main() {
         return;
     }
     let icons=Command::new("node").args(["--input-type=module","-e",r#"
-        import {readFileSync} from 'node:fs'
+        import {VOLCENGINE_MT_LANGUAGES} from '@henjicc/ai-sdk/capabilities/translation/volcengine'
+        import {readFileSync,writeFileSync} from 'node:fs'
         import {findProviderIcon,renderBrandIconSvg} from '@henjicc/ai-sdk/icons'
         const models=JSON.parse(readFileSync('../shared/asr-models.json','utf8'))
         const icons={}
@@ -20,6 +21,7 @@ fn main() {
           const asset=findProviderIcon(key)
           if(asset) icons[id]=['light','dark'].map(theme=>renderBrandIconSvg(asset,{theme,variant:'color',idPrefix:'asr'}))
         }
+        writeFileSync(process.env.OUT_DIR + '/volcengine-languages.json',JSON.stringify(VOLCENGINE_MT_LANGUAGES))
         process.stdout.write(JSON.stringify(icons))
     "#]).output().expect("需要 Node.js 生成供应商图标");
     assert!(

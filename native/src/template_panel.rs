@@ -150,7 +150,9 @@ fn picker_row(s: Studio, tab: usize, confirm: Option<Signal<Option<Confirm>>>) -
             move || {
                 task != Task::Ask
                     && s.prefs.with(|p| p.service(task).is_none())
-                    && s.local_status(Some(task)) == engine::Model::Current
+                    && (s.local_status(Some(task)) == engine::Model::Current
+                        || task == Task::Translate
+                            && s.prefs.with(|p| p.dedicated_translation().is_some()))
             },
             move || {
                 line(

@@ -1,10 +1,7 @@
 use crate::application::{Cue, Export, Layout, Page, Preferences, Recognition};
 use crate::engine::{Event as Update, Job, Source, Task};
 use nsh_core::prelude::*;
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
+use std::sync::{Arc, atomic::Ordering};
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Activity {
@@ -436,7 +433,7 @@ pub struct Studio {
     pub recording_key: Signal<Option<usize>>,
 
     tx: Stored<tokio::sync::mpsc::UnboundedSender<Update>>,
-    stop: Stored<Arc<AtomicBool>>,
+    stop: Stored<Arc<crate::engine::Stop>>,
     cancel: Stored<Arc<crate::cancellation::CancellationFlag>>,
 }
 
@@ -512,12 +509,19 @@ impl Studio {
             self.message.set("请先结束当前任务".into());
             return;
         }
-        self.prefs
-            .update(|p| p.switch_execution(mode, self.available.get_untracked()))
+        self.update_models(|p| p.switch_execution(mode, self.available.get_untracked()))
+    }
+    pub(crate) fn update_models(self, change: impl FnOnce(&mut Preferences)) {
+        let mut paused = false;
+        self.prefs.update(|p| paused = p.change_models(change));
+        if paused {
+            self.message
+                .set("翻译服务已更换。要逐句发送字幕，请在实时字幕中重新开启双语翻译。".into());
+        }
     }
     pub fn assistant_ready(self, task: Task) -> bool {
         if self.prefs.with(|p| p.uses_service(task)) {
-            return self.prefs.with(|p| p.service(task).is_some());
+            return self.prefs.with(|p| p.online_label(task).is_some());
         }
         match task {
             Task::Ask => false,
@@ -657,7 +661,7 @@ impl Studio {
             downloads,
             tx: stored(tx),
             cancel: stored(Arc::default()),
-            stop: stored(Arc::new(AtomicBool::new(false))),
+            stop: stored(Arc::new(crate::engine::Stop::default())),
         };
         s.lab.watch(s);
         effect(move || {
@@ -734,7 +738,7 @@ impl Studio {
             }
         });
         cleanup(move || {
-            s.stop.get().store(true, Ordering::Release);
+            s.stop.get().request();
             s.cancel.get().store(true, Ordering::Release)
         });
         s
@@ -962,7 +966,7 @@ impl Studio {
         self.status.set("准备中".into());
         self.elapsed.set(0);
         self.peaks.set([0.; 32]);
-        let stop = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(crate::engine::Stop::default());
         self.stop.replace(stop.clone());
         let cancel = Arc::new(crate::cancellation::CancellationFlag::new(false));
         self.cancel.replace(cancel.clone());
@@ -1104,7 +1108,7 @@ impl Studio {
             self.cancel.get().store(true, Ordering::Release);
         }
         self.tools.stop();
-        self.stop.get().store(true, Ordering::Release);
+        self.stop.get().request();
         if self.busy.get_untracked() == Some((Page::Transcript, Activity::Mic)) {
             self.busy.set(Some((Page::Transcript, Activity::Saving)));
             self.status.set("正在保存录音…".into());
@@ -1317,7 +1321,7 @@ impl Studio {
                 self.busy.set(None);
                 self.status.set(String::new());
                 if let Err(e) = result {
-                    let stopped = self.stop.get().load(Ordering::Acquire);
+                    let stopped = self.stop.get().requested();
                     for model in self.prefs.get_untracked().comparison.models() {
                         self.comparison.fail_if_running(model, &e, stopped);
                     }

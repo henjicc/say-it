@@ -1,6 +1,6 @@
 //! 独立原生窗口和无界面识别进程之间的单次请求协议。密钥仅在匿名管道内传递。
 use serde::{Deserialize, Serialize};
-pub(crate) const ARG: &str = "--nsh-sdk-stdio-v1";
+pub(crate) const ARG: &str = "--nsh-sdk-stdio-v2";
 pub(crate) const MAX_HEADER: u64 = 1024 * 1024;
 #[derive(Clone, Default, PartialEq, Debug, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -14,8 +14,26 @@ pub struct Bailian {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub speech_noise_threshold: Option<f64>,
 }
+#[derive(Deserialize)]
+pub(crate) struct Preset {
+    pub value: String,
+    pub label: String,
+}
+pub(crate) static QWEN_MT: std::sync::LazyLock<Vec<Preset>> = std::sync::LazyLock::new(|| {
+    serde_json::from_str(include_str!("../../shared/translation-models.json"))
+        .expect("翻译模型目录无效")
+});
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Translation {
+    pub source: String,
+    pub target: String,
+}
+
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Request {
+    #[serde(default)]
+    pub translation: Option<Translation>,
     pub model: String,
     pub provider: String,
     pub key: String,
@@ -31,6 +49,7 @@ pub(crate) enum Reply {
     Partial(String),
     Final(String),
     Transcript(Vec<Segment>),
+    Translated(String),
     Done,
     Error(String),
 }

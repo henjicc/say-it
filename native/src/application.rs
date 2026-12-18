@@ -149,6 +149,7 @@ pub struct ModelChoices {
     pub local_polish: Polish,
     pub assistant_models: std::collections::BTreeMap<String, Polish>,
     pub caption_model: Option<Polish>,
+    pub shared_translation: bool,
     pub routes: std::collections::BTreeMap<String, String>,
 }
 

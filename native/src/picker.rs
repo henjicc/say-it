@@ -189,7 +189,7 @@ impl Picker {
             Self::Asr(_) => "识别模型",
             Self::Compare(_) => "选择语音识别模型",
             Self::Polish => "润色模型",
-            Self::SubtitleModel => "字幕翻译模型",
+            Self::SubtitleModel => "翻译模型",
             Self::DefaultModel => services::DEFAULT_MODEL,
             Self::Usage(task) => task.usage(),
         }
@@ -200,7 +200,7 @@ impl Picker {
                 matches!(self, Self::DefaultModel | Self::Usage(engine::Task::Ask))
             }
             ExecutionMode::Cloud => {
-                matches!(self, Self::Compare(_) | Self::Polish | Self::SubtitleModel)
+                matches!(self, Self::Compare(_) | Self::Polish)
             }
             ExecutionMode::Custom => false,
         })
@@ -276,7 +276,7 @@ impl Picker {
                     if p.route(task) == Some(services::FOLLOW) && p.default_service().is_some() {
                         Some(services::FOLLOW.to_string())
                     } else {
-                        p.service(task).map(application::Service::title)
+                        p.online_label(task)
                     }
                 })
                 .unwrap_or_else(|| {
@@ -290,6 +290,12 @@ impl Picker {
                         .unwrap_or_default()
                 }),
             Self::SubtitleModel => {
+                if s.prefs.with(|p| p.cloud_captions()) {
+                    return Self::Usage(engine::Task::Translate).current(s);
+                }
+                if s.cloud_only() {
+                    return String::new();
+                }
                 let model = s.prefs.with(|p| p.subtitle_model());
                 if s.available.get().local(model) == engine::Model::Current {
                     model.label().into()
@@ -333,15 +339,17 @@ impl Picker {
             Self::SourceLanguage | Self::TargetLanguage => {
                 let local = s
                     .prefs
-                    .with_untracked(|p| p.service(engine::Task::Translate).is_none())
+                    .with_untracked(|p| !p.uses_service(engine::Task::Translate))
                     && s.local_status(Some(engine::Task::Translate)) == engine::Model::Current;
+                let model = s.prefs.with_untracked(|p| p.dedicated_translation());
                 let list = crate::templates::LANGUAGES
                     .iter()
                     .filter(|(code, _)| {
                         if *code == "auto" {
                             self == Self::SourceLanguage
                         } else {
-                            !local || crate::templates::LOCAL.contains(code)
+                            model.is_none_or(|m| m.supports(code))
+                                && (!local || crate::templates::LOCAL.contains(code))
                         }
                     })
                     .map(|v| v.1.to_owned())
@@ -378,6 +386,14 @@ impl Picker {
                         .map(application::Service::title)
                         .collect::<Vec<_>>()
                 }));
+                if task == engine::Task::Translate {
+                    list.extend(s.prefs.with(|p| {
+                        engine::cloud::translations()
+                            .filter(|m| p.offers_translation(*m))
+                            .map(|m| m.label.to_owned())
+                            .collect::<Vec<_>>()
+                    }));
+                }
                 Ok(list)
             }
             Self::Compare(_) => {
@@ -395,7 +411,7 @@ impl Picker {
                     )
                     .collect()
             })),
-            Self::SubtitleModel => Ok(local_options(s, engine::Task::Translate)),
+            Self::SubtitleModel => Self::Usage(engine::Task::Translate).options(s),
             Self::Polish => Ok(local_options(s, engine::Task::Polish)),
         }
     }
@@ -467,8 +483,21 @@ impl Picker {
             Self::Template(tab) => s
                 .prefs
                 .update(|p| p.assistant.templates[tab].active = index),
-            Self::DefaultModel | Self::Usage(_) => s.prefs.update(|p| {
+            Self::SubtitleModel => {
+                Self::Usage(engine::Task::Translate).choose(s, index, entries, devices)
+            }
+            Self::DefaultModel | Self::Usage(_) => s.update_models(|p| {
                 let key = self.title();
+                if self == Self::Usage(engine::Task::Translate) {
+                    p.selection.shared_translation = true;
+                    p.selection.caption_model = None;
+                    if let Some(m) = engine::cloud::translations().find(|m| {
+                        entries.with_untracked(|v| m.label == v[index]) && p.offers_translation(*m)
+                    }) {
+                        p.selection.routes.insert(key.into(), m.id.into());
+                        return;
+                    }
+                }
                 if let Some(service) = p
                     .services
                     .iter()
@@ -514,18 +543,12 @@ impl Picker {
                     p.selection.online_asr.insert(usage, m.id.clone());
                 }
             }),
-            Self::Polish | Self::SubtitleModel => {
+            Self::Polish => {
                 if let Some(model) = Polish::ALL
                     .into_iter()
                     .find(|m| entries.with_untracked(|items| items[index] == m.label()))
                 {
-                    s.prefs.update(|p| {
-                        if self == Self::SubtitleModel {
-                            p.selection.caption_model = Some(model)
-                        } else {
-                            p.selection.local_polish = model
-                        }
-                    })
+                    s.prefs.update(|p| p.selection.local_polish = model)
                 }
             }
         }
@@ -610,6 +633,10 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
         }
         loading.get()
             || kind.paused(s)
+            || matches!(
+                kind,
+                Picker::Usage(engine::Task::Translate) | Picker::SubtitleModel
+            ) && s.busy.get().is_some()
             || kind == Picker::Anchor && s.prefs.with(|p| p.broadcast.mode != 0)
             || kind == Picker::ObsScene && !s.broadcast.can_select()
             || (compare || matches!(kind, Picker::Asr(_))) && s.busy.get().is_some()
@@ -621,29 +648,51 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
     let query = signal(String::new());
     let filter = signal(0usize);
     let provider = signal(0usize);
-    let sources = if matches!(kind, Picker::Usage(_) | Picker::DefaultModel) {
+    let translation = matches!(
+        kind,
+        Picker::Usage(engine::Task::Translate) | Picker::SubtitleModel
+    );
+    let sources = if matches!(
+        kind,
+        Picker::Usage(_) | Picker::DefaultModel | Picker::SubtitleModel
+    ) {
         &["全部", "本地模型", "大模型服务"][..]
     } else {
         &["全部", "本地模型"][..]
     };
-    let source_name = move |i: usize| {
-        if i < sources.len() {
-            sources[i]
+    let builtin = matches!(kind, Picker::Asr(_)) || translation;
+    let source_count = sources.len()
+        + if builtin {
+            engine::cloud::PROVIDERS.len()
         } else {
-            engine::cloud::PROVIDERS[i - 2].1
-        }
+            0
+        };
+    let source_name = move |i: usize| {
+        sources
+            .get(i)
+            .copied()
+            .unwrap_or_else(|| engine::cloud::PROVIDERS[i - sources.len()].1)
+    };
+    let source_index = move |provider: &str| {
+        sources.len()
+            + engine::cloud::PROVIDERS
+                .iter()
+                .position(|(id, _)| *id == provider)
+                .expect("模型目录供应商")
     };
     let source_of = move |v: &str| {
         if matches!(kind, Picker::Asr(_))
             && let Some(m) = engine::cloud::by_label(v)
         {
-            return 2 + engine::cloud::PROVIDERS
-                .iter()
-                .position(|(id, _)| *id == m.provider_id)
-                .expect("模型目录供应商");
+            return source_index(&m.provider_id);
         }
-        if matches!(kind, Picker::Usage(_) | Picker::DefaultModel)
-            && !Polish::ALL.iter().any(|m| m.label() == v)
+        if translation && let Some(m) = engine::cloud::translations().find(|m| m.label == v) {
+            return source_index(m.provider);
+        }
+        if matches!(
+            kind,
+            Picker::Usage(_) | Picker::DefaultModel | Picker::SubtitleModel
+        ) && !Polish::ALL.iter().any(|m| m.label() == v)
         {
             2
         } else {
@@ -942,6 +991,11 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                     && let Some(m) = selected.with(|name| engine::cloud::by_label(name))
                 {
                     crate::provider::brand(&m.provider_id, 15.)
+                } else if translation
+                    && let Some(m) =
+                        engine::cloud::translations().find(|m| selected.with(|v| v == m.label))
+                {
+                    crate::provider::brand(m.provider, 15.)
                 } else {
                     view().child(icon(Page::Models, t.subtle, 15.))
                 }
@@ -1049,6 +1103,19 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                 .justify_between()
         } else {
             row(name, trigger)
+        })
+        .when(translation, |v| {
+            v.child(dynamic(move || {
+                if s.prefs.with(|p| p.cloud_captions()) {
+                    view().child(line(
+                        "翻译输入和字幕共用此模型。翻译时会发送文本，可能收费。",
+                        12.,
+                        t.muted,
+                    ))
+                } else {
+                    view()
+                }
+            }))
         })
         .when(matches!(kind, Picker::Asr(_)), |v| {
             v.child(dynamic(move || {
@@ -1284,68 +1351,54 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                 panel.child(list)
             } else {
                 let compact = pos.width < 500.;
-                let sources = scroll()
+                let source_list = scroll()
                     .flex_none()
                     .w(px(if compact { 116. } else { 160. }))
                     .border_r_1()
                     .border_color(rgb(t.line))
-                    .child(
-                        view().p(px(8.)).children(
-                            (0..if matches!(kind, Picker::Asr(_)) {
-                                2 + engine::cloud::PROVIDERS.len()
-                            } else {
-                                sources.len()
+                    .child(view().p(px(8.)).children((0..source_count).map(|i| {
+                        let title = source_name(i);
+                        dynamic(move || {
+                            if builtin
+                                && i > 0
+                                && !entries.with(|items| items.iter().any(|v| source_of(v) == i))
+                            {
+                                return view();
+                            }
+                            let active = i == provider.get();
+                            action(title, move || {
+                                pending.set(None);
+                                provider.set(i)
                             })
-                                .map(|i| {
-                                    let title = source_name(i);
-                                    dynamic(move || {
-                                        if matches!(kind, Picker::Asr(_))
-                                            && i > 0
-                                            && !entries.with(|items| {
-                                                items.iter().any(|v| source_of(v) == i)
-                                            })
-                                        {
-                                            return view();
-                                        }
-                                        let active = i == provider.get();
-                                        action(title, move || {
-                                            pending.set(None);
-                                            provider.set(i)
-                                        })
-                                        .gap(px(8.))
-                                        .h(px(32.))
-                                        .when(active, |v| v.bg(rgb(t.hover)))
-                                        .when(!compact, |v| {
-                                            if i >= 2 && matches!(kind, Picker::Asr(_)) {
-                                                return v.child(crate::provider::brand(
-                                                    engine::cloud::PROVIDERS[i - 2].0,
-                                                    14.,
-                                                ));
-                                            }
-                                            v.child(glyph(
-                                                if i == 0 {
-                                                    GRID
-                                                } else {
-                                                    icon_path(Page::Models)
-                                                },
-                                                t.subtle,
-                                                14.,
-                                            ))
-                                        })
-                                        .child(
-                                            line(title, 13., if active { t.fg } else { t.muted })
-                                                .flex_1(),
-                                        )
-                                        .child(
-                                            text(move || count(i).len().to_string())
-                                                .font_family(FONT)
-                                                .text_size(px(12.))
-                                                .text_color(rgb(t.subtle)),
-                                        )
-                                    })
-                                }),
-                        ),
-                    );
+                            .gap(px(8.))
+                            .h(px(32.))
+                            .when(active, |v| v.bg(rgb(t.hover)))
+                            .when(!compact, |v| {
+                                if i >= sources.len() {
+                                    return v.child(crate::provider::brand(
+                                        engine::cloud::PROVIDERS[i - sources.len()].0,
+                                        14.,
+                                    ));
+                                }
+                                v.child(glyph(
+                                    if i == 0 {
+                                        GRID
+                                    } else {
+                                        icon_path(Page::Models)
+                                    },
+                                    t.subtle,
+                                    14.,
+                                ))
+                            })
+                            .child(line(title, 13., if active { t.fg } else { t.muted }).flex_1())
+                            .child(
+                                text(move || count(i).len().to_string())
+                                    .font_family(FONT)
+                                    .text_size(px(12.))
+                                    .text_color(rgb(t.subtle)),
+                            )
+                        })
+                    })));
                 panel
                     .child(
                         view()
@@ -1423,7 +1476,7 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                             .flex_1()
                             .min_h(px(0.))
                             .flex_row()
-                            .child(sources)
+                            .child(source_list)
                             .child(list),
                     )
                     .child(
@@ -1439,35 +1492,36 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                                     v.child(button("管理模型", false, move || {
                                         close();
                                         if s.try_go(Page::Models) {
-                                            s.tab.set(
-                                                if matches!(kind, Picker::Asr(_))
-                                                    && s.layout.get_untracked()
-                                                        == application::Layout::Pro
+                                            let source = provider.get_untracked();
+                                            let pro = s.layout.get_untracked()
+                                                == application::Layout::Pro;
+                                            let tab =
+                                                if source == 1 || compare || kind == Picker::Polish
                                                 {
-                                                    crate::provider::FIRST
-                                                        + provider.get_untracked().saturating_sub(2)
-                                                } else if matches!(
-                                                    kind,
-                                                    Picker::Usage(_)
-                                                        | Picker::DefaultModel
-                                                        | Picker::Asr(_)
-                                                ) {
-                                                    2
-                                                } else {
                                                     1
-                                                },
-                                            )
+                                                } else if pro && source >= sources.len() {
+                                                    crate::provider::FIRST + source - sources.len()
+                                                } else if pro && matches!(kind, Picker::Asr(_)) {
+                                                    crate::provider::FIRST
+                                                } else {
+                                                    2
+                                                };
+                                            s.tab.set(tab)
                                         }
                                     }))
                                 },
                             )
                             .when(
-                                matches!(kind, Picker::Asr(_))
+                                (matches!(kind, Picker::Asr(_)) || translation)
                                     && entries.with(|v| v.iter().any(|name| source_of(name) > 1)),
                                 |v| {
                                     v.items_center().child(view().flex_1()).child(
                                         line(
-                                            "云端将接收音频、热词或上下文，可能收费",
+                                            if translation {
+                                                "字幕和助手共用此选择。云端逐句翻译可能收费"
+                                            } else {
+                                                "云端将接收音频、热词或上下文，可能收费"
+                                            },
                                             12.,
                                             t.muted,
                                         )

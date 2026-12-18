@@ -83,6 +83,7 @@ pub fn popup(s: Studio, kind: picker::Picker) -> bool {
     };
     std::env::args_os().nth(11).is_some_and(|v| {
         v == key
+            || (v == "mtpicker" && matches!(kind, SubtitleModel | Usage(engine::Task::Translate)))
             || (v == "sdkpicker" && key == "model")
             || (v == "cloud" && kind == Usage(engine::Task::Translate))
     })
@@ -262,7 +263,7 @@ fn Preview() -> impl IntoElement {
                 },
             );
         }),
-        Some(mode @ ("sdk" | "sdkadd" | "sdkpicker")) => {
+        Some(mode @ ("sdk" | "sdkadd" | "sdkpicker" | "mt" | "mtpicker")) => {
             s.prefs.update(|p| {
                 for (id, _) in engine::cloud::PROVIDERS.iter().take(4) {
                     p.asr_keys.insert((*id).into());
@@ -272,6 +273,16 @@ fn Preview() -> impl IntoElement {
                     "qwen-audio-3.1-asr-flash-streaming".into(),
                 );
             });
+            if matches!(mode, "mt" | "mtpicker") {
+                s.prefs.update(|p| {
+                    p.style.translate = true;
+                    p.selection.shared_translation = true;
+                    p.selection.routes.insert(
+                        engine::Task::Translate.usage().into(),
+                        "qwen-mt-flash".into(),
+                    );
+                });
+            }
             if mode == "sdkadd" {
                 s.modal.set(Some((
                     Page::Models,

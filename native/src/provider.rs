@@ -211,7 +211,9 @@ pub fn panel(s: Studio, tab: usize, all: bool) -> View {
     let (id, _) = provider(tab).expect("供应商目录");
     let t = theme();
     let query = signal(String::new());
-    let filter = signal(0usize);
+    let category = signal(0usize);
+    let translation_count = cloud::translations().filter(|m| m.provider == id).count();
+    let select = !all && translation_count > 0;
     let count = move || {
         s.prefs.with(|p| {
             cloud::models()
@@ -219,6 +221,8 @@ pub fn panel(s: Studio, tab: usize, all: bool) -> View {
                 .count()
         })
     };
+    let filter = signal(usize::from(all && untracked(count) == 0));
+    let multiple = cloud::models().filter(|m| m.provider_id == id).count() > 1;
     let both = cloud::models().any(|m| m.provider_id == id && m.category == "realtime")
         && cloud::models().any(|m| m.provider_id == id && m.category == "file");
     let sections = move || {
@@ -236,7 +240,7 @@ pub fn panel(s: Studio, tab: usize, all: bool) -> View {
                             _ => true,
                         }
                     } else {
-                        !q.is_empty() || s.prefs.with(|p| p.visible_asr(m))
+                        !q.trim().is_empty() || s.prefs.with(|p| p.visible_asr(m))
                     }
             })
             .collect::<Vec<_>>();
@@ -254,7 +258,29 @@ pub fn panel(s: Studio, tab: usize, all: bool) -> View {
                 .flex_row()
                 .gap(px(10.))
                 .items_center()
-                .mt(px(if all { 0. } else { 26. }))
+                .mt(px(if all { 0. } else { 28. }))
+                .when(select, |v| {
+                    v.child(dynamic(move || {
+                        let n = s.prefs.with(|p| {
+                            cloud::models()
+                                .filter(|m| m.provider_id == id && p.visible_asr(m))
+                                .count()
+                        });
+                        let shown = s.prefs.with(|p| {
+                            cloud::translations()
+                                .filter(|m| {
+                                    m.provider == id
+                                        && p.asr_visibility.get(m.id).copied().unwrap_or(true)
+                                })
+                                .count()
+                        });
+                        view().w(px(190.)).max_w(relative(0.54)).child(segments(
+                            &["全部", &format!("识别 {n}"), &format!("翻译 {shown}")],
+                            move || category.get(),
+                            move |i| category.set(i),
+                        ))
+                    }))
+                })
                 .when(all, |v| {
                     v.child(
                         segments(
@@ -270,42 +296,129 @@ pub fn panel(s: Studio, tab: usize, all: bool) -> View {
                     )
                 })
                 .child(
-                    editor(
-                        "搜索模型",
-                        "搜索模型",
-                        32.,
-                        move || query.get(),
-                        move |v| query.set(v.into()),
-                    )
-                    .text_size(px(13.))
-                    .min_w(px(0.))
-                    .flex_1(),
+                    view()
+                        .relative()
+                        .justify_center()
+                        .min_w(px(0.))
+                        .flex_1()
+                        .child(
+                            editor(
+                                "搜索模型",
+                                "搜索模型",
+                                32.,
+                                move || query.get(),
+                                move |v| query.set(v.into()),
+                            )
+                            .text_size(px(13.))
+                            .pl(px(36.))
+                            .w_full(),
+                        )
+                        .child(
+                            view()
+                                .absolute()
+                                .left(px(12.))
+                                .pointer_events(PointerEvents::None)
+                                .child(glyph(
+                                    "M17 17l5 5M18 10a8 8 0 1 0-16 0 8 8 0 1 0 16 0",
+                                    t.faint,
+                                    16.,
+                                )),
+                        ),
                 ),
         )
-        .when(!all, |v| {
-            v.child(
+        .child(when(
+            move || {
+                category.get() != 2
+                    && (query.with(|v| v.trim().is_empty())
+                        || cloud::models().any(|m| m.provider_id == id && matches(m, &query.get())))
+            },
+            move || {
                 view()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .pt(px(20.))
-                    .pb(px(4.))
-                    .child(group("识别模型").pt(px(0.)).pb(px(0.)))
-                    .child(
-                        action("添加模型", move || {
-                            s.modal.set(Some((Page::Models, tab + PROVIDERS.len())))
+                    .when(!all, |v| {
+                        v.child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .pt(px(24.))
+                                .pb(px(4.))
+                                .child(group("识别模型").pt(px(0.)).pb(px(0.)))
+                                .child(when(
+                                    move || multiple || count() > 0,
+                                    move || {
+                                        action("添加模型", move || {
+                                            s.modal.set(Some((Page::Models, tab + PROVIDERS.len())))
+                                        })
+                                        .disabled(move || {
+                                            !s.prefs.with(|p| p.asr_keys.contains(id))
+                                        })
+                                        .child(
+                                            text(move || {
+                                                if count() == 0 {
+                                                    "＋ 添加模型".into()
+                                                } else {
+                                                    format!("＋ 添加模型 · {}", count())
+                                                }
+                                            })
+                                            .font_family(FONT)
+                                            .text_color(rgb(t.muted))
+                                            .text_size(px(12.)),
+                                        )
+                                    },
+                                )),
+                        )
+                    })
+                    .child(dynamic(sections))
+            },
+        ))
+        .when(select, |v| {
+            v.child(when(
+                move || {
+                    category.get() != 1
+                        && cloud::translations().any(|m| {
+                            m.provider == id
+                                && m.label
+                                    .to_lowercase()
+                                    .contains(&query.get().trim().to_lowercase())
                         })
-                        .disabled(move || !s.prefs.with(|p| p.asr_keys.contains(id)))
-                        .child(
-                            text(move || format!("＋ 添加模型 · {}", count()))
-                                .font_family(FONT)
-                                .text_color(rgb(t.muted))
-                                .text_size(px(12.)),
-                        ),
-                    ),
-            )
+                },
+                move || {
+                    view()
+                        .child(group("翻译模型").pt(px(32.)))
+                        .child(dynamic(move || {
+                            let needle = query.get().trim().to_lowercase();
+                            view().children(
+                                cloud::translations()
+                                    .filter(|m| {
+                                        m.provider == id && m.label.to_lowercase().contains(&needle)
+                                    })
+                                    .map(|m| {
+                                        let disabled = move || {
+                                            s.mode_locked()
+                                                || !s.prefs.with(|p| p.asr_keys.contains(id))
+                                        };
+                                        let checked = move || {
+                                            s.prefs.with(|p| {
+                                                p.asr_visibility.get(m.id).copied().unwrap_or(true)
+                                            })
+                                        };
+                                        row(
+                                            m.label,
+                                            switch(m.label, checked, move || {
+                                                let value = !untracked(checked);
+                                                s.prefs.update(|p| {
+                                                    p.asr_visibility.insert(m.id.into(), value);
+                                                })
+                                            })
+                                            .disabled(disabled),
+                                        )
+                                        .opacity(move || if disabled() { 0.5_f32 } else { 1. })
+                                    }),
+                            )
+                        }))
+                },
+            ))
         })
-        .child(dynamic(sections))
         .when(!all && id == "bailian", |v| v.child(advanced(s)))
 }
 pub fn directory(s: Studio) -> View {
@@ -378,7 +491,7 @@ fn advanced(s: Studio) -> View {
     };
     let semantic = move || s.prefs.with(|p| p.bailian.semantic_punctuation_enabled);
     view()
-        .mt(px(26.))
+        .mt(px(32.))
         .border_t_1()
         .border_b_1()
         .border_color(rgb(t.line))

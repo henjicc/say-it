@@ -162,6 +162,11 @@ impl Preferences {
             }
             return request.validate(self);
         }
+        if matches!(source, Source::Text(Task::Translate, _))
+            && matches!(page, Page::Assistant | Page::Captions)
+        {
+            return self.check_translation(page == Page::Captions);
+        }
         if let Source::Text(Task::Optimize, _) = source {
             if page != Page::Captions {
                 return Err("请从字幕编辑器启动 AI 优化");
@@ -177,11 +182,10 @@ impl Preferences {
                 _ => Recognition::for_source(page, false),
             };
             self.online_asr(usage)?;
+            if page == Page::Captions && matches!(source, Source::Live) && self.style.translate {
+                self.check_translation(true)?;
+            }
             if self.execution == crate::application::ExecutionMode::Cloud {
-                if page == Page::Captions && matches!(source, Source::Live) && self.style.translate
-                {
-                    return Err("纯云端模式下请先关闭本地字幕翻译");
-                }
                 if page == Page::Dictation && self.polish {
                     return Err("纯云端听写请先关闭本地智能润色");
                 }
@@ -256,6 +260,22 @@ pub enum Event {
     Complete(Result<String, String>),
 }
 
+#[derive(Default)]
+pub(crate) struct Stop {
+    capture: AtomicBool,
+    translation: crate::cancellation::CancellationFlag,
+}
+impl Stop {
+    // 识别需要收完最后一段音频，翻译不能继续提交队列里的文本。
+    pub(crate) fn request(&self) {
+        self.translation.store(true, Ordering::Release);
+        self.capture.store(true, Ordering::Release);
+    }
+    pub(crate) fn requested(&self) -> bool {
+        self.capture.load(Ordering::Acquire)
+    }
+}
+
 pub struct Job {
     pub(crate) corrections: Vec<(String, String)>,
     pub page: Page,
@@ -265,7 +285,7 @@ pub struct Job {
     pub credentials: Option<PathBuf>,
     pub source: Source,
     pub settings: Preferences,
-    pub stop: Arc<AtomicBool>,
+    pub(crate) stop: Arc<Stop>,
     pub(crate) cancel: Arc<crate::cancellation::CancellationFlag>,
     pub tx: UnboundedSender<Event>,
 }
@@ -289,6 +309,9 @@ pub enum Model {
 
 impl Preferences {
     pub fn subtitle_model(&self) -> Polish {
+        if self.selection.shared_translation {
+            return self.local_model(Some(Task::Translate));
+        }
         self.selection
             .caption_model
             .unwrap_or(self.selection.local_polish)
@@ -519,23 +542,24 @@ impl Job {
             && self.settings.style.translate
             && matches!(self.source, Source::Live)
         {
-            if llm_model(&self.settings, self.settings.subtitle_model()).map(|v| v.1)
-                != Ok(Model::Current)
-            {
-                return Err(
-                    "实时翻译需要 SayIt Polish v2.2 模型，请在模型页选择或关闭实时翻译".into(),
-                );
+            if !self.settings.cloud_captions() {
+                if llm_model(&self.settings, self.settings.subtitle_model()).map(|v| v.1)
+                    != Ok(Model::Current)
+                {
+                    return Err(
+                        "实时翻译需要 SayIt Polish v2.2 模型，请在模型页选择或关闭实时翻译".into(),
+                    );
+                }
+                engine_path()?;
             }
-            engine_path()?;
             return std::thread::scope(|scope| {
                 let (tx, rx) = tokio::sync::mpsc::channel(8);
-                let cancel = Arc::new(crate::cancellation::CancellationFlag::new(false));
-                let worker = cancel.clone();
+                let cancel = &self.stop.translation;
                 let translator = std::thread::Builder::new()
                     .name("sayit-caption-translation".into())
-                    .spawn_scoped(scope, move || self.translate_live(rx, &worker))
+                    .spawn_scoped(scope, move || self.translate_live(rx))
                     .map_err(|e| e.to_string())?;
-                let result = self.recognize(Some((tx, &cancel)), None, None);
+                let result = self.recognize(Some(tx), None, None);
                 cancel.store(true, Ordering::Release);
                 translator.join().map_err(|_| "字幕翻译线程异常退出")?;
                 result
@@ -546,10 +570,7 @@ impl Job {
 
     fn recognize(
         &self,
-        mut translate: Option<(
-            tokio::sync::mpsc::Sender<(u64, String)>,
-            &crate::cancellation::CancellationFlag,
-        )>,
+        mut translate: Option<tokio::sync::mpsc::Sender<(u64, String)>>,
         recording: Option<&mut trace::Recording>,
         original: Option<&mut String>,
     ) -> Result<String, String> {
@@ -611,11 +632,12 @@ impl Job {
                     let start = cue.start;
                     let text = cue.text.clone();
                     self.send(Event::Sentence(cue, words))?;
-                    if let Some((tx, cancel)) = &translate
+                    if let Some(tx) = &translate
+                        && !self.stop.requested()
                         && let Err(e) = tx.try_send((start, text.clone()))
                     {
                         if matches!(e, tokio::sync::mpsc::error::TrySendError::Full(_)) {
-                            cancel.store(true, Ordering::Release);
+                            self.stop.translation.store(true, Ordering::Release);
                             self.send(Event::TranslationError(
                                 "翻译速度跟不上语音，已暂停翻译，原文字幕继续运行".into(),
                             ))?;
@@ -639,7 +661,7 @@ impl Job {
             |session, pcm| {
                 samples += pcm.len() as u64;
                 let elapsed = samples * 1000 / TARGET_SAMPLE_RATE as u64;
-                receive(session.accept(pcm, elapsed, &self.stop)?)
+                receive(session.accept(pcm, elapsed, &self.stop.capture)?)
             },
             recording,
         )?;
@@ -712,7 +734,7 @@ impl Job {
                 decode::decode_with_symphonia(
                     path.to_str().ok_or("文件路径不是有效的 Unicode")?,
                     &mut || {
-                        if self.stop.load(Ordering::Acquire) {
+                        if self.stop.requested() {
                             Err("已取消转写".into())
                         } else {
                             Ok(())
@@ -752,7 +774,7 @@ impl Job {
                     Ok(session)
                 });
                 if result.is_err() {
-                    self.stop.store(true, Ordering::Release);
+                    self.stop.request();
                 }
                 let captured = input.join().map_err(|_| "录音线程异常退出")?;
                 let session = result?;
@@ -768,7 +790,7 @@ impl Job {
         feed: &mut impl FnMut(&[f32]) -> Result<(), String>,
         mut recording: Option<&mut trace::Recording>,
     ) -> Result<(), String> {
-        if self.stop.load(Ordering::Acquire) {
+        if self.stop.requested() {
             return Err("已取消录音".into());
         }
         let dictation = self.page == Page::Dictation;
@@ -790,7 +812,7 @@ impl Job {
             rx,
             overrun,
         } = input;
-        if self.stop.load(Ordering::Acquire) {
+        if self.stop.requested() {
             return Err("已取消录音".into());
         }
         let mut dsp = matches!(
@@ -831,7 +853,7 @@ impl Job {
         #[cfg(not(windows))]
         drop(started);
         self.send(Event::Recording)?;
-        while !self.stop.load(Ordering::Acquire) {
+        while !self.stop.requested() {
             #[cfg(windows)]
             if let Some(mute) = &mut mute {
                 mute.poll();
@@ -875,6 +897,22 @@ impl Job {
         let p = &self.settings;
         if text.trim().is_empty() {
             return Err("请先输入文本".into());
+        }
+        if task == Task::Translate
+            && (self.page == Page::Captions && p.cloud_captions()
+                || self.page == Page::Assistant && p.dedicated_translation().is_some())
+        {
+            self.send(Event::Status("正在翻译"))?;
+            let translator = cloud::Translator::open(self, &self.cancel)?;
+            if self.page == Page::Assistant {
+                return translator.translate(text, &self.cancel);
+            }
+            let mut lines = Vec::new();
+            for source in text.lines() {
+                let value = translator.translate(source, &self.cancel)?;
+                lines.push(self.translated_line(source, &value));
+            }
+            return Ok(lines.join("\n"));
         }
         // 仅助手中明确提交的文本使用此处的大模型服务。
         let output = if self.page == Page::Assistant && p.uses_service(task) {
@@ -997,24 +1035,37 @@ impl Job {
             let mut output = Vec::new();
             for part in text.lines() {
                 let translated = client.generate(part, &head, &plain(part), &tail).await?;
-                let translated = translated.lines().collect::<Vec<_>>().join(" ");
-                output.push(if p.caption_bilingual {
-                    format!("{part}\u{2028}{translated}")
-                } else {
-                    translated
-                })
+                output.push(self.translated_line(part, &translated));
             }
             Ok(output.join("\n"))
         })
     }
 
+    fn translated_line(&self, source: &str, translation: &str) -> String {
+        let text = translation.lines().collect::<Vec<_>>().join(" ");
+        if self.settings.caption_bilingual {
+            format!("{source}\u{2028}{text}")
+        } else {
+            text
+        }
+    }
     // 实时识别不能等待翻译。整个字幕会话共享一个已加载的模型，停止时取消正在生成的句子。
-    fn translate_live(
-        &self,
-        mut rx: tokio::sync::mpsc::Receiver<(u64, String)>,
-        cancel: &crate::cancellation::CancellationFlag,
-    ) {
+    fn translate_live(&self, mut rx: tokio::sync::mpsc::Receiver<(u64, String)>) {
+        let cancel = &self.stop.translation;
         let run = || -> Result<(), String> {
+            if self.settings.cloud_captions() {
+                let translator = cloud::Translator::open(self, cancel)?;
+                let rules = self.settings.subtitle_rules();
+                while let Some((at, source)) = rx.blocking_recv() {
+                    let value = translator.translate(&source, cancel)?;
+                    let text = value.lines().collect::<Vec<_>>().join(" ");
+                    self.send(Event::Translation(
+                        at,
+                        crate::application::caption_text(&text, &rules, false)?,
+                    ))?;
+                }
+                return Ok(());
+            }
             let (model, _) = llm_model(&self.settings, self.settings.subtitle_model())?;
             let runtime = local_runtime()?;
             let lang = LANGUAGES[self.settings.language];
@@ -1278,6 +1329,13 @@ mod tests {
         );
     }
     #[test]
+    fn stop_cancels_queued_translation_without_aborting_recognition() {
+        let stop = Stop::default();
+        stop.request();
+        assert!(stop.translation.load(Ordering::Acquire));
+        assert!(stop.requested());
+    }
+    #[test]
     fn unsupported_live_translation_stops_before_audio_capture() {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let mut settings = Preferences::default();
@@ -1295,10 +1353,11 @@ mod tests {
             credentials: None,
             source: Source::Live,
             settings,
-            stop: Arc::new(AtomicBool::new(true)),
+            stop: Arc::default(),
             cancel: Arc::default(),
             tx,
         };
+        job.stop.request();
         assert!(job.run().unwrap_err().contains("v2.2"));
         assert!(rx.try_recv().is_err());
     }

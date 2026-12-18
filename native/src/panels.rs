@@ -392,7 +392,6 @@ fn uses(s: Studio, pro: bool) -> View {
             },
         ))
         .child(dropdown(s, Picker::Polish))
-        .child(dropdown(s, Picker::SubtitleModel))
         .when(pro, |v| {
             v.children([Task::Edit, Task::Ask].map(|task| dropdown(s, Picker::Usage(task))))
         })
@@ -463,7 +462,7 @@ pub fn model_folder(s: Studio) -> View {
                 })),
         )
         .child(line(
-            "下载的模型保存在测试版中，优先于此目录。翻译和纪要需要 SayIt Polish v2.2。",
+            "下载的模型保存在测试版中，优先于此目录。本地翻译和纪要需要 SayIt Polish v2.2。",
             12.,
             t.muted,
         ))
@@ -1028,12 +1027,22 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
             .child(pref(s, "双语字幕", |p| &mut p.caption_bilingual))
             .child(
                 button("翻译字幕", true, move || s.translate_track()).disabled(move || {
-                    s.cloud_only()
+                    s.prefs.with(|p| p.check_translation(true).is_err())
                         || s.captions.text.with(String::is_empty)
                         || s.busy.get().is_some()
                 }),
             )
-            .child(line("使用本地模型翻译当前字幕，保留时间轴。", 12., t.muted)),
+            .child(dynamic(move || {
+                view().child(line(
+                    if s.prefs.with(|p| p.cloud_captions()) {
+                        "按句发送当前字幕，可能产生费用。"
+                    } else {
+                        "使用本地模型翻译当前字幕，保留时间轴。"
+                    },
+                    12.,
+                    t.muted,
+                ))
+            })),
         (Page::Captions, 4) => filters(s),
         (Page::Captions, 5) => style(s),
         (Page::Captions, 6) => crate::broadcast::panel(s),
@@ -1277,15 +1286,15 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
                                 move |v| s.assistant.text.set(v.into()),
                             ))
                             .child(when(
-                                move || s.prefs.with(|p| p.service(task).is_some()),
+                                move || s.prefs.with(|p| p.online_label(task).is_some()),
                                 move || {
                                     text(move || {
                                         s.prefs.with(|p| {
-                                            p.service(task)
+                                            p.online_label(task)
                                                 .map(|service| {
                                                     format!(
                                                         "提交后会将文本和指令发送给 {}，可能收费。",
-                                                        service.title()
+                                                        service
                                                     )
                                                 })
                                                 .unwrap_or_default()
