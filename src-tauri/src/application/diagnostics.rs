@@ -399,6 +399,10 @@ pub(crate) fn redact_paths(text: &str) -> String {
     prefixes.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
     for (prefix, replacement) in prefixes {
         out = replace_path_prefix(&out, &prefix, replacement);
+        if prefix.contains('\\') {
+            let escaped = prefix.replace('\\', "\\\\");
+            out = replace_path_prefix(&out, &escaped, replacement);
+        }
         let alt = if prefix.contains('\\') {
             prefix.replace('\\', "/")
         } else {
@@ -408,8 +412,8 @@ pub(crate) fn redact_paths(text: &str) -> String {
             out = replace_path_prefix(&out, &alt, replacement);
         }
     }
-    // 再兜底脱敏通用 \Users\<name>、/Users/<name>、/home/<name>（大小写不敏感，且不在含空格用户名处提前截断）。
-    for marker in ["\\users\\", "/users/", "/home/"] {
+    // 再兜底脱敏通用用户目录段（大小写不敏感，覆盖 JSON/Debug 双反斜杠转义路径且不在含空格用户名处提前截断）。
+    for marker in ["\\\\users\\\\", "\\users\\", "/users/", "/home/"] {
         let mut cursor = 0;
         while cursor < out.len() {
             let lower = out[cursor..].to_ascii_lowercase();
@@ -1001,6 +1005,11 @@ mod tests {
         assert_eq!(
             redact_paths(&win_space),
             r"failed to open c:\users\<user>\AppData\Local\model.gguf"
+        );
+        let win_escaped = format!(r"failed to open C:\\{}\\{}\\AppData\\Local\\model.gguf", "Users", "example");
+        assert_eq!(
+            redact_paths(&win_escaped),
+            r"failed to open C:\\Users\\<user>\\AppData\\Local\\model.gguf"
         );
         let mac = format!("error at /{}/{}/Library/Application Support/m.gguf", "Users", "example");
         assert_eq!(

@@ -1008,6 +1008,7 @@ impl Drop for AsrGpuTurn {
 #[derive(Default)]
 struct Resident {
     plugin_id: Option<String>,
+    loading: bool,
     load_error: Option<String>,
 }
 
@@ -1561,10 +1562,17 @@ async fn ensure_loaded(spec: &LocalModelSpec) -> Result<(Link, bool), String> {
 static IDLE_REAPER_RUNNING: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
-struct IdleReaperGuard;
+struct IdleReaperGuard(bool);
+impl IdleReaperGuard {
+    fn disarm(&mut self) {
+        self.0 = false;
+    }
+}
 impl Drop for IdleReaperGuard {
     fn drop(&mut self) {
-        IDLE_REAPER_RUNNING.store(false, std::sync::atomic::Ordering::Release);
+        if self.0 {
+            IDLE_REAPER_RUNNING.store(false, std::sync::atomic::Ordering::Release);
+        }
     }
 }
 
@@ -1584,7 +1592,7 @@ fn ensure_idle_reaper_running() {
 
 /// 进程级单实例闲置回收器：闲置满 `LINGER` 且未配置常驻时结束本地推理子进程。
 async fn release_when_idle() {
-    let _guard = IdleReaperGuard;
+    let mut guard = IdleReaperGuard(true);
     loop {
         let idle = runtime()
             .last_used
@@ -1596,8 +1604,9 @@ async fn release_when_idle() {
         }
         let mut process = runtime().process.lock().await;
         if process.is_none() {
-            // 在持有 process 锁期间清零标记，防止退出释放锁与 ensure_loaded 获取锁之间丢失回收器。
+            // 在持有 process 锁期间清零标记并解除 Drop 守卫，防止退出后覆写新回收器的运行标志。
             IDLE_REAPER_RUNNING.store(false, std::sync::atomic::Ordering::Release);
+            guard.disarm();
             return;
         }
         // 等锁的这会儿可能刚好又有人用上了。
@@ -1614,9 +1623,10 @@ async fn release_when_idle() {
             tokio::time::sleep(LINGER).await;
             continue;
         }
-        // 丢掉句柄即结束进程，显存随之释放；同样在锁内清零标志保证与 ensure_loaded 原子交接。
+        // 丢掉句柄即结束进程，显存随之释放；同样在锁内清零标志并解除 Drop 守卫，保证与 ensure_loaded 原子交接。
         *process = None;
         IDLE_REAPER_RUNNING.store(false, std::sync::atomic::Ordering::Release);
+        guard.disarm();
         return;
     }
 }
@@ -1884,11 +1894,18 @@ pub(crate) async fn summarize(
 /// 设置要常驻的模型包并立即加载；`None` 取消常驻，已加载的进程按闲置时间照常回收。
 pub(crate) fn set_resident(spec: Option<LocalModelSpec>, app: &tauri::AppHandle) {
     let plugin_id = spec.as_ref().map(|spec| spec.plugin_id.clone());
+    let already_loaded = plugin_id.as_deref().is_some_and(has_loaded_plugin);
     if let Ok(mut resident) = runtime().resident.lock() {
-        if resident.plugin_id == plugin_id {
+        if resident.plugin_id == plugin_id
+            && (plugin_id.is_none() || resident.loading || already_loaded)
+        {
             return;
         }
-        *resident = Resident { plugin_id, load_error: None };
+        *resident = Resident {
+            plugin_id,
+            loading: spec.is_some(),
+            load_error: None,
+        };
     }
     let Some(spec) = spec else {
         return;
@@ -1898,6 +1915,7 @@ pub(crate) fn set_resident(spec: Option<LocalModelSpec>, app: &tauri::AppHandle)
         let error = ensure_loaded(&spec).await.err();
         let still_wanted = if let Ok(mut resident) = runtime().resident.lock() {
             if resident.plugin_id.as_deref() == Some(&spec.plugin_id) {
+                resident.loading = false;
                 resident.load_error = error;
                 true
             } else {
@@ -1917,14 +1935,33 @@ pub(crate) fn set_resident(spec: Option<LocalModelSpec>, app: &tauri::AppHandle)
     });
 }
 
+/// 错峰等待加载新润色模型前，若当前常驻意图指向另一个旧模型，立即清除旧常驻意图。
+pub(crate) fn clear_resident_if_different(expected_plugin_id: &str) {
+    if let Ok(mut resident) = runtime().resident.lock() {
+        if resident
+            .plugin_id
+            .as_deref()
+            .is_some_and(|id| id != expected_plugin_id)
+        {
+            *resident = Resident::default();
+        }
+    }
+}
+
 /// 插件面板显示的常驻/自动待命状态。
 pub(crate) fn residency(spec: &LocalModelSpec) -> super::local_asr::cache::ResidencyStatus {
     let status = |state: &str, error| super::local_asr::cache::ResidencyStatus { state: state.into(), error };
     // 进程锁只在加载期间被长时间占着，拿不到就是正在加载。
-    let loaded = runtime()
-        .process
-        .try_lock()
-        .map(|slot| slot.as_ref().is_some_and(|process| process.plugin_id == spec.plugin_id));
+    let loaded = runtime().process.try_lock().map(|mut slot| {
+        let exited = slot
+            .as_mut()
+            .is_some_and(|process| !matches!(process.child.try_wait(), Ok(None)));
+        if exited {
+            *slot = None;
+        }
+        slot.as_ref()
+            .is_some_and(|process| process.plugin_id == spec.plugin_id)
+    });
     let Ok(resident) = runtime().resident.lock() else {
         return status("unloaded", None);
     };
@@ -1932,7 +1969,8 @@ pub(crate) fn residency(spec: &LocalModelSpec) -> super::local_asr::cache::Resid
     match loaded {
         Ok(true) => status("loaded", None),
         _ if wanted && resident.load_error.is_some() => status("failed", resident.load_error.clone()),
-        _ if wanted => status("loading", None),
+        _ if wanted && resident.loading => status("loading", None),
+        Err(_) if wanted => status("loading", None),
         _ if crate::application::model_residency::is_yielded(&spec.plugin_id) => status("yielded", None),
         _ => status("unloaded", None),
     }
@@ -1946,10 +1984,11 @@ pub(crate) fn is_busy() -> bool {
 
 /// 检查指定插件的本地整理模型当前是否实际驻留在子进程中（包括自动待命与 LINGER 态）。
 pub(crate) fn has_loaded_plugin(plugin_id: &str) -> bool {
-    runtime()
-        .process
-        .try_lock()
-        .is_ok_and(|slot| slot.as_ref().is_some_and(|process| process.plugin_id == plugin_id))
+    runtime().process.try_lock().is_ok_and(|mut slot| {
+        slot.as_mut().is_some_and(|process| {
+            process.plugin_id == plugin_id && matches!(process.child.try_wait(), Ok(None))
+        })
+    })
 }
 
 /// 仅在当前无活跃推理且未在加载中时结束指定模型子进程，返回是否已确认处于释放状态。
@@ -2080,6 +2119,11 @@ fn terminate_process_sync(process: Option<Process>) {
 /// 卸载、停用、重装、重新下载模型包和迁移数据目录之前调用；应用退出时也调用。
 /// 给了 `plugin_id` 时只在加载的正是这个模型包时才动。
 pub(crate) fn release(plugin_id: Option<&str>) {
+    if let Ok(mut resident) = runtime().resident.lock() {
+        if plugin_id.is_none() || resident.plugin_id.as_deref() == plugin_id {
+            *resident = Resident::default();
+        }
+    }
     if plugin_id.is_none() {
         release_ime_model();
     }

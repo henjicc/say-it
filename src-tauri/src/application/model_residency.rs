@@ -40,6 +40,8 @@ const RECOVERY_RAM_RESERVE_MB: u64 = 1536;
 
 /// 触发自动让出的危险水位（MB）。
 const PRESSURE_VRAM_FLOOR_MB: u64 = 650;
+/// 独立显卡显存压力判定的最低总显存阈值（MB）：过滤 Windows 核显 128/512MB 伪专用显存，核显统一按物理内存判定。
+const MIN_DISCRETE_VRAM_MB: u64 = 2048;
 const PRESSURE_RAM_FLOOR_MB: u64 = 1024;
 const PRESSURE_MAC_RAM_FLOOR_MB: u64 = 1536;
 
@@ -123,6 +125,21 @@ impl ResourceSnapshot {
         if self.pressure_level > 0 {
             return false;
         }
+        if self.unified_memory {
+            let shared_extra = extra_vram_mb + extra_ram_mb;
+            let avail = if fp.uses_gpu {
+                self.gpu_available_mb
+            } else {
+                self.memory_available_mb
+            };
+            let Some(avail) = avail else {
+                return false;
+            };
+            if fp.uses_gpu && self.gpu_memory_mb == 0 {
+                return false;
+            }
+            return avail >= fp.mb + shared_extra + self.vram_reserve(recovery);
+        }
         if fp.uses_gpu {
             let Some(gpu_avail) = self.gpu_available_mb else {
                 return false;
@@ -134,12 +151,10 @@ impl ResourceSnapshot {
             if gpu_avail < need_vram {
                 return false;
             }
-            if !self.unified_memory {
-                if let Some(mem_avail) = self.memory_available_mb {
-                    let need_ram = extra_ram_mb + self.ram_reserve(recovery);
-                    if mem_avail < need_ram {
-                        return false;
-                    }
+            if let Some(mem_avail) = self.memory_available_mb {
+                let need_ram = extra_ram_mb + self.ram_reserve(recovery);
+                if mem_avail < need_ram {
+                    return false;
                 }
             }
             true
@@ -160,7 +175,7 @@ impl ResourceSnapshot {
                 .memory_available_mb
                 .is_some_and(|avail| avail < PRESSURE_MAC_RAM_FLOOR_MB);
         }
-        let vram_low = self.gpu_memory_mb > 0
+        let vram_low = self.gpu_memory_mb >= MIN_DISCRETE_VRAM_MB
             && self
                 .gpu_available_mb
                 .is_some_and(|avail| avail < PRESSURE_VRAM_FLOOR_MB);
@@ -269,12 +284,21 @@ impl ResidencyController {
         self.recovery_since = None;
     }
 
-    /// 估算尚未加载完毕的 pinned 模型即将占用的显存/内存，防止 auto 与 pinned 并发冷加载挤爆显存。
-    fn pending_pinned_reserve(&self, loaded_ids: &HashSet<String>) -> (u64, u64) {
+    /// 估算尚未加载完毕的 pinned 与 Active auto 模型即将占用的显存/内存，防止并发冷加载挤爆显存。
+    fn pending_active_reserve(&self, loaded_ids: &HashSet<String>) -> (u64, u64) {
         let mut vram = 0u64;
         let mut ram = 0u64;
-        for spec in &self.pinned {
-            if self.is_blocked(&spec.plugin_id) || loaded_ids.contains(&spec.plugin_id) {
+        let mut seen = HashSet::new();
+        let active_specs = self.pinned.iter().chain(
+            self.auto
+                .iter()
+                .filter(|spec| self.auto_states.get(&spec.plugin_id) == Some(&AutoState::Active)),
+        );
+        for spec in active_specs {
+            if self.is_blocked(&spec.plugin_id)
+                || loaded_ids.contains(&spec.plugin_id)
+                || !seen.insert(spec.plugin_id.as_str())
+            {
                 continue;
             }
             let fp = model_footprint(&spec.plugin_id, &spec.engine);
@@ -285,6 +309,18 @@ impl ResidencyController {
             }
         }
         (vram, ram)
+    }
+
+    /// 本地润色进程只保留单个常驻槽位，检查当前是否已有 pinned 或 Active 的润色模型占槽。
+    fn has_active_polish_slot(&self) -> bool {
+        self.pinned
+            .iter()
+            .any(|spec| !self.is_blocked(&spec.plugin_id) && spec.engine == crate::providers::local_llm::ENGINE)
+            || self.auto.iter().any(|spec| {
+                !self.is_blocked(&spec.plugin_id)
+                    && spec.engine == crate::providers::local_llm::ENGINE
+                    && self.auto_states.get(&spec.plugin_id) == Some(&AutoState::Active)
+            })
     }
 
     /// 更新当前被功能选用的 pinned 与 auto 目标清单。
@@ -303,6 +339,22 @@ impl ResidencyController {
         let valid_ids: HashSet<&str> = self.auto.iter().map(|s| s.plugin_id.as_str()).collect();
         self.auto_states.retain(|id, _| valid_ids.contains(id.as_str()));
         self.last_activated.retain(|id, _| valid_ids.contains(id.as_str()));
+        // 润色进程全局单槽：若已有 pinned 润色或超过一个 Active 润色，多余的 auto 润色退回 Deferred。
+        let mut polish_slot_taken = self.pinned.iter().any(|spec| {
+            !self.is_blocked(&spec.plugin_id) && spec.engine == crate::providers::local_llm::ENGINE
+        });
+        for spec in &self.auto {
+            if spec.engine != crate::providers::local_llm::ENGINE {
+                continue;
+            }
+            if self.auto_states.get(&spec.plugin_id) == Some(&AutoState::Active) {
+                if polish_slot_taken {
+                    self.auto_states.insert(spec.plugin_id.clone(), AutoState::Deferred);
+                } else {
+                    polish_slot_taken = true;
+                }
+            }
+        }
 
         let mut decision = Decision {
             sync_needed: true,
@@ -351,13 +403,22 @@ impl ResidencyController {
         // 识别和标点模型优先预热，大模型（润色）排在后面，避免显存刚够识别时被润色挤掉。
         candidates.sort_by_key(|spec| model_footprint(&spec.plugin_id, &spec.engine).yield_priority);
 
-        let (mut planned_vram, mut planned_ram) = self.pending_pinned_reserve(loaded_ids);
+        let (mut planned_vram, mut planned_ram) = self.pending_active_reserve(loaded_ids);
+        let mut polish_slot_taken = self.has_active_polish_slot();
         for spec in candidates {
+            let is_polish = spec.engine == crate::providers::local_llm::ENGINE;
+            if is_polish && polish_slot_taken {
+                self.auto_states.insert(spec.plugin_id.clone(), AutoState::Deferred);
+                continue;
+            }
             let fp = model_footprint(&spec.plugin_id, &spec.engine);
             let already_loaded = loaded_ids.contains(&spec.plugin_id);
             if already_loaded || snapshot.can_fit(fp, planned_vram, planned_ram, false) {
                 self.auto_states.insert(spec.plugin_id.clone(), AutoState::Active);
                 self.last_activated.insert(spec.plugin_id.clone(), now);
+                if is_polish {
+                    polish_slot_taken = true;
+                }
                 if !already_loaded {
                     if fp.uses_gpu {
                         planned_vram += fp.mb;
@@ -487,13 +548,21 @@ impl ResidencyController {
         // 识别优先、润色在后。
         recoverable.sort_by_key(|spec| model_footprint(&spec.plugin_id, &spec.engine).yield_priority);
 
-        let (mut planned_vram, mut planned_ram) = self.pending_pinned_reserve(loaded_ids);
+        let (mut planned_vram, mut planned_ram) = self.pending_active_reserve(loaded_ids);
+        let mut polish_slot_taken = self.has_active_polish_slot();
         let mut fit_list = Vec::new();
         for spec in recoverable {
+            let is_polish = spec.engine == crate::providers::local_llm::ENGINE;
+            if is_polish && polish_slot_taken {
+                continue;
+            }
             let fp = model_footprint(&spec.plugin_id, &spec.engine);
             let already_loaded = loaded_ids.contains(&spec.plugin_id);
             if already_loaded || snapshot.can_fit(fp, planned_vram, planned_ram, true) {
                 fit_list.push(spec.plugin_id.clone());
+                if is_polish {
+                    polish_slot_taken = true;
+                }
                 if !already_loaded {
                     if fp.uses_gpu {
                         planned_vram += fp.mb;
@@ -747,7 +816,11 @@ fn ensure_startup_warmup_scheduled(app: AppHandle) {
             let mut decision = Decision::default();
             ctrl.plan_initial_warmup(&snapshot, &loaded_ids, Instant::now(), &mut decision);
             let (polish, recognizers) = ctrl.effective_resident_specs();
-            let gen = rt.generation.fetch_add(1, Ordering::AcqRel) + 1;
+            let gen = if decision.sync_needed {
+                rt.generation.fetch_add(1, Ordering::AcqRel) + 1
+            } else {
+                rt.generation.load(Ordering::Acquire)
+            };
             (gen, decision, polish, recognizers)
         });
         if let Some((gen, decision, polish, recognizers)) = outcome {
@@ -851,6 +924,9 @@ fn apply_decision(
             }),
         );
     }
+    if polish.is_none() {
+        crate::providers::local_llm::set_resident(None, app);
+    }
     if let Some(release_id) = decision.release_polish_id {
         let _ = crate::providers::local_llm::release_if_idle(&release_id);
     }
@@ -865,6 +941,9 @@ fn apply_decision(
         .is_some_and(|spec| !crate::providers::local_llm::has_loaded_plugin(&spec.plugin_id))
         && crate::providers::local_asr::cache::has_preload_in_flight();
     if stagger_polish {
+        if let Some(ref spec) = polish {
+            crate::providers::local_llm::clear_resident_if_different(&spec.plugin_id);
+        }
         let deferred_app = app.clone();
         tauri::async_runtime::spawn(async move {
             crate::providers::local_asr::cache::wait_preloads_settled().await;
@@ -875,10 +954,16 @@ fn apply_decision(
             if gen != rt.generation.load(Ordering::Acquire) {
                 return;
             }
+            if let Some(ref spec) = polish {
+                if let Ok(mut ctrl) = rt.controller.lock() {
+                    ctrl.last_activated
+                        .insert(spec.plugin_id.clone(), Instant::now());
+                }
+            }
             crate::providers::local_llm::set_resident(polish, &deferred_app);
             let _ = deferred_app.emit("plugin-registry-changed", ());
         });
-    } else {
+    } else if polish.is_some() {
         crate::providers::local_llm::set_resident(polish, app);
     }
     if !decision.events.is_empty() {
@@ -1058,18 +1143,19 @@ mod tests {
         assert!(ctrl.is_yielded("official.llama-polish-4b"));
         assert!(ctrl.is_auto_active("official.transcribe-qwen3-asr-1.7b"));
 
-        // 冷却期内即使显存充裕也不装回。
+        // 冷却期内即使显存充裕也不装回（此时识别模型已在显存中，剩余 6500 MB）。
+        let loaded_asr = HashSet::from(["official.transcribe-qwen3-asr-1.7b".to_string()]);
         let t3 = t2 + Duration::from_secs(20);
-        ctrl.evaluate(&snap_8g(Some(6500), 12000), &HashSet::new(), t3, true);
-        ctrl.evaluate(&snap_8g(Some(6500), 12000), &HashSet::new(), t3 + Duration::from_secs(20), true);
+        ctrl.evaluate(&snap_8g(Some(6500), 12000), &loaded_asr, t3, true);
+        ctrl.evaluate(&snap_8g(Some(6500), 12000), &loaded_asr, t3 + Duration::from_secs(20), true);
         assert!(ctrl.is_yielded("official.llama-polish-4b"));
 
         // 冷却结束后高频事件不提前击穿 15 秒滞回；持续满 15 秒后静默装回。
         let t4 = t2 + YIELD_COOLDOWN + Duration::from_secs(1);
-        ctrl.evaluate(&snap_8g(Some(6500), 12000), &HashSet::new(), t4, true);
-        ctrl.evaluate(&snap_8g(Some(6500), 12000), &HashSet::new(), t4 + Duration::from_secs(10), true);
+        ctrl.evaluate(&snap_8g(Some(6500), 12000), &loaded_asr, t4, true);
+        ctrl.evaluate(&snap_8g(Some(6500), 12000), &loaded_asr, t4 + Duration::from_secs(10), true);
         assert!(ctrl.is_yielded("official.llama-polish-4b"));
-        ctrl.evaluate(&snap_8g(Some(6500), 12000), &HashSet::new(), t4 + RECOVERY_CONFIRM_DURATION, true);
+        ctrl.evaluate(&snap_8g(Some(6500), 12000), &loaded_asr, t4 + RECOVERY_CONFIRM_DURATION, true);
         assert!(ctrl.is_auto_active("official.llama-polish-4b"));
     }
 
@@ -1170,5 +1256,69 @@ mod tests {
         drop(_guard);
         assert!(probe_loaded_ids(&[asr.clone()]).is_empty());
         assert_eq!(crate::providers::local_asr::cache::status(&asr).unwrap().state, "unloaded");
+    }
+
+    #[test]
+    fn igpu_small_dedicated_vram_does_not_trigger_false_vram_pressure() {
+        let mut ctrl = ResidencyController::default();
+        let t0 = Instant::now();
+        let asr = make_spec("official.transcribe-qwen3-asr-0.6b", "transcribe-cpp");
+        let igpu = ResourceSnapshot {
+            gpu_memory_mb: 128,
+            gpu_available_mb: Some(96),
+            memory_mb: 16384,
+            memory_available_mb: Some(8192),
+            unified_memory: false,
+            pressure_level: 0,
+        };
+        ctrl.set_targets(vec![], vec![asr], &igpu, &HashSet::new(), t0, true);
+        let loaded = HashSet::from(["official.transcribe-qwen3-asr-0.6b".to_string()]);
+        let d1 = ctrl.evaluate(&igpu, &loaded, t0 + Duration::from_secs(1), true);
+        let d2 = ctrl.evaluate(
+            &igpu,
+            &loaded,
+            t0 + Duration::from_secs(1) + PRESSURE_CONFIRM_DURATION,
+            true,
+        );
+        assert!(d1.evict_lingering_asr_ids.is_empty());
+        assert!(d2.evict_lingering_asr_ids.is_empty());
+        assert!(!ctrl.is_yielded("official.transcribe-qwen3-asr-0.6b"));
+    }
+
+    #[test]
+    fn at_most_one_polish_model_becomes_auto_active() {
+        let mut ctrl = ResidencyController::default();
+        let t0 = Instant::now();
+        let p4 = make_spec("official.llama-polish-4b", crate::providers::local_llm::ENGINE);
+        let p9 = make_spec("official.llama-polish-9b", crate::providers::local_llm::ENGINE);
+        let snap_24g = ResourceSnapshot {
+            gpu_memory_mb: 24576,
+            gpu_available_mb: Some(22000),
+            memory_mb: 32768,
+            memory_available_mb: Some(20000),
+            unified_memory: false,
+            pressure_level: 0,
+        };
+        ctrl.set_targets(vec![], vec![p9, p4], &snap_24g, &HashSet::new(), t0, true);
+        let active_count = [
+            ctrl.is_auto_active("official.llama-polish-4b"),
+            ctrl.is_auto_active("official.llama-polish-9b"),
+        ]
+        .into_iter()
+        .filter(|&v| v)
+        .count();
+        assert_eq!(active_count, 1);
+
+        let t1 = t0 + LOAD_GRACE_PERIOD + Duration::from_secs(2);
+        ctrl.evaluate(&snap_8g(Some(200), 10000), &HashSet::new(), t1, true);
+        let d = ctrl.evaluate(
+            &snap_8g(Some(200), 10000),
+            &HashSet::new(),
+            t1 + PRESSURE_CONFIRM_DURATION,
+            true,
+        );
+        assert!(d.release_polish_id.is_some());
+        let (polish_after_yield, _) = ctrl.effective_resident_specs();
+        assert!(polish_after_yield.is_none());
     }
 }

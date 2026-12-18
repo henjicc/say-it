@@ -504,6 +504,7 @@ pub(crate) fn set_provider_plugin_enabled(
         .ok_or_else(|| format!("插件 {plugin_id} 不存在"))?;
     if !enabled {
         crate::providers::local_llm::release(Some(&plugin_id));
+        let _ = local_asr_cache::evict_lingering_for(std::slice::from_ref(&plugin_id));
         if let Some(runtime) = runtime {
             plugin_runtime::drain_plugin_namespace(
                 &runtime.source_namespace,

@@ -848,16 +848,35 @@ void sayit_macos_hardware(
     uint64_t *workingSet,
     bool *unifiedMemory
 ) {
-    *memory = NSProcessInfo.processInfo.physicalMemory;
-    *availableMemory = SayItAvailableMemory();
-    id<MTLDevice> device = MTLCreateSystemDefaultDevice();
-    *gpuName = device == nil ? NULL : SayItCopyString(device.name);
-    // 显卡一次能常驻的内存上限；统一内存的 Mac 上它就是本地模型实际可用的「显存」。
-    *workingSet = device == nil ? 0 : device.recommendedMaxWorkingSetSize;
-    *unifiedMemory = device != nil && device.hasUnifiedMemory;
+    @autoreleasepool {
+        *memory = NSProcessInfo.processInfo.physicalMemory;
+        *availableMemory = SayItAvailableMemory();
+        id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+        *gpuName = device == nil ? NULL : SayItCopyString(device.name);
+        // 显卡一次能常驻的内存上限；统一内存的 Mac 上它就是本地模型实际可用的「显存」。
+        *workingSet = device == nil ? 0 : device.recommendedMaxWorkingSetSize;
+        *unifiedMemory = device != nil && device.hasUnifiedMemory;
+    }
 }
 
 static _Atomic int32_t gSayItMemoryPressureLevel = 0;
+
+static bool SayItReadSysctlMemoryPressureLevel(int32_t *outLevel) {
+    int32_t rawLevel = 0;
+    size_t size = sizeof(rawLevel);
+    if (sysctlbyname("kern.memorystatus_vm_pressure_level", &rawLevel, &size, NULL, 0) != 0) {
+        return false;
+    }
+    // macOS kern.memorystatus_vm_pressure_level: 1=NORMAL, 2=WARN, 4=CRITICAL
+    if (rawLevel >= 4) {
+        *outLevel = 2;
+    } else if (rawLevel >= 2) {
+        *outLevel = 1;
+    } else {
+        *outLevel = 0;
+    }
+    return true;
+}
 
 /// 懒初始化内核内存压力事件源，返回当前系统内存压力等级：0=正常，1=警告，2=严重。
 int32_t sayit_macos_memory_pressure_level(void) {
@@ -865,14 +884,8 @@ int32_t sayit_macos_memory_pressure_level(void) {
     static dispatch_source_t pressureSource = nil;
     dispatch_once(&onceToken, ^{
         int32_t initialLevel = 0;
-        size_t size = sizeof(initialLevel);
-        if (sysctlbyname("kern.memorystatus_vm_pressure_level", &initialLevel, &size, NULL, 0) == 0) {
-            // macOS kern.memorystatus_vm_pressure_level: 1=NORMAL, 2=WARN, 4=CRITICAL
-            if (initialLevel >= 4) {
-                gSayItMemoryPressureLevel = 2;
-            } else if (initialLevel >= 2) {
-                gSayItMemoryPressureLevel = 1;
-            }
+        if (SayItReadSysctlMemoryPressureLevel(&initialLevel)) {
+            gSayItMemoryPressureLevel = initialLevel;
         }
         pressureSource = dispatch_source_create(
             DISPATCH_SOURCE_TYPE_MEMORYPRESSURE,
@@ -882,6 +895,12 @@ int32_t sayit_macos_memory_pressure_level(void) {
         );
         if (pressureSource != nil) {
             dispatch_source_set_event_handler(pressureSource, ^{
+                // GCD 回调会将期间合并的事件按位或返回（如 WARN|NORMAL）；直接回查内核实时等级避免锁死在旧警告态。
+                int32_t liveLevel = 0;
+                if (SayItReadSysctlMemoryPressureLevel(&liveLevel)) {
+                    gSayItMemoryPressureLevel = liveLevel;
+                    return;
+                }
                 unsigned long flags = dispatch_source_get_data(pressureSource);
                 if (flags & DISPATCH_MEMORYPRESSURE_CRITICAL) {
                     gSayItMemoryPressureLevel = 2;

@@ -137,8 +137,20 @@ impl<T> ResidentCache<T> {
                 entry
             });
         }
-        // 启用状态刚变过，停用的包不能继续占着内存；把模型句柄带出锁外再析构。
-        let evicted_lingering = self.lingering.drain().map(|(_, item)| item.value).collect();
+        // 仅回收已被挂起或禁用的短期缓存，保留其余刚用完的模型，避免分层让出润色时误清识别缓存。
+        let mut evicted_lingering = Vec::new();
+        let disabled = self.disabled;
+        let all_suspended = self.all_suspended;
+        let suspended = &self.suspended;
+        self.lingering.retain(|key, item| {
+            let blocked = disabled || all_suspended > 0 || suspended.contains_key(&key.plugin_id);
+            if blocked {
+                evicted_lingering.push(item.value.clone());
+                false
+            } else {
+                true
+            }
+        });
         (jobs, evicted_entries, evicted_lingering)
     }
 
@@ -227,7 +239,9 @@ pub(crate) fn has_preload_in_flight() -> bool {
 /// 等待当前所有进行中的后台识别模型预载完成，供弹性托管错峰启动润色模型，避免并发抢占 PCIe 与 Vulkan。
 pub(crate) async fn wait_preloads_settled() {
     loop {
-        let notified = preload_settled_notify().notified();
+        let mut notified = std::pin::pin!(preload_settled_notify().notified());
+        // 先注册等待者再读原子计数，防止计数归零与 notify_waiters() 抢在首次 poll 之前导致丢失唤醒。
+        notified.as_mut().enable();
         if PRELOAD_IN_FLIGHT.load(Ordering::Acquire) == 0 {
             return;
         }
@@ -897,5 +911,20 @@ mod tests {
             .expect("预载计数归零后等待方应立即被唤醒")
             .unwrap();
         assert!(!has_preload_in_flight());
+    }
+
+    #[test]
+    fn reconcile_preserves_unblocked_lingering_models() {
+        let spec = spec();
+        let key = ModelKey::from(&spec);
+        let mut cache = ResidentCache::<usize>::default();
+        let value = Arc::new(9);
+        cache.linger(&spec, value.clone()).unwrap();
+        cache.reconcile(vec![]);
+        assert!(cache.lingering.contains_key(&key));
+
+        cache.suspended.insert(spec.plugin_id.clone(), 1);
+        cache.reconcile(vec![]);
+        assert!(!cache.lingering.contains_key(&key));
     }
 }
