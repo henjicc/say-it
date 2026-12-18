@@ -134,6 +134,31 @@ pub(crate) enum Interpreted {
 }
 
 #[derive(Serialize, Deserialize)]
+pub(crate) enum CustomizationOp {
+    Push {
+        hotwords: Vec<(String, i32)>,
+        existing_ids: std::collections::BTreeMap<String, String>,
+    },
+    Pull,
+    Clear {
+        existing_ids: std::collections::BTreeMap<String, String>,
+    },
+}
+#[derive(Serialize, Deserialize)]
+pub(crate) struct CustomizationRequest {
+    pub provider: String,
+    pub key: String,
+    pub op: CustomizationOp,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct CustomizationResult {
+    pub ok: bool,
+    pub vocabulary_ids: std::collections::BTreeMap<String, String>,
+    pub hotwords: Option<Vec<(String, i32)>>,
+    pub message: String,
+}
+
+#[derive(Serialize, Deserialize)]
 pub(crate) struct Request {
     #[serde(default)]
     pub interpret: Option<Interpret>,
@@ -145,14 +170,18 @@ pub(crate) struct Request {
     pub provider: String,
     pub key: String,
     pub audio: Option<std::path::PathBuf>,
-    pub terms: Vec<String>,
+    #[serde(default)]
+    pub weighted_terms: Vec<(String, i32)>,
     pub context: String,
     #[serde(default)]
     pub bailian: Bailian,
+    #[serde(default)]
+    pub bailian_vocab_ids: std::collections::BTreeMap<String, String>,
 }
 #[derive(Serialize, Deserialize)]
 pub(crate) enum Reply {
     Packages(PackageResult),
+    Customization(CustomizationResult),
     Ready,
     Interpreted(Interpreted),
     Partial(String),

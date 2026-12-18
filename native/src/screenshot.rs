@@ -503,6 +503,57 @@ fn Preview() -> impl IntoElement {
                 s.modal.set(Some((Page::Lexicon, 3)));
             }
         }
+        Some(
+            op @ ("hotwordssync" | "hotwordsclear" | "hotwordsproposal" | "contextpreview"
+            | "personamodal" | "personabg"),
+        ) => {
+            s.prefs.update(|p| {
+                p.hotwords = vec![
+                    application::Hotword {
+                        text: "Antigravity".into(),
+                        weight: 4,
+                    },
+                    application::Hotword {
+                        text: "说吧".into(),
+                        weight: 5,
+                    },
+                    application::Hotword {
+                        text: "Qwen".into(),
+                        weight: 3,
+                    },
+                ];
+                p.context = "本次会议涉及术语：{{hotwords}}。内容为桌面端语音识别技术讨论。".into();
+                p.asr_keys.insert("bailian".into());
+            });
+            s.lexicon.bump_list();
+            if matches!(op, "hotwordssync" | "hotwordsclear" | "hotwordsproposal") {
+                s.lexicon.phase.set(crate::lexicon_panel::SyncPhase::Done);
+                s.lexicon.message.set("已同步到供应商".into());
+                s.lexicon.results.set(vec![crate::lexicon_panel::SyncLine {
+                    provider_id: "bailian".into(),
+                    display_name: "阿里云百炼".into(),
+                    ok: true,
+                    message: "已同步 2 个词表".into(),
+                }]);
+            }
+            if op == "hotwordsproposal" {
+                s.lexicon.proposal.set(Some(crate::mcp::PersonaProposal {
+                    id: "preview-1".into(),
+                    created_at: 1735689600,
+                    source: "mcp".into(),
+                    summary: "基于近期听写记录提炼了常用技术专词与口误替换规则。".into(),
+                    add_hotwords: vec!["Tauri".into(), "Spout2".into()],
+                    context_template: Some("日常讨论桌面端开发、Rust、NSH 与语音识别。".into()),
+                    add_replace_rules: vec![crate::mcp::ProposedReplaceRule {
+                        find: "克劳德".into(),
+                        replacement: "Claude".into(),
+                    }],
+                }));
+            }
+            if matches!(op, "personamodal" | "personabg") {
+                s.modal.set(Some((Page::Lexicon, 0)));
+            }
+        }
         Some("provider") => s.modal.set(Some((Page::Models, 0))),
         Some("dialogue" | "export" | "summary") => {
             s.media(Page::Transcript).set(Some("测试会议.wav".into()));

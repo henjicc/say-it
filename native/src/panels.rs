@@ -113,7 +113,7 @@ pub fn sections(page: Page) -> Vec<(usize, &'static str, &'static str)> {
         }
         Lexicon => vec![
             (0, "热词", "M5 9h15M4 15h15M10 3 6 21M18 3l-4 18"),
-            (2, "上下文", icon_path(Lexicon)),
+            (2, "上下文", "M3 6h18M3 12h12M3 18h15"),
         ],
         Settings => vec![
             (0, "通用", GRID),
@@ -1023,12 +1023,7 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
                     .child(row(
                         "热词与上下文",
                         dynamic(move || {
-                            let count = s.prefs.with(|p| {
-                                p.vocabulary
-                                    .lines()
-                                    .filter(|w| !w.trim().is_empty())
-                                    .count()
-                            });
+                            let count = s.prefs.with(|p| p.hotwords.len());
                             let label = if count == 0 {
                                 "去词库添加".to_string()
                             } else {
@@ -1449,27 +1444,9 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
             .when(!pro, |v| v.child(crate::provider::directory(s)))
             .child(crate::services::list(s)),
         (Page::Lexicon, 1) => crate::rule_panel::panel(s, s.page.get_untracked() == Page::Dictation),
-        (Page::Lexicon, 0) if pro => vocabulary(s),
-        (Page::Lexicon, _) => body
-            .gap(px(8.))
-            .when(tab == 0, |v| {
-                v.child(group("热词")).child(setting(
-                    s,
-                    "热词",
-                    "每行一个词，用于本地润色与纪要",
-                    166.,
-                    |p| &mut p.vocabulary,
-                ))
-            })
-            .when(!pro || tab == 2, |v| {
-                v.child(group("上下文")).child(setting(
-                    s,
-                    "上下文",
-                    "提供术语、场景或书写习惯",
-                    120.,
-                    |p| &mut p.context,
-                ))
-            }),
+        (Page::Lexicon, 0) if pro => crate::lexicon_panel::hotwords_tab(s),
+        (Page::Lexicon, 2) if pro => crate::lexicon_panel::context_tab(s),
+        (Page::Lexicon, _) => crate::lexicon_panel::compact_view(s),
         (Page::History, _) => crate::history::page(s),
         (Page::Developer, _) => crate::developer::page(s, tab),
         (Page::Settings, 0) => body
@@ -2733,92 +2710,5 @@ fn profiles(s: Studio) -> View {
                         )
                     }),
             )
-        }))
-}
-
-fn vocabulary(s: Studio) -> View {
-    let words = computed(move || s.prefs.with(|p| p.vocabulary.clone()));
-    let draft = signal(String::new());
-    let save = move || {
-        let mut entries = words
-            .get_untracked()
-            .lines()
-            .map(str::to_owned)
-            .collect::<Vec<_>>();
-        for word in draft
-            .get_untracked()
-            .split(['，', ',', '、', '\n'])
-            .map(str::trim)
-            .filter(|v| !v.is_empty())
-        {
-            if !entries.iter().any(|v| v == word) {
-                entries.push(word.to_owned())
-            }
-        }
-        if entries.len() > 500 {
-            s.message.set("热词最多 500 个".into());
-            return;
-        }
-        s.prefs.update(|p| p.vocabulary = entries.join("\n"));
-        draft.set(String::new())
-    };
-    view()
-        .child(
-            view()
-                .flex_row()
-                .gap(px(8.))
-                .child(
-                    editor(
-                        "添加热词",
-                        "输入热词，回车添加（人名、品牌、专业术语）",
-                        30.,
-                        move || draft.get(),
-                        move |v| draft.set(v.into()),
-                    )
-                    .flex_1()
-                    .on_submit(move |_: &str| save()),
-                )
-                .child(
-                    button("＋ 添加", true, save)
-                        .disabled(move || draft.with(|v| v.trim().is_empty())),
-                ),
-        )
-        .child(dynamic(move || {
-            let t = theme();
-            let terms = words.get();
-            if terms.is_empty() {
-                return view().items_center().py(px(42.)).child(line(
-                    "还没有热词，在上方输入常用人名、品牌名或术语即可添加。",
-                    12.5,
-                    t.muted,
-                ));
-            }
-            view()
-                .flex_row()
-                .flex_wrap()
-                .pt(px(16.))
-                .gap(px(8.))
-                .children(terms.lines().enumerate().map(|(i, term)| {
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .rounded(px(6.))
-                        .bg(rgb(t.surface))
-                        .border_1()
-                        .border_color(rgb(t.line))
-                        .pl(px(8.))
-                        .child(line(term, 13., t.fg))
-                        .child(remove("删除热词", move || {
-                            s.prefs.update(|p| {
-                                p.vocabulary = p
-                                    .vocabulary
-                                    .lines()
-                                    .enumerate()
-                                    .filter_map(|(n, v)| (n != i).then_some(v))
-                                    .collect::<Vec<_>>()
-                                    .join("\n")
-                            })
-                        }))
-                }))
         }))
 }

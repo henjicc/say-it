@@ -9,6 +9,7 @@ pub fn save(p: &Preferences) -> Result<(), String> {
 fn decode(value: &str) -> serde_json::Result<Preferences> {
     let raw: serde_json::Value = serde_json::from_str(value)?;
     let has_subtitle_filter = raw.get("subtitle_filter").is_some();
+    let has_hotwords = raw.get("hotwords").is_some();
     #[cfg(any(windows, target_os = "macos"))]
     {
         let legacy = raw
@@ -35,6 +36,7 @@ fn decode(value: &str) -> serde_json::Result<Preferences> {
         }
         prefs.caption_languages.normalize();
         prefs.upgrade_subtitle_filter(has_subtitle_filter);
+        prefs.upgrade_hotwords(has_hotwords);
         prefs.snippets = crate::snippets::normalize_snippets(std::mem::take(&mut prefs.snippets));
         crate::rules::upgrade(&mut prefs);
         Ok(prefs)
@@ -43,6 +45,7 @@ fn decode(value: &str) -> serde_json::Result<Preferences> {
     {
         let mut prefs: Preferences = serde_json::from_value(raw)?;
         prefs.upgrade_subtitle_filter(has_subtitle_filter);
+        prefs.upgrade_hotwords(has_hotwords);
         prefs.snippets = crate::snippets::normalize_snippets(std::mem::take(&mut prefs.snippets));
         Ok(prefs)
     }
@@ -140,6 +143,40 @@ fn snippets_migrate_legacy_entries_and_preserve_defaults() {
     let roundtrip = decode(&serde_json::to_string(&p).unwrap()).unwrap();
     assert_eq!(roundtrip.snippets, p.snippets);
     assert!(roundtrip.snippets_homophone_match);
+}
+
+#[cfg(all(test, any(windows, target_os = "macos")))]
+#[test]
+fn hotwords_migrate_legacy_vocabulary_and_render_context_preview() {
+    let p = decode(
+        r#"{"vocabulary":"Antigravity\n说吧, antigravity\n  Qwen  ","context":"术语：{{hotwords}}。"}"#,
+    )
+    .unwrap();
+    assert!(p.vocabulary.is_empty());
+    assert_eq!(p.hotwords.len(), 3);
+    assert_eq!(p.hotwords[0].text, "Antigravity");
+    assert_eq!(p.hotwords[0].weight, crate::application::DEFAULT_HOTWORD_WEIGHT);
+    assert_eq!(p.hotwords[1].text, "说吧");
+    assert_eq!(p.hotwords[2].text, "Qwen");
+    assert_eq!(p.render_context_preview(), "术语：Antigravity 说吧 Qwen。");
+    let json = serde_json::to_string(&p).unwrap();
+    assert!(!json.contains("\"vocabulary\""));
+    let roundtrip = decode(&json).unwrap();
+    assert_eq!(roundtrip.hotwords, p.hotwords);
+
+    // 已有 hotwords 时规范化权重并忽略旧 vocabulary。
+    let weighted = decode(
+        r#"{"vocabulary":"旧词","hotwords":[{"text":"测试词","weight":9},{"text":"测试词","weight":2},{"text":"低权","weight":-3}]}"#,
+    )
+    .unwrap();
+    assert_eq!(weighted.hotwords.len(), 2);
+    assert_eq!(weighted.hotwords[0].weight, 5);
+    assert_eq!(weighted.hotwords[1].weight, 1);
+
+    // 预览超过 400 字符时截断。
+    let mut long_ctx = Preferences::default();
+    long_ctx.context = "中".repeat(500);
+    assert_eq!(long_ctx.render_context_preview().chars().count(), 400);
 }
 
 pub fn preferences(persist: bool, message: Signal<String>) -> (Signal<Preferences>, bool) {

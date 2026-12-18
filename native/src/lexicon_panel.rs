@@ -1,0 +1,1570 @@
+use crate::{
+    application::{
+        DEFAULT_HOTWORD_WEIGHT, ExecutionMode, HOTWORDS_PLACEHOLDER, Hotword, MAX_CONTEXT_CHARS,
+        MAX_CONTEXT_TEMPLATE_CHARS, MAX_HOTWORD_CHARS, MAX_HOTWORD_WEIGHT, MAX_HOTWORDS,
+        MIN_HOTWORD_WEIGHT, local_rules_schema::LocalRule, normalize_hotwords,
+    },
+    engine::cloud::wire::CustomizationOp,
+    mcp::{self, PersonaProposal},
+    state::Studio,
+    widgets::*,
+};
+use nsh_core::{
+    overlay::{Align, Placement},
+    prelude::*,
+};
+
+const TRASH: &str = "M3 6h18M8 6V4h8v2M6 6l1 14h10l1-14M10 11v6M14 11v6";
+const DOWNLOAD: &str = "M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3";
+const SPARKLES: &str =
+    "M12 3l1.9 5.3L19 10l-5.1 1.7L12 17l-1.9-5.3L5 10l5.1-1.7zM5 3v4M3 5h4M19 17v4M17 19h4";
+const UP: &str = "M6 15l6-6 6 6";
+const DOWN_CHEV: &str = "M6 9l6 6 6-6";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum SyncPhase {
+    #[default]
+    Idle,
+    Pending,
+    Syncing,
+    Done,
+    Error,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SyncLine {
+    pub provider_id: String,
+    pub display_name: String,
+    pub ok: bool,
+    pub message: String,
+}
+
+#[derive(Clone, Copy)]
+pub struct LexiconState {
+    pub phase: Signal<SyncPhase>,
+    pub message: Signal<String>,
+    pub results: Signal<Vec<SyncLine>>,
+    pub busy: Signal<bool>,
+    pub locking: Signal<bool>,
+    pub proposal: Signal<Option<PersonaProposal>>,
+    pub list_rev: Signal<u64>,
+    generation: Signal<u64>,
+}
+
+impl LexiconState {
+    pub fn new(preview: bool) -> Self {
+        let initial_proposal = if preview {
+            None
+        } else {
+            mcp::data_dir().and_then(|dir| mcp::read_proposal(&dir))
+        };
+        Self {
+            phase: signal(SyncPhase::Idle),
+            message: signal(String::new()),
+            results: signal(Vec::new()),
+            busy: signal(false),
+            locking: signal(false),
+            proposal: signal(initial_proposal),
+            list_rev: signal(0),
+            generation: signal(0),
+        }
+    }
+
+    pub fn refresh_proposal(self, preview: bool) {
+        if preview {
+            return;
+        }
+        let next = mcp::data_dir().and_then(|dir| mcp::read_proposal(&dir));
+        self.proposal.set(next);
+    }
+
+    pub fn bump_list(self) {
+        self.list_rev.update(|v| *v = v.wrapping_add(1));
+    }
+}
+
+fn has_bailian_sync(s: Studio) -> bool {
+    s.prefs
+        .with(|p| p.execution != ExecutionMode::Local && p.asr_keys.contains("bailian"))
+}
+
+fn has_bailian_sync_untracked(s: Studio) -> bool {
+    s.prefs
+        .with_untracked(|p| p.execution != ExecutionMode::Local && p.asr_keys.contains("bailian"))
+}
+
+fn bump_generation(s: Studio) -> u64 {
+    let next = s.lexicon.generation.get_untracked().wrapping_add(1);
+    s.lexicon.generation.set(next);
+    next
+}
+
+fn reset_sync_status(s: Studio) {
+    s.lexicon.phase.set(SyncPhase::Idle);
+    s.lexicon.message.set(String::new());
+}
+
+fn schedule_push(s: Studio) {
+    if s.preview {
+        return;
+    }
+    if !has_bailian_sync_untracked(s) {
+        reset_sync_status(s);
+        return;
+    }
+    let token = bump_generation(s);
+    s.lexicon.phase.set(SyncPhase::Pending);
+    s.lexicon.message.set("待同步".into());
+    spawn(async move {
+        timer(std::time::Duration::from_millis(1200)).await;
+        if s.lexicon.generation.get_untracked() != token || s.lexicon.busy.get_untracked() {
+            return;
+        }
+        push_now(s, token);
+    });
+}
+
+fn push_now(s: Studio, token: u64) {
+    if s.preview {
+        return;
+    }
+    if !has_bailian_sync_untracked(s) {
+        reset_sync_status(s);
+        return;
+    }
+    s.lexicon.busy.set(true);
+    s.lexicon.phase.set(SyncPhase::Syncing);
+    s.lexicon.message.set("正在同步到供应商…".into());
+    let (hotwords, existing_ids) = s.prefs.with_untracked(|p| {
+        (
+            p.hotwords
+                .iter()
+                .map(|h| (h.text.clone(), h.weight))
+                .collect::<Vec<_>>(),
+            p.bailian_vocab_ids.clone(),
+        )
+    });
+    let empty = hotwords.is_empty();
+    let dir = crate::services::directory();
+    spawn(async move {
+        let outcome = nsh_core::element::blocking(move || {
+            crate::engine::cloud::customization_sync(
+                dir,
+                "bailian",
+                CustomizationOp::Push {
+                    hotwords,
+                    existing_ids,
+                },
+            )
+        })
+        .await
+        .map_err(|e| e.to_string())
+        .and_then(|v| v);
+
+        s.lexicon.busy.set(false);
+        match outcome {
+            Ok(res) => {
+                s.prefs
+                    .update(|p| p.bailian_vocab_ids = res.vocabulary_ids.clone());
+                s.lexicon.results.set(vec![SyncLine {
+                    provider_id: "bailian".into(),
+                    display_name: "阿里云百炼".into(),
+                    ok: res.ok,
+                    message: res.message,
+                }]);
+                if res.ok {
+                    s.lexicon.phase.set(SyncPhase::Done);
+                    s.lexicon.message.set(
+                        if empty {
+                            "已清除供应商词表"
+                        } else {
+                            "已同步到供应商"
+                        }
+                        .into(),
+                    );
+                } else {
+                    s.lexicon.phase.set(SyncPhase::Error);
+                    s.lexicon.message.set("部分供应商同步失败".into());
+                }
+            }
+            Err(err) => {
+                s.lexicon.phase.set(SyncPhase::Error);
+                s.lexicon.message.set(format!("同步失败：{err}"));
+                s.lexicon.results.set(vec![SyncLine {
+                    provider_id: "bailian".into(),
+                    display_name: "阿里云百炼".into(),
+                    ok: false,
+                    message: err,
+                }]);
+            }
+        }
+        // 同步期间若又有新编辑，继续安排一轮同步以防丢失最后更改。
+        let latest = s.lexicon.generation.get_untracked();
+        if latest != token {
+            schedule_push(s);
+        }
+    });
+}
+
+fn pull_now(s: Studio) {
+    if s.preview {
+        s.message.set("预览模式下不连接云端词表".into());
+        return;
+    }
+    if !has_bailian_sync_untracked(s) {
+        reset_sync_status(s);
+        s.message.set("请先开启云端服务并配置阿里云百炼 API Key".into());
+        return;
+    }
+    if s.lexicon.busy.get_untracked() {
+        return;
+    }
+    // 立即作废未触发的自动推送定时器，避免拉取完成后把云端词表多余回推。
+    let _op_gen = bump_generation(s);
+    s.lexicon.busy.set(true);
+    s.lexicon.locking.set(true);
+    s.lexicon.phase.set(SyncPhase::Syncing);
+    s.lexicon.message.set("正在从供应商获取…".into());
+    let dir = crate::services::directory();
+    spawn(async move {
+        let outcome = nsh_core::element::blocking(move || {
+            crate::engine::cloud::customization_sync(dir, "bailian", CustomizationOp::Pull)
+        })
+        .await
+        .map_err(|e| e.to_string())
+        .and_then(|v| v);
+
+        s.lexicon.busy.set(false);
+        s.lexicon.locking.set(false);
+        match outcome {
+            Ok(res) => {
+                if let Some(words) = res.hotwords {
+                    let list = normalize_hotwords(
+                        words
+                            .into_iter()
+                            .map(|(text, weight)| Hotword { text, weight })
+                            .collect(),
+                    );
+                    let count = list.len();
+                    s.prefs.update(|p| {
+                        p.hotwords = list;
+                        p.bailian_vocab_ids = res.vocabulary_ids.clone();
+                    });
+                    s.lexicon.bump_list();
+                    s.lexicon.results.set(vec![SyncLine {
+                        provider_id: "bailian".into(),
+                        display_name: "阿里云百炼".into(),
+                        ok: true,
+                        message: format!("已获取 {count} 条热词"),
+                    }]);
+                } else {
+                    s.prefs
+                        .update(|p| p.bailian_vocab_ids = res.vocabulary_ids.clone());
+                }
+                s.lexicon.phase.set(SyncPhase::Done);
+                s.lexicon.message.set("已从供应商获取".into());
+                s.message.set("获取热词完成".into());
+            }
+            Err(err) => {
+                s.lexicon.phase.set(SyncPhase::Error);
+                s.lexicon.message.set(format!("获取失败：{err}"));
+                s.lexicon.results.set(vec![SyncLine {
+                    provider_id: "bailian".into(),
+                    display_name: "阿里云百炼".into(),
+                    ok: false,
+                    message: err.clone(),
+                }]);
+                s.message.set(format!("获取热词失败：{err}"));
+            }
+        }
+    });
+}
+
+fn clear_now(s: Studio, on_done: impl Fn() + 'static) {
+    if s.preview {
+        on_done();
+        return;
+    }
+    if !has_bailian_sync_untracked(s) {
+        reset_sync_status(s);
+        s.message.set("没有已启用且支持热词的供应商".into());
+        on_done();
+        return;
+    }
+    if s.lexicon.busy.get_untracked() {
+        return;
+    }
+    // 立即作废此前编辑排出的防抖推送，避免刚清除完云端词表又被旧定时器自动重建。
+    let op_gen = bump_generation(s);
+    s.lexicon.busy.set(true);
+    s.lexicon.locking.set(true);
+    s.lexicon.phase.set(SyncPhase::Syncing);
+    s.lexicon.message.set("正在清除供应商词表…".into());
+    let existing_ids = s.prefs.with_untracked(|p| p.bailian_vocab_ids.clone());
+    let dir = crate::services::directory();
+    spawn(async move {
+        let outcome = nsh_core::element::blocking(move || {
+            crate::engine::cloud::customization_sync(
+                dir,
+                "bailian",
+                CustomizationOp::Clear { existing_ids },
+            )
+        })
+        .await
+        .map_err(|e| e.to_string())
+        .and_then(|v| v);
+
+        s.lexicon.busy.set(false);
+        s.lexicon.locking.set(false);
+        match outcome {
+            Ok(res) => {
+                s.prefs
+                    .update(|p| p.bailian_vocab_ids = res.vocabulary_ids.clone());
+                s.lexicon.results.set(vec![SyncLine {
+                    provider_id: "bailian".into(),
+                    display_name: "阿里云百炼".into(),
+                    ok: res.ok,
+                    message: res.message.clone(),
+                }]);
+                if res.ok {
+                    s.lexicon.phase.set(SyncPhase::Done);
+                    s.lexicon.message.set("已清除供应商词表".into());
+                    s.message.set("清除云端词表完成".into());
+                } else {
+                    s.lexicon.phase.set(SyncPhase::Error);
+                    s.lexicon.message.set("部分供应商同步失败".into());
+                    s.message.set(format!("清除云端词表失败：{}", res.message));
+                }
+            }
+            Err(err) => {
+                s.lexicon.phase.set(SyncPhase::Error);
+                s.lexicon.message.set(format!("同步失败：{err}"));
+                s.lexicon.results.set(vec![SyncLine {
+                    provider_id: "bailian".into(),
+                    display_name: "阿里云百炼".into(),
+                    ok: false,
+                    message: err.clone(),
+                }]);
+                s.message.set(format!("清除云端词表失败：{err}"));
+            }
+        }
+        on_done();
+        if s.lexicon.generation.get_untracked() != op_gen {
+            schedule_push(s);
+        }
+    });
+}
+
+pub fn apply_proposal_to_prefs(
+    prefs: &mut crate::application::Preferences,
+    proposal: &PersonaProposal,
+) -> bool {
+    let mut hotwords_changed = false;
+    if !proposal.add_hotwords.is_empty() {
+        let mut existing: std::collections::HashSet<String> = prefs
+            .hotwords
+            .iter()
+            .map(|h| h.text.trim().to_lowercase())
+            .collect();
+        let mut added = Vec::new();
+        for raw in &proposal.add_hotwords {
+            let trimmed: String = raw.trim().chars().take(MAX_HOTWORD_CHARS).collect();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if existing.insert(trimmed.to_lowercase()) {
+                added.push(Hotword::new(trimmed));
+            }
+        }
+        if !added.is_empty() {
+            let mut merged = added;
+            merged.append(&mut prefs.hotwords);
+            prefs.hotwords = normalize_hotwords(merged);
+            hotwords_changed = true;
+        }
+    }
+    if let Some(tpl) = &proposal.context_template {
+        let trimmed: String = tpl
+            .trim()
+            .chars()
+            .take(MAX_CONTEXT_TEMPLATE_CHARS)
+            .collect();
+        if !trimmed.is_empty() {
+            prefs.context = trimmed;
+        }
+    }
+    if !proposal.add_replace_rules.is_empty() {
+        let mut existing_finds: std::collections::HashSet<String> = prefs
+            .rule_table
+            .iter()
+            .filter(|r| r.is_find_mode())
+            .map(|r| r.find.trim().to_lowercase())
+            .collect();
+        let mut added_rules = Vec::new();
+        for rule in &proposal.add_replace_rules {
+            let find = rule.find.trim();
+            if find.is_empty() || !existing_finds.insert(find.to_lowercase()) {
+                continue;
+            }
+            added_rules.push(LocalRule {
+                id: uuid::Uuid::new_v4().to_string(),
+                enabled: true,
+                name: String::new(),
+                pattern: String::new(),
+                flags: "gi".into(),
+                replacement: rule.replacement.clone(),
+                mode: "find".into(),
+                find: find.to_owned(),
+                ..Default::default()
+            });
+        }
+        if !added_rules.is_empty() {
+            prefs.rules = true;
+            prefs.rule_table.extend(added_rules);
+        }
+    }
+    hotwords_changed
+}
+
+fn add_hotwords_from_input(s: Studio, raw: &str) -> bool {
+    if s.lexicon.locking.get_untracked() {
+        return false;
+    }
+    let items: Vec<String> = raw
+        .split(['\n', '，', ',', '、'])
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(|v| v.chars().take(MAX_HOTWORD_CHARS).collect())
+        .collect();
+    if items.is_empty() {
+        return false;
+    }
+    let current_len = s.prefs.with_untracked(|p| p.hotwords.len());
+    if current_len >= MAX_HOTWORDS {
+        s.message.set(format!("热词最多 {MAX_HOTWORDS} 个"));
+        return false;
+    }
+    let mut existing: std::collections::HashSet<String> = s.prefs.with_untracked(|p| {
+        p.hotwords
+            .iter()
+            .map(|h| h.text.trim().to_lowercase())
+            .collect()
+    });
+    let mut to_add = Vec::new();
+    for item in items {
+        if existing.insert(item.to_lowercase()) {
+            to_add.push(Hotword::new(item));
+        }
+    }
+    if to_add.is_empty() {
+        s.message.set("该词已经在热词表中".into());
+        return false;
+    }
+    let available = MAX_HOTWORDS.saturating_sub(current_len);
+    let truncated = to_add.len() > available;
+    to_add.truncate(available);
+    s.prefs.update(|p| {
+        let mut merged = to_add;
+        merged.append(&mut p.hotwords);
+        p.hotwords = normalize_hotwords(merged);
+    });
+    s.lexicon.bump_list();
+    if truncated {
+        s.message.set(format!("已达上限，最多保留 {MAX_HOTWORDS} 个热词"));
+    }
+    schedule_push(s);
+    true
+}
+
+fn remove_hotword_at(s: Studio, index: usize) {
+    if s.lexicon.locking.get_untracked() {
+        return;
+    }
+    let mut removed = false;
+    s.prefs.update(|p| {
+        if index < p.hotwords.len() {
+            p.hotwords.remove(index);
+            removed = true;
+        }
+    });
+    if removed {
+        s.lexicon.bump_list();
+        schedule_push(s);
+    }
+}
+
+pub fn header_right(s: Studio) -> View {
+    let t = theme();
+    view()
+        .flex_row()
+        .items_center()
+        .gap(px(10.))
+        .child(dynamic(move || {
+            let sync_visible = has_bailian_sync(s)
+                || (s.preview && !s.lexicon.results.with(Vec::is_empty));
+            let phase = s.lexicon.phase.get();
+            let msg = s.lexicon.message.get();
+            if !sync_visible || phase == SyncPhase::Idle || msg.is_empty() {
+                return view();
+            }
+            let color = if phase == SyncPhase::Error {
+                RED
+            } else {
+                t.subtle
+            };
+            view().child(line(msg, 12., color))
+        }))
+        .child(
+            text(move || {
+                s.prefs
+                    .with(|p| format!("{} / {MAX_HOTWORDS}", p.hotwords.len()))
+            })
+            .font_family(FONT)
+            .text_size(px(12.))
+            .text_color(rgb(t.subtle)),
+        )
+}
+
+fn proposal_banner(s: Studio) -> View {
+    let t = theme();
+    view().child(dynamic(move || {
+        let Some(proposal) = s.lexicon.proposal.get() else {
+            return view();
+        };
+        let p_apply = proposal.clone();
+        let rules_preview = proposal
+            .add_replace_rules
+            .iter()
+            .map(|r| format!("{} → {}", r.find, r.replacement))
+            .collect::<Vec<_>>()
+            .join("；");
+        let words_preview = proposal.add_hotwords.join("、");
+        let ctx_preview = proposal.context_template.clone().unwrap_or_default();
+
+        view()
+            .rounded(px(8.))
+            .border_1()
+            .border_color(rgb(t.soft_border))
+            .bg(rgb(t.soft))
+            .px(px(14.))
+            .py(px(12.))
+            .gap(px(8.))
+            .child(
+                view()
+                    .flex_row()
+                    .items_start()
+                    .justify_between()
+                    .gap(px(12.))
+                    .child(
+                        view()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .gap(px(4.))
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .child(glyph(SPARKLES, t.accent, 14.))
+                                    .child(
+                                        line("收到外部 AI 的个性设定建议", 12., t.accent)
+                                            .font_weight(FontWeight::SEMIBOLD),
+                                    ),
+                            )
+                            .when(!proposal.summary.is_empty(), |v| {
+                                v.child(line(proposal.summary.clone(), 12., t.fg))
+                            }),
+                    )
+                    .child(
+                        view()
+                            .flex_row()
+                            .flex_none()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(button("忽略", false, move || {
+                                if !s.preview {
+                                    if let Some(dir) = mcp::data_dir() {
+                                        if let Err(err) = mcp::dismiss_proposal(&dir) {
+                                            s.message.set(format!("忽略建议失败：{err}"));
+                                            return;
+                                        }
+                                    }
+                                }
+                                s.lexicon.proposal.set(None);
+                            }))
+                            .child(
+                                primary_face(action("应用建议", move || {
+                                    if s.lexicon.locking.get_untracked() {
+                                        return;
+                                    }
+                                    // 先清理磁盘提案文件，避免清理失败时重复弹出同一提案或吞掉错误。
+                                    if !s.preview {
+                                        if let Some(dir) = mcp::data_dir() {
+                                            if let Err(err) = mcp::dismiss_proposal(&dir) {
+                                                s.message.set(format!(
+                                                    "应用建议失败：无法清理提案文件（{err}）"
+                                                ));
+                                                return;
+                                            }
+                                        }
+                                    }
+                                    let mut hotwords_changed = false;
+                                    s.prefs.update(|prefs| {
+                                        hotwords_changed = apply_proposal_to_prefs(prefs, &p_apply);
+                                    });
+                                    if hotwords_changed {
+                                        s.lexicon.bump_list();
+                                        schedule_push(s);
+                                    }
+                                    s.lexicon.proposal.set(None);
+                                    s.message.set("已应用外部 AI 的个性设定建议".into());
+                                }))
+                                .h(px(28.))
+                                .disabled(move || s.lexicon.locking.get())
+                                .child(glyph(CHECK, on_accent(), 13.))
+                                .child(
+                                    text("应用建议")
+                                        .font_family(FONT)
+                                        .text_size(px(12.))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(on_accent())),
+                                ),
+                            ),
+                    ),
+            )
+            .when(
+                !words_preview.is_empty() || !ctx_preview.is_empty() || !rules_preview.is_empty(),
+                |v| {
+                    v.child(
+                        view()
+                            .gap(px(4.))
+                            .when(!words_preview.is_empty(), |v| {
+                                v.child(line(format!("新增常用词：{words_preview}"), 12., t.muted))
+                            })
+                            .when(!ctx_preview.is_empty(), |v| {
+                                v.child(line(format!("更新个人背景：{ctx_preview}"), 12., t.muted))
+                            })
+                            .when(!rules_preview.is_empty(), |v| {
+                                v.child(line(format!("新增自动替换：{rules_preview}"), 12., t.muted))
+                            }),
+                    )
+                },
+            )
+    }))
+}
+
+fn add_bar(s: Studio) -> View {
+    let draft = signal(String::new());
+    let locked = move || {
+        s.lexicon.locking.get() || s.prefs.with(|p| p.hotwords.len() >= MAX_HOTWORDS)
+    };
+    let submit = move || {
+        let raw = draft.get_untracked();
+        if add_hotwords_from_input(s, &raw) {
+            draft.set(String::new());
+        }
+    };
+    view()
+        .flex_row()
+        .items_center()
+        .gap(px(8.))
+        .child(
+            editor(
+                "新热词",
+                "输入新热词，回车添加（人名、品牌名、专业术语）",
+                30.,
+                move || draft.get(),
+                move |v| draft.set(v.to_owned()),
+            )
+            .flex_1()
+            .max_length(MAX_HOTWORD_CHARS as u32)
+            .readonly(locked)
+            .on_submit(move |_: &str| submit()),
+        )
+        .child(
+            button("+ 添加", true, submit)
+                .h(px(30.))
+                .disabled(move || locked() || draft.with(|v| v.trim().is_empty())),
+        )
+}
+
+fn inline_weight_stepper(s: Studio, index: usize) -> View {
+    let t = theme();
+    let draft = signal(None::<String>);
+    let read = move || {
+        s.prefs.with(|p| {
+            p.hotwords
+                .get(index)
+                .map_or(DEFAULT_HOTWORD_WEIGHT, |h| h.weight)
+        })
+    };
+    let commit = move |delta: i32| {
+        if s.lexicon.locking.get_untracked() {
+            draft.set(None);
+            return;
+        }
+        let base = draft
+            .get_untracked()
+            .and_then(|v| v.trim().parse::<i32>().ok())
+            .unwrap_or_else(|| {
+                s.prefs.with_untracked(|p| {
+                    p.hotwords
+                        .get(index)
+                        .map_or(DEFAULT_HOTWORD_WEIGHT, |h| h.weight)
+                })
+            });
+        let next = base
+            .saturating_add(delta)
+            .clamp(MIN_HOTWORD_WEIGHT, MAX_HOTWORD_WEIGHT);
+        let mut changed = false;
+        s.prefs.update(|p| {
+            if let Some(item) = p.hotwords.get_mut(index) {
+                if item.weight != next {
+                    item.weight = next;
+                    changed = true;
+                }
+            }
+        });
+        draft.set(None);
+        if changed {
+            schedule_push(s);
+        }
+    };
+
+    view()
+        .flex_row()
+        .items_center()
+        .justify_end()
+        .w(px(72.))
+        .h(px(28.))
+        .gap(px(4.))
+        .child(
+            editor(
+                &format!("第 {} 个热词的权重", index + 1),
+                "",
+                26.,
+                move || draft.get().unwrap_or_else(|| read().to_string()),
+                move |v| draft.set(Some(v.to_owned())),
+            )
+            .w(px(34.))
+            .px(px(2.))
+            .text_right()
+            .text_size(px(13.))
+            .bg(rgba(0))
+            .border_color(rgba(0))
+            .on_submit(move |_: &str| commit(0))
+            .on_blur(move || {
+                if draft.get_untracked().is_some() {
+                    commit(0);
+                }
+            }),
+        )
+        .child(
+            view()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(1.))
+                .child(
+                    action("增加权重", move || commit(1))
+                        .w(px(18.))
+                        .h(px(12.))
+                        .px(px(0.))
+                        .rounded(px(3.))
+                        .focusable(false)
+                        .hover(move |v| v.bg(rgb(t.soft)))
+                        .child(glyph(UP, t.subtle, 11.)),
+                )
+                .child(
+                    action("减少权重", move || commit(-1))
+                        .w(px(18.))
+                        .h(px(12.))
+                        .px(px(0.))
+                        .rounded(px(3.))
+                        .focusable(false)
+                        .hover(move |v| v.bg(rgb(t.soft)))
+                        .child(glyph(DOWN_CHEV, t.subtle, 11.)),
+                ),
+        )
+}
+
+fn hotword_row(s: Studio, index: usize, initial_text: String) -> View {
+    let t = theme();
+    let draft = signal(initial_text);
+    let hovered = signal(false);
+    let focused = signal(false);
+
+    let commit_text = move || {
+        if s.lexicon.locking.get_untracked() {
+            let current = s
+                .prefs
+                .with_untracked(|p| p.hotwords.get(index).map(|h| h.text.clone()))
+                .unwrap_or_default();
+            draft.set(current);
+            return;
+        }
+        let raw = draft.get_untracked();
+        let trimmed: String = raw.trim().chars().take(MAX_HOTWORD_CHARS).collect();
+        let current = s
+            .prefs
+            .with_untracked(|p| p.hotwords.get(index).map(|h| h.text.clone()))
+            .unwrap_or_default();
+        if trimmed.is_empty() {
+            draft.set(current);
+            return;
+        }
+        if trimmed == current {
+            draft.set(trimmed);
+            return;
+        }
+        let lowered = trimmed.to_lowercase();
+        let dup = s.prefs.with_untracked(|p| {
+            p.hotwords
+                .iter()
+                .enumerate()
+                .any(|(i, h)| i != index && h.text.trim().to_lowercase() == lowered)
+        });
+        if dup {
+            draft.set(current);
+            s.message.set("该词已经在热词表中".into());
+            return;
+        }
+        s.prefs.update(|p| {
+            if let Some(item) = p.hotwords.get_mut(index) {
+                item.text = trimmed.clone();
+            }
+        });
+        draft.set(trimmed);
+        schedule_push(s);
+    };
+
+    view()
+        .flex_row()
+        .items_center()
+        .gap(px(12.))
+        .h(px(40.))
+        .px(px(8.))
+        .border_b_1()
+        .border_color(rgb(t.line))
+        .transition_colors()
+        .duration(duration(FAST))
+        .hover(move |v| v.bg(rgb(t.hover)))
+        .on_mouse_enter(move |_: &MouseEvent| hovered.set(true))
+        .on_mouse_leave(move |_: &MouseEvent| hovered.set(false))
+        .child(
+            view()
+                .flex_1()
+                .min_w(px(0.))
+                .border_b_1()
+                .border_color(move || -> AdaptiveColor {
+                    if focused.get() {
+                        rgb(t.accent).into()
+                    } else {
+                        rgba(0).into()
+                    }
+                })
+                .child(
+                    editor(
+                        &format!("第 {} 个热词", index + 1),
+                        "热词",
+                        28.,
+                        move || draft.get(),
+                        move |v| draft.set(v.to_owned()),
+                    )
+                    .w_full()
+                    .px(px(0.))
+                    .max_length(MAX_HOTWORD_CHARS as u32)
+                    .text_size(px(13.))
+                    .bg(rgba(0))
+                    .border_color(rgba(0))
+                    .on_focus(move || focused.set(true))
+                    .on_submit(move |_: &str| commit_text())
+                    .on_blur(move || {
+                        focused.set(false);
+                        commit_text();
+                    }),
+                ),
+        )
+        .child(
+            view()
+                .w(px(88.))
+                .flex_row()
+                .justify_end()
+                .child(inline_weight_stepper(s, index)),
+        )
+        .child(
+            view().w(px(32.)).flex_row().justify_end().child(
+                action("删除热词", move || remove_hotword_at(s, index))
+                    .label(move || {
+                        let word = draft.get();
+                        if word.trim().is_empty() {
+                            format!("删除热词 {}", index + 1)
+                        } else {
+                            format!("删除热词 {}", word.trim())
+                        }
+                    })
+                    .w(px(28.))
+                    .h(px(28.))
+                    .px(px(0.))
+                    .disabled(move || s.lexicon.locking.get())
+                    .opacity(move || {
+                        if hovered.get() || focused.get() {
+                            1.0_f32
+                        } else {
+                            0.0_f32
+                        }
+                    })
+                    .focus_visible(|v| v.opacity(1.0))
+                    .child(glyph(TRASH, t.muted, 14.)),
+            ),
+        )
+}
+
+fn provider_dropdown() -> View {
+    let t = theme();
+    let open = signal(false);
+    let anchor = element_ref();
+    let close = move || open.set(false);
+    view()
+        .child(
+            action("云端词表所属的供应商", move || open.update(|v| *v = !*v))
+                .element_ref(&anchor)
+                .h(px(30.))
+                .px(px(8.))
+                .gap(px(6.))
+                .child(line("阿里云百炼", 13., t.fg))
+                .child(glyph(DOWN, t.muted, 13.)),
+        )
+        .child(dynamic(move || {
+            if !open.get() || outgoing() {
+                return view().into_element();
+            }
+            overlay()
+                .anchor(&anchor)
+                .placement(Placement::Bottom)
+                .align(Align::End)
+                .offset(px(4.))
+                .margin(px(8.))
+                .w(px(148.))
+                .on_press_outside(move |_: &Point<Points>| close())
+                .on_cancel(move || {
+                    close();
+                    anchor.focus();
+                })
+                .child(slide(
+                    view()
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(rgb(t.edge))
+                        .bg(rgb(t.overlay))
+                        .shadow(menu_shadow())
+                        .p(px(4.))
+                        .child(
+                            action("阿里云百炼", close)
+                                .h(px(30.))
+                                .px(px(8.))
+                                .justify_between()
+                                .bg(rgb(t.soft))
+                                .child(line("阿里云百炼", 13., t.accent))
+                                .child(glyph(CHECK, t.accent, 14.)),
+                        ),
+                    -4.,
+                    true,
+                    140.,
+                ))
+                .into_element()
+        }))
+}
+
+fn clear_confirm_modal(s: Studio, open: Signal<bool>) -> View {
+    let t = theme();
+    let close = move || {
+        if !s.lexicon.busy.get_untracked() {
+            open.set(false);
+        }
+    };
+    view().child(dynamic(move || {
+        if !open.get() || outgoing() {
+            return view().into_element();
+        }
+        overlay()
+            .absolute()
+            .inset(px(0.))
+            .on_cancel(close)
+            .items_center()
+            .justify_center()
+            .p(px(24.))
+            .child(
+                view()
+                    .absolute()
+                    .inset(px(0.))
+                    .bg(rgba(if dark() { 0x000000ad } else { 0x0f172a4d }))
+                    .on_press(close),
+            )
+            .child(
+                view()
+                    .w_full()
+                    .max_w(px(430.))
+                    .rounded(px(10.))
+                    .border_1()
+                    .border_color(rgb(t.edge))
+                    .bg(rgb(t.overlay))
+                    .shadow(menu_shadow())
+                    .child(
+                        view()
+                            .px(px(20.))
+                            .py(px(14.))
+                            .border_b_1()
+                            .border_color(rgb(t.line))
+                            .child(
+                                line("清除云端词表", 15., t.fg).font_weight(FontWeight::SEMIBOLD),
+                            ),
+                    )
+                    .child(view().px(px(20.)).py(px(16.)).child(line(
+                        "将删除所有已启用供应商在云端保存的热词词表。上面的热词列表会保留，下次修改时会重新上传。",
+                        13.,
+                        t.subtle,
+                    )))
+                    .child(
+                        view()
+                            .flex_row()
+                            .justify_end()
+                            .gap(px(8.))
+                            .px(px(20.))
+                            .py(px(12.))
+                            .border_t_1()
+                            .border_color(rgb(t.line))
+                            .child(
+                                secondary("取消", close).disabled(move || s.lexicon.busy.get()),
+                            )
+                            .child(
+                                action("清除词表", move || {
+                                    clear_now(s, move || open.set(false));
+                                })
+                                .h(px(28.))
+                                .bg(rgb(RED))
+                                .hover(move |v| v.bg(rgb(blend(RED, 0, 10))))
+                                .disabled(move || s.lexicon.busy.get())
+                                .child(dynamic(move || {
+                                    line(
+                                        if s.lexicon.busy.get() {
+                                            "正在清除..."
+                                        } else {
+                                            "清除词表"
+                                        },
+                                        12.5,
+                                        0xffffff,
+                                    )
+                                    .font_weight(FontWeight::MEDIUM)
+                                })),
+                            ),
+                    ),
+            )
+            .into_element()
+    }))
+}
+
+pub fn hotwords_tab(s: Studio) -> View {
+    s.lexicon.refresh_proposal(s.preview);
+    let t = theme();
+    let clear_open = signal(
+        s.preview && std::env::args().nth(11).as_deref() == Some("hotwordsclear"),
+    );
+
+    view()
+        .gap(px(12.))
+        .child(proposal_banner(s))
+        .child(add_bar(s))
+        .child(
+            view()
+                .border_t_1()
+                .border_color(rgb(t.line))
+                .child(dynamic(move || {
+                    let _rev = s.lexicon.list_rev.get();
+                    let snapshot = s.prefs.with_untracked(|p| p.hotwords.clone());
+                    if snapshot.is_empty() {
+                        return view()
+                            .items_center()
+                            .py(px(40.))
+                            .border_b_1()
+                            .border_color(rgb(t.line))
+                            .child(line(
+                                "还没有热词，在上方输入常用人名、品牌名或术语即可添加。",
+                                12.,
+                                t.subtle,
+                            ));
+                    }
+                    view()
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(12.))
+                                .h(px(32.))
+                                .px(px(8.))
+                                .border_b_1()
+                                .border_color(rgb(t.line))
+                                .child(
+                                    line("词语", 11.5, t.subtle)
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .flex_1(),
+                                )
+                                .child(
+                                    view().w(px(88.)).flex_row().justify_end().pr(px(4.)).child(
+                                        line("权重", 11.5, t.subtle)
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .tooltip(line(
+                                                "数值越高，发音相近时越优先识别成这个词。部分识别服务不支持此设置。",
+                                                12.,
+                                                t.fg,
+                                            )),
+                                    ),
+                                )
+                                .child(view().w(px(32.))),
+                        )
+                        .child(
+                            scroll().max_h(px(416.)).child(
+                                view().children(
+                                    snapshot
+                                        .into_iter()
+                                        .enumerate()
+                                        .map(|(i, item)| hotword_row(s, i, item.text)),
+                                ),
+                            ),
+                        )
+                })),
+        )
+        .child(when(
+            move || has_bailian_sync(s) || (s.preview && !s.lexicon.results.with(Vec::is_empty)),
+            move || {
+                view()
+                    .child(group("供应商同步").tooltip(line(
+                        "需要云端热词表的服务会自动同步，你无需手动上传。",
+                        12.,
+                        t.fg,
+                    )))
+                    .child(
+                        row(
+                            "云端词表",
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.))
+                                .child(provider_dropdown())
+                                .child(
+                                    action("获取", move || pull_now(s))
+                                        .h(px(28.))
+                                        .px(px(8.))
+                                        .gap(px(5.))
+                                        .disabled(move || s.lexicon.busy.get())
+                                        .child(glyph(DOWNLOAD, t.muted, 14.))
+                                        .child(line("获取", 12.5, t.muted)),
+                                )
+                                .child(
+                                    action("清除", move || clear_open.set(true))
+                                        .h(px(28.))
+                                        .px(px(8.))
+                                        .disabled(move || s.lexicon.busy.get())
+                                        .child(line("清除", 12.5, t.muted)),
+                                ),
+                        )
+                        .tooltip(line(
+                            "获取会用云端词表替换当前热词列表，上下文模板不受影响。",
+                            12.,
+                            t.fg,
+                        )),
+                    )
+                    .child(dynamic(move || {
+                        let lines = s.lexicon.results.get();
+                        if lines.is_empty() {
+                            return view();
+                        }
+                        view().py(px(6.)).gap(px(4.)).children(lines.into_iter().map(
+                            |item| {
+                                line(
+                                    format!("{}：{}", item.display_name, item.message),
+                                    12.,
+                                    if item.ok { t.subtle } else { RED },
+                                )
+                            },
+                        ))
+                    }))
+            },
+        ))
+        .child(clear_confirm_modal(s, clear_open))
+}
+
+pub fn context_tab(s: Studio) -> View {
+    let t = theme();
+    let tpl_ref = element_ref();
+    let preview = computed(move || s.prefs.with(|p| p.render_context_preview()));
+    let can_insert = move || {
+        s.prefs.with(|p| {
+            p.context.chars().count() + HOTWORDS_PLACEHOLDER.len() <= MAX_CONTEXT_TEMPLATE_CHARS
+        })
+    };
+
+    view()
+        .gap(px(20.))
+        .child(
+            view()
+                .gap(px(10.))
+                .child(crate::search::mark(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            line("模板", 12., t.muted)
+                                .font_weight(FontWeight::MEDIUM)
+                                .tooltip(line(
+                                    "在这里写下录音中可能出现的人名、术语和背景信息，帮助支持此功能的模型识别。请写出具体人名或术语，只有笼统描述无法帮助纠正这些词。留空则不使用；点击“插入热词”可带上热词表。",
+                                    12.,
+                                    t.fg,
+                                )),
+                        )
+                        .child(
+                            button("插入热词", false, move || {
+                                if !untracked(can_insert) {
+                                    s.message.set(format!(
+                                        "上下文模板已接近 {MAX_CONTEXT_TEMPLATE_CHARS} 字符上限"
+                                    ));
+                                    return;
+                                }
+                                tpl_ref.focus();
+                                tpl_ref.insert_text(HOTWORDS_PLACEHOLDER);
+                            })
+                            .disabled(move || !can_insert()),
+                        ),
+                    "模板",
+                ))
+                .child(
+                    editor(
+                        "上下文模板",
+                        "例如：\n本次录音涉及以下术语：{{hotwords}}。内容为一场关于语音识别的技术分享。",
+                        176.,
+                        move || s.prefs.with(|p| p.context.clone()),
+                        move |v| {
+                            let next: String = v.chars().take(MAX_CONTEXT_TEMPLATE_CHARS).collect();
+                            s.prefs.update(|p| p.context = next);
+                        },
+                    )
+                    .element_ref(&tpl_ref)
+                    .max_length(MAX_CONTEXT_TEMPLATE_CHARS as u32),
+                ),
+        )
+        .child(
+            view()
+                .gap(px(10.))
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            line("发送内容预览", 12., t.muted)
+                                .font_weight(FontWeight::MEDIUM)
+                                .tooltip(line(
+                                    "这里是识别时会使用的背景文字，最多保留 400 个字符。",
+                                    12.,
+                                    t.fg,
+                                )),
+                        )
+                        .child(
+                            text(move || {
+                                format!(
+                                    "{} / {MAX_CONTEXT_CHARS} 字符",
+                                    preview.with(|v| v.chars().count())
+                                )
+                            })
+                            .font_family(FONT)
+                            .text_size(px(12.))
+                            .text_color(rgb(t.subtle)),
+                        ),
+                )
+                .child(scroll().max_h(px(240.)).child(dynamic(move || {
+                    let rendered = preview.get();
+                    if rendered.is_empty() {
+                        line("（未填写，识别时不使用背景文字）", 12.5, t.subtle)
+                    } else {
+                        line(rendered, 13., t.muted)
+                    }
+                }))),
+        )
+}
+
+pub fn persona_modal(s: Studio) -> View {
+    s.lexicon.refresh_proposal(s.preview);
+    let t = theme();
+    let tab = signal(usize::from(
+        s.preview && std::env::args().nth(11).as_deref() == Some("personabg"),
+    ));
+
+    view()
+        .flex_1()
+        .min_h(px(0.))
+        .child(
+            view()
+                .flex_none()
+                .border_b_1()
+                .border_color(rgb(t.line))
+                .px(px(20.))
+                .py(px(12.))
+                .gap(px(10.))
+                .child(proposal_banner(s))
+                .child(
+                    segments(
+                        &["常用词", "个人背景"],
+                        move || tab.get(),
+                        move |i| tab.set(i),
+                    )
+                    .w_full(),
+                ),
+        )
+        .child(dynamic(move || {
+            if tab.get() == 0 {
+                view()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .px(px(20.))
+                    .py(px(16.))
+                    .gap(px(14.))
+                    .child(add_bar(s))
+                    .child(
+                        scroll().flex_1().min_h(px(0.)).child(dynamic(move || {
+                            let _rev = s.lexicon.list_rev.get();
+                            let words = s.prefs.with(|p| p.hotwords.clone());
+                            if words.is_empty() {
+                                return view().items_center().py(px(32.)).child(line(
+                                    "还没有常用词，输入容易听错的人名、品牌名或术语后回车即可添加。",
+                                    12.,
+                                    t.subtle,
+                                ));
+                            }
+                            view()
+                                .flex_row()
+                                .flex_wrap()
+                                .gap(px(8.))
+                                .children(words.into_iter().enumerate().map(|(i, item)| {
+                                    let term = item.text;
+                                    let del_label = format!("删除 {term}");
+                                    view()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(4.))
+                                        .rounded(px(6.))
+                                        .border_1()
+                                        .border_color(rgb(t.line))
+                                        .bg(rgb(t.surface))
+                                        .pl(px(10.))
+                                        .pr(px(4.))
+                                        .py(px(4.))
+                                        .child(line(term, 12., t.fg))
+                                        .child(
+                                            action(&del_label, move || remove_hotword_at(s, i))
+                                                .w(px(18.))
+                                                .h(px(18.))
+                                                .px(px(0.))
+                                                .rounded(px(4.))
+                                                .disabled(move || s.lexicon.locking.get())
+                                                .child(glyph(CLOSE, t.faint, 11.)),
+                                        )
+                                }))
+                        })),
+                    )
+                    .child(line(
+                        "自动用于语音识别与润色纠错；如需调整权重或云端词表，可在专业模式「词库」管理。",
+                        12.,
+                        t.subtle,
+                    ))
+            } else {
+                view()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .px(px(20.))
+                    .py(px(16.))
+                    .gap(px(12.))
+                    .child(line(
+                        "用一两句话介绍你的职业、常用工具或表达习惯，润色模型会更准确地理解同音词与专业语境。",
+                        12.,
+                        t.muted,
+                    ))
+                    .child(
+                        editor(
+                            "个人背景",
+                            "例如：我做桌面软件开发和视频剪辑，平时经常聊 Rust、React、达芬奇，输出希望简洁直接。",
+                            164.,
+                            move || s.prefs.with(|p| p.context.clone()),
+                            move |v| {
+                                let existing_len =
+                                    s.prefs.with_untracked(|p| p.context.chars().count());
+                                let cap = MAX_CONTEXT_CHARS
+                                    .max(existing_len)
+                                    .min(MAX_CONTEXT_TEMPLATE_CHARS);
+                                let next: String = v.chars().take(cap).collect();
+                                s.prefs.update(|p| p.context = next);
+                            },
+                        )
+                        .max_length(MAX_CONTEXT_TEMPLATE_CHARS as u32),
+                    )
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .child(line("留空则不使用背景说明", 12., t.subtle))
+                            .child(dynamic(move || {
+                                let len = s.prefs.with(|p| p.context.chars().count());
+                                line(
+                                    format!("{len} / {MAX_CONTEXT_CHARS}"),
+                                    12.,
+                                    if len > MAX_CONTEXT_CHARS {
+                                        0xd97706
+                                    } else {
+                                        t.subtle
+                                    },
+                                )
+                            })),
+                    )
+            }
+        }))
+}
+
+/// 紧凑/单栏页内联词库视图（用于窄窗 `<720px` 与单栏词库页，避免弹窗套三层标签与双倍留白）。
+pub fn compact_view(s: Studio) -> View {
+    s.lexicon.refresh_proposal(s.preview);
+    let t = theme();
+    let preview = computed(move || s.prefs.with(|p| p.render_context_preview()));
+
+    view()
+        .gap(px(12.))
+        .child(proposal_banner(s))
+        .child(group("常用词").pt(px(4.)))
+        .child(add_bar(s))
+        .child(dynamic(move || {
+            let _rev = s.lexicon.list_rev.get();
+            let words = s.prefs.with(|p| p.hotwords.clone());
+            if words.is_empty() {
+                return view().items_center().py(px(20.)).child(line(
+                    "还没有常用词，输入容易听错的人名、品牌名或术语后回车即可添加。",
+                    12.,
+                    t.subtle,
+                ));
+            }
+            view()
+                .flex_row()
+                .flex_wrap()
+                .gap(px(8.))
+                .children(words.into_iter().enumerate().map(|(i, item)| {
+                    let term = item.text;
+                    let del_label = format!("删除 {term}");
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(4.))
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(rgb(t.line))
+                        .bg(rgb(t.surface))
+                        .pl(px(10.))
+                        .pr(px(4.))
+                        .py(px(4.))
+                        .child(line(term, 12., t.fg))
+                        .child(
+                            action(&del_label, move || remove_hotword_at(s, i))
+                                .w(px(18.))
+                                .h(px(18.))
+                                .px(px(0.))
+                                .rounded(px(4.))
+                                .disabled(move || s.lexicon.locking.get())
+                                .child(glyph(CLOSE, t.faint, 11.)),
+                        )
+                }))
+        }))
+        .child(group("上下文"))
+        .child(
+            editor(
+                "上下文模板",
+                "例如：我做桌面软件开发和视频剪辑，平时经常聊 Rust、React、达芬奇，输出希望简洁直接。",
+                128.,
+                move || s.prefs.with(|p| p.context.clone()),
+                move |v| {
+                    let next: String = v.chars().take(MAX_CONTEXT_TEMPLATE_CHARS).collect();
+                    s.prefs.update(|p| p.context = next);
+                },
+            )
+            .max_length(MAX_CONTEXT_TEMPLATE_CHARS as u32),
+        )
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .child(line("发送内容预览上限", 12., t.subtle))
+                .child(
+                    text(move || {
+                        format!(
+                            "{} / {MAX_CONTEXT_CHARS} 字符",
+                            preview.with(|v| v.chars().count())
+                        )
+                    })
+                    .font_family(FONT)
+                    .text_size(px(12.))
+                    .text_color(rgb(t.subtle)),
+                ),
+        )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::application::Preferences;
+    use crate::mcp::ProposedReplaceRule;
+
+    #[test]
+    fn applying_persona_proposal_merges_hotwords_context_and_rules_without_duplicates() {
+        let mut prefs = Preferences::default();
+        prefs.hotwords = vec![Hotword {
+            text: "Antigravity".into(),
+            weight: 5,
+        }];
+        prefs.rule_table = vec![LocalRule {
+            id: "r1".into(),
+            enabled: true,
+            mode: "find".into(),
+            find: "克劳德".into(),
+            replacement: "Claude".into(),
+            ..Default::default()
+        }];
+        let proposal = PersonaProposal {
+            id: "p1".into(),
+            created_at: 1,
+            source: "mcp".into(),
+            summary: "测试建议".into(),
+            add_hotwords: vec!["antigravity".into(), "Qwen".into(), "说吧".into()],
+            context_template: Some("日常聊 {{hotwords}}".into()),
+            add_replace_rules: vec![
+                ProposedReplaceRule {
+                    find: "克劳德".into(),
+                    replacement: "Claude".into(),
+                },
+                ProposedReplaceRule {
+                    find: "千问".into(),
+                    replacement: "Qwen".into(),
+                },
+            ],
+        };
+        let changed = apply_proposal_to_prefs(&mut prefs, &proposal);
+        assert!(changed);
+        assert_eq!(prefs.hotwords.len(), 3);
+        assert_eq!(prefs.hotwords[0].text, "Qwen");
+        assert_eq!(prefs.hotwords[1].text, "说吧");
+        assert_eq!(prefs.hotwords[2].text, "Antigravity");
+        assert_eq!(prefs.hotwords[2].weight, 5);
+        assert_eq!(prefs.context, "日常聊 {{hotwords}}");
+        assert!(prefs.rules);
+        assert_eq!(prefs.rule_table.len(), 2);
+        assert_eq!(prefs.rule_table[1].find, "千问");
+        assert_eq!(prefs.rule_table[1].replacement, "Qwen");
+    }
+}

@@ -342,15 +342,7 @@ fn workspace_body(s: Studio, page: Page, mode: Layout, split: Signal<f32>) -> Vi
                                     v.child(panels::model_actions(s))
                                 })
                                 .when(page == Lexicon && selected == 0, |v| {
-                                    v.child(
-                                        text(move || {
-                                            s.prefs.with(|p| {
-                                                format!("{} / 500", p.vocabulary.lines().count())
-                                            })
-                                        })
-                                        .text_size(px(12.))
-                                        .text_color(rgb(t.muted)),
-                                    )
+                                    v.child(crate::lexicon_panel::header_right(s))
                                 })
                                 .when(work, |v| {
                                     v.child(dynamic(move || {
@@ -1726,6 +1718,7 @@ pub fn dialog(s: Studio) -> AnyElement {
         let remove_plugin = (page, tab) == (Models, 3) && crate::plugins::removing(s);
         let position = (page, tab) == (Captions, 6);
         let script = (page, tab) == (Captions, 7);
+        let persona = (page, tab) == (Lexicon, 0);
         let intent = (page, tab) == crate::intent_panel::DIALOG;
         let detailed = intent && s.layout.get_untracked() == Layout::Pro;
         let scenes = (page, tab) == crate::scenes::DIALOG;
@@ -1826,7 +1819,7 @@ pub fn dialog(s: Studio) -> AnyElement {
                     .w_full()
                     .when(scenes, |v|v.w(relative(0.8)))
                     .when(templates,|v|v.w(relative(0.86)))
-                    .max_w(px(if matches!((page,tab),(Lexicon,1)|(Lexicon,3)|(Captions,4)){672.}else if page==Assistant && tab>=7{if tab==9{480.}else{460.}}else if intent{512.}else if notice{472.}else if templates{980.}else if scenes{820.}else if remove_plugin{430.}else if guide{660.}else if position{448.}else if script {
+                    .max_w(px(if matches!((page,tab),(Lexicon,1)|(Lexicon,3)|(Captions,4)){672.}else if persona{540.}else if page==Assistant && tab>=7{if tab==9{480.}else{460.}}else if intent{512.}else if notice{472.}else if templates{980.}else if scenes{820.}else if remove_plugin{430.}else if guide{660.}else if position{448.}else if script {
                         600.
                     } else if about {
                         340.
@@ -1837,7 +1830,7 @@ pub fn dialog(s: Studio) -> AnyElement {
                     } else {
                         768.
                     }))
-                    .h(relative(if matches!((page,tab),(Lexicon,1)|(Lexicon,3)|(Captions,4)){0.84}else if intent{0.90}else if templates{0.82}else if guide { 0.92 } else if script {
+                    .h(relative(if matches!((page,tab),(Lexicon,1)|(Lexicon,3)|(Captions,4)){0.84}else if persona{0.66}else if intent{0.90}else if templates{0.82}else if guide { 0.92 } else if script {
                         0.68
                     } else if about || page == Settings && tab == 2 {
                         1.
@@ -1845,7 +1838,7 @@ pub fn dialog(s: Studio) -> AnyElement {
                         0.8
                     }))
                     .max_h(move || {
-                        Length::from(px(if matches!((page,tab),(Lexicon,1)|(Lexicon,3)|(Captions,4)){680.}else if page==Assistant && tab>=7{crate::interpret::dialog_height(s,tab)}else if intent {if detailed{542.+s.prefs.with(|p|p.intent_scope.ignored.len().min(6)) as f32*34.}else{352.}}else if notice{if (page,tab)==crate::context_panel::REDACTION {212.} else {238.}}else if position{216.}else if script {
+                        Length::from(px(if matches!((page,tab),(Lexicon,1)|(Lexicon,3)|(Captions,4)){680.}else if persona{560.}else if page==Assistant && tab>=7{crate::interpret::dialog_height(s,tab)}else if intent {if detailed{542.+s.prefs.with(|p|p.intent_scope.ignored.len().min(6)) as f32*34.}else{352.}}else if notice{if (page,tab)==crate::context_panel::REDACTION {212.} else {238.}}else if position{216.}else if script {
                             580.
                         } else if about {
                             if s.developer.get() { 456. } else { 414. }
@@ -1901,7 +1894,8 @@ pub fn dialog(s: Studio) -> AnyElement {
                         .when(scenes, |v|v.child(crate::scenes::dialog(s)))
                         .when(templates,|v|v.child(crate::polish_panel::dialog(s)))
                         .when(intent,|v|v.child(crate::intent_panel::dialog(s)))
-                        .when(!script && !scenes && !templates && !intent, |v| {
+                        .when(persona, |v| v.child(crate::lexicon_panel::persona_modal(s)))
+                        .when(!script && !scenes && !templates && !intent && !persona, |v| {
                             v.child(scroll_fade(
                                 s.preview,
                                 view()
@@ -1958,7 +1952,7 @@ pub fn dialog(s: Studio) -> AnyElement {
                                     .child(text(move||if s.prefs.with(|p|p.snippets_enabled){"已开启"}else{"已关闭"}).font_family(FONT).text_size(px(12.)).text_color(rgb(t.muted))))
                                 .child(button("完成",true,close)))
                         })
-                        .when((page,tab)==(Captions,4),|v|{
+                        .when((page,tab)==(Captions,4) || persona,|v|{
                             v.child(view().flex_row().items_center().justify_end().gap(px(8.)).px(px(20.)).py(px(12.)).border_t_1().border_color(rgb(t.line))
                                 .child(button("完成",true,close)))
                         })

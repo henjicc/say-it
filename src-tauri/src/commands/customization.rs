@@ -161,7 +161,7 @@ impl VocabularyApi for CustomizationProvider {
 /// 2. update 失败后先用 `list(prefix)` 确认词表是否真的不在云端了，确认不在才重建。
 ///    盲目回退为 create 会把限流、服务端故障等瞬时错误也当成「ID 失效」，在供应商
 ///    侧不断产生孤儿词表、重复占用配额。
-async fn push_vocabularies<V: VocabularyApi>(
+pub(crate) async fn push_vocabularies<V: VocabularyApi>(
     provider: &V,
     existing: &HashMap<String, String>,
     hotwords: &[HotwordEntry],

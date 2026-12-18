@@ -354,6 +354,31 @@ pub(crate) fn read_aloud(
     }
 }
 
+pub(crate) fn customization_sync(
+    dir: Option<PathBuf>,
+    provider: &str,
+    op: wire::CustomizationOp,
+) -> Result<wire::CustomizationResult, String> {
+    let key = crate::services::credential(dir, &account(provider))?
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| "请先在模型设置中配置该供应商的 API Key".to_owned())?;
+    let mut request = wire::CustomizationRequest {
+        provider: provider.to_owned(),
+        key,
+        op,
+    };
+    let header = Process::encode(&request);
+    zeroize::Zeroize::zeroize(&mut request.key);
+    let process = Process::launch("热词同步", header?)?;
+    let never = crate::cancellation::CancellationFlag::new(false);
+    // 串行同步两个目标模型，最坏路径（update→list→create ×2，每次 30s HTTP 超时）可达 180s；
+    // 留足 200s 避免父进程提前强杀造成云端孤儿词表。
+    match process.next(&never, Instant::now() + Duration::from_secs(200))? {
+        Reply::Customization(res) => Ok(res),
+        _ => Err("无效的云端词表同步响应".into()),
+    }
+}
+
 enum Input {
     Live(Process),
     Wave(
@@ -381,9 +406,10 @@ impl Process {
             interpret: Some(options),
             audio: None,
             translation: None,
-            context: job.settings.context.clone(),
-            terms: job.settings.hotwords().collect(),
+            context: job.settings.render_context_preview(),
+            weighted_terms: job.settings.asr_hotwords_weighted(),
             bailian: Default::default(),
+            bailian_vocab_ids: job.settings.bailian_vocab_ids.clone(),
         })?;
         if !matches!(
             worker.next(
@@ -426,9 +452,10 @@ impl Session {
             provider: m.provider.clone(),
             key: m.key(job)?,
             audio: None,
-            terms: p.asr_hotwords(),
-            context: p.context.clone(),
+            weighted_terms: p.asr_hotwords_weighted(),
+            context: p.render_context_preview(),
             bailian: p.bailian.clone(),
+            bailian_vocab_ids: p.bailian_vocab_ids.clone(),
         };
         let cancel = job.cancel.clone();
         if cancel.load(Ordering::Acquire) {
@@ -724,9 +751,10 @@ impl<'a> Translator<'a> {
                 provider: model.provider,
                 key,
                 audio: None,
-                terms: vec![],
+                weighted_terms: vec![],
                 context: String::new(),
                 bailian: Default::default(),
+                bailian_vocab_ids: Default::default(),
             })?;
             if !matches!(
                 worker.next(cancel, Instant::now() + Duration::from_secs(15))?,

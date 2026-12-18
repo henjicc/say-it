@@ -153,6 +153,11 @@ impl Preferences {
         } else {
             String::new()
         };
+        let rendered_context = if share {
+            self.render_context_preview()
+        } else {
+            String::new()
+        };
         let mut prompt = render_prompt_with_scene(
             &item.prompt,
             text,
@@ -162,7 +167,7 @@ impl Preferences {
                 ""
             },
             self.dictation_scene.unwrap_or("通用"),
-            if share { &self.context } else { "" },
+            &rendered_context,
             &words,
         )?;
         if local(item)
@@ -223,6 +228,8 @@ mod tests {
         assert_eq!(render(&p), "{{hotwords}} 聊天  ");
         p.polish_consent = Some(service.clone());
         assert_eq!(render(&p), "{{hotwords}} 聊天 热词示例 背景示例");
+        p.context = "背景含{{hotwords}}".into();
+        assert_eq!(render(&p), "{{hotwords}} 聊天 热词示例 背景含热词示例");
         let stored: Preferences =
             serde_json::from_str(&serde_json::to_string(&p).unwrap()).unwrap();
         assert!(!stored.share_vocabulary());

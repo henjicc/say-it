@@ -178,6 +178,208 @@ fn read_aloud(task: crate::nsh_wire::ReadAloud) -> Result<(), String> {
     send(Reply::Done)
 }
 
+struct BailianVocabApi<'a>(&'a str);
+
+impl crate::commands::customization::VocabularyApi for BailianVocabApi<'_> {
+    fn targets(&self) -> &'static [(&'static str, &'static str)] {
+        providers::alibabacloud::VOCABULARY_TARGETS
+    }
+    async fn create(
+        &self,
+        model: &str,
+        prefix: &str,
+        words: &[HotwordEntry],
+    ) -> Result<String, String> {
+        providers::alibabacloud::create_vocabulary(self.0, model, prefix, words).await
+    }
+    async fn update(&self, id: &str, words: &[HotwordEntry]) -> Result<(), String> {
+        providers::alibabacloud::update_vocabulary(self.0, id, words).await
+    }
+    async fn list(&self, prefix: &str) -> Result<Vec<String>, String> {
+        providers::alibabacloud::list_vocabulary(self.0, prefix).await
+    }
+}
+
+async fn clear_bailian_vocabularies(
+    key: &str,
+    existing_ids: std::collections::BTreeMap<String, String>,
+    ok_message: &str,
+    err_prefix: &str,
+) -> crate::nsh_wire::CustomizationResult {
+    let mut remaining = existing_ids.clone();
+    let mut failures = Vec::new();
+    for (model, id) in existing_ids {
+        let trimmed = id.trim();
+        if trimmed.is_empty() {
+            remaining.remove(&model);
+            continue;
+        }
+        match providers::alibabacloud::delete_vocabulary(key, trimmed).await {
+            Ok(()) => {
+                remaining.remove(&model);
+            }
+            Err(err) => failures.push(format!("{model}：{err}")),
+        }
+    }
+    if failures.is_empty() {
+        crate::nsh_wire::CustomizationResult {
+            ok: true,
+            vocabulary_ids: remaining,
+            hotwords: None,
+            message: ok_message.into(),
+        }
+    } else {
+        crate::nsh_wire::CustomizationResult {
+            ok: false,
+            vocabulary_ids: remaining,
+            hotwords: None,
+            message: format!("{err_prefix}：{}", failures.join("；")),
+        }
+    }
+}
+
+async fn execute_customization(
+    key: &str,
+    op: crate::nsh_wire::CustomizationOp,
+) -> Result<crate::nsh_wire::CustomizationResult, String> {
+    use crate::nsh_wire::{CustomizationOp, CustomizationResult};
+    use crate::providers::alibabacloud as api;
+
+    match op {
+        CustomizationOp::Push {
+            hotwords,
+            existing_ids,
+        } => {
+            let prefs = customization::normalize(&CustomizationPrefs {
+                hotwords: hotwords
+                    .into_iter()
+                    .map(|(text, weight)| HotwordEntry { text, weight })
+                    .collect(),
+                context_template: String::new(),
+            });
+            if prefs.hotwords.is_empty() {
+                return Ok(clear_bailian_vocabularies(
+                    key,
+                    existing_ids,
+                    "热词已清空，云端词表同步清除",
+                    "部分云端词表清除失败",
+                )
+                .await);
+            }
+            let existing_map: std::collections::HashMap<String, String> = existing_ids
+                .into_iter()
+                .filter_map(|(k, v)| {
+                    let trimmed = v.trim().to_owned();
+                    (!trimmed.is_empty()).then_some((k, trimmed))
+                })
+                .collect();
+            let (updated, failures) = crate::commands::customization::push_vocabularies(
+                &BailianVocabApi(key),
+                &existing_map,
+                &prefs.hotwords,
+            )
+            .await;
+            let vocabulary_ids: std::collections::BTreeMap<String, String> =
+                updated.into_iter().collect();
+            Ok(if failures.is_empty() {
+                CustomizationResult {
+                    ok: true,
+                    vocabulary_ids,
+                    hotwords: None,
+                    message: format!("已同步 {} 条热词", prefs.hotwords.len()),
+                }
+            } else {
+                CustomizationResult {
+                    ok: false,
+                    vocabulary_ids,
+                    hotwords: None,
+                    message: format!(
+                        "部分模型的热词同步失败，已成功的部分不受影响，可重试：{}",
+                        failures.join("；")
+                    ),
+                }
+            })
+        }
+        CustomizationOp::Pull => {
+            let mut vocabulary_ids = std::collections::BTreeMap::new();
+            let mut hotwords: Option<Vec<HotwordEntry>> = None;
+            let mut query_err: Option<String> = None;
+            let mut list_err: Option<String> = None;
+            let mut list_ok = false;
+            let mut found_any_id = false;
+            for (target_model, prefix) in api::VOCABULARY_TARGETS {
+                let ids = match api::list_vocabulary(key, prefix).await {
+                    Ok(ids) => {
+                        list_ok = true;
+                        ids
+                    }
+                    Err(err) => {
+                        if list_err.is_none() {
+                            list_err = Some(err);
+                        }
+                        continue;
+                    }
+                };
+                let Some(vocab_id) = ids.into_iter().next() else {
+                    continue;
+                };
+                found_any_id = true;
+                if hotwords.is_none() {
+                    match api::query_vocabulary(key, &vocab_id).await {
+                        Ok(content) => hotwords = Some(content),
+                        Err(err) => query_err = Some(err),
+                    }
+                }
+                vocabulary_ids.insert((*target_model).to_owned(), vocab_id);
+            }
+            let entries = match hotwords {
+                Some(content) => content,
+                None if found_any_id => {
+                    return Err(query_err.unwrap_or_else(|| "查询热词列表内容失败".into()));
+                }
+                None if !list_ok => {
+                    return Err(list_err.unwrap_or_else(|| "查询云端热词列表失败".into()));
+                }
+                None => return Err("云端未找到该账号下的热词列表".into()),
+            };
+            let normalized = customization::normalize(&CustomizationPrefs {
+                hotwords: entries,
+                context_template: String::new(),
+            });
+            let words = normalized
+                .hotwords
+                .into_iter()
+                .map(|h| (h.text, h.weight))
+                .collect::<Vec<_>>();
+            Ok(CustomizationResult {
+                ok: true,
+                vocabulary_ids,
+                hotwords: Some(words),
+                message: "获取热词完成".into(),
+            })
+        }
+        CustomizationOp::Clear { existing_ids } => Ok(clear_bailian_vocabularies(
+            key,
+            existing_ids,
+            "云端词表已清除",
+            "清除云端词表失败",
+        )
+        .await),
+    }
+}
+
+fn customization_op(task: crate::nsh_wire::CustomizationRequest) -> Result<(), String> {
+    let key = Zeroizing::new(task.key);
+    if task.provider != providers::BAILIAN_PROVIDER_ID {
+        return Err("暂不支持该供应商的云端词表同步".into());
+    }
+    if key.trim().is_empty() {
+        return Err("请先配置阿里云百炼 API Key".into());
+    }
+    let result = tauri::async_runtime::block_on(execute_customization(&key, task.op))?;
+    send(Reply::Customization(result))
+}
+
 fn dispatch() -> Result<(), String> {
     let mut header = Zeroizing::new(Vec::new());
     io::stdin()
@@ -190,6 +392,7 @@ fn dispatch() -> Result<(), String> {
     enum Command {
         Speech(Request),
         ReadAloud(crate::nsh_wire::ReadAloud),
+        Customization(crate::nsh_wire::CustomizationRequest),
         Packages(crate::nsh_wire::Packages),
     }
     let mut request = match serde_json::from_slice(&header).map_err(|_| "无效的工作任务")? {
@@ -197,6 +400,10 @@ fn dispatch() -> Result<(), String> {
         Command::ReadAloud(task) => {
             drop(header);
             return read_aloud(task);
+        }
+        Command::Customization(task) => {
+            drop(header);
+            return customization_op(task);
         }
         Command::Packages(op) => {
             return send(Reply::Packages(providers::plugin_package::native::run(op)?))
@@ -280,20 +487,34 @@ fn dispatch() -> Result<(), String> {
             .language_hints
             .retain(|v| matches!(v.as_str(), "zh" | "en" | "ja"));
         language_hints = options.language_hints.clone();
-        profile.config = serde_json::to_value(options).map_err(|_| "识别配置无效")?;
+        let mut cfg = serde_json::to_value(options).map_err(|_| "识别配置无效")?;
+        if !request.bailian_vocab_ids.is_empty() {
+            if let Some(obj) = cfg.as_object_mut() {
+                obj.insert(
+                    "vocabularyIds".into(),
+                    serde_json::to_value(&request.bailian_vocab_ids)
+                        .map_err(|_| "热词词表配置无效")?,
+                );
+            }
+        }
+        profile.config = cfg;
     }
     let Request {
         model,
         audio,
-        terms,
+        weighted_terms,
         context,
         ..
     } = request;
+    let hotwords = weighted_terms
+        .into_iter()
+        .map(|(text, weight)| HotwordEntry {
+            text,
+            weight: weight.clamp(1, 5),
+        })
+        .collect();
     let prefs = customization::normalize(&CustomizationPrefs {
-        hotwords: terms
-            .into_iter()
-            .map(|text| HotwordEntry { text, weight: 1 })
-            .collect(),
+        hotwords,
         context_template: context,
     });
     let custom = RequestCustomization {
@@ -673,9 +894,10 @@ mod tests {
             provider: "bailian".into(),
             key: String::new(),
             audio: None,
-            terms: vec![],
+            weighted_terms: vec![],
             context: String::new(),
             bailian: Default::default(),
+            bailian_vocab_ids: Default::default(),
         };
         assert!(profile_for(&r).is_ok());
         r.audio = Some("example.wav".into());

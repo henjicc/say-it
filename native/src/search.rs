@@ -187,6 +187,22 @@ const ITEMS: &[Hit] = &[
         "场景 预设 dictation profiles presets",
     ),
     hit(
+        Page::Lexicon,
+        0,
+        "云端词表",
+        "个人词库",
+        "云端词表",
+        "热词 权重 阿里云百炼 同步 拉取 清除 hotwords vocabulary sync bailian",
+    ),
+    hit(
+        Page::Lexicon,
+        2,
+        "上下文",
+        "个人词库",
+        "模板",
+        "全局上下文 背景 模板 预览 hotwords context background",
+    ),
+    hit(
         Settings,
         1,
         "输入设备",

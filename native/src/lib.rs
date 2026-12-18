@@ -49,6 +49,10 @@ mod intent_panel;
 mod interpret;
 #[cfg(any(windows, target_os = "macos"))]
 mod lab;
+#[cfg(any(windows, target_os = "macos"))]
+mod lexicon_panel;
+#[cfg(any(windows, target_os = "macos"))]
+mod mcp;
 #[cfg(any(windows, target_os = "ios", target_os = "android"))]
 mod mobile;
 #[cfg(any(windows, target_os = "macos"))]

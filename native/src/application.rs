@@ -89,7 +89,12 @@ pub struct Preferences {
     pub substitutions: String,
     #[cfg(any(windows,target_os="macos"))]
     pub rule_table:Vec<LocalRule>,
+    #[serde(default, skip_serializing)]
     pub vocabulary: String,
+    #[serde(default)]
+    pub hotwords: Vec<Hotword>,
+    #[serde(default)]
+    pub bailian_vocab_ids: std::collections::BTreeMap<String, String>,
     pub context: String,
     pub level: usize,
     pub app_levels: Option<[usize; 2]>,
@@ -383,6 +388,58 @@ fn default_true() -> bool {
     true
 }
 
+pub const MAX_HOTWORDS: usize = 500;
+pub const MAX_HOTWORD_CHARS: usize = 64;
+pub const MIN_HOTWORD_WEIGHT: i32 = 1;
+pub const MAX_HOTWORD_WEIGHT: i32 = 5;
+pub const DEFAULT_HOTWORD_WEIGHT: i32 = 4;
+pub const MAX_CONTEXT_TEMPLATE_CHARS: usize = 4_000;
+pub const MAX_CONTEXT_CHARS: usize = 400;
+pub const HOTWORDS_PLACEHOLDER: &str = "{{hotwords}}";
+
+fn default_hotword_weight() -> i32 {
+    DEFAULT_HOTWORD_WEIGHT
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Hotword {
+    pub text: String,
+    #[serde(default = "default_hotword_weight")]
+    pub weight: i32,
+}
+
+impl Hotword {
+    pub fn new(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            weight: DEFAULT_HOTWORD_WEIGHT,
+        }
+    }
+}
+
+pub fn normalize_hotwords(list: Vec<Hotword>) -> Vec<Hotword> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::with_capacity(list.len().min(MAX_HOTWORDS));
+    for item in list {
+        let trimmed: String = item.text.trim().chars().take(MAX_HOTWORD_CHARS).collect();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let key = trimmed.to_lowercase();
+        if !seen.insert(key) {
+            continue;
+        }
+        out.push(Hotword {
+            text: trimmed,
+            weight: item.weight.clamp(MIN_HOTWORD_WEIGHT, MAX_HOTWORD_WEIGHT),
+        });
+        if out.len() >= MAX_HOTWORDS {
+            break;
+        }
+    }
+    out
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct Snippet {
@@ -579,6 +636,49 @@ impl Preferences {
         self.subtitle_filter =
             local_rules_schema::sanitize_subtitle_filter_config(std::mem::take(&mut self.subtitle_filter));
     }
+    pub fn upgrade_hotwords(&mut self, has_hotwords: bool) {
+        if !has_hotwords && self.hotwords.is_empty() && !self.vocabulary.trim().is_empty() {
+            self.hotwords = self
+                .vocabulary
+                .split(['\n', '，', ',', '、'])
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(Hotword::new)
+                .collect();
+        }
+        self.vocabulary.clear();
+        self.hotwords = normalize_hotwords(std::mem::take(&mut self.hotwords));
+        if self.context.chars().count() > MAX_CONTEXT_TEMPLATE_CHARS {
+            self.context = self.context.chars().take(MAX_CONTEXT_TEMPLATE_CHARS).collect();
+        }
+        self.bailian_vocab_ids
+            .retain(|k, v| !k.trim().is_empty() && !v.trim().is_empty());
+    }
+    pub fn hotword_terms(&self) -> Vec<String> {
+        if !self.hotwords.is_empty() {
+            return self
+                .hotwords
+                .iter()
+                .map(|h| h.text.trim())
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect();
+        }
+        self.vocabulary
+            .split(['\n', '，', ',', '、'])
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect()
+    }
+    pub fn render_context_preview(&self) -> String {
+        if self.context.trim().is_empty() {
+            return String::new();
+        }
+        let terms = self.hotword_terms().join(" ");
+        let replaced = self.context.replace(HOTWORDS_PLACEHOLDER, &terms);
+        replaced.trim().chars().take(MAX_CONTEXT_CHARS).collect()
+    }
     pub fn set_all_levels(&mut self, level: usize) {
         self.level = level;
         self.app_levels = Some([level; 2]);
@@ -757,7 +857,7 @@ impl Preferences {
         self.caption_width.unwrap_or(22).clamp(12, 32)
     }
     pub fn typography(&self) -> Typography {
-        let mut fmt = Typography::new(&self.vocabulary);
+        let mut fmt = Typography::from_terms(self.hotword_terms());
         fmt.keep_punctuation = self.keep_caption_punctuation;
         fmt
     }
@@ -770,6 +870,15 @@ pub struct Typography {
 }
 impl Typography {
     pub fn new(vocabulary: &str) -> Self {
+        Self::from_terms(
+            vocabulary
+                .lines()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+        )
+    }
+    pub fn from_terms(terms: impl IntoIterator<Item = String>) -> Self {
         let mut words = std::collections::HashMap::new();
         for word in [
             "App",
@@ -851,7 +960,8 @@ impl Typography {
         ] {
             words.insert(key.into(), name.into());
         }
-        for word in vocabulary.lines().map(str::trim) {
+        for word in terms {
+            let word = word.trim();
             if word.bytes().any(|b| b.is_ascii_alphabetic()) {
                 words.insert(word.to_ascii_lowercase(), word.to_owned());
             }

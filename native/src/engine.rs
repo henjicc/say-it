@@ -154,27 +154,50 @@ impl Task {
 
 impl Preferences {
     pub(crate) fn hotwords(&self) -> impl Iterator<Item = String> + '_ {
-        self.vocabulary
-            .split(['\n', '，', ',', '、'])
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
+        self.hotword_terms().into_iter()
     }
-    pub(crate) fn asr_hotwords(&self) -> Vec<String> {
+    pub(crate) fn asr_hotwords_weighted(&self) -> Vec<(String, i32)> {
         let mut seen = std::collections::HashSet::new();
         let mut out = Vec::new();
-        for term in self.hotwords().chain(crate::snippets::collect_hotwords(
-            &self.snippets,
-            self.snippets_enabled,
-        )) {
-            if out.len() >= 500 {
+        let base = if !self.hotwords.is_empty() {
+            self.hotwords
+                .iter()
+                .map(|h| {
+                    (
+                        h.text.trim().to_owned(),
+                        h.weight.clamp(
+                            crate::application::MIN_HOTWORD_WEIGHT,
+                            crate::application::MAX_HOTWORD_WEIGHT,
+                        ),
+                    )
+                })
+                .filter(|(t, _)| !t.is_empty())
+                .collect::<Vec<_>>()
+        } else {
+            self.hotword_terms()
+                .into_iter()
+                .map(|t| (t, crate::application::DEFAULT_HOTWORD_WEIGHT))
+                .collect()
+        };
+        for (term, weight) in base.into_iter().chain(
+            crate::snippets::collect_hotwords(&self.snippets, self.snippets_enabled)
+                .into_iter()
+                .map(|t| (t, crate::application::DEFAULT_HOTWORD_WEIGHT)),
+        ) {
+            if out.len() >= crate::application::MAX_HOTWORDS {
                 break;
             }
-            if seen.insert(term.clone()) {
-                out.push(term);
+            if seen.insert(term.to_lowercase()) {
+                out.push((term, weight));
             }
         }
         out
+    }
+    pub(crate) fn asr_hotwords(&self) -> Vec<String> {
+        self.asr_hotwords_weighted()
+            .into_iter()
+            .map(|(text, _)| text)
+            .collect()
     }
     pub fn check_source(&self, page: Page, source: &Source) -> Result<(), &'static str> {
         if let Source::Interpret(_) = source {
@@ -1132,14 +1155,19 @@ impl Job {
             Task::Ask => return Err("请先选择问答模型".into()),
             Task::Edit | Task::Polish => {
                 let editing = task == Task::Edit;
+                let rendered_ctx = p.render_context_preview();
                 let (head, body) = PolishInput {
                     scene: crate::scene_apps::scene_tag(p.dictation_scene.unwrap_or("通用")),
                     level: p.polish_level().tag(),
                     hotwords,
                     note: if self.page == Page::Dictation && p.history && !p.expression.is_empty() {
-                        format!("{}\n表达偏好：{}", p.context, p.expression)
+                        if rendered_ctx.is_empty() {
+                            format!("表达偏好：{}", p.expression)
+                        } else {
+                            format!("{rendered_ctx}\n表达偏好：{}", p.expression)
+                        }
                     } else {
-                        p.context.clone()
+                        rendered_ctx
                     },
                     screen: screen.into(),
                     intent: if editing {

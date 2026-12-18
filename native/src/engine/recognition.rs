@@ -351,7 +351,7 @@ impl Sentence {
                 } else {
                     Vec::new()
                 },
-                context: p.context.clone(),
+                context: p.render_context_preview(),
                 recent: String::new(),
                 draft: String::new(),
                 cancel,
