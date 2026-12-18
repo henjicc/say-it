@@ -129,16 +129,70 @@ struct Check {
     detail: String,
 }
 
-fn checks(s: Studio) -> Vec<Check> {
-    let p = s.prefs.get_untracked();
-    let models = s.available.get_untracked();
-    let model = p.speech_model(Recognition::Dictation);
+pub fn observe_environment(s: Studio) {
+    if s.preview {
+        #[cfg(windows)]
+        let missing = std::env::args_os()
+            .nth(11)
+            .is_some_and(|arg| arg == "noinput");
+        #[cfg(not(windows))]
+        let missing = false;
+        s.mic_status.set(Some(if missing {
+            Err("找不到麦克风，请检查输入设备".into())
+        } else {
+            Ok(())
+        }));
+        return;
+    }
+    // 只查询设备配置，不为环境检查打开采集流。切换设备或关闭窗口会取消上一轮结果。
+    let focus = computed(move || desk::window_state().is_some_and(|w| w.visible && w.focused));
+    let input = computed(move || s.prefs.with(|p| (p.mic.clone(), p.models.clone())));
+    let detail = computed(move || s.modal.get() == Some((Page::Settings, 1)));
+    effect(move || {
+        let _ = focus.get();
+        let _ = s.recheck.get();
+        let (name, models) = input.get();
+        let refresh_models = detail.get();
+        s.checking.set(true);
+        spawn(async move {
+            let result = nsh_core::element::blocking(move || {
+                let mic = engine::Device::Input(name).check_input();
+                let models = refresh_models.then(|| {
+                    engine::Models::detect(&application::Preferences {
+                        models,
+                        ..Default::default()
+                    })
+                });
+                (mic, models)
+            })
+            .await;
+            s.checking.set(false);
+            match result {
+                Ok((mic, models)) => {
+                    if let Some(models) = models {
+                        s.available.set(models);
+                    }
+                    s.mic_status.set(Some(mic));
+                }
+                Err(e) => s.mic_status.set(Some(Err(format!("检查麦克风失败：{e}")))),
+            }
+        });
+    });
+}
+fn checks(s: Studio, orb_trigger: bool) -> Vec<Check> {
+    let (model, device, polish) = s.prefs.with(|p| {
+        (
+            p.speech_model(Recognition::Dictation),
+            p.mic.clone(),
+            p.polish,
+        )
+    });
+    let models = s.available.get();
     let ready = models.has(model);
-    let mic = if s.preview {
-        Ok(())
-    } else {
-        engine::Device::selected(&p, Page::Dictation).check_input()
-    };
+    let mic = s
+        .mic_status
+        .get()
+        .unwrap_or_else(|| Err("正在检查环境…".into()));
     let key = shortcuts::key_label(s);
     let mut list = vec![
         Check {
@@ -146,10 +200,10 @@ fn checks(s: Studio) -> Vec<Check> {
             ok: mic.is_ok(),
             detail: match mic {
                 Ok(()) => {
-                    if p.mic.is_empty() {
+                    if device.is_empty() {
                         "系统默认".into()
                     } else {
-                        p.mic
+                        device
                     }
                 }
                 Err(e) => e,
@@ -170,10 +224,10 @@ fn checks(s: Studio) -> Vec<Check> {
         },
         Check {
             title: "快捷键",
-            ok: shortcuts::primary(s).is_some(),
+            ok: orb_trigger || shortcuts::primary(s).is_some(),
             detail: format!(
                 "{} · {key}",
-                if s.global_key.get_untracked() {
+                if s.global_key.get() {
                     "全局听写"
                 } else {
                     "应用内听写"
@@ -191,7 +245,7 @@ fn checks(s: Studio) -> Vec<Check> {
             .into(),
         },
     ];
-    if p.polish {
+    if polish {
         let ok = models.polish != engine::Model::Missing;
         list.push(Check {
             title: "智能润色",
@@ -209,14 +263,68 @@ fn checks(s: Studio) -> Vec<Check> {
 fn summary(list: &[Check]) -> String {
     let pending = list.iter().filter(|v| !v.ok).count();
     if pending == 0 {
-        "所有检查项均可用".into()
+        "所有关键能力均可用".into()
     } else {
         format!("{pending} 项需要处理")
     }
 }
+pub fn readiness(s: Studio) -> View {
+    let t = theme();
+    let pro = s.layout.get() == Layout::Pro;
+    if s.mic_status.get().is_none() {
+        return view();
+    }
+    let pending = checks(s, s.orb.get())
+        .iter()
+        .filter(|item| !item.ok)
+        .count();
+    if pending == 0 {
+        if pro {
+            return view();
+        }
+        return view()
+            .h(px(24.))
+            .flex_row()
+            .items_center()
+            .gap(px(8.))
+            .child(view().w(px(7.)).h(px(7.)).rounded_full().bg(rgb(t.success)))
+            .child(line("已就绪", 12., t.subtle));
+    }
+    view()
+        .flex_row()
+        .items_center()
+        .gap(px(if pro { 10. } else { 6. }))
+        .min_h(px(if pro { 42. } else { 24. }))
+        .when(pro, |v| {
+            v.mb(px(8.))
+                .px(px(14.))
+                .rounded(px(8.))
+                .border_1()
+                .border_color(rgb(t.edge))
+                .bg(rgb(t.surface))
+        })
+        .child(glyph(
+            "M22 12A10 10 0 1 1 2 12a10 10 0 1 1 20 0M12 7v6m0 3v1",
+            0xd97706,
+            if pro { 16. } else { 14. },
+        ))
+        .child(
+            line(
+                format!("{pending} 项需要处理"),
+                if pro { 13. } else { 12. },
+                t.fg,
+            )
+            .flex_1()
+            .min_w(px(0.))
+            .truncate(),
+        )
+        .child(secondary("查看", move || s.modal.set(Some((Page::Settings, 1)))).h(px(26.)))
+}
+
 pub fn environment(s: Studio) -> View {
     let t = theme();
-    let current = signal(checks(s));
+    let current = computed(move || checks(s, false));
+    let checking = move || s.checking.get();
     view()
         .child(
             view()
@@ -225,13 +333,22 @@ pub fn environment(s: Studio) -> View {
                 .items_center()
                 .justify_between()
                 .child(dynamic(move || {
-                    line(current.with(|list| summary(list)), 13., t.muted)
+                    line(
+                        if checking() {
+                            "正在检查环境…".into()
+                        } else {
+                            current.with(|list| summary(list))
+                        },
+                        13.,
+                        t.muted,
+                    )
                 }))
-                .child(secondary("重新检查", move || {
-                    s.available
-                        .set(engine::Models::detect(&s.prefs.get_untracked()));
-                    current.set(checks(s))
-                })),
+                .child(
+                    secondary("重新检查", move || {
+                        s.recheck.update(|v| *v += 1);
+                    })
+                    .disabled(checking),
+                ),
         )
         .child(dynamic(move || {
             view().children(current.get().into_iter().map(move |item| {
@@ -283,8 +400,10 @@ pub fn guide(s: Studio, pro: bool) -> View {
     view()
         .child(group("环境与引导"))
         .child(dynamic(move || {
-            let _ = s.modal.get();
-            let list = checks(s);
+            if s.mic_status.get().is_none() {
+                return view().child(line("正在检查环境…", 13., t.muted));
+            }
+            let list = checks(s, false);
             let ready = list.iter().all(|item| item.ok);
             let color = if ready { t.success } else { 0xd97706 };
             view()
@@ -334,7 +453,7 @@ pub fn diagnostics(s: Studio) -> View {
                         std::env::consts::OS,
                         std::env::consts::ARCH
                     );
-                    for item in checks(s) {
+                    for item in checks(s, false) {
                         report.push_str(&format!(
                             "{} · {}\n",
                             item.title,
@@ -342,7 +461,8 @@ pub fn diagnostics(s: Studio) -> View {
                         ));
                     }
                     s.save_text("say-it-diagnostics.txt".into(), report);
-                }),
+                })
+                .disabled(move || s.checking.get() || s.mic_status.get().is_none()),
             )
             .tooltip(line(
                 "仅包含测试版版本、系统类型和环境检查状态，不包含录音、正文和配置内容。",

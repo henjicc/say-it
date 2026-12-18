@@ -602,6 +602,7 @@ fn trigger(s: Studio) -> View {
                     .flex_row()
                     .items_center()
                     .gap(px(4.))
+                    .pb(px(8.))
                     .child(line(message, 12., t.subtle))
                     .child(
                         action(label, move || {
@@ -667,7 +668,7 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
     match (page, tab) {
         (Page::Dictation, 0) => body
             .child(trigger(s))
-            .when(pro, |v| v.child(group("识别")))
+            .when(pro, |v| v.child(group("识别").pt(px(34.)).pb(px(10.))))
             .when(!pro, |v| {
                 v.child(dropdown(s, Picker::Asr(Recognition::Dictation)))
             })
@@ -1364,41 +1365,6 @@ pub fn primary(s: Studio, page: Page, tab: usize) -> AnyElement {
                     .font_weight(FontWeight::MEDIUM),
             )
     })
-}
-
-pub fn readiness(s: Studio) -> View {
-    let t = theme();
-    let models = s.available.get();
-    let ok = s.prefs.with(|p| {
-        models.has(p.speech_model(Recognition::Dictation))
-            && (!p.polish || models.polish != Model::Missing)
-    });
-    if ok {
-        return view();
-    }
-    view()
-        .h(px(if s.layout.get_untracked() == Layout::Pro {
-            48.
-        } else {
-            28.
-        }))
-        .when(s.layout.get_untracked() == Layout::Pro, |v| {
-            v.bg(rgb(t.surface))
-                .px(px(14.))
-                .rounded(px(8.))
-                .border_1()
-                .border_color(rgb(t.edge))
-        })
-        .flex_row()
-        .gap(px(8.))
-        .items_center()
-        .child(glyph(
-            "M22 12A10 10 0 1 1 2 12a10 10 0 1 1 20 0M12 7v6m0 3v1",
-            0xd97706,
-            16.,
-        ))
-        .child(line("缺少本地模型", 13., t.fg).flex_1())
-        .child(secondary("查看", move || s.go(Page::Models)))
 }
 
 pub fn more(s: Studio) -> View {

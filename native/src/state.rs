@@ -173,6 +173,9 @@ pub struct Studio {
     source_file: Stored<Option<std::path::PathBuf>>,
     waveform: Stored<Vec<f32>>,
     pub developer: Signal<bool>,
+    pub mic_status: Signal<Option<Result<(), String>>>,
+    pub recheck: Signal<u32>,
+    pub checking: Signal<bool>,
     pub preview: bool,
     pub input: Stored<crate::engine::mic::Input>,
     pub can_save: bool,
@@ -304,6 +307,9 @@ impl Studio {
             source_file: stored(None),
             waveform: stored(Vec::new()),
             developer: signal(false),
+            mic_status: signal(None),
+            recheck: signal(0),
+            checking: signal(false),
             preview: !persist,
             input: stored(if persist {
                 crate::engine::mic::Input::new().unwrap_or_else(|e| {

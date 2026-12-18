@@ -5,6 +5,7 @@ use panels::{controls, primary, tabs};
 
 pub fn workspace(s: Studio) -> View {
     shortcuts::bind(s, false);
+    about::observe_environment(s);
     effect(move || {
         if s.recording_key.get().is_some() || s.modal.get().is_some() {
             return;
@@ -310,7 +311,7 @@ fn workspace_body(
                             }),
                     )
                     .when(page == Dictation && selected == 0, |v| {
-                        v.child(dynamic(move || panels::readiness(s)))
+                        v.child(dynamic(move || about::readiness(s)))
                             .child(group("触发"))
                             .child(demo::scene(s))
                     })
@@ -397,7 +398,7 @@ fn workspace_body(
                     .pb(px(18.))
                     .child(dynamic(move || {
                         if page == Dictation && s.busy.get().is_none() {
-                            panels::readiness(s).into_element()
+                            about::readiness(s).into_element()
                         } else {
                             primary(s, page, tab.get())
                         }
@@ -1528,6 +1529,7 @@ fn dialog(s: Studio) -> AnyElement {
                             match tab {
                                 2 => 534.,
                                 3 => 348.,
+                                1 if !s.prefs.with(|p| p.polish) => 382.,
                                 _ => 446.,
                             }
                         } else if page == Models {
