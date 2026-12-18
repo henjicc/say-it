@@ -540,6 +540,9 @@ fn Preview() -> impl IntoElement {
             });
             s.global_assistant.set([true, true, false]);
         }
+        Some("shortcut") if page == Page::Captions => {
+            s.prefs.update(|p| p.caption_key = "mod+alt+k".into())
+        }
         Some("shortcut") => s.recording_key.set(Some(0)),
         Some("backup") => s.prefs.update(|p| {
             p.shortcuts.0.push(application::Binding {

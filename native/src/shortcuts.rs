@@ -148,6 +148,14 @@ pub fn prompt(s: Studio) -> String {
     )
 }
 
+fn caption_enabled(s: Studio, bound: &str, global: bool) -> bool {
+    !s.exiting.get()
+        && s.recording_key.get_untracked().is_none()
+        && s.modal.get_untracked().is_none()
+        && global == s.global_caption.get_untracked()
+        && s.prefs.with_untracked(|p| p.caption_key == bound)
+}
+
 pub fn bind(s: Studio, global: bool) {
     let keys = computed(move || s.prefs.with(|p| p.shortcuts.clone()));
     let assistants = computed(move || s.prefs.with(|p| p.assistant_keys.clone()));
@@ -162,22 +170,40 @@ pub fn bind(s: Studio, global: bool) {
             s.message.set(e);
             return;
         }
-        if global && !s.preview && !subtitle.is_empty() {
-            let registered =
-                desk::register_global_shortcut(&subtitle, move || match s.busy.get_untracked() {
-                    Some((Page::Captions, Activity::Mic)) => s.stop(),
-                    None if s.modal.get_untracked().is_none()
-                        && s.recording_key.get_untracked().is_none() =>
-                    {
-                        s.start(Page::Captions, engine::Source::Live)
-                    }
-                    _ => {}
-                });
-            spawn(async move {
-                if !registered.await && caption.get_untracked() == subtitle {
-                    s.message.set("字幕快捷键已被占用，请换一个组合键".into())
+        if !s.preview && !subtitle.is_empty() && global == s.global_caption.get() {
+            let bound = subtitle.clone();
+            let press = move || {
+                if !caption_enabled(s, &bound, global) {
+                    return;
                 }
-            });
+                match s.busy.get_untracked() {
+                    Some((Page::Captions, Activity::Mic)) => s.stop(),
+                    None => s.start(Page::Captions, engine::Source::Live),
+                    _ => {}
+                }
+            };
+            if global {
+                let registered = desk::register_global_shortcut(&subtitle, press);
+                spawn(async move {
+                    if !registered.await
+                        && caption.get_untracked() == subtitle
+                        && s.global_caption.get_untracked()
+                    {
+                        s.global_caption.set(false);
+                        s.message
+                            .set("字幕快捷键已被占用，仅在测试版窗口内生效".into())
+                    }
+                });
+            } else {
+                on_key_with(
+                    &subtitle,
+                    KeyOptions {
+                        when: When::Always,
+                        ..Default::default()
+                    },
+                    move |_| press(),
+                )
+            }
         }
         for (i, key) in entries.iter().enumerate().filter(|(_, v)| !v.is_empty()) {
             #[cfg(windows)]
@@ -301,10 +327,30 @@ pub fn assistant_label(s: Studio, index: usize) -> Option<String> {
     })
 }
 pub fn caption_row(s: Studio) -> View {
-    row("快捷键", recorder(s, CAPTION_KEY, false)).tooltip(line(
-        "按一下开始实时字幕，再按一下结束",
+    let key = row("快捷键", recorder(s, CAPTION_KEY, false)).tooltip(line(
+        "按一下开始实时字幕，再按一下结束。默认仅在测试版窗口内生效。",
         12.,
         theme().fg,
+    ));
+    view().child(key).child(when(
+        move || s.prefs.with(|p| !p.caption_key.is_empty()),
+        move || {
+            let label = "全局快捷键";
+            row(
+                label,
+                switch(
+                    label,
+                    move || s.global_caption.get(),
+                    move || s.global_caption.update(|v| *v = !*v),
+                )
+                .disabled(move || s.busy.get().is_some() || s.recording_key.get().is_some()),
+            )
+            .tooltip(line(
+                "仅本次运行有效。开启后可在其他应用中启动或结束实时字幕。",
+                12.,
+                theme().fg,
+            ))
+        },
     ))
 }
 pub fn assistant_row(s: Studio, index: usize, title: &str) -> View {
@@ -470,6 +516,9 @@ fn recorder(s: Studio, i: usize, guide: bool) -> View {
             {
                 Err(e) => s.message.set(e),
                 Ok(()) => {
+                    if i == CAPTION_KEY {
+                        s.global_caption.set(false);
+                    }
                     #[cfg(windows)]
                     if i != CAPTION_KEY {
                         s.global_assistant
@@ -740,6 +789,54 @@ pub fn global(s: Studio) -> View {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn saved_caption_key_stays_local_until_enabled_for_this_run() {
+        use nsh_core::{Command, MountItem, desktop::DesktopCommand};
+        #[derive(Clone, PartialEq, Props)]
+        struct ProbeProps {
+            enabled: bool,
+        }
+        #[component]
+        fn Probe(props: ProbeProps) -> impl IntoElement {
+            let mut s = Studio::new(false);
+            // 仅交给离屏 Core 收集命令，不启动桌面后端。
+            s.preview = false;
+            s.prefs.update(|p| p.caption_key = "mod+alt+k".into());
+            if props.enabled {
+                s.global_caption.set(true)
+            }
+            bind(s, true);
+            view()
+        }
+        for enabled in [false, true] {
+            let mut core =
+                nsh_core::Core::new(nsh_core::ApproxTextEngine, size(px(1060.), px(720.)));
+            core.set_environment(nsh_core::element::Environment {
+                os: Os::Windows,
+                ..Default::default()
+            });
+            core.mount_root(&nsh_core::element::Root::new::<Probe>(move || ProbeProps {
+                enabled,
+            }));
+            let batch = core.commit().expect("离屏快捷键状态");
+            let registered = batch
+                .items
+                .iter()
+                .filter_map(|item| match item {
+                    MountItem::Command {
+                        command: Command::Desktop(cmd),
+                        ..
+                    } => match cmd.as_ref() {
+                        DesktopCommand::RegisterGlobalShortcut { shortcut, .. } => Some(*shortcut),
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            let expected = nsh_core::desktop::Shortcut::parse("ctrl+alt+k", false).unwrap();
+            assert_eq!(registered, enabled.then_some(expected).as_slice());
+        }
+    }
     #[test]
     fn shortcuts_keep_the_default_for_existing_preferences_and_reject_conflicts() {
         assert!(serde_json::from_str::<application::Preferences>(r#"{"shortcuts":[]}"#).is_err());

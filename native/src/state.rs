@@ -425,6 +425,7 @@ pub struct Studio {
     pub available: Signal<crate::engine::Models>,
     pub exiting: Stored<bool>,
     pub global_key: Signal<bool>,
+    pub global_caption: Signal<bool>,
     #[cfg(windows)]
     pub global_assistant: Signal<[bool; 3]>,
     #[cfg(windows)]
@@ -662,6 +663,7 @@ impl Studio {
 
             exiting: stored(false),
             global_key: signal(false),
+            global_caption: signal(false),
             #[cfg(windows)]
             global_assistant: signal([false; 3]),
             #[cfg(windows)]
