@@ -72,7 +72,7 @@ pub(crate) struct FloatingOrbPosition {
 }
 
 /// 悬浮球相对大小刻度，整数百分比 15..=100（非线性映射到屏幕短边 2.5%..=1/3）。
-pub(crate) const DEFAULT_FLOATING_ORB_SIZE_PERCENT: u16 = 20;
+pub(crate) const DEFAULT_FLOATING_ORB_SIZE_PERCENT: u16 = 25;
 pub(crate) const DEFAULT_FLOATING_ORB_OPACITY: u8 = 100;
 pub(crate) const DEFAULT_FLOATING_ORB_GLASS_TINT: u8 = 8;
 pub(crate) const DEFAULT_FLOATING_ORB_GLASS_BORDER: u8 = 0;

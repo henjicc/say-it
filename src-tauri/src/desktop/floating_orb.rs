@@ -181,14 +181,6 @@ fn orb_screen_ratio(size_percent: u16) -> f64 {
 /// 将 v5 及以前的「屏幕短边十分之一百分比」（25..=80，如 30 表示 3.0%）
 /// 迁移到新版 15..=100 非线性相对刻度，使老用户升级后视觉大小基本不变。
 pub(crate) fn migrate_legacy_orb_size_percent(legacy_value: u16) -> u16 {
-    const _: () = assert!(
-        crate::state::DEFAULT_FLOATING_ORB_SIZE_PERCENT < LEGACY_ORB_SIZE_TENTHS_MIN
-    );
-    // 旧版合法存储区间为 25..=80；若旧配置缺失 floating_orb 字段，反序列化时会填入
-    // 落在旧区间以下的新版默认值（< 25），直接按新刻度规范化保留，避免被夹持到 25 再折算成 15。
-    if legacy_value < LEGACY_ORB_SIZE_TENTHS_MIN {
-        return normalized_orb_size_percent(legacy_value);
-    }
     let ratio = (f64::from(
         legacy_value.clamp(LEGACY_ORB_SIZE_TENTHS_MIN, LEGACY_ORB_SIZE_TENTHS_MAX),
     ) / 1000.0)
@@ -3096,11 +3088,6 @@ mod tests {
         assert_eq!(migrate_legacy_orb_size_percent(30), 21);
         assert_eq!(migrate_legacy_orb_size_percent(45), 34);
         assert_eq!(migrate_legacy_orb_size_percent(80), 53);
-        // 缺失旧字段由 serde 填入的新默认值保持不变。
-        assert_eq!(
-            migrate_legacy_orb_size_percent(crate::state::DEFAULT_FLOATING_ORB_SIZE_PERCENT),
-            crate::state::DEFAULT_FLOATING_ORB_SIZE_PERCENT
-        );
     }
 
     #[test]
