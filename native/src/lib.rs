@@ -20,12 +20,16 @@ mod system_mute;
 #[cfg(any(windows, target_os = "macos"))]
 mod about;
 #[cfg(any(windows, target_os = "macos"))]
+mod audio_dsp;
+#[cfg(any(windows, target_os = "macos"))]
 #[path = "../../src-tauri/src/application/learning/correction.rs"]
 mod correction;
 #[cfg(any(windows, target_os = "macos"))]
 mod demo;
 #[cfg(any(windows, target_os = "macos"))]
 mod history;
+#[cfg(any(windows, target_os = "macos"))]
+mod lab;
 #[cfg(any(windows, target_os = "ios", target_os = "android"))]
 mod mobile;
 #[cfg(any(windows, target_os = "macos"))]

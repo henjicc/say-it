@@ -1208,6 +1208,7 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
             }),
         (Page::Settings, 1) => body
             .child(crate::cues::panel(s, pro))
+            .when(pro, |v| v.child(crate::lab::panel(s)))
             .when(!pro, |v| v.child(crate::shortcuts::global(s))),
         (Page::Settings, 3) => body
             .child(group("语音输入"))
@@ -1615,7 +1616,7 @@ fn range(
     )
 }
 
-fn slider(
+pub(crate) fn slider(
     name: &'static str,
     (min, max, step): (i32, i32, i32),
     reset: i32,
@@ -1696,7 +1697,8 @@ fn slider(
             )
             .child(
                 text(move || format(current.get()))
-                    .w(px(58.))
+                    .min_w(px(58.))
+                    .flex_none()
                     .font_family(FONT)
                     .text_size(px(12.))
                     .text_color(rgb(t.muted))

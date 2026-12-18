@@ -27,6 +27,8 @@ base64 = "0.22"
 sherpa-onnx = { version = "=1.13.5", default-features = false, features = ["shared"] }
 hound = "3.5.1"
 cpal = "0.15"
+nnnoiseless = { version = "0.5", default-features = false }
+ebur128 = "0.1"
 audiopus = "0.2.0"
 symphonia = { version = "0.6.0", features = ["mp3", "aac", "isomp4"] }
 

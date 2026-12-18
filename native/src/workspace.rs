@@ -22,6 +22,16 @@ pub fn workspace(s: Studio) -> View {
             .with_untracked(|p| p.split_width.unwrap_or(420) as f32),
     );
     let target = search::Target::new();
+    #[cfg(windows)]
+    if s.preview
+        && let Some(kind @ ("lab" | "tuning")) = std::env::args().nth(11).as_deref()
+    {
+        let y = if kind == "lab" { 2000. } else { 415. };
+        spawn(async move {
+            timer(std::time::Duration::from_millis(200)).await;
+            target.scroll.scroll_to(point(px(0.), px(y)), false);
+        });
+    }
     let previous = stored((
         s.layout.get_untracked(),
         s.page.get_untracked(),

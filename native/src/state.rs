@@ -187,6 +187,7 @@ pub struct Studio {
     pub partial: Signal<String>,
     pub stage: Signal<crate::engine::Stage>,
     pub comparison: crate::comparison::Results,
+    pub lab: crate::lab::Lab,
     pub status: Signal<String>,
     pub message: Signal<String>,
     pub busy: Signal<Option<(Page, Activity)>>,
@@ -342,6 +343,7 @@ impl Studio {
             partial: signal(String::new()),
             stage: signal(crate::engine::Stage::Process),
             comparison: crate::comparison::Results::new(),
+            lab: crate::lab::Lab::new(),
             status: signal(String::new()),
             message,
             busy: signal(None),
@@ -379,6 +381,7 @@ impl Studio {
             cancel: stored(Arc::default()),
             stop: stored(Arc::new(AtomicBool::new(false))),
         };
+        s.lab.watch(s);
         effect(move || {
             let width = s.width.get();
             let preferred = s.prefs.with(|p| p.pro);

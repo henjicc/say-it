@@ -1,6 +1,7 @@
 //! 采集流留在所属线程。电平订阅只接收数值，预录只在听写结束后、保活期间保留。
 use super::*;
 use crate::application::MicHold;
+use crate::audio_dsp::{DspParams, VoiceLevelMeter};
 use std::{collections::VecDeque, time::Instant};
 use tokio::sync::watch;
 
@@ -42,7 +43,7 @@ impl MicHold {
 type Meter = watch::Sender<Result<f32, String>>;
 enum Command {
     Configure(String, MicHold),
-    Meter(String, Meter),
+    Meter(String, DspParams, Meter),
     Begin(String, mpsc::Sender<Result<Capture, String>>),
     End,
 }
@@ -71,10 +72,14 @@ impl Input {
             .send(Command::Configure(name, hold))
             .map_err(|_| "麦克风线程已退出".into())
     }
-    pub fn meter(&self, name: String) -> Result<watch::Receiver<Result<f32, String>>, String> {
+    pub fn meter(
+        &self,
+        name: String,
+        params: DspParams,
+    ) -> Result<watch::Receiver<Result<f32, String>>, String> {
         let (tx, rx) = watch::channel(Ok(0.));
         self.channel()?
-            .send(Command::Meter(name, tx))
+            .send(Command::Meter(name, params, tx))
             .map_err(|_| "无法监听输入电平")?;
         Ok(rx)
     }
@@ -95,7 +100,7 @@ struct Live {
     _stream: cpal::Stream,
     capture: Capture,
     sink: Option<mpsc::SyncSender<Result<Chunk, String>>>,
-    meter: Option<Meter>,
+    meter: Option<(Meter, VoiceLevelMeter)>,
     idle: Option<Instant>,
     buffer: VecDeque<f32>,
     last_level: Instant,
@@ -163,12 +168,11 @@ impl Live {
             Err(mpsc::TryRecvError::Disconnected) => return Err("麦克风已断开".into()),
             Err(mpsc::TryRecvError::Empty) => None,
         } {
-            if let Some(meter) = &self.meter
+            if let Some((meter, processor)) = &mut self.meter
+                && let Some(level) = processor.push(&chunk.samples)
                 && self.last_level.elapsed() >= Duration::from_millis(45)
             {
-                let power = chunk.samples.iter().map(|x| x * x).sum::<f32>()
-                    / chunk.samples.len().max(1) as f32;
-                let _ = meter.send(Ok((power.sqrt().sqrt() * 1.8).min(1.)));
+                let _ = meter.send(Ok((level.sqrt() * 1.8).min(1.)));
                 self.last_level = Instant::now();
             }
             if let Some(sink) = &self.sink {
@@ -221,7 +225,7 @@ fn run(commands: mpsc::Receiver<Command>) {
                         v.idle = Some(Instant::now());
                     }
                 }
-                Command::Meter(ref name, _) | Command::Begin(ref name, _) => {
+                Command::Meter(ref name, _, _) | Command::Begin(ref name, _) => {
                     if live
                         .as_ref()
                         .is_some_and(|v| v.sink.is_none() && !v.matches_input(name))
@@ -233,7 +237,7 @@ fn run(commands: mpsc::Receiver<Command>) {
                             Ok(v) => live = Some(v),
                             Err(e) => {
                                 match cmd {
-                                    Command::Meter(_, tx) => {
+                                    Command::Meter(_, _, tx) => {
                                         let _ = tx.send(Err(e));
                                     }
                                     Command::Begin(_, tx) => {
@@ -247,7 +251,9 @@ fn run(commands: mpsc::Receiver<Command>) {
                     }
                     let v = live.as_mut().unwrap();
                     match cmd {
-                        Command::Meter(_, tx) => v.meter = Some(tx),
+                        Command::Meter(_, params, tx) => {
+                            v.meter = Some((tx, VoiceLevelMeter::new(params, v.capture.rate)))
+                        }
                         Command::Begin(_, tx) => {
                             let _ = tx.send(v.begin());
                         }
@@ -257,7 +263,7 @@ fn run(commands: mpsc::Receiver<Command>) {
             }
         }
         let Some(v) = &mut live else { continue };
-        if v.meter.as_ref().is_some_and(|m| m.is_closed()) {
+        if v.meter.as_ref().is_some_and(|(m, _)| m.is_closed()) {
             v.meter = None;
         }
         if v.idle
@@ -269,7 +275,7 @@ fn run(commands: mpsc::Receiver<Command>) {
         if v.sink.is_none() && (selected != v.name || (v.meter.is_none() && v.idle.is_none())) {
             live = None;
         } else if let Err(e) = v.read() {
-            if let Some(m) = &v.meter {
+            if let Some((m, _)) = &v.meter {
                 let _ = m.send(Err(e.clone()));
             }
             if let Some(s) = &v.sink {

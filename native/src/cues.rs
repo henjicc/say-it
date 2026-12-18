@@ -209,14 +209,16 @@ pub fn meter(s: Studio) -> View {
                     || s.modal.get() == Some(crate::onboarding::DIALOG))
                 && desk::window_state().is_some_and(|w| w.visible)
                 && lifecycle() != Lifecycle::Background)
-                .then(|| s.prefs.with(|p| p.mic.clone()))
+                .then(|| s.prefs.with(|p| (p.mic.clone(), p.dsp.clone())))
         });
         effect(move || {
             level.set(0.);
             speaking.set(false);
             error.set(String::new());
-            let Some(device) = active.get() else { return };
-            let mut rx = match s.input.get().meter(device) {
+            let Some((device, params)) = active.get() else {
+                return;
+            };
+            let mut rx = match s.input.get().meter(device, params) {
                 Ok(v) => v,
                 Err(e) => {
                     error.set(e);

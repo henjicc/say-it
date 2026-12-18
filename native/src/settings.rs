@@ -29,6 +29,8 @@ pub fn preferences(persist: bool, message: Signal<String>) -> (Signal<Preference
     crate::cues::normalize(&mut prefs.cues);
     #[cfg(any(windows, target_os = "macos"))]
     prefs.comparison.normalize();
+    #[cfg(any(windows, target_os = "macos"))]
+    crate::audio_dsp::normalize(&mut prefs.dsp);
     prefs.theme = prefs.theme.min(2);
     prefs.language = prefs.language.min(crate::application::LANGUAGES.len() - 1);
     prefs.level = prefs.level.min(2);

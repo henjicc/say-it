@@ -2,6 +2,7 @@ use crate::application::{Cue, LANGUAGES, Page, Preferences, Recognition, SpeechM
 use crate::{application::Polish, packs::Pack as Package};
 mod comparison;
 pub use comparison::Compared;
+pub(crate) mod lab;
 mod meeting;
 pub(crate) mod mic;
 mod recognition;
@@ -583,13 +584,29 @@ impl Job {
         };
         let Capture {
             mut converter,
+            rate,
             rx,
             overrun,
-            ..
         } = input;
         if self.stop.load(Ordering::Acquire) {
             return Err("已取消录音".into());
         }
+        let mut dsp = matches!(
+            Device::selected(&self.settings, self.page),
+            Device::Input(_)
+        )
+        .then(|| crate::audio_dsp::StreamDsp::new(self.settings.dsp.clone(), rate));
+        let mut push = |block: &[f32]| {
+            if let Some(dsp) = &mut dsp {
+                let samples = dsp.samples(Some(block));
+                if samples.is_empty() {
+                    return Ok(());
+                }
+                feed(&samples)
+            } else {
+                converter.push(block, feed)
+            }
+        };
         let play = |slot: usize| {
             if !dictation || !cues.enabled {
                 return None;
@@ -618,7 +635,7 @@ impl Job {
                 return Err("识别速度跟不上录音，已中止以避免丢字".into());
             }
             match rx.recv_timeout(Duration::from_millis(80)) {
-                Ok(chunk) => converter.push(&chunk?.samples, feed)?,
+                Ok(chunk) => push(&chunk?.samples)?,
                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
                 Err(_) => return Err("声音来源已断开".into()),
             }
@@ -630,12 +647,19 @@ impl Job {
         drop(play(1));
         self.send(Event::Status("正在收尾"))?;
         for chunk in rx {
-            converter.push(&chunk?.samples, feed)?;
+            push(&chunk?.samples)?;
         }
         if overrun.load(Ordering::Acquire) {
             return Err("识别速度跟不上录音，已中止以避免丢字".into());
         }
-        converter.finish(feed)?;
+        if let Some(mut dsp) = dsp {
+            let tail = dsp.samples(None);
+            if !tail.is_empty() {
+                feed(&tail)?
+            }
+        } else {
+            converter.finish(feed)?;
+        }
         Ok(())
     }
 

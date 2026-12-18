@@ -7,7 +7,7 @@ param(
     [ValidateRange(0,7)][int]$Tab = 0,
     [ValidateRange(0,100)][int]$Frame = 45,
     [ValidateRange(0,10000)][int]$SampleMs = 0,
-    [ValidateSet('none','microphone','language','model','real','shortcut','backup','history','rules','persona','try','processing','result','detail','provider','track','cloud','type','status','records','font','snippet','dialogue','export','summary','bilingual','anchor','motion','fade','filter','color','palette','sensevoice','funasr','compare','comparisonfile','compareprogress','download','catalog','polishpacks','punctuation','search','about','environment','cues','sound','hold','keepalive','meter','startup','noinput','navigate','switchtab','guide0','guide1','guide2','guide3','guide4','guide5','guide6','guideslide','developer','accent','theme')][string]$Popup = 'none',
+    [ValidateSet('none','microphone','language','model','real','shortcut','backup','history','rules','persona','try','processing','result','detail','provider','track','cloud','type','status','records','font','snippet','dialogue','export','summary','bilingual','anchor','motion','fade','filter','color','palette','sensevoice','funasr','compare','comparisonfile','compareprogress','download','catalog','polishpacks','punctuation','search','about','environment','cues','sound','hold','keepalive','meter','lab','tuning','startup','noinput','navigate','switchtab','guide0','guide1','guide2','guide3','guide4','guide5','guide6','guideslide','developer','accent','theme')][string]$Popup = 'none',
     [switch]$Expanded,
     [switch]$Busy,
     [switch]$Dark
