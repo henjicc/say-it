@@ -53,6 +53,8 @@ fn sample_time() -> Option<Duration> {
 pub fn popup(s: Studio, kind: picker::Picker) -> bool {
     use picker::Picker::*;
     let key = match kind {
+        Interpret(crate::interpret::Field::Target) => "livelanguage",
+        Interpret(_) => return false,
         Microphone | CaptionSource => "microphone",
         PolishTiming => "timing",
         Ignored(..) => "intentpicker",
@@ -517,6 +519,13 @@ fn Preview() -> impl IntoElement {
             s.composing.set(true);
             s.more.set(true);
             s.assistant.replace("这是用于检查输入框的示例。".into());
+        }
+        Some(
+            key @ ("liveidle" | "livelanguage" | "liverun" | "livepreset" | "liveexport"
+            | "liveobs"),
+        ) if page == Page::Assistant && tab == 3 => {
+            s.more.set(true);
+            crate::interpret::sample(s, key);
         }
         Some("interpret" | "interpreten") if page == Page::Assistant && tab == 3 => {
             s.more.set(true);

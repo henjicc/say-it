@@ -1,5 +1,6 @@
 //! 下拉层跟随触发按钮，所在的滚动区只参与按钮本身的排版。
 use super::*;
+use crate::interpret::Field;
 use application::{ExecutionMode, Polish, Recognition, SpeechModel};
 use nsh_core::{
     TransformOrigin,
@@ -62,6 +63,7 @@ fn matches(entries: &[String], query: &str) -> Vec<usize> {
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Picker {
+    Interpret(Field),
     Ignored(Signal<Vec<String>>, Signal<String>),
     PolishTiming,
     PolishTemplate,
@@ -167,6 +169,7 @@ impl Picker {
     const TIMING: [&'static str; 2] = ["每次语音输入", "达到指定长度"];
     fn title(self) -> &'static str {
         match self {
+            Self::Interpret(field) => field.title(),
             Self::Microphone => "麦克风",
             Self::Ignored(..) => "从运行中或本地软件添加",
             Self::PolishTiming => "处理时机",
@@ -219,6 +222,7 @@ impl Picker {
             return String::new();
         }
         match self {
+            Self::Interpret(field) => field.current(s),
             Self::CueHold => s
                 .prefs
                 .with(|p| crate::cues::hold_label(p.cues.minutes).into()),
@@ -341,6 +345,7 @@ impl Picker {
     }
     fn options(self, s: Studio) -> Result<Vec<String>, String> {
         match self {
+            Self::Interpret(field) => Ok(field.options(s)),
             Self::CueHold => Ok(crate::cues::HOLD
                 .map(|(_, label)| label.to_owned())
                 .to_vec()),
@@ -463,6 +468,7 @@ impl Picker {
         devices: Stored<Vec<engine::Device>>,
     ) {
         match self {
+            Self::Interpret(field) => field.choose(s, index, devices),
             Self::Microphone | Self::CaptionSource => devices.with(|items| {
                 let choice = &items[index];
                 match choice.check_choice(items) {
@@ -630,12 +636,14 @@ pub fn optimize(s: Studio) -> View {
 }
 fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
     let name = match kind {
+        Picker::ObsScene if s.page.get_untracked() == Page::Assistant => "目标场景",
         Picker::Microphone
             if s.page.get_untracked() == Page::Settings
                 && s.layout.get_untracked() == Layout::Pro =>
         {
             "输入设备"
         }
+        Picker::Interpret(Field::Model) if s.page.get_untracked() == Page::Models => "同声传译",
         Picker::Asr(usage) if s.page.get_untracked() == Page::Models => usage.title(),
         Picker::Usage(engine::Task::Optimize) if s.page.get_untracked() == Page::Captions => {
             "AI 优化模型"
@@ -707,6 +715,7 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
     let entries = signal(Vec::<String>::new());
     let opened = signal(false);
     let devices = stored(Vec::<engine::Device>::new());
+    let interpreter_ids = stored(Vec::<String>::new());
     let loading = signal(false);
     let disabled = move || {
         #[cfg(windows)]
@@ -715,6 +724,7 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
         }
         loading.get()
             || kind.paused(s)
+            || matches!(kind, Picker::Interpret(f) if f.locked(s))
             || matches!(
                 kind,
                 Picker::Polish | Picker::PolishTemplate | Picker::DefaultModel
@@ -822,7 +832,7 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
     let visible = computed(move || count(provider.get()));
     let searchable = computed(move || {
         kind == Picker::Font
-            || matches!(kind, Picker::Ignored(..))
+            || matches!(kind, Picker::Interpret(Field::Target) | Picker::Ignored(..))
             || matches!(kind, Picker::Microphone | Picker::CaptionSource)
                 && entries.with(|items| {
                     items.len()
@@ -857,7 +867,17 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
     let show_devices = move |items: Vec<engine::Device>| {
         let labels = items
             .iter()
-            .map(|d| device_label(d, kind == Picker::CaptionSource))
+            .map(|d| {
+                if matches!(kind, Picker::Interpret(Field::Output | Field::Monitor))
+                    && matches!(d,engine::Device::Output(name) if name.is_empty())
+                {
+                    "系统默认输出".into()
+                } else if matches!(kind, Picker::Interpret(_)) {
+                    Field::device_label(d)
+                } else {
+                    device_label(d, kind == Picker::CaptionSource)
+                }
+            })
             .collect();
         devices.replace(items);
         show(labels)
@@ -867,7 +887,18 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
             return;
         }
         match kind {
-            Picker::CaptionSource | Picker::Microphone => {
+            Picker::Interpret(Field::Model) => {
+                let (ids, labels) = s
+                    .prefs
+                    .with_untracked(|p| p.interpreters().map(|m| (m.id, m.label)).unzip());
+                interpreter_ids.replace(ids);
+                show(labels)
+            }
+            Picker::CaptionSource
+            | Picker::Microphone
+            | Picker::Interpret(Field::Input | Field::Output | Field::Monitor) => {
+                let input = kind == Picker::Interpret(Field::Input);
+                let output = matches!(kind, Picker::Interpret(Field::Monitor | Field::Output));
                 #[cfg(windows)]
                 if s.preview {
                     let mut list = screenshot::devices()
@@ -878,6 +909,15 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                         list.insert(1, engine::Device::Output(String::new()));
                         list.push(engine::Device::Output("测试扬声器".into()));
                     }
+                    if input && cfg!(windows) {
+                        list.insert(1, engine::Device::Output(String::new()));
+                    }
+                    if output {
+                        list = vec![
+                            engine::Device::Output(String::new()),
+                            engine::Device::Output("测试耳机".into()),
+                        ]
+                    }
                     show_devices(list);
                     return;
                 }
@@ -885,7 +925,14 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                 show(Vec::new());
                 spawn(async move {
                     let result = nsh_core::element::blocking(move || {
-                        engine::devices(kind == Picker::CaptionSource)
+                        if output {
+                            return engine::interpreting::outputs();
+                        }
+                        let mut list = engine::devices(kind == Picker::CaptionSource)?;
+                        if input && cfg!(windows) {
+                            list.insert(1, engine::Device::Output(String::new()));
+                        }
+                        Ok(list)
                     })
                     .await;
                     loading.set(false);
@@ -950,7 +997,18 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
     let close = move || opened.set(false);
     let commit = move |i: usize| {
         if !disabled() {
-            kind.choose(s, i, entries, devices);
+            if kind == Picker::Interpret(Field::Model) {
+                let id = interpreter_ids.with(|ids| ids[i].clone());
+                if s.prefs
+                    .with_untracked(|p| p.interpreters().any(|m| m.id == id))
+                {
+                    s.prefs.update(|p| p.interpret.model = id)
+                } else {
+                    s.message.set("插件已变化，请重新选择模型".into())
+                }
+            } else {
+                kind.choose(s, i, entries, devices);
+            }
         }
         close();
         anchor.focus();
@@ -1453,6 +1511,7 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                                     })
                                     .placeholder(match kind {
                                         Picker::Ignored(..) => "搜索软件…",
+                                        Picker::Interpret(Field::Target) => "搜索语言…",
                                         Picker::Font => "搜索字体…",
                                         Picker::CaptionSource => "搜索设备…",
                                         _ => "搜索麦克风…",

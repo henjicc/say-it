@@ -92,7 +92,10 @@ fn extension(registry: &plugin::PluginRegistry, id: &str) -> Result<Option<Exten
         .models()
         .filter(|m| {
             m.provider_id == provider
-                && matches!(m.category.as_str(), "realtime" | "file" | "translation")
+                && matches!(
+                    m.category.as_str(),
+                    "realtime" | "file" | "translation" | "liveInterpret"
+                )
         })
         .map(|m| ExtensionModel {
             id: m.id.clone(),

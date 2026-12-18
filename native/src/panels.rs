@@ -477,6 +477,15 @@ fn uses(s: Studio, pro: bool) -> View {
             v.children([Task::Edit, Task::Ask].map(|task| dropdown(s, Picker::Usage(task))))
         })
         .child(dropdown(s, Picker::Usage(Task::Translate)))
+        .child(when(
+            move || crate::interpret::installed(s),
+            move || {
+                view().child(group("同声传译")).child(dropdown(
+                    s,
+                    Picker::Interpret(crate::interpret::Field::Model),
+                ))
+            },
+        ))
         .when(pro, |v| {
             v.child(group("手动处理")).children(
                 [Task::Polish, Task::Summary].map(|task| dropdown(s, Picker::Usage(task))),
@@ -1631,6 +1640,7 @@ pub fn primary(s: Studio, page: Page, tab: usize) -> AnyElement {
                         .justify_center()
                         .child(line(s.status.get(), 13., theme().muted));
                 }
+                Activity::Mic if s.interpreting.active.get() => "停止同传",
                 Activity::Mic if owner == Page::Captions => "结束字幕",
                 Activity::Mic if owner == Page::Dictation => "结束听写",
                 Activity::Processing => "取消处理",

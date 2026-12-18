@@ -375,6 +375,7 @@ pub struct Studio {
     pub answer: Stored<crate::answer::Session>,
     #[cfg(windows)]
     restart_answer: Stored<bool>,
+    pub(crate) interpreting: crate::interpret::Session,
     pub(crate) responses: [Document; 6],
     job_tab: Stored<usize>,
     pub trials: [crate::template_panel::Trial; 3],
@@ -602,6 +603,7 @@ impl Studio {
             answer: stored(Default::default()),
             #[cfg(windows)]
             restart_answer: stored(false),
+            interpreting: crate::interpret::Session::new(),
             responses: std::array::from_fn(|_| Document::new()),
             job_tab: stored(0),
             trials: std::array::from_fn(crate::template_panel::Trial::new),
@@ -793,7 +795,9 @@ impl Studio {
         }
         if page != Page::Captions {
             self.preview_before_mic.replace(false);
-            if self.busy.get_untracked() != Some((Page::Captions, Activity::Mic)) {
+            if self.busy.get_untracked() != Some((Page::Captions, Activity::Mic))
+                && !self.interpreting.sync.get_untracked()
+            {
                 self.floating.set(false)
             }
         }
@@ -848,7 +852,9 @@ impl Studio {
 
     pub fn voice_input(self, tab: usize) {
         match self.busy.get_untracked() {
-            Some((Page::Assistant, Activity::Mic)) => self.stop(),
+            Some((Page::Assistant, Activity::Mic)) if !self.interpreting.active.get_untracked() => {
+                self.stop()
+            }
             Some(_) => self.message.set("请先结束当前任务".into()),
             None => {
                 if !self.try_go(Page::Assistant) {
@@ -936,7 +942,7 @@ impl Studio {
             }
             Source::Text(..) | Source::Replay(_) | Source::Benchmark(_) => Activity::Processing,
             Source::Live if page == Page::Transcript => Activity::Preparing,
-            Source::Live => Activity::Mic,
+            Source::Live | Source::Interpret(_) => Activity::Mic,
             Source::File(..) => Activity::File,
         };
         let meeting = if activity == Activity::Preparing {
@@ -948,7 +954,18 @@ impl Studio {
         } else {
             None
         };
-        if page == Page::Assistant {
+        if matches!(source, Source::Interpret(_)) {
+            self.interpreting.active.set(true);
+            self.interpreting.recording.replace(false);
+            self.interpreting
+                .sync
+                .set(self.prefs.with_untracked(|p| p.interpret.subtitles));
+            self.preview_before_mic
+                .replace(self.floating.get_untracked());
+            self.floating.set(self.interpreting.sync.get_untracked());
+            self.translated.set(String::new());
+            self.job_tab.replace(3);
+        } else if page == Page::Assistant {
             if let Some((tab, _)) = &trial {
                 self.trials[*tab].result.set(String::new());
                 self.trial.set(Some(*tab))
@@ -1296,11 +1313,27 @@ impl Studio {
                 }
                 crate::studio_window(self);
             }
+            Update::Interpret(turn, closed) => {
+                if self.interpreting.recording.get() {
+                    self.interpreting.receive(self, turn, closed)
+                }
+            }
+            Update::Interpreted(record) => {
+                if self.interpreting.recording.get() {
+                    self.interpreting.finish(record)
+                }
+            }
             Update::Recording => {
+                if self.interpreting.active.get_untracked() {
+                    self.interpreting.recording.replace(true);
+                    self.interpreting.clear();
+                }
                 self.busy.set(Some((page, Activity::Mic)));
                 self.tools.recording();
                 self.status.set(
-                    if page == Page::Transcript {
+                    if self.interpreting.active.get_untracked() {
+                        "同声传译进行中"
+                    } else if page == Page::Transcript {
                         "正在录制会议"
                     } else {
                         "正在录音"
@@ -1344,7 +1377,7 @@ impl Studio {
             }
             Update::Level(peak, time) => {
                 #[cfg(windows)]
-                if page == Page::Assistant {
+                if page == Page::Assistant && !self.interpreting.active.get_untracked() {
                     self.answer.with(|c| c.level(peak));
                 }
                 if activity == Activity::File && page != Page::Models {
@@ -1431,6 +1464,21 @@ impl Studio {
                 self.start(page, Source::File(path, Recognition::Recording));
                 if !warning.is_empty() {
                     self.message.set(warning)
+                }
+            }
+            Update::Complete(result) if self.interpreting.active.get_untracked() => {
+                self.interpreting.active.set(false);
+                self.interpreting.recording.replace(false);
+                self.interpreting.sync.set(false);
+                self.tools
+                    .finish(if result.is_ok() { "成功" } else { "失败" });
+                self.floating.set(self.preview_before_mic.get());
+                self.live_caption.set(String::new());
+                self.translated.set(String::new());
+                self.busy.set(None);
+                self.status.set(String::new());
+                if let Err(e) = result {
+                    self.message.set(e)
                 }
             }
             Update::Complete(result) if page == Page::Models => {
@@ -2057,6 +2105,44 @@ impl Studio {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
+    #[test]
+    fn interpretation_keeps_its_own_result_across_page_changes() {
+        #[component]
+        fn InterpretProbe() -> impl IntoElement {
+            let s = Studio::new(false);
+            s.responses[2].replace("示例答复".into());
+            s.interpreting.active.set(true);
+            s.interpreting.sync.set(true);
+            s.floating.set(true);
+            s.busy.set(Some((Page::Assistant, Activity::Mic)));
+            s.job_tab.replace(3);
+            let prior = crate::engine::interpreting::Turn::example("上次测试", "Example");
+            s.interpreting.receive(s, prior, true);
+            s.receive(Update::Interpreted(Arc::new(Default::default())));
+            assert!(s.interpreting.copy().contains("上次测试"));
+            s.voice_input(2);
+            assert!(!s.stop.get().requested());
+            s.receive(Update::Recording);
+            assert!(crate::demo::caption_style(s).translate);
+            s.go(Page::Settings);
+            let turn = crate::engine::interpreting::Turn::example("测试", "Test");
+            s.receive(Update::Interpret(turn, true));
+            assert!(s.floating.get_untracked());
+            assert_eq!(s.translated.get_untracked(), "Test");
+            s.receive(Update::Complete(Ok(String::new())));
+            assert!(!s.interpreting.active.get_untracked());
+            assert!(s.busy.get_untracked().is_none());
+            assert!(s.translated.get_untracked().is_empty());
+            assert_eq!(s.responses[2].text.get_untracked(), "示例答复");
+            assert!(s.responses[3].text.get_untracked().is_empty());
+            view()
+        }
+        let mut core = nsh_core::Core::new(nsh_core::ApproxTextEngine, size(px(1060.), px(720.)));
+        core.mount_root(&nsh_core::element::Root::new::<InterpretProbe>(|| ()));
+        core.commit().expect("离屏同传");
+    }
+
     #[cfg(windows)]
     #[test]
     fn answer_replacement_rechecks_model_and_respects_explicit_stop() {

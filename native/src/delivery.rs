@@ -766,6 +766,7 @@ pub fn trigger_assistant(s: Studio, tab: usize) {
     }
     if let Some((owner, activity)) = s.busy.get_untracked() {
         if owner == Page::Assistant
+            && !s.interpreting.active.get_untracked()
             && activity == Activity::Mic
             && s.output
                 .get_untracked()

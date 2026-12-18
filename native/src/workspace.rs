@@ -484,8 +484,8 @@ fn workspace_body(s: Studio, page: Page, mode: Layout, split: Signal<f32>) -> Vi
                                 .child(about::readiness(s).flex_1())
                                 .child(panels::compose_button(s))
                                 .into_element()
-                        } else if (page == Dictation || page == Assistant && tab.get() == 3)
-                            && s.busy.get().is_none()
+                        } else if page == Dictation && s.busy.get().is_none()
+                            || page == Assistant && tab.get() == 3
                         {
                             about::readiness(s).into_element()
                         } else {
@@ -1177,7 +1177,8 @@ pub fn caption(s: Studio) -> View {
             .map(|d| d.bounds.size)
             .unwrap_or_else(|| nsh_core::geometry::size(px(1920.), px(1080.)));
         let frame = demo::CaptionFrame::new(&style.get(), monitor.width.0, monitor.height.0);
-        let phrase = if s.busy.get() == Some((Captions, Activity::Mic)) {
+        let phrase = if s.busy.get() == Some((Captions, Activity::Mic)) || s.interpreting.sync.get()
+        {
             [s.live_caption, s.translated]
         } else {
             demo::subtitle_sample(s)
@@ -1375,7 +1376,7 @@ fn stage(s: Studio, page: Page, inline: bool, tab: usize) -> View {
         return view().flex_1().justify_center().child(dynamic(move || {
             let id = tab;
             if id == 3 {
-                return crate::interpret::stage(inline);
+                return crate::interpret::stage(s, inline);
             }
             if !has.get() && id < 3 {
                 return if inline && s.layout.get() == Layout::Pro {
@@ -1755,6 +1756,9 @@ pub fn dialog(s: Studio) -> AnyElement {
             (Dictation, 0) => "新增快捷短语",
             (Dictation, _) => "编辑快捷短语",
             (History, _) => "听写历史",
+            (Assistant, 7) => "导出同声传译内容",
+            (Assistant, 8) => "清空当前记录",
+            (Assistant, 9) => "OBS 独立译音源",
             (Assistant, 3) => "同声传译使用指南",
             (Assistant, 0) => "翻译输入模板",
             (Assistant, 1) => "选区编辑模板",
@@ -1783,7 +1787,7 @@ pub fn dialog(s: Studio) -> AnyElement {
             let _ = offset.timing(dy, duration(ms), easing);
         });
         let close_button = element_ref();
-        let pending_focus = stored(intent);
+        let pending_focus = stored(intent || page == Assistant && tab >= 7 && !s.preview);
         overlay()
             .absolute()
             .inset(px(0.))
@@ -1807,7 +1811,7 @@ pub fn dialog(s: Studio) -> AnyElement {
                     .w_full()
                     .when(scenes, |v|v.w(relative(0.8)))
                     .when(templates,|v|v.w(relative(0.86)))
-                    .max_w(px(if intent{512.}else if notice{472.}else if templates{980.}else if scenes{820.}else if remove_plugin{430.}else if guide{660.}else if position{448.}else if script {
+                    .max_w(px(if page==Assistant && tab>=7{if tab==9{480.}else{460.}}else if intent{512.}else if notice{472.}else if templates{980.}else if scenes{820.}else if remove_plugin{430.}else if guide{660.}else if position{448.}else if script {
                         600.
                     } else if about {
                         340.
@@ -1826,7 +1830,7 @@ pub fn dialog(s: Studio) -> AnyElement {
                         0.8
                     }))
                     .max_h(move || {
-                        Length::from(px(if intent {if detailed{542.+s.prefs.with(|p|p.intent_scope.ignored.len().min(6)) as f32*34.}else{352.}}else if notice{if (page,tab)==crate::context_panel::REDACTION {212.} else {238.}}else if position{216.}else if script {
+                        Length::from(px(if page==Assistant && tab>=7{crate::interpret::dialog_height(s,tab)}else if intent {if detailed{542.+s.prefs.with(|p|p.intent_scope.ignored.len().min(6)) as f32*34.}else{352.}}else if notice{if (page,tab)==crate::context_panel::REDACTION {212.} else {238.}}else if position{216.}else if script {
                             580.
                         } else if about {
                             if s.developer.get() { 456. } else { 414. }
@@ -1903,6 +1907,7 @@ pub fn dialog(s: Studio) -> AnyElement {
                                         about::environment(s)
                                     } else if guide {
                                         view().child(dynamic(move||crate::interpret::guide(lang.get()==1)))
+                                    } else if page==Assistant && tab>=7{crate::interpret::dialog(s,tab)
                                     } else if page == Assistant {
                                         crate::template_panel::manage(s, tab, true)
                                     } else if page == Lexicon && tab == 3 {
@@ -1926,6 +1931,7 @@ pub fn dialog(s: Studio) -> AnyElement {
                             ))
                         })
                         .when(guide,|v|v.child(crate::interpret::footer(s,lang)))
+                         .when(page==Assistant && tab>=7,|v|v.child(crate::interpret::dialog_footer(s,tab)))
                     }),
             )
             .into_element()

@@ -16,7 +16,7 @@ use wire::{Reply, Request};
 pub(crate) mod registry;
 #[path = "../../../src-tauri/src/temporary_audio.rs"]
 mod temporary_audio;
-use temporary_audio::TemporaryFile;
+pub(super) use temporary_audio::TemporaryFile;
 
 pub(crate) const PROVIDERS: [(&str, &str); 9] = [
     ("bailian", "阿里云百炼"),
@@ -113,6 +113,21 @@ impl Preferences {
         &self,
         usage: Option<Recognition>,
     ) -> impl Iterator<Item = Choice> + '_ {
+        self.available_plugins(move |m| match usage {
+            None => m.category == "translation",
+            Some(usage) => {
+                matches!(m.category.as_str(), "file" | "realtime")
+                    && scene_matches(&m.scenes, usage)
+            }
+        })
+    }
+    pub(crate) fn interpreters(&self) -> impl Iterator<Item = Choice> + '_ {
+        self.available_plugins(|m| m.category == "liveInterpret")
+    }
+    fn available_plugins(
+        &self,
+        eligible: impl Fn(&wire::ExtensionModel) -> bool + Copy + 'static,
+    ) -> impl Iterator<Item = Choice> + '_ {
         self.extensions
             .iter()
             .filter(|ext| {
@@ -124,13 +139,7 @@ impl Preferences {
             .flat_map(move |ext| {
                 ext.models
                     .iter()
-                    .filter(move |m| match usage {
-                        None => m.category == "translation",
-                        Some(usage) => {
-                            matches!(m.category.as_str(), "file" | "realtime")
-                                && scene_matches(&m.scenes, usage)
-                        }
-                    })
+                    .filter(move |m| eligible(m))
                     .map(move |m| Choice {
                         id: format!("plugin:{}:{}:{}", ext.id, ext.digest, m.id),
                         label: format!("{} · {} / {}", m.label, ext.id, m.id),
@@ -208,8 +217,8 @@ pub(crate) fn command() -> Result<Command, String> {
 pub(super) struct Process {
     task: &'static str,
     child: Child,
-    input: mpsc::SyncSender<Vec<u8>>,
-    replies: mpsc::Receiver<Reply>,
+    pub(super) input: mpsc::SyncSender<Vec<u8>>,
+    pub(super) replies: mpsc::Receiver<Reply>,
 }
 impl Drop for Process {
     fn drop(&mut self) {
@@ -236,7 +245,9 @@ impl Process {
         let (input, rx) = mpsc::sync_channel::<Vec<u8>>(64);
         let (tx, replies) = mpsc::sync_channel(128);
         let mut process = Self {
-            task: if request.translation.is_some() {
+            task: if request.interpret.is_some() {
+                "同传"
+            } else if request.translation.is_some() {
                 "翻译"
             } else {
                 "识别"
@@ -284,7 +295,7 @@ impl Process {
             .map_err(|e| e.to_string())?;
         Ok(process)
     }
-    fn next(
+    pub(super) fn next(
         &self,
         cancel: &crate::cancellation::CancellationFlag,
         until: Instant,
@@ -321,6 +332,50 @@ pub(super) struct Session {
     cancel: Arc<crate::cancellation::CancellationFlag>,
     start: u64,
 }
+impl Process {
+    pub(super) fn interpreter(
+        job: &Job,
+        m: Choice,
+        options: wire::Interpret,
+    ) -> Result<Self, String> {
+        let worker = Self::start(Request {
+            key: m.key(job)?,
+            model: m.model,
+            provider: m.provider,
+            extension: m.extension,
+            interpret: Some(options),
+            audio: None,
+            translation: None,
+            context: job.settings.context.clone(),
+            terms: job.settings.hotwords().collect(),
+            bailian: Default::default(),
+        })?;
+        if !matches!(
+            worker.next(
+                &job.stop.translation,
+                Instant::now() + Duration::from_secs(25)
+            )?,
+            Reply::Ready
+        ) {
+            return Err("同传服务尚未就绪".into());
+        }
+        Ok(worker)
+    }
+
+    pub(super) fn audio(&self, pcm: &[f32]) -> Result<(), String> {
+        for frame in pcm.chunks(32000) {
+            self.input
+                .try_send(
+                    frame
+                        .iter()
+                        .flat_map(|&s| sample(s).to_le_bytes())
+                        .collect(),
+                )
+                .map_err(|_| format!("云端{}连接中断或处理过慢", self.task))?;
+        }
+        Ok(())
+    }
+}
 fn sample(s: f32) -> i16 {
     (s.clamp(-1., 1.) * 32767.).round() as i16
 }
@@ -330,6 +385,7 @@ impl Session {
         let p = &job.settings;
         let mut req = Request {
             extension: m.extension.clone(),
+            interpret: None,
             translation: None,
             model: m.model.clone(),
             provider: m.provider.clone(),
@@ -389,15 +445,7 @@ impl Session {
                 while let Ok(reply) = proc.replies.try_recv() {
                     consume(&mut out, &mut self.start, elapsed, reply)?;
                 }
-                for frame in pcm.chunks(32000) {
-                    let bytes = frame
-                        .iter()
-                        .flat_map(|&s| sample(s).to_le_bytes())
-                        .collect();
-                    proc.input
-                        .try_send(bytes)
-                        .map_err(|_| "云端识别连接中断或处理过慢")?;
-                }
+                proc.audio(pcm)?;
             }
         }
         Ok(out)
@@ -613,6 +661,7 @@ impl<'a> Translator<'a> {
             let key = model.key(job)?;
             let worker = Process::start(Request {
                 extension: model.extension,
+                interpret: None,
                 translation: Some(pair),
                 model: model.model,
                 provider: model.provider,

@@ -58,6 +58,8 @@ pub struct Preferences {
     #[cfg(any(windows, target_os = "macos"))]
     pub assistant: crate::templates::Assistant,
     #[cfg(any(windows, target_os = "macos"))]
+    pub interpret: crate::engine::interpreting::Settings,
+    #[cfg(any(windows, target_os = "macos"))]
     pub polish_templates: crate::polish::Catalog,
     #[cfg(any(windows, target_os = "macos"))]
     #[serde(skip)]

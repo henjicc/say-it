@@ -11,12 +11,8 @@ use crate::{
 #[path = "../obs_overlay/client.rs"]
 mod client;
 pub(crate) use client::*;
-use obws::requests::{
-    inputs::{Create as CreateInput, InputId, SetSettings},
-    scenes::SceneId,
-};
+use obws::requests::inputs::{InputId, SetSettings};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
 use uuid::Uuid;
 const OBS_SOURCE_BASE_NAME: &str = "说吧!实时字幕";
 const OBS_INTERPRET_AUDIO_SOURCE_BASE_NAME: &str = "说吧!同声传译音频";
@@ -114,62 +110,21 @@ pub(crate) async fn install_obs_interpret_audio(
     }
     let connection = resolve_connection_request(&state, request.connection.clone())?;
     let client = connect(&connection).await?;
-    ensure_obs_support(&client).await?;
-    let selected_scene = client
-        .scenes()
-        .list()
-        .await
-        .map_err(obs_error)?
-        .scenes
-        .into_iter()
-        .find(|scene| scene.id.name == scene_name)
-        .ok_or_else(|| "所选 OBS 场景已不存在，请重新连接后再试。".to_string())?;
-    let selected_scene_uuid = selected_scene.id.uuid;
 
     let mut settings = state
         .obs_overlay_settings
         .lock()
         .map_err(|_| "OBS overlay settings lock failed".to_string())?
         .clone();
-    let browser_settings = interpret_audio_browser_source_settings(&interpret_audio_url(&settings));
-    let inputs = client.inputs().list(None).await.map_err(obs_error)?;
-    if let Some(input_uuid) = settings
-        .interpret_audio_input_uuid
-        .as_deref()
-        .and_then(|value| Uuid::parse_str(value).ok())
-        .filter(|uuid| inputs.iter().any(|input| input.id.uuid == *uuid))
-    {
-        if settings.interpret_audio_scene_uuid.as_deref()
-            != Some(selected_scene_uuid.to_string().as_str())
-        {
-            return Err("现有同声传译音频源安装在其他场景。请先卸载后再安装到新场景。".to_string());
-        }
-        client
-            .inputs()
-            .set_settings(SetSettings {
-                input: InputId::Uuid(input_uuid),
-                settings: &browser_settings,
-                overlay: Some(true),
-            })
-            .await
-            .map_err(obs_error)?;
-    } else {
-        let source_name = unique_named_source(&inputs, OBS_INTERPRET_AUDIO_SOURCE_BASE_NAME);
-        let created = client
-            .inputs()
-            .create(CreateInput {
-                scene: SceneId::Uuid(selected_scene_uuid),
-                input: &source_name,
-                kind: OBS_BROWSER_SOURCE_KIND,
-                settings: Some(browser_settings),
-                enabled: Some(true),
-            })
-            .await
-            .map_err(obs_error)?;
-        settings.interpret_audio_input_uuid = Some(created.input_uuid.to_string());
-        settings.interpret_audio_source_name = Some(source_name);
-        settings.interpret_audio_scene_uuid = Some(selected_scene_uuid.to_string());
-    }
+    let url = interpret_audio_url(&settings);
+    client::install_audio(
+        &client,
+        scene_name,
+        &mut settings,
+        &url,
+        OBS_INTERPRET_AUDIO_SOURCE_BASE_NAME,
+    )
+    .await?;
     settings.obs_host = connection.host;
     settings.obs_port = connection.port;
     settings.obs_password.clear();
@@ -362,19 +317,6 @@ fn save_connection_settings(
     settings.obs_port = request.port;
     settings.obs_password.clear();
     save_obs_overlay_settings(app, state, settings)
-}
-
-fn interpret_audio_browser_source_settings(url: &str) -> Value {
-    json!({
-        "url": url,
-        "width": 1,
-        "height": 1,
-        "fps": 1,
-        "reroute_audio": true,
-        "shutdown": false,
-        "restart_when_active": false,
-        "css": "body { background-color: rgba(0, 0, 0, 0); margin: 0; overflow: hidden; }"
-    })
 }
 
 #[cfg(test)]

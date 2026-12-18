@@ -1305,7 +1305,9 @@ const SCRIPT: [(&str, &str); 4] = [
 
 pub fn caption_style(s: Studio) -> application::CaptionStyle {
     let mut style = s.prefs.with(|p| p.style.clone());
-    if s.translation_error.get() {
+    if s.interpreting.sync.get() {
+        style.translate = true;
+    } else if s.translation_error.get() {
         style.translate = false
     }
     style
@@ -1625,7 +1627,8 @@ pub fn subtitles(s: Studio) -> View {
     let ratio = monitor.width.0 / monitor.height.0;
     let frame = CaptionFrame::new(&caption_style(s), monitor.width.0, monitor.height.0);
     let scale = signal(0.35);
-    let running = s.busy.get() == Some((Page::Captions, Activity::Mic));
+    let running =
+        s.busy.get() == Some((Page::Captions, Activity::Mic)) || s.interpreting.sync.get();
     let floating = s.floating.get();
     let backdrop = include_bytes!("../../ui/public/subtitle-preview-backdrop.webp");
     let src = format!("data:image/webp;base64,{}", STANDARD.encode(backdrop));

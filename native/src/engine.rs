@@ -1,8 +1,11 @@
 use crate::application::{Cue, LANGUAGES, Page, Preferences, Recognition, SpeechModel};
 use crate::{application::Polish, packs::Pack as Package};
+#[path = "../../src-tauri/src/desktop/audio_player.rs"]
+mod audio_player;
 pub mod bench;
 pub(crate) mod cloud;
 mod comparison;
+pub(crate) mod interpreting;
 mod optimize;
 pub use comparison::Compared;
 pub(crate) mod lab;
@@ -158,6 +161,9 @@ impl Preferences {
             .map(str::to_owned)
     }
     pub fn check_source(&self, page: Page, source: &Source) -> Result<(), &'static str> {
+        if let Source::Interpret(_) = source {
+            return self.interpreter().map(|_| ());
+        }
         if let Source::Benchmark(request) = source {
             if page != Page::Developer {
                 return Err("请在开发者页面开始测试");
@@ -215,6 +221,7 @@ impl Preferences {
 
 pub enum Source {
     Live,
+    Interpret(Option<interpreting::Bus>),
     File(PathBuf, Recognition),
     Text(Task, String),
     Replay(String),
@@ -243,6 +250,8 @@ pub enum Event {
     Delivered(Option<crate::delivery::Previous>),
     #[cfg(windows)]
     Assistant(intent::AssistantOutput),
+    Interpret(interpreting::Turn, bool),
+    Interpreted(Arc<interpreting::Record>),
     NextReplay,
     Measured(usize, usize, bench::Measurement),
     CompareDuration(u64),
@@ -522,6 +531,9 @@ impl Job {
 
     pub fn run(&self) -> Result<String, String> {
         self.settings.check_source(self.page, &self.source)?;
+        if let Source::Interpret(bus) = &self.source {
+            return self.interpret(bus.as_ref()).map(|_| String::new());
+        }
         if self.page == Page::Models {
             return self.compare().map(|_| String::new());
         }
@@ -793,7 +805,7 @@ impl Job {
                 )?;
                 Ok(session)
             }
-            Source::Live => std::thread::scope(|scope| {
+            Source::Live | Source::Interpret(_) => std::thread::scope(|scope| {
                 // 采音和松键独立于模型加载与推理。缓冲只存处理后的 16 kHz 单声道块。
                 let (tx, rx) = mpsc::sync_channel(2048);
                 let input = std::thread::Builder::new()
@@ -814,8 +826,19 @@ impl Job {
                     })
                     .map_err(|e| e.to_string())?;
                 let result = open().and_then(|mut session| {
-                    for pcm in rx {
-                        feed(&mut session, &pcm)?;
+                    if matches!(self.source, Source::Interpret(_)) {
+                        // 系统回环在静音时可能没有采样回调，同传仍需接收译音、尾句和断连事件。
+                        loop {
+                            match rx.recv_timeout(Duration::from_millis(30)) {
+                                Ok(pcm) => feed(&mut session, &pcm)?,
+                                Err(mpsc::RecvTimeoutError::Timeout) => feed(&mut session, &[])?,
+                                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                            }
+                        }
+                    } else {
+                        for pcm in rx {
+                            feed(&mut session, &pcm)?;
+                        }
                     }
                     Ok(session)
                 });
@@ -844,11 +867,16 @@ impl Job {
         if dictation && cues.enabled && cues.tones.iter().any(|id| id != "none") {
             crate::cues::warm();
         }
+        let device = if matches!(self.source, Source::Interpret(_)) {
+            self.settings.interpret.device()
+        } else {
+            Device::selected(&self.settings, self.page)
+        };
         let (stream, session, input) = if dictation {
             let (session, capture) = self.mic.record(self.settings.mic.clone())?;
             (None, Some(session), capture)
         } else {
-            let (stream, capture) = Device::selected(&self.settings, self.page).capture()?;
+            let (stream, capture) = device.capture()?;
             stream.play().map_err(|e| e.to_string())?;
             (Some(stream), None, capture)
         };
@@ -861,11 +889,8 @@ impl Job {
         if self.stop.requested() {
             return Err("已取消录音".into());
         }
-        let mut dsp = matches!(
-            Device::selected(&self.settings, self.page),
-            Device::Input(_)
-        )
-        .then(|| crate::audio_dsp::StreamDsp::new(self.settings.dsp.clone(), rate));
+        let mut dsp = matches!(device, Device::Input(_))
+            .then(|| crate::audio_dsp::StreamDsp::new(self.settings.dsp.clone(), rate));
         let mut push = |block: &[f32]| {
             if let Some(dsp) = &mut dsp {
                 let samples = dsp.samples(Some(block));

@@ -93,6 +93,79 @@ pub(crate) async fn inspect(request: &ObsConnectionRequest) -> Result<ObsConnect
     };
     Ok(status)
 }
+fn interpret_audio_browser_source_settings(url: &str) -> Value {
+    json!({
+        "url": url,
+        "width": 1,
+        "height": 1,
+        "fps": 1,
+        "reroute_audio": true,
+        "shutdown": false,
+        "restart_when_active": false,
+        "css": "body { background-color: rgba(0, 0, 0, 0); margin: 0; overflow: hidden; }"
+    })
+}
+
+pub(crate) async fn install_audio(
+    client: &Client,
+    scene_name: &str,
+    settings: &mut ObsOverlaySettings,
+    url: &str,
+    base_name: &str,
+) -> Result<(), String> {
+    ensure_obs_support(client).await?;
+    let selected_scene = client
+        .scenes()
+        .list()
+        .await
+        .map_err(obs_error)?
+        .scenes
+        .into_iter()
+        .find(|scene| scene.id.name == scene_name)
+        .ok_or_else(|| "所选 OBS 场景已不存在，请重新连接后再试。".to_string())?;
+    let selected_scene_uuid = selected_scene.id.uuid;
+    let browser_settings = interpret_audio_browser_source_settings(url);
+    let inputs = client.inputs().list(None).await.map_err(obs_error)?;
+    if let Some(input_uuid) = settings
+        .interpret_audio_input_uuid
+        .as_deref()
+        .and_then(|value| Uuid::parse_str(value).ok())
+        .filter(|uuid| inputs.iter().any(|input| input.id.uuid == *uuid))
+    {
+        if settings.interpret_audio_scene_uuid.as_deref()
+            != Some(selected_scene_uuid.to_string().as_str())
+        {
+            return Err("现有同声传译音频源安装在其他场景。请先卸载后再安装到新场景。".to_string());
+        }
+        client
+            .inputs()
+            .set_settings(SetSettings {
+                input: InputId::Uuid(input_uuid),
+                settings: &browser_settings,
+                overlay: Some(true),
+            })
+            .await
+            .map_err(obs_error)?;
+    } else {
+        let source_name = unique_named_source(&inputs, base_name);
+        let created = client
+            .inputs()
+            .create(CreateInput {
+                scene: SceneId::Uuid(selected_scene_uuid),
+                input: &source_name,
+                kind: OBS_BROWSER_SOURCE_KIND,
+                settings: Some(browser_settings),
+                enabled: Some(true),
+            })
+            .await
+            .map_err(obs_error)?;
+        settings.interpret_audio_input_uuid = Some(created.input_uuid.to_string());
+        settings.interpret_audio_source_name = Some(source_name);
+        settings.interpret_audio_scene_uuid = Some(selected_scene_uuid.to_string());
+    }
+    Ok(())
+}
+
 pub(crate) async fn install(
     client: &Client,
     request: &ObsInstallRequest,

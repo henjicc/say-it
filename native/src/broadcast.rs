@@ -39,6 +39,7 @@ pub struct Settings {
     port: u16,
     canvas: [u32; 2],
     source: Option<Source>,
+    pub audio_source: Option<Source>,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -51,6 +52,7 @@ impl Default for Settings {
                 server::default_obs_canvas_height(),
             ],
             source: None,
+            audio_source: None,
         }
     }
 }
@@ -66,6 +68,9 @@ impl Settings {
             obs_port: self.port,
             obs_canvas_width: self.canvas[0],
             obs_canvas_height: self.canvas[1],
+            interpret_audio_input_uuid: self.audio_source.as_ref().map(|v| v.input.to_string()),
+            interpret_audio_scene_uuid: self.audio_source.as_ref().map(|v| v.scene.to_string()),
+            interpret_audio_source_name: self.audio_source.as_ref().map(|v| v.name.clone()),
             input_uuid: self.source.as_ref().map(|v| v.input.to_string()),
             scene_uuid: self.source.as_ref().map(|v| v.scene.to_string()),
             source_name: self.source.as_ref().map(|v| v.name.clone()),
@@ -138,7 +143,9 @@ pub struct Output {
     service_error: Signal<String>,
     requested: Signal<bool>,
     connected: Signal<bool>,
-    confirm: Signal<bool>,
+    pub audio_connected: Signal<bool>,
+    pub audio: Stored<Option<engine::interpreting::Bus>>,
+    confirm: Signal<Option<bool>>,
 }
 impl Output {
     pub fn new(settings: Settings, preview: bool) -> Self {
@@ -160,7 +167,9 @@ impl Output {
             service_error: signal(String::new()),
             requested: signal(false),
             connected: signal(false),
-            confirm: signal(false),
+            audio_connected: signal(false),
+            audio: stored(None),
+            confirm: signal(None),
         }
     }
     fn prepare(self, s: Studio) -> Result<(), String> {
@@ -183,8 +192,15 @@ impl Output {
     }
     fn invalidate(self) {
         self.scenes.set(vec![]);
-        self.confirm.set(false);
+        self.confirm.set(None);
         self.error.set(String::new());
+    }
+    pub fn audio_url(self, s: Studio) -> String {
+        let token = self.token.get();
+        if token.is_empty() || self.service_error.with(|e| !e.is_empty()) {
+            return String::new();
+        }
+        server::interpret_audio_url(&s.prefs.with(|p| p.broadcast.fields(token)))
     }
     fn url(self, s: Studio) -> String {
         let token = self.token.get();
@@ -230,6 +246,8 @@ fn serve(s: Studio) -> Result<tokio::sync::watch::Sender<ObsOverlaySnapshot>, St
             Err(e) => e.to_string(),
         };
         o.connected.set(false);
+        o.audio.replace(None);
+        o.audio_connected.set(false);
         o.service_error.set(format!("本地字幕服务已中断：{err}"))
     });
     cleanup(move || {
@@ -238,16 +256,18 @@ fn serve(s: Studio) -> Result<tokio::sync::watch::Sender<ObsOverlaySnapshot>, St
             eprintln!("字幕服务线程异常退出")
         }
     });
+    o.audio.replace(Some(runtime.interpret_audio_tx));
     Ok(runtime.snapshot_tx)
 }
 
 pub fn route(s: Studio) -> Memo<bool> {
     let mode = computed(move || s.prefs.with(|p| p.broadcast.mode));
     let o = s.broadcast;
+    let appearance = computed(move || demo::caption_style(s));
     let pending = computed(move || {
         s.prefs.with(|p| {
             let source = p.broadcast.source.as_ref()?;
-            let size = dimensions(p.broadcast.canvas, &style(&p.style));
+            let size = dimensions(p.broadcast.canvas, &style(&appearance.get()));
             (source.size != size).then_some(size)
         })
     });
@@ -261,13 +281,20 @@ pub fn route(s: Studio) -> Memo<bool> {
             return;
         }
         set_timeout(Duration::from_millis(300), move || {
-            o.send(s, Action::Resize)
+            o.send(s, Action::Resize, false)
         });
     });
-    let active = computed(move || s.busy.get() == Some((Page::Captions, Activity::Mic)));
-    let appearance = computed(move || demo::caption_style(s));
+    let active = computed(move || {
+        s.busy.get() == Some((Page::Captions, Activity::Mic)) || s.interpreting.sync.get()
+    });
     effect(move || {
-        if mode.get() == 1 {
+        if (mode.get() == 1
+            || (s.page.get() == Page::Assistant
+                && s.tab.get() == 3
+                && s.prefs
+                    .with(|p| p.interpret.route.obs() && p.interpreters().next().is_some())))
+            && !o.requested.get_untracked()
+        {
             o.requested.set(true)
         }
     });
@@ -285,6 +312,12 @@ pub fn route(s: Studio) -> Memo<bool> {
         };
         let monitor = tx.clone();
         set_interval(Duration::from_millis(250), move || {
+            let audio = o
+                .audio
+                .with(|bus| bus.as_ref().is_some_and(|a| a.receiver_count() > 0));
+            if o.audio_connected.get_untracked() != audio {
+                o.audio_connected.set(audio)
+            }
             let live = monitor.receiver_count() > 0;
             if o.connected.get_untracked() != live {
                 o.connected.set(live)
@@ -353,6 +386,7 @@ enum Action {
 
 struct Request {
     action: Action,
+    audio: bool,
     reuse_password: bool,
     directory: Option<std::path::PathBuf>,
     next: Settings,
@@ -396,22 +430,29 @@ fn endpoint(settings: &mut Settings, host: &str, port: &str) -> Result<(), Strin
         .ok()
         .filter(|v| *v != 0)
         .ok_or("端口必须在 1 到 65535 之间。")?;
-    if settings.source.is_some() && (settings.host != host || settings.port != port) {
-        return Err("请先在已连接的 OBS 上卸载测试版字幕源，再切换地址。".into());
+    if (settings.source.is_some() || settings.audio_source.is_some())
+        && (settings.host != host || settings.port != port)
+    {
+        return Err("请先在已连接的 OBS 上卸载测试版来源，再切换地址。".into());
     }
     settings.host = host.to_owned();
     settings.port = port;
     Ok(())
 }
 
-fn owns_url(url: &str, token: &str) -> bool {
-    !token.is_empty()
-        && url.split('&').next()
-            == Some(&format!(
-                "http://127.0.0.1:{PORT}/obs/overlay?token={token}"
-            ))
+fn owns_url(url: &str, settings: &ObsOverlaySettings, audio: bool) -> bool {
+    let expected = if audio {
+        server::interpret_audio_url(settings)
+    } else {
+        overlay_url(settings)
+    };
+    !settings.token.is_empty() && url.split('&').next() == expected.split('&').next()
 }
 
+fn source_id(v: Option<String>) -> Result<Uuid, String> {
+    v.and_then(|id| id.parse::<Uuid>().ok())
+        .ok_or_else(|| "OBS 返回的来源编号无效".into())
+}
 impl Request {
     async fn execute(mut self) -> Result<Reply, String> {
         let mut settings = self.next.fields(self.token);
@@ -438,7 +479,12 @@ impl Request {
         } else {
             let conn = client::connect(&auth).await?;
             let mut present = false;
-            if let Some(source) = &self.next.source {
+            let selected = if self.audio {
+                &mut self.next.audio_source
+            } else {
+                &mut self.next.source
+            };
+            if let Some(source) = &*selected {
                 let inputs = conn.inputs().list(None).await.map_err(client::obs_error)?;
                 if let Some(input) = inputs.iter().find(|v| v.id.uuid == source.input) {
                     let current = conn
@@ -449,10 +495,10 @@ impl Request {
                     if current.kind != client::OBS_BROWSER_SOURCE_KIND
                         || !current.settings["url"]
                             .as_str()
-                            .is_some_and(|v| owns_url(v, &settings.token))
+                            .is_some_and(|v| owns_url(v, &settings, self.audio))
                     {
                         if self.action == Action::Remove {
-                            self.next.source = None;
+                            *selected = None;
                             return Ok(Reply {
                                 next: self.next,
                                 password: None,
@@ -463,15 +509,48 @@ impl Request {
                         return Err("该来源已被更换，未修改 OBS。确认卸载可解除本地关联。".into());
                     }
                     present = true;
-                    settings.source_name = Some(input.id.name.clone());
+                    if self.audio {
+                        settings.interpret_audio_source_name = Some(input.id.name.clone())
+                    } else {
+                        settings.source_name = Some(input.id.name.clone())
+                    }
                 }
             }
             if self.action == Action::Remove {
                 if present {
+                    if self.audio {
+                        settings.input_uuid = settings.interpret_audio_input_uuid.take()
+                    }
                     client::remove(&conn, &mut settings).await?
                 }
-                self.next.source = None;
-                "已卸载字幕源".into()
+                *selected = None;
+                if self.audio {
+                    "已移除译音源".into()
+                } else {
+                    "已卸载字幕源".into()
+                }
+            } else if self.audio {
+                if self.scene.trim().is_empty() {
+                    return Err("请选择目标场景".into());
+                }
+                let url = server::interpret_audio_url(&settings);
+                client::install_audio(
+                    &conn,
+                    self.scene.trim(),
+                    &mut settings,
+                    &url,
+                    "说吧!同声传译音频 · 测试版",
+                )
+                .await?;
+                *selected = Some(Source {
+                    size: (1, 1),
+                    input: source_id(settings.interpret_audio_input_uuid)?,
+                    scene: source_id(settings.interpret_audio_scene_uuid)?,
+                    name: settings
+                        .interpret_audio_source_name
+                        .ok_or("译音源名称为空")?,
+                });
+                "已将同声传译音频源添加到 OBS".into()
             } else {
                 let video = conn
                     .config()
@@ -510,14 +589,11 @@ impl Request {
                     };
                     client::install(&conn, &request, &mut settings, "说吧!实时字幕 · 测试版")
                         .await?;
-                    let id = |v: Option<String>| {
-                        v.and_then(|v| v.parse::<Uuid>().ok())
-                            .ok_or("OBS 返回的来源编号无效")
-                    };
+
                     self.next.source = Some(Source {
                         size: (source_width, source_height),
-                        input: id(settings.input_uuid)?,
-                        scene: id(settings.scene_uuid)?,
+                        input: source_id(settings.input_uuid)?,
+                        scene: source_id(settings.scene_uuid)?,
                         name: settings.source_name.ok_or("字幕源名称为空")?,
                     });
                     self.next.canvas = [settings.obs_canvas_width, settings.obs_canvas_height];
@@ -535,7 +611,7 @@ impl Request {
 }
 
 impl Output {
-    fn send(self, s: Studio, action: Action) {
+    fn send(self, s: Studio, action: Action, audio: bool) {
         if s.preview || self.busy.get_untracked() {
             return;
         }
@@ -543,12 +619,12 @@ impl Output {
             self.error.set("偏好不可保存，无法更改 OBS 配置。".into());
             return;
         }
-        if action == Action::Remove && !self.confirm.get_untracked() {
-            self.confirm.set(true);
+        if action == Action::Remove && self.confirm.get_untracked() != Some(audio) {
+            self.confirm.set(Some(audio));
             return;
         }
         if action != Action::Resize {
-            self.confirm.set(false)
+            self.confirm.set(None)
         }
         let mut next = s.prefs.with_untracked(|p| p.broadcast.clone());
         if action != Action::Resize
@@ -565,6 +641,7 @@ impl Output {
         let request = Request {
             next,
             action,
+            audio,
             password: if action == Action::Resize {
                 None
             } else {
@@ -574,7 +651,7 @@ impl Output {
             directory: services::directory(),
             token: self.token.get_untracked(),
             scene: self.scene_label(),
-            style: s.prefs.with_untracked(|p| style(&p.style)),
+            style: untracked(|| style(&demo::caption_style(s))),
         };
         if action == Action::Connect {
             self.invalidate()
@@ -688,7 +765,95 @@ pub(super) fn group_header(label: &str, hint: &str, action: View) -> View {
         .child(action)
 }
 
-fn browser(s: Studio) -> View {
+pub fn audio_height(s: Studio) -> f32 {
+    let o = s.broadcast;
+    374. + (if o.scenes.with(Vec::is_empty) {
+        0.
+    } else {
+        44.
+    }) + (if o.confirm.get() == Some(true) {
+        44.
+    } else {
+        0.
+    }) + (if o.error.with(String::is_empty) && o.service_error.with(String::is_empty) {
+        0.
+    } else {
+        56.
+    })
+}
+pub fn audio_actions(s: Studio) -> View {
+    source_actions(s, true)
+}
+fn source_actions(s: Studio, audio: bool) -> View {
+    let o = s.broadcast;
+    let installed = computed(move || {
+        s.prefs.with(|p| {
+            if audio {
+                p.broadcast.audio_source.is_some()
+            } else {
+                p.broadcast.source.is_some()
+            }
+        })
+    });
+    let remove = if audio {
+        "移除译音源"
+    } else {
+        "卸载字幕源"
+    };
+    view()
+        .flex_row()
+        .gap(px(8.))
+        .child(dynamic(move || {
+            if audio && !installed.get() {
+                return view();
+            }
+            let t = theme();
+            action(remove, move || o.send(s, Action::Remove, audio))
+                .child(line(
+                    if o.confirm.get() == Some(audio) {
+                        "确认卸载"
+                    } else {
+                        remove
+                    },
+                    12.,
+                    RED,
+                ))
+                .bg(rgb(blend(t.surface, RED, 10)))
+                .border_1()
+                .border_color(rgb(blend(t.surface, RED, 18)))
+                .h(px(26.))
+                .disabled(move || o.busy.get() || !installed.get())
+        }))
+        .child(dynamic(move || {
+            button(
+                if installed.get() {
+                    if audio {
+                        "更新到场景"
+                    } else {
+                        "更新字幕源"
+                    }
+                } else {
+                    if audio {
+                        "添加到场景"
+                    } else {
+                        "安装字幕源"
+                    }
+                },
+                true,
+                move || o.send(s, Action::Install, audio),
+            )
+            .h(px(26.))
+            .disabled(move || {
+                !o.can_select()
+                    || o.token.with(String::is_empty)
+                    || o.service_error.with(|e| !e.is_empty())
+            })
+        }))
+}
+pub fn audio_panel(s: Studio) -> View {
+    browser(s, true)
+}
+fn browser(s: Studio, audio: bool) -> View {
     let o = s.broadcast;
     if !s.preview {
         o.requested.set(true)
@@ -713,10 +878,11 @@ fn browser(s: Studio) -> View {
         )
     };
     let visible = signal(false);
-    let installed = computed(move || s.prefs.with(|p| p.broadcast.source.is_some()));
+
     view()
         .gap(px(2.))
-        .child(
+        .when(audio,|v|v.child(line("通过 OBS WebSocket 在目标场景中自动创建 1×1 透明浏览器源并勾选「通过 OBS 控制音频」，无需安装虚拟声卡。",12.5,theme().muted).line_height(nsh_core::LineHeight::Multiple(1.625)).mb(px(10.))))
+        .when(!audio,|v|v.child(
             group("本地字幕服务").pt(px(30.)).pb(px(9.)).tooltip(
                 line(
                     "添加浏览器来源后，选择 OBS 输出即可显示字幕。字体、颜色和背景跟随字幕样式。",
@@ -726,14 +892,13 @@ fn browser(s: Studio) -> View {
                 .max_w(px(330.)),
             ),
         )
-        .child(copy_row(s, "字幕源 URL", move || o.url(s)))
-        .child(group_header(
-            "连接 OBS",
-            "安装后，字幕样式会自动同步到 OBS。",
-            button("连接 OBS", false, move || o.send(s, Action::Connect)).disabled(o.busy),
-        ))
-        .child(field("地址", o.host, 256.))
-        .child(field("端口", o.port, 128.))
+        .child(copy_row(s, "字幕源 URL", move || o.url(s))))
+        .when(!audio,|v|v.child(group_header(
+            "连接 OBS","安装后，字幕样式会自动同步到 OBS。",
+            button("连接 OBS", false, move || o.send(s, Action::Connect,false)).disabled(o.busy),
+        )))
+        .child(field(if audio{"主机地址"}else{"地址"}, o.host, 256.))
+        .child(field("端口", o.port, if audio{256.}else{128.}))
         .child(row(
             "密码",
             view()
@@ -778,58 +943,19 @@ fn browser(s: Studio) -> View {
                     .right(px(5.)),
                 ),
         ))
-        .child(picker::dropdown(s, picker::Picker::ObsScene))
-        .child(row(
-            "字幕源",
-            view()
-                .flex_row()
-                .gap(px(8.))
-                .child(dynamic(move || {
-                    let t = theme();
-                    action("卸载字幕源", move || o.send(s, Action::Remove))
-                        .child(line(
-                            if o.confirm.get() {
-                                "确认卸载"
-                            } else {
-                                "卸载字幕源"
-                            },
-                            12.,
-                            RED,
-                        ))
-                        .bg(rgb(blend(t.surface, RED, 10)))
-                        .border_1()
-                        .border_color(rgb(blend(t.surface, RED, 18)))
-                        .h(px(26.))
-                        .disabled(move || o.busy.get() || !installed.get())
-                }))
-                .child(dynamic(move || {
-                    button(
-                        if installed.get() {
-                            "更新字幕源"
-                        } else {
-                            "安装字幕源"
-                        },
-                        true,
-                        move || o.send(s, Action::Install),
-                    )
-                    .h(px(26.))
-                    .disabled(move || {
-                        !o.can_select()
-                            || o.token.with(String::is_empty)
-                            || o.service_error.with(|e| !e.is_empty())
-                    })
-                })),
-        ))
+        .when(audio,|v|v.child(row("连接状态",dynamic(move||button(if o.scenes.with(Vec::is_empty){"连接 OBS"}else{"重新连接"},false,move||o.send(s,Action::Connect,true)).disabled(o.busy).h(px(28.)).border_1().border_color(rgb(theme().edge))))))
+        .child(when(move||!audio||o.scenes.with(|v|!v.is_empty()),move||picker::dropdown(s,picker::Picker::ObsScene)))
+        .when(!audio,|v|v.child(row("字幕源",source_actions(s,false))))
         .child(when(
-            move || o.confirm.get(),
+            move || o.confirm.get()==Some(audio),
             move || {
                 row(
-                    "将从 OBS 移除测试版字幕源",
-                    button("取消", false, move || o.confirm.set(false)),
+                    if audio{"将从 OBS 移除测试版译音源"}else{"将从 OBS 移除测试版字幕源"},
+                    button("取消", false, move || o.confirm.set(None)),
                 )
             },
         ))
-        .child(
+        .child(when(move||!o.service_error.with(String::is_empty)||!o.error.with(String::is_empty),move||{
             text(move || {
                 [o.service_error.get(), o.error.get()]
                     .into_iter()
@@ -839,8 +965,8 @@ fn browser(s: Studio) -> View {
             })
             .text_size(px(12.))
             .font_family(FONT)
-            .text_color(rgb(RED)),
-        )
+            .text_color(rgb(RED))
+        }))
 }
 pub fn panel(s: Studio) -> View {
     let mode = computed(move || s.prefs.with(|p| p.broadcast.mode));
@@ -854,7 +980,7 @@ pub fn panel(s: Studio) -> View {
         .child(dynamic(move||{
             #[cfg(windows)]
             if mode.get()==2{return crate::texture::panel(s)}
-            browser(s)
+            browser(s,false)
         }))
 }
 #[cfg(test)]
@@ -863,13 +989,19 @@ mod tests {
     #[test]
     fn beta_source_is_bound_to_its_loopback_port_and_exact_token() {
         let prefs = Settings::default();
-        let url = overlay_url(&prefs.fields("sample".into()));
-        assert!(owns_url(&url, "sample"));
-        assert!(!owns_url(&url, "sam"));
-        assert!(!owns_url(&url.replace("57322", "57321"), "sample"));
+        let settings = prefs.fields("sample".into());
+        let url = overlay_url(&settings);
+        let audio = server::interpret_audio_url(&settings);
+        assert!(owns_url(&url, &settings, false));
+        assert!(owns_url(&audio, &settings, true));
+        assert!(!owns_url(&audio, &settings, false));
+        assert!(!owns_url(&url, &settings, true));
+        assert!(!owns_url(&url, &prefs.fields("sam".into()), false));
+        assert!(!owns_url(&url.replace("57322", "57321"), &settings, false));
         assert!(!owns_url(
             &url.replace("127.0.0.1", "example.org"),
-            "sample"
+            &settings,
+            false
         ));
         assert!(!serde_json::to_string(&prefs).unwrap().contains("sample"));
     }

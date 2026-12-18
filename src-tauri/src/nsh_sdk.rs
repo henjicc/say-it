@@ -1,6 +1,6 @@
 //! 每个任务一个进程，只接受目录中的识别模型与该供应商的单次凭据。
 use crate::application::customization::{self, CustomizationPrefs};
-use crate::nsh_wire::{Reply, Request, Segment, MAX_HEADER};
+use crate::nsh_wire::{Interpret, Interpreted, Reply, Request, Segment, MAX_HEADER};
 use crate::providers::{
     self,
     alibabacloud::{HotwordEntry, TranscriptionParams},
@@ -164,7 +164,16 @@ fn dispatch() -> Result<(), String> {
             providers::plugin_package::native::open(id, digest, &request.provider, &request.model)
         })
         .transpose()?;
-    let (mut profile, route) = if let Some(plugin) = &active {
+    let (mut profile, route) = if request.interpret.is_some() {
+        let plugin = active.as_ref().ok_or("同声传译需要插件")?;
+        if request.audio.is_some()
+            || request.translation.is_some()
+            || plugin.model.category != "liveInterpret"
+        {
+            return Err("同传任务与插件用途不匹配".into());
+        }
+        (plugin.profile.clone(), None)
+    } else if let Some(plugin) = &active {
         let (kind, category) = match (&request.translation, &request.audio) {
             (Some(_), None) => ("translation", "translation"),
             (Some(_), Some(_)) => return Err("翻译任务不接受音频".into()),
@@ -210,6 +219,7 @@ fn dispatch() -> Result<(), String> {
     } else {
         (credentials(&profile.id, key)?, None)
     };
+
     if let Some(pair) = request.translation {
         let service = providers::capabilities::translation_for_with_plugin(&profile, spec, keys)
             .map_err(|e| e.to_string())?;
@@ -217,7 +227,7 @@ fn dispatch() -> Result<(), String> {
     }
 
     let mut language_hints = Vec::new();
-    if profile.id == providers::BAILIAN_PROVIDER_ID {
+    if request.interpret.is_none() && profile.id == providers::BAILIAN_PROVIDER_ID {
         let mut options = request.bailian;
         options
             .language_hints
@@ -257,6 +267,15 @@ fn dispatch() -> Result<(), String> {
             Vec::new()
         },
     };
+    if let Some(options) = request.interpret {
+        let rx = providers::plugin_runtime::spawn_js_worker("nsh-interpret", move || {
+            stream(profile, keys, route, spec, model, custom, Some(options))
+        })?;
+        tauri::async_runtime::block_on(rx)
+            .map_err(|_| "同传线程退出")?
+            .map_err(|_| "同声传译失败，请检查插件、密钥、额度与网络")?;
+        return send(Reply::Done);
+    }
     if let Some(path) = audio {
         let size = path.metadata().map_err(|_| "无法读取待识别音频")?.len();
         if let Some(limits) = route
@@ -322,13 +341,54 @@ fn dispatch() -> Result<(), String> {
         send(Reply::Transcript(segments))?;
     } else {
         let rx = providers::plugin_runtime::spawn_js_worker("nsh-asr", move || {
-            stream(profile, keys, route, spec, model, custom)
+            stream(profile, keys, route, spec, model, custom, None)
         })?;
         tauri::async_runtime::block_on(rx)
             .map_err(|_| "云端识别线程退出")?
             .map_err(|_| "实时识别失败，请检查密钥、额度与网络")?;
     }
     send(Reply::Done)
+}
+
+fn interpret_event(e: &serde_json::Value, audio: bool) -> Result<Option<Interpreted>, String> {
+    let text = || {
+        e["text"]
+            .as_str()
+            .filter(|s| s.len() <= 65536)
+            .map(str::to_owned)
+            .ok_or("同传文本无效")
+    };
+    Ok(Some(match e["type"].as_str().unwrap_or_default() {
+        kind @ ("sourceDelta" | "sourceFinal") => {
+            Interpreted::Source(text()?, kind == "sourceFinal")
+        }
+        kind @ ("translationDelta" | "translationFinal") => Interpreted::Translation(
+            if kind == "translationFinal" && e["text"].is_null() {
+                String::new()
+            } else {
+                text()?
+            },
+            kind == "translationFinal",
+        ),
+        "audio" if audio => {
+            let rate = match e.get("sampleRate") {
+                None => 24000,
+                Some(rate) => rate
+                    .as_u64()
+                    .filter(|r| (8000..=96000).contains(r))
+                    .ok_or("采样率无效")? as u32,
+            };
+            let data = e["dataBase64"]
+                .as_str()
+                .filter(|s| s.len() <= 524288)
+                .ok_or("同传音频帧无效")?;
+            Interpreted::Audio {
+                rate,
+                data: data.to_owned(),
+            }
+        }
+        _ => return Ok(None),
+    }))
 }
 
 fn stream(
@@ -338,14 +398,34 @@ fn stream(
     spec: Option<providers::plugin::PluginRuntimeSpec>,
     model: String,
     custom: RequestCustomization,
+    interpret: Option<Interpret>,
 ) -> Result<(), String> {
     let id = uuid::Uuid::new_v4().to_string();
     enum Session {
         Builtin(BuiltinSdkRuntime),
         Connector(providers::plugin_runtime::JsProviderRuntime),
+        Interpreter(providers::plugin_runtime::JsProviderRuntime),
     }
     let cancelled = Arc::new(crate::cancellation::CancellationFlag::new(false));
-    let runtime = if let Some(spec) = spec {
+    let runtime = if let Some(options) = &interpret {
+        let rt = providers::plugin_runtime::JsProviderRuntime::create(
+            spec.ok_or("缺少同传插件")?,
+            &profile,
+            Duration::from_secs(20),
+            cancelled,
+            Default::default(),
+        )?;
+        let mut input = serde_json::json!({
+            "providerId": profile.id, "model": model,"sampleRate":16000,
+            "targetLanguage":options.target,"voiceMode":options.voice,
+            "presetVoice":options.preset,"outputAudio":options.audio,"config":profile.config
+        });
+        if let serde_json::Value::Object(ref mut payload) = input {
+            custom.write_into(payload)
+        }
+        rt.call("realtimeStart", &input, Duration::from_secs(20))?;
+        Session::Interpreter(rt)
+    } else if let Some(spec) = spec {
         let module = spec
             .capability_id(&model, "speech-recognition", true)?
             .to_string();
@@ -386,7 +466,10 @@ fn stream(
         rt.realtime_start(&route.source, &route.module_id, input, &id)?;
         Session::Builtin(rt)
     };
-    send(Reply::Ready)?;
+    let mut ready = interpret.is_none();
+    if ready {
+        send(Reply::Ready)?;
+    }
     let (tx, mut rx) = tokio::sync::mpsc::channel(16);
     std::thread::Builder::new()
         .name("nsh-input".into())
@@ -418,13 +501,30 @@ fn stream(
                 r.dispatch_host_events()?;
                 (r.take_events(), r.host_events_ready())
             }
-            Session::Connector(r) => {
+            Session::Connector(r) | Session::Interpreter(r) => {
                 r.dispatch_host_events()?;
                 (r.take_events(), r.host_events_ready())
             }
         };
         for value in events {
             let e = value.get("event").unwrap_or(&value);
+            if let Some(options) = &interpret {
+                match e["type"].as_str() {
+                    Some("ready") if !ready => {
+                        ready = true;
+                        send(Reply::Ready)?;
+                    }
+                    Some("finished") if deadline.is_some() => return Ok(()),
+                    Some("error" | "finished") => return Err("同传会话提前结束".into()),
+                    _ if ready => {
+                        if let Some(part) = interpret_event(e, options.audio)? {
+                            send(Reply::Interpreted(part))?;
+                        }
+                    }
+                    _ => {}
+                }
+                continue;
+            }
             let text = || e["text"].as_str().unwrap_or_default().to_owned();
             match e["type"].as_str() {
                 Some("final") => send(Reply::Final(text()))?,
@@ -447,6 +547,13 @@ fn stream(
         match frame {
             Some(Some(data)) if data.is_empty() => {
                 match &runtime {
+                    Session::Interpreter(r) => {
+                        r.call(
+                            "realtimeFinish",
+                            &serde_json::json!({}),
+                            Duration::from_secs(8),
+                        )?;
+                    }
                     Session::Builtin(r) => {
                         r.realtime_finish()?;
                     }
@@ -459,11 +566,20 @@ fn stream(
             Some(Some(data)) => match &runtime {
                 Session::Builtin(r) => r.realtime_audio(data)?,
                 Session::Connector(r) => r.send_capability_audio(data)?,
+                Session::Interpreter(r) if ready => r.call_audio(data)?,
+                Session::Interpreter(_) => return Err("同传尚未就绪".into()),
             },
             Some(None) => {
                 match &runtime {
                     Session::Builtin(r) => r.realtime_stop()?,
                     Session::Connector(r) => r.close_capability_session()?,
+                    Session::Interpreter(r) => {
+                        r.call(
+                            "realtimeStop",
+                            &serde_json::json!({}),
+                            Duration::from_secs(2),
+                        )?;
+                    }
                 }
                 return Err("识别已取消".into());
             }
@@ -475,6 +591,16 @@ fn stream(
 mod tests {
     use super::*;
     #[test]
+    fn interpreter_respects_text_only_sessions_and_limits_audio() {
+        let event = serde_json::json!({"type":"audio","dataBase64":"AAAA","sampleRate":0});
+        assert_eq!(interpret_event(&event, false).unwrap(), None);
+        assert!(interpret_event(&event, true).is_err());
+        assert_eq!(
+            interpret_event(&serde_json::json!({"type":"translationFinal"}), false).unwrap(),
+            Some(Interpreted::Translation(String::new(), true))
+        );
+    }
+    #[test]
     fn translation_only_accepts_catalogued_models_for_their_provider() {
         assert!(translation_profile("qwen-mt-lite", "bailian").is_ok());
         assert!(translation_profile("qwen-mt-lite", "volcengine").is_err());
@@ -483,6 +609,7 @@ mod tests {
     #[test]
     fn worker_rejects_cross_provider_and_wrong_audio_mode() {
         let mut r = Request {
+            interpret: None,
             extension: None,
             translation: None,
             model: registry::default_realtime_model().into(),

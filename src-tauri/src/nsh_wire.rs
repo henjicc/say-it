@@ -106,7 +106,24 @@ pub(crate) struct Translation {
 }
 
 #[derive(Serialize, Deserialize)]
+pub(crate) struct Interpret {
+    pub target: String,
+    pub voice: String,
+    pub preset: String,
+    pub audio: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize, PartialEq)]
+pub(crate) enum Interpreted {
+    Source(String, bool),
+    Translation(String, bool),
+    Audio { rate: u32, data: String },
+}
+
+#[derive(Serialize, Deserialize)]
 pub(crate) struct Request {
+    #[serde(default)]
+    pub interpret: Option<Interpret>,
     #[serde(default)]
     pub extension: Option<(String, String)>,
     #[serde(default)]
@@ -124,6 +141,7 @@ pub(crate) struct Request {
 pub(crate) enum Reply {
     Packages(PackageResult),
     Ready,
+    Interpreted(Interpreted),
     Partial(String),
     Final(String),
     Transcript(Vec<Segment>),

@@ -2,7 +2,6 @@ use super::*;
 
 const BOOK: &str = "M12 7c-2-3-6-3-10-2v15c4-1 8-1 10 2 2-3 6-3 10-2V5c-4-1-8-1-10 2v15";
 const AUDIO_OUT: &str = "M11 5 6 9H3v6h3l5 4zM15 8a6 6 0 0 1 0 8M18 5a10 10 0 0 1 0 14";
-const UNAVAILABLE: &str = "测试版暂未接入同声传译音频输出。";
 const GUIDE: (Page, usize) = (Page::Assistant, 3);
 
 fn guide_button(s: Studio, outlined: bool) -> View {
@@ -19,15 +18,6 @@ fn guide_button(s: Studio, outlined: bool) -> View {
         .child(line("使用指南", 12., t.fg))
 }
 
-pub fn header(s: Studio) -> View {
-    let t = theme();
-    view().flex_row().items_center().gap(px(8.)).child(guide_button(s,false))
-        .child(view().flex_row().items_center().px(px(10.)).gap(px(6.)).h(px(28.))
-        .rounded(px(6.)).bg(rgb(t.well)).tooltip(line(UNAVAILABLE,12.,t.fg))
-        .child(glyph("M9 9a4 4 0 0 0 0 6M15 9a4 4 0 0 1 0 6M5 5a10 10 0 0 0 0 14M19 5a10 10 0 0 1 0 14M11 12h2",t.faint,14.))
-        .child(line("开始同传",12.,t.faint)))
-}
-
 fn surface() -> View {
     let t = theme();
     view()
@@ -38,86 +28,716 @@ fn surface() -> View {
         .rounded(px(8.))
 }
 
-pub fn controls(s: Studio, pro: bool) -> View {
+use engine::interpreting::{Bus, ExportOptions, PRESETS, Record, Route, TARGETS, Turn, VOICES};
+use picker::{Picker, dropdown};
+use std::sync::Arc;
+
+const EXPORT: (Page, usize) = (Page::Assistant, 7);
+const CLEAR: (Page, usize) = (Page::Assistant, 8);
+const OBS: (Page, usize) = (Page::Assistant, 9);
+const ROUTES: [(Route, &str, &str); 4] = [
+    (Route::Obs, "OBS 独立译音源（推荐直播）", "OBS 译音源"),
+    (Route::Device, "本机播放设备 / 虚拟声卡", "播放设备"),
+    (Route::Both, "OBS 译音源 + 本机设备", "OBS + 设备"),
+    (Route::Silent, "关闭声音输出（仅文字与字幕）", "关闭声音"),
+];
+
+#[derive(Clone, Copy)]
+pub struct Session {
+    pub active: Signal<bool>,
+    pub recording: Stored<bool>,
+    pub sync: Signal<bool>,
+    current: Signal<Turn>,
+    history: Signal<Vec<Turn>>,
+    record: Stored<Arc<Record>>,
+    export: Signal<ExportOptions>,
+}
+impl Session {
+    pub fn new() -> Self {
+        Self {
+            active: signal(false),
+            recording: stored(false),
+            sync: signal(false),
+            current: signal(Turn::default()),
+            history: signal(Vec::new()),
+            record: stored(Arc::new(Record::default())),
+            export: signal(ExportOptions::default()),
+        }
+    }
+    pub fn clear(self) {
+        self.current.set(Turn::default());
+        self.history.set(Vec::new());
+        self.record.replace(Arc::new(Record::default()));
+    }
+    pub fn receive(self, s: Studio, turn: Turn, closed: bool) {
+        if self.sync.get_untracked() && !turn.empty() {
+            s.live_caption.set(turn.source.clone());
+            s.translated.set(turn.translation.clone());
+        }
+        if closed {
+            if !turn.empty() {
+                self.history.update(|v| v.push(turn))
+            }
+            self.current.set(Turn::default());
+        } else {
+            self.current.set(turn)
+        }
+    }
+    pub fn finish(self, record: Arc<Record>) {
+        self.current.set(Turn::default());
+        self.history.set(
+            record
+                .turns
+                .iter()
+                .filter(|t| !t.empty())
+                .cloned()
+                .collect(),
+        );
+        self.record.replace(record);
+    }
+    pub fn copy(self) -> String {
+        self.history.with_untracked(|v| {
+            v.iter()
+                .chain([&self.current.get_untracked()])
+                .map(|t| t.text(0))
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n\n")
+        })
+    }
+}
+#[derive(Clone, Copy, PartialEq)]
+pub enum Field {
+    Model,
+    Input,
+    Target,
+    Voice,
+    Preset,
+    OutputMode,
+    Output,
+    Monitor,
+    Subtitle,
+    Layout,
+    Kind,
+    Time,
+    Text,
+}
+impl Field {
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Model => "同传模型",
+            Self::Input => "输入音源",
+            Self::Target => "目标语言",
+            Self::Voice => "译文音色",
+            Self::Preset => "预设声音",
+            Self::OutputMode => "输出路由",
+            Self::Output => "目标输出设备",
+            Self::Monitor => "监听设备",
+            Self::Subtitle => "字幕输出方式",
+            Self::Layout => "字幕内容",
+            Self::Kind => "导出内容",
+            Self::Time => "时间轴方式",
+            Self::Text => "文字与字幕内容",
+        }
+    }
+    pub fn locked(self, s: Studio) -> bool {
+        !matches!(
+            self,
+            Self::Subtitle | Self::Layout | Self::Kind | Self::Time | Self::Text
+        ) && s.busy.get().is_some()
+    }
+    pub fn device_label(d: &engine::Device) -> String {
+        match d {
+            engine::Device::Input(v) if v.is_empty() => "默认麦克风".into(),
+            engine::Device::Output(v) if v.is_empty() => "系统音频（回环采集）".into(),
+            engine::Device::Input(v) | engine::Device::Output(v) => v.clone(),
+        }
+    }
+    pub fn options(self, s: Studio) -> Vec<String> {
+        let labels: &[&str] = match self {
+            Self::Target => return TARGETS.map(|v| v.1.into()).to_vec(),
+            Self::Voice => return VOICES.map(|v| v.1.into()).to_vec(),
+            Self::Preset => &PRESETS,
+            Self::OutputMode => return ROUTES.map(|v| v.1.into()).to_vec(),
+            Self::Subtitle if cfg!(windows) => {
+                &["桌面悬浮窗", "OBS 浏览器源", "OBS（Spout2 透明纹理）"]
+            }
+            Self::Subtitle => &["桌面悬浮窗", "OBS 浏览器源"],
+            Self::Layout | Self::Text => &["双语（原文 + 译文）", "仅译文"],
+            Self::Kind if s.interpreting.record.with(|r| r.audio_ms() > 0) => &[
+                "完整套包（WAV + SRT + TXT）",
+                "仅字幕文件（.srt）",
+                "仅文本记录（.txt）",
+                "仅译后音频（.wav）",
+            ],
+            Self::Kind => &[
+                "字幕与文本（SRT + TXT）",
+                "仅字幕文件（.srt）",
+                "仅文本记录（.txt）",
+            ],
+            Self::Time => &["紧凑配音时间轴（推荐）", "全程录制时间轴"],
+            _ => unreachable!(),
+        };
+        labels.iter().map(|v| v.to_string()).collect()
+    }
+    pub fn current(self, s: Studio) -> String {
+        s.prefs.with(|prefs| {
+            let p = &prefs.interpret;
+            let idx = match self {
+                Self::Model => {
+                    return prefs
+                        .interpreters()
+                        .find(|m| m.id == p.model)
+                        .map(|m| m.label)
+                        .unwrap_or_else(|| "选择同声传译模型".into());
+                }
+                Self::Input => return Self::device_label(&p.device()),
+                Self::Target => TARGETS.iter().position(|v| v.0 == p.target),
+                Self::Voice => VOICES.iter().position(|v| v.0 == p.voice),
+                Self::Preset => PRESETS.iter().position(|v| *v == p.preset),
+                Self::OutputMode => ROUTES.iter().position(|v| v.0 == p.route),
+                Self::Output | Self::Monitor => {
+                    let d = if self == Self::Output {
+                        &p.output
+                    } else {
+                        &p.headphones
+                    };
+                    return if d.is_empty() {
+                        "系统默认输出".into()
+                    } else {
+                        d.clone()
+                    };
+                }
+                Self::Subtitle => Some(prefs.broadcast.mode),
+                Self::Layout => Some(usize::from(prefs.style.translation_layout == 2)),
+                Self::Kind => Some(s.interpreting.export.get().kind),
+                Self::Time => Some(usize::from(s.interpreting.export.get().realtime)),
+                Self::Text => Some(usize::from(s.interpreting.export.get().translated)),
+            };
+            idx.and_then(|i| self.options(s).get(i).cloned())
+                .unwrap_or_else(|| "请选择".into())
+        })
+    }
+    pub fn choose(self, s: Studio, index: usize, devices: Stored<Vec<engine::Device>>) {
+        if matches!(self, Self::Kind | Self::Time | Self::Text) {
+            if self == Self::Kind {
+                reveal()
+            }
+            s.interpreting.export.update(|o| match self {
+                Self::Kind => o.kind = index,
+                Self::Time => o.realtime = index == 1,
+                _ => o.translated = index == 1,
+            });
+            return;
+        }
+        if matches!(self, Self::Input | Self::Output | Self::Monitor)
+            && let Err(e) = devices.with(|v| v[index].check_choice(v))
+        {
+            s.message.set(e);
+            return;
+        }
+        if matches!(self, Self::OutputMode | Self::Voice) {
+            reveal()
+        }
+        s.prefs.update(|prefs| {
+            let p = &mut prefs.interpret;
+            match self {
+                Self::Input | Self::Output | Self::Monitor => devices.with(|v| match &v[index] {
+                    engine::Device::Input(n) => {
+                        p.system = false;
+                        p.input = n.clone()
+                    }
+                    engine::Device::Output(_) if self == Self::Input => p.system = true,
+                    engine::Device::Output(n) if self == Self::Output => p.output = n.clone(),
+                    engine::Device::Output(n) => p.headphones = n.clone(),
+                }),
+                Self::Target => p.target = TARGETS[index].0.into(),
+                Self::Voice => p.voice = VOICES[index].0.into(),
+                Self::Preset => p.preset = PRESETS[index].into(),
+                Self::OutputMode => p.route = ROUTES[index].0,
+                Self::Subtitle => prefs.broadcast.mode = index,
+                Self::Layout => prefs.style.translation_layout = if index == 1 { 2 } else { 1 },
+                _ => unreachable!(),
+            }
+        })
+    }
+}
+fn field(s: Studio, f: Field) -> View {
+    dropdown(s, Picker::Interpret(f))
+}
+fn run_button(s: Studio) -> View {
     let t = theme();
+    view().child(dynamic(move||{
+        if s.interpreting.active.get(){
+            let stopping=s.status.with(|s|matches!(s.as_str(),"正在结束"|"正在收尾"));
+            return stop_button(if stopping{"正在停止…"}else{"停止同传"},28.,move||s.stop()).disabled(stopping)
+        }
+        let unavailable=s.busy.get().is_some()||s.prefs.with(|p|p.interpreter().is_err());
+        let fg=if unavailable{t.faint}else{on_accent()};
+        let v=action("开始同传",move||{
+            let bus:Option<Bus>=if s.prefs.with_untracked(|p|p.interpret.route.obs()){
+                let Some(tx)=s.broadcast.audio.get()else{s.message.set("OBS 译音源尚未就绪，请检查连接".into());return};
+                Some(tx)
+            }else{None};
+            s.start(Page::Assistant,engine::Source::Interpret(bus))
+        });
+        let v=if unavailable{v.bg(rgb(t.well)).disabled(true)}else{primary_face(v)};
+        v.h(px(28.)).child(glyph("M9 9a4 4 0 0 0 0 6M15 9a4 4 0 0 1 0 6M5 5a10 10 0 0 0 0 14M19 5a10 10 0 0 1 0 14M11 12h2",fg,14.))
+         .child(line("开始同传",12.,fg))
+    }))
+}
+pub fn header(s: Studio) -> View {
     view()
-        .pt(px(4.))
-        .child(
-            surface()
-                .p(px(16.))
-                .child(dynamic(move||line(s.plugins.interpret_status(),13.5,t.fg).font_weight(FontWeight::MEDIUM)))
-                .child(
-                    line(
-                        "同声传译需要「阿里云百炼同声传译」.sayit 插件。测试版暂未接入同声传译音频输出。",
-                        12.5,
-                        t.muted,
-                    )
-                    .mt(px(6.))
-                    .line_height(nsh_core::LineHeight::Multiple(1.625)),
-                )
-                .child(
-                    view()
-                        .flex_row()
-                        .flex_wrap()
-                        .mt(px(14.))
-                        .gap(px(8.))
-                        .child(button("前往插件管理",true,move||{
-                            if s.try_go(Page::Models){
-                                s.tab.set(if s.layout.get_untracked()==Layout::Pro{crate::plugins::TAB}else{3})
-                            }
-                        }).h(px(28.)))
-                        .child(guide_button(s, true)),
-                ),
-        )
-        .when(pro, |v| v.child(view().mt(px(56.)).child(stage(true))))
+        .flex_row()
+        .items_center()
+        .gap(px(8.))
+        .child(guide_button(s, false))
+        .child(run_button(s))
 }
 
-pub fn stage(compact: bool) -> View {
+fn plugin_manager(s: Studio) {
+    if s.try_go(Page::Models) {
+        s.tab.set(if s.layout.get_untracked() == Layout::Pro {
+            crate::plugins::TAB
+        } else {
+            3
+        })
+    }
+}
+
+pub fn installed(s: Studio) -> bool {
+    s.prefs.with(|p| {
+        p.extensions
+            .iter()
+            .any(|e| e.models.iter().any(|m| m.category == "liveInterpret"))
+    })
+}
+
+pub fn controls(s: Studio, pro: bool) -> View {
     let t = theme();
-    let empty = view().items_center().pt(px(32.)).pb(px(32.)).gap(px(4.))
-        .child(line("开始说话后，这里会实时显示原文与译文",13.,t.muted).text_center())
-        .child(line("译后声音会按下方路由实时输出到 OBS 独立音轨或指定播放设备，可与 Spout2 / 桌面字幕同步呈现，结束后可直接导出音频与对齐字幕。",12.,t.subtle).max_w(px(360.)).text_center().line_height(nsh_core::LineHeight::Multiple(1.625)));
-    view().w_full().items_center().child(
-        surface()
-            .when(!compact, |v| v.max_w(px(620.)))
-            .p(px(if compact { 16. } else { 20. }))
-            .child(
+    let installed = computed(move || installed(s));
+    view().child(dynamic(move||{
+        if installed.get(){return settings(s,pro)}
+        view().pt(px(4.)).child(surface().p(px(16.))
+          .child(dynamic(move||line(s.plugins.interpret_status(),13.5,t.fg).font_weight(FontWeight::MEDIUM)))
+          .child(line("安装「阿里云百炼同声传译」.sayit 插件后即可启用声音克隆同声传译，并自动复用现有百炼 API Key，无需重复配置。",12.5,t.muted).mt(px(6.)).line_height(nsh_core::LineHeight::Multiple(1.625)))
+          .child(view().flex_row().flex_wrap().mt(px(14.)).gap(px(8.))
+          .child(button("前往插件管理",true,move||plugin_manager(s)).h(px(28.))).child(guide_button(s,true))))
+    })).when(pro,|v|v.child(view().mt(px(52.)).child(stage(s,true))))
+}
+
+fn settings(s: Studio, pro: bool) -> View {
+    use Field::*;
+    let t = theme();
+    let route = computed(move || s.prefs.with(|p| p.interpret.route));
+    let voice = move || route.get() != Route::Silent;
+    let section = move |title: &str| group(title).pt(px(if pro { 28. } else { 20. })).pb(px(6.));
+    let locked = move || s.busy.get().is_some();
+    view()
+        .when(!pro, |v| {
+            v.child(
                 view()
                     .flex_row()
                     .items_center()
-                    .gap(px(8.))
-                    .pb(px(12.))
-                    .border_b_1()
-                    .border_color(rgb(t.line))
-                    .child(view().w(px(8.)).h(px(8.)).rounded_full().bg(rgb(t.faint)))
-                    .child(line("就绪", 13., t.fg).font_weight(FontWeight::MEDIUM))
-                    .child(view().flex_1())
-                    .child(glyph(AUDIO_OUT, t.subtle, 14.))
-                    .child(line("OBS 译音源", 12., t.subtle))
-                    .children(
-                        [
-                            (COPY, "复制同传记录"),
-                            ("M12 16V3m-5 5 5-5 5 5M4 15v5h16v-5", "导出"),
-                            (
-                                "M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15M10 11v5M14 11v5",
-                                "清空记录",
-                            ),
-                        ]
-                        .into_iter()
-                        .map(|(path, name)| {
-                            view()
-                                .w(px(24.))
-                                .h(px(26.))
-                                .justify_center()
-                                .items_center()
-                                .opacity(0.5)
-                                .tooltip(line(name, 12., t.fg))
-                                .child(glyph(path, t.subtle, 14.))
-                        }),
-                    ),
+                    .justify_between()
+                    .child(run_button(s))
+                    .child(guide_button(s, false)),
             )
-            .child(empty.mt(px(14.)).when(!compact, |v| v.min_h(px(220.)))),
-    )
+        })
+        .child(section("声音与翻译").pt(px(if pro { 0. } else { 20. })))
+        .child(field(s, Model))
+        .child(dynamic(move || {
+            if s.interpreting.active.get() {
+                return view();
+            }
+            let available = s.prefs.with(|p| p.interpreters().next().is_some());
+            if available {
+                view().child(line(
+                    "开始后将发送音频及模型支持的热词与上下文，可能产生费用。",
+                    12.,
+                    t.muted,
+                ))
+            } else {
+                view()
+                    .flex_row()
+                    .items_center()
+                    .flex_wrap()
+                    .child(line(
+                        if s.prefs
+                            .with(|p| p.execution == application::ExecutionMode::Local)
+                        {
+                            "纯本地模式下无法使用云端同传"
+                        } else {
+                            "请先配置同传插件的 API Key"
+                        },
+                        12.,
+                        RED,
+                    ))
+                    .child(button("前往插件管理", false, move || plugin_manager(s)).h(px(26.)))
+            }
+        }))
+        .child(field(s, Input))
+        .child(field(s, Target))
+        .child(when(voice, move || {
+            view()
+                .child(field(s, Voice).tooltip(line(
+                    "首次锁定适合单人，每句跟随适合多人轮流发言。",
+                    12.,
+                    t.fg,
+                )))
+                .child(when(
+                    move || s.prefs.with(|p| p.interpret.voice == "preset"),
+                    move || field(s, Preset),
+                ))
+        }))
+        .child(section("译音输出"))
+        .child(field(s, OutputMode))
+        .child(when(
+            move || route.get().obs(),
+            move || {
+                view()
+                    .child(row(
+                        "OBS 译音源",
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(dynamic(move || {
+                                line(
+                                    if s.broadcast.audio_connected.get() {
+                                        "已接入"
+                                    } else if s.prefs.with(|p| p.broadcast.audio_source.is_some()) {
+                                        "已安装（等待加载）"
+                                    } else {
+                                        "未添加"
+                                    },
+                                    12.,
+                                    t.muted,
+                                )
+                            }))
+                            .child(dynamic(move || {
+                                button(
+                                    if s.prefs.with(|p| p.broadcast.audio_source.is_some()) {
+                                        "管理"
+                                    } else {
+                                        "一键添加到 OBS"
+                                    },
+                                    false,
+                                    move || s.modal.set(Some(OBS)),
+                                )
+                                .h(px(28.))
+                            })),
+                    ))
+                    .child(when(
+                        move || !s.broadcast.audio_url(s).is_empty(),
+                        move || {
+                            broadcast::copy_row(s, "译音源地址", move || {
+                                s.broadcast.audio_url(s)
+                            })
+                        },
+                    ))
+            },
+        ))
+        .child(when(move || route.get().local(), move || field(s, Output)))
+        .child(when(voice, move || {
+            view()
+                .child(
+                    row(
+                        "本地耳机监听",
+                        switch(
+                            "本地耳机监听",
+                            move || s.prefs.with(|p| p.interpret.monitor),
+                            move || {
+                                reveal();
+                                s.prefs
+                                    .update(|p| p.interpret.monitor = !p.interpret.monitor)
+                            },
+                        )
+                        .disabled(locked),
+                    )
+                    .tooltip(line(
+                        "佩戴耳机自检译音，避免外放回声导致循环翻译。",
+                        12.,
+                        t.fg,
+                    )),
+                )
+                .child(when(
+                    move || s.prefs.with(|p| p.interpret.monitor),
+                    move || field(s, Monitor),
+                ))
+        }))
+        .child(section("同步字幕"))
+        .child(row(
+            "同步输出双语字幕",
+            switch(
+                "同步输出双语字幕",
+                move || s.prefs.with(|p| p.interpret.subtitles),
+                move || {
+                    reveal();
+                    s.prefs
+                        .update(|p| p.interpret.subtitles = !p.interpret.subtitles)
+                },
+            )
+            .disabled(locked),
+        ))
+        .child(when(
+            move || s.prefs.with(|p| p.interpret.subtitles),
+            move || {
+                view()
+                    .child(field(s, Subtitle))
+                    .child(field(s, Layout))
+                    .child(row(
+                        "样式与接入",
+                        button("前往字幕工具设置", false, move || {
+                            let pro = s.layout.get_untracked() == application::Layout::Pro;
+                            if s.try_go(Page::Captions) {
+                                s.tab.set(if pro { 6 } else { 1 })
+                            }
+                        })
+                        .h(px(28.)),
+                    ))
+            },
+        ))
+}
+
+fn content(turn: &Turn, live: bool) -> View {
+    let t = theme();
+    let size = if live { 13.5 } else { 13. };
+    view()
+        .gap(px(if live { 4. } else { 2. }))
+        .when(live, |v| {
+            v.bg(rgb(t.soft)).px(px(12.)).py(px(10.)).rounded(px(8.))
+        })
+        .when(!turn.source.is_empty(), |v| {
+            v.child(line(
+                turn.source.clone(),
+                size,
+                if live { t.muted } else { t.subtle },
+            ))
+        })
+        .when(!turn.translation.is_empty(), |v| {
+            v.child(
+                line(
+                    turn.translation.clone(),
+                    size,
+                    if live { t.accent } else { t.fg },
+                )
+                .font_weight(if live {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::MEDIUM
+                }),
+            )
+        })
+}
+
+pub fn stage(s: Studio, compact: bool) -> View {
+    let t = theme();
+    let a = s.interpreting;
+    let count = computed(move || a.history.with(Vec::len));
+    let empty = move || count.get() == 0 && a.current.with(Turn::empty);
+    let route = computed(move || s.prefs.with(|p| p.interpret.route));
+    let list = element_ref();
+    let pending = move || a.active.get() || (empty() && a.record.with(|r| r.audio_ms() == 0));
+    view().w_full().items_center().child(surface()
+        .when(!compact,|v|v.max_w(px(620.)))
+        .p(px(if compact{16.}else{20.}))
+        .child(view().flex_row().items_center().gap(px(8.)).pb(px(12.)).border_b_1().border_color(rgb(t.line))
+          .child(dynamic(move||{
+              let active=a.active.get();
+              let status=if active{s.status.get()}else{"就绪".into()};
+              view().flex_row().items_center().gap(px(8.)).child(view().w(px(8.)).h(px(8.)).rounded_full().bg(rgb(if active{t.success}else{t.faint})))
+               .child(line(status,13.,t.fg).font_weight(FontWeight::MEDIUM))
+               .when(count.get()>0,|v|v.child(line(format!("·  {} 句",count.get()),12.,t.subtle)))
+          }))
+          .child(view().flex_1())
+          .child(dynamic(move||view().flex_row().gap(px(6.)).items_center()
+             .child(glyph(if route.get()==Route::Silent{"M11 5 6 9H3v6h3l5 4zM16 9l6 6M22 9l-6 6"}else{AUDIO_OUT},t.subtle,14.))
+             .child(line(ROUTES.iter().find(|v|v.0==route.get()).unwrap().2,12.,t.subtle))))
+          .child(copy_button(move||a.copy(),s.message).disabled(empty).tooltip(line("复制全部文本",12.,t.fg)))
+          .child(tool("导出译音与字幕","M12 16V3m-5 5 5-5 5 5M4 15v5h16v-5",move||{a.export.set(ExportOptions{kind:if empty(){3}else{0},..Default::default()});s.modal.set(Some(EXPORT))}).disabled(pending))
+          .child(tool("清空当前记录","M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15M10 11v5M14 11v5",move||s.modal.set(Some(CLEAR))).disabled(pending)))
+        .child(view().mt(px(14.)).when(!compact,|v|v.min_h(px(220.))).child(dynamic(move||{
+            if empty(){
+                return view().items_center().py(px(32.)).gap(px(4.))
+                    .child(line("开始说话后，这里会实时显示原文与译文",13.,t.muted).text_center())
+                    .child(line(if route.get()==Route::Silent{"已关闭声音输出，原文与译文将流式显示在此处并可同步到桌面或 OBS 字幕，结束后可直接导出 SRT 与纯文本。"}else{"译后声音会按下方路由实时输出到 OBS 独立音轨或指定播放设备，可与 Spout2 / 桌面字幕同步呈现，结束后可直接导出音频与对齐字幕。"},12.,t.subtle).max_w(px(360.)).text_center().line_height(nsh_core::LineHeight::Multiple(1.625)))
+            }
+            let height:f32=if compact{220.}else{340.};
+            let extent=signal(0f32);
+            view().child(scroll().element_ref(&list).h(move||Length::from(px(height.min(extent.get().max(1.)))))
+                .child(view().w_full().gap(px(12.)).on_layout(move|b:&Bounds<Points>|{
+                    extent.set(b.size.height.0);
+                    if a.active.get_untracked() && b.size.height.0>height{list.scroll_to(point(px(0.),px(b.size.height.0-height)),false)}
+                })
+                .child(dynamic(move||a.history.with(|v|view().gap(px(12.)).children(v.iter().rev().take(60).rev().map(|t|content(t,false)).collect::<Vec<_>>() ))))
+                .child(dynamic(move||a.current.with(|v|if v.empty(){view()}else{content(v,true)})))))
+        }))))
+}
+
+fn export(s: Studio) {
+    let record = s.interpreting.record.get();
+    let options = s.interpreting.export.get_untracked();
+    let ext = record.files(options.kind)[0];
+    s.modal.set(None);
+    spawn(async move {
+        let dialog = nsh_core::file_dialog::SaveDialog::new().file_name(format!("同声传译.{ext}"));
+        match pick_save_path(dialog).await {
+            Ok(Some(path)) => {
+                match nsh_core::element::blocking(move || record.export(path, options)).await {
+                    Ok(Ok(n)) => s.message.set(format!("已导出 {n} 个文件")),
+                    Ok(Err(e)) => s.message.set(format!("导出失败：{e}")),
+                    Err(e) => s.message.set(format!("导出失败：{e}")),
+                }
+            }
+            Ok(None) => {}
+            Err(e) => s.message.set(e),
+        }
+    });
+}
+
+pub fn dialog(s: Studio, tab: usize) -> View {
+    let t = theme();
+    if (Page::Assistant, tab) == OBS {
+        return broadcast::audio_panel(s);
+    }
+    let clear = (Page::Assistant, tab) == CLEAR;
+    let a = s.interpreting;
+    let count = a.history.with_untracked(Vec::len);
+    let ms = a.record.with(|r| r.audio_ms());
+    let label = if clear {
+        "清空后无法恢复，确定清空本次同传的文字与译音吗？".into()
+    } else if ms > 0 {
+        format!(
+            "本次共记录 {count} 句，译后音频约 {:.1} 秒。直接复用会话译音与分句信息生成，无需额外调用识别或对齐接口。",
+            ms as f32 / 1000.
+        )
+    } else {
+        format!("本次共记录 {count} 句文字（未录到译后音频），可导出字幕与纯文本。")
+    };
+    view()
+        .gap(px(14.))
+        .child(line(label, 13., t.muted))
+        .when(!clear, |v| {
+            v.child(
+                view()
+                    .when(count > 0, |v| v.child(field(s, Field::Kind)))
+                    .when(count == 0, |v| {
+                        v.child(row("导出内容", line("仅译后音频（.wav）", 13., t.muted)))
+                    })
+                    .child(when(
+                        move || a.export.get().kind != 2,
+                        move || field(s, Field::Time),
+                    ))
+                    .child(when(
+                        move || a.export.get().kind != 3,
+                        move || field(s, Field::Text),
+                    )),
+            )
+        })
+}
+pub fn dialog_footer(s: Studio, tab: usize) -> View {
+    let t = theme();
+    let a = s.interpreting;
+    let clear = (Page::Assistant, tab) == CLEAR;
+    view()
+        .flex_row()
+        .items_center()
+        .justify_end()
+        .gap(px(8.))
+        .border_t_1()
+        .border_color(rgb(t.line))
+        .px(px(20.))
+        .py(px(12.))
+        .child(
+            button("关闭", false, move || s.modal.set(None))
+                .h(px(26.))
+                .border_1()
+                .border_color(rgb(t.edge)),
+        )
+        .child(if (Page::Assistant, tab) == OBS {
+            broadcast::audio_actions(s)
+        } else {
+            button(
+                if clear {
+                    "清空记录"
+                } else {
+                    "选择位置并导出"
+                },
+                true,
+                move || {
+                    if clear {
+                        a.clear();
+                        s.modal.set(None)
+                    } else {
+                        export(s)
+                    }
+                },
+            )
+            .disabled(a.active)
+            .h(px(26.))
+        })
+}
+pub fn dialog_height(s: Studio, tab: usize) -> f32 {
+    match (Page::Assistant, tab) {
+        EXPORT => {
+            310. + if s.interpreting.record.with(|r| r.audio_ms() > 0) {
+                22.
+            } else {
+                0.
+            } - if s.interpreting.export.get().kind >= 2 {
+                44.
+            } else {
+                0.
+            }
+        }
+        CLEAR => 178.,
+        _ => broadcast::audio_height(s),
+    }
+}
+
+#[cfg(windows)]
+pub fn sample(s: Studio, key: &str) {
+    use engine::cloud::wire::{Extension, ExtensionModel};
+    s.prefs.update(|p| {
+        p.execution = application::ExecutionMode::Custom;
+        p.extensions = vec![Extension {
+            id: "example".into(),
+            digest: "test".into(),
+            models: vec![ExtensionModel {
+                id: "demo".into(),
+                label: "LiveTranslate".into(),
+                category: "liveInterpret".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }];
+        p.interpret.model = "plugin:example:test:demo".into();
+        if key == "liverun" || key == "liveexport" {
+            p.interpret.route = Route::Silent
+        }
+        if key == "livepreset" {
+            p.interpret.route = Route::Device;
+            p.interpret.monitor = true;
+            p.interpret.voice = "preset".into()
+        }
+    });
+    if matches!(key, "liverun" | "liveexport") {
+        let first = Turn::example("第一句测试", "First test");
+        s.interpreting.receive(s, first, true);
+        if key == "liverun" {
+            s.interpreting.active.set(true);
+            s.status.set("同声传译进行中".into());
+            s.busy.set(Some((Page::Assistant, Activity::Mic)));
+            s.interpreting
+                .receive(s, Turn::example("测试中的句子", "Test in progress"), false);
+        } else {
+            s.modal.set(Some(EXPORT))
+        }
+    }
+    if key == "liveobs" {
+        s.modal.set(Some(OBS))
+    }
 }
 
 pub fn footer(s: Studio, lang: Signal<usize>) -> View {
