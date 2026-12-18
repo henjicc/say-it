@@ -40,6 +40,7 @@ fn decode(value: &str) -> serde_json::Result<Preferences> {
         prefs.normalize_transcription();
         prefs.ime.normalize();
         prefs.normalize_settings_ext();
+        prefs.upgrade_profiles();
         prefs.snippets = crate::snippets::normalize_snippets(std::mem::take(&mut prefs.snippets));
         crate::rules::upgrade(&mut prefs);
         prefs.sync_provider_services();
@@ -53,6 +54,7 @@ fn decode(value: &str) -> serde_json::Result<Preferences> {
         prefs.normalize_transcription();
         prefs.ime.normalize();
         prefs.normalize_settings_ext();
+        prefs.upgrade_profiles();
         prefs.snippets = crate::snippets::normalize_snippets(std::mem::take(&mut prefs.snippets));
         Ok(prefs)
     }
@@ -283,6 +285,123 @@ fn settings_ext_defaults_clamp_and_roundtrip() {
     assert_eq!(roundtrip.diagnostics_verbose, true);
 }
 
+#[cfg(all(test, any(windows, target_os = "macos")))]
+#[test]
+fn dictation_profiles_migrate_legacy_snapshots_and_resolve_priority_safely() {
+    use crate::application::{
+        ExecutionMode, Polish, Profile, ProfileProcessingMode, Recognition, Service, SpeechModel,
+    };
+
+    // 1. 旧快照格式兼容迁移
+    let migrated = decode(
+        r#"{"profiles":[{"name":"旧方案","paste":false,"polish":true,"polish_min_chars":80,"auto_intent":false,"level":2,"digits":true,"rules":true,"context":"正式邮件"}]}"#,
+    )
+    .unwrap();
+    assert_eq!(migrated.profiles.len(), 1);
+    let legacy = &migrated.profiles[0];
+    assert!(!legacy.id.is_empty());
+    assert!(!legacy.enabled, "无触发条件的旧快照默认停用");
+    assert_eq!(legacy.processing_mode, ProfileProcessingMode::SmartAndLocal);
+    assert_eq!(legacy.polish_level, Some(2));
+    assert_eq!(legacy.polish_min_chars, Some(80));
+    assert_eq!(legacy.auto_intent, Some(false));
+    assert_eq!(legacy.inject_paste, Some(false));
+    assert_eq!(legacy.context_note.as_deref(), Some("正式邮件"));
+
+    // 2. 优先级：专属快捷键 > 前台软件自上而下匹配 > 全局默认
+    let mut p = Preferences::default();
+    p.polish = true;
+    p.rules = true;
+    p.paste = true;
+    p.execution = ExecutionMode::Custom;
+    let mut p1 = Profile::preset_private_chat();
+    p1.id = "p-chat".into();
+    p1.matchers = vec!["Weixin.exe".into()];
+    let mut p2 = Profile::preset_raw();
+    p2.id = "p-raw".into();
+    p2.shortcut_key = "alt+shift+1".into();
+    p2.matchers = vec!["weixin.exe".into()];
+    p.profiles = vec![p1, p2];
+
+    assert_eq!(
+        p.select_dictation_profile(None, Some("WEIXIN.EXE"))
+            .map(|v| v.id.as_str()),
+        Some("p-chat")
+    );
+    assert_eq!(
+        p.select_dictation_profile(Some("p-raw"), Some("Weixin.exe"))
+            .map(|v| v.id.as_str()),
+        Some("p-raw")
+    );
+    assert!(p.select_dictation_profile(None, Some("notepad.exe")).is_none());
+
+    // 3. 覆写应用与在线读屏授权红线
+    let mut local_job = p.clone();
+    let chat = p.profiles[0].clone();
+    local_job.apply_dictation_profile(&chat);
+    assert!(!local_job.polish);
+    assert!(local_job.rules);
+    assert_eq!(local_job.speech_model(Recognition::Dictation), SpeechModel::FunAsr);
+    assert!(!local_job.context_enabled());
+
+    let mut cloud_job = Preferences::default();
+    let svc = Service {
+        id: "svc-cloud".into(),
+        endpoint: "https://example.invalid".into(),
+        model: "gpt-test".into(),
+        ..Default::default()
+    };
+    cloud_job.services.push(svc);
+    let mut formal = Profile::preset_formal_writing();
+    formal.llm_route = Some("svc-cloud".into());
+    formal.redaction = Some(false);
+    cloud_job.apply_dictation_profile(&formal);
+    assert!(cloud_job.polish);
+    assert_eq!(cloud_job.level, 2);
+    assert!(
+        !cloud_job.context_enabled(),
+        "在线润色方案不得绕过显式在线读屏授权"
+    );
+    assert!(
+        !cloud_job.allow_unredacted,
+        "在线润色方案不得绕过当前会话的不脱敏确认"
+    );
+
+    // 4. 纯云端模式下覆写本地模型自动在任务副本放开 ExecutionMode::Custom，避免 check_source 报错
+    let mut pure_cloud = Preferences::default();
+    pure_cloud.execution = ExecutionMode::Cloud;
+    pure_cloud.apply_dictation_profile(&chat);
+    assert_eq!(pure_cloud.execution, ExecutionMode::Custom);
+    assert!(
+        pure_cloud
+            .check_source(crate::application::Page::Dictation, &crate::engine::Source::Live)
+            .is_ok()
+    );
+
+    // 5. 重复快捷键去重与 id 首尾空白清理
+    let mut dup = Preferences::default();
+    let mut d1 = Profile::preset_raw();
+    d1.id = "  spaced-id  ".into();
+    d1.shortcut_key = "ctrl+alt+1".into();
+    let mut d2 = Profile::preset_raw();
+    d2.id = "second-id".into();
+    d2.shortcut_key = "CTRL+ALT+1".into();
+    dup.profiles = vec![d1, d2];
+    dup.upgrade_profiles();
+    assert_eq!(dup.profiles[0].id, "spaced-id");
+    assert_eq!(dup.profiles[0].shortcut_key, "ctrl+alt+1");
+    assert!(dup.profiles[1].shortcut_key.is_empty());
+
+    let mut local_formal = Preferences::default();
+    let mut local_prof = Profile::preset_formal_writing();
+    local_prof.llm_route = Some(Polish::Large.key().into());
+    local_prof.redaction = Some(false);
+    local_formal.apply_dictation_profile(&local_prof);
+    assert_eq!(local_formal.selection.local_polish, Polish::Large);
+    assert!(local_formal.context_enabled());
+    assert!(local_formal.allow_unredacted);
+}
+
 fn normalize_preferences(prefs: &mut Preferences) {
     #[cfg(any(windows, target_os = "macos"))]
     crate::cues::normalize(&mut prefs.cues);
@@ -299,6 +418,7 @@ fn normalize_preferences(prefs: &mut Preferences) {
     prefs.polish_min_chars = prefs.polish_min_chars.min(Preferences::MAX_POLISH_MIN);
     prefs.ime.normalize();
     prefs.normalize_settings_ext();
+    prefs.upgrade_profiles();
     if let Some(old) = prefs.legacy_size.take() {
         prefs.style.size = [26, 34, 42][old.min(2)]
     }

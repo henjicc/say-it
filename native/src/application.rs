@@ -181,6 +181,24 @@ pub enum Polish {
     Large,
 }
 
+impl Polish {
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Light => "local:light",
+            Self::Balanced => "local:balanced",
+            Self::Large => "local:large",
+        }
+    }
+    pub fn from_key(key: &str) -> Option<Self> {
+        match key.trim() {
+            "local:light" | "local-polish-1.7b" => Some(Self::Light),
+            "local:balanced" | "local-polish-4b" => Some(Self::Balanced),
+            "local:large" | "local-polish-9b" => Some(Self::Large),
+            _ => None,
+        }
+    }
+}
+
 #[derive(
     Clone,
     Copy,
@@ -755,22 +773,196 @@ impl ImeSettings {
     }
 }
 
+pub const MAX_DICTATION_PROFILES: usize = 50;
+pub const MAX_DICTATION_SHORTCUT_PROFILES: usize = 6;
+pub const MAX_PROFILE_CONTEXT_NOTE_CHARS: usize = 400;
+pub const MAX_PROFILE_MATCHERS: usize = 30;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ProfileProcessingMode {
+    #[default]
+    Inherit,
+    Raw,
+    LocalOnly,
+    SmartOnly,
+    SmartAndLocal,
+}
+
+impl ProfileProcessingMode {
+    pub const ALL: [Self; 5] = [
+        Self::Inherit,
+        Self::Raw,
+        Self::LocalOnly,
+        Self::SmartOnly,
+        Self::SmartAndLocal,
+    ];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Inherit => "跟随全局",
+            Self::Raw => "原文直出（不润色）",
+            Self::LocalOnly => "仅本地规则",
+            Self::SmartOnly => "仅智能处理",
+            Self::SmartAndLocal => "智能 + 本地规则",
+        }
+    }
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Inherit => "跟随全局",
+            Self::Raw => "原文直出",
+            Self::LocalOnly => "仅本地规则",
+            Self::SmartOnly => "仅智能处理",
+            Self::SmartAndLocal => "智能+本地",
+        }
+    }
+    pub fn skips_smart(self) -> bool {
+        matches!(self, Self::Raw | Self::LocalOnly)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct Profile {
+    pub id: String,
     pub name: String,
-    #[serde(default)]
-    pub paste: Option<bool>,
-    #[serde(default)]
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    pub matchers: Vec<String>,
+    pub shortcut_key: String,
+    pub shortcut_hold: bool,
+    pub asr_model: Option<String>,
+    pub llm_route: Option<String>,
+    pub screen_context: Option<bool>,
+    pub redaction: Option<bool>,
+    pub context_note: Option<String>,
+    pub processing_mode: ProfileProcessingMode,
+    /// `None` 跟随全局；`Some(0)` 中、`Some(1)` 轻、`Some(2)` 高（与 `Preferences.level` 编码一致）。
+    pub polish_level: Option<usize>,
+    pub smart_template_id: Option<String>,
     pub polish_min_chars: Option<u32>,
-    #[serde(default)]
     pub auto_intent: Option<bool>,
-    pub polish: bool,
-    pub level: usize,
-    #[serde(default)]
+    pub inject_paste: Option<bool>,
+    // 旧版快照结构兼容字段：反序列化后一次性迁移至规则字段，不再写回。
+    #[serde(default, skip_serializing)]
+    pub paste: Option<bool>,
+    #[serde(default, skip_serializing)]
+    pub polish: Option<bool>,
+    #[serde(default, skip_serializing)]
+    pub level: Option<usize>,
+    #[serde(default, skip_serializing)]
     pub app_levels: Option<[usize; 2]>,
-    pub digits: bool,
-    pub rules: bool,
-    pub context: String,
+    #[serde(default, skip_serializing)]
+    pub digits: Option<bool>,
+    #[serde(default, skip_serializing)]
+    pub rules: Option<bool>,
+    #[serde(default, skip_serializing)]
+    pub context: Option<String>,
+}
+
+impl Default for Profile {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            enabled: true,
+            matchers: Vec::new(),
+            shortcut_key: String::new(),
+            shortcut_hold: false,
+            asr_model: None,
+            llm_route: None,
+            screen_context: None,
+            redaction: None,
+            context_note: None,
+            processing_mode: ProfileProcessingMode::Inherit,
+            polish_level: None,
+            smart_template_id: None,
+            polish_min_chars: None,
+            auto_intent: None,
+            inject_paste: None,
+            paste: None,
+            polish: None,
+            level: None,
+            app_levels: None,
+            digits: None,
+            rules: None,
+            context: None,
+        }
+    }
+}
+
+impl Profile {
+    pub fn has_shortcut(&self) -> bool {
+        !self.shortcut_key.trim().is_empty()
+    }
+    pub fn has_matchers(&self) -> bool {
+        self.matchers.iter().any(|m| !m.trim().is_empty())
+    }
+    pub fn has_trigger(&self) -> bool {
+        self.has_shortcut() || self.has_matchers()
+    }
+    pub fn matches_app(&self, app_name: &str) -> bool {
+        let app = app_name.trim().to_ascii_lowercase();
+        if app.is_empty() {
+            return false;
+        }
+        let app_stem = app.strip_suffix(".exe").unwrap_or(&app);
+        self.matchers.iter().any(|raw| {
+            let m = raw.trim().to_ascii_lowercase();
+            if m.is_empty() {
+                return false;
+            }
+            let m_stem = m.strip_suffix(".exe").unwrap_or(&m);
+            m == app || m_stem == app_stem
+        })
+    }
+    pub fn preset_raw() -> Self {
+        Self {
+            id: uuid::Uuid::new_v4().to_string(),
+            name: "原文直出".into(),
+            enabled: true,
+            processing_mode: ProfileProcessingMode::Raw,
+            screen_context: Some(false),
+            auto_intent: Some(false),
+            ..Default::default()
+        }
+    }
+    pub fn preset_private_chat() -> Self {
+        Self {
+            id: uuid::Uuid::new_v4().to_string(),
+            name: "私密聊天".into(),
+            enabled: true,
+            matchers: if cfg!(target_os = "macos") {
+                vec!["WeChat".into(), "QQ".into()]
+            } else {
+                vec!["Weixin.exe".into(), "WeChat.exe".into(), "QQ.exe".into()]
+            },
+            asr_model: Some(SpeechModel::FunAsr.key().into()),
+            screen_context: Some(false),
+            processing_mode: ProfileProcessingMode::LocalOnly,
+            auto_intent: Some(false),
+            ..Default::default()
+        }
+    }
+    pub fn preset_formal_writing() -> Self {
+        Self {
+            id: uuid::Uuid::new_v4().to_string(),
+            name: "正式文档".into(),
+            enabled: true,
+            matchers: if cfg!(target_os = "macos") {
+                vec!["Microsoft Word".into(), "Pages".into(), "Notion".into()]
+            } else {
+                vec!["WINWORD.EXE".into(), "wps.exe".into(), "Notion.exe".into()]
+            },
+            screen_context: Some(true),
+            redaction: Some(true),
+            processing_mode: ProfileProcessingMode::SmartAndLocal,
+            polish_level: Some(2),
+            context_note: Some(
+                "使用专业、清晰的书面表达，保留事实与专有名词，避免口语化重复。".into(),
+            ),
+            ..Default::default()
+        }
+    }
 }
 
 #[derive(
@@ -865,6 +1057,29 @@ impl SpeechModel {
         Self::CohereNano,
         Self::Qwen06,
     ];
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Paraformer => "local:paraformer",
+            Self::SenseVoice => "local:sensevoice",
+            Self::FunAsr => "local:funasr",
+            Self::Cohere => "local:cohere",
+            Self::Qwen17 => "local:qwen17",
+            Self::CohereNano => "local:cohere-nano",
+            Self::Qwen06 => "local:qwen06",
+        }
+    }
+    pub fn from_key(key: &str) -> Option<Self> {
+        match key.trim() {
+            "local:paraformer" => Some(Self::Paraformer),
+            "local:sensevoice" => Some(Self::SenseVoice),
+            "local:funasr" | "local-funasr-nano-sentence-int8" => Some(Self::FunAsr),
+            "local:cohere" => Some(Self::Cohere),
+            "local:qwen17" | "local-qwen3-asr-1.7b-sentence-q5" => Some(Self::Qwen17),
+            "local:cohere-nano" => Some(Self::CohereNano),
+            "local:qwen06" | "local-qwen3-asr-0.6b-sentence-q5" => Some(Self::Qwen06),
+            _ => None,
+        }
+    }
     pub fn built_in_punctuation(self) -> bool {
         matches!(
             self,
@@ -963,6 +1178,238 @@ impl Preferences {
         self.orb.glass_border = self.orb.glass_border.clamp(0, 30);
         self.silence.normalize();
         self.updater.normalize();
+    }
+    pub fn upgrade_profiles(&mut self) {
+        self.profiles.truncate(MAX_DICTATION_PROFILES);
+        let mut seen_ids = std::collections::HashSet::new();
+        let mut seen_shortcuts = std::collections::HashSet::new();
+        let mut shortcut_count = 0usize;
+        for (idx, profile) in self.profiles.iter_mut().enumerate() {
+            let legacy = profile.id.trim().is_empty()
+                && (profile.polish.is_some()
+                    || profile.rules.is_some()
+                    || profile.paste.is_some()
+                    || profile.level.is_some()
+                    || profile.context.is_some());
+            if legacy {
+                if profile.inject_paste.is_none() {
+                    profile.inject_paste = profile.paste;
+                }
+                if profile.polish_level.is_none() {
+                    profile.polish_level = profile.level.map(|v| v.min(2));
+                }
+                if profile.processing_mode == ProfileProcessingMode::Inherit {
+                    profile.processing_mode = match (
+                        profile.polish.unwrap_or(false),
+                        profile.rules.unwrap_or(false),
+                    ) {
+                        (true, true) => ProfileProcessingMode::SmartAndLocal,
+                        (true, false) => ProfileProcessingMode::SmartOnly,
+                        (false, true) => ProfileProcessingMode::LocalOnly,
+                        (false, false) => ProfileProcessingMode::Raw,
+                    };
+                }
+                if profile.context_note.is_none()
+                    && let Some(ctx) = profile.context.as_deref()
+                {
+                    let trimmed = ctx.trim();
+                    if !trimmed.is_empty() {
+                        profile.context_note =
+                            Some(trimmed.chars().take(MAX_PROFILE_CONTEXT_NOTE_CHARS).collect());
+                    }
+                }
+                if !profile.has_trigger() {
+                    profile.enabled = false;
+                }
+            }
+            profile.paste = None;
+            profile.polish = None;
+            profile.level = None;
+            profile.app_levels = None;
+            profile.digits = None;
+            profile.rules = None;
+            profile.context = None;
+
+            profile.id = profile.id.trim().to_owned();
+            if profile.id.is_empty() || !seen_ids.insert(profile.id.clone()) {
+                let id = format!("profile-{}", idx + 1);
+                let unique = if seen_ids.contains(&id) {
+                    uuid::Uuid::new_v4().to_string()
+                } else {
+                    id
+                };
+                seen_ids.insert(unique.clone());
+                profile.id = unique;
+            }
+            profile.name = profile.name.trim().chars().take(80).collect();
+            let mut seen_matchers = std::collections::HashSet::new();
+            let mut clean_matchers = Vec::new();
+            for m in &profile.matchers {
+                let t = m.trim();
+                if t.is_empty() || clean_matchers.len() >= MAX_PROFILE_MATCHERS {
+                    continue;
+                }
+                if seen_matchers.insert(t.to_ascii_lowercase()) {
+                    clean_matchers.push(t.to_owned());
+                }
+            }
+            profile.matchers = clean_matchers;
+            profile.shortcut_key = profile.shortcut_key.trim().to_ascii_lowercase();
+            if !profile.shortcut_key.is_empty() {
+                if shortcut_count >= MAX_DICTATION_SHORTCUT_PROFILES
+                    || !seen_shortcuts.insert(profile.shortcut_key.clone())
+                {
+                    profile.shortcut_key.clear();
+                    profile.shortcut_hold = false;
+                } else {
+                    shortcut_count += 1;
+                }
+            } else {
+                profile.shortcut_hold = false;
+            }
+            profile.asr_model = profile
+                .asr_model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            profile.llm_route = profile
+                .llm_route
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            profile.context_note = profile
+                .context_note
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.chars().take(MAX_PROFILE_CONTEXT_NOTE_CHARS).collect());
+            profile.polish_level = profile.polish_level.map(|v| v.min(2));
+            profile.smart_template_id = profile
+                .smart_template_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            profile.polish_min_chars = profile
+                .polish_min_chars
+                .map(|v| v.min(Self::MAX_POLISH_MIN));
+        }
+    }
+    /// 按「专属快捷键 > 前台软件匹配（自上而下）> 全局默认」解析本次听写命中的方案。
+    pub fn select_dictation_profile(
+        &self,
+        shortcut_profile_id: Option<&str>,
+        app_name: Option<&str>,
+    ) -> Option<&Profile> {
+        if let Some(id) = shortcut_profile_id {
+            return self.profiles.iter().find(|p| p.enabled && p.id == id);
+        }
+        let app = app_name?;
+        self.profiles
+            .iter()
+            .find(|p| p.enabled && p.matches_app(app))
+    }
+    /// 将命中方案的覆写项应用到本次任务的配置副本中（未覆写项保持全局设置，绝不绕过在线读屏授权）。
+    #[cfg(any(windows, target_os = "macos"))]
+    pub fn apply_dictation_profile(&mut self, profile: &Profile) {
+        if let Some(asr) = profile.asr_model.as_deref() {
+            if let Some(local) = SpeechModel::from_key(asr) {
+                if self.execution == ExecutionMode::Cloud {
+                    self.execution = ExecutionMode::Custom;
+                }
+                self.select_local_asr(Recognition::Dictation, local);
+            } else {
+                self.selection
+                    .online_asr
+                    .insert(Recognition::Dictation, asr.to_owned());
+            }
+        }
+        if let Some(route) = profile.llm_route.as_deref() {
+            if let Some(local) = Polish::from_key(route) {
+                if self.execution == ExecutionMode::Cloud {
+                    self.execution = ExecutionMode::Custom;
+                }
+                self.selection.local_polish = local;
+                self.selection
+                    .routes
+                    .remove(crate::services::DICTATION_POLISH);
+            } else if self.services.iter().any(|s| s.id == route) {
+                self.selection
+                    .routes
+                    .insert(crate::services::DICTATION_POLISH.into(), route.to_owned());
+            }
+        }
+        match profile.processing_mode {
+            ProfileProcessingMode::Inherit => {}
+            ProfileProcessingMode::Raw => {
+                self.polish = false;
+                self.rules = false;
+            }
+            ProfileProcessingMode::LocalOnly => {
+                self.polish = false;
+                self.rules = true;
+            }
+            ProfileProcessingMode::SmartOnly => {
+                self.polish = true;
+                self.rules = false;
+            }
+            ProfileProcessingMode::SmartAndLocal => {
+                self.polish = true;
+                self.rules = true;
+            }
+        }
+        if let Some(level) = profile.polish_level {
+            self.level = level.min(2);
+            self.app_levels = None;
+        }
+        if let Some(tid) = profile.smart_template_id.as_deref()
+            && let Some(pos) = self
+                .polish_templates
+                .items
+                .iter()
+                .position(|t| t.id == tid)
+        {
+            self.polish_templates.active = pos;
+        }
+        if let Some(min_chars) = profile.polish_min_chars {
+            self.polish_min_chars = min_chars.min(Self::MAX_POLISH_MIN);
+        }
+        if let Some(auto_intent) = profile.auto_intent {
+            self.auto_intent = auto_intent;
+        }
+        if let Some(paste) = profile.inject_paste {
+            self.paste = paste;
+        }
+        match profile.screen_context {
+            Some(false) => self.clear_context_access(),
+            Some(true) => {
+                // 仅本地润色可直接开启本地读屏；在线润色严禁绕过显式在线读屏授权。
+                if self.execution != ExecutionMode::Cloud && self.dictation_route().is_none() {
+                    self.read_context = crate::context::Permission::Local;
+                }
+            }
+            None => {}
+        }
+        match profile.redaction {
+            Some(true) => self.allow_unredacted = false,
+            Some(false) => {
+                // 仅本地润色可直接关闭脱敏；在线润色严禁绕过当前会话的显式不脱敏授权。
+                if self.execution != ExecutionMode::Cloud && self.dictation_route().is_none() {
+                    self.allow_unredacted = true;
+                }
+            }
+            None => {}
+        }
+        if let Some(note) = profile.context_note.as_deref()
+            && !note.trim().is_empty()
+        {
+            if !self.context.trim().is_empty() {
+                self.context.push('\n');
+            }
+            self.context.push_str(note.trim());
+        }
     }
     pub fn hotword_terms(&self) -> Vec<String> {
         if !self.hotwords.is_empty() {

@@ -70,6 +70,7 @@ fn validate_hotkeys(
     dictation: &Shortcuts,
     assistant: &[String; 3],
     caption: &str,
+    profiles: &[crate::application::Profile],
     platform: Os,
 ) -> Result<(), String> {
     let mut used = bindings(dictation, platform)?
@@ -80,6 +81,7 @@ fn validate_hotkeys(
         .iter()
         .map(String::as_str)
         .chain([caption])
+        .chain(profiles.iter().map(|p| p.shortcut_key.trim()))
         .filter(|s| !s.is_empty())
     {
         let key = parse(entry, platform)?;
@@ -91,15 +93,28 @@ fn validate_hotkeys(
     Ok(())
 }
 
+fn has_any_dictation_key(
+    shortcuts: &Shortcuts,
+    profiles: &[crate::application::Profile],
+) -> bool {
+    shortcuts.0.iter().any(|v| !v.key.is_empty())
+        || profiles
+            .iter()
+            .any(|p| p.enabled && !p.shortcut_key.trim().is_empty())
+}
+
 fn set_binding(s: Studio, i: usize, update: impl FnOnce(&mut Binding)) -> bool {
     let mut next = s.prefs.with_untracked(|p| p.shortcuts.clone());
     update(&mut next.0[i]);
-    match s
-        .prefs
-        .with_untracked(|p| validate_hotkeys(&next, &p.assistant_keys, &p.caption_key, os()))
-    {
+    let (valid, any_key) = s.prefs.with_untracked(|p| {
+        (
+            validate_hotkeys(&next, &p.assistant_keys, &p.caption_key, &p.profiles, os()),
+            has_any_dictation_key(&next, &p.profiles),
+        )
+    });
+    match valid {
         Ok(()) => {
-            if next.0.iter().all(|v| v.key.is_empty()) {
+            if !any_key {
                 s.global_key.set(false)
             }
             s.prefs.update(|p| p.shortcuts = next);
@@ -111,6 +126,197 @@ fn set_binding(s: Studio, i: usize, update: impl FnOnce(&mut Binding)) -> bool {
             false
         }
     }
+}
+
+pub fn format_key(key: &str) -> String {
+    if key.trim().is_empty() {
+        return String::new();
+    }
+    match parse(key, os()) {
+        Ok(k) => k.label(os(), cfg!(target_os = "macos")).replace('+', " + "),
+        Err(_) => key.to_owned(),
+    }
+}
+
+pub fn validate_profile_key(
+    p: &crate::application::Preferences,
+    profile_id: &str,
+    raw: &str,
+) -> Result<(), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    let key = parse(trimmed, os())?;
+    let global_keys = bindings(&p.shortcuts, os())?
+        .into_iter()
+        .map(|v| v.0)
+        .collect::<Vec<_>>();
+    if global_keys.contains(&key) {
+        return Err("这个组合键已分配给全局听写快捷键".into());
+    }
+    for entry in p
+        .assistant_keys
+        .iter()
+        .map(String::as_str)
+        .chain([p.caption_key.as_str()])
+        .filter(|s| !s.is_empty())
+    {
+        if parse(entry, os()).ok() == Some(key) {
+            return Err("这个组合键已分配给其他功能".into());
+        }
+    }
+    for other in &p.profiles {
+        if other.id == profile_id || other.shortcut_key.trim().is_empty() {
+            continue;
+        }
+        if parse(&other.shortcut_key, os()).ok() == Some(key) {
+            return Err("这个组合键已分配给其他听写方案".into());
+        }
+    }
+    Ok(())
+}
+
+pub fn profile_recorder(
+    s: Studio,
+    slot: usize,
+    current_key: impl Fn() -> String + Copy + 'static,
+    disabled: impl Fn() -> bool + Copy + 'static,
+    on_save: impl Fn(String) + Copy + 'static,
+) -> View {
+    let t = theme();
+    let anchor = element_ref();
+    let active = computed(move || s.recording_key.get() == Some(slot));
+    let preview = signal(String::new());
+    let cancel = move || {
+        if s.recording_key.get_untracked() == Some(slot) {
+            s.recording_key.set(None);
+        }
+        preview.set(String::new());
+    };
+    cleanup(move || {
+        if s.recording_key.try_get() == Some(Some(slot)) {
+            s.recording_key.set(None);
+        }
+    });
+    let down = move |e: &KeyEvent| {
+        if e.repeat || e.modifiers.alt_graph {
+            return;
+        }
+        let key = e.key.as_ref();
+        if !active.get_untracked() {
+            if matches!(key, "Delete" | "Backspace") && e.modifiers == Default::default() {
+                on_save(String::new());
+            }
+            return;
+        }
+        if key == "Escape" {
+            cancel();
+            return;
+        }
+        let m = e.modifiers;
+        let mut parts = Vec::new();
+        for (held, name) in [
+            (m.ctrl, "ctrl"),
+            (m.alt, "alt"),
+            (m.shift, "shift"),
+            (m.cmd, "cmd"),
+        ] {
+            if held {
+                parts.push(name);
+            }
+        }
+        if matches!(key, "Control" | "Meta" | "Shift" | "Alt") {
+            preview.set(
+                parts
+                    .into_iter()
+                    .map(|v| match v {
+                        "ctrl" => "Ctrl",
+                        "alt" => "Alt",
+                        "cmd" => "Cmd",
+                        _ => "Shift",
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" + ")
+                    + " + …",
+            );
+            return;
+        }
+        let code_key = e
+            .code
+            .strip_prefix("Key")
+            .or_else(|| e.code.strip_prefix("Digit"))
+            .unwrap_or(if key == " " { "space" } else { key });
+        parts.push(code_key);
+        on_save(parts.join("+").to_ascii_lowercase());
+        cancel();
+    };
+    view()
+        .flex_row()
+        .items_center()
+        .gap(px(4.))
+        .child(
+            action("录制方案快捷键", move || {
+                if disabled() {
+                    return;
+                }
+                if active.get_untracked() {
+                    cancel();
+                    return;
+                }
+                anchor.focus();
+                s.recording_key.set(Some(slot));
+            })
+            .element_ref(&anchor)
+            .on_key_down(down)
+            .on_blur(cancel)
+            .disabled(disabled)
+            .h(px(28.))
+            .min_w(px(124.))
+            .px(px(10.))
+            .rounded(px(6.))
+            .border_1()
+            .border_color(move || rgb(if active.get() { t.accent } else { t.edge }))
+            .bg(move || rgb(if active.get() { t.soft } else { t.surface }))
+            .hover(move |v| v.border_color(rgb(t.accent)))
+            .child(dynamic(move || {
+                let raw = current_key();
+                let txt = if active.get() {
+                    let pv = preview.get();
+                    if pv.is_empty() {
+                        "按下组合键…".to_owned()
+                    } else {
+                        pv
+                    }
+                } else if raw.is_empty() {
+                    "点击设置".to_owned()
+                } else {
+                    format_key(&raw)
+                };
+                line(
+                    txt,
+                    12.,
+                    if active.get() {
+                        t.accent
+                    } else if raw.is_empty() {
+                        t.subtle
+                    } else {
+                        t.fg
+                    },
+                )
+            })),
+        )
+        .child(when(
+            move || !current_key().is_empty(),
+            move || {
+                tool("清除快捷键", CLOSE, move || {
+                    cancel();
+                    on_save(String::new());
+                })
+                .w(px(26.))
+                .h(px(26.))
+            },
+        ))
 }
 
 fn label(key: &str) -> String {
@@ -166,7 +372,8 @@ pub fn bind(s: Studio, global: bool) {
         }
         let entries = assistants.get();
         let subtitle = caption.get();
-        if let Err(e) = validate_hotkeys(&keys.get(), &entries, &subtitle, os()) {
+        let profiles = s.prefs.with(|p| p.profiles.clone());
+        if let Err(e) = validate_hotkeys(&keys.get(), &entries, &subtitle, &profiles, os()) {
             s.message.set(e);
             return;
         }
@@ -234,6 +441,15 @@ pub fn bind(s: Studio, global: bool) {
             )
         }
     });
+    let profile_keys = computed(move || {
+        s.prefs.with(|p| {
+            p.profiles
+                .iter()
+                .filter(|item| item.enabled && !item.shortcut_key.trim().is_empty())
+                .map(|item| (item.id.clone(), item.shortcut_key.clone(), item.shortcut_hold))
+                .collect::<Vec<_>>()
+        })
+    });
     effect(move || {
         if global != s.global_key.get() || s.recording_key.get().is_some() {
             return;
@@ -245,6 +461,103 @@ pub fn bind(s: Studio, global: bool) {
                 return;
             }
         };
+        let mut used_profile_keys = groups.iter().map(|(k, _)| *k).collect::<Vec<_>>();
+        for reserved in assistants
+            .get()
+            .into_iter()
+            .chain(std::iter::once(caption.get()))
+            .filter(|v| !v.is_empty())
+        {
+            if let Ok(parsed) = parse(&reserved, os()) {
+                used_profile_keys.push(parsed);
+            }
+        }
+        for (pid, raw_key, hold) in profile_keys.get() {
+            let Ok(parsed) = parse(&raw_key, os()) else {
+                continue;
+            };
+            if used_profile_keys.contains(&parsed) {
+                continue;
+            }
+            used_profile_keys.push(parsed);
+            let name = parsed.to_string();
+            let display_key = format_key(&raw_key);
+            let pid_press = pid.clone();
+            let press = move || {
+                if s.recording_key.get_untracked().is_some()
+                    || s.modal.get_untracked() == Some(crate::onboarding::DIALOG)
+                        && s.busy.get_untracked().is_none()
+                    || global != s.global_key.get_untracked()
+                {
+                    return;
+                }
+                #[cfg(windows)]
+                let target = if global && !s.preview {
+                    let target = delivery::Target::foreground();
+                    if target.is_none()
+                        && s.busy.get_untracked().is_none()
+                        && !delivery::local_window()
+                    {
+                        return;
+                    }
+                    target
+                } else {
+                    None
+                };
+                #[cfg(windows)]
+                if hold {
+                    if let Some(vk) = parsed.key.virtual_key()
+                        && s.held.get_untracked().is_none()
+                        && matches!(
+                            s.busy.get_untracked(),
+                            None | Some((Page::Dictation, Activity::Mic))
+                        )
+                    {
+                        s.held.set(Some(crate::state::HeldKey {
+                            vk,
+                            paired: false,
+                            target,
+                            profile_id: Some(pid_press.clone()),
+                        }));
+                    }
+                    return;
+                }
+                #[cfg(windows)]
+                delivery::trigger_profile(s, target, pid_press.clone());
+                #[cfg(not(windows))]
+                {
+                    let _ = hold;
+                    if s.busy.get_untracked().is_none() {
+                        s.active_profile_id.replace(Some(pid_press.clone()));
+                    }
+                    toggle_dictation(s);
+                    if s.busy.get_untracked().is_none() {
+                        s.active_profile_id.replace(None);
+                    }
+                }
+            };
+            if global {
+                if !s.preview {
+                    let registered = desk::register_global_shortcut(&name, press);
+                    spawn(async move {
+                        if !registered.await {
+                            s.message.set(format!(
+                                "听写方案快捷键「{display_key}」不可用，可能已被其他程序占用"
+                            ));
+                        }
+                    });
+                }
+            } else {
+                on_key_with(
+                    &name,
+                    KeyOptions {
+                        when: When::Always,
+                        ..Default::default()
+                    },
+                    move |_| press(),
+                );
+            }
+        }
         for (key, mode) in groups {
             let name = key.to_string();
             #[cfg(not(windows))]
@@ -285,7 +598,12 @@ pub fn bind(s: Studio, global: bool) {
                                 None | Some((Page::Dictation, Activity::Mic))
                             )
                         {
-                            s.held.set(Some((vk, mode.tap, target)));
+                            s.held.set(Some(crate::state::HeldKey {
+                                vk,
+                                paired: mode.tap,
+                                target,
+                                profile_id: None,
+                            }));
                         }
                     }
                     return;
@@ -510,10 +828,9 @@ fn recorder(s: Studio, i: usize, guide: bool) -> View {
             } else {
                 keys[i - Shortcuts::LIMIT] = key
             }
-            match s
-                .prefs
-                .with_untracked(|p| validate_hotkeys(&p.shortcuts, &keys, &caption, os()))
-            {
+            match s.prefs.with_untracked(|p| {
+                validate_hotkeys(&p.shortcuts, &keys, &caption, &p.profiles, os())
+            }) {
                 Err(e) => s.message.set(e),
                 Ok(()) => {
                     if i == CAPTION_KEY {
@@ -746,8 +1063,8 @@ pub fn rows(s: Studio) -> View {
                             s.prefs.update(|p| {
                                 p.shortcuts.0.remove(i);
                             });
-                            if s.prefs
-                                .with_untracked(|p| p.shortcuts.0.iter().all(|b| b.key.is_empty()))
+                            if !s.prefs
+                                .with_untracked(|p| has_any_dictation_key(&p.shortcuts, &p.profiles))
                             {
                                 s.global_key.set(false)
                             }
@@ -765,8 +1082,8 @@ pub fn global(s: Studio) -> View {
             label,
             move || s.global_key.get(),
             move || {
-                if s.prefs
-                    .with_untracked(|p| p.shortcuts.0.iter().all(|k| k.key.is_empty()))
+                if !s.prefs
+                    .with_untracked(|p| has_any_dictation_key(&p.shortcuts, &p.profiles))
                 {
                     s.message.set("请先设置听写快捷键".into());
                     return;
@@ -856,11 +1173,49 @@ mod tests {
         p.shortcuts.0[1].key = "ctrl+alt+k".into();
         assert!(bindings(&p.shortcuts, Os::Windows).is_ok());
         assert!(
-            validate_hotkeys(&p.shortcuts, &p.assistant_keys, "mod+alt+k", Os::Windows).is_err()
+            validate_hotkeys(
+                &p.shortcuts,
+                &p.assistant_keys,
+                "mod+alt+k",
+                &p.profiles,
+                Os::Windows
+            )
+            .is_err()
         );
         p.assistant_keys[1] = "mod+alt+k".into();
         assert!(
-            validate_hotkeys(&p.shortcuts, &p.assistant_keys, &p.caption_key, Os::Windows).is_err()
+            validate_hotkeys(
+                &p.shortcuts,
+                &p.assistant_keys,
+                &p.caption_key,
+                &p.profiles,
+                Os::Windows
+            )
+            .is_err()
+        );
+        p.assistant_keys[1].clear();
+        let mut prof = application::Profile::preset_raw();
+        prof.shortcut_key = "ctrl+alt+p".into();
+        p.profiles.push(prof);
+        assert!(
+            validate_hotkeys(
+                &p.shortcuts,
+                &p.assistant_keys,
+                "ctrl+alt+p",
+                &p.profiles,
+                Os::Windows
+            )
+            .is_err()
+        );
+        assert!(
+            validate_hotkeys(
+                &p.shortcuts,
+                &p.assistant_keys,
+                &p.caption_key,
+                &p.profiles,
+                Os::Windows
+            )
+            .is_ok()
         );
     }
 }

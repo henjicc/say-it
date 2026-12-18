@@ -959,6 +959,237 @@ pub fn watch_updates(s: Studio) {
     });
 }
 
+/// 规范化用户输入的数据目录路径（例如 Windows 2 字符盘符 `D:` 补全为 `D:\`），确保预览与迁移校验完全一致。
+pub(crate) fn normalize_user_input_path(raw: &str) -> PathBuf {
+    let trimmed = raw.trim();
+    #[cfg(windows)]
+    {
+        let bytes = trimmed.as_bytes();
+        if bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            return PathBuf::from(format!("{trimmed}\\"));
+        }
+    }
+    PathBuf::from(trimmed)
+}
+
+/// 与 `resolve_target_root` 一致的纯路径预览（用于首次引导的数据目录选择弹窗）。
+pub(crate) fn preview_target_root(selected: &str, default_root: &Path) -> String {
+    let trimmed = selected.trim();
+    if trimmed.is_empty() {
+        return default_root.to_string_lossy().into_owned();
+    }
+    let normalized = normalize_user_input_path(trimmed);
+    let bytes = trimmed.as_bytes();
+    if bytes.len() >= 2
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && trimmed[2..].chars().all(|c| c == '\\' || c == '/')
+    {
+        return format!("{}\\{}", &trimmed[..2], CUSTOM_ROOT_SUBDIR);
+    }
+    if trimmed.chars().all(|c| c == '/') {
+        return format!("/{CUSTOM_ROOT_SUBDIR}");
+    }
+    if path_eq(&normalized, default_root) {
+        return default_root.to_string_lossy().into_owned();
+    }
+    let clean = trimmed.trim_end_matches(['\\', '/']);
+    if clean
+        .rsplit(['\\', '/'])
+        .next()
+        .is_some_and(|seg| seg.eq_ignore_ascii_case(CUSTOM_ROOT_SUBDIR))
+    {
+        return clean.to_owned();
+    }
+    let sep = if cfg!(target_os = "macos") || (clean.contains('/') && !clean.contains('\\')) {
+        '/'
+    } else {
+        '\\'
+    };
+    format!("{clean}{sep}{CUSTOM_ROOT_SUBDIR}")
+}
+
+pub fn data_dir_dialog(
+    s: Studio,
+    status: Signal<DataRootStatus>,
+    busy: Signal<bool>,
+    close: impl Fn() + Copy + 'static,
+) -> View {
+    let t = theme();
+    let initial = status.with_untracked(|st| st.configured_root.to_string_lossy().into_owned());
+    let draft = signal(initial);
+    let error = signal(String::new());
+    let sample_root = if cfg!(target_os = "macos") {
+        "/Volumes/SSD"
+    } else {
+        r"D:\"
+    };
+
+    view()
+        .gap(px(14.))
+        .child(
+            text(format!(
+                "支持直接选择或输入路径（如 {sample_root}），将自动在该目录下创建独立的 {CUSTOM_ROOT_SUBDIR} 文件夹，与正式版数据完全隔离。"
+            ))
+            .font_family(FONT)
+            .text_size(px(12.5))
+            .line_height(nsh_core::LineHeight::Multiple(1.55))
+            .text_color(rgb(t.muted)),
+        )
+        .child(
+            view()
+                .gap(px(8.))
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .child(line("目标位置", 12.5, t.muted).font_weight(FontWeight::MEDIUM))
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(when(
+                                    move || status.with(|st| st.is_custom),
+                                    move || {
+                                        action("恢复默认", move || {
+                                            if busy.get_untracked() {
+                                                return;
+                                            }
+                                            let def = status.with_untracked(|st| {
+                                                st.default_root.to_string_lossy().into_owned()
+                                            });
+                                            draft.set(def);
+                                            error.set(String::new());
+                                        })
+                                        .px(px(6.))
+                                        .child(line("恢复默认", 12., t.subtle))
+                                    },
+                                ))
+                                .child(
+                                    secondary("浏览…", move || {
+                                        if s.preview || busy.get_untracked() {
+                                            return;
+                                        }
+                                        error.set(String::new());
+                                        spawn(async move {
+                                            if let Ok(Some(paths)) =
+                                                pick_paths(OpenDialog::folders()).await
+                                                && let Some(picked) = paths.into_iter().next()
+                                            {
+                                                draft.try_set(
+                                                    picked.to_string_lossy().into_owned(),
+                                                );
+                                            }
+                                        });
+                                    })
+                                    .disabled(move || busy.get()),
+                                ),
+                        ),
+                )
+                .child(
+                    editor(
+                        "目标目录路径",
+                        sample_root,
+                        32.,
+                        move || draft.get(),
+                        move |v| {
+                            draft.set(v.into());
+                            error.set(String::new());
+                        },
+                    )
+                    .font_family("Consolas, monospace")
+                    .text_size(px(12.)),
+                ),
+        )
+        .child(
+            view()
+                .rounded(px(8.))
+                .border_1()
+                .border_color(rgb(blend(t.bg, t.accent, 24)))
+                .bg(rgb(t.soft))
+                .px(px(12.))
+                .py(px(9.))
+                .gap(px(4.))
+                .child(line("实际将使用目录", 12., t.accent).font_weight(FontWeight::MEDIUM))
+                .child(dynamic(move || {
+                    let preview = status.with(|st| preview_target_root(&draft.get(), &st.default_root));
+                    text(if preview.is_empty() { "—".into() } else { preview })
+                        .font_family("Consolas, monospace")
+                        .text_size(px(12.))
+                        .text_color(rgb(t.fg))
+                })),
+        )
+        .child(when(
+            move || !error.with(String::is_empty),
+            move || {
+                text(move || error.get())
+                    .font_family(FONT)
+                    .text_size(px(12.))
+                    .text_color(rgb(RED))
+            },
+        ))
+        .child(
+            view()
+                .flex_row()
+                .justify_end()
+                .gap(px(8.))
+                .child(secondary("取消", move || {
+                    if !busy.get_untracked() {
+                        close();
+                    }
+                })
+                .disabled(move || busy.get()))
+                .child(
+                    button("确认更改", true, move || {
+                        if busy.get_untracked() {
+                            return;
+                        }
+                        let raw = draft.get_untracked().trim().to_owned();
+                        if raw.is_empty() {
+                            error.set("请先选择或输入一个目录路径".into());
+                            return;
+                        }
+                        if s.preview {
+                            close();
+                            return;
+                        }
+                        let st = status.get_untracked();
+                        let preview = preview_target_root(&raw, &st.default_root);
+                        if path_eq(Path::new(&preview), &st.configured_root) {
+                            close();
+                            return;
+                        }
+                        busy.set(true);
+                        error.set(String::new());
+                        let target = normalize_user_input_path(&raw);
+                        let default_root = st.default_root;
+                        let active_root = st.active_root;
+                        spawn(async move {
+                            let res = nsh_core::element::blocking(move || {
+                                migrate_test_data_root(&default_root, &active_root, &target, |_, _| {})
+                            })
+                            .await
+                            .map_err(|e| e.to_string())
+                            .and_then(|r| r);
+                            busy.try_set(false);
+                            match res {
+                                Ok(next) => {
+                                    status.try_set(next);
+                                    close();
+                                }
+                                Err(err) => {
+                                    error.try_set(err);
+                                }
+                            }
+                        });
+                    })
+                    .disabled(move || busy.get() || draft.with(|v| v.trim().is_empty())),
+                ),
+        )
+}
+
 pub fn data_root_section(s: Studio) -> View {
     let t = theme();
     let initial = if s.preview {
@@ -2376,6 +2607,12 @@ mod tests {
         assert!(!default_root.join("connectors").exists());
         assert!(!default_root.join(POINTER_FILE).exists());
         assert!(default_root.join("credentials/vault.enc").is_file());
+
+        // Windows 2 字符盘符预览与规范化一致
+        assert_eq!(preview_target_root("D:", &default_root), r"D:\SayItBetaData");
+        assert_eq!(preview_target_root(r"D:\", &default_root), r"D:\SayItBetaData");
+        #[cfg(windows)]
+        assert!(normalize_user_input_path("D:").is_absolute());
 
         let _ = std::fs::remove_dir_all(&default_root);
         let _ = std::fs::remove_dir_all(&target_parent);

@@ -392,6 +392,9 @@ pub struct Studio {
     pub diag_log: Signal<Vec<String>>,
     pub update_check: Signal<crate::settings_ext::UpdateSnapshot>,
     pub resetting: Signal<bool>,
+    pub active_profile_id: Stored<Option<String>>,
+    pub editing_profile: Signal<Option<String>>,
+    pub pending_delete_profile: Signal<Option<(String, String)>>,
     source_file: Stored<Option<std::path::PathBuf>>,
     waveform: Stored<Vec<f32>>,
     pub developer: Signal<bool>,
@@ -443,7 +446,7 @@ pub struct Studio {
     #[cfg(windows)]
     pub global_assistant: Signal<[bool; 3]>,
     #[cfg(windows)]
-    pub held: Signal<Option<(u16, bool, Option<crate::delivery::Target>)>>,
+    pub held: Signal<Option<HeldKey>>,
     #[cfg(windows)]
     pub output: Signal<Option<(crate::delivery::Target, crate::delivery::Origin)>>,
     #[cfg(windows)]
@@ -457,6 +460,15 @@ pub struct Studio {
     tx: Stored<tokio::sync::mpsc::UnboundedSender<Update>>,
     stop: Stored<Arc<crate::engine::Stop>>,
     cancel: Stored<Arc<crate::cancellation::CancellationFlag>>,
+}
+
+#[cfg(windows)]
+#[derive(Clone, PartialEq)]
+pub struct HeldKey {
+    pub vk: u16,
+    pub paired: bool,
+    pub target: Option<crate::delivery::Target>,
+    pub profile_id: Option<String>,
 }
 
 #[derive(Default)]
@@ -648,6 +660,9 @@ impl Studio {
             diag_log: signal(Vec::new()),
             update_check: signal(crate::settings_ext::UpdateSnapshot::default()),
             resetting: signal(false),
+            active_profile_id: stored(None),
+            editing_profile: signal(None),
+            pending_delete_profile: signal(None),
             source_file: stored(None),
             waveform: stored(Vec::new()),
             developer: signal(false),
@@ -788,8 +803,8 @@ impl Studio {
         });
         #[cfg(windows)]
         effect(move || {
-            if let Some((key, paired, target)) = s.held.get() {
-                s.press(key, paired, target)
+            if let Some(held) = s.held.get() {
+                s.press(held)
             }
         });
         #[cfg(windows)]
@@ -962,7 +977,34 @@ impl Studio {
             self.message.set("请先结束当前任务".into());
             return;
         }
-        if let Err(reason) = self.prefs.with_untracked(|p| p.check_source(page, &source)) {
+        #[cfg(windows)]
+        let is_external = self.output.get_untracked().is_some();
+        #[cfg(not(windows))]
+        let is_external = false;
+        let shortcut_profile_id = if page == Page::Dictation {
+            self.active_profile_id.replace(None)
+        } else {
+            None
+        };
+        let mut job_settings = self.prefs.get_untracked();
+        if page == Page::Dictation
+            && !is_external
+            && let Some(pid) = shortcut_profile_id.as_deref()
+            && let Some(profile) = job_settings.select_dictation_profile(Some(pid), None).cloned()
+        {
+            job_settings.apply_dictation_profile(&profile);
+        }
+        let defer_external_check = is_external
+            && page == Page::Dictation
+            && matches!(source, Source::Live)
+            && (shortcut_profile_id.is_some()
+                || job_settings
+                    .profiles
+                    .iter()
+                    .any(|p| p.enabled && p.has_matchers()));
+        if !defer_external_check
+            && let Err(reason) = job_settings.check_source(page, &source)
+        {
             self.voice.replace(None);
             #[cfg(windows)]
             {
@@ -1109,19 +1151,19 @@ impl Studio {
             mic: self.input.get(),
             cancel,
             settings: {
-                let mut settings = self.prefs.get_untracked();
                 if page == Page::Developer && matches!(source, Source::Text(..) | Source::Replay(_))
                 {
-                    self.tools.apply_context(&mut settings);
+                    self.tools.apply_context(&mut job_settings);
                 }
                 #[cfg(windows)]
                 if page == Page::Assistant
                     && matches!(source, Source::Text(Task::Ask, _))
                     && self.answer.with(|c| c.active())
                 {
-                    settings.assistant.web_search_enabled = self.answer.with(|c| c.web_enabled());
+                    job_settings.assistant.web_search_enabled =
+                        self.answer.with(|c| c.web_enabled());
                 }
-                settings
+                job_settings
             },
             source,
             stop,
@@ -1162,8 +1204,15 @@ impl Studio {
                                 .unwrap_or_else(|error| Update::Complete(Err(error)))
                         }
                         Some((target, origin)) => {
-                            crate::delivery::run(job, target, origin, enter, remember)
-                                .unwrap_or_else(|e| Update::Complete(Err(e)))
+                            crate::delivery::run(
+                                job,
+                                target,
+                                origin,
+                                enter,
+                                remember,
+                                shortcut_profile_id,
+                            )
+                            .unwrap_or_else(|e| Update::Complete(Err(e)))
                         }
                         None => Update::Complete(job.run()),
                     },
@@ -1204,14 +1253,14 @@ impl Studio {
     }
 
     #[cfg(windows)]
-    fn press(self, key: u16, paired: bool, target: Option<crate::delivery::Target>) {
+    fn press(self, held: HeldKey) {
         use windows_nsh::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
         let started = std::time::Instant::now();
-        let delay = if paired { 260 } else { 15 };
+        let delay = if held.paired { 260 } else { 15 };
         // 仅在已绑定的按键触发后确认该键的松开。任务完成时清空 held，结束对应的轮询。
         spawn(async move {
             let mut recording = self.busy.get_untracked() == Some((Page::Dictation, Activity::Mic));
-            while self.held.get_untracked() == Some((key, paired, target)) {
+            while self.held.get_untracked().as_ref() == Some(&held) {
                 if !recording
                     && (self.recording_key.get_untracked().is_some()
                         || self.busy.get_untracked().is_some())
@@ -1219,20 +1268,26 @@ impl Studio {
                     self.held.set(None);
                     break;
                 }
-                let down = unsafe { GetAsyncKeyState(i32::from(key)) } < 0;
+                let down = unsafe { GetAsyncKeyState(i32::from(held.vk)) } < 0;
                 if !down {
                     if recording
                         && self.busy.get_untracked() == Some((Page::Dictation, Activity::Mic))
                     {
                         self.stop()
-                    } else if !recording && paired && self.busy.get_untracked().is_none() {
-                        crate::delivery::trigger(self, target)
+                    } else if !recording && held.paired && self.busy.get_untracked().is_none() {
+                        match held.profile_id.clone() {
+                            Some(id) => crate::delivery::trigger_profile(self, held.target, id),
+                            None => crate::delivery::trigger(self, held.target),
+                        }
                     }
                     self.held.set(None);
                     break;
                 }
                 if !recording && started.elapsed().as_millis() >= delay {
-                    crate::delivery::trigger(self, target);
+                    match held.profile_id.clone() {
+                        Some(id) => crate::delivery::trigger_profile(self, held.target, id),
+                        None => crate::delivery::trigger(self, held.target),
+                    }
                     recording = true;
                 }
                 timer(std::time::Duration::from_millis(8)).await;

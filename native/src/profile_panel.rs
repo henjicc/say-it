@@ -1,0 +1,1869 @@
+//! 规则化「听写方案」管理面板（1:1 对齐 `DictationProfilesPanel.tsx`）。
+//!
+//! 生效顺序：专属快捷键 > 前台软件匹配（自上而下）> 全局默认；方案内未覆写的项自动跟随全局设置。
+
+use super::*;
+use crate::application::{
+    ExecutionMode, MAX_DICTATION_PROFILES, MAX_DICTATION_SHORTCUT_PROFILES,
+    MAX_PROFILE_CONTEXT_NOTE_CHARS, MAX_PROFILE_MATCHERS, Polish, Preferences, Profile,
+    ProfileProcessingMode, Recognition, SpeechModel,
+};
+use nsh_core::overlay::{Align, Placement};
+
+pub const DELETE_DIALOG: (Page, usize) = (Page::Dictation, 9);
+
+const CHEVRON_UP: &str = "M18 15l-6-6-6 6";
+const CHEVRON_DOWN: &str = "M6 9l6 6 6-6";
+const CHEVRON_RIGHT: &str = "M9 6l6 6-6 6";
+const TRASH: &str = "M4 6h16M9 6V3h6v3m-9 0 1 15h10l1-15m-8 4v7m4-7v7";
+
+#[derive(Clone, Copy)]
+struct PresetSpec {
+    title: &'static str,
+    desc: &'static str,
+    build: fn() -> Profile,
+}
+
+const PRESETS: [PresetSpec; 3] = [
+    PresetSpec {
+        title: "原文直出",
+        desc: "纯语音识别、不润色、关读屏",
+        build: Profile::preset_raw,
+    },
+    PresetSpec {
+        title: "私密聊天",
+        desc: "微信 / QQ 本地离线、关读屏",
+        build: Profile::preset_private_chat,
+    },
+    PresetSpec {
+        title: "正式文档",
+        desc: "文档软件自动生效、读屏脱敏",
+        build: Profile::preset_formal_writing,
+    },
+];
+
+fn add_profile(s: Studio, mut profile: Profile, editing: Option<Signal<Option<String>>>) {
+    let mut created_id = None;
+    s.prefs.update(|p| {
+        if p.profiles.len() >= MAX_DICTATION_PROFILES {
+            s.message
+                .set(format!("最多支持创建 {MAX_DICTATION_PROFILES} 条听写方案"));
+            return;
+        }
+        if profile.id.trim().is_empty() {
+            profile.id = uuid::Uuid::new_v4().to_string();
+        }
+        if profile.name.trim().is_empty() {
+            profile.name = format!("听写方案 {}", p.profiles.len() + 1);
+        }
+        created_id = Some(profile.id.clone());
+        p.profiles.push(profile);
+        p.upgrade_profiles();
+    });
+    if let (Some(id), Some(ed)) = (created_id, editing) {
+        ed.set(Some(id));
+    }
+}
+
+fn update_profile(s: Studio, id: &str, f: impl FnOnce(&mut Profile)) {
+    s.prefs.update(|p| {
+        if let Some(item) = p.profiles.iter_mut().find(|v| v.id == id) {
+            f(item);
+            p.upgrade_profiles();
+        }
+    });
+}
+
+fn move_profile(s: Studio, id: &str, delta: isize) {
+    s.prefs.update(|p| {
+        let Some(idx) = p.profiles.iter().position(|v| v.id == id) else {
+            return;
+        };
+        let next = idx as isize + delta;
+        if next < 0 || next as usize >= p.profiles.len() {
+            return;
+        }
+        let item = p.profiles.remove(idx);
+        p.profiles.insert(next as usize, item);
+    });
+}
+
+fn model_override_count(p: &Profile) -> usize {
+    usize::from(p.asr_model.is_some())
+        + usize::from(p.llm_route.is_some())
+        + usize::from(p.screen_context.is_some())
+        + usize::from(p.screen_context != Some(false) && p.redaction.is_some())
+        + usize::from(p.context_note.as_deref().is_some_and(|s| !s.trim().is_empty()))
+}
+
+fn output_override_count(p: &Profile) -> usize {
+    let skipped = p.processing_mode.skips_smart();
+    usize::from(p.processing_mode != ProfileProcessingMode::Inherit)
+        + if skipped {
+            0
+        } else {
+            usize::from(p.polish_level.is_some())
+                + usize::from(p.smart_template_id.is_some())
+                + usize::from(p.polish_min_chars.is_some())
+                + usize::from(p.auto_intent.is_some())
+        }
+        + if cfg!(windows) {
+            usize::from(p.inject_paste.is_some())
+        } else {
+            0
+        }
+}
+
+fn asr_label(p: &Preferences, key: Option<&str>) -> String {
+    let Some(raw) = key.filter(|s| !s.trim().is_empty()) else {
+        return "跟随全局识别模型".into();
+    };
+    if let Some(local) = SpeechModel::from_key(raw) {
+        return local.title(Recognition::Dictation).into();
+    }
+    if let Some(m) = engine::cloud::models().find(|m| m.id == raw) {
+        return m.label.clone();
+    }
+    if let Some(ext) = p.plugin_choices(Some(Recognition::Dictation)).find(|c| c.id == raw) {
+        return ext.label;
+    }
+    format!("{raw}（不可用）")
+}
+
+fn llm_label(p: &Preferences, key: Option<&str>) -> String {
+    let Some(raw) = key.filter(|s| !s.trim().is_empty()) else {
+        return "跟随全局智能模型".into();
+    };
+    if let Some(local) = Polish::from_key(raw) {
+        return local.label().into();
+    }
+    if let Some(svc) = p.services.iter().find(|s| s.id == raw) {
+        return svc.title();
+    }
+    format!("{raw}（不可用）")
+}
+
+fn summarize(prefs: &Preferences, p: &Profile) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(asr) = p.asr_model.as_deref() {
+        parts.push(asr_label(prefs, Some(asr)));
+    }
+    if let Some(llm) = p.llm_route.as_deref() {
+        parts.push(llm_label(prefs, Some(llm)));
+    }
+    if p.processing_mode != ProfileProcessingMode::Inherit {
+        parts.push(p.processing_mode.short_label().into());
+    }
+    if !p.processing_mode.skips_smart() {
+        if let Some(lvl) = p.polish_level {
+            parts.push(
+                match lvl {
+                    1 => "轻整理",
+                    2 => "高整理",
+                    _ => "中整理",
+                }
+                .into(),
+            );
+        }
+        if let Some(tid) = p.smart_template_id.as_deref()
+            && let Some(tpl) = prefs.polish_templates.items.iter().find(|t| t.id == tid)
+        {
+            parts.push(tpl.label().to_owned());
+        }
+        if let Some(auto) = p.auto_intent {
+            parts.push(if auto { "开意图识别" } else { "仅听写" }.into());
+        }
+    }
+    match p.screen_context {
+        Some(true) => parts.push("开读屏".into()),
+        Some(false) => parts.push("关读屏".into()),
+        None => {}
+    }
+    if p.screen_context != Some(false) && p.redaction == Some(false) {
+        parts.push("不脱敏".into());
+    }
+    if p.context_note.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+        parts.push("含背景说明".into());
+    }
+    if cfg!(windows)
+        && let Some(paste) = p.inject_paste
+    {
+        parts.push(if paste { "粘贴输入" } else { "逐字输入" }.into());
+    }
+    if parts.is_empty() {
+        "全部跟随全局设置".into()
+    } else {
+        parts.join(" · ")
+    }
+}
+
+/// 独立浮层下拉选择器：仅在展开且非退场时挂载 `overlay()`，支持窗口底边自动上翻、方向键/回车选择与点外部关闭。
+fn popup_select(
+    aria_label: &'static str,
+    width: f32,
+    current_label: impl Fn() -> String + Copy + 'static,
+    options: impl Fn() -> Vec<(String, String)> + Copy + 'static,
+    selected_value: impl Fn() -> String + Copy + 'static,
+    on_select: impl Fn(String) + Copy + 'static,
+) -> View {
+    let t = theme();
+    let open = signal(false);
+    let place_up = signal(false);
+    let cursor = signal(None::<usize>);
+    let anchor = element_ref();
+    let toggle = move || {
+        if open.get_untracked() {
+            open.set(false);
+            cursor.set(None);
+            return;
+        }
+        let cur = selected_value();
+        let list = options();
+        cursor.set(list.iter().position(|(v, _)| *v == cur));
+        open.set(true);
+        spawn(async move {
+            if let (Some(rect), Some(win)) = (
+                anchor.measure().await,
+                nsh_core::element::desktop::window_state(),
+            ) {
+                let below = (win.bounds.size.height.0
+                    - (rect.page.y.0 + rect.frame.size.height.0)
+                    - 16.)
+                    .max(0.);
+                let above = (rect.page.y.0 - 16.).max(0.);
+                place_up.try_set(below < 180. && above > below);
+            }
+        });
+    };
+    view()
+        .relative()
+        .w(px(width))
+        .child(
+            action(aria_label, toggle)
+                .element_ref(&anchor)
+                .w_full()
+                .h(px(30.))
+                .px(px(10.))
+                .rounded(px(6.))
+                .border_1()
+                .border_color(move || rgb(if open.get() { t.accent } else { t.edge }))
+                .bg(rgb(t.surface))
+                .hover(move |v| v.border_color(rgb(t.accent)))
+                .justify_between()
+                .gap(px(6.))
+                .child(dynamic(move || {
+                    line(current_label(), 12.5, t.fg)
+                        .flex_1()
+                        .min_w(px(0.))
+                        .truncate()
+                }))
+                .child(glyph(CHEVRON_DOWN, t.muted, 13.)),
+        )
+        .child(dynamic(move || {
+            if !open.get() || outgoing() {
+                return view().into_element();
+            }
+            let current = selected_value();
+            let list = options();
+            let count = list.len();
+            let values_enter: Vec<String> = list.iter().map(|(v, _)| v.clone()).collect();
+            on_key("down", move |_| {
+                if count > 0 {
+                    cursor.update(|c| *c = Some(c.map_or(0, |i| (i + 1) % count)));
+                }
+            });
+            on_key("up", move |_| {
+                if count > 0 {
+                    cursor.update(|c| *c = Some(c.map_or(count - 1, |i| (i + count - 1) % count)));
+                }
+            });
+            on_key("enter", move |_| {
+                if let Some(i) = cursor.get_untracked()
+                    && let Some(v) = values_enter.get(i)
+                {
+                    on_select(v.clone());
+                    open.set(false);
+                    cursor.set(None);
+                }
+            });
+            let placement = if place_up.get() {
+                Placement::Top
+            } else {
+                Placement::Bottom
+            };
+            overlay()
+                .anchor(&anchor)
+                .placement(placement)
+                .align(Align::End)
+                .offset(px(4.))
+                .on_cancel(move || {
+                    open.set(false);
+                    cursor.set(None);
+                })
+                .on_press_outside(move |_: &Point<Points>| {
+                    open.set(false);
+                    cursor.set(None);
+                })
+                .child(
+                    view()
+                        .w(px(width.max(220.)))
+                        .max_h(px(280.))
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(rgb(t.edge))
+                        .bg(rgb(t.overlay))
+                        .shadow(menu_shadow())
+                        .p(px(4.))
+                        .child(
+                            scroll().max_h(px(270.)).child(
+                                view().children(list.into_iter().enumerate().map(
+                                    move |(idx, (val, lbl))| {
+                                        let active = val == current;
+                                        let chosen = val.clone();
+                                        action(&lbl, move || {
+                                            on_select(chosen.clone());
+                                            open.set(false);
+                                            cursor.set(None);
+                                        })
+                                        .h(px(30.))
+                                        .w_full()
+                                        .px(px(8.))
+                                        .rounded(px(4.))
+                                        .justify_between()
+                                        .gap(px(6.))
+                                        .bg(move || {
+                                            rgb(if active {
+                                                t.soft
+                                            } else if cursor.get() == Some(idx) {
+                                                t.hover
+                                            } else {
+                                                t.overlay
+                                            })
+                                        })
+                                        .hover(move |v| v.bg(rgb(t.hover)))
+                                        .child(
+                                            line(lbl, 12.5, if active { t.accent } else { t.fg })
+                                                .flex_1()
+                                                .min_w(px(0.))
+                                                .truncate(),
+                                        )
+                                        .when(active, |v| v.child(glyph(CHECK, t.accent, 13.)))
+                                    },
+                                )),
+                            ),
+                        ),
+                )
+                .into_element()
+        }))
+}
+
+fn tri_tabs(
+    value: impl Fn() -> Option<bool> + Copy + 'static,
+    on_change: impl Fn(Option<bool>) + Copy + 'static,
+) -> View {
+    segments(
+        &["跟随全局", "开启", "关闭"],
+        move || match value() {
+            None => 0,
+            Some(true) => 1,
+            Some(false) => 2,
+        },
+        move |i| {
+            on_change(match i {
+                1 => Some(true),
+                2 => Some(false),
+                _ => None,
+            })
+        },
+    )
+    .w(px(208.))
+}
+
+fn section_toggle(
+    title: &'static str,
+    summary: impl Fn() -> String + Copy + 'static,
+    highlighted: impl Fn() -> bool + Copy + 'static,
+    is_open: impl Fn() -> bool + Copy + 'static,
+    on_toggle: impl Fn() + Copy + 'static,
+    body: impl Fn() -> View + 'static,
+) -> View {
+    let t = theme();
+    view()
+        .mt(px(4.))
+        .child(
+            action(title, on_toggle)
+                .w_full()
+                .h(px(34.))
+                .px(px(4.))
+                .rounded(px(6.))
+                .justify_between()
+                .hover(move |v| v.bg(rgb(t.hover)))
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(dynamic(move || {
+                            glyph(
+                                if is_open() {
+                                    CHEVRON_DOWN
+                                } else {
+                                    CHEVRON_RIGHT
+                                },
+                                t.subtle,
+                                13.,
+                            )
+                        }))
+                        .child(line(title, 13., t.fg).font_weight(FontWeight::MEDIUM)),
+                )
+                .child(dynamic(move || {
+                    line(
+                        summary(),
+                        12.,
+                        if highlighted() { t.accent } else { t.subtle },
+                    )
+                })),
+        )
+        .child(when(
+            is_open,
+            move || slide(view().pl(px(16.)).pb(px(6.)).child(body()), -4., true, 150.),
+        ))
+}
+
+/// 专业模式页眉右侧动作：「从预设创建」独立浮层菜单 + 「新建方案」主按钮。
+pub fn header_actions(s: Studio) -> View {
+    let t = theme();
+    let menu_open = signal(false);
+    let anchor = element_ref();
+    let at_limit = move || s.prefs.with(|p| p.profiles.len() >= MAX_DICTATION_PROFILES);
+    view()
+        .flex_row()
+        .items_center()
+        .gap(px(8.))
+        .child(
+            view()
+                .relative()
+                .child(
+                    secondary("从预设创建", move || menu_open.update(|v| *v = !*v))
+                        .element_ref(&anchor)
+                        .disabled(at_limit)
+                        .gap(px(4.))
+                        .child(glyph(CHEVRON_DOWN, t.muted, 13.)),
+                )
+                .child(dynamic(move || {
+                    if !menu_open.get() || outgoing() {
+                        return view().into_element();
+                    }
+                    overlay()
+                        .anchor(&anchor)
+                        .placement(Placement::Bottom)
+                        .align(Align::End)
+                        .offset(px(4.))
+                        .on_cancel(move || menu_open.set(false))
+                        .on_press_outside(move |_: &Point<Points>| menu_open.set(false))
+                        .child(
+                            view()
+                                .w(px(268.))
+                                .rounded(px(8.))
+                                .border_1()
+                                .border_color(rgb(t.edge))
+                                .bg(rgb(t.overlay))
+                                .shadow(menu_shadow())
+                                .p(px(4.))
+                                .children(PRESETS.into_iter().map(move |preset| {
+                                    action(preset.title, move || {
+                                        menu_open.set(false);
+                                        add_profile(
+                                            s,
+                                            (preset.build)(),
+                                            Some(s.editing_profile),
+                                        );
+                                    })
+                                    .w_full()
+                                    .px(px(10.))
+                                    .py(px(7.))
+                                    .h(Length::Auto)
+                                    .rounded(px(4.))
+                                    .items_start()
+                                    .hover(move |v| v.bg(rgb(t.hover)))
+                                    .child(
+                                        view()
+                                            .gap(px(2.))
+                                            .child(
+                                                line(preset.title, 13., t.fg)
+                                                    .font_weight(FontWeight::MEDIUM),
+                                            )
+                                            .child(line(preset.desc, 11.5, t.subtle)),
+                                    )
+                                })),
+                        )
+                        .into_element()
+                })),
+        )
+        .child(
+            button("新建方案", true, move || {
+                add_profile(s, Profile::default(), Some(s.editing_profile));
+            })
+            .disabled(at_limit),
+        )
+}
+
+pub fn panel(s: Studio) -> View {
+    let t = theme();
+    if s.preview
+        && std::env::args()
+            .nth(11)
+            .is_some_and(|a| a == "profilesexpanded")
+        && s.editing_profile.get_untracked().is_none()
+        && let Some(first) = s
+            .prefs
+            .with_untracked(|p| p.profiles.first().map(|v| v.id.clone()))
+    {
+        s.editing_profile.set(Some(first));
+    }
+    let editing = s.editing_profile;
+    let sections = signal(std::collections::HashMap::<String, [bool; 3]>::new());
+    let ids = computed(move || {
+        s.prefs.with(|p| {
+            p.profiles
+                .iter()
+                .map(|v| v.id.clone())
+                .collect::<Vec<_>>()
+        })
+    });
+
+    view().child(dynamic(move || {
+        let list = ids.get();
+        if list.is_empty() {
+            return view()
+                .gap(px(10.))
+                .child(line(
+                    "当前还没有听写方案。可点击右上角「新建方案」自定义，或试试以下预设模板：",
+                    12.5,
+                    t.muted,
+                ))
+                .children(PRESETS.into_iter().map(move |preset| {
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(12.))
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(rgb(t.line))
+                        .bg(rgb(t.surface))
+                        .px(px(14.))
+                        .py(px(11.))
+                        .child(
+                            view()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .gap(px(2.))
+                                .child(
+                                    line(preset.title, 13.5, t.fg).font_weight(FontWeight::MEDIUM),
+                                )
+                                .child(line(preset.desc, 12., t.subtle)),
+                        )
+                        .child(secondary("添加预设", move || {
+                            add_profile(s, (preset.build)(), Some(editing));
+                        }))
+                }))
+                .into_element();
+        }
+        let total = list.len();
+        view()
+            .gap(px(2.))
+            .children(
+                list.into_iter()
+                    .enumerate()
+                    .map(move |(index, id)| profile_item(s, id, index, total, editing, sections)),
+            )
+            .into_element()
+    }))
+}
+
+fn profile_item(
+    s: Studio,
+    id: String,
+    index: usize,
+    total: usize,
+    editing: Signal<Option<String>>,
+    sections: Signal<std::collections::HashMap<String, [bool; 3]>>,
+) -> View {
+    let t = theme();
+    let pid = stored(id);
+    let is_open = computed(move || editing.with(|cur| cur.as_deref() == Some(pid.get().as_str())));
+
+    let sec_open = move |idx: usize| -> bool {
+        sections.with(|m| m.get(&pid.get()).copied().unwrap_or([true, false, false])[idx])
+    };
+    let toggle_sec = move |idx: usize| {
+        sections.update(|m| {
+            let entry = m.entry(pid.get()).or_insert([true, false, false]);
+            entry[idx] = !entry[idx];
+        });
+    };
+
+    let name_draft = signal(
+        s.prefs
+            .with_untracked(|p| {
+                p.profiles
+                    .iter()
+                    .find(|v| v.id == pid.get())
+                    .map(|v| v.name.clone())
+            })
+            .unwrap_or_default(),
+    );
+    let note_draft = signal(
+        s.prefs
+            .with_untracked(|p| {
+                p.profiles
+                    .iter()
+                    .find(|v| v.id == pid.get())
+                    .and_then(|v| v.context_note.clone())
+            })
+            .unwrap_or_default(),
+    );
+    let matcher_draft = signal(String::new());
+    let apps = signal(Vec::<String>::new());
+    let apps_loading = signal(false);
+    let apps_err = signal(String::new());
+
+    let refresh_apps = move || {
+        crate::scenes::refresh_apps(s, apps_loading, apps_err, move |names| apps.set(names));
+    };
+    effect(move || {
+        if is_open.get() && apps.with_untracked(Vec::is_empty) && !s.preview {
+            refresh_apps();
+        }
+    });
+
+    let read_profile = move || {
+        s.prefs.with(|p| {
+            p.profiles
+                .iter()
+                .find(|v| v.id == pid.get())
+                .cloned()
+        })
+    };
+
+    let add_matcher = move |raw: &str| {
+        let name = raw.trim().to_owned();
+        if name.is_empty() {
+            return;
+        }
+        update_profile(s, &pid.get(), |prof| {
+            if prof.matchers.len() >= MAX_PROFILE_MATCHERS {
+                s.message
+                    .set(format!("单条方案最多添加 {MAX_PROFILE_MATCHERS} 个应用"));
+                return;
+            }
+            if !prof.matchers.iter().any(|m| m.eq_ignore_ascii_case(&name)) {
+                prof.matchers.push(name);
+            }
+        });
+    };
+
+    let shortcut_slot = 1000 + index;
+
+    view()
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .min_h(px(54.))
+                .px(px(8.))
+                .mx(px(-8.))
+                .py(px(8.))
+                .gap(px(10.))
+                .rounded(px(6.))
+                .hover(move |v| v.bg(rgb(t.hover)))
+                .child(checkbox(
+                    "启用听写方案",
+                    move || read_profile().is_some_and(|p| p.enabled),
+                    move || {
+                        update_profile(s, &pid.get(), |prof| prof.enabled = !prof.enabled);
+                    },
+                ))
+                .child(
+                    action("展开或收起听写方案", move || {
+                        let id = pid.get();
+                        if editing.with_untracked(|cur| cur.as_deref() == Some(id.as_str())) {
+                            editing.set(None);
+                        } else {
+                            if let Some(prof) = s.prefs.with_untracked(|p| {
+                                p.profiles.iter().find(|v| v.id == id).cloned()
+                            }) {
+                                name_draft.set(prof.name);
+                                note_draft.set(prof.context_note.unwrap_or_default());
+                            }
+                            editing.set(Some(id));
+                        }
+                    })
+                    .flex_1()
+                    .min_w(px(0.))
+                    .h(Length::Auto)
+                    .px(px(0.))
+                    .items_start()
+                    .child(dynamic(move || {
+                        let Some(prof) = read_profile() else {
+                            return view().into_element();
+                        };
+                        let summary_text = s.prefs.with(|p| summarize(p, &prof));
+                        let key_lbl = crate::shortcuts::format_key(&prof.shortcut_key);
+                        let mode_lbl = if cfg!(windows) && prof.shortcut_hold {
+                            "长按"
+                        } else {
+                            "单击"
+                        };
+                        let title_text = if prof.name.trim().is_empty() {
+                            "未命名方案".to_owned()
+                        } else {
+                            prof.name.clone()
+                        };
+                        view()
+                            .w_full()
+                            .gap(px(3.))
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .child(
+                                        line(
+                                            title_text,
+                                            13.5,
+                                            if prof.enabled { t.fg } else { t.subtle },
+                                        )
+                                        .font_weight(FontWeight::MEDIUM),
+                                    )
+                                    .when(!key_lbl.is_empty(), |v| {
+                                        v.child(
+                                            view()
+                                                .rounded(px(4.))
+                                                .border_1()
+                                                .border_color(rgb(blend(t.bg, t.accent, 28)))
+                                                .bg(rgb(t.soft))
+                                                .px(px(6.))
+                                                .py(px(1.))
+                                                .child(
+                                                    text(format!("{key_lbl} · {mode_lbl}"))
+                                                        .font_family("Consolas, monospace")
+                                                        .text_size(px(11.))
+                                                        .text_color(rgb(t.accent)),
+                                                ),
+                                        )
+                                    })
+                                    .when(prof.has_matchers(), |v| {
+                                        let pill = if prof.matchers.len() == 1 {
+                                            prof.matchers[0].clone()
+                                        } else {
+                                            format!(
+                                                "{} +{}",
+                                                prof.matchers[0],
+                                                prof.matchers.len() - 1
+                                            )
+                                        };
+                                        v.child(
+                                            view()
+                                                .rounded(px(4.))
+                                                .border_1()
+                                                .border_color(rgb(t.line))
+                                                .bg(rgb(t.surface))
+                                                .px(px(6.))
+                                                .py(px(1.))
+                                                .child(line(pill, 11., t.muted)),
+                                        )
+                                    })
+                                    .when(!prof.has_trigger(), |v| {
+                                        v.child(line("● 未配置触发方式", 11., 0xd97706))
+                                    }),
+                            )
+                            .child(line(summary_text, 12., t.subtle).truncate())
+                            .into_element()
+                    })),
+                )
+                .child(
+                    view()
+                        .flex_row()
+                        .flex_none()
+                        .items_center()
+                        .gap(px(2.))
+                        .child(
+                            tool("上移", CHEVRON_UP, move || {
+                                let trimmed_name = name_draft.get_untracked().trim().to_owned();
+                                let trimmed_note: String = note_draft
+                                    .get_untracked()
+                                    .trim()
+                                    .chars()
+                                    .take(MAX_PROFILE_CONTEXT_NOTE_CHARS)
+                                    .collect();
+                                update_profile(s, &pid.get(), |prof| {
+                                    if !trimmed_name.is_empty() {
+                                        prof.name = trimmed_name;
+                                    }
+                                    prof.context_note =
+                                        (!trimmed_note.is_empty()).then_some(trimmed_note);
+                                });
+                                move_profile(s, &pid.get(), -1);
+                            })
+                            .w(px(26.))
+                            .h(px(26.))
+                            .disabled(index == 0),
+                        )
+                        .child(
+                            tool("下移", CHEVRON_DOWN, move || {
+                                let trimmed_name = name_draft.get_untracked().trim().to_owned();
+                                let trimmed_note: String = note_draft
+                                    .get_untracked()
+                                    .trim()
+                                    .chars()
+                                    .take(MAX_PROFILE_CONTEXT_NOTE_CHARS)
+                                    .collect();
+                                update_profile(s, &pid.get(), |prof| {
+                                    if !trimmed_name.is_empty() {
+                                        prof.name = trimmed_name;
+                                    }
+                                    prof.context_note =
+                                        (!trimmed_note.is_empty()).then_some(trimmed_note);
+                                });
+                                move_profile(s, &pid.get(), 1);
+                            })
+                            .w(px(26.))
+                            .h(px(26.))
+                            .disabled(index + 1 >= total),
+                        )
+                        .child(
+                            tool("删除听写方案", TRASH, move || {
+                                let name = read_profile()
+                                    .map(|p| {
+                                        if p.name.trim().is_empty() {
+                                            "未命名方案".to_owned()
+                                        } else {
+                                            p.name
+                                        }
+                                    })
+                                    .unwrap_or_else(|| "未命名方案".into());
+                                s.pending_delete_profile.set(Some((pid.get(), name)));
+                                s.modal.set(Some(DELETE_DIALOG));
+                            })
+                            .w(px(26.))
+                            .h(px(26.)),
+                        ),
+                ),
+        )
+        .child(when(
+            move || is_open.get(),
+            move || {
+                slide(
+                    view()
+                        .pl(px(34.))
+                        .pr(px(4.))
+                        .pb(px(14.))
+                        .gap(px(10.))
+                        .child(row(
+                            "方案名称",
+                            view().w(px(220.)).child(
+                                editor(
+                                    "方案名称",
+                                    "输入方案名称",
+                                    30.,
+                                    move || name_draft.get(),
+                                    move |v| name_draft.set(v.into()),
+                                )
+                                .on_blur(move || {
+                                    let trimmed = name_draft.get_untracked().trim().to_owned();
+                                    if trimmed.is_empty() {
+                                        let saved = s
+                                            .prefs
+                                            .with_untracked(|p| {
+                                                p.profiles
+                                                    .iter()
+                                                    .find(|v| v.id == pid.get())
+                                                    .map(|v| v.name.clone())
+                                            })
+                                            .unwrap_or_default();
+                                        name_draft.set(saved);
+                                    } else {
+                                        let clamped: String = trimmed.chars().take(80).collect();
+                                        name_draft.set(clamped.clone());
+                                        update_profile(s, &pid.get(), |prof| prof.name = clamped);
+                                    }
+                                })
+                                .on_submit(move |val: &str| {
+                                    let trimmed = val.trim().to_owned();
+                                    if trimmed.is_empty() {
+                                        let saved = s
+                                            .prefs
+                                            .with_untracked(|p| {
+                                                p.profiles
+                                                    .iter()
+                                                    .find(|v| v.id == pid.get())
+                                                    .map(|v| v.name.clone())
+                                            })
+                                            .unwrap_or_default();
+                                        name_draft.set(saved);
+                                    } else {
+                                        let clamped: String = trimmed.chars().take(80).collect();
+                                        name_draft.set(clamped.clone());
+                                        update_profile(s, &pid.get(), |prof| prof.name = clamped);
+                                    }
+                                }),
+                            ),
+                        ))
+                        // 1. 触发方式
+                        .child(section_toggle(
+                            "触发方式",
+                            move || {
+                                let Some(prof) = read_profile() else {
+                                    return "未配置触发".into();
+                                };
+                                let mut parts = Vec::new();
+                                if prof.has_matchers() {
+                                    parts.push(format!("{} 个软件", prof.matchers.len()));
+                                }
+                                let key_lbl = crate::shortcuts::format_key(&prof.shortcut_key);
+                                if !key_lbl.is_empty() {
+                                    let mode = if cfg!(windows) && prof.shortcut_hold {
+                                        "长按"
+                                    } else {
+                                        "单击"
+                                    };
+                                    parts.push(format!("{key_lbl}（{mode}）"));
+                                }
+                                if parts.is_empty() {
+                                    "未配置触发".into()
+                                } else {
+                                    parts.join(" + ")
+                                }
+                            },
+                            move || read_profile().is_some_and(|p| p.has_trigger()),
+                            move || sec_open(0),
+                            move || toggle_sec(0),
+                            move || {
+                                view()
+                                    .gap(px(10.))
+                                    .pt(px(6.))
+                                    .child(
+                                        view()
+                                            .gap(px(6.))
+                                            .child(
+                                                line("按前台软件自动生效", 13., t.fg)
+                                                    .tooltip(line(
+                                                        "可添加多个进程名（大小写不敏感）；列表自上而下匹配第一条启用的方案。",
+                                                        12.,
+                                                        t.fg,
+                                                    )),
+                                            )
+                                            .child(
+                                                view()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap(px(6.))
+                                                    .child(popup_select(
+                                                        "从运行中软件添加",
+                                                        210.,
+                                                        move || "从运行中软件添加…".to_owned(),
+                                                        move || {
+                                                            apps.get()
+                                                                .into_iter()
+                                                                .map(|n| (n.clone(), n))
+                                                                .collect()
+                                                        },
+                                                        || String::new(),
+                                                        move |chosen| add_matcher(&chosen),
+                                                    ))
+                                                    .child(
+                                                        tool(
+                                                            "选择程序",
+                                                            crate::scenes::FOLDER,
+                                                            move || {
+                                                                crate::scenes::browse_app(
+                                                                    s,
+                                                                    apps_err,
+                                                                    move |name| add_matcher(name),
+                                                                );
+                                                            },
+                                                        )
+                                                        .border_1()
+                                                        .border_color(rgb(t.line)),
+                                                    )
+                                                    .when(cfg!(windows), |v| {
+                                                        v.child(
+                                                            tool(
+                                                                "刷新正在运行的软件",
+                                                                crate::scenes::REFRESH,
+                                                                refresh_apps,
+                                                            )
+                                                            .border_1()
+                                                            .border_color(rgb(t.line))
+                                                            .disabled(move || apps_loading.get()),
+                                                        )
+                                                    }),
+                                            )
+                                            .child(
+                                                view()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap(px(6.))
+                                                    .child(
+                                                        editor(
+                                                            "手动输入进程名",
+                                                            "输入进程名（如 Weixin.exe）后回车",
+                                                            28.,
+                                                            move || matcher_draft.get(),
+                                                            move |v| matcher_draft.set(v.into()),
+                                                        )
+                                                        .flex_1()
+                                                        .text_size(px(12.))
+                                                        .on_submit(move |val: &str| {
+                                                            add_matcher(val);
+                                                            matcher_draft.set(String::new());
+                                                        }),
+                                                    )
+                                                    .child(
+                                                        secondary("添加", move || {
+                                                            let v = matcher_draft.get_untracked();
+                                                            add_matcher(&v);
+                                                            matcher_draft.set(String::new());
+                                                        })
+                                                        .disabled(move || {
+                                                            matcher_draft.with(|v| v.trim().is_empty())
+                                                        }),
+                                                    ),
+                                            )
+                                            .child(dynamic(move || {
+                                                let matchers = read_profile()
+                                                    .map(|p| p.matchers)
+                                                    .unwrap_or_default();
+                                                if matchers.is_empty() {
+                                                    return view().into_element();
+                                                }
+                                                view()
+                                                    .flex_row()
+                                                    .flex_wrap()
+                                                    .gap(px(6.))
+                                                    .pt(px(2.))
+                                                    .children(matchers.into_iter().map(move |m| {
+                                                        let rm = m.clone();
+                                                        view()
+                                                            .flex_row()
+                                                            .items_center()
+                                                            .gap(px(4.))
+                                                            .rounded(px(4.))
+                                                            .border_1()
+                                                            .border_color(rgb(t.edge))
+                                                            .bg(rgb(t.bg))
+                                                            .pl(px(8.))
+                                                            .pr(px(4.))
+                                                            .py(px(2.))
+                                                            .child(line(m, 12., t.muted))
+                                                            .child(
+                                                                tool("移除软件", CLOSE, move || {
+                                                                    update_profile(
+                                                                        s,
+                                                                        &pid.get(),
+                                                                        |prof| {
+                                                                            prof.matchers.retain(
+                                                                                |v| v != &rm,
+                                                                            );
+                                                                            if prof.matchers.is_empty()
+                                                                                && !prof.has_shortcut()
+                                                                            {
+                                                                                prof.enabled = false;
+                                                                            }
+                                                                        },
+                                                                    );
+                                                                })
+                                                                .w(px(18.))
+                                                                .h(px(18.)),
+                                                            )
+                                                    }))
+                                                    .into_element()
+                                            })),
+                                    )
+                                    .child(
+                                        view()
+                                            .gap(px(4.))
+                                            .child(
+                                                row(
+                                                    "专属快捷键",
+                                                    view()
+                                                        .flex_row()
+                                                        .items_center()
+                                                        .gap(px(8.))
+                                                        .child(when(
+                                                            move || {
+                                                                cfg!(windows)
+                                                                    && read_profile().is_some_and(
+                                                                        |p| p.has_shortcut(),
+                                                                    )
+                                                            },
+                                                            move || {
+                                                                segments(
+                                                                    &["单击", "长按"],
+                                                                    move || {
+                                                                        usize::from(
+                                                                            read_profile()
+                                                                                .is_some_and(|p| {
+                                                                                    p.shortcut_hold
+                                                                                }),
+                                                                        )
+                                                                    },
+                                                                    move |i| {
+                                                                        update_profile(
+                                                                            s,
+                                                                            &pid.get(),
+                                                                            |prof| {
+                                                                                prof.shortcut_hold =
+                                                                                    i == 1;
+                                                                            },
+                                                                        );
+                                                                    },
+                                                                )
+                                                                .w(px(108.))
+                                                            },
+                                                        ))
+                                                        .child(crate::shortcuts::profile_recorder(
+                                                            s,
+                                                            shortcut_slot,
+                                                            move || {
+                                                                read_profile()
+                                                                    .map(|p| p.shortcut_key)
+                                                                    .unwrap_or_default()
+                                                            },
+                                                            move || {
+                                                                let has_own = read_profile()
+                                                                    .is_some_and(|p| {
+                                                                        p.has_shortcut()
+                                                                    });
+                                                                let bound = s.prefs.with(|p| {
+                                                                    p.profiles
+                                                                        .iter()
+                                                                        .filter(|v| {
+                                                                            v.has_shortcut()
+                                                                        })
+                                                                        .count()
+                                                                });
+                                                                !has_own
+                                                                    && bound
+                                                                        >= MAX_DICTATION_SHORTCUT_PROFILES
+                                                            },
+                                                            move |next_key| {
+                                                                let check = s.prefs.with_untracked(
+                                                                    |p| {
+                                                                        crate::shortcuts::validate_profile_key(
+                                                                            p,
+                                                                            &pid.get(),
+                                                                            &next_key,
+                                                                        )
+                                                                    },
+                                                                );
+                                                                match check {
+                                                                    Ok(()) => {
+                                                                        s.message
+                                                                            .set(String::new());
+                                                                        update_profile(
+                                                                            s,
+                                                                            &pid.get(),
+                                                                            |prof| {
+                                                                                prof.shortcut_key =
+                                                                                    next_key.clone();
+                                                                                if !next_key.is_empty()
+                                                                                {
+                                                                                    prof.enabled =
+                                                                                        true;
+                                                                                } else if !prof
+                                                                                    .has_matchers()
+                                                                                {
+                                                                                    prof.enabled =
+                                                                                        false;
+                                                                                }
+                                                                            },
+                                                                        );
+                                                                    }
+                                                                    Err(e) => s.message.set(e),
+                                                                }
+                                                            },
+                                                        )),
+                                                )
+                                                .tooltip(line(
+                                                    "绑定后按该快捷键会直接触发本方案，优先级高于前台软件匹配。可与软件匹配同时启用。",
+                                                    12.,
+                                                    t.fg,
+                                                )),
+                                            )
+                                            .child(when(
+                                                move || {
+                                                    let has_own = read_profile()
+                                                        .is_some_and(|p| p.has_shortcut());
+                                                    let bound = s.prefs.with(|p| {
+                                                        p.profiles
+                                                            .iter()
+                                                            .filter(|v| v.has_shortcut())
+                                                            .count()
+                                                    });
+                                                    !has_own
+                                                        && bound >= MAX_DICTATION_SHORTCUT_PROFILES
+                                                },
+                                                move || {
+                                                    line(
+                                                        format!(
+                                                            "最多支持 {MAX_DICTATION_SHORTCUT_PROFILES} 条方案同时绑定专属快捷键。"
+                                                        ),
+                                                        11.5,
+                                                        0xd97706,
+                                                    )
+                                                },
+                                            )),
+                                    )
+                            },
+                        ))
+                        // 2. 模型与隐私
+                        .child(section_toggle(
+                            "模型与隐私",
+                            move || {
+                                let n = read_profile().map_or(0, |p| model_override_count(&p));
+                                if n > 0 {
+                                    format!("已覆写 {n} 项")
+                                } else {
+                                    "全部跟随全局".into()
+                                }
+                            },
+                            move || read_profile().is_some_and(|p| model_override_count(&p) > 0),
+                            move || sec_open(1),
+                            move || toggle_sec(1),
+                            move || {
+                                view()
+                                    .gap(px(4.))
+                                    .pt(px(4.))
+                                    .child(row(
+                                        "语音识别模型",
+                                        popup_select(
+                                            "选择方案语音识别模型",
+                                            220.,
+                                            move || {
+                                                let cur =
+                                                    read_profile().and_then(|p| p.asr_model);
+                                                s.prefs.with(|p| asr_label(p, cur.as_deref()))
+                                            },
+                                            move || {
+                                                let mut opts = vec![(
+                                                    String::new(),
+                                                    "跟随全局识别模型".into(),
+                                                )];
+                                                let exec = s.prefs.with(|p| p.execution);
+                                                if exec != ExecutionMode::Cloud {
+                                                    for m in SpeechModel::ALL {
+                                                        opts.push((
+                                                            m.key().into(),
+                                                            m.title(Recognition::Dictation).into(),
+                                                        ));
+                                                    }
+                                                }
+                                                if exec != ExecutionMode::Local {
+                                                    s.prefs.with(|p| {
+                                                        for m in engine::cloud::models().filter(|m| {
+                                                            p.offers_asr(m, Recognition::Dictation)
+                                                        }) {
+                                                            opts.push((
+                                                                m.id.clone(),
+                                                                m.label.clone(),
+                                                            ));
+                                                        }
+                                                        for ext in p
+                                                            .plugin_choices(Some(
+                                                                Recognition::Dictation,
+                                                            ))
+                                                        {
+                                                            opts.push((ext.id, ext.label));
+                                                        }
+                                                    });
+                                                }
+                                                opts
+                                            },
+                                            move || {
+                                                read_profile()
+                                                    .and_then(|p| p.asr_model)
+                                                    .unwrap_or_default()
+                                            },
+                                            move |val| {
+                                                update_profile(s, &pid.get(), |prof| {
+                                                    prof.asr_model = (!val.is_empty()).then_some(val);
+                                                });
+                                            },
+                                        ),
+                                    ))
+                                    .child(row(
+                                        "智能润色模型",
+                                        popup_select(
+                                            "选择方案智能润色模型",
+                                            220.,
+                                            move || {
+                                                let cur =
+                                                    read_profile().and_then(|p| p.llm_route);
+                                                s.prefs.with(|p| llm_label(p, cur.as_deref()))
+                                            },
+                                            move || {
+                                                let mut opts = vec![(
+                                                    String::new(),
+                                                    "跟随全局智能模型".into(),
+                                                )];
+                                                let exec = s.prefs.with(|p| p.execution);
+                                                if exec != ExecutionMode::Cloud {
+                                                    for tier in Polish::ALL {
+                                                        opts.push((
+                                                            tier.key().into(),
+                                                            tier.label().into(),
+                                                        ));
+                                                    }
+                                                }
+                                                if exec != ExecutionMode::Local {
+                                                    s.prefs.with(|p| {
+                                                        for svc in &p.services {
+                                                            opts.push((
+                                                                svc.id.clone(),
+                                                                svc.title(),
+                                                            ));
+                                                        }
+                                                    });
+                                                }
+                                                opts
+                                            },
+                                            move || {
+                                                read_profile()
+                                                    .and_then(|p| p.llm_route)
+                                                    .unwrap_or_default()
+                                            },
+                                            move |val| {
+                                                update_profile(s, &pid.get(), |prof| {
+                                                    prof.llm_route = (!val.is_empty()).then_some(val);
+                                                });
+                                            },
+                                        ),
+                                    ))
+                                    .child(
+                                        row(
+                                            "软件屏幕上下文",
+                                            tri_tabs(
+                                                move || {
+                                                    read_profile().and_then(|p| p.screen_context)
+                                                },
+                                                move |v| {
+                                                    update_profile(s, &pid.get(), |prof| {
+                                                        prof.screen_context = v;
+                                                    });
+                                                },
+                                            ),
+                                        )
+                                        .tooltip(line(
+                                            "私密场景建议设为关闭；本地润色时可按方案开启读屏，在线润色仍遵守全局在线读屏授权与敏感密码框保护。",
+                                            12.,
+                                            t.fg,
+                                        )),
+                                    )
+                                    .child(when(
+                                        move || {
+                                            read_profile()
+                                                .is_none_or(|p| p.screen_context != Some(false))
+                                        },
+                                        move || {
+                                            row(
+                                                "屏幕内容脱敏",
+                                                tri_tabs(
+                                                    move || {
+                                                        read_profile().and_then(|p| p.redaction)
+                                                    },
+                                                    move |v| {
+                                                        update_profile(s, &pid.get(), |prof| {
+                                                            prof.redaction = v;
+                                                        });
+                                                    },
+                                                ),
+                                            )
+                                        },
+                                    ))
+                                    .child(
+                                        view()
+                                            .gap(px(6.))
+                                            .py(px(6.))
+                                            .child(
+                                                line("补充背景与术语说明", 13., t.fg).tooltip(
+                                                    line(
+                                                        format!(
+                                                            "可选短文本（最多 {MAX_PROFILE_CONTEXT_NOTE_CHARS} 字），自动拼入本次上下文供模型参考。"
+                                                        ),
+                                                        12.,
+                                                        t.fg,
+                                                    ),
+                                                ),
+                                            )
+                                            .child(
+                                                editor(
+                                                    "补充背景与术语说明",
+                                                    "例如：当前为正式邮件沟通，保留项目专有名词缩写…",
+                                                    58.,
+                                                    move || note_draft.get(),
+                                                    move |v| note_draft.set(v.into()),
+                                                )
+                                                .on_blur(move || {
+                                                    let clamped: String = note_draft
+                                                        .get_untracked()
+                                                        .trim()
+                                                        .chars()
+                                                        .take(MAX_PROFILE_CONTEXT_NOTE_CHARS)
+                                                        .collect();
+                                                    note_draft.set(clamped.clone());
+                                                    update_profile(s, &pid.get(), |prof| {
+                                                        prof.context_note = (!clamped.is_empty())
+                                                            .then_some(clamped);
+                                                    });
+                                                }),
+                                            ),
+                                    )
+                            },
+                        ))
+                        // 3. 整理与输出
+                        .child(section_toggle(
+                            "整理与输出",
+                            move || {
+                                let n = read_profile().map_or(0, |p| output_override_count(&p));
+                                if n > 0 {
+                                    format!("已覆写 {n} 项")
+                                } else {
+                                    "全部跟随全局".into()
+                                }
+                            },
+                            move || read_profile().is_some_and(|p| output_override_count(&p) > 0),
+                            move || sec_open(2),
+                            move || toggle_sec(2),
+                            move || {
+                                view()
+                                    .gap(px(4.))
+                                    .pt(px(4.))
+                                    .child(row(
+                                        "处理模式",
+                                        popup_select(
+                                            "选择方案处理模式",
+                                            220.,
+                                            move || {
+                                                read_profile()
+                                                    .map_or(ProfileProcessingMode::Inherit, |p| {
+                                                        p.processing_mode
+                                                    })
+                                                    .label()
+                                                    .to_owned()
+                                            },
+                                            move || {
+                                                ProfileProcessingMode::ALL
+                                                    .into_iter()
+                                                    .map(|m| {
+                                                        (
+                                                            format!("{m:?}"),
+                                                            m.label().to_owned(),
+                                                        )
+                                                    })
+                                                    .collect()
+                                            },
+                                            move || {
+                                                format!(
+                                                    "{:?}",
+                                                    read_profile().map_or(
+                                                        ProfileProcessingMode::Inherit,
+                                                        |p| p.processing_mode
+                                                    )
+                                                )
+                                            },
+                                            move |val| {
+                                                let mode = ProfileProcessingMode::ALL
+                                                    .into_iter()
+                                                    .find(|m| format!("{m:?}") == val)
+                                                    .unwrap_or(ProfileProcessingMode::Inherit);
+                                                update_profile(s, &pid.get(), |prof| {
+                                                    prof.processing_mode = mode;
+                                                });
+                                            },
+                                        ),
+                                    ))
+                                    .child(when(
+                                        move || {
+                                            read_profile()
+                                                .is_none_or(|p| !p.processing_mode.skips_smart())
+                                        },
+                                        move || {
+                                            view()
+                                                .child(row(
+                                                    "整理程度",
+                                                    segments(
+                                                        &["跟随", "轻", "中", "高"],
+                                                        move || {
+                                                            match read_profile()
+                                                                .and_then(|p| p.polish_level)
+                                                            {
+                                                                None => 0,
+                                                                Some(1) => 1,
+                                                                Some(0) => 2,
+                                                                Some(_) => 3,
+                                                            }
+                                                        },
+                                                        move |i| {
+                                                            update_profile(
+                                                                s,
+                                                                &pid.get(),
+                                                                |prof| {
+                                                                    prof.polish_level = match i {
+                                                                        1 => Some(1),
+                                                                        2 => Some(0),
+                                                                        3 => Some(2),
+                                                                        _ => None,
+                                                                    };
+                                                                },
+                                                            );
+                                                        },
+                                                    )
+                                                    .w(px(208.)),
+                                                ))
+                                                .child(
+                                                    view()
+                                                        .child(row(
+                                                            "提示词模板",
+                                                            popup_select(
+                                                                "选择提示词模板",
+                                                                220.,
+                                                                move || {
+                                                                    let tid = read_profile()
+                                                                        .and_then(|p| {
+                                                                            p.smart_template_id
+                                                                        });
+                                                                    match tid {
+                                                                        None => {
+                                                                            "跟随全局模板".into()
+                                                                        }
+                                                                        Some(id) => s.prefs.with(
+                                                                            |p| {
+                                                                                p.polish_templates
+                                                                                    .items
+                                                                                    .iter()
+                                                                                    .find(|t| {
+                                                                                        t.id == id
+                                                                                    })
+                                                                                    .map_or_else(
+                                                                                        || id.clone(),
+                                                                                        |t| {
+                                                                                            t.label()
+                                                                                                .to_owned()
+                                                                                        },
+                                                                                    )
+                                                                            },
+                                                                        ),
+                                                                    }
+                                                                },
+                                                                move || {
+                                                                    let mut opts = vec![(
+                                                                        String::new(),
+                                                                        "跟随全局模板".into(),
+                                                                    )];
+                                                                    s.prefs.with(|p| {
+                                                                        for tpl in
+                                                                            &p.polish_templates.items
+                                                                        {
+                                                                            opts.push((
+                                                                                tpl.id.clone(),
+                                                                                tpl.label()
+                                                                                    .to_owned(),
+                                                                            ));
+                                                                        }
+                                                                    });
+                                                                    opts
+                                                                },
+                                                                move || {
+                                                                    read_profile()
+                                                                        .and_then(|p| {
+                                                                            p.smart_template_id
+                                                                        })
+                                                                        .unwrap_or_default()
+                                                                },
+                                                                move |val| {
+                                                                    update_profile(
+                                                                        s,
+                                                                        &pid.get(),
+                                                                        |prof| {
+                                                                            prof.smart_template_id =
+                                                                                (!val.is_empty())
+                                                                                    .then_some(val);
+                                                                        },
+                                                                    );
+                                                                },
+                                                            ),
+                                                        ))
+                                                        .child(when(
+                                                            move || {
+                                                                let Some(prof) = read_profile()
+                                                                else {
+                                                                    return false;
+                                                                };
+                                                                let uses_local = match prof
+                                                                    .llm_route
+                                                                    .as_deref()
+                                                                {
+                                                                    Some(r) => {
+                                                                        Polish::from_key(r).is_some()
+                                                                    }
+                                                                    None => s.prefs.with(|p| {
+                                                                        p.dictation_route().is_none()
+                                                                    }),
+                                                                };
+                                                                if !uses_local {
+                                                                    return false;
+                                                                }
+                                                                s.prefs.with(|p| {
+                                                                    let tpl = prof
+                                                                        .smart_template_id
+                                                                        .as_deref()
+                                                                        .and_then(|id| {
+                                                                            p.polish_templates
+                                                                                .items
+                                                                                .iter()
+                                                                                .find(|t| t.id == id)
+                                                                        })
+                                                                        .unwrap_or_else(|| {
+                                                                            p.polish_templates
+                                                                                .current()
+                                                                        });
+                                                                    !crate::polish::local(tpl)
+                                                                })
+                                                            },
+                                                            move || {
+                                                                line(
+                                                                    "本地 SayIt-Polish 模型仅支持内置润色模板；使用该模板请在「模型与隐私」中切为云端大模型。",
+                                                                    11.5,
+                                                                    RED,
+                                                                )
+                                                            },
+                                                        )),
+                                                )
+                                                .child(row(
+                                                    "智能处理时机",
+                                                    popup_select(
+                                                        "选择智能处理时机",
+                                                        220.,
+                                                        move || {
+                                                            match read_profile()
+                                                                .and_then(|p| p.polish_min_chars)
+                                                            {
+                                                                None => {
+                                                                    let g = s.prefs.with(|p| {
+                                                                        p.polish_min_chars
+                                                                    });
+                                                                    if g == 0 {
+                                                                        "跟随全局（每次语音输入）"
+                                                                            .into()
+                                                                    } else {
+                                                                        format!(
+                                                                            "跟随全局（达到 {g} 字符）"
+                                                                        )
+                                                                    }
+                                                                }
+                                                                Some(0) => "每次语音输入".into(),
+                                                                Some(_) => "达到指定长度".into(),
+                                                            }
+                                                        },
+                                                        move || {
+                                                            let g = s
+                                                                .prefs
+                                                                .with(|p| p.polish_min_chars);
+                                                            let inherit = if g == 0 {
+                                                                "跟随全局（每次语音输入）".into()
+                                                            } else {
+                                                                format!(
+                                                                    "跟随全局（达到 {g} 字符）"
+                                                                )
+                                                            };
+                                                            vec![
+                                                                ("inherit".into(), inherit),
+                                                                (
+                                                                    "always".into(),
+                                                                    "每次语音输入".into(),
+                                                                ),
+                                                                (
+                                                                    "minimum".into(),
+                                                                    "达到指定长度".into(),
+                                                                ),
+                                                            ]
+                                                        },
+                                                        move || {
+                                                            match read_profile()
+                                                                .and_then(|p| p.polish_min_chars)
+                                                            {
+                                                                None => "inherit".into(),
+                                                                Some(0) => "always".into(),
+                                                                Some(_) => "minimum".into(),
+                                                            }
+                                                        },
+                                                        move |mode| {
+                                                            let fallback = s
+                                                                .prefs
+                                                                .with_untracked(|p| {
+                                                                    p.polish_min_chars
+                                                                });
+                                                            update_profile(
+                                                                s,
+                                                                &pid.get(),
+                                                                |prof| {
+                                                                    prof.polish_min_chars =
+                                                                        match mode.as_str() {
+                                                                            "always" => Some(0),
+                                                                            "minimum" => Some(
+                                                                                prof.polish_min_chars
+                                                                                    .filter(|&n| n > 0)
+                                                                                    .or_else(|| {
+                                                                                        (fallback > 0)
+                                                                                            .then_some(fallback)
+                                                                                    })
+                                                                                    .unwrap_or(
+                                                                                        Preferences::DEFAULT_POLISH_MIN,
+                                                                                    ),
+                                                                            ),
+                                                                            _ => None,
+                                                                        };
+                                                                },
+                                                            );
+                                                        },
+                                                    ),
+                                                ))
+                                                .child(when(
+                                                    move || {
+                                                        read_profile()
+                                                            .and_then(|p| p.polish_min_chars)
+                                                            .is_some_and(|n| n > 0)
+                                                    },
+                                                    move || {
+                                                        row(
+                                                            "最少文本长度",
+                                                            number_input(
+                                                                "方案最少文本长度",
+                                                                (
+                                                                    1,
+                                                                    Preferences::MAX_POLISH_MIN,
+                                                                    10,
+                                                                ),
+                                                                move || {
+                                                                    read_profile()
+                                                                        .and_then(|p| {
+                                                                            p.polish_min_chars
+                                                                        })
+                                                                        .filter(|&n| n > 0)
+                                                                        .unwrap_or(
+                                                                            Preferences::DEFAULT_POLISH_MIN,
+                                                                        )
+                                                                },
+                                                                move |n| {
+                                                                    update_profile(
+                                                                        s,
+                                                                        &pid.get(),
+                                                                        |prof| {
+                                                                            prof.polish_min_chars =
+                                                                                Some(n);
+                                                                        },
+                                                                    );
+                                                                },
+                                                            ),
+                                                        )
+                                                    },
+                                                ))
+                                                .child(row(
+                                                    "自动识别意图",
+                                                    tri_tabs(
+                                                        move || {
+                                                            read_profile()
+                                                                .and_then(|p| p.auto_intent)
+                                                        },
+                                                        move |v| {
+                                                            update_profile(
+                                                                s,
+                                                                &pid.get(),
+                                                                |prof| prof.auto_intent = v,
+                                                            );
+                                                        },
+                                                    ),
+                                                ))
+                                        },
+                                    ))
+                                    .when(cfg!(windows), |v| {
+                                        v.child(row(
+                                            "文字输入方式",
+                                            segments(
+                                                &["跟随全局", "粘贴", "逐字"],
+                                                move || {
+                                                    match read_profile()
+                                                        .and_then(|p| p.inject_paste)
+                                                    {
+                                                        None => 0,
+                                                        Some(true) => 1,
+                                                        Some(false) => 2,
+                                                    }
+                                                },
+                                                move |i| {
+                                                    update_profile(s, &pid.get(), |prof| {
+                                                        prof.inject_paste = match i {
+                                                            1 => Some(true),
+                                                            2 => Some(false),
+                                                            _ => None,
+                                                        };
+                                                    });
+                                                },
+                                            )
+                                            .w(px(208.)),
+                                        ))
+                                    })
+                            },
+                        )),
+                    -4.,
+                    true,
+                    160.,
+                )
+            },
+        ))
+}
+
+pub fn delete_dialog(s: Studio) -> View {
+    let t = theme();
+    let close = move || {
+        s.pending_delete_profile.set(None);
+        s.modal.set(None);
+    };
+    let (id, name) = s
+        .pending_delete_profile
+        .get_untracked()
+        .unwrap_or_else(|| (String::new(), "未命名方案".into()));
+    let id_del = stored(id);
+    view()
+        .gap(px(16.))
+        .child(
+            text(format!("确定删除听写方案“{name}”吗？此操作不可撤销。"))
+                .font_family(FONT)
+                .text_size(px(14.))
+                .line_height(nsh_core::LineHeight::Multiple(1.6))
+                .text_color(rgb(t.muted)),
+        )
+        .child(
+            view()
+                .flex_row()
+                .justify_end()
+                .gap(px(8.))
+                .child(secondary("取消", close))
+                .child(
+                    action("确认删除", move || {
+                        let target = id_del.get();
+                        s.prefs.update(|p| p.profiles.retain(|v| v.id != target));
+                        close();
+                    })
+                    .h(px(30.))
+                    .px(px(14.))
+                    .rounded(px(6.))
+                    .bg(rgb(RED))
+                    .child(line("删除", 13., 0xffffff)),
+                ),
+        )
+}

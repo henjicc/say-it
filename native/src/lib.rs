@@ -76,6 +76,8 @@ mod plugins;
 mod polish;
 #[cfg(any(windows, target_os = "macos"))]
 mod polish_panel;
+#[cfg(any(windows, target_os = "macos"))]
+mod profile_panel;
 #[cfg(windows)]
 #[path = "../../src-tauri/src/active_app_context/process_name.rs"]
 mod process;

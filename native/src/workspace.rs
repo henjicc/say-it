@@ -376,6 +376,9 @@ fn workspace_body(s: Studio, page: Page, mode: Layout, split: Signal<f32>) -> Vi
                                 .when(page == Dictation && selected == 4, |v| {
                                     v.child(switch("启用快捷短语",move||s.prefs.with(|p|p.snippets_enabled),move||s.prefs.update(|p|p.snippets_enabled=!p.snippets_enabled)))
                                 })
+                                .when(page == Dictation && selected == 5, |v| {
+                                    v.child(crate::profile_panel::header_actions(s))
+                                })
                                 .when(page == Dictation && selected == 1, |v| {
                                     v.child(panels::polish_switch(s))
                                 })
@@ -1824,6 +1827,7 @@ pub fn dialog(s: Studio) -> AnyElement {
             s.renaming_speaker.set(None);
             s.pending_remove_provider.set(None);
             s.llm_picker_provider.set(None);
+            s.pending_delete_profile.set(None);
             let parent = page == Settings && tab == 2 && s.layout.get_untracked() != Layout::Pro;
             s.modal.set(parent.then_some((Settings, 3)));
         };
@@ -1856,6 +1860,7 @@ pub fn dialog(s: Studio) -> AnyElement {
         let content_diag_modal = (page, tab) == crate::settings_ext::CONTENT_DIAG_DIALOG;
         let clear_logs_modal = (page, tab) == crate::settings_ext::CLEAR_LOGS_DIALOG;
         let reset_data_modal = (page, tab) == crate::settings_ext::RESET_DATA_DIALOG;
+        let delete_profile_modal = (page, tab) == crate::profile_panel::DELETE_DIALOG;
         let title = match (page, tab) {
             (Settings, 1) => "环境状态",
             (Settings, 2) => "选择提示音",
@@ -1864,6 +1869,7 @@ pub fn dialog(s: Studio) -> AnyElement {
             crate::settings_ext::CONTENT_DIAG_DIALOG => "开启临时正文日志",
             crate::settings_ext::CLEAR_LOGS_DIALOG => "确认清空诊断日志",
             crate::settings_ext::RESET_DATA_DIALOG => "确认重置全部数据",
+            crate::profile_panel::DELETE_DIALOG => "确认删除听写方案",
             (Captions, 6) => "请在 OBS 中调整字幕位置",
             (Captions, 4) => "实时字幕词语过滤",
             (Captions, _) => "文稿对齐",
@@ -1967,7 +1973,7 @@ pub fn dialog(s: Studio) -> AnyElement {
                     .w_full()
                     .when(scenes, |v|v.w(relative(0.8)))
                     .when(templates,|v|v.w(relative(0.86)))
-                    .max_w(px(if matches!((page,tab),(Lexicon,1)|(Lexicon,3)|(Captions,4)){672.}else if persona{540.}else if page==Assistant && tab>=7{if tab==9{480.}else{460.}}else if intent{512.}else if notice || vision_notice{472.}else if acp_bypass{448.}else if rename_speaker{384.}else if templates{980.}else if scenes{820.}else if remove_plugin || confirm_plugin_action || remove_provider_modal || content_diag_modal || clear_logs_modal || reset_data_modal{430.}else if update_modal{520.}else if guide{660.}else if position{448.}else if script {
+                    .max_w(px(if matches!((page,tab),(Lexicon,1)|(Lexicon,3)|(Captions,4)){672.}else if persona{540.}else if page==Assistant && tab>=7{if tab==9{480.}else{460.}}else if intent{512.}else if notice || vision_notice{472.}else if acp_bypass{448.}else if rename_speaker{384.}else if templates{980.}else if scenes{820.}else if remove_plugin || confirm_plugin_action || remove_provider_modal || content_diag_modal || clear_logs_modal || reset_data_modal || delete_profile_modal{430.}else if update_modal{520.}else if guide{660.}else if position{448.}else if script {
                         600.
                     } else if about {
                         340.
@@ -2000,6 +2006,8 @@ pub fn dialog(s: Studio) -> AnyElement {
                                 1 if !s.prefs.with(|p| p.polish) => 382.,
                                 _ => 446.,
                             }
+                        } else if delete_profile_modal {
+                            195.
                         } else if page == Models {
                             if remove_plugin || confirm_plugin_action || remove_provider_modal { 210. } else if llm_picker_modal { 580. } else if custom_provider_modal { 600. } else if tab==3 { 400. } else if tab == 1 { 246. } else if tab>=crate::provider::FIRST {600.} else if tab == 0 { 476. } else { 458. }
                         } else {
@@ -2092,6 +2100,8 @@ pub fn dialog(s: Studio) -> AnyElement {
                                         crate::settings_ext::clear_logs_dialog(s)
                                     } else if reset_data_modal {
                                         crate::settings_ext::reset_data_dialog(s)
+                                    } else if delete_profile_modal {
+                                        crate::profile_panel::delete_dialog(s)
                                     } else if page == Settings {
                                         about::environment(s)
                                     } else if guide {

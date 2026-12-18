@@ -1,18 +1,180 @@
 use crate::{
-    application::{ExecutionMode, Layout, Page, Polish, Recognition, SpeechModel},
+    application::{CustomProvider, ExecutionMode, Layout, Page, Polish, Recognition, SpeechModel},
     demo,
-    engine::{Model, Task},
+    engine::{self, Model, Task},
     model_list,
     packs::Pack,
     picker::{Picker, dropdown},
+    provider,
+    services,
+    settings_ext::{self, DataRootStatus},
     shortcuts,
     state::Studio,
     widgets::*,
 };
 use nsh_core::prelude::*;
+use std::path::PathBuf;
 
 const STEPS: [&str; 7] = ["欢迎", "准备", "模式", "方案", "偏好", "快捷键", "智能助手"];
 pub const DIALOG: (Page, usize) = (Page::Settings, 4);
+
+const FOLDER_ICON: &str = "M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GuideMode {
+    Local,
+    Cloud,
+    Hybrid,
+}
+
+#[derive(Clone, Copy)]
+struct CloudBundleSpec {
+    provider_id: &'static str,
+    brand_id: &'static str,
+    name: &'static str,
+    tag: &'static str,
+    accent: bool,
+    desc: &'static str,
+    asr_model: &'static str,
+    key1_owner: &'static str,
+    key1_field: &'static str,
+    key1_label: &'static str,
+    key1_placeholder: &'static str,
+    key2: Option<(&'static str, &'static str, &'static str, &'static str)>,
+}
+
+const CLOUD_BUNDLES: [CloudBundleSpec; 4] = [
+    CloudBundleSpec {
+        provider_id: "bailian",
+        brand_id: "bailian",
+        name: "阿里云百炼",
+        tag: "推荐",
+        accent: true,
+        desc: "实时识别 + Qwen 润色一站式接入",
+        asr_model: "qwen-audio-3.1-asr-flash-streaming",
+        key1_owner: "bailian",
+        key1_field: "apiKey",
+        key1_label: "百炼 API Key",
+        key1_placeholder: "sk-...",
+        key2: None,
+    },
+    CloudBundleSpec {
+        provider_id: "volcengine",
+        brand_id: "volcengine",
+        name: "火山引擎",
+        tag: "低延迟",
+        accent: false,
+        desc: "豆包流式识别 + 方舟大模型",
+        asr_model: "seed-asr-realtime-2.0",
+        key1_owner: "volcengine",
+        key1_field: "apiKey",
+        key1_label: "语音识别 API Key",
+        key1_placeholder: "填写火山语音 API Key",
+        key2: Some((
+            "volcengine:arkApiKey",
+            "arkApiKey",
+            "方舟大模型 API Key",
+            "填写方舟 Ark API Key",
+        )),
+    },
+    CloudBundleSpec {
+        provider_id: "llm-deepseek",
+        brand_id: "llm-deepseek",
+        name: "DeepSeek",
+        tag: "高性价比",
+        accent: false,
+        desc: "DeepSeek-ASR 听写 + 高性价比中文润色",
+        asr_model: "deepseek-asr",
+        key1_owner: "llm-deepseek",
+        key1_field: "apiKey",
+        key1_label: "DeepSeek API Key",
+        key1_placeholder: "sk-...",
+        key2: None,
+    },
+    CloudBundleSpec {
+        provider_id: "llm-groq",
+        brand_id: "llm-groq",
+        name: "Groq",
+        tag: "海外极速",
+        accent: false,
+        desc: "Whisper 大模型极速听写与翻译",
+        asr_model: "whisper-large-v3-turbo",
+        key1_owner: "llm-groq",
+        key1_field: "apiKey",
+        key1_label: "Groq API Key",
+        key1_placeholder: "gsk_...",
+        key2: None,
+    },
+];
+
+#[derive(Clone, Copy)]
+struct AssistantAgentSpec {
+    id: &'static str,
+    brand_id: &'static str,
+    name: &'static str,
+    missing_hint: &'static str,
+}
+
+const ASSISTANT_AGENTS: [AssistantAgentSpec; 3] = [
+    AssistantAgentSpec {
+        id: "antigravity",
+        brand_id: "acp:antigravity",
+        name: "Antigravity",
+        missing_hint: "未检测到 Antigravity，安装并登录后点重新检测即可",
+    },
+    AssistantAgentSpec {
+        id: "codex",
+        brand_id: "acp:codex",
+        name: "Codex",
+        missing_hint: "未检测到 Codex CLI，安装并登录后点重新检测即可",
+    },
+    AssistantAgentSpec {
+        id: "claude",
+        brand_id: "acp:claude",
+        name: "Claude Code",
+        missing_hint: "未检测到 Claude Code，安装并登录后点重新检测即可",
+    },
+];
+
+#[derive(Clone, Copy)]
+struct AssistantCloudSpec {
+    provider_id: &'static str,
+    brand_id: &'static str,
+    name: &'static str,
+    key_label: &'static str,
+    placeholder: &'static str,
+}
+
+const ASSISTANT_CLOUDS: [AssistantCloudSpec; 4] = [
+    AssistantCloudSpec {
+        provider_id: "bailian",
+        brand_id: "bailian",
+        name: "阿里云百炼",
+        key_label: "百炼 API Key",
+        placeholder: "sk-...",
+    },
+    AssistantCloudSpec {
+        provider_id: "llm-deepseek",
+        brand_id: "llm-deepseek",
+        name: "DeepSeek",
+        key_label: "DeepSeek API Key",
+        placeholder: "sk-...",
+    },
+    AssistantCloudSpec {
+        provider_id: "llm-bigmodel",
+        brand_id: "llm-bigmodel",
+        name: "智谱 AI",
+        key_label: "智谱 API Key",
+        placeholder: "填写智谱 API Key",
+    },
+    AssistantCloudSpec {
+        provider_id: "llm-gemini",
+        brand_id: "llm-gemini",
+        name: "Gemini",
+        key_label: "Gemini API Key",
+        placeholder: "AIza...",
+    },
+];
 
 #[derive(Clone, Copy)]
 struct Guide {
@@ -20,12 +182,28 @@ struct Guide {
     nested: Studio,
     assistant: Studio,
     step: Signal<usize>,
+    mode: Signal<GuideMode>,
     full: Signal<bool>,
-    speech: Signal<SpeechModel>,
     polish: Signal<Polish>,
-    hybrid: Signal<bool>,
+    asr_tier_17b: Signal<bool>,
+    cloud_idx: Signal<usize>,
+    cloud_key1: Signal<String>,
+    cloud_key2: Signal<String>,
+    hybrid_online_asr: Signal<bool>,
+    hybrid_idx: Signal<usize>,
+    hybrid_key: Signal<String>,
+    data_root: Signal<DataRootStatus>,
+    data_dir_open: Signal<bool>,
+    data_dir_busy: Signal<bool>,
+    assistant_source: Signal<usize>, // 0 = Agent, 1 = Cloud
+    agent_idx: Signal<usize>,
+    acp_presets: Signal<Vec<engine::cloud::wire::AcpPresetInfo>>,
+    acp_busy: Signal<bool>,
+    assistant_cloud_idx: Signal<usize>,
+    assistant_cloud_key: Signal<String>,
     context: Signal<String>,
     level: Signal<Option<usize>>,
+    step_error: Signal<String>,
 }
 
 fn title(heading: &str, detail: &str) -> View {
@@ -33,10 +211,11 @@ fn title(heading: &str, detail: &str) -> View {
     view()
         .items_center()
         .gap(px(6.))
-        .mb(px(24.))
+        .mb(px(22.))
         .child(line(heading, 22., t.fg).font_weight(FontWeight::SEMIBOLD))
-        .child(line(detail, 13., t.muted))
+        .child(line(detail, 13.5, t.muted))
 }
+
 fn card() -> View {
     let t = theme();
     view()
@@ -46,19 +225,32 @@ fn card() -> View {
         .rounded(px(9.))
         .p(px(16.))
 }
+
 fn columns(s: Studio) -> View {
     view()
-        .gap(px(16.))
+        .gap(px(14.))
         .when(s.width.get_untracked() >= 755., |v| v.flex_row())
 }
+
 fn cell(s: Studio) -> View {
     view().when(s.width.get_untracked() >= 755., |v| {
         v.flex_1().min_w(px(0.))
     })
 }
+
+fn badge(text_val: &'static str, bg: u32, fg: u32) -> View {
+    view()
+        .rounded(px(4.))
+        .bg(rgb(bg))
+        .px(px(6.))
+        .py(px(1.5))
+        .child(line(text_val, 11., fg).font_weight(FontWeight::MEDIUM))
+}
+
 fn choice(
     s: Studio,
     name: &'static str,
+    pill: Option<(&'static str, bool)>,
     selected: impl Fn() -> bool + 'static,
     click: impl Fn() + 'static,
 ) -> View {
@@ -95,7 +287,21 @@ fn choice(
                 .flex_row()
                 .items_center()
                 .justify_between()
-                .child(line(name, 15., t.fg).font_weight(FontWeight::SEMIBOLD))
+                .gap(px(8.))
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(line(name, 15., t.fg).font_weight(FontWeight::SEMIBOLD))
+                        .when_some(pill, |v, (lbl, accent)| {
+                            v.child(badge(
+                                lbl,
+                                if accent { t.soft } else { t.line },
+                                if accent { t.accent } else { t.muted },
+                            ))
+                        }),
+                )
                 .child(
                     view()
                         .w(px(15.))
@@ -117,27 +323,36 @@ fn choice(
 fn welcome(s: Studio) -> View {
     let t = theme();
     view()
-        .gap(px(36.))
+        .gap(px(30.))
+        .child(
+            view()
+                .flex_row()
+                .justify_end()
+                .child(view().w(px(152.)).child(dropdown(s, Picker::UiLocale))),
+        )
         .child(
             view()
                 .items_center()
                 .gap(px(10.))
                 .child(app_mark().w(px(48.)).h(px(48.)).rounded(px(12.)).mb(px(4.)))
                 .child(line("你好，欢迎使用说吧!", 26., t.fg).font_weight(FontWeight::SEMIBOLD))
-                .child(line("开口输入文字，随时记录和整理", 14., t.muted)),
+                .child(line("开口输入文字，指屏随手提问", 14., t.muted)),
         )
         .child(
             columns(s)
-                .gap(px(32.))
-                .pt(px(32.))
+                .gap(px(28.))
+                .pt(px(28.))
                 .px(px(8.))
                 .border_t_1()
                 .border_color(rgb(t.line))
                 .children(
                     [
                         ("独家本地润色", "内置 SayIt-Polish 免费离线，去口误、补标点"),
-                        ("实时字幕", "边说边出字，显示双语字幕，录音也能转成文字"),
-                        ("智能助手", "翻译、编辑、问答，可接入兼容 OpenAI 的云端模型"),
+                        ("看屏随手问", "浏览时指哪问哪，桌面气泡后台算好再看"),
+                        (
+                            "本机 Agent 与云端混搭",
+                            "直连 Codex、Antigravity、Claude Code 及主流云端模型",
+                        ),
                     ]
                     .into_iter()
                     .enumerate()
@@ -159,6 +374,67 @@ fn welcome(s: Studio) -> View {
                 ),
         )
 }
+
+fn hybrid_options(online_asr: bool) -> &'static [usize] {
+    if online_asr {
+        &[0, 1, 3] // 百炼 / 火山 / Groq
+    } else {
+        &[2, 0, 1, 3] // DeepSeek / 百炼 / 火山 / Groq
+    }
+}
+
+/// 根据混合方案方向返回当前所需的密钥信息 `(owner, field, label, placeholder, url_key)`。
+fn hybrid_key_spec(
+    spec: CloudBundleSpec,
+    online_asr: bool,
+) -> (&'static str, &'static str, &'static str, &'static str, &'static str) {
+    if !online_asr
+        && let Some((owner2, field2, lbl2, ph2)) = spec.key2
+    {
+        return (owner2, field2, lbl2, ph2, owner2);
+    }
+    (
+        spec.key1_owner,
+        spec.key1_field,
+        spec.key1_label,
+        spec.key1_placeholder,
+        spec.provider_id,
+    )
+}
+
+fn default_recommended_llm(provider_id: &str) -> Option<(String, String)> {
+    let adapter = services::provider_adapter(provider_id)?;
+    let list = provider::recommended_llm_models(adapter);
+    let rec = list
+        .iter()
+        .find(|m| m.shown_by_default != Some(false))
+        .or_else(|| list.first())?;
+    Some((rec.id.clone(), rec.label.clone()))
+}
+
+/// 通过共享模型目录与 `sync_provider_services()` 生成并定位官方大模型服务，确保 endpoint 与凭据账户严格一致且重启不丢失。
+fn ensure_provider_llm_service(
+    p: &mut crate::application::Preferences,
+    provider_id: &str,
+) -> Result<String, String> {
+    if let Some((model_id, _)) = default_recommended_llm(provider_id) {
+        let vis_key = crate::application::Preferences::llm_visibility_key(provider_id, &model_id);
+        p.asr_visibility.insert(vis_key, true);
+        p.sync_provider_services();
+        let expected_id = format!("provider:{provider_id}:{model_id}");
+        if p.services.iter().any(|svc| svc.id == expected_id) {
+            return Ok(expected_id);
+        }
+    } else {
+        p.sync_provider_services();
+    }
+    p.services
+        .iter()
+        .find(|svc| svc.provider_id.as_deref() == Some(provider_id))
+        .map(|svc| svc.id.clone())
+        .ok_or_else(|| "未能生成该服务商的可用大模型路由，请检查 API Key 是否已保存".to_owned())
+}
+
 impl Guide {
     fn prepare(self) -> View {
         let s = self.s;
@@ -167,51 +443,145 @@ impl Guide {
         view()
             .child(title(
                 "收音与目录准备",
-                "先确认麦克风正常收音，并检查模型文件的位置",
+                "先确认麦克风正常收音，并选择测试版模型权重与数据的存放位置",
             ))
             .child(
                 columns(s)
+                    .items_stretch()
                     .child(
-                        cell(s).child(card().child(dropdown(s, Picker::Microphone)).child(
-                            dynamic(move || {
-                                if listen.get() && self.step.get() == 1 {
-                                    view().child(crate::cues::meter(s)).child(button(
-                                        "停止收音测试",
-                                        false,
-                                        move || listen.set(false),
-                                    ))
-                                } else {
-                                    view().items_start().child(
-                                        secondary("测试收音", move || listen.set(true))
-                                            .disabled(move || s.busy.get().is_some()),
-                                    )
-                                }
-                            }),
-                        )),
+                        cell(s).child(
+                            card()
+                                .flex_1()
+                                .gap(px(12.))
+                                .justify_between()
+                                .child(
+                                    view()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(
+                                            line("麦克风", 14., t.fg)
+                                                .font_weight(FontWeight::SEMIBOLD),
+                                        )
+                                        .child(dynamic(move || {
+                                            if listen.get() && self.step.get() == 1 {
+                                                badge(
+                                                    "测音中",
+                                                    blend(t.bg, t.success, 14),
+                                                    t.success,
+                                                )
+                                            } else {
+                                                badge("等待收音", t.line, t.subtle)
+                                            }
+                                        })),
+                                )
+                                .child(dropdown(s, Picker::Microphone))
+                                .child(dynamic(move || {
+                                    if listen.get() && self.step.get() == 1 {
+                                        view().gap(px(6.)).child(crate::cues::meter(s)).child(
+                                            secondary("停止收音测试", move || listen.set(false)),
+                                        )
+                                    } else {
+                                        view()
+                                            .flex_row()
+                                            .items_center()
+                                            .justify_between()
+                                            .child(line("试着说句话确认设备正常", 12., t.subtle))
+                                            .child(
+                                                secondary("测试收音", move || listen.set(true))
+                                                    .disabled(move || s.busy.get().is_some()),
+                                            )
+                                    }
+                                })),
+                        ),
                     )
                     .child(
                         cell(s).child(
                             card()
-                                .gap(px(10.))
-                                .child(row(
-                                    "模型目录",
-                                    secondary("更改", move || {
-                                        self.nested.modal.set(Some((Page::Models, 1)))
-                                    }),
-                                ))
-                                .child(dynamic(move || {
-                                    line(
-                                        if s.preview {
-                                            "本地模型目录".into()
-                                        } else {
-                                            s.prefs.with(|p| {
-                                                crate::engine::model_root(p).display().to_string()
+                                .flex_1()
+                                .gap(px(12.))
+                                .justify_between()
+                                .child(
+                                    view()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(
+                                            line("数据存放位置", 14., t.fg)
+                                                .font_weight(FontWeight::SEMIBOLD),
+                                        )
+                                        .child(dynamic(move || {
+                                            let st = self.data_root.get();
+                                            if st.restart_required {
+                                                badge(
+                                                    "需重启生效",
+                                                    blend(t.bg, 0xd97706, 16),
+                                                    0xd97706,
+                                                )
+                                            } else if st.is_custom {
+                                                badge("自定义", t.soft, t.accent)
+                                            } else {
+                                                badge("默认目录", t.line, t.subtle)
+                                            }
+                                        })),
+                                )
+                                .child(
+                                    view()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(8.))
+                                        .child(
+                                            view()
+                                                .flex_1()
+                                                .min_w(px(0.))
+                                                .h(px(30.))
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(px(6.))
+                                                .rounded(px(6.))
+                                                .border_1()
+                                                .border_color(rgb(t.line))
+                                                .bg(rgb(t.bg))
+                                                .px(px(9.))
+                                                .child(glyph(FOLDER_ICON, t.subtle, 14.))
+                                                .child(dynamic(move || {
+                                                    let path = self.data_root.with(|st| {
+                                                        st.configured_root
+                                                            .to_string_lossy()
+                                                            .into_owned()
+                                                    });
+                                                    text(path)
+                                                        .font_family("Consolas, monospace")
+                                                        .text_size(px(11.5))
+                                                        .text_color(rgb(t.muted))
+                                                        .flex_1()
+                                                        .min_w(px(0.))
+                                                        .truncate()
+                                                })),
+                                        )
+                                        .child(
+                                            secondary("更改", move || {
+                                                self.data_dir_open.set(true);
                                             })
-                                        },
-                                        12.,
-                                        t.muted,
-                                    )
-                                    .truncate()
+                                            .disabled(move || {
+                                                self.data_root.with(|st| st.restart_required)
+                                            }),
+                                        ),
+                                )
+                                .child(dynamic(move || {
+                                    if self.data_root.with(|st| st.restart_required) {
+                                        line(
+                                            "目录已迁移，重启测试版后生效",
+                                            12.,
+                                            0xd97706,
+                                        )
+                                    } else {
+                                        line(
+                                            "存放测试版模型权重、日志与录音（与正式版隔离）",
+                                            12.,
+                                            t.subtle,
+                                        )
+                                    }
                                 })),
                         ),
                     ),
@@ -221,197 +591,1185 @@ impl Guide {
     fn mode(self) -> View {
         let s = self.s;
         let t = theme();
+        let local_recommended = s.available.with_untracked(|m| {
+            m.text_engine && m.polish.iter().any(|v| *v != Model::Missing)
+        });
+        let cards = [
+            (
+                GuideMode::Local,
+                "离线模式",
+                "独家本地模型，电脑直跑",
+                "LOCAL",
+                local_recommended,
+                ["独家本地润色，免费不限时长", "隐私留在本机，断网也能用"],
+                ["首次使用需下载模型文件", "AI 润色建议独显或 Apple 芯片"],
+            ),
+            (
+                GuideMode::Cloud,
+                "在线服务",
+                "接入第三方云端 API",
+                "CLOUD",
+                !local_recommended,
+                ["云端识别与大模型，语种更全", "不挑电脑配置，免下载模型"],
+                ["需填入第三方服务商 API Key", "API 费用由服务商收取，与本软件无关"],
+            ),
+            (
+                GuideMode::Hybrid,
+                "自由组合",
+                "本地与云端按需混搭",
+                "HYBRID",
+                false,
+                ["识别与润色分开选，自由搭配", "推荐在线识别配独家本地润色"],
+                ["首次使用需下载对应本地模型", "API 费用由服务商收取，与本软件无关"],
+            ),
+        ];
         view()
             .child(title("选择使用方式", "后续可在设置中进行更细致的调整"))
-            .child(
-                columns(s).children(
-                    [
-                        (
-                            "离线模式",
-                            "独家本地模型，电脑直跑",
-                            "LOCAL",
-                            "独家本地润色，免费不限时长",
-                            "隐私留在本机，断网也能用",
-                            "首次使用需下载模型文件",
-                        ),
-                        (
-                            "自由组合",
-                            "本地与云端按需混搭",
-                            "HYBRID",
-                            "本地识别，手动提交给云端处理",
-                            "翻译、编辑与问答可分别选模型",
-                            "需填入第三方服务商 API Key，可能收费",
-                        ),
-                    ]
-                    .into_iter()
-                    .enumerate()
-                    .map(move |(i, (name, sub, key, one, two, note))| {
-                        choice(
-                            s,
-                            name,
-                            move || self.hybrid.get() == (i == 1),
-                            move || self.hybrid.set(i == 1),
-                        )
-                        .child(line(sub, 12., t.muted))
-                        .child(line(key, 11., t.faint))
-                        .children([one, two].map(|label| {
-                            view()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(6.))
-                                .child(glyph(CHECK, t.success, 14.))
-                                .child(line(label, 13., t.fg))
-                        }))
-                        .child(
-                            view()
-                                .mt(px(10.))
-                                .pt(px(14.))
-                                .border_t_1()
-                                .border_color(rgb(t.line))
-                                .child(line(note, 12., t.muted)),
-                        )
-                    }),
-                ),
-            )
+            .child(columns(s).children(cards.into_iter().map(
+                move |(kind, name, sub, code, rec, pros, notes)| {
+                    choice(
+                        s,
+                        name,
+                        rec.then_some(("推荐", true)),
+                        move || self.mode.get() == kind,
+                        move || {
+                            self.step_error.set(String::new());
+                            self.mode.set(kind);
+                        },
+                    )
+                    .justify_between()
+                    .child(
+                        view()
+                            .gap(px(10.))
+                            .child(line(sub, 12., t.muted))
+                            .child(
+                                text(code)
+                                    .font_family("Consolas, monospace")
+                                    .text_size(px(10.5))
+                                    .text_color(rgb(t.faint)),
+                            )
+                            .children(pros.into_iter().map(move |label| {
+                                view()
+                                    .flex_row()
+                                    .items_start()
+                                    .gap(px(6.))
+                                    .child(glyph(CHECK, t.success, 14.))
+                                    .child(line(label, 12.5, t.fg))
+                            })),
+                    )
+                    .child(
+                        view()
+                            .mt(px(8.))
+                            .pt(px(12.))
+                            .border_t_1()
+                            .border_color(rgb(t.line))
+                            .gap(px(4.))
+                            .children(
+                                notes
+                                    .into_iter()
+                                    .map(move |note| line(format!("· {note}"), 11.5, t.subtle)),
+                            ),
+                    )
+                },
+            )))
     }
+
     fn required(self) -> Vec<Pack> {
-        let mut packs = vec![Pack::Speech(self.speech.get())];
-        if self.full.get() {
-            packs.push(Pack::Text(self.polish.get()))
-        } else if !self.speech.get().built_in_punctuation() {
-            packs.push(Pack::Punctuation)
+        match self.mode.get() {
+            GuideMode::Cloud => Vec::new(),
+            GuideMode::Hybrid => {
+                if self.hybrid_online_asr.get() {
+                    vec![Pack::Text(self.polish.get())]
+                } else {
+                    vec![Pack::Speech(SpeechModel::FunAsr), Pack::Punctuation]
+                }
+            }
+            GuideMode::Local => {
+                if self.full.get() {
+                    let speech = if self.asr_tier_17b.get() {
+                        SpeechModel::Qwen17
+                    } else {
+                        SpeechModel::Qwen06
+                    };
+                    vec![Pack::Speech(speech), Pack::Text(self.polish.get())]
+                } else {
+                    vec![Pack::Speech(SpeechModel::FunAsr), Pack::Punctuation]
+                }
+            }
         }
-        packs
     }
+
     fn ready(self) -> bool {
+        let req = self.required();
+        if req.is_empty() {
+            return true;
+        }
         let models = self.s.available.get();
-        self.required().into_iter().all(|pack| match pack {
+        req.into_iter().all(|pack| match pack {
             Pack::Text(model) => models.local(model) != Model::Missing,
             _ => pack.status(models) == Model::Current,
         })
     }
-    fn plan(self) -> View {
+
+    fn pack_download_section(self, heading_idle: &'static str) -> View {
         let s = self.s;
+        let t = theme();
         let current = computed(move || s.downloads.progress.get().map(|v| v.pack));
+        let restart_locked = computed(move || self.data_root.with(|st| st.restart_required));
+        view()
+            .border_t_1()
+            .border_color(rgb(t.line))
+            .mt(px(8.))
+            .child(when(
+                move || restart_locked.get(),
+                move || {
+                    view()
+                        .mt(px(8.))
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(rgb(0xd97706))
+                        .bg(rgb(blend(t.surface, 0xd97706, 10)))
+                        .px(px(12.))
+                        .py(px(8.))
+                        .child(line(
+                            "数据目录已变更，需重启测试版生效。为避免模型落入旧目录，请先点「跳过下载」完成引导，重启后再下载。",
+                            12.,
+                            0xd97706,
+                        ))
+                },
+            ))
+            .child(row(
+                heading_idle,
+                dynamic(move || {
+                    let models = s.available.get();
+                    let needed = self
+                        .required()
+                        .into_iter()
+                        .filter(|p| p.status(models) != Model::Current)
+                        .collect::<Vec<_>>();
+                    let nothing = needed.is_empty();
+                    let locked = restart_locked.get();
+                    button(
+                        if nothing {
+                            "已下载"
+                        } else if locked {
+                            "重启后下载"
+                        } else {
+                            "开始下载"
+                        },
+                        true,
+                        move || s.downloads.download(&needed),
+                    )
+                    .disabled(move || nothing || locked || s.downloads.progress.get().is_some())
+                }),
+            ))
+            .child(dynamic(move || {
+                let mut packs = self.required();
+                for pack in current.get().into_iter().chain(s.downloads.queued.get()) {
+                    if !packs.contains(&pack) {
+                        packs.push(pack);
+                    }
+                }
+                view().children(packs.into_iter().map(|p| model_list::item(s, p)))
+            }))
+    }
+
+    fn local_plan(self) -> View {
+        let s = self.s;
         let t = theme();
         view()
-            .child(dynamic(move || {
-                title(
-                    if self.hybrid.get() {
-                        "选择组合方案"
-                    } else {
-                        "选择离线方案"
-                    },
-                    "选择本机识别与整理模型",
-                )
-            }))
+            .child(
+                view()
+                    .items_center()
+                    .gap(px(6.))
+                    .mb(px(18.))
+                    .child(line("选择离线方案", 22., t.fg).font_weight(FontWeight::SEMIBOLD))
+                    .child(
+                        view()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(6.))
+                            .child(line("将自动下载到", 13., t.muted))
+                            .child(dynamic(move || {
+                                let path = self.data_root.with(|st| {
+                                    let shown = if st.restart_required {
+                                        &st.active_root
+                                    } else {
+                                        &st.configured_root
+                                    };
+                                    shown.to_string_lossy().into_owned()
+                                });
+                                view()
+                                    .rounded(px(4.))
+                                    .bg(rgb(t.hover))
+                                    .px(px(6.))
+                                    .py(px(2.))
+                                    .max_w(px(320.))
+                                    .child(
+                                        text(path)
+                                            .font_family("Consolas, monospace")
+                                            .text_size(px(11.5))
+                                            .text_color(rgb(t.fg))
+                                            .truncate(),
+                                    )
+                            }))
+                            .child(
+                                action("更改数据目录", move || self.data_dir_open.set(true))
+                                    .px(px(4.))
+                                    .h(px(22.))
+                                    .disabled(move || {
+                                        s.downloads.progress.get().is_some()
+                                            || self.data_root.with(|st| st.restart_required)
+                                    })
+                                    .child(line("更改", 12., t.accent)),
+                            ),
+                    ),
+            )
             .child(
                 columns(s)
                     .child(
                         choice(
                             s,
                             "轻量极速",
+                            Some(("极省资源", true)),
                             move || !self.full.get(),
                             move || self.full.set(false),
                         )
-                        .child(line("纯 CPU 流畅运行，不挑电脑", 13., t.muted))
-                        .child(line(
-                            "语音识别 + 中英自动标点",
-                            13.,
-                            t.muted,
-                        )),
+                        .justify_between()
+                        .child(
+                            view()
+                                .gap(px(5.))
+                                .child(line("· 纯 CPU 流畅运行，不挑电脑", 12.5, t.muted))
+                                .child(line(
+                                    "· Fun-ASR-Nano + 中英自动标点 + 本地去语气词",
+                                    12.5,
+                                    t.muted,
+                                )),
+                        )
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .pt(px(10.))
+                                .border_t_1()
+                                .border_color(rgb(t.line))
+                                .child(line("运行方式", 12., t.muted))
+                                .child(line("纯 CPU 本地运行 · 约 650 MB", 12., t.fg)),
+                        ),
                     )
                     .child(
                         choice(
                             s,
                             "全能本地",
+                            Some(("高配推荐", false)),
                             move || self.full.get(),
                             move || self.full.set(true),
                         )
-                        .child(line(
-                            "SayIt-Polish 去口误、补标点、纠错和分段",
-                            13.,
-                            t.muted,
-                        ))
-                        .child(segments(
-                            &["1.7B", "4B", "9B"],
-                            move || self.polish.get() as usize,
-                            move |i| {
-                                self.full.set(true);
-                                self.polish.set(Polish::ALL[i])
-                            },
-                        )),
+                        .justify_between()
+                        .child(
+                            view()
+                                .gap(px(5.))
+                                .child(line(
+                                    "· 独家微调 SayIt-Polish 润色，去口误、补标点、不抢答",
+                                    12.5,
+                                    t.muted,
+                                ))
+                                .child(line(
+                                    "· 搭配 Qwen3-ASR 本地听写，断网也能高准识别与分段",
+                                    12.5,
+                                    t.muted,
+                                )),
+                        )
+                        .child(
+                            view()
+                                .gap(px(8.))
+                                .pt(px(10.))
+                                .border_t_1()
+                                .border_color(rgb(t.line))
+                                .child(
+                                    view()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(line("听写底座", 12., t.muted))
+                                        .child(
+                                            segments(
+                                                &["0.6B 轻快", "1.7B 高准"],
+                                                move || usize::from(self.asr_tier_17b.get()),
+                                                move |i| {
+                                                    self.full.set(true);
+                                                    self.asr_tier_17b.set(i == 1);
+                                                },
+                                            )
+                                            .w(px(152.)),
+                                        ),
+                                )
+                                .child(
+                                    view()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(line("润色档位", 12., t.muted))
+                                        .child(
+                                            segments(
+                                                &["1.7B", "4B", "9B"],
+                                                move || match self.polish.get() {
+                                                    Polish::Light => 0,
+                                                    Polish::Balanced => 1,
+                                                    Polish::Large => 2,
+                                                },
+                                                move |i| {
+                                                    self.full.set(true);
+                                                    self.polish.set(match i {
+                                                        0 => Polish::Light,
+                                                        2 => Polish::Large,
+                                                        _ => Polish::Balanced,
+                                                    });
+                                                },
+                                            )
+                                            .w(px(152.)),
+                                        ),
+                                ),
+                        ),
                     ),
             )
-            .child(dropdown(s, Picker::Setup(self.speech)))
+            .child(self.pack_download_section("一键下载并自动配置"))
+    }
+
+    fn cloud_plan(self) -> View {
+        let s = self.s;
+        let t = theme();
+        view()
+            .gap(px(14.))
+            .child(title(
+                "选择在线服务商",
+                "填入 API Key 即可免下载模型使用，密钥保存在测试版独立凭据库",
+            ))
             .child(
                 view()
-                    .border_t_1()
-                    .border_color(rgb(t.line))
-                    .mt(px(8.))
-                    .child(row(
-                        "一键下载并自动配置",
-                        dynamic(move || {
-                            let models = s.available.get();
-                            let needed = self
-                                .required()
-                                .into_iter()
-                                .filter(|p| p.status(models) != Model::Current)
-                                .collect::<Vec<_>>();
-                            let nothing = needed.is_empty();
-                            button(
-                                if nothing { "已下载" } else { "开始下载" },
-                                true,
-                                move || s.downloads.download(&needed),
-                            )
-                            .disabled(move || nothing || s.downloads.progress.get().is_some())
-                        }),
-                    )),
+                    .gap(px(10.))
+                    .children([0usize, 2].into_iter().map(move |row_start| {
+                        columns(s).children((row_start..row_start + 2).map(move |idx| {
+                            let spec = CLOUD_BUNDLES[idx];
+                            let selected = computed(move || self.cloud_idx.get() == idx);
+                            let configured = computed(move || {
+                                s.prefs.with(|p| {
+                                    p.asr_keys.contains(spec.key1_owner)
+                                        && spec
+                                            .key2
+                                            .is_none_or(|(o2, ..)| p.asr_keys.contains(o2))
+                                })
+                            });
+                            cell(s)
+                                .p(px(14.))
+                                .gap(px(6.))
+                                .rounded(px(8.))
+                                .border_1()
+                                .border_color(move || {
+                                    rgb(if selected.get() { t.accent } else { t.line })
+                                })
+                                .bg(move || {
+                                    rgb(if selected.get() {
+                                        blend(t.surface, t.accent, 4)
+                                    } else {
+                                        t.surface
+                                    })
+                                })
+                                .cursor_pointer()
+                                .on_press(move || {
+                                    self.cloud_idx.set(idx);
+                                    self.cloud_key1.set(String::new());
+                                    self.cloud_key2.set(String::new());
+                                    self.step_error.set(String::new());
+                                })
+                                .child(
+                                    view()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(8.))
+                                        .child(
+                                            view()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(px(8.))
+                                                .child(provider::brand(spec.brand_id, 18.))
+                                                .child(
+                                                    line(spec.name, 14., t.fg)
+                                                        .font_weight(FontWeight::SEMIBOLD),
+                                                ),
+                                        )
+                                        .child(dynamic(move || {
+                                            if configured.get() {
+                                                badge(
+                                                    "已配置",
+                                                    blend(t.bg, t.success, 14),
+                                                    t.success,
+                                                )
+                                            } else {
+                                                badge(
+                                                    spec.tag,
+                                                    if spec.accent { t.soft } else { t.line },
+                                                    if spec.accent { t.accent } else { t.muted },
+                                                )
+                                            }
+                                        })),
+                                )
+                                .child(line(spec.desc, 12., t.muted))
+                        }))
+                    })),
             )
             .child(dynamic(move || {
-                let mut packs = self.required();
-                for pack in current.get().into_iter().chain(s.downloads.queued.get()) {
-                    if !packs.contains(&pack) {
-                        packs.push(pack)
-                    }
-                }
-                view().children(packs.into_iter().map(|p| model_list::item(s, p)))
+                let spec = CLOUD_BUNDLES[self.cloud_idx.get()];
+                let key1_ready = s.prefs.with(|p| p.asr_keys.contains(spec.key1_owner));
+                let key_url = provider::key_url_for(spec.provider_id);
+                card()
+                    .gap(px(10.))
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .child(provider::brand(spec.brand_id, 15.))
+                                    .child(
+                                        line(spec.key1_label, 12.5, t.fg)
+                                            .font_weight(FontWeight::MEDIUM),
+                                    ),
+                            )
+                            .when_some(key_url, |v, url| {
+                                v.child(
+                                    action("获取 API Key", move || {
+                                        spawn(async move {
+                                            let _ = nsh_core::element::open_url(url).await;
+                                        });
+                                    })
+                                    .px(px(4.))
+                                    .h(px(22.))
+                                    .child(line("获取 Key ↗", 12., t.accent)),
+                                )
+                            }),
+                    )
+                    .child(
+                        editor(
+                            spec.key1_label,
+                            if key1_ready {
+                                "已保存密钥（留空保持不变，输入新值可覆盖）"
+                            } else {
+                                spec.key1_placeholder
+                            },
+                            32.,
+                            move || self.cloud_key1.get(),
+                            move |v| {
+                                self.cloud_key1.set(v.into());
+                                self.step_error.set(String::new());
+                            },
+                        )
+                        .masked(true),
+                    )
+                    .when_some(spec.key2, |v, (owner2, _, lbl2, ph2)| {
+                        let key2_ready = s.prefs.with(|p| p.asr_keys.contains(owner2));
+                        let key2_url = provider::key_url_for(owner2);
+                        v.child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .child(line(lbl2, 12.5, t.fg).font_weight(FontWeight::MEDIUM))
+                                .when_some(key2_url, |vv, url| {
+                                    vv.child(
+                                        action("获取方舟 API Key", move || {
+                                            spawn(async move {
+                                                let _ = nsh_core::element::open_url(url).await;
+                                            });
+                                        })
+                                        .px(px(4.))
+                                        .h(px(22.))
+                                        .child(line("获取 Key ↗", 12., t.accent)),
+                                    )
+                                }),
+                        )
+                        .child(
+                            editor(
+                                lbl2,
+                                if key2_ready {
+                                    "已保存密钥（留空保持不变）"
+                                } else {
+                                    ph2
+                                },
+                                32.,
+                                move || self.cloud_key2.get(),
+                                move |val| {
+                                    self.cloud_key2.set(val.into());
+                                    self.step_error.set(String::new());
+                                },
+                            )
+                            .masked(true),
+                        )
+                    })
+            }))
+    }
+
+    fn hybrid_plan(self) -> View {
+        let s = self.s;
+        let t = theme();
+        view()
+            .gap(px(12.))
+            .child(title(
+                "配置自由组合方案",
+                "按你的电脑配置灵活搭配本地模型与云端服务",
+            ))
+            .child(
+                view().items_center().child(
+                    segments(
+                        &["在线识别 + 本地润色", "本地识别 + 在线润色"],
+                        move || usize::from(!self.hybrid_online_asr.get()),
+                        move |i| {
+                            self.hybrid_online_asr.set(i == 0);
+                            self.hybrid_idx.set(0);
+                            self.hybrid_key.set(String::new());
+                            self.step_error.set(String::new());
+                        },
+                    )
+                    .w(px(320.)),
+                ),
+            )
+            .child(dynamic(move || {
+                let online_asr = self.hybrid_online_asr.get();
+                let indices = hybrid_options(online_asr);
+                let sel = self.hybrid_idx.get().min(indices.len() - 1);
+                let active_spec = CLOUD_BUNDLES[indices[sel]];
+                let (h_owner, _, h_label, h_placeholder, h_url_key) =
+                    hybrid_key_spec(active_spec, online_asr);
+                let key_ready = s.prefs.with(|p| p.asr_keys.contains(h_owner));
+                let key_url = provider::key_url_for(h_url_key);
+
+                view()
+                    .gap(px(12.))
+                    .child(columns(s).children(indices.iter().enumerate().map(
+                        move |(pos, &spec_idx)| {
+                            let spec = CLOUD_BUNDLES[spec_idx];
+                            let (card_owner, ..) = hybrid_key_spec(spec, online_asr);
+                            let active = pos == sel;
+                            let configured = s.prefs.with(|p| p.asr_keys.contains(card_owner));
+                            cell(s)
+                                .p(px(12.))
+                                .gap(px(4.))
+                                .rounded(px(8.))
+                                .border_1()
+                                .border_color(rgb(if active { t.accent } else { t.line }))
+                                .bg(rgb(if active {
+                                    blend(t.surface, t.accent, 4)
+                                } else {
+                                    t.surface
+                                }))
+                                .cursor_pointer()
+                                .on_press(move || {
+                                    self.hybrid_idx.set(pos);
+                                    self.hybrid_key.set(String::new());
+                                    self.step_error.set(String::new());
+                                })
+                                .child(
+                                    view()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(6.))
+                                        .child(
+                                            view()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(px(6.))
+                                                .child(provider::brand(spec.brand_id, 16.))
+                                                .child(
+                                                    line(spec.name, 13.5, t.fg)
+                                                        .font_weight(FontWeight::SEMIBOLD),
+                                                ),
+                                        )
+                                        .when(configured, |v| {
+                                            v.child(badge(
+                                                "已配置",
+                                                blend(t.bg, t.success, 14),
+                                                t.success,
+                                            ))
+                                        }),
+                                )
+                                .child(line(spec.desc, 11.5, t.muted).truncate())
+                        },
+                    )))
+                    .child(
+                        card()
+                            .gap(px(8.))
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        view()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(6.))
+                                            .child(provider::brand(active_spec.brand_id, 14.))
+                                            .child(
+                                                line(h_label, 12.5, t.fg)
+                                                    .font_weight(FontWeight::MEDIUM),
+                                            ),
+                                    )
+                                    .when_some(key_url, |v, url| {
+                                        v.child(
+                                            action("获取 API Key", move || {
+                                                spawn(async move {
+                                                    let _ = nsh_core::element::open_url(url).await;
+                                                });
+                                            })
+                                            .px(px(4.))
+                                            .h(px(22.))
+                                            .child(line("获取 Key ↗", 12., t.accent)),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                editor(
+                                    h_label,
+                                    if key_ready {
+                                        "已保存密钥（留空保持不变）"
+                                    } else {
+                                        h_placeholder
+                                    },
+                                    30.,
+                                    move || self.hybrid_key.get(),
+                                    move |v| {
+                                        self.hybrid_key.set(v.into());
+                                        self.step_error.set(String::new());
+                                    },
+                                )
+                                .masked(true),
+                            ),
+                    )
+                    .when(online_asr, |v| {
+                        v.child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .child(line("本地润色档位", 12.5, t.muted))
+                                .child(
+                                    segments(
+                                        &["轻快 1.7B", "均衡 4B", "高准 9B"],
+                                        move || match self.polish.get() {
+                                            Polish::Light => 0,
+                                            Polish::Balanced => 1,
+                                            Polish::Large => 2,
+                                        },
+                                        move |i| {
+                                            self.polish.set(match i {
+                                                0 => Polish::Light,
+                                                2 => Polish::Large,
+                                                _ => Polish::Balanced,
+                                            });
+                                        },
+                                    )
+                                    .w(px(228.)),
+                                ),
+                        )
+                    })
+                    .child(self.pack_download_section(if online_asr {
+                        "下载本地润色模型"
+                    } else {
+                        "下载本地识别模型"
+                    }))
+            }))
+    }
+
+    fn plan(self) -> View {
+        let mode = self.mode;
+        view()
+            .child(dynamic(move || match mode.get() {
+                GuideMode::Local => self.local_plan(),
+                GuideMode::Cloud => self.cloud_plan(),
+                GuideMode::Hybrid => self.hybrid_plan(),
             }))
             .child(when(
-                move || self.hybrid.get(),
+                move || !self.step_error.with(String::is_empty),
                 move || {
                     view()
-                        .child(group("手动处理"))
-                        .child(row(
-                            "大模型服务",
-                            secondary("添加服务", move || {
-                                self.nested.modal.set(Some((Page::Models, 0)))
-                            }),
-                        ))
-                        .child(dropdown(s, Picker::Usage(Task::Polish)))
+                        .pt(px(8.))
+                        .items_center()
+                        .child(line(self.step_error.get(), 12., RED))
                 },
             ))
     }
+
     fn preferences(self) -> View {
         let t = theme();
-        view().child(title("偏好与隐私","确认屏幕上下文与润色习惯，全部可随时在设置中修改").mb(px(20.)))
-            .child(view().max_w(px(592.)).w_full()
-                .when(self.full.get_untracked(),|v|v
-                    .when(cfg!(windows),|v|v.child(crate::context_panel::guide(self.s,card().mx(px(-4.)))))
-                    .child(view().flex_row().gap(px(14.)).items_center().flex_wrap().mb(px(15.))
-                        .child(view().flex_1().min_w(px(142.)).child(line("润色程度",13.5,t.fg).font_weight(FontWeight::MEDIUM))
-                            .child(line("轻：去语气词加标点；中：去口头禅与改口；高：重组语序分点",12.,t.subtle)))
-                        .child(segments(&["轻","中","高"],move||[1,0,2][self.level.get().unwrap_or_else(||self.s.prefs.with(|p|p.scene_level(crate::scene_settings::Group::Dev)))],move|i|self.level.set(Some([1,0,2][i]))).w(px(188.)))))
-                .child(view().flex_row().flex_wrap().items_center().justify_between().mb(px(8.))
-                    .child(line("个人背景（选填）",13.,t.fg))
-                    .child(view().flex_row().flex_wrap().gap(px(4.)).children([
-                        ("软件开发","我从事软件开发，平时常聊代码、架构、Git 与主流开发框架，表达希望简洁准确。"),
-                        ("产品 / 运营","我从事产品与运营工作，常聊需求文档、数据分析、排期与用户增长，输出希望条理清晰。"),
-                        ("内容创作","我从事视频与图文内容创作，平时常写口播稿、剪辑笔记与选题策划，保留自然口吻。")
-                    ].map(move|(name,content)|secondary(name,move||self.context.set(content.into())).h(px(22.))))))
-                .child(editor("个人背景","写一两句你的职业、常用工具或口吻偏好（留空也可直接下一步）",64.,move||self.context.get(),move|v|self.context.set(v.into()))))
+        let has_polish = move || self.mode.get() != GuideMode::Local || self.full.get();
+        view()
+            .child(
+                title(
+                    "偏好与隐私",
+                    "确认屏幕上下文与润色习惯，全部可随时在设置中修改",
+                )
+                .mb(px(20.)),
+            )
+            .child(
+                view()
+                    .max_w(px(592.))
+                    .w_full()
+                    .when(has_polish(), |v| {
+                        v.when(cfg!(windows), |v| {
+                            v.child(crate::context_panel::guide(self.s, card().mx(px(-4.))))
+                        })
+                        .child(
+                            view()
+                                .flex_row()
+                                .gap(px(14.))
+                                .items_center()
+                                .flex_wrap()
+                                .mb(px(15.))
+                                .child(
+                                    view()
+                                        .flex_1()
+                                        .min_w(px(142.))
+                                        .child(
+                                            line("润色程度", 13.5, t.fg)
+                                                .font_weight(FontWeight::MEDIUM),
+                                        )
+                                        .child(line(
+                                            "轻：去语气词加标点；中：去口头禅与改口；高：重组语序分点",
+                                            12.,
+                                            t.subtle,
+                                        )),
+                                )
+                                .child(
+                                    segments(
+                                        &["轻", "中", "高"],
+                                        move || {
+                                            [1, 0, 2][self.level.get().unwrap_or_else(|| {
+                                                self.s.prefs.with(|p| {
+                                                    p.scene_level(crate::scene_settings::Group::Dev)
+                                                })
+                                            })]
+                                        },
+                                        move |i| self.level.set(Some([1, 0, 2][i])),
+                                    )
+                                    .w(px(188.)),
+                                ),
+                        )
+                    })
+                    .child(
+                        view()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .mb(px(8.))
+                            .child(line("个人背景（选填）", 13., t.fg))
+                            .child(view().flex_row().flex_wrap().gap(px(4.)).children(
+                                [
+                                    (
+                                        "软件开发",
+                                        "我从事软件开发，平时常聊代码、架构、Git 与主流开发框架，表达希望简洁准确。",
+                                    ),
+                                    (
+                                        "产品 / 运营",
+                                        "我从事产品与运营工作，常聊需求文档、数据分析、排期与用户增长，输出希望条理清晰。",
+                                    ),
+                                    (
+                                        "内容创作",
+                                        "我从事视频与图文内容创作，平时常写口播稿、剪辑笔记与选题策划，保留自然口吻。",
+                                    ),
+                                ]
+                                .map(move |(name, content)| {
+                                    secondary(name, move || self.context.set(content.into()))
+                                        .h(px(22.))
+                                }),
+                            )),
+                    )
+                    .child(editor(
+                        "个人背景",
+                        "写一两句你的职业、常用工具或口吻偏好（留空也可直接下一步）",
+                        64.,
+                        move || self.context.get(),
+                        move |v| self.context.set(v.into()),
+                    )),
+            )
             .items_center()
     }
+
+    fn assistant_step(self) -> View {
+        let s = self.s;
+        let t = theme();
+
+        let detect_agents = move || {
+            if s.preview || self.acp_busy.get_untracked() {
+                return;
+            }
+            self.acp_busy.set(true);
+            self.step_error.set(String::new());
+            spawn(async move {
+                let res = nsh_core::element::blocking(|| {
+                    engine::cloud::acp_request(engine::cloud::wire::AcpRequest::DetectPresets)
+                })
+                .await
+                .map_err(|e| e.to_string())
+                .and_then(|r| r);
+                self.acp_busy.try_set(false);
+                match res {
+                    Ok(engine::cloud::wire::AcpReply::Presets(list)) => {
+                        self.acp_presets.try_set(list);
+                    }
+                    Err(e) => {
+                        self.step_error.try_set(format!("检测 Agent 失败：{e}"));
+                    }
+                    _ => {}
+                }
+            });
+        };
+
+        let launch_login = move |spec: AssistantAgentSpec| {
+            if s.preview || self.acp_busy.get_untracked() {
+                return;
+            }
+            self.acp_busy.set(true);
+            self.step_error.set(String::new());
+            let wire = engine::cloud::wire::AcpWireProfile {
+                id: format!("acp-{}", spec.id),
+                kind: format!("acp:{}", spec.id),
+                display_name: spec.name.to_owned(),
+                keep_loaded: false,
+                command: String::new(),
+                args: Vec::new(),
+            };
+            spawn(async move {
+                let res = nsh_core::element::blocking(move || {
+                    engine::cloud::acp_request(engine::cloud::wire::AcpRequest::LaunchLogin(wire))
+                })
+                .await
+                .map_err(|e| e.to_string())
+                .and_then(|r| r);
+                self.acp_busy.try_set(false);
+                if let Err(err) = res {
+                    self.step_error.try_set(format!("启动登录失败：{err}"));
+                }
+            });
+        };
+
+        view()
+            .gap(px(14.))
+            .child(title("随时看屏提问", "浏览时指着屏幕随口问，不切走、不打断").mb(px(8.)))
+            .child(demo::assistant(self.nested, 2))
+            .child(
+                view()
+                    .border_t_1()
+                    .border_b_1()
+                    .border_color(rgb(t.line))
+                    .py(px(12.))
+                    .gap(px(10.))
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .child(line("模型", 13., t.fg).font_weight(FontWeight::MEDIUM))
+                            .child(
+                                segments(
+                                    &["Agent", "云端模型"],
+                                    move || self.assistant_source.get(),
+                                    move |i| {
+                                        self.assistant_source.set(i);
+                                        self.step_error.set(String::new());
+                                    },
+                                )
+                                .w(px(164.)),
+                            ),
+                    )
+                    .child(dynamic(move || {
+                        if self.assistant_source.get() == 0 {
+                            let presets = self.acp_presets.get();
+                            let active_idx = self.agent_idx.get().min(ASSISTANT_AGENTS.len() - 1);
+                            let active_spec = ASSISTANT_AGENTS[active_idx];
+                            let active_detected = presets
+                                .iter()
+                                .find(|p| p.id == active_spec.id)
+                                .is_some_and(|p| p.detected);
+                            let existing_acp = s.prefs.with(|p| {
+                                p.custom_providers
+                                    .iter()
+                                    .find(|c| c.kind == format!("acp:{}", active_spec.id))
+                                    .and_then(|c| c.acp.clone())
+                            });
+                            let need_login = existing_acp
+                                .as_ref()
+                                .is_some_and(|snap| snap.auth_required);
+                            let ready = existing_acp.as_ref().is_some_and(|snap| snap.ready);
+
+                            view()
+                                .gap(px(10.))
+                                .child(columns(s).children(
+                                    ASSISTANT_AGENTS.into_iter().enumerate().map(
+                                        move |(idx, spec)| {
+                                            let selected = idx == active_idx;
+                                            let detected = presets
+                                                .iter()
+                                                .find(|p| p.id == spec.id)
+                                                .is_some_and(|p| p.detected);
+                                            let is_ready = s.prefs.with(|p| {
+                                                p.custom_providers.iter().any(|c| {
+                                                    c.kind == format!("acp:{}", spec.id)
+                                                        && c.acp.as_ref().is_some_and(|a| a.ready)
+                                                })
+                                            });
+                                            let (status_lbl, status_color) = if is_ready {
+                                                ("已就绪", t.success)
+                                            } else if detected {
+                                                ("已安装", t.success)
+                                            } else {
+                                                ("未安装", t.faint)
+                                            };
+                                            cell(s)
+                                                .flex_row()
+                                                .items_center()
+                                                .justify_between()
+                                                .px(px(12.))
+                                                .py(px(10.))
+                                                .rounded(px(8.))
+                                                .border_1()
+                                                .border_color(rgb(if selected {
+                                                    t.accent
+                                                } else {
+                                                    t.line
+                                                }))
+                                                .bg(rgb(if selected {
+                                                    blend(t.surface, t.accent, 4)
+                                                } else {
+                                                    t.surface
+                                                }))
+                                                .cursor_pointer()
+                                                .on_press(move || {
+                                                    self.agent_idx.set(idx);
+                                                    self.step_error.set(String::new());
+                                                })
+                                                .child(
+                                                    view()
+                                                        .flex_row()
+                                                        .items_center()
+                                                        .gap(px(8.))
+                                                        .child(provider::brand(spec.brand_id, 16.))
+                                                        .child(
+                                                            line(spec.name, 13., t.fg)
+                                                                .font_weight(FontWeight::MEDIUM),
+                                                        ),
+                                                )
+                                                .child(line(status_lbl, 11., status_color))
+                                        },
+                                    ),
+                                ))
+                                .when(!ready, |v| {
+                                    v.child(
+                                        view()
+                                            .flex_row()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(10.))
+                                            .rounded(px(8.))
+                                            .border_1()
+                                            .border_color(rgb(t.line))
+                                            .bg(rgb(t.surface))
+                                            .px(px(12.))
+                                            .py(px(8.))
+                                            .child(
+                                                line(
+                                                    if need_login {
+                                                        format!(
+                                                            "{} 需要先完成登录授权",
+                                                            active_spec.name
+                                                        )
+                                                    } else if active_detected {
+                                                        format!(
+                                                            "已检测到 {}，点击下方按钮登记并探测连接",
+                                                            active_spec.name
+                                                        )
+                                                    } else {
+                                                        active_spec.missing_hint.to_owned()
+                                                    },
+                                                    12.,
+                                                    t.muted,
+                                                )
+                                                .flex_1()
+                                                .min_w(px(0.)),
+                                            )
+                                            .child(
+                                                view()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap(px(6.))
+                                                    .when(need_login, |vv| {
+                                                        vv.child(
+                                                            button("打开登录", true, move || {
+                                                                launch_login(active_spec)
+                                                            })
+                                                            .disabled(move || self.acp_busy.get()),
+                                                        )
+                                                    })
+                                                    .child(
+                                                        secondary(
+                                                            if self.acp_busy.get() {
+                                                                "检测中…"
+                                                            } else {
+                                                                "重新检测"
+                                                            },
+                                                            detect_agents,
+                                                        )
+                                                        .disabled(move || self.acp_busy.get()),
+                                                    ),
+                                            ),
+                                    )
+                                })
+                                .child(line(
+                                    "注：原生测试版支持探测与保存本地 ACP Agent 配置；实时问答当前需切至「云端模型」或在正式版中使用。",
+                                    11.5,
+                                    t.subtle,
+                                ))
+                        } else {
+                            let sel = self
+                                .assistant_cloud_idx
+                                .get()
+                                .min(ASSISTANT_CLOUDS.len() - 1);
+                            let active = ASSISTANT_CLOUDS[sel];
+                            let configured =
+                                s.prefs.with(|p| p.asr_keys.contains(active.provider_id));
+                            let key_url = provider::key_url_for(active.provider_id);
+                            view()
+                                .gap(px(10.))
+                                .child(columns(s).children(
+                                    ASSISTANT_CLOUDS.into_iter().enumerate().map(
+                                        move |(idx, spec)| {
+                                            let selected = idx == sel;
+                                            let ok = s
+                                                .prefs
+                                                .with(|p| p.asr_keys.contains(spec.provider_id));
+                                            cell(s)
+                                                .px(px(11.))
+                                                .py(px(8.))
+                                                .gap(px(2.))
+                                                .rounded(px(8.))
+                                                .border_1()
+                                                .border_color(rgb(if selected {
+                                                    t.accent
+                                                } else {
+                                                    t.line
+                                                }))
+                                                .bg(rgb(if selected {
+                                                    blend(t.surface, t.accent, 4)
+                                                } else {
+                                                    t.surface
+                                                }))
+                                                .cursor_pointer()
+                                                .on_press(move || {
+                                                    self.assistant_cloud_idx.set(idx);
+                                                    self.assistant_cloud_key.set(String::new());
+                                                    self.step_error.set(String::new());
+                                                })
+                                                .child(
+                                                    view()
+                                                        .flex_row()
+                                                        .items_center()
+                                                        .justify_between()
+                                                        .gap(px(4.))
+                                                        .child(
+                                                            view()
+                                                                .flex_row()
+                                                                .items_center()
+                                                                .gap(px(6.))
+                                                                .child(provider::brand(
+                                                                    spec.brand_id,
+                                                                    14.,
+                                                                ))
+                                                                .child(
+                                                                    line(spec.name, 12.5, t.fg)
+                                                                        .font_weight(
+                                                                            FontWeight::MEDIUM,
+                                                                        ),
+                                                                ),
+                                                        )
+                                                        .when(ok, |v| {
+                                                            v.child(
+                                                                view()
+                                                                    .w(px(6.))
+                                                                    .h(px(6.))
+                                                                    .rounded_full()
+                                                                    .bg(rgb(t.success)),
+                                                            )
+                                                        }),
+                                                )
+                                                .child(line(
+                                                    default_recommended_llm(spec.provider_id)
+                                                        .map(|(_, label)| label)
+                                                        .unwrap_or_else(|| "默认模型".into()),
+                                                    11.,
+                                                    t.subtle,
+                                                ))
+                                        },
+                                    ),
+                                ))
+                                .when(!configured, |v| {
+                                    v.child(
+                                        view()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(8.))
+                                            .child(
+                                                editor(
+                                                    active.key_label,
+                                                    active.placeholder,
+                                                    30.,
+                                                    move || self.assistant_cloud_key.get(),
+                                                    move |val| {
+                                                        self.assistant_cloud_key.set(val.into());
+                                                        self.step_error.set(String::new());
+                                                    },
+                                                )
+                                                .masked(true)
+                                                .flex_1(),
+                                            )
+                                            .when_some(key_url, |vv, url| {
+                                                vv.child(
+                                                    action("获取 Key", move || {
+                                                        spawn(async move {
+                                                            let _ =
+                                                                nsh_core::element::open_url(url)
+                                                                    .await;
+                                                        });
+                                                    })
+                                                    .px(px(6.))
+                                                    .h(px(28.))
+                                                    .child(line("获取 Key ↗", 12., t.accent)),
+                                                )
+                                            }),
+                                    )
+                                })
+                        }
+                    }))
+                    .child(shortcuts::assistant_row(self.assistant, 2, "快捷键")),
+            )
+            .child(when(
+                move || !self.step_error.with(String::is_empty),
+                move || {
+                    view()
+                        .items_center()
+                        .child(line(self.step_error.get(), 12., RED))
+                },
+            ))
+    }
+
     fn page(self, i: usize) -> View {
         let s = self.s;
         match i {
@@ -435,101 +1793,265 @@ impl Guide {
                 )
                 .child(demo::trigger_guide(s))
                 .child(shortcuts::guide(s).mt(px(16.))),
-            _ => view()
-                .child(title("智能助手", "说出问题，用选择的模型回答"))
-                .child(demo::assistant(self.nested, 2))
-                .child(row(
-                    "大模型服务",
-                    secondary("添加服务", move || {
-                        self.nested.modal.set(Some((Page::Models, 0)))
-                    }),
-                ))
-                .child(dropdown(self.assistant, Picker::Usage(Task::Ask)))
-                .child(shortcuts::assistant_row(self.assistant, 2, "快捷键"))
-                .child(line(
-                    "仅在手动提交时发送文本，服务商可能收费。",
-                    12.,
-                    theme().muted,
-                )),
+            _ => self.assistant_step(),
         }
     }
+
+    fn save_cloud_plan(self) -> Result<(), String> {
+        let s = self.s;
+        let spec = CLOUD_BUNDLES[self.cloud_idx.get_untracked()];
+        let k1 = self.cloud_key1.get_untracked().trim().to_owned();
+        let k2 = self.cloud_key2.get_untracked().trim().to_owned();
+        let mut next = s.prefs.get_untracked();
+        if !k1.is_empty() && !s.preview {
+            let acc = engine::cloud::account_field(spec.provider_id, spec.key1_field);
+            provider::apply_secret_saved(&mut next, spec.key1_owner);
+            services::save_credential(s, next.clone(), &acc, &k1)?;
+            next = s.prefs.get_untracked();
+        } else if !next.asr_keys.contains(spec.key1_owner) && !s.preview {
+            return Err(format!("请先填写 {}", spec.key1_label));
+        }
+        if let Some((owner2, field2, lbl2, _)) = spec.key2 {
+            if !k2.is_empty() && !s.preview {
+                let acc2 = engine::cloud::account_field(spec.provider_id, field2);
+                provider::apply_secret_saved(&mut next, owner2);
+                services::save_credential(s, next.clone(), &acc2, &k2)?;
+                next = s.prefs.get_untracked();
+            } else if !next.asr_keys.contains(owner2) && !s.preview {
+                return Err(format!("请先填写 {lbl2}"));
+            }
+        }
+        next.execution = ExecutionMode::Cloud;
+        if !spec.asr_model.is_empty() {
+            next.selection
+                .online_asr
+                .insert(Recognition::Dictation, spec.asr_model.to_owned());
+        }
+        if !s.preview {
+            let svc_id = ensure_provider_llm_service(&mut next, spec.provider_id)?;
+            next.selection
+                .routes
+                .insert(services::DICTATION_POLISH.into(), svc_id);
+        }
+        next.polish = true;
+        s.prefs.set(next);
+        self.cloud_key1.set(String::new());
+        self.cloud_key2.set(String::new());
+        Ok(())
+    }
+
+    fn save_hybrid_plan(self) -> Result<(), String> {
+        let s = self.s;
+        let online_asr = self.hybrid_online_asr.get_untracked();
+        let indices = hybrid_options(online_asr);
+        let sel = self.hybrid_idx.get_untracked().min(indices.len() - 1);
+        let spec = CLOUD_BUNDLES[indices[sel]];
+        let (owner, field, label, _, _) = hybrid_key_spec(spec, online_asr);
+        let key = self.hybrid_key.get_untracked().trim().to_owned();
+        let mut next = s.prefs.get_untracked();
+        if !key.is_empty() && !s.preview {
+            let acc = engine::cloud::account_field(spec.provider_id, field);
+            provider::apply_secret_saved(&mut next, owner);
+            services::save_credential(s, next.clone(), &acc, &key)?;
+            next = s.prefs.get_untracked();
+        } else if !next.asr_keys.contains(owner) && !s.preview {
+            return Err(format!("请先填写 {label}"));
+        }
+        next.execution = ExecutionMode::Custom;
+        if online_asr {
+            if !spec.asr_model.is_empty() {
+                next.selection
+                    .online_asr
+                    .insert(Recognition::Dictation, spec.asr_model.to_owned());
+            }
+            next.selection.routes.remove(services::DICTATION_POLISH);
+            next.selection.local_polish = self.polish.get_untracked();
+            next.polish = true;
+        } else {
+            next.select_local_asr(Recognition::Dictation, SpeechModel::FunAsr);
+            if !s.preview {
+                let svc_id = ensure_provider_llm_service(&mut next, spec.provider_id)?;
+                next.selection
+                    .routes
+                    .insert(services::DICTATION_POLISH.into(), svc_id);
+            }
+            next.polish = true;
+        }
+        s.prefs.set(next);
+        self.hybrid_key.set(String::new());
+        Ok(())
+    }
+
+    fn clear_secret_drafts(self) {
+        self.cloud_key1.set(String::new());
+        self.cloud_key2.set(String::new());
+        self.hybrid_key.set(String::new());
+        self.assistant_cloud_key.set(String::new());
+    }
+
     fn finish(self, enable: bool) {
         let s = self.s;
         let mut p = s.prefs.get_untracked();
+        let mut probe_acp_id: Option<String> = None;
         if enable || p.needs_setup {
-            if !s.can_save {
+            if !s.can_save && !s.preview {
                 s.message.set("无法保存偏好，请先检查本地配置".into());
                 return;
             }
             if enable {
                 let draft = self.assistant.prefs.get_untracked();
-                let key = Task::Ask.usage();
-                if draft.service(Task::Ask).is_none() {
-                    return;
+                if p.execution == ExecutionMode::Local {
+                    // 离线模式用户在引导末步主动启用智能助手时，切至自由组合以允许助手路由生效，同时保留全部本地听写/润色配置。
+                    p.execution = ExecutionMode::Custom;
                 }
-                p.selection.routes.insert(
-                    key.to_owned(),
-                    draft.route(Task::Ask).expect("已选择助手模型").to_owned(),
-                );
+                if self.assistant_source.get_untracked() == 0 {
+                    let spec = ASSISTANT_AGENTS
+                        [self.agent_idx.get_untracked().min(ASSISTANT_AGENTS.len() - 1)];
+                    let kind = format!("acp:{}", spec.id);
+                    let cid = if let Some(existing) =
+                        p.custom_providers.iter().find(|c| c.kind == kind)
+                    {
+                        existing.id.clone()
+                    } else {
+                        let id = format!("acp-{}", spec.id);
+                        p.custom_providers.push(CustomProvider {
+                            id: id.clone(),
+                            kind,
+                            display_name: spec.name.to_owned(),
+                            endpoint: String::new(),
+                            keep_loaded: false,
+                            command: String::new(),
+                            args: Vec::new(),
+                            acp: None,
+                        });
+                        id
+                    };
+                    p.sync_provider_services();
+                    if let Some(svc) = p
+                        .services
+                        .iter()
+                        .find(|svc| svc.provider_id.as_deref() == Some(cid.as_str()))
+                    {
+                        p.selection
+                            .routes
+                            .insert(Task::Ask.usage().to_owned(), svc.id.clone());
+                    } else if !s.preview {
+                        probe_acp_id = Some(cid);
+                    }
+                } else {
+                    let spec = ASSISTANT_CLOUDS
+                        [self.assistant_cloud_idx.get_untracked().min(ASSISTANT_CLOUDS.len() - 1)];
+                    let key = self.assistant_cloud_key.get_untracked().trim().to_owned();
+                    if !key.is_empty() && !s.preview {
+                        let acc = engine::cloud::account(spec.provider_id);
+                        provider::apply_secret_saved(&mut p, spec.provider_id);
+                        if let Err(e) = services::save_credential(s, p.clone(), &acc, &key) {
+                            self.step_error.set(e);
+                            return;
+                        }
+                        p = s.prefs.get_untracked();
+                        if p.execution == ExecutionMode::Local {
+                            p.execution = ExecutionMode::Custom;
+                        }
+                    } else if !p.asr_keys.contains(spec.provider_id) && !s.preview {
+                        self.step_error.set(format!("请先填写 {}", spec.key_label));
+                        return;
+                    }
+                    if !s.preview {
+                        match ensure_provider_llm_service(&mut p, spec.provider_id) {
+                            Ok(svc_id) => {
+                                p.selection
+                                    .routes
+                                    .insert(Task::Ask.usage().to_owned(), svc_id);
+                            }
+                            Err(e) => {
+                                self.step_error.set(e);
+                                return;
+                            }
+                        }
+                    }
+                }
                 p.assistant_keys[2] = draft.assistant_keys[2].clone();
             }
             p.needs_setup = false;
-            if let Err(e) = crate::settings::save(&p) {
+            if !s.preview
+                && let Err(e) = crate::settings::save(&p)
+            {
                 s.message.set(e);
                 return;
             }
             s.prefs.set(p);
         }
-        s.modal.set(None)
+        self.clear_secret_drafts();
+        if let Some(cid) = probe_acp_id {
+            provider::start_probe_acp(s, cid);
+        }
+        s.modal.set(None);
     }
+
     fn next(self) {
         let s = self.s;
         let step = self.step.get_untracked();
+        self.step_error.set(String::new());
         match step {
             2 => {
                 if s.mode_locked() {
                     s.message.set("请先结束当前任务".into());
                     return;
                 }
-                let mode = if self.hybrid.get_untracked() {
-                    ExecutionMode::Custom
-                } else {
-                    ExecutionMode::Local
+                let exec = match self.mode.get_untracked() {
+                    GuideMode::Local => ExecutionMode::Local,
+                    GuideMode::Cloud => ExecutionMode::Cloud,
+                    GuideMode::Hybrid => ExecutionMode::Custom,
                 };
-                s.switch_execution(mode);
+                s.switch_execution(exec);
                 let p = s.prefs.get_untracked();
-                if !p.needs_setup
-                    || p.selection
-                        .recognition
-                        .contains_key(&Recognition::Dictation)
-                {
-                    self.speech.set(p.speech_model(Recognition::Dictation));
-                }
                 self.polish.set(p.selection.local_polish);
             }
-            3 => s.prefs.update(|p| {
-                p.select_local_asr(Recognition::Dictation, self.speech.get_untracked());
-                p.selection.routes.remove(crate::services::DICTATION_POLISH);
-                p.clear_polish_access();
-                p.polish = self.full.get_untracked();
-                if p.polish {
-                    p.selection.local_polish = self.polish.get_untracked()
-                } else {
-                    p.disable_punctuation = false
+            3 => match self.mode.get_untracked() {
+                GuideMode::Local => s.prefs.update(|p| {
+                    let chosen_speech = if self.full.get_untracked() {
+                        if self.asr_tier_17b.get_untracked() {
+                            SpeechModel::Qwen17
+                        } else {
+                            SpeechModel::Qwen06
+                        }
+                    } else {
+                        SpeechModel::FunAsr
+                    };
+                    p.select_local_asr(Recognition::Dictation, chosen_speech);
+                    p.selection.routes.remove(services::DICTATION_POLISH);
+                    p.clear_polish_access();
+                    p.polish = self.full.get_untracked();
+                    if p.polish {
+                        p.selection.local_polish = self.polish.get_untracked();
+                    } else {
+                        p.disable_punctuation = false;
+                    }
+                }),
+                GuideMode::Cloud => {
+                    if let Err(err) = self.save_cloud_plan() {
+                        self.step_error.set(err);
+                        return;
+                    }
                 }
-            }),
+                GuideMode::Hybrid => {
+                    if let Err(err) = self.save_hybrid_plan() {
+                        self.step_error.set(err);
+                        return;
+                    }
+                }
+            },
             4 => s.prefs.update(|p| {
-                if self.full.get_untracked()
+                let has_polish =
+                    self.mode.get_untracked() != GuideMode::Local || self.full.get_untracked();
+                if has_polish
                     && let Some(level) = self.level.get_untracked()
                 {
-                    p.set_all_levels(level)
+                    p.set_all_levels(level);
                 }
                 p.context = self.context.get_untracked().trim().into();
             }),
-            5 if !self.hybrid.get_untracked() => {
-                self.finish(false);
-                return;
-            }
             6 => {
                 self.finish(true);
                 return;
@@ -538,6 +2060,7 @@ impl Guide {
         }
         self.step.set(step + 1);
     }
+
     fn panes(self, h: Signal<f32>) -> View {
         cross_slide(
             true,
@@ -557,11 +2080,14 @@ impl Guide {
             },
         )
     }
+
     fn footer(self, compact: bool) -> View {
         let s = self.s;
         let t = theme();
         let step = self.step;
-        let missing = computed(move || step.get() == 3 && !self.ready());
+        let missing = computed(move || {
+            step.get() == 3 && self.mode.get() != GuideMode::Cloud && !self.ready()
+        });
         let dots = || {
             view()
                 .flex_row()
@@ -570,7 +2096,9 @@ impl Guide {
                     action(label, move || {
                         if i < step.get_untracked() {
                             s.recording_key.set(None);
-                            step.set(i)
+                            self.clear_secret_drafts();
+                            self.step_error.set(String::new());
+                            step.set(i);
                         }
                     })
                     .px(px(4.))
@@ -607,7 +2135,9 @@ impl Guide {
                                 move || {
                                     button("← 上一步", false, move || {
                                         s.recording_key.set(None);
-                                        step.update(|i| *i = i.saturating_sub(1))
+                                        self.clear_secret_drafts();
+                                        self.step_error.set(String::new());
+                                        step.update(|i| *i = i.saturating_sub(1));
                                     })
                                 },
                             )),
@@ -634,10 +2164,33 @@ impl Guide {
                             ))
                             .child(dynamic(move || {
                                 let finish = step.get() == 6;
+                                let agent_ready = if finish && self.assistant_source.get() == 0 {
+                                    let spec = ASSISTANT_AGENTS
+                                        [self.agent_idx.get().min(ASSISTANT_AGENTS.len() - 1)];
+                                    self.acp_presets
+                                        .with(|list| {
+                                            list.iter().any(|p| p.id == spec.id && p.detected)
+                                        })
+                                        || s.prefs.with(|p| {
+                                            p.custom_providers
+                                                .iter()
+                                                .any(|c| c.kind == format!("acp:{}", spec.id))
+                                        })
+                                } else {
+                                    true
+                                };
+                                let cloud_ready = if finish && self.assistant_source.get() == 1 {
+                                    let spec = ASSISTANT_CLOUDS[self
+                                        .assistant_cloud_idx
+                                        .get()
+                                        .min(ASSISTANT_CLOUDS.len() - 1)];
+                                    s.prefs.with(|p| p.asr_keys.contains(spec.provider_id))
+                                        || !self.assistant_cloud_key.with(|k| k.trim().is_empty())
+                                } else {
+                                    true
+                                };
                                 button(
-                                    if step.get() == 5 && !self.hybrid.get() {
-                                        "开始使用"
-                                    } else if finish {
+                                    if finish {
                                         "启用并开始使用"
                                     } else {
                                         "下一步 →"
@@ -650,27 +2203,52 @@ impl Guide {
                                 .disabled(move || {
                                     missing.get()
                                         || s.recording_key.get().is_some()
-                                        || (finish
-                                            && self
-                                                .assistant
-                                                .prefs
-                                                .with(|p| p.service(Task::Ask).is_none()))
+                                        || (finish && (!agent_ready || !cloud_ready))
                                 })
                             })),
                     ),
             )
     }
 }
+
 pub fn show(s: Studio) -> AnyElement {
     let t = theme();
     let p = s.prefs.get_untracked();
     let required = p.needs_setup;
     let step = signal(0usize);
+    let initial_mode = match p.execution {
+        ExecutionMode::Local => GuideMode::Local,
+        ExecutionMode::Cloud => GuideMode::Cloud,
+        ExecutionMode::Custom => {
+            if !p.needs_setup || !p.services.is_empty() {
+                GuideMode::Hybrid
+            } else {
+                GuideMode::Local
+            }
+        }
+    };
+    let mode = signal(initial_mode);
+    let assistant_source = signal(0usize);
+    let data_dir_open = signal(false);
+
     #[cfg(windows)]
     if s.preview {
         let arg = std::env::args().nth(11).unwrap_or_default();
         if arg == "setupmodel" {
             step.set(3);
+            mode.set(GuideMode::Local);
+        } else if arg == "guide3cloud" {
+            step.set(3);
+            mode.set(GuideMode::Cloud);
+        } else if arg == "guide3hybrid" {
+            step.set(3);
+            mode.set(GuideMode::Hybrid);
+        } else if arg == "guide6cloud" {
+            step.set(6);
+            assistant_source.set(1);
+        } else if arg == "guidedatadir" {
+            step.set(1);
+            data_dir_open.set(true);
         } else if arg == "guideslide" {
             spawn(async move {
                 crate::screenshot::transition().await;
@@ -680,61 +2258,114 @@ pub fn show(s: Studio) -> AnyElement {
             .strip_prefix("guide")
             .and_then(|s| s.parse::<usize>().ok())
         {
-            step.set(n.min(STEPS.len() - 1))
+            step.set(n.min(STEPS.len() - 1));
         }
     }
-    // 子弹窗和演示独立于设置页的导航，设备、偏好和下载任务与主窗口共用。
+
+    let initial_root = if s.preview {
+        DataRootStatus {
+            active_root: PathBuf::from(r"C:\Users\example\AppData\Local\com.henjicc.sayit.nshbeta"),
+            configured_root: PathBuf::from(
+                r"C:\Users\example\AppData\Local\com.henjicc.sayit.nshbeta",
+            ),
+            default_root: PathBuf::from(r"C:\Users\example\AppData\Local\com.henjicc.sayit.nshbeta"),
+            is_custom: false,
+            restart_required: false,
+        }
+    } else if let (Some(def), Some(active)) = (
+        nsh_core::element::data_dir(),
+        settings_ext::effective_data_dir(),
+    ) {
+        settings_ext::load_data_root_status(&def, &active)
+    } else {
+        DataRootStatus::default()
+    };
+
     let mut nested = s;
     nested.modal = signal(None);
     nested.tab = signal(0);
     nested.layout = signal(Layout::Pro);
-    // “暂不启用”不提交问答的模型和快捷键。新增服务仍由独立的保存按钮管理。
+
     let mut assistant = s;
     assistant.prefs = signal(p.clone());
     effect(move || {
         if step.get() == 6 {
-            assistant.prefs.set(s.prefs.get_untracked())
+            assistant.prefs.set(s.prefs.get_untracked());
         }
     });
-    let services = computed(move || s.prefs.with(|p| p.services.clone()));
+    let services_sig = computed(move || s.prefs.with(|p| p.services.clone()));
     effect(move || {
-        let items = services.get();
-        assistant.prefs.update(|p| p.services = items)
+        let items = services_sig.get();
+        assistant.prefs.update(|p| p.services = items);
     });
+
+    let acp_presets = signal(Vec::<engine::cloud::wire::AcpPresetInfo>::new());
+    let acp_busy = signal(false);
+    if !s.preview {
+        effect(move || {
+            if step.get() == 6 && acp_presets.with_untracked(Vec::is_empty) && !acp_busy.get_untracked()
+            {
+                acp_busy.set(true);
+                spawn(async move {
+                    let res = nsh_core::element::blocking(|| {
+                        engine::cloud::acp_request(engine::cloud::wire::AcpRequest::DetectPresets)
+                    })
+                    .await
+                    .map_err(|e| e.to_string())
+                    .and_then(|r| r);
+                    acp_busy.try_set(false);
+                    if let Ok(engine::cloud::wire::AcpReply::Presets(list)) = res {
+                        acp_presets.try_set(list);
+                    }
+                });
+            }
+        });
+    }
+
+    let data_dir_busy = signal(false);
     let g = Guide {
         s,
         nested,
         assistant,
         step,
+        mode,
         full: signal(p.polish),
-        speech: signal(
-            if required
-                && !p
-                    .selection
-                    .recognition
-                    .contains_key(&Recognition::Dictation)
-            {
-                SpeechModel::FunAsr
-            } else {
-                p.speech_model(Recognition::Dictation)
-            },
-        ),
         polish: signal(p.selection.local_polish),
-        hybrid: signal(
-            p.execution != ExecutionMode::Local && (!p.needs_setup || !p.services.is_empty()),
-        ),
+        asr_tier_17b: signal(p.speech_model(Recognition::Dictation) == SpeechModel::Qwen17),
+        cloud_idx: signal(0),
+        cloud_key1: signal(String::new()),
+        cloud_key2: signal(String::new()),
+        hybrid_online_asr: signal(true),
+        hybrid_idx: signal(0),
+        hybrid_key: signal(String::new()),
+        data_root: signal(initial_root),
+        data_dir_open,
+        data_dir_busy,
+        assistant_source,
+        agent_idx: signal(0),
+        acp_presets,
+        acp_busy,
+        assistant_cloud_idx: signal(0),
+        assistant_cloud_key: signal(String::new()),
         level: signal(None),
         context: signal(p.context),
+        step_error: signal(String::new()),
     };
+
     let compact = computed(move || s.width.get() < 552.);
     let narrow = computed(move || s.width.get() < 755.);
     let close = move || {
-        if s.recording_key.get_untracked().is_some() {
-            s.recording_key.set(None)
+        if g.data_dir_open.get_untracked() {
+            if !g.data_dir_busy.get_untracked() {
+                g.data_dir_open.set(false);
+            }
+        } else if s.recording_key.get_untracked().is_some() {
+            s.recording_key.set(None);
         } else if g.nested.modal.get_untracked().is_some() {
-            g.nested.modal.set(None)
+            g.nested.modal.set(None);
         } else if !required {
-            s.modal.set(None)
+            g.clear_secret_drafts();
+            s.modal.set(None);
         }
     };
     let h = signal(0.);
@@ -797,5 +2428,68 @@ pub fn show(s: Studio) -> AnyElement {
                 ),
         )
         .child(crate::workspace::dialog(g.nested))
+        .child(dynamic(move || {
+            if !g.data_dir_open.get() {
+                return view().into_element();
+            }
+            let close_dir = move || {
+                if !g.data_dir_busy.get_untracked() {
+                    g.data_dir_open.try_set(false);
+                }
+            };
+            overlay()
+                .absolute()
+                .inset(px(0.))
+                .items_center()
+                .justify_center()
+                .p(px(24.))
+                .on_cancel(close_dir)
+                .child(
+                    view()
+                        .absolute()
+                        .inset(px(0.))
+                        .bg(rgba(if dark() { 0x000000ad } else { 0x0f172a4d }))
+                        .on_press(close_dir),
+                )
+                .child(
+                    view()
+                        .w_full()
+                        .max_w(px(468.))
+                        .rounded(px(10.))
+                        .border_1()
+                        .border_color(rgb(t.edge))
+                        .bg(rgb(t.overlay))
+                        .shadow(menu_shadow())
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .px(px(20.))
+                                .py(px(14.))
+                                .border_b_1()
+                                .border_color(rgb(t.line))
+                                .child(
+                                    line("选择测试版数据目录", 15., t.fg)
+                                        .font_weight(FontWeight::SEMIBOLD),
+                                )
+                                .child(
+                                    tool("关闭", CLOSE, close_dir)
+                                        .w(px(26.))
+                                        .h(px(26.))
+                                        .disabled(move || g.data_dir_busy.get()),
+                                ),
+                        )
+                        .child(
+                            view().p(px(20.)).child(settings_ext::data_dir_dialog(
+                                s,
+                                g.data_root,
+                                g.data_dir_busy,
+                                close_dir,
+                            )),
+                        ),
+                )
+                .into_element()
+        }))
         .into_element()
 }

@@ -402,20 +402,36 @@ pub fn run(
     origin: Origin,
     auto_enter: bool,
     track: bool,
+    profile_id: Option<String>,
 ) -> Result<Event, String> {
     let auto_enter = auto_enter && origin != Origin::Shortcut;
-    job.settings.auto_intent &= origin != Origin::Orb && job.settings.intent_scope.active();
     let initial = inspect(target);
     let same_target = Target::foreground() == Some(target);
     let initial = initial.filter(|_| same_target);
-    let app = if same_target && job.settings.polish {
+    let app = if same_target {
         target.app_name()
     } else {
         None
     };
+    let matched_profile = job
+        .settings
+        .select_dictation_profile(profile_id.as_deref(), app.as_deref())
+        .cloned();
+    if let Some(profile) = &matched_profile {
+        job.settings.apply_dictation_profile(profile);
+    }
+    job.settings
+        .check_source(job.page, &job.source)
+        .map_err(String::from)?;
+    job.settings.auto_intent &= origin != Origin::Orb && job.settings.intent_scope.active();
     if let Some(name) = &app {
-        job.settings.apply_scene(name);
-        if job.settings.intent_scope.ignores(name) || crate::context::sensitive(name) {
+        if job.settings.polish {
+            job.settings.apply_scene(name);
+        }
+        let force_intent = matched_profile.as_ref().and_then(|p| p.auto_intent) == Some(true);
+        if (!force_intent && job.settings.intent_scope.ignores(name))
+            || crate::context::sensitive(name)
+        {
             job.settings.auto_intent = false;
         }
     } else {
@@ -784,6 +800,14 @@ pub fn trigger_assistant(s: Studio, tab: usize) {
 }
 
 pub fn trigger(s: Studio, target: Option<Target>) {
+    trigger_with_profile(s, target, None);
+}
+
+pub fn trigger_profile(s: Studio, target: Option<Target>, profile_id: String) {
+    trigger_with_profile(s, target, Some(profile_id));
+}
+
+fn trigger_with_profile(s: Studio, target: Option<Target>, profile_id: Option<String>) {
     if s.preview || s.exiting.get() {
         return;
     }
@@ -793,10 +817,26 @@ pub fn trigger(s: Studio, target: Option<Target>) {
         }
         return;
     }
+    if let Some(pid) = profile_id.as_deref()
+        && !s
+            .prefs
+            .with_untracked(|p| p.profiles.iter().any(|item| item.enabled && item.id == pid))
+    {
+        return;
+    }
+    s.active_profile_id.replace(profile_id);
     if let Some(target) = target {
-        start_external(s, target, Origin::Shortcut)
+        start_external(s, target, Origin::Shortcut);
+        if s.busy.get_untracked().is_none() {
+            s.active_profile_id.replace(None);
+        }
     } else if s.modal.get_untracked().is_none() {
-        toggle_dictation(s)
+        toggle_dictation(s);
+        if s.busy.get_untracked().is_none() {
+            s.active_profile_id.replace(None);
+        }
+    } else {
+        s.active_profile_id.replace(None);
     }
 }
 

@@ -713,6 +713,16 @@ fn Preview() -> impl IntoElement {
                 s.modal.set(Some(crate::transcript::RENAME_SPEAKER));
             }
         }
+        Some("profiles" | "profilesexpanded") => {
+            s.prefs.update(|p| {
+                let mut chat = application::Profile::preset_private_chat();
+                chat.shortcut_key = "alt+shift+1".into();
+                let formal = application::Profile::preset_formal_writing();
+                let raw = application::Profile::preset_raw();
+                p.profiles = vec![chat, formal, raw];
+                p.upgrade_profiles();
+            });
+        }
         Some("imeon") => {
             s.prefs.update(|p| {
                 p.ime.enabled = true;

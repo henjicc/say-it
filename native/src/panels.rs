@@ -1064,7 +1064,7 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
         (Page::Dictation, 1) => ai(s, pro),
         (Page::Dictation, 3) => crate::rule_panel::panel(s,true),
         (Page::Dictation, 4) => crate::snippet_panel::panel(s, false),
-        (Page::Dictation, 5) => profiles(s),
+        (Page::Dictation, 5) => crate::profile_panel::panel(s),
         #[cfg(windows)]
         (Page::Dictation, 6) => crate::gestures::controls(s, true).child(when(
             move || s.gestures.get().active() || s.auto_enter.get(),
@@ -2768,129 +2768,5 @@ fn color_picker(s: Studio, name: &'static str, key: ColorSetting, small: bool) -
                 .on_cancel(close)
                 .child(slide(panel, -4., true, 150.))
                 .into_element()
-        }))
-}
-
-fn remove(label: &str, delete: impl Fn() + 'static + Copy) -> View {
-    let asking = signal(false);
-    view()
-        .child(dynamic(move || {
-            if asking.get() {
-                view()
-                    .flex_row()
-                    .child(button("取消", false, move || asking.set(false)))
-                    .child(button("确认删除", false, delete))
-            } else {
-                tool(
-                    "删除",
-                    "M4 6h16M9 6V3h6v3M6 6l1 15h10l1-15M10 10v7m4-7v7",
-                    move || asking.set(true),
-                )
-            }
-        }))
-        .label(label.to_owned())
-}
-fn profiles(s: Studio) -> View {
-    let name = signal(String::new());
-    let items = computed(move || s.prefs.with(|p| p.profiles.clone()));
-    let save = move || {
-        let value = name.get_untracked().trim().to_owned();
-        if items.with_untracked(|list| list.iter().any(|v| v.name == value)) {
-            s.message.set("方案名称已存在".into());
-            return;
-        }
-        s.prefs.update(|p| {
-            p.profiles.push(crate::application::Profile {
-                name: value,
-                paste: cfg!(windows).then_some(p.paste),
-                polish: p.polish,
-                polish_min_chars: Some(p.polish_min_chars),
-                auto_intent: Some(p.auto_intent),
-                level: p.level,
-                app_levels: p.app_levels,
-                digits: p.digits,
-                rules: p.rules,
-                context: p.context.clone(),
-            })
-        });
-        name.set(String::new())
-    };
-    view()
-        .gap(px(12.))
-        .child(
-            view()
-                .flex_row()
-                .gap(px(10.))
-                .child(
-                    editor(
-                        "方案名称",
-                        "方案名称",
-                        32.,
-                        move || name.get(),
-                        move |v| name.set(v.into()),
-                    )
-                    .flex_1(),
-                )
-                .child(
-                    button("保存当前方案", true, save)
-                        .disabled(move || name.with(|v| v.trim().is_empty())),
-                ),
-        )
-        .child(line(
-            if cfg!(windows) {
-                "应用方案会切换智能润色、处理时机、整理程度、中文数字转写、本地规则开关、上下文及输入方式。"
-            } else {
-                "应用方案会切换智能润色、处理时机、整理程度、中文数字转写、本地规则开关及上下文。"
-            },
-            12.,
-            theme().muted,
-        ))
-        .child(dynamic(move || {
-            view().children(
-                items
-                    .get()
-                    .into_iter()
-                    .enumerate()
-                    .map(move |(i, profile)| {
-                        let apply = move || {
-                            s.prefs.update(|p| {
-                                if let Some(paste) = profile.paste {
-                                    p.paste = paste;
-                                }
-                                let previous = p.polish_min_chars;
-                                if let Some(n) = profile.polish_min_chars {
-                                    p.polish_min_chars = n.min(Preferences::MAX_POLISH_MIN);
-                                }
-                                let expanded = !p.polish || p.polish_min_chars < previous;
-                                if profile.polish && expanded && p.dictation_route().is_some() {
-                                    p.polish = false;
-                                    s.message.set(
-                                        "已应用方案。如需发送听写文字，请手动开启智能润色。".into(),
-                                    );
-                                } else {
-                                    p.polish = profile.polish;
-                                }
-                                if let Some(enabled)=profile.auto_intent {p.auto_intent=enabled;}
-                                p.rules = profile.rules;
-                                p.level = profile.level.min(2);
-                                p.app_levels = profile.app_levels;
-                                p.digits = profile.digits;
-                                if !p.polish||expanded{p.clear_polish_access()}else if p.context!=profile.context{p.polish_consent=None;}
-                                p.context = profile.context.clone();
-                            })
-                        };
-                        row(
-                            &profile.name,
-                            view()
-                                .flex_row()
-                                .child(button("应用", false, apply).disabled(move||s.mode_locked()))
-                                .child(remove("删除方案", move || {
-                                    s.prefs.update(|p| {
-                                        p.profiles.remove(i);
-                                    })
-                                })),
-                        )
-                    }),
-            )
         }))
 }
