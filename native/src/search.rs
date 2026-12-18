@@ -146,6 +146,22 @@ const ITEMS: &[Hit] = &[
     hit(
         Settings,
         0,
+        "开机自启",
+        "启动设置",
+        "开机自启",
+        "开机自动启动 登录系统 自动启动 开机启动 launch at startup autostart boot login",
+    ),
+    hit(
+        Settings,
+        0,
+        "静默启动",
+        "启动设置",
+        "静默启动",
+        "直接驻留托盘 隐藏主窗口 后台 silent tray",
+    ),
+    hit(
+        Settings,
+        0,
         "界面模式",
         "外观",
         "界面模式",

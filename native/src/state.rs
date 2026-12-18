@@ -260,6 +260,22 @@ impl CaptionBuffer {
     }
 }
 
+// 两种模式的分区编号只在各自目录内有效，例如设置中的「引导与关于」和「诊断与数据」。
+fn visit(
+    memory: &mut std::collections::HashMap<(Page, bool), usize>,
+    from: (Page, bool),
+    current: usize,
+    to: (Page, bool),
+) -> usize {
+    memory.insert(from, current);
+    if from.0 == to.0 && to.0 == Page::Assistant {
+        return current;
+    }
+    memory
+        .get(&to)
+        .copied()
+        .unwrap_or_else(|| usize::from(to == (Page::Captions, true)))
+}
 impl Studio {
     pub fn new(persist: bool) -> Self {
         let message = signal(String::new());
@@ -350,8 +366,19 @@ impl Studio {
             let next = before.resolve(width, preferred, is_desktop());
             if before != next {
                 let page = s.page.get_untracked();
-                if next != Layout::Pro && s.tab.get_untracked() >= crate::panels::tabs(page).len() {
-                    s.tab.set(if page == Page::Captions { 1 } else { 0 })
+                if (before == Layout::Pro) != (next == Layout::Pro) {
+                    let selected = s.tab.get_untracked();
+                    let target = s.last_tab.with(|m| {
+                        visit(
+                            m,
+                            (page, before == Layout::Pro),
+                            selected,
+                            (page, next == Layout::Pro),
+                        )
+                    });
+                    let editing =
+                        page == Page::Captions && s.captions.edit.get_untracked().is_some();
+                    s.tab.set(if editing { 2 } else { target });
                 }
                 if page == Page::Assistant && before == Layout::Pro {
                     s.more.set(true)
@@ -410,12 +437,15 @@ impl Studio {
         self.more.set(false);
         if self.page.get_untracked() != page {
             let pro = self.layout.get_untracked() == Layout::Pro;
-            let tab = self.last_tab.with(|memory| {
-                memory.insert((self.page.get_untracked(), pro), self.tab.get_untracked());
-                memory.get(&(page, pro)).copied()
+            let tab = self.last_tab.with(|m| {
+                visit(
+                    m,
+                    (self.page.get_untracked(), pro),
+                    self.tab.get_untracked(),
+                    (page, pro),
+                )
             });
-            self.tab
-                .set(tab.unwrap_or_else(|| if pro && page == Page::Captions { 1 } else { 0 }));
+            self.tab.set(tab);
             self.trying.set(false);
         }
         self.page.set(page);
@@ -1191,6 +1221,29 @@ impl Studio {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn mode_switch_keeps_the_active_assistant_result() {
+        let mut memory = Default::default();
+        assert_eq!(
+            visit(
+                &mut memory,
+                (Page::Assistant, false),
+                5,
+                (Page::Assistant, true)
+            ),
+            5
+        );
+    }
+    #[test]
+    fn switching_modes_restores_each_directory_instead_of_reusing_an_index() {
+        let mut memory = Default::default();
+        let simple = (Page::Settings, false);
+        let pro = (Page::Settings, true);
+        assert_eq!(visit(&mut memory, simple, 2, pro), 0);
+        assert_eq!(visit(&mut memory, pro, 4, simple), 2);
+        assert_eq!(visit(&mut memory, simple, 1, pro), 4);
+        assert_eq!(visit(&mut memory, pro, 0, simple), 1);
+    }
     #[test]
     fn delayed_translation_only_pairs_with_visible_originals() {
         let mut b = CaptionBuffer::default();

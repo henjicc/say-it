@@ -117,6 +117,9 @@ fn Preview() -> impl IntoElement {
         Some("models") => Page::Models,
         _ => Page::Dictation,
     };
+    if pro {
+        s.layout.set(Layout::Pro);
+    }
     s.go(page);
     let dark = args.next().as_deref() == Some("dark");
     let tab = args

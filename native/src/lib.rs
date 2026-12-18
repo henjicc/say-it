@@ -38,6 +38,8 @@ mod settings;
 #[cfg(any(windows, target_os = "macos"))]
 mod shortcuts;
 #[cfg(any(windows, target_os = "macos"))]
+mod startup;
+#[cfg(any(windows, target_os = "macos"))]
 mod state;
 mod widgets;
 
@@ -149,7 +151,7 @@ fn desktop_app() -> AnyElement {
             studio_window(s);
         }
     });
-    if !std::env::args_os().any(|arg| arg == "--tray") {
+    if !startup::tray_only(s) {
         studio_window(s);
     }
     let mut panel = WindowAttributes::default();

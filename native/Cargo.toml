@@ -13,6 +13,7 @@ uuid = { version = "1", features = ["v4","serde"] }
 fancy-regex = "0.14"
 
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+auto-launch = "=0.5.0"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 similar = "2.7"
 fontdb = "0.24"

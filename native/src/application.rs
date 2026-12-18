@@ -42,6 +42,8 @@ impl Default for Shortcuts {
 #[serde(default)]
 pub struct Preferences {
     pub pro: bool,
+    pub silent_start: bool,
+    pub split_width: Option<u32>,
     pub shortcuts: Shortcuts,
     pub assistant_keys: [String; 3],
     pub theme: usize,

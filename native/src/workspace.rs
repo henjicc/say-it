@@ -16,7 +16,10 @@ pub fn workspace(s: Studio) -> View {
         }
     });
     let palette = computed(move || s.prefs.with(|p| p.colors));
-    let split = signal(420.);
+    let split = signal(
+        s.prefs
+            .with_untracked(|p| p.split_width.unwrap_or(420) as f32),
+    );
     let target = search::Target::new();
     let previous = stored((
         s.layout.get_untracked(),
@@ -458,7 +461,25 @@ fn clamp_width(left: f32, width: f32) -> f32 {
 fn divider(s: Studio, split: Signal<f32>) -> View {
     let t = theme();
     let origin = stored(0.);
-    let set = move |n| split.set(clamp_width(n, s.width.get_untracked()));
+    let dragging = signal(false);
+    let save = move |width: f32| {
+        split.set(width);
+        s.prefs
+            .update(|p| p.split_width = (width != 420.).then_some(width as u32));
+    };
+    let set = move |n| save(clamp_width(n, s.width.get_untracked()));
+    let finish = move || {
+        dragging.set(false);
+        let width = split.get_untracked();
+        if width != origin.get() {
+            save(width)
+        } else {
+            split.set(
+                s.prefs
+                    .with_untracked(|p| p.split_width.unwrap_or(420) as f32),
+            );
+        }
+    };
     view()
         .flex_none()
         .w(px(9.))
@@ -472,12 +493,22 @@ fn divider(s: Studio, split: Signal<f32>) -> View {
         .tooltip(line("拖动调宽，双击恢复默认", 12., t.fg))
         .claim_touches(TouchClaim::on_move())
         .on_responder_grant(move |_: &ResponderEvent| {
-            origin.replace(clamp_width(split.get_untracked(), s.width.get_untracked()));
+            dragging.set(true);
+            let start = clamp_width(split.get_untracked(), s.width.get_untracked());
+            split.set(start);
+            origin.replace(start);
         })
-        .on_responder_move(move |e: &ResponderEvent| set(origin.get() + e.gesture.delta.x.0))
+        .on_responder_move(move |e: &ResponderEvent| {
+            split.set(clamp_width(
+                origin.get() + e.gesture.delta.x.0,
+                s.width.get_untracked(),
+            ))
+        })
+        .on_responder_release(move |_: &ResponderEvent| finish())
+        .on_responder_terminate(move |_: &ResponderEvent| finish())
         .on_press(move |e: &PressEvent| {
             if e.clicks == 2 {
-                split.set(420.)
+                save(420.)
             }
         })
         .on_key_down(move |e: &KeyEvent| {
@@ -492,6 +523,23 @@ fn divider(s: Studio, split: Signal<f32>) -> View {
             }
         })
         .child(view().flex_1().w(px(1.)).bg(rgb(t.line)))
+        .child(
+            view()
+                .absolute()
+                .top(px(0.))
+                .bottom(px(0.))
+                .left(px(3.))
+                .w(px(3.))
+                .transition_colors()
+                .duration(duration(FAST))
+                .bg(move || -> AdaptiveColor {
+                    if dragging.get() {
+                        rgb(t.accent).into()
+                    } else {
+                        rgba(0).into()
+                    }
+                }),
+        )
         .hover(move |v| v.bg(rgb(t.soft)))
         .focus_visible(move |v| v.bg(rgb(t.soft)))
 }

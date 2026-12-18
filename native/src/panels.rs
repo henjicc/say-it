@@ -1103,6 +1103,7 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
             }),
         (Page::History, _) => crate::history::page(s),
         (Page::Settings, 0) => body
+            .when(pro, |v| v.child(crate::startup::panel(s, true)))
             .child(
                 view()
                     .mt(px(20.))
@@ -1210,7 +1211,10 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
                 )
             })
             .when(pro, |v| v.child(crate::about::guide(s, true)))
-            .when(!pro, |v| v.child(crate::history::settings(s, false)))
+            .when(!pro, |v| {
+                v.child(crate::startup::panel(s, false))
+                    .child(crate::history::settings(s, false))
+            })
             .when(s.layout.get_untracked() == Layout::Single, |v| {
                 v.child(row(
                     "模型与服务",
