@@ -22,6 +22,8 @@ mod windows_native;
 
 #[cfg(any(windows, target_os = "macos"))]
 mod about;
+#[cfg(windows)]
+mod answer;
 #[cfg(any(windows, target_os = "macos"))]
 mod audio_dsp;
 #[cfg(any(windows, target_os = "macos"))]
@@ -51,6 +53,9 @@ mod lab;
 mod mobile;
 #[cfg(any(windows, target_os = "macos"))]
 mod model_list;
+#[cfg(windows)]
+#[path = "../../src-tauri/src/desktop/native_win/platform.rs"]
+mod native_win;
 #[cfg(any(windows, target_os = "macos"))]
 mod onboarding;
 #[cfg(any(windows, target_os = "macos"))]
@@ -190,6 +195,8 @@ pub fn SayIt() -> impl IntoElement {
 #[cfg(any(windows, target_os = "macos"))]
 fn desktop_app() -> AnyElement {
     let s = Studio::new(true);
+    #[cfg(windows)]
+    answer::attach(s);
     #[cfg(windows)]
     cleanup(system_mute::restore_system_mute_if_active);
     cues::configure(s);

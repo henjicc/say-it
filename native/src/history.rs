@@ -44,6 +44,9 @@ pub struct Record {
     pairs: Vec<(String, String)>,
     #[serde(skip)]
     transient: bool,
+    #[cfg(windows)]
+    #[serde(skip)]
+    pub question_service: Option<crate::application::Service>,
 }
 impl Record {
     pub fn new(kind: &str, status: &str, text: String) -> Self {
@@ -59,6 +62,8 @@ impl Record {
             learning: Learning::None,
             pairs: vec![],
             transient: true,
+            #[cfg(windows)]
+            question_service: None,
         }
     }
     pub fn edit(&mut self, next: String) {
@@ -115,6 +120,35 @@ fn encode(entries: &[Record]) -> Result<String, String> {
     Ok(data)
 }
 impl History {
+    #[cfg(windows)]
+    pub fn questions(self) -> Vec<sayit_overlay_core::answer::HistoryItem> {
+        self.items.with_untracked(|items| {
+            items
+                .iter()
+                .filter(|r| r.question_service.is_some() && !r.text.is_empty())
+                .map(|r| sayit_overlay_core::answer::HistoryItem {
+                    id: r.id.to_string(),
+                    time_label: Local
+                        .timestamp_opt(r.created_at, 0)
+                        .single()
+                        .map(|t| t.format("%m/%d %H:%M").to_string())
+                        .unwrap_or_default(),
+                    title: r.source.chars().take(34).collect(),
+                    preview: r.text.chars().take(140).collect(),
+                })
+                .collect()
+        })
+    }
+    #[cfg(windows)]
+    pub fn question(self, id: &str) -> Option<Record> {
+        let id = Uuid::parse_str(id).ok()?;
+        self.items.with_untracked(|items| {
+            items
+                .iter()
+                .find(|r| r.id == id && r.question_service.is_some())
+                .cloned()
+        })
+    }
     pub fn generating_profile(self) -> bool {
         self.profile.running.get()
     }
@@ -431,6 +465,7 @@ fn article(s: Studio, record: Record, draft: Draft) -> View {
         .map(|v| v.format("%Y/%m/%d %H:%M").to_string())
         .unwrap_or_default();
     let kind = record.kind;
+    let question = kind == crate::engine::Task::Ask.usage();
     let status = record.status;
     let original = record.original;
     let source = record.source;
@@ -498,7 +533,11 @@ fn article(s: Studio, record: Record, draft: Draft) -> View {
                 body = body.child(disclosure(s, "系统输出", original.clone()));
             }
             if !source.is_empty() && source != current && source != original {
-                body = body.child(disclosure(s, "识别原文", source.clone()));
+                body = body.child(disclosure(
+                    s,
+                    if question { "提问" } else { "识别原文" },
+                    source.clone(),
+                ));
             }
             if pending {
                 body = body.child(line(description.clone(), 13., t.subtle)).child(

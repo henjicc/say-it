@@ -251,6 +251,10 @@ pub enum Event {
     Processing(Stage),
     Level(f32, u64),
     Partial(String),
+    AnswerDelta {
+        delta: String,
+        notes: String,
+    },
     Sentence(Cue, Vec<Cue>),
     Translation(u64, String),
     TranslationError(String),
@@ -1002,6 +1006,14 @@ impl Job {
                             let (system,prompt)=route.online_prompt(prompt,p.dictation_scene.unwrap_or("通用"));
                             let raw=crate::services::complete(service,self.credentials.clone(),&system,&prompt).await?;
                             route.online(raw,text)
+                        }else if task==Task::Ask && p.assistant.reasoning!=crate::services::Thinking::Model{
+                            let system=p.assistant.system(task,&self.command);
+                            let reply=bench::cloud(service,self.credentials.clone(),&system,text,p.assistant.reasoning,|_,delta,notes|{
+                                if !delta.is_empty() || !notes.is_empty(){
+                                    let _=self.tx.send(Event::AnswerDelta{delta:delta.into(),notes:notes.into()});
+                                }
+                            }).await?;
+                            Ok(Output::Text(reply.output.trim().to_owned()))
                         }else{
                             crate::services::request(service, self.credentials.clone(), task, text, &self.command,p).await.map(Output::Text)
                         }

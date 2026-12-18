@@ -197,6 +197,9 @@ pub struct Assistant {
     pub templates: [Collection; 3],
     pub source: String,
     pub target: String,
+    pub auto_fold: bool,
+    #[serde(default)]
+    pub reasoning: crate::services::Thinking,
 }
 impl Default for Assistant {
     fn default() -> Self {
@@ -208,6 +211,8 @@ impl Default for Assistant {
             }),
             source: "auto".into(),
             target: "zh".into(),
+            auto_fold: true,
+            reasoning: crate::services::Thinking::Low,
         }
     }
 }

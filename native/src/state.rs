@@ -371,7 +371,9 @@ pub struct Studio {
     align_file: Stored<Option<String>>,
     optimization: Stored<Option<Draft>>,
     pub assistant: Document,
-    responses: [Document; 6],
+    #[cfg(windows)]
+    pub answer: Stored<crate::answer::Session>,
+    pub(crate) responses: [Document; 6],
     job_tab: Stored<usize>,
     pub trials: [crate::template_panel::Trial; 3],
     pub trial: Signal<Option<usize>>,
@@ -593,6 +595,8 @@ impl Studio {
             pending_input: stored(false),
             pending_command: stored(false),
             assistant: Document::new(),
+            #[cfg(windows)]
+            answer: stored(Default::default()),
             responses: std::array::from_fn(|_| Document::new()),
             job_tab: stored(0),
             trials: std::array::from_fn(crate::template_panel::Trial::new),
@@ -904,6 +908,10 @@ impl Studio {
             {
                 self.output.set(None);
                 self.held.set(None);
+                if self.answer.with(|c| c.active()) {
+                    self.answer
+                        .with(|c| c.complete(self, &Err(reason.into()), false));
+                }
             }
             self.message.set(reason.into());
             return;
@@ -945,8 +953,16 @@ impl Studio {
                 Some((_, crate::delivery::Origin::Assistant(i))) => i,
                 _ => tab,
             };
-            self.job_tab.replace(tab);
-            if trial.is_none() && matches!(source, Source::Text(..)) {
+            #[cfg(windows)]
+            let follow_up = self.answer.with(|chat| chat.active());
+            #[cfg(not(windows))]
+            let follow_up = false;
+            self.job_tab.replace(if follow_up { 2 } else { tab });
+            if trial.is_none() && !follow_up && matches!(source, Source::Text(..)) {
+                #[cfg(windows)]
+                if let Source::Text(Task::Ask, question) = &source {
+                    self.answer.with(|chat| chat.manual(self, question));
+                }
                 self.pending_input.replace(false);
                 if tab == 1 {
                     self.pending_command.replace(false);
@@ -1223,11 +1239,13 @@ impl Studio {
                 }
                 match reply {
                     AssistantOutput::Definition(answer) => {
-                        self.responses[2].replace(answer);
+                        self.responses[2].replace(answer.clone());
+                        if self.answer.with(|chat| chat.definition(self, answer)) {
+                            return;
+                        }
                         if self.try_go(Page::Assistant) {
                             self.tab.set(2);
                             self.more.set(true);
-                            self.message.set("本地查词".into());
                         }
                     }
                     AssistantOutput::Review { tab, text, command } => {
@@ -1303,6 +1321,10 @@ impl Studio {
                 self.status.set(stage.status().into())
             }
             Update::Level(peak, time) => {
+                #[cfg(windows)]
+                if page == Page::Assistant {
+                    self.answer.with(|c| c.level(peak));
+                }
                 if activity == Activity::File && page != Page::Models {
                     self.waveform.with(|v| v.push(peak));
                 }
@@ -1324,13 +1346,30 @@ impl Studio {
                 self.translated.set(String::new());
                 self.message.set(error);
             }
+            Update::AnswerDelta { delta, notes } => {
+                if !self.cancel.get().load(Ordering::Acquire) {
+                    #[cfg(windows)]
+                    self.answer.with(|c| c.append(&delta, &notes));
+                    #[cfg(not(windows))]
+                    let _ = notes;
+                    self.partial.update(|s| s.push_str(&delta));
+                }
+            }
             Update::Partial(text) => {
+                #[cfg(windows)]
+                if page == Page::Assistant {
+                    self.answer.with(|c| c.partial(&text));
+                }
                 if page == Page::Captions {
                     self.show_caption(|buffer| buffer.partial = text.clone());
                 }
                 self.partial.set(text)
             }
-            Update::Sentence(cue, _) if page == Page::Assistant => self.partial.set(cue.text),
+            Update::Sentence(cue, _) if page == Page::Assistant => {
+                #[cfg(windows)]
+                self.answer.with(|c| c.partial(&cue.text));
+                self.partial.set(cue.text)
+            }
             Update::Sentence(cue, words) => {
                 self.partial.set(String::new());
                 if self.cues.with(|v| v.is_empty()) {
@@ -1435,6 +1474,12 @@ impl Studio {
                             crate::studio_window(self)
                         }
                     }
+                }
+                #[cfg(windows)]
+                if page == Page::Assistant
+                    && self.answer.with(|c| c.complete(self, &result, cancelled))
+                {
+                    return;
                 }
                 if let Some(tab) = self.trial.get_untracked() {
                     self.trial.set(None);

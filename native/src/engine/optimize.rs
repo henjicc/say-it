@@ -32,7 +32,7 @@ impl Job {
                     &system,
                     &user,
                     services::Thinking::Off,
-                    |_| {},
+                    |_, _, _| {},
                 );
                 let result = tokio::select! {
                     biased;

@@ -6,17 +6,9 @@ use std::time::Duration;
 // 与正式版共用绘制和 IPC 实现。发送端名也是共享内存名，两个进程必须独立。
 const PRESERVE_ACTIVE_SENDER: bool = true;
 const SPOUT_SENDER_NAME: &str = "SayIt Beta Live Captions";
-#[path = "../../src-tauri/src/desktop/native_win/graphics.rs"]
-mod graphics;
-use graphics::rgba;
-use graphics::*;
-#[path = "../../src-tauri/src/desktop/native_win/d2d.rs"]
-mod d2d;
+use crate::native_win::{RECREATE_TARGET, d2d, rgba, system_dpi};
 #[path = "../../src-tauri/src/desktop/native_win/spout.rs"]
 mod spout;
-fn system_dpi() -> u32 {
-    unsafe { windows::Win32::UI::HiDpi::GetDpiForSystem() }
-}
 
 pub fn start(appearance: Memo<CaptionStyle>) {
     spout::ensure_started();

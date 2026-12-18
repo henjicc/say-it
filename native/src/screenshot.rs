@@ -66,6 +66,7 @@ pub fn popup(s: Studio, kind: picker::Picker) -> bool {
         ClickCount => "clicks",
         GestureMode => "gesture",
         Template(_) => "template",
+        Reasoning => "reasoning",
         Font => "font",
         Anchor => "anchor",
         DefaultModel => "defaultmodel",
@@ -611,6 +612,7 @@ pub fn render_snapshot() -> Result<(), Box<dyn Error>> {
     let size = match std::env::args().nth(3).as_deref() {
         Some("phone" | "narrow") => (390, 844),
         Some("pro" | "simple") | None => (1060, 720),
+        Some("answer") => (0, 0),
         Some("recorder" | "indicator") => (260, 160),
         Some("compact") => (720, 600),
         _ => return Err("无效的预览模式".into()),
@@ -620,7 +622,16 @@ pub fn render_snapshot() -> Result<(), Box<dyn Error>> {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         OleInitialize(None)?;
     }
-    let result = render(size);
+    let result = if std::env::args_os().nth(3).is_some_and(|v| v == "answer") {
+        crate::answer::snapshot(
+            std::env::args_os().nth(5).is_some_and(|v| v == "dark"),
+            std::env::args().nth(11).as_deref(),
+            std::env::args_os().nth(10).is_some_and(|v| v == "busy"),
+            sample_time(),
+        )
+    } else {
+        render(size)
+    };
     unsafe {
         OleUninitialize();
     }

@@ -75,7 +75,7 @@ impl Measurement {
             .filter(|&dt| dt >= 200)
             .and_then(|dt| self.tokens.map(|n| n * 1000. / dt as f64));
     }
-    fn content(&mut self, delta: &Value, ms: Option<u64>) {
+    fn content(&mut self, delta: &Value, ms: Option<u64>, notes: &mut String) {
         let reasoning = delta["reasoning_content"]
             .as_str()
             .or_else(|| delta["reasoning"].as_str())
@@ -84,6 +84,7 @@ impl Measurement {
         if reasoning.is_empty() && text.is_empty() {
             return;
         }
+        notes.push_str(reasoning);
         self.output.push_str(text);
         self.estimated = true;
         let added: f64 = reasoning
@@ -111,6 +112,7 @@ struct Stream {
     usage: Option<f64>,
     finished: bool,
     pending: Vec<u8>,
+    notes: String,
 }
 impl Stream {
     fn push(&mut self, bytes: &[u8], ms: u64) -> Result<(), String> {
@@ -134,7 +136,8 @@ impl Stream {
                 return Err("模型服务中断了请求".into());
             }
             let choice = &event["choices"][0];
-            self.sample.content(&choice["delta"], Some(ms));
+            self.sample
+                .content(&choice["delta"], Some(ms), &mut self.notes);
             if let Some(reason) = choice["finish_reason"].as_str() {
                 if reason != "stop" {
                     return Err("模型未完整输出".into());
@@ -170,7 +173,7 @@ pub(super) async fn cloud(
     system: &str,
     text: &str,
     thinking: services::Thinking,
-    mut progress: impl FnMut(Measurement),
+    mut progress: impl FnMut(Measurement, &str, &str),
 ) -> Result<Measurement, String> {
     let start = Instant::now();
     let elapsed = || start.elapsed().as_millis() as u64;
@@ -184,7 +187,11 @@ pub(super) async fn cloud(
         let value = services::read_response(&mut response).await?;
         services::response_text(&value)?;
         let mut sample = Measurement::default();
-        sample.content(&value["choices"][0]["message"], None);
+        let mut notes = String::new();
+        sample.content(&value["choices"][0]["message"], None, &mut notes);
+        if !notes.is_empty() {
+            progress(Measurement::default(), "", &notes);
+        }
         sample.count(value["usage"]["completion_tokens"].as_f64(), elapsed());
         sample.finished = true;
         return Ok(sample);
@@ -192,6 +199,7 @@ pub(super) async fn cloud(
     let mut stream = Stream::default();
     let mut size = 0;
     let mut last = 0;
+    let mut shown = 0;
     while let Some(chunk) = response.chunk().await.map_err(|_| "模型响应中断")? {
         size += chunk.len();
         if size > services::MAX_REPLY_BYTES {
@@ -199,12 +207,23 @@ pub(super) async fn cloud(
         }
         let ms = elapsed();
         stream.push(&chunk, ms)?;
-        if ms - last >= 250 {
+        if ms - last >= 250
+            || ((shown < stream.sample.output.len() || !stream.notes.is_empty())
+                && (last == 0 || ms - last >= 48))
+        {
             last = ms;
             let output = std::mem::take(&mut stream.sample.output);
-            progress(stream.sample.clone());
+            progress(stream.sample.clone(), &output[shown..], &stream.notes);
+            stream.notes.clear();
+            shown = output.len();
             stream.sample.output = output;
         }
+    }
+    if !stream.pending.is_empty() {
+        stream.push(b"\n", elapsed())?
+    }
+    if !stream.notes.is_empty() {
+        progress(Measurement::default(), "", &stream.notes);
     }
     stream.finish(elapsed())
 }
@@ -260,7 +279,7 @@ impl Job {
                         let result=tokio::select!{
                             biased;
                             _=cancel.cancelled()=>break,
-                            result=cloud(&service,dir.clone(),&system,&text,thinking,|v|{let _=send(v);})=>result
+                            result=cloud(&service,dir.clone(),&system,&text,thinking,|v,_,_|{let _=send(v);})=>result
                         };
                         ok|=result.is_ok();
                         let mut sample=result.unwrap_or_else(Measurement::failed);
@@ -401,6 +420,7 @@ mod tests {
             430,
         )
         .unwrap();
+        assert_eq!(s.notes, "a");
         let sample = s.finish(510).unwrap();
         assert_eq!(
             (

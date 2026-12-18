@@ -286,21 +286,48 @@ pub(crate) fn polish_prompt(p: &Preferences) -> String {
         ["标准", "轻度", "深度"][p.level]
     )
 }
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Thinking {
     #[default]
     Model,
     Off,
     Low,
+    Medium,
     High,
+    XHigh,
+    Max,
 }
 impl Thinking {
+    pub const LEVELS: [Self; 7] = [
+        Self::Model,
+        Self::Off,
+        Self::Low,
+        Self::Medium,
+        Self::High,
+        Self::XHigh,
+        Self::Max,
+    ];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Model => "模型默认",
+            Self::Off => "关",
+            Self::Low => "低",
+            Self::Medium => "中",
+            Self::High => "高",
+            Self::XHigh => "超高",
+            Self::Max => "最大",
+        }
+    }
     fn effort(self) -> Option<&'static str> {
         match self {
             Self::Model => None,
             Self::Off => Some("none"),
             Self::Low => Some("low"),
+            Self::Medium => Some("medium"),
             Self::High => Some("high"),
+            Self::XHigh => Some("xhigh"),
+            Self::Max => Some("max"),
         }
     }
 }

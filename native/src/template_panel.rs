@@ -351,12 +351,38 @@ pub fn controls(s: Studio, tab: usize, pro: bool) -> View {
             v.child(dropdown(s, Picker::SourceLanguage))
                 .child(dropdown(s, Picker::TargetLanguage))
         })
-        .child(dropdown(s, Picker::Usage(task)));
+        .child(dropdown(s, Picker::Usage(task)))
+        .when(tab == 2, |v| {
+            v.child(dropdown(s, Picker::Reasoning).tooltip(line(
+                "思考档位取决于所选模型，较高档位可能增加耗时和费用。",
+                12.,
+                theme().fg,
+            )))
+        });
     #[cfg(windows)]
     let body = body.child(when(
         move || shortcuts::assistant_label(s, tab).is_some(),
         move || shortcuts::assistant_access(s, tab),
     ));
+    #[cfg(windows)]
+    let body = body.when(tab == 2, |v| {
+        v.child(
+            crate::panels::pref(s, "自动折叠为桌面挂起气泡", |p| {
+                &mut p.assistant.auto_fold
+            })
+            .tooltip(line(
+                "移开焦点后自动收起为屏幕右侧气泡，后台继续思考。",
+                12.,
+                theme().fg,
+            )),
+        )
+        .child(row(
+            "历史记录",
+            button("查看", false, move || {
+                s.answer.with(|chat| chat.history_window(s))
+            }),
+        ))
+    });
     if pro {
         body.child(manage(s, tab, false))
             .child(s.trials[tab].panel(s, tab))

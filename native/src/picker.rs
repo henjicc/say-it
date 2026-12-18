@@ -76,6 +76,7 @@ pub enum Picker {
     SourceLanguage,
     TargetLanguage,
     Template(usize),
+    Reasoning,
     #[cfg(windows)]
     ClickCount,
     #[cfg(windows)]
@@ -184,6 +185,7 @@ impl Picker {
             #[cfg(windows)]
             Self::GestureMode => "唤出后",
             Self::Template(_) => "当前模板",
+            Self::Reasoning => "深度思考",
             Self::Font => "字体",
             Self::Anchor => "位置",
             Self::HistoryType => "任务类型",
@@ -251,6 +253,7 @@ impl Picker {
             Self::ClickCount => format!("连击 {} 次", s.gestures.get().count),
             #[cfg(windows)]
             Self::GestureMode => gestures::MODES[s.gestures.get().direct as usize].into(),
+            Self::Reasoning => s.prefs.with(|p| p.assistant.reasoning.label().into()),
             Self::Template(tab) => s.prefs.with(|p| {
                 let c = &p.assistant.templates[tab];
                 c.label(c.active)
@@ -395,6 +398,9 @@ impl Picker {
                 .collect()),
             #[cfg(windows)]
             Self::GestureMode => Ok(gestures::MODES.map(String::from).to_vec()),
+            Self::Reasoning => Ok(services::Thinking::LEVELS
+                .map(|v| v.label().into())
+                .to_vec()),
             Self::Template(tab) => Ok(s.prefs.with_untracked(|p| {
                 let c = &p.assistant.templates[tab];
                 (0..c.items.len()).map(|i| c.label(i)).collect()
@@ -528,6 +534,9 @@ impl Picker {
                 .update(|v| v.count = index as u8 + gestures::MIN_MOUSE_RAPID_CLICK_COUNT),
             #[cfg(windows)]
             Self::GestureMode => s.gestures.update(|v| v.direct = index == 1),
+            Self::Reasoning => s
+                .prefs
+                .update(|p| p.assistant.reasoning = services::Thinking::LEVELS[index]),
             Self::Template(tab) => s
                 .prefs
                 .update(|p| p.assistant.templates[tab].active = index),

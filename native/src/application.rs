@@ -11,6 +11,7 @@ use local_rules_schema::LocalRule;
 
 #[cfg(windows)]
 pub(crate) mod diagnostics {
+    pub const STALL_SECONDS: f32 = 0.2;
     pub fn event(level: &str, name: &str, _: serde_json::Value) {
         eprintln!("[{level}] {name}");
     }

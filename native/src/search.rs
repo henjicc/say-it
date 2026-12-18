@@ -31,6 +31,23 @@ const fn hit(
 
 const ITEMS: &[Hit] = &[
     hit(
+        Page::Assistant,
+        2,
+        "深度思考",
+        "智能助手",
+        "深度思考",
+        "提问 思考档位 reasoning",
+    ),
+    #[cfg(windows)]
+    hit(
+        Page::Assistant,
+        2,
+        "自动折叠为桌面挂起气泡",
+        "智能助手",
+        "自动折叠为桌面挂起气泡",
+        "提问 失焦 回答窗",
+    ),
+    hit(
         Dictation,
         0,
         "自动识别意图",

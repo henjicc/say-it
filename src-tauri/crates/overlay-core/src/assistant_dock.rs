@@ -30,7 +30,7 @@ const NEAR_MID_SNAP_DELAY_SECS: f32 = 0.65;
 const CENTER_SNAP_DELAY_SECS: f32 = 1.15;
 const SNAP_ANIM_MIN_SECS: f32 = 0.28;
 const SNAP_ANIM_MAX_SECS: f32 = 0.42;
-const MAX_BUBBLES: usize = 5;
+pub const MAX_BUBBLES: usize = 5;
 
 /// 停靠栏贴边吸附方向（屏幕上下左右四边就近吸附）。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

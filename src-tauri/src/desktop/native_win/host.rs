@@ -35,7 +35,7 @@ use windows::Win32::System::Threading::{
 };
 
 #[link(name = "kernel32")]
-extern "system" {
+unsafe extern "system" {
     fn CreateWaitableTimerExW(
         timer_attributes: *const std::ffi::c_void,
         timer_name: PCWSTR,
@@ -576,7 +576,7 @@ unsafe extern "system" fn hub_window_proc(
             perform_idle_trim();
             LRESULT(0)
         }
-        _ => DefWindowProcW(hwnd, message, wparam, lparam),
+        _ => unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },
     }
 }
 
@@ -1502,7 +1502,7 @@ unsafe extern "system" fn window_proc<W: OverlaySpec>(
             update_inner::<W>(hwnd, now, false, false, |model, cx| model.on_frame(dt, cx));
         }
         WM_TIMER if wparam.0 == WAKEUP_TIMER => {
-            let _ = KillTimer(hwnd, WAKEUP_TIMER);
+            let _ = unsafe { KillTimer(hwnd, WAKEUP_TIMER) };
             with_state::<W, _>(hwnd, |state| {
                 state.clock.clear_wakeup();
             });
@@ -1570,7 +1570,7 @@ unsafe extern "system" fn window_proc<W: OverlaySpec>(
             // 滚轮消息带的是屏幕坐标。
             let (x, y) = client_point(lparam);
             let mut point = POINT { x, y };
-            let _ = ScreenToClient(hwnd, &mut point);
+            let _ = unsafe { ScreenToClient(hwnd, &mut point) };
             let dip = sayit_overlay_core::ui::gesture::client_to_dip(
                 (point.x, point.y),
                 window_dpi(hwnd),
@@ -1581,7 +1581,7 @@ unsafe extern "system" fn window_proc<W: OverlaySpec>(
         // 输入框获得焦点时自己画组字串：隐藏系统的组字窗口，只留候选窗。
         WM_IME_SETCONTEXT if ime_caret::<W>(hwnd).is_some() => {
             let lparam = LPARAM(lparam.0 & !(ISC_SHOWUICOMPOSITIONWINDOW as isize));
-            return DefWindowProcW(hwnd, message, wparam, lparam);
+            return unsafe { DefWindowProcW(hwnd, message, wparam, lparam) };
         }
         WM_IME_STARTCOMPOSITION if ime_caret::<W>(hwnd).is_some() => place_ime::<W>(hwnd),
         WM_IME_COMPOSITION if ime_caret::<W>(hwnd).is_some() => {
@@ -1611,7 +1611,7 @@ unsafe extern "system" fn window_proc<W: OverlaySpec>(
             let modifiers = modifiers();
             match key_of(wparam.0 as u16, modifiers) {
                 Some(key) => key_input::<W>(hwnd, KeyInput::Down { key, modifiers }, now),
-                None => return DefWindowProcW(hwnd, message, wparam, lparam),
+                None => return unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },
             }
         }
         WM_CHAR => {
@@ -1642,7 +1642,7 @@ unsafe extern "system" fn window_proc<W: OverlaySpec>(
         WM_DPICHANGED => {
             let dpi = (wparam.0 & 0xFFFF) as u32;
             let suggested = if lparam.0 != 0 {
-                px_rect(*(lparam.0 as *const RECT))
+                px_rect(unsafe { *(lparam.0 as *const RECT) })
             } else {
                 PxRect::default()
             };
@@ -1669,7 +1669,7 @@ unsafe extern "system" fn window_proc<W: OverlaySpec>(
             with_state::<W, _>(hwnd, |state| {
                 state.cached_area = None;
             });
-            return DefWindowProcW(hwnd, message, wparam, lparam);
+            return unsafe { DefWindowProcW(hwnd, message, wparam, lparam) };
         }
         WM_SETCURSOR if (lparam.0 & 0xffff) == HTCLIENT as isize => {
             let cursor = with_state::<W, _>(hwnd, |state| {
@@ -1679,17 +1679,17 @@ unsafe extern "system" fn window_proc<W: OverlaySpec>(
             })
             .flatten();
             if let Some(cursor) = cursor {
-                SetCursor(cursor);
+                unsafe { SetCursor(cursor) };
             }
             return LRESULT(1);
         }
         WM_DESTROY => {
-            let ptr = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) as *mut RefCell<Host<W>>;
+            let ptr = unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) } as *mut RefCell<Host<W>>;
             if !ptr.is_null() {
-                drop(Box::from_raw(ptr));
+                drop(unsafe { Box::from_raw(ptr) });
             }
         }
-        _ => return DefWindowProcW(hwnd, message, wparam, lparam),
+        _ => return unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },
     }
     LRESULT(0)
 }
