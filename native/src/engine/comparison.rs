@@ -56,33 +56,34 @@ impl Job {
         {
             self.send(Event::CompareDuration(ms))?
         }
-        let usage = self.settings.comparison.usage();
-        let mut sessions = Vec::new();
-        // 同一底座可以出现在多个格子里，只加载一次；所有识别器共用同一次采集或解码。
-        let mut prefs = self.settings.clone();
-        for model in self.settings.comparison.models() {
-            if self.stop.load(Ordering::Acquire) {
-                return Err("已取消对比".into());
+        let open = || {
+            let usage = self.settings.comparison.usage();
+            let mut sessions = Vec::new();
+            // 同一底座可以出现在多个格子里，只加载一次；所有识别器共用同一次采集或解码。
+            let mut prefs = self.settings.clone();
+            for model in self.settings.comparison.models() {
+                if self.cancel.load(Ordering::Acquire) {
+                    return Err("已取消对比".into());
+                }
+                prefs.selection.recognition.insert(usage, model);
+                match recognition::Session::prepare(&prefs, usage, self.cancel.clone())
+                    .and_then(|open| open())
+                {
+                    Ok(session) => sessions.push((model, session)),
+                    Err(e) => self.send(Event::Compared(model, Compared::Error(e)))?,
+                }
             }
-            prefs.selection.recognition.insert(usage, model);
-            match recognition::Session::new(&prefs, usage, self.cancel.clone()) {
-                Ok(session) => sessions.push((model, session)),
-                Err(e) => self.send(Event::Compared(model, Compared::Error(e)))?,
+            if sessions.is_empty() {
+                return Err("没有可用的识别模型".into());
             }
-        }
-        if sessions.is_empty() {
-            return Err("没有可用的识别模型".into());
-        }
+            Ok(sessions)
+        };
         let mut samples = 0u64;
-        let mut last = 0;
-        self.audio(
-            &mut |pcm| {
+        let sessions = self.audio(
+            open,
+            |sessions, pcm| {
                 samples += pcm.len() as u64;
                 let elapsed = samples * 1000 / u64::from(TARGET_SAMPLE_RATE);
-                if elapsed - last >= 100 {
-                    self.send(Event::Level(0., elapsed))?;
-                    last = elapsed;
-                }
                 let mut i = 0;
                 while i < sessions.len() {
                     let (model, session) = &mut sessions[i];

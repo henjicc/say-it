@@ -152,14 +152,14 @@ pub(super) enum Session {
     Sentence(Sentence),
 }
 impl Session {
-    pub fn new(
+    pub fn prepare(
         p: &Preferences,
         usage: Recognition,
         cancel: Arc<crate::cancellation::CancellationFlag>,
-    ) -> Result<Self, String> {
+    ) -> Result<impl FnOnce() -> Result<Self, String> + '_, String> {
         let model = p.speech_model(usage);
         let pack = Pack::speech(p, model)?;
-        match model {
+        Ok(move || match model {
             SpeechModel::Paraformer => {
                 let config = online::paraformer_config(
                     pack.path("encoder")?,
@@ -180,7 +180,7 @@ impl Session {
                 cancel,
                 !usage.uses_file_audio(),
             )?)),
-        }
+        })
     }
     pub fn accept(
         &mut self,
@@ -501,7 +501,8 @@ mod tests {
         let mut prefs = Preferences::default();
         for model in [SpeechModel::CohereNano, SpeechModel::Qwen06] {
             prefs.selection.recognition.insert(Recognition::File, model);
-            let mut session = Session::new(&prefs, Recognition::File, Arc::default()).unwrap();
+            let mut session =
+                Session::prepare(&prefs, Recognition::File, Arc::default()).unwrap()().unwrap();
             let stop = AtomicBool::new(false);
             assert!(
                 session
@@ -521,7 +522,8 @@ mod tests {
             .selection
             .recognition
             .insert(Recognition::File, SpeechModel::FunAsr);
-        let mut session = Session::new(&prefs, Recognition::File, Arc::default()).unwrap();
+        let mut session =
+            Session::prepare(&prefs, Recognition::File, Arc::default()).unwrap()().unwrap();
         let stop = AtomicBool::new(false);
         assert!(
             session
@@ -540,7 +542,8 @@ mod tests {
             .selection
             .recognition
             .insert(Recognition::File, SpeechModel::SenseVoice);
-        let mut session = Session::new(&prefs, Recognition::File, Arc::default()).unwrap();
+        let mut session =
+            Session::prepare(&prefs, Recognition::File, Arc::default()).unwrap()().unwrap();
         let silence = [0f32; RATE];
         let stop = AtomicBool::new(false);
         for _ in 0..61 {

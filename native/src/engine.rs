@@ -525,7 +525,7 @@ impl Job {
             Source::File(_, usage) => *usage,
             _ => Recognition::for_source(self.page, false),
         };
-        let mut session = recognition::Session::new(&self.settings, usage, self.cancel.clone())?;
+        let open = recognition::Session::prepare(&self.settings, usage, self.cancel.clone())?;
         let mut samples = 0u64;
         let mut lines = Vec::new();
         let filter = self.settings.subtitle_rules();
@@ -600,18 +600,15 @@ impl Job {
             }
             Ok(())
         };
-        let mut last_level = 0;
-        let mut feed = |pcm: &[f32]| {
-            samples += pcm.len() as u64;
-            let elapsed = samples * 1000 / TARGET_SAMPLE_RATE as u64;
-            if elapsed - last_level >= 80 {
-                let peak = pcm.iter().fold(0.0f32, |v, s| v.max(s.abs()));
-                self.send(Event::Level(peak, elapsed))?;
-                last_level = elapsed;
-            }
-            receive(session.accept(pcm, elapsed, &self.stop)?)
-        };
-        self.audio(&mut feed, recording)?;
+        let session = self.audio(
+            open,
+            |session, pcm| {
+                samples += pcm.len() as u64;
+                let elapsed = samples * 1000 / TARGET_SAMPLE_RATE as u64;
+                receive(session.accept(pcm, elapsed, &self.stop)?)
+            },
+            recording,
+        )?;
         if self.page == Page::Dictation {
             self.send(Event::Processing(Stage::Recognize))?;
         }
@@ -653,13 +650,27 @@ impl Job {
         Ok(correct(&self.corrections, result))
     }
 
-    fn audio(
+    fn audio<T>(
         &self,
-        feed: &mut impl FnMut(&[f32]) -> Result<(), String>,
+        open: impl FnOnce() -> Result<T, String>,
+        mut feed: impl FnMut(&mut T, &[f32]) -> Result<(), String>,
         recording: Option<&mut trace::Recording>,
-    ) -> Result<(), String> {
+    ) -> Result<T, String> {
+        let mut samples = 0u64;
+        let mut last_level = 0;
+        let mut meter = move |pcm: &[f32]| -> Result<(), String> {
+            samples += pcm.len() as u64;
+            let elapsed = samples * 1000 / u64::from(TARGET_SAMPLE_RATE);
+            if elapsed - last_level >= 80 {
+                let peak = pcm.iter().fold(0.0f32, |v, s| v.max(s.abs()));
+                self.send(Event::Level(peak, elapsed))?;
+                last_level = elapsed;
+            }
+            Ok(())
+        };
         match &self.source {
             Source::File(path, _) => {
+                let mut session = open()?;
                 self.send(Event::Status("正在转写"))?;
                 decode::decode_with_symphonia(
                     path.to_str().ok_or("文件路径不是有效的 Unicode")?,
@@ -670,13 +681,49 @@ impl Job {
                             Ok(())
                         }
                     },
-                    feed,
+                    &mut |pcm| {
+                        meter(pcm)?;
+                        feed(&mut session, pcm)
+                    },
                 )?;
+                Ok(session)
             }
-            Source::Live => self.record(feed, recording)?,
+            Source::Live => std::thread::scope(|scope| {
+                // 采音和松键独立于模型加载与推理。缓冲只存处理后的 16 kHz 单声道块。
+                let (tx, rx) = mpsc::sync_channel(2048);
+                let input = std::thread::Builder::new()
+                    .name("sayit-record".into())
+                    .spawn_scoped(scope, move || {
+                        self.record(
+                            &mut |pcm| {
+                                meter(pcm)?;
+                                tx.try_send(pcm.to_vec()).map_err(|e| match e {
+                                    mpsc::TrySendError::Full(_) => {
+                                        "识别速度跟不上录音，已中止以避免丢字".into()
+                                    }
+                                    mpsc::TrySendError::Disconnected(_) => "已停止识别".into(),
+                                })
+                            },
+                            recording,
+                        )
+                    })
+                    .map_err(|e| e.to_string())?;
+                let result = open().and_then(|mut session| {
+                    for pcm in rx {
+                        feed(&mut session, &pcm)?;
+                    }
+                    Ok(session)
+                });
+                if result.is_err() {
+                    self.stop.store(true, Ordering::Release);
+                }
+                let captured = input.join().map_err(|_| "录音线程异常退出")?;
+                let session = result?;
+                captured?;
+                Ok(session)
+            }),
             Source::Text(..) | Source::Replay(_) | Source::Benchmark(_) => unreachable!(),
         }
-        Ok(())
     }
 
     fn record(

@@ -289,6 +289,68 @@ fn run(commands: mpsc::Receiver<Command>) {
 mod tests {
     use super::*;
     #[test]
+    fn release_during_model_load_preserves_buffered_audio() {
+        let (input, commands) = mpsc::channel();
+        let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let mut settings = Preferences::default();
+        settings.cues.enabled = false;
+        settings.mute_system_audio = false;
+        let job = Job {
+            page: Page::Dictation,
+            source: Source::Live,
+            mic: Input(Some(input)),
+            settings,
+            tx,
+            corrections: Vec::new(),
+            command: String::new(),
+            credentials: None,
+            cue_dir: None,
+            stop: Arc::default(),
+            cancel: Arc::default(),
+        };
+        let count = job
+            .audio(
+                || {
+                    let Command::Begin(_, reply) =
+                        commands.recv_timeout(Duration::from_secs(2)).unwrap()
+                    else {
+                        panic!()
+                    };
+                    let (audio, rx) = mpsc::channel();
+                    reply
+                        .send(Ok(Capture {
+                            rate: 16000,
+                            converter: MonoResampler::new(16000).unwrap(),
+                            rx,
+                            overrun: Arc::default(),
+                        }))
+                        .unwrap();
+                    audio
+                        .send(Ok(Chunk {
+                            at: Instant::now(),
+                            samples: vec![0.; 3200],
+                        }))
+                        .unwrap();
+                    assert!(matches!(events.blocking_recv(), Some(Event::Recording)));
+                    assert!(matches!(events.blocking_recv(), Some(Event::Level(_, _))));
+                    job.stop.store(true, Ordering::Release);
+                    assert!(matches!(
+                        commands.recv_timeout(Duration::from_secs(2)),
+                        Ok(Command::End)
+                    ));
+                    drop(audio);
+                    Ok(0)
+                },
+                |count, pcm| {
+                    *count += pcm.len();
+                    Ok(())
+                },
+                None,
+            )
+            .unwrap();
+        assert!(count > 0);
+    }
+    #[test]
     fn standby_keeps_only_the_last_300ms_across_packets() {
         let mut buf = VecDeque::new();
         retain_tail(&mut buf, vec![1.; 250], 1000);
