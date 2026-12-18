@@ -1100,145 +1100,145 @@ fn demo_stage(pro: bool, layout: Signal<(f32, f32)>) -> View {
         })
 }
 
-pub fn scene(s: Studio) -> AnyElement {
+pub fn scene(s: Studio, section_id: impl Fn() -> usize + 'static) -> AnyElement {
     let layout = signal((1., 44.));
     let pro = s.layout.get_untracked() == Layout::Pro;
-    let last = stored(s.tab.get_untracked());
     let filled = computed(move || s.draft.text.with(|v| !v.trim().is_empty()));
     demo_stage(pro, layout)
-        .child(dynamic(move || {
-            let tab = s.tab.get().min(2);
-            #[cfg(windows)]
-            let (shake, direct, rapid) = {
-                let settings = s.gestures.get();
-                let shake = if pro {
-                    s.tab.get() == 6
-                } else {
-                    tab == 2 && settings.shake
-                };
-                let rapid =
-                    tab == 2 && (!pro || s.tab.get() == 6) && !settings.shake && settings.rapid;
-                (
-                    shake || rapid,
-                    (shake || rapid) && settings.direct,
-                    rapid.then_some(settings.count),
-                )
-            };
-            #[cfg(not(windows))]
-            let (shake, direct, rapid) = (false, false, None::<u8>);
-            let live = s.trying.get() || matches!(s.busy.get(), Some((Page::Dictation, _)));
-            let clock = if live {
-                let clock = animated_value(0.);
-                effect(move || {
-                    clock.set(
-                        if matches!(s.busy.get(), Some((Page::Dictation, Activity::Processing))) {
-                            52.
-                        } else if matches!(s.busy.get(), Some((Page::Dictation, _))) {
-                            50.
-                        } else if filled.get() {
-                            80.
-                        } else {
-                            0.
-                        },
-                    )
-                });
-                clock
-            } else {
-                timeline(
-                    s,
-                    if direct {
-                        8000.
+        .child(cross_slide(
+            true,
+            section_id,
+            |old, new| SlideMotion::Horizontal(new > old),
+            move |section| {
+                let tab = section.min(2);
+                #[cfg(windows)]
+                let (shake, direct, rapid) = {
+                    let settings = s.gestures.get();
+                    let shake = if pro {
+                        section == 6
                     } else {
-                        [8000., 6500., 5000.][tab]
-                    },
-                    [50., 82., 37.][tab],
-                )
-            };
-            let field = if live {
-                live_scene(s, tab, clock, shake, direct)
-            } else if tab == 1 {
-                polished(s, clock)
-            } else {
-                spoken(s, clock, tab, shake, direct, rapid)
-            };
-            let first = shortcuts::prompt(s);
-            let end = if shortcuts::hold(s) {
-                "说话，松开结束"
-            } else {
-                "说话，再按一下结束"
-            };
-            let clicks = rapid
-                .map(|n| format!("左键连击 {n} 次"))
-                .unwrap_or_default();
-            let labels = match tab {
-                2 if rapid.is_some() && direct => {
-                    [&clicks[..], "说话，再次连击", "文字出现在输入框"]
-                }
-                2 if rapid.is_some() => [&clicks[..], "点球说话，再点一下", "文字出现在输入框"],
-                1 if live => [first.as_str(), end, "润色后的文字出现在框内"],
-                1 => ["口语原话", "删掉口头语、改写措辞", "整理好的文字"],
-                2 if direct => ["晃动鼠标", "说话", "文字出现在输入框"],
-                2 if shake => [
-                    "晃动鼠标，点出现的悬浮球",
-                    "说话，再点一下",
-                    "文字出现在输入框",
-                ],
-                2 => ["点悬浮球", "说话，再点一下", "文字出现在输入框"],
-                _ => [first.as_str(), end, "文字出现在输入框"],
-            };
-            let labels = labels.map(str::to_owned);
-            let (scale, y) = layout.get();
-            let content = view()
-                .w_full()
-                .h_full()
-                .items_center()
-                .child(
-                    view()
-                        .absolute()
-                        .top(px(y))
-                        .w(px(440.))
-                        .h(px(160.))
-                        .scale(scale)
-                        .transform_origin(nsh_core::TransformOrigin {
-                            y: px(0.).into(),
-                            ..Default::default()
-                        })
-                        .child(field),
-                )
-                .child(
-                    view()
-                        .child(dynamic(move || {
-                            let current = if live {
-                                Some(if s.busy.get().is_some_and(|v| v.0 == Page::Dictation) {
-                                    1
-                                } else if filled.get() {
-                                    2
-                                } else {
-                                    0
-                                })
+                        tab == 2 && settings.shake
+                    };
+                    let rapid =
+                        tab == 2 && (!pro || section == 6) && !settings.shake && settings.rapid;
+                    (
+                        shake || rapid,
+                        (shake || rapid) && settings.direct,
+                        rapid.then_some(settings.count),
+                    )
+                };
+                #[cfg(not(windows))]
+                let (shake, direct, rapid) = (false, false, None::<u8>);
+                let live = s.trying.get() || matches!(s.busy.get(), Some((Page::Dictation, _)));
+                let clock = if live {
+                    let clock = animated_value(0.);
+                    effect(move || {
+                        clock.set(
+                            if matches!(s.busy.get(), Some((Page::Dictation, Activity::Processing)))
+                            {
+                                52.
+                            } else if matches!(s.busy.get(), Some((Page::Dictation, _))) {
+                                50.
+                            } else if filled.get() {
+                                80.
                             } else {
-                                None
-                            };
-                            steps(
-                                clock,
-                                labels.each_ref().map(String::as_str),
-                                if direct { 0 } else { tab },
-                                scale <= 1.,
-                                current,
-                            )
-                        }))
-                        .absolute()
-                        .bottom(px(12.))
-                        .flex_none()
-                        .scale(if scale < 1. { scale } else { 1. }),
-                );
-            let previous = last.replace(tab);
-            if tab == previous {
-                content
-            } else {
-                entrance(content, if tab > previous { 16. } else { -16. })
-            }
-        }))
+                                0.
+                            },
+                        )
+                    });
+                    clock
+                } else {
+                    timeline(
+                        s,
+                        if direct {
+                            8000.
+                        } else {
+                            [8000., 6500., 5000.][tab]
+                        },
+                        [50., 82., 37.][tab],
+                    )
+                };
+                let field = if live {
+                    live_scene(s, tab, clock, shake, direct)
+                } else if tab == 1 {
+                    polished(s, clock)
+                } else {
+                    spoken(s, clock, tab, shake, direct, rapid)
+                };
+                let first = shortcuts::prompt(s);
+                let end = if shortcuts::hold(s) {
+                    "说话，松开结束"
+                } else {
+                    "说话，再按一下结束"
+                };
+                let clicks = rapid
+                    .map(|n| format!("左键连击 {n} 次"))
+                    .unwrap_or_default();
+                let labels = match tab {
+                    2 if rapid.is_some() && direct => {
+                        [&clicks[..], "说话，再次连击", "文字出现在输入框"]
+                    }
+                    2 if rapid.is_some() => [&clicks[..], "点球说话，再点一下", "文字出现在输入框"],
+                    1 if live => [first.as_str(), end, "润色后的文字出现在框内"],
+                    1 => ["口语原话", "删掉口头语、改写措辞", "整理好的文字"],
+                    2 if direct => ["晃动鼠标", "说话", "文字出现在输入框"],
+                    2 if shake => [
+                        "晃动鼠标，点出现的悬浮球",
+                        "说话，再点一下",
+                        "文字出现在输入框",
+                    ],
+                    2 => ["点悬浮球", "说话，再点一下", "文字出现在输入框"],
+                    _ => [first.as_str(), end, "文字出现在输入框"],
+                };
+                let labels = labels.map(str::to_owned);
+                let (scale, y) = layout.get();
+                let content = view()
+                    .w_full()
+                    .h_full()
+                    .items_center()
+                    .child(
+                        view()
+                            .absolute()
+                            .top(px(y))
+                            .w(px(440.))
+                            .h(px(160.))
+                            .scale(scale)
+                            .transform_origin(nsh_core::TransformOrigin {
+                                y: px(0.).into(),
+                                ..Default::default()
+                            })
+                            .child(field),
+                    )
+                    .child(
+                        view()
+                            .child(dynamic(move || {
+                                let current = if live {
+                                    Some(if s.busy.get().is_some_and(|v| v.0 == Page::Dictation) {
+                                        1
+                                    } else if filled.get() {
+                                        2
+                                    } else {
+                                        0
+                                    })
+                                } else {
+                                    None
+                                };
+                                steps(
+                                    clock,
+                                    labels.each_ref().map(String::as_str),
+                                    if direct { 0 } else { tab },
+                                    scale <= 1.,
+                                    current,
+                                )
+                            }))
+                            .absolute()
+                            .bottom(px(12.))
+                            .flex_none()
+                            .scale(if scale < 1. { scale } else { 1. }),
+                    );
+                content.bg(rgb(if pro { theme().bg } else { theme().stage }))
+            },
+        ))
         .into_element()
 }
 fn activity(s: Studio, kind: Activity) -> View {

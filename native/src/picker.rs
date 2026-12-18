@@ -914,7 +914,7 @@ pub fn dropdown(s: Studio, kind: Picker) -> View {
             row(name, trigger)
         })
         .child(dynamic(move || {
-            let Some(pos) = place.get() else {
+            let Some(pos) = place.get().filter(|_| !outgoing()) else {
                 return view().h(px(0.)).into_element();
             };
             let phase = animated_value(if s.preview || reduce_motion() { 1. } else { 0. });

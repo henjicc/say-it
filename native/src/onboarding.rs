@@ -538,70 +538,22 @@ impl Guide {
         }
         self.step.set(step + 1);
     }
-    fn panes(self, h: Signal<f32>) -> AnyElement {
-        let step = self.step;
-        let last = stored(step.get_untracked());
-        let visible = signal(vec![last.get()]);
-        effect(move || {
-            let next = step.get();
-            let from = last.replace(next);
-            if from == next || reduce_motion() {
-                visible.set(vec![next]);
-                return;
-            }
-            visible.set(vec![from, next]);
-            // 切换时取消上一步的计时，快速前进再返回时沿用仍在场的面板。
-            spawn(async move {
-                timer(std::time::Duration::from_millis(380)).await;
-                visible.set(vec![next]);
-            });
-        });
-        each(
-            visible,
-            |i| *i,
-            move |item, _| {
-                let i = item.get_untracked();
-                let from = visible.with_untracked(|v| v[0]);
-                let start = if from == i {
-                    0.
-                } else if from < i {
-                    48.
-                } else {
-                    -48.
-                };
-                let x = animated_value(start);
-                let opacity = animated_value(if from == i { 1. } else { 0. });
-                effect(move || {
-                    let active = step.get();
-                    let ease = Easing::Bezier(0.22, 1., 0.36, 1.);
-                    let ms = duration(if active == i { 380. } else { 340. });
-                    let exit = if active > i { -48. } else { 48. };
-                    let _ = x.timing(if active == i { 0. } else { exit }, ms, ease);
-                    let _ = opacity.timing(if active == i { 1. } else { 0. }, ms, ease);
-                });
-                view()
-                    .absolute()
-                    .inset(px(0.))
-                    .bg(rgb(theme().bg))
-                    .pointer_events(move || {
-                        if step.get() == i {
-                            nsh_core::PointerEvents::Auto
-                        } else {
-                            nsh_core::PointerEvents::None
-                        }
-                    })
-                    .bind_translate_x(&x)
-                    .bind_opacity(&opacity)
-                    .child(scroll_fade(
-                        self.s.preview,
-                        view()
-                            .w_full()
-                            .min_h(move || Length::from(px(h.get())))
-                            .when(i <= 1, |v| v.justify_center())
-                            .px(px(4.))
-                            .py(px(8.))
-                            .child(self.page(i)),
-                    ))
+    fn panes(self, h: Signal<f32>) -> View {
+        cross_slide(
+            true,
+            move || self.step.get(),
+            |old, new| SlideMotion::Guide(new > old),
+            move |i| {
+                view().flex_1().bg(rgb(theme().bg)).child(scroll_fade(
+                    self.s.preview,
+                    view()
+                        .w_full()
+                        .min_h(move || Length::from(px(h.get())))
+                        .when(i <= 1, |v| v.justify_center())
+                        .px(px(4.))
+                        .py(px(8.))
+                        .child(self.page(i)),
+                ))
             },
         )
     }
@@ -719,7 +671,7 @@ pub fn show(s: Studio) -> AnyElement {
         let arg = std::env::args().nth(11).unwrap_or_default();
         if arg == "guideslide" {
             spawn(async move {
-                timer(std::time::Duration::from_millis(400)).await;
+                crate::screenshot::transition().await;
                 step.set(1);
             });
         } else if let Some(n) = arg

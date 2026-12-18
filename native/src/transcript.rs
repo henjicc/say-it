@@ -346,7 +346,7 @@ fn export_menu(s: Studio, summary: Signal<bool>, editing: Signal<bool>) -> View 
                 .child(line("导出", 12., t.fg)),
         )
         .child(dynamic(move || {
-            if !opened.get() {
+            if !opened.get() || outgoing() {
                 return view().into_element();
             }
             let item = move |name: &'static str, extension: &'static str, md| {
@@ -615,24 +615,29 @@ pub fn dialogue(s: Studio, inline: bool) -> View {
                 ))
                 .child(export_menu(s, summary, editing)),
         );
-    let body = dynamic(move || {
-        if summary.get() {
-            return entrance(summary_panel(s), 16.);
-        }
-        if editing.get() {
-            return view().p(px(20.)).child(editor(
-                "编辑对话",
-                "每个识别片段一行",
-                300.,
-                move || doc.text.get(),
-                move |v| {
-                    doc.text.set(v.to_owned());
-                    doc.recording.update(|r| r.summary.clear());
-                },
-            ));
-        }
-        entrance(dialogue_rows(s, query, player), -16.)
-    });
+    let body = cross_slide(
+        false,
+        move || summary.get(),
+        |_, next| SlideMotion::Horizontal(next),
+        move |show_summary| {
+            if show_summary {
+                return summary_panel(s).bg(rgb(t.bg));
+            }
+            if editing.get() {
+                return view().p(px(20.)).child(editor(
+                    "编辑对话",
+                    "每个识别片段一行",
+                    300.,
+                    move || doc.text.get(),
+                    move |v| {
+                        doc.text.set(v.to_owned());
+                        doc.recording.update(|r| r.summary.clear());
+                    },
+                ));
+            }
+            dialogue_rows(s, query, player).bg(rgb(t.bg))
+        },
+    );
     view()
         .flex_1()
         .min_h(px(350.))

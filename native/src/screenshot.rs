@@ -19,6 +19,13 @@ use windows_nsh::Win32::{
     UI::{HiDpi::*, WindowsAndMessaging::*},
 };
 
+// 截图计时以场景实际触发为准，不能把首次创建字体、窗口的时间算进动画。
+static TRANSITION: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+pub async fn transition() {
+    timer(Duration::from_millis(400)).await;
+    TRANSITION.get_or_init(Instant::now);
+}
+
 fn expanded() -> bool {
     std::env::args_os().nth(8).is_some_and(|v| v == "expanded")
 }
@@ -372,7 +379,7 @@ fn Preview() -> impl IntoElement {
         Some(name) if name.starts_with("guide") => s.modal.set(Some(crate::onboarding::DIALOG)),
         Some("switchmode") => {
             spawn(async move {
-                timer(Duration::from_millis(400)).await;
+                transition().await;
                 s.switch_execution(application::ExecutionMode::Local);
             });
         }
@@ -392,7 +399,7 @@ fn Preview() -> impl IntoElement {
                 });
             }
             spawn(async move {
-                timer(Duration::from_millis(400)).await;
+                transition().await;
                 s.go(page);
                 s.tab.set(tab);
                 if page == Page::Assistant {
@@ -492,6 +499,10 @@ fn render(size: (i32, i32)) -> Result<(Vec<u8>, u32, u32), Box<dyn Error>> {
     app.load(Root::new::<Preview>(|| ()).app_id(id).into());
     let start = Instant::now();
     let sample = sample_time();
+    let timed_transition = matches!(
+        std::env::args().nth(11).as_deref(),
+        Some("navigate" | "switchtab" | "guideslide" | "switchmode")
+    );
     let deadline = start + sample.unwrap_or_default() + Duration::from_secs(6);
     let mut previous = None;
     let result = loop {
@@ -506,7 +517,16 @@ fn render(size: (i32, i32)) -> Result<(Vec<u8>, u32, u32), Box<dyn Error>> {
             break Err("预览窗口未产生稳定画面".into());
         }
         std::thread::sleep(Duration::from_millis(12));
-        if start.elapsed() < sample.unwrap_or(Duration::from_millis(600)) {
+        let elapsed = if timed_transition && sample.is_some_and(|d| d >= Duration::from_millis(400))
+        {
+            let Some(at) = TRANSITION.get() else {
+                continue;
+            };
+            Duration::from_millis(400) + at.elapsed()
+        } else {
+            start.elapsed()
+        };
+        if elapsed < sample.unwrap_or(Duration::from_millis(600)) {
             continue;
         }
         let frame = capture(hwnd)?;

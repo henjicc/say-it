@@ -2140,7 +2140,7 @@ fn color_picker(s: Studio, name: &'static str, key: ColorSetting, small: bool) -
         })
         .child(face)
         .child(dynamic(move || {
-            if !opened.get() {
+            if !opened.get() || outgoing() {
                 return view().into_element();
             }
             let draft = signal(current.get_untracked());

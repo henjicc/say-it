@@ -520,7 +520,7 @@ pub fn field(s: Studio, target: Target) -> View {
             },
         ))
         .child(dynamic(move || {
-            if !shown.get() {
+            if !shown.get() || outgoing() {
                 return view().into_element();
             }
             let phase = animated_value(if s.preview { 1. } else { 0. });

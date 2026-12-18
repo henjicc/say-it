@@ -3,6 +3,31 @@ use Page::*;
 use application::Export;
 use panels::{controls, primary, tabs};
 
+fn navigation_motion(
+    (last_mode, last_page, _): (Layout, Page, bool),
+    (mode, page, detail): (Layout, Page, bool),
+) -> SlideMotion {
+    let rank = |p| {
+        [
+            Dictation, Assistant, Captions, Transcript, Models, Lexicon, Developer, History,
+            Settings,
+        ]
+        .iter()
+        .position(|&v| v == p)
+        .unwrap_or_default()
+    };
+
+    if last_mode != mode {
+        SlideMotion::Horizontal(mode == Layout::Pro)
+    } else if page == last_page {
+        SlideMotion::Horizontal(detail)
+    } else if mode == Layout::Pro {
+        SlideMotion::Vertical(rank(page) > rank(last_page))
+    } else {
+        SlideMotion::Main((page as usize) > (last_page as usize))
+    }
+}
+
 pub fn workspace(s: Studio) -> View {
     shortcuts::bind(s, false);
     about::observe_environment(s);
@@ -21,6 +46,69 @@ pub fn workspace(s: Studio) -> View {
         s.prefs
             .with_untracked(|p| p.split_width.unwrap_or(420) as f32),
     );
+    let short = computed(move || s.width.get() < 820.);
+    view()
+        .flex_1()
+        .flex_col()
+        .p_safe_area()
+        .font_family(FONT)
+        .on_layout(move |b: &Bounds<Points>| s.width.set(b.size.width.0))
+        .child(dynamic(move || {
+            nsh_core::element::provide_context(Theme::resolve(palette.get(), dark()));
+            let t = theme();
+            view()
+                .flex_1()
+                .flex_col()
+                .bg(rgb(t.bg))
+                .child(dynamic(move || {
+                    toolbar(s, s.page.get(), s.layout.get(), short.get())
+                }))
+                .child(notice(s))
+                .child(dialog(s))
+                .child(
+                    view()
+                        .flex_1()
+                        .min_h(px(0.))
+                        .flex_row()
+                        .child(when(
+                            move || s.layout.get() == Layout::Pro,
+                            move || dynamic(move || rail(s, s.page.get())),
+                        ))
+                        .child(cross_slide(
+                            true,
+                            move || {
+                                let mode = s.layout.get();
+                                let page = s.page.get();
+                                (
+                                    mode,
+                                    page,
+                                    page == Assistant && mode != Layout::Pro && s.more.get(),
+                                )
+                            },
+                            navigation_motion,
+                            move |(mode, page, detail)| {
+                                let body = if page == Assistant && mode != Layout::Pro && !detail {
+                                    panels::more(s)
+                                } else {
+                                    workspace_body(s, page, mode, split)
+                                };
+                                body.bg(rgb(t.bg))
+                            },
+                        )),
+                )
+        }))
+}
+
+fn select_tab(s: Studio, tab: usize) {
+    if s.page.get_untracked() == Captions && !s.finish_caption() {
+        return;
+    }
+    if s.busy.get_untracked().is_none() {
+        s.trying.set(false)
+    }
+    s.tab.set(tab);
+}
+fn workspace_body(s: Studio, page: Page, mode: Layout, split: Signal<f32>) -> View {
     let target = search::Target::new();
     #[cfg(windows)]
     if s.preview
@@ -37,106 +125,30 @@ pub fn workspace(s: Studio) -> View {
             target.scroll.scroll_to(point(px(0.), px(y)), false);
         });
     }
-    let previous = stored((
-        s.layout.get_untracked(),
-        s.page.get_untracked(),
-        s.more.get_untracked(),
-    ));
-    let short = computed(move || s.width.get() < 820.);
-    view()
-        .flex_1()
-        .flex_col()
-        .p_safe_area()
-        .font_family(FONT)
-        .on_layout(move |b: &Bounds<Points>| s.width.set(b.size.width.0))
-        .child(dynamic(move || {
-            nsh_core::element::provide_context(Theme::resolve(palette.get(), dark()));
-            let t = theme();
-            let mode = s.layout.get();
-            let page = s.page.get();
-            let detail = page == Assistant && mode != Layout::Pro && s.more.get();
-            let (last_mode, last_page, last_detail) = previous.replace((mode, page, detail));
-            let vertical = mode == Layout::Pro;
-            let rank = |p| {
-                [
-                    Dictation, Assistant, Captions, Transcript, Models, Lexicon, Developer,
-                    History, Settings,
-                ]
-                .iter()
-                .position(|&v| v == p)
-                .unwrap_or_default()
-            };
-            let distance = if vertical { 12. } else { 20. };
-            let slide = if last_mode != mode {
-                if mode == Layout::Pro { 16. } else { -16. }
-            } else if page == last_page && detail != last_detail {
-                if detail { 16. } else { -16. }
-            } else if page == last_page {
-                0.
-            } else if if vertical {
-                rank(page) > rank(last_page)
-            } else {
-                (page as usize) > (last_page as usize)
-            } {
-                distance
-            } else {
-                -distance
-            };
-            let body = if page == Assistant && mode != Layout::Pro && !s.more.get() {
-                panels::more(s)
-            } else {
-                workspace_body(s, page, mode, split, target)
-            };
-            view()
-                .flex_1()
-                .flex_col()
-                .bg(rgb(t.bg))
-                .child(dynamic(move || toolbar(s, page, mode, short.get())))
-                .child(notice(s))
-                .child(dialog(s))
-                .child(if slide == 0. {
-                    body
-                } else {
-                    cross_slide(
-                        body.bg(rgb(t.bg)),
-                        slide,
-                        vertical,
-                        !vertical && last_page != page,
-                    )
-                })
-        }))
-}
-
-fn select_tab(s: Studio, tab: usize) {
-    if s.page.get_untracked() == Captions && !s.finish_caption() {
-        return;
-    }
-    if s.busy.get_untracked().is_none() {
-        s.trying.set(false)
-    }
-    s.tab.set(tab);
-}
-fn workspace_body(
-    s: Studio,
-    page: Page,
-    mode: Layout,
-    split: Signal<f32>,
-    target: search::Target,
-) -> View {
     let t = theme();
     let compact = mode == Layout::Single;
     let pro = mode == Layout::Pro;
     let work = matches!(page, Dictation | Captions | Transcript | Assistant);
     let dual = mode == Layout::Split && work;
     let directory = mode == Layout::Split && !work;
+    let last_tab = stored(s.tab.get_untracked());
     let tab = computed(move || {
-        let selected = s.tab.get();
-        if s.page.get() != page || (!pro && selected >= tabs(page).len()) {
-            0
-        } else {
-            selected
+        if s.page.get() == page && s.layout.get() == mode {
+            let selected = s.tab.get();
+            last_tab.replace(if !pro && selected >= tabs(page).len() {
+                0
+            } else {
+                selected
+            });
         }
+        last_tab.get()
     });
+    if pro || directory {
+        effect(move || {
+            let _ = tab.get();
+            target.scroll.scroll_to(point(px(0.), px(0.)), false);
+        });
+    }
     let pad = if directory {
         36.
     } else if compact {
@@ -148,8 +160,8 @@ fn workspace_body(
     } else {
         40.
     };
-    let prev = stored(tab.get_untracked());
-    let available = signal(640.);
+
+    let available = signal(640f32);
     let form = view()
         .w_full()
         .when(!dual, |v| {
@@ -247,113 +259,10 @@ fn workspace_body(
                     })),
             )
         })
-        .child(dynamic(move || {
-            let selected = tab.get();
-            let last = prev.replace(selected);
-            let content = if pro {
-                target.section(page, selected);
-                view()
-                    .child(
-                        view()
-                            .flex_row()
-                            .min_h(px(32.))
-                            .items_center()
-                            .justify_between()
-                            .mb(px(20.))
-                            .child(search::mark(
-                                view().child(heading(panels::title(page, selected, true))),
-                                panels::title(page, selected, true),
-                            ))
-                            .when(page == Developer && selected == 2, |v| {
-                                v.child(when(
-                                    move || !s.tools.runs.with(Vec::is_empty),
-                                    move || picker::dropdown(s, picker::Picker::Run),
-                                ))
-                            })
-                            .when(page == History, |v| {
-                                v.child(secondary("历史设置", move || {
-                                    if s.try_go(Settings) {
-                                        s.tab.set(4)
-                                    }
-                                }))
-                            })
-                            .when(page == Models && selected == 1, |v| {
-                                v.child(panels::model_actions(s))
-                            })
-                            .when(page == Lexicon && selected == 0, |v| {
-                                v.child(
-                                    text(move || {
-                                        s.prefs.with(|p| {
-                                            format!("{} / 500", p.vocabulary.lines().count())
-                                        })
-                                    })
-                                    .text_size(px(12.))
-                                    .text_color(rgb(t.muted)),
-                                )
-                            })
-                            .when(work, |v| {
-                                v.child(dynamic(move || {
-                                    let idle = s.busy.get().is_none();
-                                    if page == Assistant
-                                        && selected < 3
-                                        && idle
-                                        && s.composing.get()
-                                        && s.assistant.text.with(String::is_empty)
-                                        || page == Transcript
-                                            && selected == 1
-                                            && !matches!(
-                                                s.busy.get(),
-                                                Some((
-                                                    Transcript,
-                                                    Activity::File | Activity::Processing
-                                                ))
-                                            )
-                                        || page == Dictation && idle
-                                        || page == Transcript
-                                            && selected == 0
-                                            && idle
-                                            && s.media(page).with(Option::is_none)
-                                    {
-                                        return view().into_element();
-                                    }
-                                    if page == Captions && selected == 5 && idle {
-                                        return view()
-                                            .flex_row()
-                                            .gap(px(8.))
-                                            .child(button(
-                                                if s.floating.get() {
-                                                    "关闭预览"
-                                                } else {
-                                                    "预览"
-                                                },
-                                                false,
-                                                move || s.floating.update(|v| *v = !*v),
-                                            ))
-                                            .child(primary(s, page, selected))
-                                            .into_element();
-                                    }
-                                    primary(s, page, selected)
-                                }))
-                            }),
-                    )
-                    .when(page == Dictation && selected == 0, |v| {
-                        v.child(dynamic(move || about::readiness(s)))
-                            .child(group("触发"))
-                            .child(demo::scene(s))
-                    })
-                    .when(page == Dictation && matches!(selected, 2 | 6), |v| {
-                        v.child(demo::scene(s))
-                    })
-                    .when(page == Assistant && selected < 3, |v| {
-                        v.child(demo::assistant(s, selected))
-                    })
-                    .child(controls(s, page, selected, pro))
-            } else {
-                controls(s, page, selected, pro)
-            };
-            if last == selected {
-                content
-            } else {
+        .child(cross_slide(
+            false,
+            move || tab.get(),
+            move |last, selected| {
                 let rank = |id| {
                     if pro {
                         panels::sections(page)
@@ -364,19 +273,119 @@ fn workspace_body(
                         id
                     }
                 };
-                let delta = if pro { 12. } else { 16. };
-                cross_slide(
-                    content.bg(rgb(t.bg)),
-                    if rank(selected) > rank(last) {
-                        delta
-                    } else {
-                        -delta
-                    },
-                    pro,
-                    false,
-                )
-            }
-        }))
+
+                let next = rank(selected) > rank(last);
+                if pro || directory {
+                    SlideMotion::Vertical(next)
+                } else {
+                    SlideMotion::Horizontal(next)
+                }
+            },
+            move |selected| {
+                let content = if pro {
+                    target.section(page, selected);
+                    view()
+                        .child(
+                            view()
+                                .flex_row()
+                                .min_h(px(32.))
+                                .items_center()
+                                .justify_between()
+                                .mb(px(20.))
+                                .child(search::mark(
+                                    view().child(heading(panels::title(page, selected, true))),
+                                    panels::title(page, selected, true),
+                                ))
+                                .when(page == Developer && selected == 2, |v| {
+                                    v.child(when(
+                                        move || !s.tools.runs.with(Vec::is_empty),
+                                        move || picker::dropdown(s, picker::Picker::Run),
+                                    ))
+                                })
+                                .when(page == History, |v| {
+                                    v.child(secondary("历史设置", move || {
+                                        if s.try_go(Settings) {
+                                            s.tab.set(4)
+                                        }
+                                    }))
+                                })
+                                .when(page == Models && selected == 1, |v| {
+                                    v.child(panels::model_actions(s))
+                                })
+                                .when(page == Lexicon && selected == 0, |v| {
+                                    v.child(
+                                        text(move || {
+                                            s.prefs.with(|p| {
+                                                format!("{} / 500", p.vocabulary.lines().count())
+                                            })
+                                        })
+                                        .text_size(px(12.))
+                                        .text_color(rgb(t.muted)),
+                                    )
+                                })
+                                .when(work, |v| {
+                                    v.child(dynamic(move || {
+                                        let idle = s.busy.get().is_none();
+                                        if page == Assistant
+                                            && selected < 3
+                                            && idle
+                                            && s.composing.get()
+                                            && s.assistant.text.with(String::is_empty)
+                                            || page == Transcript
+                                                && selected == 1
+                                                && !matches!(
+                                                    s.busy.get(),
+                                                    Some((
+                                                        Transcript,
+                                                        Activity::File | Activity::Processing
+                                                    ))
+                                                )
+                                            || page == Dictation && idle
+                                            || page == Transcript
+                                                && selected == 0
+                                                && idle
+                                                && s.media(page).with(Option::is_none)
+                                        {
+                                            return view().into_element();
+                                        }
+                                        if page == Captions && selected == 5 && idle {
+                                            return view()
+                                                .flex_row()
+                                                .gap(px(8.))
+                                                .child(button(
+                                                    if s.floating.get() {
+                                                        "关闭预览"
+                                                    } else {
+                                                        "预览"
+                                                    },
+                                                    false,
+                                                    move || s.floating.update(|v| *v = !*v),
+                                                ))
+                                                .child(primary(s, page, selected))
+                                                .into_element();
+                                        }
+                                        primary(s, page, selected)
+                                    }))
+                                }),
+                        )
+                        .when(page == Dictation && selected == 0, |v| {
+                            v.child(dynamic(move || about::readiness(s)))
+                                .child(group("触发"))
+                                .child(demo::scene(s, move || selected))
+                        })
+                        .when(page == Dictation && matches!(selected, 2 | 6), |v| {
+                            v.child(demo::scene(s, move || selected))
+                        })
+                        .when(page == Assistant && selected < 3, |v| {
+                            v.child(demo::assistant(s, selected))
+                        })
+                        .child(controls(s, page, selected, pro))
+                } else {
+                    controls(s, page, selected, pro)
+                };
+                content.bg(rgb(t.bg))
+            },
+        ))
         .when(compact && work, |v| {
             v.child(when(
                 move || s.busy.get().is_none(),
@@ -398,7 +407,7 @@ fn workspace_body(
                 {
                     return view();
                 }
-                view().mt(px(22.)).child(stage(s, page, true))
+                view().mt(px(22.)).child(stage(s, page, true, id))
             }))
         });
     let inspector = view()
@@ -448,10 +457,7 @@ fn workspace_body(
         .flex_row()
         .min_h(px(0.))
         .overflow_hidden()
-        .when(pro, |v| {
-            v.child(rail(s, page))
-                .when(page != History, |v| v.child(nodes(s, page, target)))
-        })
+        .when(pro && page != History, |v| v.child(nodes(s, page, target)))
         .when(directory, |v| v.child(settings_nav(s, page)))
         .child(inspector)
         .when(dual, |v| {
@@ -464,31 +470,44 @@ fn workspace_body(
                     .py(px(28.))
                     .justify_center()
                     .items_center()
-                    .child(view().w_full().max_w(px(620.)).child(demo::scene(s)))
-            } else {
-                view()
-                    .flex_1()
-                    .min_w(px(0.))
-                    .bg(move || -> AdaptiveColor {
-                        rgb(
-                            if page == Transcript || page == Captions && tab.get() != 1 {
-                                t.bg
-                            } else {
-                                t.stage
-                            },
-                        )
-                        .into()
-                    })
-                    .on_layout(move |b: &Bounds<Points>| available.set(b.size.height.0))
                     .child(
-                        scroll().flex_1().child(
+                        view()
+                            .w_full()
+                            .max_w(px(620.))
+                            .child(demo::scene(s, move || tab.get())),
+                    )
+            } else {
+                let stage_panel = move |id| {
+                    scroll()
+                        .flex_1()
+                        .bg(rgb(if page == Transcript || page == Captions && id != 1 {
+                            t.bg
+                        } else {
+                            t.stage
+                        }))
+                        .child(
                             view()
                                 .min_h(move || Length::from(px(available.get().max(490.))))
                                 .px(px(if page == Transcript { 0. } else { 32. }))
                                 .py(px(if page == Transcript { 0. } else { 28. }))
-                                .child(stage(s, page, false)),
-                        ),
-                    )
+                                .child(stage(s, page, false, id)),
+                        )
+                };
+                view()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .on_layout(move |b: &Bounds<Points>| available.set(b.size.height.0))
+                    .child(if page == Captions {
+                        cross_slide(
+                            true,
+                            move || tab.get(),
+                            |old, new| SlideMotion::Horizontal(new > old),
+                            move |id| view().flex_1().child(stage_panel(id)),
+                        )
+                        .into_element()
+                    } else {
+                        dynamic(move || stage_panel(tab.get()))
+                    })
             })
         })
 }
@@ -1224,14 +1243,14 @@ fn empty_media(s: Studio, page: Page, tab: usize) -> View {
         })
 }
 
-fn stage(s: Studio, page: Page, inline: bool) -> View {
+fn stage(s: Studio, page: Page, inline: bool, tab: usize) -> View {
     if page == Assistant {
         let has = computed(move || {
             !s.document(page).text.with(String::is_empty)
                 || s.busy.get().is_some_and(|(p, _)| p == Assistant)
         });
         return view().flex_1().justify_center().child(dynamic(move || {
-            let id = s.tab.get();
+            let id = tab;
             if id == 3 {
                 return view()
                     .flex_1()
@@ -1262,7 +1281,6 @@ fn stage(s: Studio, page: Page, inline: bool) -> View {
             && !s.busy.get().is_some_and(|v| v.0 == page)
     });
     view().flex_1().child(dynamic(move || {
-        let tab = s.tab.get();
         let live = page == Captions && matches!(tab, 1 | 5 | 6);
         if page == Transcript
             && matches!(

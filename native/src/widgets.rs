@@ -219,26 +219,24 @@ pub fn reveal() {
     }
 }
 
-// 入场只在换页时创建，输入、波形和状态刷新沿用原来的视图。
-pub fn entrance(v: View, dx: f32) -> View {
-    cross_slide(v, dx, false, false)
-}
+#[cfg(any(windows, target_os = "macos"))]
+mod slide;
+#[cfg(any(windows, target_os = "macos"))]
+pub use slide::{SlideMotion, cross_slide, outgoing};
 
-// 退场由原生视图树保留上一帧，避免为了淡出重复挂载输入框、快捷键和设备订阅。
-pub fn cross_slide(v: View, offset: f32, vertical: bool, main_tab: bool) -> View {
-    let (enter, leave) = if main_tab { (320., 260.) } else { (280., 230.) };
+// 无独立切换键的局部内容使用原生删除动画。
+pub fn entrance(v: View, dx: f32) -> View {
     if reduce_motion() {
         return v;
     }
     animate_layout(LayoutAnimation {
         delete: Some(LayoutTransition::new(
-            // NSH 的删除层压在新内容上。合并旧层淡出与前景遮盖的透明度，避免文字叠印。
             LayoutCurve::bezier(0.18, 1., 0.24, 1.),
-            leave,
+            230.,
         )),
         ..Default::default()
     });
-    slide(v, offset, vertical, enter)
+    slide(v, dx, false, 280.)
 }
 pub fn slide(v: View, offset: f32, vertical: bool, ms: f32) -> View {
     if reduce_motion() {
