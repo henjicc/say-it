@@ -164,7 +164,7 @@ impl Stream {
     }
 }
 
-async fn cloud(
+pub(super) async fn cloud(
     service: &Service,
     dir: Option<PathBuf>,
     system: &str,

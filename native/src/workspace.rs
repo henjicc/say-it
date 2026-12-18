@@ -326,7 +326,7 @@ fn workspace_body(s: Studio, page: Page, mode: Layout, split: Signal<f32>) -> Vi
                                 .when(work, |v| {
                                     v.child(dynamic(move || {
                                         let idle = s.busy.get().is_none();
-                                        if page == Captions && selected == 7
+                                        if page == Captions && matches!(selected, 0 | 7)
                                             || page == Assistant
                                                 && selected < 3
                                                 && idle
@@ -1339,6 +1339,13 @@ fn stage(s: Studio, page: Page, inline: bool, tab: usize) -> View {
         {
             return transcript::dialogue(s, inline);
         }
+        if page == Captions && s.busy.get() == Some((Captions, Activity::Processing)) {
+            return view().flex_1().items_center().justify_center().child(
+                text(move || s.status.get())
+                    .text_size(px(13.))
+                    .text_color(rgb(theme().muted)),
+            );
+        }
         if page == Captions && !empty.get() && matches!(tab, 0 | 2 | 7) && s.busy.get().is_none() {
             return timeline_editor(s);
         }
@@ -1791,6 +1798,16 @@ fn timeline_editor(s: Studio) -> View {
     view()
         .gap(px(12.))
         .child(when(
+            move || s.timed_subtitles() && s.prefs.with(|p| p.uses_service(engine::Task::Optimize)),
+            move || {
+                line(
+                    "AI 优化会分段发送字幕和热词到云端，可能产生费用。",
+                    12.,
+                    theme().muted,
+                )
+            },
+        ))
+        .child(when(
             move || doc.recording.with(|r| r.alignment.is_some()),
             move || {
                 segments(
@@ -1835,6 +1852,7 @@ fn timeline_editor(s: Studio) -> View {
                                 })
                             },
                         ))
+                        .child(crate::picker::optimize(s))
                         .child(button("SRT", false, move || {
                             if commit(Change::Save) {
                                 s.export(Captions, Export::Srt)

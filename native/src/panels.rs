@@ -386,7 +386,8 @@ fn uses(s: Studio, pro: bool) -> View {
         .child(dropdown(s, Picker::Usage(Task::Translate)))
         .when(pro, |v| {
             v.child(group("手动处理")).children(
-                [Task::Polish, Task::Summary].map(|task| dropdown(s, Picker::Usage(task))),
+                [Task::Polish, Task::Summary, Task::Optimize]
+                    .map(|task| dropdown(s, Picker::Usage(task))),
             )
         })
         .child(when(
@@ -894,7 +895,8 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
             })
             .child(dropdown(s, Picker::Asr(Recognition::File)))
             .when(page == Page::Captions, |v| {
-                v.when(!pro, |v| v.child(crate::script::load_row(s)))
+                v.when(pro, |v| v.child(dropdown(s, Picker::Usage(Task::Optimize))))
+                    .when(!pro, |v| v.child(crate::script::load_row(s)))
                     .child(toggle(
                         "智能排版",
                         move || s.prefs.with(|p| !p.disable_caption_format),
@@ -946,6 +948,13 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
             ))
             .when(pro, |v| {
                 v.child(view().mt(px(30.)).child(dropzone(s, page, false)))
+                    .child(when(
+                        move || {
+                            s.media(page).with(Option::is_some)
+                                || s.busy.get().is_some_and(|v| v.0 == page)
+                        },
+                        move || view().mt(px(10.)).items_end().child(primary(s, page, 0)),
+                    ))
             }),
         (Page::Captions, 1) => body
             .when(pro, |v| {

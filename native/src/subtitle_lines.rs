@@ -235,6 +235,39 @@ pub(crate) fn format(
     }
 }
 
+pub(crate) fn annotated(
+    track: &[Cue],
+    timing: &[Vec<Cue>],
+    edited: &str,
+) -> Result<String, String> {
+    let lines = super::edited_track(track, edited)?;
+    if !timing.iter().any(|v| !v.is_empty()) {
+        return Err("当前转写结果缺少逐字时间戳，无法执行字幕 AI 优化".into());
+    }
+    let mut output = Vec::new();
+    for (i, line) in lines.into_iter().enumerate() {
+        // 时间信息只决定断句，始终以编辑器内可见的文字为准。
+        let mut text = line.text;
+        if let Some(words) = timing.get(i).filter(|_| text == track[i].text) {
+            let mut pos = 0;
+            for pair in words.windows(2) {
+                let word = pair[0].text.trim();
+                let Some(start) = text[pos..].find(word) else {
+                    break;
+                };
+                pos += start + word.len();
+                if pair[1].start.saturating_sub(pair[0].end) >= 220 && !strong(&text[..pos]) {
+                    let marker = " [停顿] ";
+                    text.insert_str(pos, marker);
+                    pos += marker.len();
+                }
+            }
+        }
+        output.push(text);
+    }
+    Ok(output.join("\n"))
+}
+
 pub(super) fn normalize(track: &mut [Cue]) {
     track.sort_by_key(|cue| (cue.start, cue.end));
     let mut end = 0;

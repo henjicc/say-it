@@ -92,7 +92,7 @@ pub enum Picker {
     DefaultModel,
     Usage(engine::Task),
 }
-pub const HISTORY_TYPES: [&str; 9] = [
+pub const HISTORY_TYPES: [&str; 10] = [
     "全部类型",
     "语音输入",
     "翻译输入",
@@ -102,6 +102,7 @@ pub const HISTORY_TYPES: [&str; 9] = [
     "录音转写",
     "智能润色",
     "会议纪要",
+    "字幕 AI 优化",
 ];
 pub const HISTORY_STATUS: [&str; 4] = ["全部状态", "已完成", "失败", "已取消"];
 const ANCHORS: [&str; 3] = ["屏幕底部", "屏幕中部", "屏幕顶部"];
@@ -507,6 +508,12 @@ impl Picker {
 }
 
 pub fn dropdown(s: Studio, kind: Picker) -> View {
+    selector(s, kind, false)
+}
+pub fn optimize(s: Studio) -> View {
+    selector(s, Picker::Usage(engine::Task::Optimize), true)
+}
+fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
     let name = match kind {
         Picker::Microphone
             if s.page.get_untracked() == Page::Settings
@@ -515,6 +522,9 @@ pub fn dropdown(s: Studio, kind: Picker) -> View {
             "输入设备"
         }
         Picker::Asr(usage) if s.page.get_untracked() == Page::Models => usage.title(),
+        Picker::Usage(engine::Task::Optimize) if s.page.get_untracked() == Page::Captions => {
+            "AI 优化模型"
+        }
         Picker::Polish if s.page.get_untracked() == Page::Models => "语音输入整理",
         Picker::Usage(engine::Task::Translate) if s.page.get_untracked() == Page::Models => "翻译",
         Picker::Asr(Recognition::File)
@@ -881,29 +891,31 @@ pub fn dropdown(s: Studio, kind: Picker) -> View {
             }
         })
         .hover(move |v| v.bg(rgb(t.well)).border_color(rgb(t.line)))
-        .when(model && !compare, |v| {
+        .when(model && !compare && !toolbar, |v| {
             v.child(icon(Page::Models, t.subtle, 15.))
         })
-        .child(
-            text(move || {
-                selected.with(|v| {
-                    if loading.get() {
-                        "加载中…".into()
-                    } else if kind.paused(s) {
-                        "当前模式已暂停".into()
-                    } else if model && v.is_empty() {
-                        "请选择模型".into()
-                    } else {
-                        label(v).to_owned()
-                    }
+        .when(!toolbar, |v| {
+            v.child(
+                text(move || {
+                    selected.with(|v| {
+                        if loading.get() {
+                            "加载中…".into()
+                        } else if kind.paused(s) {
+                            "当前模式已暂停".into()
+                        } else if model && v.is_empty() {
+                            "请选择模型".into()
+                        } else {
+                            label(v).to_owned()
+                        }
+                    })
                 })
-            })
-            .font_family(FONT)
-            .text_size(px(13.))
-            .text_color(rgb(t.fg))
-            .min_w(px(0.))
-            .truncate(),
-        )
+                .font_family(FONT)
+                .text_size(px(13.))
+                .text_color(rgb(t.fg))
+                .min_w(px(0.))
+                .truncate(),
+            )
+        })
         .child(
             view()
                 .flex_none()
@@ -913,12 +925,62 @@ pub fn dropdown(s: Studio, kind: Picker) -> View {
                 .child(glyph(DOWN, t.muted, 16.)),
         );
     #[cfg(windows)]
-    if s.preview && screenshot::popup(s, kind) {
+    if !toolbar && s.preview && screenshot::popup(s, kind) {
         open();
     }
     view()
         .flex_col()
-        .child(if compare {
+        .child(if toolbar {
+            let task = engine::Task::Optimize;
+            view()
+                .flex_row()
+                .items_center()
+                .child(
+                    action("AI 优化", move || {
+                        if untracked(|| s.assistant_ready(task)) {
+                            s.optimize()
+                        } else {
+                            open()
+                        }
+                    })
+                    .gap(px(5.))
+                    .px(px(6.))
+                    .h(px(28.))
+                    .disabled(move || !s.timed_subtitles() || disabled())
+                    .child(glyph(icon_path(Page::Assistant), t.muted, 14.))
+                    .child(
+                        text(move || {
+                            s.prefs.with(|p| {
+                                if p.uses_service(task) {
+                                    "AI 优化（云端）"
+                                } else {
+                                    "AI 优化"
+                                }
+                            })
+                        })
+                        .font_family(FONT)
+                        .text_size(px(12.5))
+                        .text_color(rgb(t.fg)),
+                    )
+                    .tooltip(dynamic(move || {
+                        line(
+                            if !s.timed_subtitles() {
+                                "当前结果缺少逐字时间戳".to_owned()
+                            } else if let Some(service) = s
+                                .prefs
+                                .with(|p| p.service(task).map(application::Service::title))
+                            {
+                                format!("将字幕和热词发给 {service}，可能产生费用")
+                            } else {
+                                format!("使用 {} 优化字幕", selected.get())
+                            },
+                            12.,
+                            t.fg,
+                        )
+                    })),
+                )
+                .child(trigger.w(px(24.)).h(px(28.)).px(px(4.)).max_w(px(24.)))
+        } else if compare {
             trigger
                 .w_full()
                 .max_w(relative(1.))

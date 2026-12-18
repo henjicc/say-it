@@ -77,6 +77,7 @@ pub fn popup(s: Studio, kind: picker::Picker) -> bool {
         Asr(application::Recognition::File) if s.page.get_untracked() == Page::Models => "model",
         Asr(_) | Polish | SubtitleModel | Usage(_) if s.page.get_untracked() == Page::Models => "",
         Asr(application::Recognition::Recording) if s.tab.get_untracked() == 2 => "",
+        Usage(engine::Task::Optimize) => "optimize",
         Usage(engine::Task::Summary) if s.page.get_untracked() == Page::Transcript => "",
         Asr(_) | Polish | SubtitleModel | Usage(_) => "model",
     };

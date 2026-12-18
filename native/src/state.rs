@@ -15,6 +15,13 @@ pub enum Activity {
     Processing,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Alignment {
+    Manual,
+    File,
+    Model,
+}
+
 #[derive(Clone, PartialEq)]
 pub struct CueEdit {
     pub index: usize,
@@ -213,6 +220,7 @@ pub struct Studio {
     voice: Stored<Option<usize>>,
     pub script: Signal<String>,
     align_file: Stored<Option<String>>,
+    optimization: Stored<Option<Draft>>,
     pub assistant: Document,
     responses: [Document; 6],
     job_tab: Stored<usize>,
@@ -410,6 +418,7 @@ impl Studio {
             transcript: Document::new(),
             script: signal(String::new()),
             align_file: stored(None),
+            optimization: stored(None),
             voice: stored(None),
             command: signal(String::new()),
             assistant: Document::new(),
@@ -734,6 +743,9 @@ impl Studio {
             };
             self.job_tab.replace(tab);
         }
+        self.optimization.replace(
+            matches!(source, Source::Text(Task::Optimize, _)).then(|| self.captions.snapshot()),
+        );
         self.source_file
             .replace(if let Source::File(path, _) = &source {
                 Some(path.clone())
@@ -746,7 +758,9 @@ impl Studio {
             page == Page::Dictation && self.prefs.with_untracked(|p| p.history && p.save_history),
         );
         self.task_name.replace(match &source {
-            Source::Text(task, _) if page != Page::Captions => task.usage(),
+            Source::Text(task, _) if page != Page::Captions || *task == Task::Optimize => {
+                task.usage()
+            }
             Source::Live if page == Page::Assistant => {
                 Task::assistant(self.job_tab.get()).map_or(page.name(), Task::usage)
             }
@@ -1196,6 +1210,23 @@ impl Studio {
                     }
                     return;
                 }
+                if let Some(before) = self.optimization.replace(None) {
+                    let result = if cancelled {
+                        Err("已取消字幕优化".into())
+                    } else if before != doc.snapshot() {
+                        Err("字幕已更改，请重新优化".into())
+                    } else {
+                        result
+                    };
+                    match result {
+                        Ok(script) => self.run_alignment(script, Alignment::Model),
+                        Err(e) => {
+                            self.remember(if cancelled { "已取消" } else { "失败" }, String::new());
+                            self.message.set(e)
+                        }
+                    }
+                    return;
+                }
                 match result {
                     Ok(text) => {
                         if page == Page::Transcript && activity == Activity::Processing {
@@ -1245,7 +1276,7 @@ impl Studio {
                     });
                     doc.track.set(cues);
                     if let Some(script) = align {
-                        self.run_alignment(script, true);
+                        self.run_alignment(script, Alignment::File);
                     }
                 } else {
                     self.cues.with(|v| v.clear());
@@ -1281,16 +1312,18 @@ impl Studio {
             self.message.set("请先输入文本".into());
             return;
         }
-        if !self.assistant_input(text.clone()) {
-            return;
-        }
-        self.tab.set(match task {
+        let tab = match task {
             Task::Translate => 0,
             Task::Edit => 1,
             Task::Ask => 2,
             Task::Polish => 4,
             Task::Summary => 5,
-        });
+            Task::Optimize => return self.optimize(),
+        };
+        if !self.assistant_input(text.clone()) {
+            return;
+        }
+        self.tab.set(tab);
         if !self.prefs.with_untracked(|p| p.uses_service(task)) {
             self.start(Page::Assistant, Source::Text(task, text));
         }
@@ -1347,12 +1380,34 @@ impl Studio {
         }
         self.start(Page::Captions, Source::Text(Task::Translate, source))
     }
-    pub fn align(self) {
-        if self.busy.get_untracked().is_none() && self.finish_caption() {
-            self.run_alignment(self.script.get_untracked(), false)
+    pub fn timed_subtitles(self) -> bool {
+        self.captions
+            .recording
+            .with(|r| r.words.iter().any(|v| !v.is_empty()))
+    }
+    pub fn optimize(self) {
+        if self.busy.get_untracked().is_some() || !self.finish_caption() {
+            return;
+        }
+        let doc = self.captions;
+        let source = doc.recording.with_untracked(|r| {
+            crate::application::subtitle_lines::annotated(
+                &doc.track.get_untracked(),
+                &r.words,
+                &doc.text.get_untracked(),
+            )
+        });
+        match source {
+            Ok(text) => self.start(Page::Captions, Source::Text(Task::Optimize, text)),
+            Err(e) => self.message.set(e),
         }
     }
-    fn run_alignment(self, script: String, from_file: bool) {
+    pub fn align(self) {
+        if self.busy.get_untracked().is_none() && self.finish_caption() {
+            self.run_alignment(self.script.get_untracked(), Alignment::Manual)
+        }
+    }
+    fn run_alignment(self, script: String, origin: Alignment) {
         let doc = self.captions;
         let before = doc.snapshot();
         let cancel = Arc::new(crate::cancellation::CancellationFlag::new(false));
@@ -1393,15 +1448,15 @@ impl Studio {
                     doc.edit_track(exact);
                     doc.recording.update(|r| {
                         r.words.clear();
-                        r.alignment =
-                            (!corrected.is_empty()).then_some((0, corrected, r.offset_ms));
+                        r.alignment = (origin != Alignment::Model && !corrected.is_empty())
+                            .then_some((0, corrected, r.offset_ms));
                     });
-                    if from_file {
+                    if origin != Alignment::Manual {
                         self.remember("已完成", doc.text.get_untracked())
                     }
                 }
                 Err(e) => {
-                    if from_file {
+                    if origin != Alignment::Manual {
                         self.remember(if cancelled { "已取消" } else { "失败" }, String::new());
                     }
                     self.message.set(e)

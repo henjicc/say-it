@@ -2,6 +2,7 @@ use crate::application::{Cue, LANGUAGES, Page, Preferences, Recognition, SpeechM
 use crate::{application::Polish, packs::Pack as Package};
 pub mod bench;
 mod comparison;
+mod optimize;
 pub use comparison::Compared;
 pub(crate) mod lab;
 mod meeting;
@@ -108,6 +109,7 @@ pub enum Task {
     Polish,
     Translate,
     Summary,
+    Optimize,
     Edit,
     Ask,
 }
@@ -119,6 +121,7 @@ impl Task {
             Self::Ask => "智能助手",
             Self::Polish => "智能润色",
             Self::Summary => "会议纪要",
+            Self::Optimize => "字幕 AI 优化",
         }
     }
     pub fn input(self, selection: String, instruction: String) -> (String, String) {
@@ -157,6 +160,15 @@ impl Preferences {
                 return Err("请在开发者页面开始测试");
             }
             return request.validate(self);
+        }
+        if let Source::Text(Task::Optimize, _) = source {
+            if page != Page::Captions {
+                return Err("请从字幕编辑器启动 AI 优化");
+            }
+            if self.uses_service(Task::Optimize) && self.service(Task::Optimize).is_none() {
+                return Err("请先选择 AI 优化模型");
+            }
+            return Ok(());
         }
         if self.execution != crate::application::ExecutionMode::Cloud {
             return Ok(());
@@ -478,6 +490,9 @@ impl Job {
                 self.send(Event::NextReplay)?;
             }
             return self.transform(Task::Polish, text);
+        }
+        if let Source::Text(Task::Optimize, text) = &self.source {
+            return self.optimize(text);
         }
         if let Source::Text(task, text) = &self.source {
             return self.transform(*task, text);
@@ -871,6 +886,7 @@ impl Job {
                 subtitle_translate_prompt(text, source, target)
             }
             Task::Translate => subtitle_translate_prompt(text, "auto", LANGUAGES[p.language]),
+            Task::Optimize => return Err("请从字幕编辑器启动 AI 优化".into()),
             Task::Ask => return Err("请先选择问答模型".into()),
             Task::Edit | Task::Polish => {
                 let editing = task == Task::Edit;

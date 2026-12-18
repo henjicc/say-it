@@ -91,6 +91,36 @@ pub(crate) fn task_lang_name(code: &str) -> &str {
     }
 }
 
+pub(crate) fn subtitle_optimize_prompt(
+    chunk: &str,
+    hotwords: &[String],
+    max_width: usize,
+    strip_punctuation: bool,
+) -> (String, String, String) {
+    let mut head = format!(
+        "<|im_start|>system\n{SYSTEM_PROMPT}<|im_end|>\n<|im_start|>user\n\
+         <task>subtitle_optimize</task>\n\
+         <max_width>{}</max_width>\n\
+         <strip_punctuation>{}</strip_punctuation>\n",
+        max_width.clamp(12, 36),
+        if strip_punctuation { "yes" } else { "no" },
+    );
+    let kept: Vec<&str> = hotwords
+        .iter()
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+        .take(MAX_HOTWORDS)
+        .collect();
+    if !kept.is_empty() {
+        head.push_str(&format!("<hotwords>{}</hotwords>\n", plain(&kept.join("、"))));
+    }
+    head.push_str("<transcript>\n");
+    let body = plain(chunk.trim());
+    let tail = format!("{V12_TRANSCRIPT_TAIL}<subtitle>");
+    (head, body, tail)
+}
+
 pub(crate) fn subtitle_translate_prompt(
     text: &str,
     source_lang: &str,

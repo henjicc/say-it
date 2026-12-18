@@ -1381,6 +1381,25 @@ mod tests {
         assert!(export_text(&cues, "甲\n乙", Export::Srt).is_err());
     }
     #[test]
+    fn pause_markers_only_annotate_the_visible_transcript() {
+        let cue = |start, end, text: &str| Cue {
+            start,
+            end,
+            text: text.into(),
+        };
+        let track = [cue(100, 900, "例句")];
+        let words = [vec![cue(100, 260, "例"), cue(500, 900, "句")]];
+        assert_eq!(
+            subtitle_lines::annotated(&track, &words, "例句").unwrap(),
+            "例 [停顿] 句"
+        );
+        assert_eq!(
+            subtitle_lines::annotated(&track, &words, "改稿").unwrap(),
+            "改稿"
+        );
+        assert!(subtitle_lines::annotated(&track, &[], "例句").is_err());
+    }
+    #[test]
     fn masking_precedes_line_breaks_and_drops_unfiltered_word_times() {
         let p = Preferences {
             filter_captions: true,

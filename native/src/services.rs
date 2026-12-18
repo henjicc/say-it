@@ -137,7 +137,13 @@ impl Preferences {
                 {
                     self.selection.caption_model = current;
                 }
-                for task in [Task::Edit, Task::Translate, Task::Summary, Task::Polish] {
+                for task in [
+                    Task::Edit,
+                    Task::Translate,
+                    Task::Summary,
+                    Task::Polish,
+                    Task::Optimize,
+                ] {
                     let available = models.local(self.local_model(Some(task)));
                     let fallback = if task == Task::Polish {
                         polish
@@ -244,6 +250,7 @@ pub async fn request(
             ["会议纪要", "简报", "待办事项"][p.summary_style]
         ),
         Task::Polish => polish_prompt(p),
+        Task::Optimize => return Err("请从字幕编辑器启动 AI 优化".into()),
     };
     complete(service, dir, &system, text).await
 }
@@ -600,9 +607,7 @@ mod tests {
         assert!(p.service(Task::Ask).is_none());
     }
 
-    #[test]
-    fn manual_polish_uses_the_chosen_service_then_applies_local_rules() {
-        use std::io::{BufRead, BufReader, Write};
+    fn mock_service() -> (std::net::TcpListener, Service, PathBuf) {
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let service = Service {
             id: "mock".into(),
@@ -614,6 +619,66 @@ mod tests {
             .unwrap()
             .write_verified(&service.account(), "sample")
             .unwrap();
+        (listener, service, dir)
+    }
+
+    #[test]
+    fn cancelling_optimization_stops_before_next_chunk() {
+        use std::io::{BufRead, BufReader, Write};
+        let (listener, service, dir) = mock_service();
+        let mut settings = Preferences::default();
+        settings
+            .selection
+            .routes
+            .insert(Task::Optimize.usage().into(), service.id.clone());
+        settings.services.push(service);
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let job = engine::Job {
+            corrections: Vec::new(),
+            page: Page::Captions,
+            source: engine::Source::Text(Task::Optimize, "演示字幕。".repeat(500)),
+            settings,
+            command: String::new(),
+            cue_dir: None,
+            mic: Default::default(),
+            credentials: Some(dir.clone()),
+            stop: Default::default(),
+            cancel: Default::default(),
+            tx,
+        };
+        let cancel = job.cancel.clone();
+        let worker = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+                .unwrap();
+            let mut reader = BufReader::new(&stream);
+            let mut headers = String::new();
+            while reader.read_line(&mut headers).unwrap() > 0 && !headers.ends_with("\r\n\r\n") {}
+            assert!(headers.starts_with("POST /v1/chat/completions "));
+            cancel.store(true, std::sync::atomic::Ordering::Release);
+            let body = r#"{"choices":[{"message":{"content":"演示"}}]}"#;
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            listener
+        });
+        let result = job.run();
+        let listener = worker.join().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(result.unwrap_err(), "已取消字幕优化");
+        listener.set_nonblocking(true).unwrap();
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+    #[test]
+    fn manual_polish_uses_the_chosen_service_then_applies_local_rules() {
+        use std::io::{BufRead, BufReader, Write};
+        let (listener, service, dir) = mock_service();
         let worker = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
             stream
