@@ -342,6 +342,17 @@ fn Preview() -> impl IntoElement {
             });
             history::preview_learning(s, mode)
         }
+        Some("onlinepolish") => s.prefs.update(|p| {
+            p.polish = true;
+            p.services.push(application::Service {
+                id: "preview".into(),
+                endpoint: "https://example.org/v1/chat/completions".into(),
+                model: "示例模型".into(),
+            });
+            p.selection
+                .routes
+                .insert(services::DICTATION_POLISH.into(), "preview".into());
+        }),
         Some("cloud" | "defaultmodel") => s.prefs.update(|p| {
             p.services.push(application::Service {
                 id: "preview".into(),

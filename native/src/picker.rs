@@ -200,7 +200,7 @@ impl Picker {
                 matches!(self, Self::DefaultModel | Self::Usage(engine::Task::Ask))
             }
             ExecutionMode::Cloud => {
-                matches!(self, Self::Compare(_) | Self::Polish)
+                matches!(self, Self::Compare(_))
             }
             ExecutionMode::Custom => false,
         })
@@ -303,10 +303,25 @@ impl Picker {
                     String::new()
                 }
             }
-            Self::Polish if s.local_status(None) != engine::Model::Missing => {
-                s.prefs.with(|p| p.selection.local_polish.label().into())
-            }
-            _ => String::new(),
+            Self::Polish => s.prefs.with(|p| {
+                if let Some(route) = p.dictation_route() {
+                    return p
+                        .dictation_service()
+                        .map(|service| {
+                            if route == services::FOLLOW {
+                                services::FOLLOW.into()
+                            } else {
+                                service.title()
+                            }
+                        })
+                        .unwrap_or_default();
+                }
+                if s.local_status(None) != engine::Model::Missing {
+                    p.selection.local_polish.label().into()
+                } else {
+                    String::new()
+                }
+            }),
         }
     }
     fn options(self, s: Studio) -> Result<Vec<String>, String> {
@@ -414,7 +429,7 @@ impl Picker {
                     .collect()
             })),
             Self::SubtitleModel => Self::Usage(engine::Task::Translate).options(s),
-            Self::Polish => Ok(local_options(s, engine::Task::Polish)),
+            Self::Polish => Self::Usage(engine::Task::Polish).options(s),
         }
     }
     fn choose(
@@ -488,8 +503,12 @@ impl Picker {
             Self::SubtitleModel => {
                 Self::Usage(engine::Task::Translate).choose(s, index, entries, devices)
             }
-            Self::DefaultModel | Self::Usage(_) => s.update_models(|p| {
-                let key = self.title();
+            Self::Polish | Self::DefaultModel | Self::Usage(_) => s.update_models(|p| {
+                let key = if self == Self::Polish {
+                    services::DICTATION_POLISH
+                } else {
+                    self.title()
+                };
                 if self == Self::Usage(engine::Task::Translate) {
                     p.selection.shared_translation = true;
                     p.selection.caption_model = None;
@@ -519,12 +538,14 @@ impl Picker {
                     p.selection
                         .routes
                         .insert(key.to_owned(), services::FOLLOW.to_owned());
-                } else if let Self::Usage(task) = self {
+                } else if let Some(model) = Polish::ALL
+                    .into_iter()
+                    .find(|m| entries.with_untracked(|items| items[index] == m.label()))
+                {
                     p.selection.routes.remove(key);
-                    if let Some(model) = Polish::ALL
-                        .into_iter()
-                        .find(|m| entries.with_untracked(|items| items[index] == m.label()))
-                    {
+                    if self == Self::Polish {
+                        p.selection.local_polish = model;
+                    } else if let Self::Usage(task) = self {
                         p.selection
                             .assistant_models
                             .insert(task.usage().into(), model);
@@ -557,14 +578,6 @@ impl Picker {
                     }
                 }
             }),
-            Self::Polish => {
-                if let Some(model) = Polish::ALL
-                    .into_iter()
-                    .find(|m| entries.with_untracked(|items| items[index] == m.label()))
-                {
-                    s.prefs.update(|p| p.selection.local_polish = model)
-                }
-            }
         }
     }
 }
@@ -587,7 +600,7 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
         Picker::Usage(engine::Task::Optimize) if s.page.get_untracked() == Page::Captions => {
             "AI 优化模型"
         }
-        Picker::Polish if s.page.get_untracked() == Page::Models => "语音输入整理",
+        Picker::Polish if s.page.get_untracked() == Page::Models => services::DICTATION_POLISH,
         Picker::Usage(engine::Task::Translate) if s.page.get_untracked() == Page::Models => "翻译",
         Picker::Asr(Recognition::File)
             if s.page.get_untracked() == Page::Transcript && s.tab.get_untracked() == 2 =>
@@ -662,6 +675,7 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
         }
         loading.get()
             || kind.paused(s)
+            || matches!(kind, Picker::Polish | Picker::DefaultModel) && s.mode_locked()
             || matches!(
                 kind,
                 Picker::Usage(engine::Task::Translate) | Picker::SubtitleModel
@@ -683,7 +697,7 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
     );
     let sources = if matches!(
         kind,
-        Picker::Usage(_) | Picker::DefaultModel | Picker::SubtitleModel
+        Picker::Usage(_) | Picker::DefaultModel | Picker::SubtitleModel | Picker::Polish
     ) {
         &["全部", "本地模型", "大模型服务"][..]
     } else {
@@ -727,7 +741,7 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
         }
         if matches!(
             kind,
-            Picker::Usage(_) | Picker::DefaultModel | Picker::SubtitleModel
+            Picker::Usage(_) | Picker::DefaultModel | Picker::SubtitleModel | Picker::Polish
         ) && !Polish::ALL.iter().any(|m| m.label() == v)
         {
             2
@@ -1140,6 +1154,28 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
         } else {
             row(name, trigger)
         })
+        .when(kind == Picker::Polish, |v| {
+            v.child(dynamic(move || {
+                s.prefs.with(|p| {
+                    if let Some(provider) = p.dictation_service() {
+                        let action = if p.polish {
+                            "每次听写会将识别文字发送到"
+                        } else {
+                            "开启智能润色后，听写文字会发送到"
+                        };
+                        view().child(line(
+                            format!("{action}{}，可能收费。", provider.title()),
+                            12.,
+                            t.muted,
+                        ))
+                    } else if p.execution == ExecutionMode::Cloud || p.dictation_route().is_some() {
+                        view().child(line("请先选择在线润色模型。", 12., t.muted))
+                    } else {
+                        view()
+                    }
+                })
+            }))
+        })
         .when(translation, |v| {
             v.child(dynamic(move || {
                 if s.prefs.with(|p| p.cloud_captions()) {
@@ -1534,29 +1570,31 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                                             let source = provider.get_untracked();
                                             let pro = s.layout.get_untracked()
                                                 == application::Layout::Pro;
-                                            let tab =
-                                                if source == 1 || compare || kind == Picker::Polish
-                                                {
-                                                    1
-                                                } else if pro && source >= sources.len() {
-                                                    crate::provider::FIRST + source - sources.len()
-                                                } else if pro && matches!(kind, Picker::Asr(_)) {
-                                                    crate::provider::FIRST
-                                                } else {
-                                                    2
-                                                };
+                                            let tab = if source == 1 || compare {
+                                                1
+                                            } else if source == plugin_source && !pro {
+                                                3
+                                            } else if pro && source >= sources.len() {
+                                                crate::provider::FIRST + source - sources.len()
+                                            } else if pro && matches!(kind, Picker::Asr(_)) {
+                                                crate::provider::FIRST
+                                            } else {
+                                                2
+                                            };
                                             s.tab.set(tab)
                                         }
                                     }))
                                 },
                             )
                             .when(
-                                (matches!(kind, Picker::Asr(_)) || translation)
+                                (matches!(kind, Picker::Asr(_) | Picker::Polish) || translation)
                                     && entries.with(|v| v.iter().any(|name| source_of(name) > 1)),
                                 |v| {
                                     v.items_center().child(view().flex_1()).child(
                                         line(
-                                            if translation {
+                                            if kind == Picker::Polish {
+                                                "在线润色会发送听写文字，可能收费"
+                                            } else if translation {
                                                 "字幕和助手共用此选择。云端逐句翻译可能收费"
                                             } else {
                                                 "云端将接收音频、热词或上下文，可能收费"

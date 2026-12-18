@@ -513,12 +513,17 @@ impl Studio {
         self.update_models(|p| p.switch_execution(mode, self.available.get_untracked()))
     }
     pub(crate) fn update_models(self, change: impl FnOnce(&mut Preferences)) {
-        let mut paused = false;
-        self.prefs.update(|p| paused = p.change_models(change));
-        if paused {
-            self.message
-                .set("翻译服务已更换。要逐句发送字幕，请在实时字幕中重新开启双语翻译。".into());
-        }
+        let was_enabled = self.prefs.with_untracked(|p| p.polish);
+        let mut captions = false;
+        self.prefs.update(|p| captions = p.change_models(change));
+        let dictation = was_enabled && !self.prefs.with_untracked(|p| p.polish);
+        let message = match (dictation, captions) {
+            (true, true) => "模型已更换，请分别重新开启智能润色和双语翻译。",
+            (true, false) => "听写模型已更换。要发送听写文字，请在语音输入中重新开启智能润色。",
+            (false, true) => "翻译服务已更换。要逐句发送字幕，请在实时字幕中重新开启双语翻译。",
+            _ => return,
+        };
+        self.message.set(message.into());
     }
     pub fn assistant_ready(self, task: Task) -> bool {
         if self.prefs.with(|p| p.uses_service(task)) {

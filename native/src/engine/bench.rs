@@ -182,12 +182,6 @@ pub(super) async fn cloud(
         .is_some_and(|v| v.contains("application/json"))
     {
         let value = services::read_response(&mut response).await?;
-        if value["choices"][0]["finish_reason"]
-            .as_str()
-            .is_some_and(|reason| reason != "stop")
-        {
-            return Err("模型未完整输出".into());
-        }
         services::response_text(&value)?;
         let mut sample = Measurement::default();
         sample.content(&value["choices"][0]["message"], None);

@@ -185,10 +185,13 @@ impl Preferences {
             if page == Page::Captions && matches!(source, Source::Live) && self.style.translate {
                 self.check_translation(true)?;
             }
-            if self.execution == crate::application::ExecutionMode::Cloud {
-                if page == Page::Dictation && self.polish {
-                    return Err("纯云端听写请先关闭本地智能润色");
-                }
+            if page == Page::Dictation
+                && self.polish
+                && (self.execution == crate::application::ExecutionMode::Cloud
+                    || self.dictation_route().is_some())
+                && self.dictation_service().is_none()
+            {
+                return Err("请为语音输入选择在线润色模型，或关闭智能润色");
             }
             return Ok(());
         }
@@ -227,7 +230,7 @@ impl Stage {
     pub fn status(self) -> &'static str {
         match self {
             Self::Recognize => "正在识别",
-            Self::Process => "正在本地处理",
+            Self::Process => "正在处理",
             Self::Rules => "正在应用规则",
             Self::Output => "正在输出",
         }
@@ -689,24 +692,27 @@ impl Job {
             self.transform(Task::Polish, &raw)
         } else {
             self.send(Event::Processing(Stage::Process))?;
-            let raw = if online.is_none()
-                && !self.settings.disable_punctuation
-                && !self.settings.speech_model(usage).built_in_punctuation()
-            {
-                match recognition::punctuate(&self.settings, &raw) {
-                    Ok(value) => value,
-                    Err(e) => {
-                        self.send(Event::Notice(format!("已保留无标点识别结果：{e}")))?;
-                        raw
-                    }
-                }
-            } else {
-                raw
-            };
+            let raw = self.with_punctuation(&raw)?;
             self.send(Event::Processing(Stage::Rules))?;
             self.settings.process(&raw)
         }?;
         Ok(correct(&self.corrections, result))
+    }
+
+    fn with_punctuation(&self, raw: &str) -> Result<String, String> {
+        if !self.settings.disable_punctuation
+            && self.settings.online_asr(Recognition::Dictation)?.is_none()
+            && !self
+                .settings
+                .speech_model(Recognition::Dictation)
+                .built_in_punctuation()
+        {
+            match recognition::punctuate(&self.settings, raw) {
+                Ok(value) => return Ok(value),
+                Err(e) => self.send(Event::Notice(format!("已保留无标点识别结果：{e}")))?,
+            }
+        }
+        Ok(raw.into())
     }
 
     fn audio<T>(
@@ -914,18 +920,37 @@ impl Job {
             }
             return Ok(lines.join("\n"));
         }
-        // 仅助手中明确提交的文本使用此处的大模型服务。
-        let output = if self.page == Page::Assistant && p.uses_service(task) {
-            let service = p.service(task).ok_or("请重新选择模型")?;
+        let online = if self.page == Page::Assistant && p.uses_service(task) {
+            Some(p.service(task).ok_or("请重新选择模型")?)
+        } else if self.page == Page::Dictation
+            && matches!(self.source, Source::Live)
+            && task == Task::Polish
+            && p.polish
+        {
+            p.dictation_service()
+        } else {
+            None
+        };
+        let output = if let Some(service) = online {
+            if self.page == Page::Dictation {
+                self.send(Event::Processing(Stage::Process))?;
+            }
             self.send(Event::Status("正在请求模型"))?;
             let runtime = local_runtime()?;
-            runtime.block_on(async {
+            let response=runtime.block_on(async {
                 tokio::select! {
                     biased;
                     _ = self.cancel.cancelled() => Err("已取消处理".into()),
                     response = crate::services::request(service, self.credentials.clone(), task, text, &self.command,p) => response
                 }
-            })?
+            });
+            match response {
+                Err(e) if self.page == Page::Dictation && !self.cancel.load(Ordering::Acquire) => {
+                    self.send(Event::Notice(format!("在线润色失败，已使用识别结果：{e}")))?;
+                    self.with_punctuation(text)?
+                }
+                result => result?,
+            }
         } else {
             self.local_text(task, text)?
         };
@@ -1282,6 +1307,56 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn dictation_polish_uses_only_the_mock_text_service_and_keeps_raw_on_failure() {
+        use std::io::{Read, Write};
+        let (listener, service, dir) = crate::services::tests::mock_service();
+        let mut settings = Preferences {
+            polish: true,
+            disable_punctuation: true,
+            ..Default::default()
+        };
+        settings
+            .selection
+            .routes
+            .insert(crate::services::DICTATION_POLISH.into(), service.id.clone());
+        settings.services.push(service);
+        let (tx, _events) = tokio::sync::mpsc::unbounded_channel();
+        let job = Job {
+            corrections: vec![],
+            page: Page::Dictation,
+            source: Source::Live,
+            settings,
+            command: String::new(),
+            cue_dir: None,
+            mic: Default::default(),
+            credentials: Some(dir.clone()),
+            stop: Default::default(),
+            cancel: Default::default(),
+            tx,
+        };
+        let worker = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            conn.set_read_timeout(Some(std::time::Duration::from_secs(3)))
+                .unwrap();
+            let mut input = [0; 4096];
+            let mut size = 0;
+            while !input[..size].windows(7).any(|s| s == b"example") {
+                let n = conn.read(&mut input[size..]).unwrap();
+                assert!(n > 0);
+                size += n;
+            }
+            let body = r#"{"choices":[{"message":{"content":"processed"}}]}"#;
+            write!(conn,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
+        });
+        let response = job.transform(Task::Polish, "example");
+        assert_eq!(response.unwrap(), "processed");
+        worker.join().unwrap();
+        assert_eq!(job.transform(Task::Polish, "original").unwrap(), "original");
+        job.cancel.store(true, Ordering::Release);
+        assert!(job.transform(Task::Polish, "cancelled").is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
     #[test]
     fn local_response_rejects_truncated_output_before_delivery() {
         let mut reply = json!({"text":"部分内容","outputTokens":MAX_OUTPUT_TOKENS});

@@ -241,29 +241,64 @@ fn rules(s: Studio) -> View {
         ))
 }
 
-fn ai(s: Studio) -> View {
+pub fn polish_switch(s: Studio) -> View {
+    switch(
+        "启用智能润色",
+        move || s.prefs.with(|p| p.polish),
+        move || {
+            s.prefs.update(|p| {
+                if !p.polish
+                    && (p.execution == ExecutionMode::Cloud || p.dictation_route().is_some())
+                    && p.dictation_service().is_none()
+                {
+                    s.message.set("请先选择在线润色模型".into());
+                    return;
+                }
+                p.polish = !p.polish;
+            });
+        },
+    )
+    .disabled(move || s.mode_locked())
+}
+
+fn ai(s: Studio, pro: bool) -> View {
+    if pro {
+        return view()
+            .child(dropdown(s, Picker::Polish))
+            .child(row(
+                "热词与全局上下文",
+                button("前往词库", false, move || s.go(Page::Lexicon)),
+            ))
+            .child(row(
+                "本地规则",
+                view()
+                    .flex_row()
+                    .gap(px(10.))
+                    .items_center()
+                    .child(button("管理规则", false, move || s.tab.set(3)))
+                    .child(switch(
+                        "启用本地规则",
+                        move || s.prefs.with(|p| p.rules),
+                        move || s.prefs.update(|p| p.rules = !p.rules),
+                    )),
+            ))
+            .child(intensity(s));
+    }
     view()
-        .flex_col()
-        .child(pref(s, "启用智能润色", |p| &mut p.polish))
+        .child(row("启用智能润色", polish_switch(s)))
+        .child(when(
+            move || {
+                s.prefs.with(|p| {
+                    p.polish || p.execution == ExecutionMode::Cloud || p.dictation_route().is_some()
+                })
+            },
+            move || view().child(dropdown(s, Picker::Polish)),
+        ))
         .child(when(
             move || s.prefs.with(|p| p.polish),
-            move || {
-                view()
-                    .flex_col()
-                    .child(dropdown(s, Picker::Polish))
-                    .child(intensity(s))
-            },
+            move || intensity(s),
         ))
-        .when(s.layout.get_untracked() != Layout::Pro, |v| {
-            v.child(pref(s, "中文数字转写", |p| &mut p.digits))
-        })
         .child(group("个性化与规则"))
-        .child(row(
-            "快捷短语",
-            value("管理", NEXT, move || {
-                s.modal.set(Some((Page::Lexicon, 3)))
-            }),
-        ))
         .child(row(
             "个性设定",
             value("常用词与背景", NEXT, move || {
@@ -284,12 +319,37 @@ fn ai(s: Studio) -> View {
                 )
             }),
         ))
+        .child(row(
+            "快捷短语",
+            dynamic(move || {
+                let count = s.prefs.with(|p| p.snippets.len());
+                let label = if count > 0 {
+                    format!("{count} 条")
+                } else {
+                    "去添加".into()
+                };
+                value(&label, NEXT, move || s.modal.set(Some((Page::Lexicon, 3))))
+            }),
+        ))
 }
 
 fn intensity(s: Studio) -> View {
-    select(s, "整理程度", &["标准", "轻度", "深度"], |p| {
-        &mut p.level
-    })
+    let levels = [1, 0, 2];
+    row(
+        "整理程度",
+        segments(
+            &["轻", "中", "高"],
+            move || s.prefs.with(|p| levels[p.level.min(2)]),
+            move |index| s.prefs.update(|p| p.level = levels[index]),
+        )
+        .w(px(188.))
+        .max_w(relative(0.72)),
+    )
+    .tooltip(line(
+        "轻度去语气词、加标点，中度去口头禅和改口，高度重组语序、分点。",
+        12.,
+        theme().fg,
+    ))
 }
 
 fn execution_mode(s: Studio) -> View {
@@ -393,14 +453,14 @@ fn uses(s: Studio, pro: bool) -> View {
             },
         ))
         .child(dropdown(s, Picker::Polish))
+        .child(dropdown(s, Picker::Usage(Task::Optimize)))
         .when(pro, |v| {
             v.children([Task::Edit, Task::Ask].map(|task| dropdown(s, Picker::Usage(task))))
         })
         .child(dropdown(s, Picker::Usage(Task::Translate)))
         .when(pro, |v| {
             v.child(group("手动处理")).children(
-                [Task::Polish, Task::Summary, Task::Optimize]
-                    .map(|task| dropdown(s, Picker::Usage(task))),
+                [Task::Polish, Task::Summary].map(|task| dropdown(s, Picker::Usage(task))),
             )
         })
         .child(when(
@@ -702,7 +762,11 @@ pub fn dropzone(s: Studio, page: Page, edit: bool) -> View {
 fn trigger(s: Studio) -> View {
     let t = theme();
     let polish = computed(move || s.prefs.with(|p| p.polish));
-    let usable = computed(move || polish.get() && s.local_status(None) == Model::Current);
+    let usable = computed(move || {
+        polish.get()
+            && s.prefs.with(|p| p.dictation_route().is_none())
+            && s.local_status(None) == Model::Current
+    });
     view()
         .child(crate::shortcuts::rows(s))
         .child(row(
@@ -915,7 +979,7 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
                     )),
                 )
             }),
-        (Page::Dictation, 1) => ai(s),
+        (Page::Dictation, 1) => ai(s, pro),
         (Page::Dictation, 3) => rules(s),
         (Page::Dictation, 4) => snippets(s),
         (Page::Dictation, 5) => profiles(s),
@@ -2714,7 +2778,13 @@ fn profiles(s: Studio) -> View {
                                 if let Some(paste) = profile.paste {
                                     p.paste = paste;
                                 }
-                                p.polish = profile.polish;
+                                if profile.polish && !p.polish && p.dictation_route().is_some() {
+                                    s.message.set(
+                                        "已应用方案。如需发送听写文字，请手动开启智能润色。".into(),
+                                    );
+                                } else {
+                                    p.polish = profile.polish;
+                                }
                                 p.rules = profile.rules;
                                 p.level = profile.level.min(2);
                                 p.digits = profile.digits;

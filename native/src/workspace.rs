@@ -293,7 +293,6 @@ fn workspace_body(s: Studio, page: Page, mode: Layout, split: Signal<f32>) -> Vi
                                 .flex_row()
                                 .min_h(px(32.))
                                 .items_center()
-                                .justify_between()
                                 .mb(px(20.))
                                 .child(search::mark(
                                     view()
@@ -312,6 +311,11 @@ fn workspace_body(s: Studio, page: Page, mode: Layout, split: Signal<f32>) -> Vi
                                         .child(heading(panels::title(page, selected, true))),
                                     panels::title(page, selected, true),
                                 ))
+                                .child(view().flex_1())
+                                .gap(px(8.))
+                                .when(page == Dictation && selected == 1, |v| {
+                                    v.child(panels::polish_switch(s))
+                                })
                                 .when(page == Developer && selected == 2, |v| {
                                     v.child(when(
                                         move || !s.tools.runs.with(Vec::is_empty),
@@ -409,7 +413,7 @@ fn workspace_body(s: Studio, page: Page, mode: Layout, split: Signal<f32>) -> Vi
                                 .child(group("触发"))
                                 .child(demo::scene(s, move || selected))
                         })
-                        .when(page == Dictation && matches!(selected, 2 | 6), |v| {
+                        .when(page == Dictation && matches!(selected, 1 | 2 | 6), |v| {
                             v.child(demo::scene(s, move || selected))
                         })
                         .when(page == Assistant && selected < 3, |v| {
@@ -981,6 +985,13 @@ fn nodes(s: Studio, page: Page, target: search::Target) -> View {
                                     && id >= crate::provider::FIRST + 4
                                     && !active
                                     && !s.prefs.with(|p| p.asr_keys.contains(key))
+                                {
+                                    return view();
+                                }
+                                if page == Models
+                                    && id == 2
+                                    && !active
+                                    && s.prefs.with(|p| p.services.is_empty())
                                 {
                                     return view();
                                 }

@@ -93,6 +93,7 @@ impl Service {
     }
 }
 
+pub const DICTATION_POLISH: &str = "语音输入整理";
 pub const DEFAULT_MODEL: &str = "默认大模型";
 pub const FOLLOW: &str = "跟随默认大模型";
 impl Preferences {
@@ -109,7 +110,14 @@ impl Preferences {
     // 在其他页面更改模型时，不能把已开启的实时翻译直接交给另一家服务。
     pub(crate) fn change_models(&mut self, change: impl FnOnce(&mut Self)) -> bool {
         let before = self.caption_service_id().map(str::to_owned);
+        let dictation = self.dictation_service().map(|s| s.id.clone());
         change(self);
+        if self
+            .dictation_service()
+            .is_some_and(|s| Some(&s.id) != dictation.as_ref())
+        {
+            self.polish = false;
+        }
         if self.style.translate
             && self
                 .caption_service_id()
@@ -236,14 +244,32 @@ impl Preferences {
         let id = self.selection.routes.get(DEFAULT_MODEL)?;
         self.services.iter().find(|s| s.id == *id)
     }
+    // 助手的手动润色、纯云端模式的默认服务都不代表允许自动发送听写结果。
+    pub fn dictation_route(&self) -> Option<&str> {
+        if self.execution == ExecutionMode::Local {
+            return None;
+        }
+        self.selection
+            .routes
+            .get(DICTATION_POLISH)
+            .map(String::as_str)
+    }
+    pub fn dictation_service(&self) -> Option<&Service> {
+        self.resolve_service(self.dictation_route()?)
+    }
     pub fn service(&self, task: Task) -> Option<&Service> {
-        let id = self.route(task)?;
+        self.resolve_service(self.route(task)?)
+    }
+    fn resolve_service(&self, id: &str) -> Option<&Service> {
         if id == FOLLOW {
             return self.default_service();
         }
         self.services.iter().find(|v| v.id == id)
     }
     fn remove_service(&mut self, id: &str) {
+        if self.dictation_service().is_some_and(|s| s.id == id) {
+            self.polish = false;
+        }
         for choices in std::iter::once(&mut self.selection).chain(self.saved_choices.values_mut()) {
             let default = choices.routes.get(DEFAULT_MODEL).is_some_and(|v| v == id);
             choices
@@ -374,6 +400,12 @@ pub(crate) async fn read_response(
 }
 
 pub(crate) fn response_text(value: &serde_json::Value) -> Result<String, String> {
+    if value["choices"][0]["finish_reason"]
+        .as_str()
+        .is_some_and(|reason| reason != "stop")
+    {
+        return Err("模型未完整输出".into());
+    }
     value["choices"][0]["message"]["content"]
         .as_str()
         .map(str::trim)
@@ -541,7 +573,7 @@ pub fn list(s: Studio) -> View {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     const INSTALLED: engine::Models = engine::Models {
         speech: {
@@ -662,7 +694,50 @@ mod tests {
         assert!(p.service(Task::Ask).is_none());
     }
 
-    fn mock_service() -> (std::net::TcpListener, Service, PathBuf) {
+    #[test]
+    fn incomplete_online_response_cannot_be_delivered() {
+        let reply = serde_json::json!({"choices":[{"finish_reason":"length","message":{"content":"部分文本"}}]});
+        assert!(response_text(&reply).is_err());
+    }
+    #[test]
+    fn dictation_upload_requires_a_separate_choice_and_pauses_on_switch() {
+        let mut p = Preferences {
+            polish: true,
+            ..Default::default()
+        };
+        for id in ["one", "two"] {
+            p.services.push(Service {
+                id: id.into(),
+                endpoint: "https://example.org".into(),
+                model: id.into(),
+            });
+        }
+        p.selection
+            .routes
+            .insert(DEFAULT_MODEL.into(), "one".into());
+        p.selection
+            .routes
+            .insert(Task::Polish.usage().into(), FOLLOW.into());
+        assert!(p.dictation_service().is_none());
+        p.change_models(|p| {
+            p.selection
+                .routes
+                .insert(DICTATION_POLISH.into(), FOLLOW.into());
+        });
+        assert!(!p.polish);
+        p.polish = true;
+        p.change_models(|p| {
+            p.selection
+                .routes
+                .insert(DEFAULT_MODEL.into(), "two".into());
+        });
+        assert!(!p.polish);
+        assert_eq!(p.dictation_service().unwrap().id, "two");
+        p.execution = ExecutionMode::Local;
+        assert!(p.dictation_service().is_none());
+    }
+
+    pub(crate) fn mock_service() -> (std::net::TcpListener, Service, PathBuf) {
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let service = Service {
             id: "mock".into(),
