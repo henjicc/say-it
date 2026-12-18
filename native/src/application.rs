@@ -61,6 +61,12 @@ pub struct Preferences {
     #[cfg(any(windows, target_os = "macos"))]
     #[serde(skip)]
     pub polish_consent: Option<Service>,
+    #[cfg(any(windows, target_os = "macos"))]
+    #[serde(skip)]
+    pub read_context: crate::context::Permission,
+    #[cfg(any(windows, target_os = "macos"))]
+    #[serde(skip)]
+    pub allow_unredacted: bool,
     pub pro: bool,
     pub silent_start: bool,
     pub split_width: Option<u32>,

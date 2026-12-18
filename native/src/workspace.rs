@@ -1710,6 +1710,10 @@ pub fn dialog(s: Studio) -> AnyElement {
         let script = (page, tab) == (Captions, 7);
         let scenes = (page, tab) == crate::scenes::DIALOG;
         let templates = (page, tab) == crate::polish_panel::DIALOG;
+        let notice = matches!(
+            (page, tab),
+            crate::context_panel::NOTICE | crate::context_panel::REDACTION
+        );
         let title = match (page, tab) {
             (Settings, 1) => "环境状态",
             (Settings, 2) => "选择提示音",
@@ -1731,6 +1735,14 @@ pub fn dialog(s: Studio) -> AnyElement {
             (Models, _) => "添加大模型服务",
             crate::scenes::DIALOG => "软件场景名单",
             crate::polish_panel::DIALOG => "管理模板",
+            crate::context_panel::NOTICE => {
+                if s.layout.get_untracked() == Layout::Pro {
+                    "开启软件上下文"
+                } else {
+                    "开启看屏识词"
+                }
+            }
+            crate::context_panel::REDACTION => "关闭屏幕内容脱敏",
             (Dictation, 0) => "新增快捷短语",
             (Dictation, _) => "编辑快捷短语",
             (History, _) => "听写历史",
@@ -1772,7 +1784,7 @@ pub fn dialog(s: Studio) -> AnyElement {
                     .w_full()
                     .when(scenes, |v|v.w(relative(0.8)))
                     .when(templates,|v|v.w(relative(0.86)))
-                    .max_w(px(if templates{980.}else if scenes{820.}else if remove_plugin{430.}else if guide{660.}else if position{448.}else if script {
+                    .max_w(px(if notice{472.}else if templates{980.}else if scenes{820.}else if remove_plugin{430.}else if guide{660.}else if position{448.}else if script {
                         600.
                     } else if about {
                         340.
@@ -1791,7 +1803,7 @@ pub fn dialog(s: Studio) -> AnyElement {
                         0.8
                     }))
                     .max_h(move || {
-                        Length::from(px(if position{216.}else if script {
+                        Length::from(px(if notice{if (page,tab)==crate::context_panel::REDACTION {212.} else {238.}}else if position{216.}else if script {
                             580.
                         } else if about {
                             if s.developer.get() { 456. } else { 414. }
@@ -1853,7 +1865,7 @@ pub fn dialog(s: Studio) -> AnyElement {
                                         (Settings, _) => 4.,
                                         _ => 20.,
                                     }))
-                                    .child(if position{
+                                    .child(if notice{crate::context_panel::dialog(s,(page,tab)==crate::context_panel::REDACTION)}else if position{
                                         view().gap(px(22.)).child(text("当前字幕输出目标为 OBS，因此“位置”和“位置偏移”由 OBS 画布控制。请在 OBS 中选中字幕源后，通过拖动、缩放或变换设置调整位置。").font_family(FONT).text_size(px(14.)).text_color(rgb(t.muted)).line_height(nsh_core::LineHeight::Multiple(1.7)))
                                         .child(view().flex_row().justify_end().child(button("关闭",true,close)))
                                     }else if page == Settings && tab == 2 {

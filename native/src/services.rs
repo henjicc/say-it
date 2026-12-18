@@ -113,7 +113,7 @@ impl Preferences {
         let dictation = self.dictation_service().cloned();
         change(self);
         if self.dictation_service() != dictation.as_ref() {
-            self.polish_consent = None;
+            self.clear_polish_access();
             if self.dictation_service().is_some() {
                 self.polish = false;
             }

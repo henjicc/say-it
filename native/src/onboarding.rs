@@ -394,9 +394,14 @@ impl Guide {
     }
     fn preferences(self) -> View {
         let t = theme();
-        view().child(title("偏好与隐私","确认个人背景与润色习惯，全部可随时在设置中修改"))
+        view().child(title("偏好与隐私","确认屏幕上下文与润色习惯，全部可随时在设置中修改").mb(px(20.)))
             .child(view().max_w(px(592.)).w_full()
-                .when(self.full.get_untracked(),|v|v.child(row("润色程度",view().w(px(180.)).child(segments(&["轻","中","高"],move||[1,0,2][self.level.get().unwrap_or_else(||self.s.prefs.with(|p|p.scene_level(crate::scene_settings::Group::Dev)))],move|i|self.level.set(Some([1,0,2][i])))))))
+                .when(self.full.get_untracked(),|v|v
+                    .when(cfg!(windows),|v|v.child(crate::context_panel::guide(self.s,card().mx(px(-4.)))))
+                    .child(view().flex_row().gap(px(14.)).items_center().flex_wrap().mb(px(15.))
+                        .child(view().flex_1().min_w(px(142.)).child(line("润色程度",13.5,t.fg).font_weight(FontWeight::MEDIUM))
+                            .child(line("轻：去语气词加标点；中：去口头禅与改口；高：重组语序分点",12.,t.subtle)))
+                        .child(segments(&["轻","中","高"],move||[1,0,2][self.level.get().unwrap_or_else(||self.s.prefs.with(|p|p.scene_level(crate::scene_settings::Group::Dev)))],move|i|self.level.set(Some([1,0,2][i]))).w(px(188.)))))
                 .child(view().flex_row().flex_wrap().items_center().justify_between().mb(px(8.))
                     .child(line("个人背景（选填）",13.,t.fg))
                     .child(view().flex_row().flex_wrap().gap(px(4.)).children([
@@ -505,7 +510,7 @@ impl Guide {
             3 => s.prefs.update(|p| {
                 p.select_local_asr(Recognition::Dictation, self.speech.get_untracked());
                 p.selection.routes.remove(crate::services::DICTATION_POLISH);
-                p.polish_consent = None;
+                p.clear_polish_access();
                 p.polish = self.full.get_untracked();
                 if p.polish {
                     p.selection.local_polish = self.polish.get_untracked()

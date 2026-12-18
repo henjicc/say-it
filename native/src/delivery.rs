@@ -290,7 +290,7 @@ pub fn assistant(
         return Ok(Event::AssistantDraft { text, command });
     }
     job.command = command;
-    let result = job.local_text(task, &text)?;
+    let result = job.local_text(task, &text, "")?;
     job.tx
         .send(Event::Processing(engine::Stage::Output))
         .map_err(|e| e.to_string())?;
@@ -358,14 +358,51 @@ pub fn assistant(
     Ok(Event::Complete(Ok(result)))
 }
 
+// 只使用已验证编辑框的可见文字范围，不回退到剪贴板、全窗口或截图。
+fn visible_text(field: &IUIAutomationElement, budget: usize) -> Option<String> {
+    unsafe {
+        let ranges = field
+            .GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)
+            .ok()?
+            .GetVisibleRanges()
+            .ok()?;
+        let mut output = String::new();
+        let mut remaining = budget;
+        for i in 0..ranges.Length().ok()?.min(8) {
+            if remaining == 0 {
+                break;
+            }
+            let range = ranges.GetElement(i).ok()?;
+            let raw = range.GetText(remaining as i32 + 1).ok()?;
+            // 截断可能把敏感字段切成无法识别的片段，整段放弃。
+            if raw.as_wide().len() > remaining {
+                return None;
+            }
+            let text = String::from_utf16(raw.as_wide()).ok()?;
+            if text.is_empty() {
+                continue;
+            }
+            if !output.is_empty() {
+                output.push('\n');
+            }
+            output.push_str(&text);
+            remaining = budget.checked_sub(output.encode_utf16().count())?;
+        }
+        Some(output)
+    }
+}
+
 pub fn run(mut job: Job, target: Target, auto_enter: bool, track: bool) -> Result<String, String> {
     let initial = inspect(target);
     let same_target = Target::foreground() == Some(target);
     let initial = initial.filter(|_| same_target);
-    if same_target && job.settings.polish {
-        if let Some(app) = target.app_name() {
-            job.settings.apply_scene(&app);
-        }
+    let app = if same_target && job.settings.polish {
+        target.app_name()
+    } else {
+        None
+    };
+    if let Some(name) = &app {
+        job.settings.apply_scene(name)
     }
     let job = &job;
     let empty = auto_enter
@@ -379,10 +416,6 @@ pub fn run(mut job: Job, target: Target, auto_enter: bool, track: bool) -> Resul
         .as_ref()
         .filter(|_| track)
         .and_then(|(_, field, _)| Anchor::read(field, target, &selection.as_ref()?.range));
-    let text = job.run()?;
-    job.tx
-        .send(Event::Processing(engine::Stage::Output))
-        .map_err(|e| e.to_string())?;
     let matched = || {
         initial.as_ref().and_then(|(client, first, _)| {
             editable(client, target).filter(|last| unsafe {
@@ -392,6 +425,33 @@ pub fn run(mut job: Job, target: Target, auto_enter: bool, track: bool) -> Resul
             })
         })
     };
+    if job.cancel.load(Ordering::Acquire) {
+        return Err("已取消处理".into());
+    }
+    let context = || {
+        crate::context::window_text(
+            &job.settings,
+            app.as_deref().unwrap_or_default(),
+            |budget| {
+                let selected = selection.as_ref()?;
+                let valid = || {
+                    let field = matched()?;
+                    (Target::foreground() == Some(target)
+                        && selected.unchanged(&field)
+                        && !job.cancel.load(Ordering::Acquire))
+                    .then_some(field)
+                };
+                let field = valid()?;
+                let text = visible_text(&field, budget)?;
+                valid()?;
+                Some(text)
+            },
+        )
+    };
+    let text = job.run_with_context(Some(&context))?;
+    job.tx
+        .send(Event::Processing(engine::Stage::Output))
+        .map_err(|e| e.to_string())?;
     if job.cancel.load(Ordering::Acquire) {
         return Err("已取消处理".into());
     }

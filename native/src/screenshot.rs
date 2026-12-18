@@ -174,6 +174,11 @@ fn Preview() -> impl IntoElement {
     let expanded = expanded();
     s.prefs.update(|p| {
         p.polish = expanded;
+        if expanded
+            && (page == Page::Dictation || std::env::args().nth(11).as_deref() == Some("guide4"))
+        {
+            p.read_context = crate::context::Permission::Local;
+        }
         p.filter_captions = expanded;
         p.rules = expanded;
         p.pro = pro;
@@ -344,17 +349,29 @@ fn Preview() -> impl IntoElement {
             });
             history::preview_learning(s, mode)
         }
-        Some("onlinepolish") => s.prefs.update(|p| {
-            p.polish = true;
-            p.services.push(application::Service {
-                id: "preview".into(),
-                endpoint: "https://example.org/v1/chat/completions".into(),
-                model: "示例模型".into(),
+        Some(op @ ("onlinepolish" | "contextnotice" | "redactnotice" | "contextallowed")) => {
+            s.prefs.update(|p| {
+                p.polish = true;
+                p.services.push(application::Service {
+                    id: "preview".into(),
+                    endpoint: "https://example.org/v1/chat/completions".into(),
+                    model: "示例模型".into(),
+                });
+                p.selection
+                    .routes
+                    .insert(services::DICTATION_POLISH.into(), "preview".into());
+                p.clear_context_access();
+                if matches!(op, "redactnotice" | "contextallowed") {
+                    p.read_context =
+                        crate::context::Permission::Online(p.dictation_service().unwrap().clone())
+                }
             });
-            p.selection
-                .routes
-                .insert(services::DICTATION_POLISH.into(), "preview".into());
-        }),
+            match op {
+                "contextnotice" => s.modal.set(Some(crate::context_panel::NOTICE)),
+                "redactnotice" => s.modal.set(Some(crate::context_panel::REDACTION)),
+                _ => {}
+            }
+        }
         Some("cloud" | "defaultmodel") => s.prefs.update(|p| {
             p.services.push(application::Service {
                 id: "preview".into(),

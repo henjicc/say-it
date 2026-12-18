@@ -29,6 +29,10 @@ mod benchmark;
 #[cfg(any(windows, target_os = "macos"))]
 mod broadcast;
 #[cfg(any(windows, target_os = "macos"))]
+mod context;
+#[cfg(any(windows, target_os = "macos"))]
+mod context_panel;
+#[cfg(any(windows, target_os = "macos"))]
 #[path = "../../src-tauri/src/application/learning/correction.rs"]
 mod correction;
 #[cfg(any(windows, target_os = "macos"))]

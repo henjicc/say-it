@@ -30,6 +30,15 @@ const fn hit(
 }
 
 const ITEMS: &[Hit] = &[
+    #[cfg(windows)]
+    hit(
+        Dictation,
+        1,
+        "软件上下文",
+        "智能处理",
+        "软件上下文",
+        "看屏识词 屏幕内容脱敏 隐私脱敏 context",
+    ),
     hit(
         Dictation,
         1,

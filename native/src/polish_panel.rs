@@ -40,7 +40,7 @@ pub fn controls(s: Studio) -> View {
                 return row("本次运行允许发送热词和全局上下文",switch("允许在线润色使用热词和全局上下文",
                     move||s.prefs.with(|p|p.share_vocabulary()),
                     move||s.prefs.update(|p|p.polish_consent=if p.share_vocabulary(){None}else{p.dictation_service().cloned()})).disabled(move||s.mode_locked()||!s.prefs.with(|p|p.polish)))
-                .tooltip(line("仅发送模板中引用的热词和全局上下文，不会发送屏幕内容。听写期间沿用开始时的设置。关闭润色、更换服务或退出后失效。",12.,t.fg))
+                .tooltip(line("仅允许模板引用热词和全局上下文。软件上下文需要单独开启。听写期间沿用开始时的设置。关闭润色、更换服务或退出后失效。",12.,t.fg))
             }
             view()
         })))
@@ -390,7 +390,7 @@ impl Manager {
                         .bg(rgb(t.surface))
                         .tooltip(line(
                             if token == ACTIVE_APP_CONTEXT_PLACEHOLDER {
-                                "软件上下文尚未接入，此处会留空".into()
+                                "插入软件上下文。未开启时留空。".into()
                             } else {
                                 format!("插入 {token}")
                             },

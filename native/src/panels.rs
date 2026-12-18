@@ -256,7 +256,7 @@ pub fn polish_switch(s: Studio) -> View {
                 }
                 p.polish = !p.polish;
                 if !p.polish {
-                    p.polish_consent = None
+                    p.clear_polish_access()
                 }
             });
         },
@@ -268,6 +268,7 @@ fn ai(s: Studio, pro: bool) -> View {
     if pro {
         return view()
             .child(dropdown(s, Picker::Polish))
+            .child(crate::context_panel::controls(s, true))
             .child(dropdown(s, Picker::PolishTiming))
             .child(when(
                 move || s.prefs.with(|p| p.polish_min_chars > 0),
@@ -329,7 +330,11 @@ fn ai(s: Studio, pro: bool) -> View {
         ))
         .child(when(
             move || s.prefs.with(|p| p.polish),
-            move || crate::scenes::intensity(s),
+            move || {
+                view()
+                    .child(crate::scenes::intensity(s))
+                    .child(crate::context_panel::controls(s, false))
+            },
         ))
         .child(group("个性化与规则"))
         .child(row(
@@ -2821,7 +2826,7 @@ fn profiles(s: Studio) -> View {
                                 p.level = profile.level.min(2);
                                 p.app_levels = profile.app_levels;
                                 p.digits = profile.digits;
-                                if !p.polish || p.context!=profile.context {p.polish_consent=None;}
+                                if !p.polish||expanded{p.clear_polish_access()}else if p.context!=profile.context{p.polish_consent=None;}
                                 p.context = profile.context.clone();
                             })
                         };

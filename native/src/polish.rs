@@ -140,7 +140,12 @@ impl Preferences {
             .is_some_and(|service| self.polish_consent.as_ref() == Some(service))
     }
 
-    pub fn render_dictation(&self, text: &str, service: &Service) -> Result<String, String> {
+    pub fn render_dictation(
+        &self,
+        text: &str,
+        service: &Service,
+        screen: &str,
+    ) -> Result<String, String> {
         let item = self.polish_templates.current();
         let share = self.share_vocabulary() && self.dictation_service() == Some(service);
         let words = if share && item.prompt.contains(HOTWORDS_PLACEHOLDER) {
@@ -151,7 +156,11 @@ impl Preferences {
         let mut prompt = render_prompt_with_scene(
             &item.prompt,
             text,
-            "",
+            if self.context_enabled() && self.dictation_service() == Some(service) {
+                screen
+            } else {
+                ""
+            },
             self.dictation_scene.unwrap_or("通用"),
             if share { &self.context } else { "" },
             &words,
@@ -210,7 +219,7 @@ mod tests {
         p.polish_templates.items[0].prompt =
             "{{text}} {{app_scene}} {{hotwords}} {{global_context}}".into();
         p.apply_scene("wechat.exe");
-        let render = |p: &Preferences| p.render_dictation("{{hotwords}}", &service).unwrap();
+        let render = |p: &Preferences| p.render_dictation("{{hotwords}}", &service, "").unwrap();
         assert_eq!(render(&p), "{{hotwords}} 聊天  ");
         p.polish_consent = Some(service.clone());
         assert_eq!(render(&p), "{{hotwords}} 聊天 热词示例 背景示例");

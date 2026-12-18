@@ -518,6 +518,12 @@ impl Job {
     }
 
     pub fn run(&self) -> Result<String, String> {
+        self.run_with_context(None)
+    }
+    pub(crate) fn run_with_context(
+        &self,
+        context: Option<&dyn Fn() -> String>,
+    ) -> Result<String, String> {
         self.settings.check_source(self.page, &self.source)?;
         if self.page == Page::Models {
             return self.compare().map(|_| String::new());
@@ -562,13 +568,13 @@ impl Job {
                     .name("sayit-caption-translation".into())
                     .spawn_scoped(scope, move || self.translate_live(rx))
                     .map_err(|e| e.to_string())?;
-                let result = self.recognize(Some(tx), None, None);
+                let result = self.recognize(Some(tx), None, None, None);
                 cancel.store(true, Ordering::Release);
                 translator.join().map_err(|_| "字幕翻译线程异常退出")?;
                 result
             });
         }
-        self.recognize(None, None, None)
+        self.recognize(None, None, None, context)
     }
 
     fn recognize(
@@ -576,6 +582,7 @@ impl Job {
         mut translate: Option<tokio::sync::mpsc::Sender<(u64, String)>>,
         recording: Option<&mut trace::Recording>,
         original: Option<&mut String>,
+        context: Option<&dyn Fn() -> String>,
     ) -> Result<String, String> {
         let usage = match &self.source {
             Source::File(_, usage) => *usage,
@@ -696,7 +703,11 @@ impl Job {
             ))?;
         }
         let result = if polish && !unsupported {
-            self.transform(Task::Polish, &raw)
+            if self.cancel.load(Ordering::Acquire) {
+                return Err("已取消处理".into());
+            }
+            let screen = context.map(|capture| capture()).unwrap_or_default();
+            self.transform_with_context(Task::Polish, &raw, &screen)
         } else {
             self.send(Event::Processing(Stage::Process))?;
             let raw = self.with_punctuation(&raw)?;
@@ -907,6 +918,14 @@ impl Job {
     }
 
     fn transform(&self, task: Task, text: &str) -> Result<String, String> {
+        self.transform_with_context(task, text, "")
+    }
+    fn transform_with_context(
+        &self,
+        task: Task,
+        text: &str,
+        screen: &str,
+    ) -> Result<String, String> {
         let p = &self.settings;
         if text.trim().is_empty() {
             return Err("请先输入文本".into());
@@ -950,7 +969,7 @@ impl Job {
                     _ = self.cancel.cancelled() => Err("已取消处理".into()),
                     response = async {
                         if self.page==Page::Dictation {
-                            let prompt=p.render_dictation(text,service)?;
+                            let prompt=p.render_dictation(text,service,screen)?;
                             crate::services::complete(service,self.credentials.clone(),crate::smart_prompt::SYSTEM_PROMPT,&prompt).await
                         }else{
                             crate::services::request(service, self.credentials.clone(), task, text, &self.command,p).await
@@ -966,7 +985,7 @@ impl Job {
                 result => result?,
             }
         } else {
-            self.local_text(task, text)?
+            self.local_text(task, text, screen)?
         };
         if task == Task::Polish {
             self.send(Event::Processing(Stage::Rules))?;
@@ -976,7 +995,12 @@ impl Job {
         }
     }
 
-    pub(crate) fn local_text(&self, task: Task, text: &str) -> Result<String, String> {
+    pub(crate) fn local_text(
+        &self,
+        task: Task,
+        text: &str,
+        screen: &str,
+    ) -> Result<String, String> {
         use prompt::*;
         let p = &self.settings;
         let selected = if self.page == Page::Captions && task == Task::Translate {
@@ -1015,7 +1039,7 @@ impl Job {
                     } else {
                         p.context.clone()
                     },
-                    screen: String::new(),
+                    screen: screen.into(),
                     intent: (editing || automatic).then(|| IntentInput {
                         editable: true,
                         selection: if editing {
