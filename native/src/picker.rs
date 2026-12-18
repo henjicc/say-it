@@ -1030,10 +1030,15 @@ pub fn dropdown(s: Studio, kind: Picker) -> View {
                                 .py(px(8.))
                                 .border_t_1()
                                 .border_color(rgb(t.line))
-                                .child(button("管理模型", false, move || {
-                                    close();
-                                    s.go(Page::Models)
-                                })),
+                                .when(
+                                    s.modal.get_untracked() != Some(crate::onboarding::DIALOG),
+                                    |v| {
+                                        v.child(button("管理模型", false, move || {
+                                            close();
+                                            s.go(Page::Models)
+                                        }))
+                                    },
+                                ),
                         )
                 };
             overlay()

@@ -191,7 +191,7 @@ async fn custom(slot: usize) -> Result<bool, String> {
     Ok(true)
 }
 
-fn meter(s: Studio) -> View {
+pub fn meter(s: Studio) -> View {
     let t = theme();
     let level = signal(0.);
     let speaking = signal(false);
@@ -205,8 +205,8 @@ fn meter(s: Studio) -> View {
     } else {
         let active = computed(move || {
             (s.busy.get().is_none()
-                && s.page.get() == Page::Settings
-                && s.tab.get() == 1
+                && ((s.page.get() == Page::Settings && s.tab.get() == 1)
+                    || s.modal.get() == Some(crate::onboarding::DIALOG))
                 && desk::window_state().is_some_and(|w| w.visible)
                 && lifecycle() != Lifecycle::Background)
                 .then(|| s.prefs.with(|p| p.mic.clone()))

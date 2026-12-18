@@ -29,6 +29,8 @@ mod mobile;
 #[cfg(any(windows, target_os = "macos"))]
 mod model_list;
 #[cfg(any(windows, target_os = "macos"))]
+mod onboarding;
+#[cfg(any(windows, target_os = "macos"))]
 mod packs;
 #[cfg(any(windows, target_os = "macos"))]
 mod panels;

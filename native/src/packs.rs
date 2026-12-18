@@ -159,6 +159,7 @@ pub struct Progress {
 #[derive(Clone, Copy)]
 pub struct Manager {
     pub progress: Signal<Option<Progress>>,
+    pub queued: Signal<Vec<Pack>>,
     pub error: Signal<Option<(Pack, String)>>,
     start: Stored<mpsc::UnboundedSender<Pack>>,
     control: Stored<watch::Sender<Command>>,
@@ -173,6 +174,7 @@ impl Manager {
         let (control, _) = watch::channel(Command::Run);
         let manager = Self {
             progress: signal(None),
+            queued: signal(Vec::new()),
             error: signal(None),
             start: stored(tx),
             control: stored(control),
@@ -195,10 +197,18 @@ impl Manager {
                             done=&mut work=>break done.map_err(|e|e.to_string()).and_then(|r|r)
                         }
                     };
-                    match result {
-                        Ok(true) => available.set(engine::Models::detect(&prefs.get_untracked())),
-                        Ok(false) => {}
-                        Err(e) => manager.error.set(Some((pack, e))),
+                    if matches!(result, Ok(true)) {
+                        available.set(engine::Models::detect(&prefs.get_untracked()));
+                    }
+                    let mut pending = manager.queued.get_untracked();
+                    let next = advance(&mut pending, &result);
+                    manager.queued.set(pending);
+                    if let Some(next) = next {
+                        manager.begin(next);
+                        continue;
+                    }
+                    if let Err(e) = result {
+                        manager.error.set(Some((pack, e)))
                     }
                     manager.progress.set(None);
                 }
@@ -206,11 +216,18 @@ impl Manager {
         }
         manager
     }
-    pub fn download(self, pack: Pack) {
+    pub fn download(self, packs: &[Pack]) {
+        let Some((&pack, rest)) = packs.split_first() else {
+            return;
+        };
         if self.progress.get_untracked().is_some() {
             return;
         }
         self.error.set(None);
+        self.queued.set(rest.to_vec());
+        self.begin(pack)
+    }
+    fn begin(self, pack: Pack) {
         self.control.with(|c| c.send_replace(Command::Run));
         self.progress.set(Some(Progress {
             pack,
@@ -218,17 +235,32 @@ impl Manager {
             command: Command::Run,
         }));
         if self.start.with(|tx| tx.send(pack)).is_err() {
+            self.queued.set(Vec::new());
             self.progress.set(None);
             self.error.set(Some((pack, "下载任务不可用".into())))
         }
     }
     pub fn command(self, cmd: Command) {
+        if cmd == Command::Cancel {
+            self.queued.set(Vec::new())
+        }
         self.control.with(|c| c.send_replace(cmd));
         self.progress.update(|p| {
             if let Some(p) = p {
                 p.command = cmd
             }
         })
+    }
+}
+
+fn advance(pending: &mut Vec<Pack>, result: &Result<bool, String>) -> Option<Pack> {
+    if !matches!(result, Ok(true)) {
+        pending.clear()
+    }
+    if pending.is_empty() {
+        None
+    } else {
+        Some(pending.remove(0))
     }
 }
 
@@ -376,6 +408,17 @@ async fn transfer(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn queue_only_starts_the_next_pack_after_success() {
+        let mut pending = vec![Pack::Sense, Pack::Punctuation];
+        assert_eq!(advance(&mut pending, &Ok(true)), Some(Pack::Sense));
+        assert_eq!(pending, [Pack::Punctuation]);
+        for end in [Ok(false), Err("校验失败".into())] {
+            let mut tail = pending.clone();
+            assert_eq!(advance(&mut tail, &end), None);
+            assert!(tail.is_empty());
+        }
+    }
     #[test]
     fn chunks_are_bounded_and_must_match_the_manifest_before_install() {
         let entry = Entry {

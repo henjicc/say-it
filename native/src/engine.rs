@@ -422,7 +422,6 @@ impl Job {
             Source::File(_, usage) => *usage,
             _ => Recognition::for_source(self.page, false),
         };
-        let model = self.settings.speech_model(usage);
         let mut session = recognition::Session::new(&self.settings, usage)?;
         let mut samples = 0u64;
         let mut lines = Vec::new();
@@ -536,7 +535,7 @@ impl Job {
             self.transform(Task::Polish, &raw)
         } else {
             self.send(Event::Processing(Stage::Process))?;
-            let raw = if !self.settings.disable_punctuation && model == SpeechModel::Paraformer {
+            let raw = if !self.settings.disable_punctuation {
                 match recognition::punctuate(&self.settings, &raw) {
                     Ok(value) => value,
                     Err(e) => {

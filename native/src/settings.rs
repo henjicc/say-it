@@ -19,6 +19,8 @@ pub fn preferences(persist: bool, message: Signal<String>) -> (Signal<Preference
         .ok()
         .and_then(|v| v.clone())
         .unwrap_or(Preferences {
+            #[cfg(any(windows, target_os = "macos"))]
+            needs_setup: persist && loaded.is_ok(),
             digits: true,
             history: true,
             ..Default::default()

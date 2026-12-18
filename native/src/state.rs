@@ -357,7 +357,11 @@ impl Studio {
             orb: signal(false),
             caption_media: signal(None),
             transcript_media: signal(None),
-            modal: signal(None),
+            modal: signal(
+                prefs
+                    .with_untracked(|p| p.needs_setup)
+                    .then_some(crate::onboarding::DIALOG),
+            ),
             trying: signal(false),
             more: signal(false),
 
@@ -450,6 +454,9 @@ impl Studio {
         self.try_go(page);
     }
     pub fn try_go(self, page: Page) -> bool {
+        if self.prefs.with_untracked(|p| p.needs_setup) {
+            return false;
+        }
         if self.page.get_untracked() == Page::Captions && !self.finish_caption() {
             return false;
         }

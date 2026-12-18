@@ -188,6 +188,8 @@ pub fn bind(s: Studio, global: bool) {
             }
             let press = move || {
                 if s.recording_key.get_untracked().is_some()
+                    || s.modal.get_untracked() == Some(crate::onboarding::DIALOG)
+                        && s.busy.get_untracked().is_none()
                     || global != s.global_key.get_untracked()
                 {
                     return;

@@ -97,7 +97,7 @@ impl Control {
         }
     }
 }
-fn blend(a: u32, b: u32, mix: u32) -> u32 {
+pub fn blend(a: u32, b: u32, mix: u32) -> u32 {
     let channel =
         |n: u32| ((((a >> n) & 255) * (100 - mix) + ((b >> n) & 255) * mix + 50) / 100) << n;
     channel(0) | channel(8) | channel(16)
@@ -226,10 +226,13 @@ pub fn entrance(v: View, dx: f32) -> View {
 
 // 退场由原生视图树保留上一帧，避免为了淡出重复挂载输入框、快捷键和设备订阅。
 pub fn cross_slide(v: View, offset: f32, vertical: bool, main_tab: bool) -> View {
+    let (enter, leave) = if main_tab { (320., 260.) } else { (280., 230.) };
+    cross_slide_timed(v, offset, vertical, enter, leave)
+}
+pub fn cross_slide_timed(v: View, offset: f32, vertical: bool, enter: f32, leave: f32) -> View {
     if reduce_motion() {
         return v;
     }
-    let (enter, leave) = if main_tab { (320., 260.) } else { (280., 230.) };
     animate_layout(LayoutAnimation {
         delete: Some(LayoutTransition::new(
             // NSH 的删除层压在新内容上。合并旧层淡出与前景遮盖的透明度，避免文字叠印。

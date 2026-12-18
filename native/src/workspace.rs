@@ -625,6 +625,9 @@ fn notice(s: Studio) -> AnyElement {
 }
 
 fn show_history(s: Studio) {
+    if s.modal.get_untracked() == Some(crate::onboarding::DIALOG) {
+        return;
+    }
     if s.layout.get_untracked() == Layout::Pro {
         s.go(History)
     } else {
@@ -687,6 +690,7 @@ fn toolbar(s: Studio, page: Page, mode: Layout, short: bool) -> View {
     };
     let navigation = || {
         view()
+            .disabled(move || s.modal.get() == Some(crate::onboarding::DIALOG))
             .flex_row()
             .gap(px(4.))
             .items_center()
@@ -713,6 +717,7 @@ fn toolbar(s: Studio, page: Page, mode: Layout, short: bool) -> View {
     };
     let history = || {
         action("听写历史", move || show_history(s))
+            .disabled(move || s.modal.get() == Some(crate::onboarding::DIALOG))
             .tooltip(line("听写历史", 12., t.fg))
             .w(px(26.))
             .h(px(26.))
@@ -1455,7 +1460,7 @@ mod tests {
     }
 }
 
-fn dialog(s: Studio) -> AnyElement {
+pub fn dialog(s: Studio) -> AnyElement {
     let shown = signal(s.modal.get_untracked());
     effect(move || {
         if let Some(target) = s.modal.get() {
@@ -1474,6 +1479,9 @@ fn dialog(s: Studio) -> AnyElement {
         let Some((page, tab)) = shown.get() else {
             return view().h(px(0.)).into_element();
         };
+        if (page, tab) == crate::onboarding::DIALOG {
+            return crate::onboarding::show(s);
+        }
         let t = theme();
         let close = move || {
             let parent = page == Settings && tab == 2 && s.layout.get_untracked() != Layout::Pro;

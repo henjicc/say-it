@@ -392,10 +392,16 @@ pub fn environment(s: Studio) -> View {
 pub fn guide(s: Studio, pro: bool) -> View {
     let t = theme();
     let launch = move || s.modal.set(Some((Page::Settings, 1)));
+    let guide = move || {
+        row(
+            "使用引导",
+            secondary("重新运行", move || {
+                s.modal.set(Some(crate::onboarding::DIALOG))
+            }),
+        )
+    };
     if pro {
-        return view()
-            .mt(px(32.))
-            .child(row("使用引导", secondary("环境状态", launch)));
+        return view().mt(px(32.)).child(guide());
     }
     view()
         .child(group("环境与引导"))
@@ -425,6 +431,7 @@ pub fn guide(s: Studio, pro: bool) -> View {
                 ))
                 .child(line(summary(&list), 12., t.muted))
         }))
+        .child(guide())
         .child(group("软件信息"))
         .child(row(
             &format!("说吧! v{VERSION}"),

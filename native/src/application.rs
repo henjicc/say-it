@@ -41,6 +41,8 @@ impl Default for Shortcuts {
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct Preferences {
+    #[cfg(any(windows, target_os = "macos"))]
+    pub needs_setup: bool,
     pub pro: bool,
     pub silent_start: bool,
     pub split_width: Option<u32>,
@@ -952,6 +954,17 @@ pub fn export_text(cues: &[Cue], edited: &str, format: Export) -> Result<String,
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn only_an_unfinished_setup_reopens_for_saved_preferences() {
+        let mut p: Preferences = serde_json::from_str("{}").unwrap();
+        assert!(!p.needs_setup);
+        p.needs_setup = true;
+        let restored: Preferences =
+            serde_json::from_str(&serde_json::to_string(&p).unwrap()).unwrap();
+        assert!(restored.needs_setup);
+    }
+
     #[test]
     fn speech_models_keep_live_and_file_choices_separate() {
         let mut prefs: Preferences = serde_json::from_str("{}").unwrap();

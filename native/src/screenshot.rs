@@ -262,6 +262,7 @@ fn Preview() -> impl IntoElement {
         Some("history") => s.modal.set(Some((Page::History, 0))),
         Some("rules") => s.modal.set(Some((Page::Lexicon, 1))),
         Some("persona") => s.modal.set(Some((Page::Lexicon, 0))),
+        Some(name) if name.starts_with("guide") => s.modal.set(Some(crate::onboarding::DIALOG)),
         Some("navigate" | "switchtab") => {
             let navigation = std::env::args_os().nth(11).is_some_and(|v| v == "navigate");
             if navigation {

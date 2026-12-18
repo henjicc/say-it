@@ -110,6 +110,9 @@ pub fn item(s: Studio, pack: Pack) -> View {
                             }))
                             .disabled(move || cmd == Command::Cancel);
                     }
+                    if manager.queued.with(|q| q.contains(&pack)) {
+                        return view().child(line("排队中", 12., t.muted));
+                    }
                     if status.get() == Model::Current {
                         let missing =
                             matches!(pack, Pack::Text(_)) && !s.available.get().text_engine;
@@ -128,7 +131,7 @@ pub fn item(s: Studio, pack: Pack) -> View {
                     } else {
                         "下载"
                     };
-                    action(label, move || manager.download(pack))
+                    action(label, move || manager.download(&[pack]))
                         .child(glyph(DOWNLOAD, t.accent, 14.))
                         .child(line(label, 12., t.accent))
                         .disabled(move || manager.progress.get().is_some())
@@ -154,6 +157,8 @@ pub fn item(s: Studio, pack: Pack) -> View {
                                     .h_full()
                                     .rounded(px(2.))
                                     .bg(rgb(t.accent))
+                                    .transition()
+                                    .duration(duration(100.))
                                     .w(move || {
                                         Length::from(relative(count() as f32 / size as f32))
                                     }),

@@ -1,5 +1,5 @@
 use crate::{
-    application::{ACCENTS, Layout, Page, Preferences, Recognition, SpeechModel},
+    application::{ACCENTS, Layout, Page, Preferences, Recognition},
     engine::{self, Model, Source, Task},
     picker::{Picker, dropdown},
     state::{Activity, Studio},
@@ -656,11 +656,6 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
             .when(pro, |v| {
                 v.child(dropdown(s, Picker::Asr(Recognition::Dictation)))
                     .child(dynamic(move || {
-                        if s.prefs.with(|p| {
-                            p.speech_model(Recognition::Dictation) == SpeechModel::SenseVoice
-                        }) {
-                            return view();
-                        }
                         if !s.available.get().punctuation {
                             return row(
                                 "自动加标点",
