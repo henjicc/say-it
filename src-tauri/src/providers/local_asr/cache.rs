@@ -411,11 +411,25 @@ pub fn reconcile(specs: Vec<LocalModelSpec>, app: &tauri::AppHandle) -> Result<(
     Ok(())
 }
 
-/// 检查指定插件是否存在处于 LINGER 短期缓存中的识别器实例。
-pub(crate) fn has_lingering(plugin_id: &str) -> bool {
-    cache()
-        .lock()
-        .is_ok_and(|c| c.lingering.keys().any(|k| k.plugin_id == plugin_id))
+/// 检查指定模型当前是否实际驻留在常驻缓存（Ready）或 LINGER 短期缓存中。
+/// 纯内部查询，绝不回调 `model_residency`，避免跨模块锁重入死锁。
+pub(crate) fn is_loaded_or_lingering(spec: &LocalModelSpec) -> bool {
+    let Ok(cache) = cache().lock() else {
+        return false;
+    };
+    let key = ModelKey::from(spec);
+    if cache.lingering.contains_key(&key) {
+        return true;
+    }
+    cache
+        .entries
+        .get(&key)
+        .is_some_and(|entry| {
+            entry
+                .state
+                .lock()
+                .is_ok_and(|state| matches!(*state, LoadState::Ready(_)))
+        })
 }
 
 /// 立即清理指定插件处于 LINGER 短期缓存中的识别器实例（不影响正在使用中的会话引用）。

@@ -582,18 +582,16 @@ fn runtime() -> &'static ResidencyRuntime {
     })
 }
 
-/// 收集当前确实驻留在进程/缓存中的模型 ID（含 LINGER 态），避免误算容量并允许吃紧时一并回收 LINGER。
-fn current_loaded_ids(ctrl: &ResidencyController) -> HashSet<String> {
+/// 收集给定模型清单中当前实际驻留在进程/缓存中的模型 ID（含 LINGER 态）。
+/// 必须在**不持有 `controller` 锁**的前提下调用，且只调用无反向回调的纯内部查询，杜绝跨锁死锁。
+fn probe_loaded_ids(specs: &[LocalModelSpec]) -> HashSet<String> {
     let mut loaded = HashSet::new();
-    for spec in ctrl.pinned.iter().chain(ctrl.auto.iter()) {
+    for spec in specs {
         if spec.engine == crate::providers::local_llm::ENGINE {
             if crate::providers::local_llm::has_loaded_plugin(&spec.plugin_id) {
                 loaded.insert(spec.plugin_id.clone());
             }
-        } else if crate::providers::local_asr::cache::has_lingering(&spec.plugin_id)
-            || crate::providers::local_asr::cache::status(spec)
-                .is_ok_and(|s| s.state == "loaded")
-        {
+        } else if crate::providers::local_asr::cache::is_loaded_or_lingering(spec) {
             loaded.insert(spec.plugin_id.clone());
         }
     }
@@ -693,17 +691,18 @@ pub(crate) fn sync_models(
     } else {
         ResourceSnapshot::default()
     };
+    let loaded_ids = if warmup_ready && !auto.is_empty() {
+        let probe_specs: Vec<LocalModelSpec> = pinned.iter().chain(auto.iter()).cloned().collect();
+        probe_loaded_ids(&probe_specs)
+    } else {
+        HashSet::new()
+    };
 
     let (gen, decision, polish, recognizers, has_auto) = {
         let mut ctrl = rt
             .controller
             .lock()
             .map_err(|_| "模型驻留托管状态锁失败".to_string())?;
-        let loaded_ids = if warmup_ready && !auto.is_empty() {
-            current_loaded_ids(&ctrl)
-        } else {
-            HashSet::new()
-        };
         let decision = ctrl.set_targets(pinned, auto, &snapshot, &loaded_ids, Instant::now(), warmup_ready);
         let (polish, recognizers) = ctrl.effective_resident_specs();
         let has_auto = ctrl.has_auto_models();
@@ -737,8 +736,14 @@ fn ensure_startup_warmup_scheduled(app: AppHandle) {
         let snapshot = tauri::async_runtime::spawn_blocking(ResourceSnapshot::capture)
             .await
             .unwrap_or_default();
+        let probe_specs = rt
+            .controller
+            .lock()
+            .ok()
+            .map(|ctrl| ctrl.pinned.iter().chain(ctrl.auto.iter()).cloned().collect::<Vec<_>>())
+            .unwrap_or_default();
+        let loaded_ids = probe_loaded_ids(&probe_specs);
         let outcome = rt.controller.lock().ok().map(|mut ctrl| {
-            let loaded_ids = current_loaded_ids(&ctrl);
             let mut decision = Decision::default();
             ctrl.plan_initial_warmup(&snapshot, &loaded_ids, Instant::now(), &mut decision);
             let (polish, recognizers) = ctrl.effective_resident_specs();
@@ -775,17 +780,22 @@ fn ensure_watcher_started(app: AppHandle) {
 
 fn run_evaluation_tick(app: &AppHandle) -> bool {
     let rt = runtime();
-    let has_auto = rt
+    let probe_specs = rt
         .controller
         .lock()
-        .is_ok_and(|ctrl| ctrl.has_auto_models());
-    if !has_auto || !rt.warmup_ready.load(Ordering::Acquire) {
+        .ok()
+        .filter(|ctrl| ctrl.has_auto_models())
+        .map(|ctrl| ctrl.pinned.iter().chain(ctrl.auto.iter()).cloned().collect::<Vec<_>>());
+    let Some(probe_specs) = probe_specs else {
+        return false;
+    };
+    if !rt.warmup_ready.load(Ordering::Acquire) {
         return false;
     }
     let snapshot = ResourceSnapshot::capture();
+    let loaded_ids = probe_loaded_ids(&probe_specs);
     let pipeline_idle = crate::application::idle_reclaim::pipeline_is_idle(&app.state());
     let outcome = rt.controller.lock().ok().map(|mut ctrl| {
-        let loaded_ids = current_loaded_ids(&ctrl);
         let decision = ctrl.evaluate(&snapshot, &loaded_ids, Instant::now(), pipeline_idle);
         let (polish, recognizers) = ctrl.effective_resident_specs();
         let gen = if decision.sync_needed
@@ -1127,5 +1137,16 @@ mod tests {
         let decision = ctrl.evaluate(&mac_crit, &HashSet::new(), t0 + Duration::from_secs(1), true);
         assert_eq!(decision.release_polish_id.as_deref(), Some("official.llama-polish-4b"));
         assert!(ctrl.is_yielded("official.llama-polish-4b"));
+    }
+
+    #[test]
+    fn probe_loaded_ids_never_deadlocks_with_controller_lock_and_asr_status() {
+        let asr = make_spec("official.transcribe-qwen3-asr-1.7b", "transcribe-cpp");
+        let _guard = runtime().controller.lock().unwrap();
+        // 即使在持有 controller 锁的极端情况下，底层纯查询也不得回调 controller 引发自死锁。
+        assert!(!crate::providers::local_asr::cache::is_loaded_or_lingering(&asr));
+        drop(_guard);
+        assert!(probe_loaded_ids(&[asr.clone()]).is_empty());
+        assert_eq!(crate::providers::local_asr::cache::status(&asr).unwrap().state, "unloaded");
     }
 }

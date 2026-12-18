@@ -59,15 +59,17 @@ pub(crate) fn bundled_engine_path() -> PathBuf {
     let suffix = std::env::consts::EXE_SUFFIX;
     #[cfg(debug_assertions)]
     {
+        let sidecar = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("binaries")
+            .join(format!("sayit-llm-{TRIPLE}{suffix}"));
+        if sidecar.is_file() {
+            return sidecar;
+        }
         return std::env::current_exe()
             .ok()
             .and_then(|path| path.parent().map(|parent| parent.join(format!("sayit-llm{suffix}"))))
             .filter(|path| path.is_file())
-            .unwrap_or_else(|| {
-                PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                    .join("binaries")
-                    .join(format!("sayit-llm-{TRIPLE}{suffix}"))
-            });
+            .unwrap_or(sidecar);
     }
     #[cfg(not(debug_assertions))]
     {

@@ -849,7 +849,11 @@ fn sanitize(value: Value) -> Value {
                     let normalized = key.to_ascii_lowercase();
                     let allowed_summary = normalized.ends_with("chars")
                         || normalized.ends_with("bytes")
-                        || normalized.contains("fingerprint");
+                        || normalized.contains("fingerprint")
+                        || (!value.is_string()
+                            && (normalized.ends_with("tokens")
+                                || normalized.ends_with("ms")
+                                || normalized.ends_with("evaluated")));
                     let sensitive = !allowed_summary
                         && (matches!(normalized.as_str(), "message" | "detail" | "error")
                             || [
@@ -963,16 +967,27 @@ mod tests {
             "rawText":"secret sentence",
             "message":"another secret sentence",
             "apiKey":"token",
+            "userPrompt":"do not log prompt text",
             "textChars":15,
             "textFingerprint":"abc",
+            "promptTokens":128,
+            "promptEvaluated":42,
+            "promptMs":35.5,
+            "outputTokens":24,
             "status":"ok"
         }));
         assert_eq!(value["rawText"], "[redacted]");
         assert_eq!(value["apiKey"], "[redacted]");
         assert_eq!(value["message"], "[redacted]");
+        assert_eq!(value["userPrompt"], "[redacted]");
         assert_eq!(value["textChars"], 15);
+        assert_eq!(value["promptTokens"], 128);
+        assert_eq!(value["promptEvaluated"], 42);
+        assert_eq!(value["promptMs"], 35.5);
+        assert_eq!(value["outputTokens"], 24);
         assert_eq!(value["status"], "ok");
         assert!(!value.to_string().contains("secret sentence"));
+        assert!(!value.to_string().contains("do not log prompt text"));
     }
 
     #[test]
