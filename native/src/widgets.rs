@@ -779,15 +779,30 @@ pub fn glyph(path: &str, color: u32, size: f32) -> impl IntoElement {
     svg(src).w(px(size)).h(px(size))
 }
 
-pub fn menu_shadow() -> Vec<nsh_core::BoxShadow> {
-    let layer = |y, blur, spread, color| nsh_core::BoxShadow {
+fn layer(y: f32, blur: f32, spread: f32, color: u32) -> nsh_core::BoxShadow {
+    nsh_core::BoxShadow {
         offset_x: px(0.),
         offset_y: px(y),
         blur: px(blur),
         spread: px(spread),
         color: rgba(color).into(),
         inset: false,
-    };
+    }
+}
+pub fn stage_shadow() -> Vec<nsh_core::BoxShadow> {
+    if dark() {
+        vec![
+            layer(22., 54., -10., 0x000000b8),
+            layer(0., 0., 1., 0xffffff17),
+        ]
+    } else {
+        vec![
+            layer(18., 46., -12., 0x0f172a38),
+            layer(0., 0., 1., 0x0f172a14),
+        ]
+    }
+}
+pub fn menu_shadow() -> Vec<nsh_core::BoxShadow> {
     if dark() {
         vec![layer(18., 44., -8., 0x000000cc)]
     } else {

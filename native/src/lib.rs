@@ -60,6 +60,8 @@ mod state;
 mod widgets;
 
 #[cfg(any(windows, target_os = "macos"))]
+mod script;
+#[cfg(any(windows, target_os = "macos"))]
 mod template_panel;
 #[cfg(any(windows, target_os = "macos"))]
 mod templates;

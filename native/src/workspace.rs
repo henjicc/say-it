@@ -326,11 +326,12 @@ fn workspace_body(s: Studio, page: Page, mode: Layout, split: Signal<f32>) -> Vi
                                 .when(work, |v| {
                                     v.child(dynamic(move || {
                                         let idle = s.busy.get().is_none();
-                                        if page == Assistant
-                                            && selected < 3
-                                            && idle
-                                            && s.composing.get()
-                                            && s.assistant.text.with(String::is_empty)
+                                        if page == Captions && selected == 7
+                                            || page == Assistant
+                                                && selected < 3
+                                                && idle
+                                                && s.composing.get()
+                                                && s.assistant.text.with(String::is_empty)
                                             || page == Transcript
                                                 && selected == 1
                                                 && !matches!(
@@ -348,19 +349,26 @@ fn workspace_body(s: Studio, page: Page, mode: Layout, split: Signal<f32>) -> Vi
                                         {
                                             return view().into_element();
                                         }
-                                        if page == Captions && selected == 5 && idle {
+                                        if page == Captions && matches!(selected, 1 | 3 | 4 | 5 | 6)
+                                        {
                                             return view()
                                                 .flex_row()
                                                 .gap(px(8.))
-                                                .child(button(
-                                                    if s.floating.get() {
-                                                        "关闭预览"
-                                                    } else {
-                                                        "预览"
-                                                    },
-                                                    false,
-                                                    move || s.floating.update(|v| *v = !*v),
-                                                ))
+                                                .child(
+                                                    button(
+                                                        if s.floating.get() {
+                                                            "关闭预览"
+                                                        } else {
+                                                            "预览"
+                                                        },
+                                                        false,
+                                                        move || s.floating.update(|v| *v = !*v),
+                                                    )
+                                                    .border_1()
+                                                    .border_color(rgb(theme().edge))
+                                                    .bg(rgb(theme().surface))
+                                                    .disabled(move || !idle),
+                                                )
                                                 .child(primary(s, page, selected))
                                                 .into_element();
                                         }
@@ -701,7 +709,11 @@ fn tab_icons(page: Page) -> Vec<&'static str> {
     match page {
         Dictation => vec![icon_path(Dictation), icon_path(Assistant), ORB],
         Transcript => vec![panels::UPLOAD, icon_path(Dictation)],
-        Captions => vec![icon_path(Captions), panels::AUDIO, panels::EDIT],
+        Captions => vec![
+            icon_path(Assistant),
+            "M8 8a6 6 0 0 0 0 8m8-8a6 6 0 0 1 0 8M5 5a10 10 0 0 0 0 14M19 5a10 10 0 0 1 0 14M14 12a2 2 0 1 0-4 0 2 2 0 1 0 4 0",
+            panels::EDIT,
+        ],
         _ => vec![],
     }
 }
@@ -1237,9 +1249,13 @@ fn empty_media(s: Studio, page: Page, tab: usize) -> View {
                 )
                 .text_center(),
             )
-            .child(button("导入字幕文件", true, move || {
-                s.import_captions()
-            }))
+            .child(
+                primary_face(action("导入字幕文件", move || s.import_captions()))
+                    .gap(px(6.))
+                    .h(px(28.))
+                    .child(glyph(crate::script::IMPORT, on_accent(), 14.))
+                    .child(line("导入字幕文件", 12.5, on_accent())),
+            )
         })
 }
 
@@ -1301,8 +1317,17 @@ fn stage(s: Studio, page: Page, inline: bool, tab: usize) -> View {
                 .child(empty_media(s, page, tab))
                 .child(meeting_bar(s));
         }
-        if s.busy.get() == Some((page, Activity::File)) && (tab == 0 || page == Transcript) {
-            return demo::weave(s, "正在转写录音…");
+        if s.busy.get() == Some((page, Activity::File))
+            && (matches!(tab, 0 | 7) || page == Transcript)
+        {
+            return demo::weave(
+                s,
+                if page == Captions {
+                    "正在生成字幕…"
+                } else {
+                    "正在转写录音…"
+                },
+            );
         }
         if page == Transcript
             && !empty.get()
@@ -1314,7 +1339,7 @@ fn stage(s: Studio, page: Page, inline: bool, tab: usize) -> View {
         {
             return transcript::dialogue(s, inline);
         }
-        if page == Captions && !empty.get() && matches!(tab, 2 | 7) && s.busy.get().is_none() {
+        if page == Captions && !empty.get() && matches!(tab, 0 | 2 | 7) && s.busy.get().is_none() {
             return timeline_editor(s);
         }
         if empty.get() && s.layout.get() == Layout::Pro && tab != 2 {
@@ -1336,14 +1361,7 @@ fn stage(s: Studio, page: Page, inline: bool, tab: usize) -> View {
                 )
             })
             .when(!empty.get() && (!live || inline), |v| {
-                v.child(document_editor(s, page, inline)).when(
-                    page == Captions && tab == 0 && s.busy.get().is_none(),
-                    |v| {
-                        v.when_some(transcript::Transport::new(s, doc), |v, p| {
-                            v.child(p.bar(doc))
-                        })
-                    },
-                )
+                v.child(document_editor(s, page, inline))
             })
     }))
 }
@@ -1563,6 +1581,7 @@ pub fn dialog(s: Studio) -> AnyElement {
             s.modal.set(parent.then_some((Settings, 3)));
         };
         let about = page == Settings && tab == 0;
+        let script = (page, tab) == (Captions, 7);
         let title = match (page, tab) {
             (Settings, 1) => "环境状态",
             (Settings, 2) => "选择提示音",
@@ -1610,7 +1629,9 @@ pub fn dialog(s: Studio) -> AnyElement {
             .child(
                 view()
                     .w_full()
-                    .max_w(px(if about {
+                    .max_w(px(if script {
+                        600.
+                    } else if about {
                         340.
                     } else if page == Settings || page == Models {
                         576.
@@ -1619,13 +1640,17 @@ pub fn dialog(s: Studio) -> AnyElement {
                     } else {
                         768.
                     }))
-                    .h(relative(if about || page == Settings && tab == 2 {
+                    .h(relative(if script {
+                        0.68
+                    } else if about || page == Settings && tab == 2 {
                         1.
                     } else {
                         0.8
                     }))
                     .max_h(move || {
-                        Length::from(px(if about {
+                        Length::from(px(if script {
+                            580.
+                        } else if about {
                             if s.developer.get() { 456. } else { 414. }
                         } else if page == Settings {
                             match tab {
@@ -1672,35 +1697,38 @@ pub fn dialog(s: Studio) -> AnyElement {
                                 })
                                 .child(tool("关闭", CLOSE, close).w(px(26.)).h(px(26.))),
                         )
-                        .child(scroll_fade(
-                            s.preview,
-                            view()
-                                .px(px(20.))
-                                .py(px(match (page, tab) {
-                                    (Settings, 2) => 16.,
-                                    (Settings, _) => 4.,
-                                    _ => 20.,
-                                }))
-                                .child(if page == Settings && tab == 2 {
-                                    crate::cues::picker(s)
-                                } else if page == Settings && tab == 3 {
-                                    crate::cues::sound(s, true)
-                                } else if page == Settings {
-                                    about::environment(s)
-                                } else if page == Assistant {
-                                    crate::template_panel::manage(s, tab, true)
-                                } else if page == Lexicon && tab == 3 {
-                                    panels::snippets(s)
-                                } else if page == Models && tab == 1 {
-                                    panels::model_folder(s)
-                                } else if page == Models {
-                                    services::form(s)
-                                } else if page == Dictation {
-                                    panels::snippet_form(s, tab)
-                                } else {
-                                    controls(s, page, tab, false)
-                                }),
-                        ))
+                        .when(script, |v| v.child(crate::script::form(s, true)))
+                        .when(!script, |v| {
+                            v.child(scroll_fade(
+                                s.preview,
+                                view()
+                                    .px(px(20.))
+                                    .py(px(match (page, tab) {
+                                        (Settings, 2) => 16.,
+                                        (Settings, _) => 4.,
+                                        _ => 20.,
+                                    }))
+                                    .child(if page == Settings && tab == 2 {
+                                        crate::cues::picker(s)
+                                    } else if page == Settings && tab == 3 {
+                                        crate::cues::sound(s, true)
+                                    } else if page == Settings {
+                                        about::environment(s)
+                                    } else if page == Assistant {
+                                        crate::template_panel::manage(s, tab, true)
+                                    } else if page == Lexicon && tab == 3 {
+                                        panels::snippets(s)
+                                    } else if page == Models && tab == 1 {
+                                        panels::model_folder(s)
+                                    } else if page == Models {
+                                        services::form(s)
+                                    } else if page == Dictation {
+                                        panels::snippet_form(s, tab)
+                                    } else {
+                                        controls(s, page, tab, false)
+                                    }),
+                            ))
+                        })
                     }),
             )
             .into_element()
@@ -1762,6 +1790,20 @@ fn timeline_editor(s: Studio) -> View {
     };
     view()
         .gap(px(12.))
+        .child(when(
+            move || doc.recording.with(|r| r.alignment.is_some()),
+            move || {
+                segments(
+                    &["完全按文稿", "识别修正"],
+                    move || {
+                        doc.recording
+                            .with(|r| r.alignment.as_ref().map_or(0, |a| a.0))
+                    },
+                    move |i| doc.select_alignment(i, s.message),
+                )
+                .w(px(190.))
+            },
+        ))
         .child(
             view()
                 .flex_row()

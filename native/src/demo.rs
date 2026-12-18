@@ -1637,7 +1637,7 @@ pub fn subtitles(s: Studio) -> View {
         .rounded(px(10.))
         .bg(rgb(0x0f172a))
         .overflow_hidden()
-        .shadow_sm()
+        .shadow(stage_shadow())
         .on_layout(move |b: &Bounds<Points>| scale.set(b.size.width.0 / monitor.width.0))
         .child(image(src).absolute().inset(px(0.)).w_full().h_full())
         .when(running, |v| {

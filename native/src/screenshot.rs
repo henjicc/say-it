@@ -331,6 +331,25 @@ fn Preview() -> impl IntoElement {
                 }
             });
         }
+        Some("script" | "aligned") => {
+            s.script.set("第一段测试字幕\n第二段测试字幕".into());
+            if std::env::args().nth(11).as_deref() == Some("script") {
+                s.modal.set(Some((Page::Captions, 7)));
+            } else {
+                let cues = application::parse_subtitles("1\n00:00:01,250 --> 00:00:03,600\n第一段测试字幕\n\n2\n00:00:04,000 --> 00:00:06,500\n第二段测试字幕").expect("时间轴");
+                let [exact, corrected] = application::align(
+                    &cues,
+                    &[],
+                    &s.script.get_untracked(),
+                    &s.script.get_untracked(),
+                )
+                .expect("对齐预览");
+                s.captions.replace_track(exact);
+                s.captions
+                    .recording
+                    .update(|r| r.alignment = Some((0, corrected, 0)));
+            }
+        }
         Some("track") => {
             s.captions.replace_track(application::parse_subtitles("1\n00:00:01,250 --> 00:00:03,600\n第一段测试字幕\n\n2\n00:00:04,000 --> 00:00:06,500\n第二段测试字幕").expect("字幕预览样本"));
             s.captions

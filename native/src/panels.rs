@@ -884,28 +884,25 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
 
         (Page::Transcript, 0) if pro => dropzone(s, page, false),
         (Page::Captions, 0) | (Page::Transcript, 0) => body
-            .child(dropzone(s, page, false))
-            .child(group(if page == Page::Captions {
-                "生成设置"
-            } else {
-                "转写设置"
-            }))
+            .when(!pro, |v| {
+                v.child(dropzone(s, page, false))
+                    .child(group(if page == Page::Captions {
+                        "生成设置"
+                    } else {
+                        "转写设置"
+                    }))
+            })
             .child(dropdown(s, Picker::Asr(Recognition::File)))
             .when(page == Page::Captions, |v| {
-                v.child(row(
-                    "文稿对齐",
-                    value("编辑", EDIT, move || {
-                        s.modal.set(Some((Page::Captions, 7)))
-                    }),
-                ))
-                .child(toggle(
-                    "智能排版",
-                    move || s.prefs.with(|p| !p.disable_caption_format),
-                    move || {
-                        s.prefs
-                            .update(|p| p.disable_caption_format = !p.disable_caption_format)
-                    },
-                ))
+                v.when(!pro, |v| v.child(crate::script::load_row(s)))
+                    .child(toggle(
+                        "智能排版",
+                        move || s.prefs.with(|p| !p.disable_caption_format),
+                        move || {
+                            s.prefs
+                                .update(|p| p.disable_caption_format = !p.disable_caption_format)
+                        },
+                    ))
             })
             .child(row(
                 "本地规则",
@@ -920,9 +917,12 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
                         move || s.prefs.with(|p| p.media_rules),
                         move || s.prefs.update(|p| p.media_rules = !p.media_rules),
                     )),
-            )),
+            ))
+            .when(pro, |v| {
+                v.child(view().mt(px(30.)).child(dropzone(s, page, false)))
+            }),
         (Page::Captions, 1) => body
-            .child(group("识别"))
+            .child(group("识别").pt(px(if pro { 22. } else { 0. })))
             .child(dropdown(s, Picker::CaptionSource))
             .child(dropdown(s, Picker::Asr(Recognition::Captions)))
             .when(!pro, |v| {
@@ -974,28 +974,7 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
                     )
                 }),
             ),
-        (Page::Captions, 7) => body
-            .gap(px(10.))
-            .child(group("文稿"))
-            .child(editor(
-                "文稿",
-                "每行一句，按已有字幕时间轴对齐",
-                180.,
-                move || s.script.get(),
-                move |v| s.script.set(v.into()),
-            ))
-            .child(
-                button("按文稿对齐", true, move || s.align()).disabled(move || {
-                    s.captions.text.with(String::is_empty)
-                        || s.script.with(|v| v.trim().is_empty())
-                        || s.busy.get().is_some()
-                }),
-            )
-            .child(line(
-                "先从录音识别或导入字幕。词级时间按字幕分段估算。",
-                12.,
-                t.muted,
-            )),
+        (Page::Captions, 7) => crate::script::form(s, !pro),
         (Page::Captions, _) => {
             let doc = s.captions;
             let disabled = move || s.busy.get().is_some() || doc.text.with(String::is_empty);
@@ -1030,7 +1009,8 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
                                     .disabled(move || s.busy.get().is_some()),
                                 )
                         } else {
-                            button("选择文件", false, move || s.link_media()).disabled(disabled)
+                            button("选择文件", false, move || s.link_media())
+                                .disabled(move || s.busy.get().is_some())
                         }
                     }),
                 ))
@@ -1452,7 +1432,7 @@ pub fn primary(s: Studio, page: Page, tab: usize) -> AnyElement {
         let pro = s.layout.get() == Layout::Pro;
         let height = if pro {
             30.
-        } else if page == Page::Transcript {
+        } else if matches!(page, Page::Transcript | Page::Captions) {
             38.
         } else {
             36.
@@ -1482,10 +1462,7 @@ pub fn primary(s: Studio, page: Page, tab: usize) -> AnyElement {
             return compose_button(s);
         }
         let task = Task::assistant(tab);
-        if page == Page::Assistant && task.is_none()
-            || page == Page::Transcript && tab == 2
-            || page == Page::Captions && tab == 7
-        {
+        if page == Page::Assistant && task.is_none() || page == Page::Transcript && tab == 2 {
             return view();
         }
         if page == Page::Assistant && task.is_some_and(|task| !s.assistant_ready(task)) {
@@ -1507,10 +1484,13 @@ pub fn primary(s: Studio, page: Page, tab: usize) -> AnyElement {
             .h(px(height))
             .child(line("切换运行模式", 13., on_accent()));
         }
-        let file = tab == 0 && matches!(page, Page::Captions | Page::Transcript);
+        let align = page == Page::Captions
+            && (tab == 7 || !pro && tab == 0 && s.script.with(|v| !v.trim().is_empty()));
+        let file = align || tab == 0 && matches!(page, Page::Captions | Page::Transcript);
         let label = match page {
             Page::Transcript if file => "开始转写",
             Page::Captions if editing => "保存字幕修改",
+            Page::Captions if align => "开始文稿对齐",
             Page::Captions if file => "生成字幕",
             Page::Assistant => ["开始翻译", "应用修改", "提问", "", "开始润色", "生成纪要"][tab],
             Page::Dictation => "开始听写",
@@ -1534,6 +1514,7 @@ pub fn primary(s: Studio, page: Page, tab: usize) -> AnyElement {
         let disabled = (editing
             && (s.captions.recording.with(|r| r.subtitle_file.is_none())
                 || s.captions.text.with(String::is_empty)))
+            || (align && crate::script::disabled(s))
             || (file && s.media(page).with(Option::is_none))
             || (page == Page::Assistant && tab == 1 && s.command.with(|v| v.trim().is_empty()))
             || (page == Page::Assistant && s.assistant.text.with(|v| v.trim().is_empty()));

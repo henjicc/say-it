@@ -18,6 +18,8 @@ mod align;
 mod segments;
 mod tokenize;
 
+pub(crate) use tokenize::tokenize_with_spans;
+
 use serde::{Deserialize, Serialize};
 
 /// 每条字幕的最小展示时长。
@@ -99,7 +101,7 @@ pub fn align_script(words: &[AlignWord], script_lines: &[String]) -> Result<Alig
     let mut line_ranges: Vec<(usize, usize)> = Vec::with_capacity(script_lines.len());
     for line in script_lines {
         let start = script_texts.len();
-        for (token, span_start, span_end) in tokenize::tokenize_with_spans(line) {
+        for (token, span_start, span_end) in tokenize_with_spans(line) {
             script_texts.push(token);
             token_spans.push((span_start, span_end));
         }

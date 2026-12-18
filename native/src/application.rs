@@ -830,6 +830,8 @@ pub fn parse_subtitles(input: &str) -> Result<Vec<Cue>, String> {
     Ok(cues)
 }
 
+#[path = "subtitle_lines.rs"]
+mod subtitle_lines;
 #[path = "../../src-tauri/src/text_align/mod.rs"]
 mod text_align;
 
@@ -998,7 +1000,7 @@ pub fn align(
     timing: &[Vec<Cue>],
     text: &str,
     script: &str,
-) -> Result<Vec<Cue>, String> {
+) -> Result<[Vec<Cue>; 2], String> {
     let edited = edited_track(track, text)?;
     let words = edited
         .iter()
@@ -1007,11 +1009,7 @@ pub fn align(
             Some(words) if !words.is_empty() && *cue == track[i] => words.as_slice(),
             _ => std::slice::from_ref(cue),
         })
-        .map(|cue| text_align::AlignWord {
-            begin_time: cue.start,
-            end_time: cue.end,
-            text: cue.text.clone(),
-        })
+        .flat_map(subtitle_lines::words)
         .collect::<Vec<_>>();
     let lines = script
         .lines()
@@ -1022,7 +1020,8 @@ pub fn align(
     if lines.is_empty() {
         return Err("请先填写文稿".into());
     }
-    Ok(text_align::align_script(&words, &lines)?
+    let output = text_align::align_script(&words, &lines)?;
+    let mut exact: Vec<_> = output
         .lines
         .into_iter()
         .map(|v| Cue {
@@ -1030,7 +1029,33 @@ pub fn align(
             end: v.end_ms,
             text: v.text,
         })
-        .collect())
+        .collect();
+    let mut corrected = Vec::new();
+    for segment in output.optimized_segments {
+        match segment {
+            text_align::OptimizedSegment::Script {
+                text,
+                begin_ms,
+                end_ms,
+                ..
+            } => {
+                corrected.push(Cue {
+                    text,
+                    start: begin_ms,
+                    end: end_ms,
+                });
+            }
+            text_align::OptimizedSegment::Asr {
+                word_begin,
+                word_end,
+            } => {
+                subtitle_lines::split(&words[word_begin..=word_end], 22., &mut corrected);
+            }
+        }
+    }
+    subtitle_lines::normalize(&mut exact);
+    subtitle_lines::normalize(&mut corrected);
+    Ok([exact, corrected])
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -1216,7 +1241,7 @@ mod tests {
     #[test]
     fn alignment_uses_corrected_subtitles_and_preserves_script_lines() {
         let track = parse_subtitles("1\n00:00:01,000 --> 00:00:03,000\n示例字幕").unwrap();
-        let result = align(&track, &[], "示例文稿", "示例\n文稿").unwrap();
+        let [result, _] = align(&track, &[], "示例文稿", "示例\n文稿").unwrap();
         assert_eq!(
             result.iter().map(|c| c.text.as_str()).collect::<Vec<_>>(),
             ["示例", "文稿"]
@@ -1235,12 +1260,38 @@ mod tests {
                 text: "字幕".into(),
             },
         ]];
-        let exact = align(&track, &timing, "示例字幕", "示例\n字幕").unwrap();
+        let [exact, corrected] = align(&track, &timing, "示例字幕", "示例\n字幕").unwrap();
         assert_eq!(exact[1].start, 2600);
+        assert_eq!(corrected[1].start, 2600);
         assert_eq!(
-            align(&track, &timing, "示例文稿", "示例\n文稿").unwrap(),
+            align(&track, &timing, "示例文稿", "示例\n文稿").unwrap()[0],
             result
         );
+    }
+    #[test]
+    fn alignment_keeps_unmatched_words_only_once_and_never_overlaps() {
+        for (spoken, script) in [
+            ("前言测试正文", "测试正文"),
+            ("今天开始插话测试正文", "今天开始测试正文"),
+        ] {
+            let track = vec![Cue {
+                start: 0,
+                end: 4000,
+                text: spoken.into(),
+            }];
+            let [exact, corrected] = align(&track, &[], spoken, script).unwrap();
+            assert_eq!(
+                corrected
+                    .iter()
+                    .map(|c| c.text.chars().count())
+                    .sum::<usize>(),
+                spoken.chars().count()
+            );
+            for cues in [exact, corrected] {
+                assert!(cues.iter().all(|c| c.start < c.end));
+                assert!(cues.windows(2).all(|w| w[0].end <= w[1].start));
+            }
+        }
     }
     #[test]
     fn snippets_require_the_full_utterance_and_an_enabled_switch() {

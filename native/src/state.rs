@@ -35,6 +35,8 @@ struct Draft {
 #[derive(Clone, PartialEq, Default)]
 pub struct Recording {
     words: Vec<Vec<Cue>>,
+    // 两个结果各保留一份可编辑的时间轴，换稿和撤销时与录音一并切换。
+    pub alignment: Option<(usize, Vec<Cue>, i64)>,
     pub subtitle_file: Option<std::path::PathBuf>,
     pub offset_ms: i64,
     pub file: Option<std::path::PathBuf>,
@@ -132,14 +134,15 @@ impl Document {
         self.recording.set(recording)
     }
     pub fn replace_track(self, track: Vec<Cue>) {
-        self.replace(
-            track
-                .iter()
-                .map(|cue| cue.text.as_str())
-                .collect::<Vec<_>>()
-                .join("\n"),
-        );
+        self.replace(Self::track_text(&track));
         self.track.set(track);
+    }
+    fn track_text(track: &[Cue]) -> String {
+        track
+            .iter()
+            .map(|cue| cue.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
     }
     pub fn replace(self, text: String) {
         let old = self.snapshot();
@@ -151,6 +154,34 @@ impl Document {
         self.track.set(Vec::new());
         self.original.set(text.clone());
         self.text.set(text);
+    }
+    pub fn select_alignment(self, index: usize, message: Signal<String>) {
+        if !self.commit_cue(crate::application::Change::Save, message) {
+            return;
+        }
+        let Some((current, next, offset)) = self.recording.with_untracked(|r| r.alignment.clone())
+        else {
+            return;
+        };
+        if current == index {
+            return;
+        }
+        match crate::application::edited_track(
+            &self.track.get_untracked(),
+            &self.text.get_untracked(),
+        ) {
+            Ok(old) => {
+                let text = Self::track_text(&next);
+                self.original.set(text.clone());
+                self.text.set(text);
+                self.track.set(next);
+                self.recording.update(|r| {
+                    r.alignment = Some((index, old, r.offset_ms));
+                    r.offset_ms = offset;
+                })
+            }
+            Err(e) => message.set(e),
+        }
     }
     pub fn has_previous(self) -> bool {
         self.previous.with(Option::is_some)
@@ -181,6 +212,7 @@ pub struct Studio {
     pub command: Signal<String>,
     voice: Stored<Option<usize>>,
     pub script: Signal<String>,
+    align_file: Stored<Option<String>>,
     pub assistant: Document,
     responses: [Document; 6],
     job_tab: Stored<usize>,
@@ -377,6 +409,7 @@ impl Studio {
             captions: Document::new(),
             transcript: Document::new(),
             script: signal(String::new()),
+            align_file: stored(None),
             voice: stored(None),
             command: signal(String::new()),
             assistant: Document::new(),
@@ -662,6 +695,13 @@ impl Studio {
             self.message.set(reason.into());
             return;
         }
+        self.align_file.replace(
+            (page == Page::Captions
+                && matches!(source, Source::File(..))
+                && (self.tab.get_untracked() == 7 || self.layout.get_untracked() != Layout::Pro)
+                && self.script.with_untracked(|v| !v.trim().is_empty()))
+            .then(|| self.script.get_untracked()),
+        );
         let activity = match &source {
             Source::Text(_, s) if s.trim().is_empty() => {
                 self.message.set("请先输入文本".into());
@@ -1090,6 +1130,10 @@ impl Studio {
                 }
             }
             Update::Complete(result) => {
+                let align = self
+                    .align_file
+                    .replace(None)
+                    .filter(|_| result.is_ok() && self.cues.with(|v| !v.is_empty()));
                 let cancelled = self.cancel.get().load(Ordering::Acquire);
                 if page == Page::Dictation && result.is_ok() && !cancelled && self.tools.tracking()
                 {
@@ -1170,7 +1214,9 @@ impl Studio {
                             }
                             doc.text.set(text.clone());
                         }
-                        self.remember("已完成", text)
+                        if align.is_none() {
+                            self.remember("已完成", text)
+                        }
                     }
                     Err(e) => {
                         self.remember(
@@ -1198,6 +1244,9 @@ impl Studio {
                         r.peaks = self.waveform.replace(Vec::new());
                     });
                     doc.track.set(cues);
+                    if let Some(script) = align {
+                        self.run_alignment(script, true);
+                    }
                 } else {
                     self.cues.with(|v| v.clear());
                 }
@@ -1273,8 +1322,16 @@ impl Studio {
                     self.message.set("已到达时间轴边界".into());
                     return;
                 }
-                doc.edit_track(cues);
-                doc.recording.update(|r| r.offset_ms += delta)
+                let mut recording = doc.recording.get_untracked();
+                for words in &mut recording.words {
+                    for word in words {
+                        word.start = word.start.saturating_add_signed(delta);
+                        word.end = word.end.saturating_add_signed(delta);
+                    }
+                }
+                recording.offset_ms += delta;
+                doc.replace_track(cues);
+                doc.recording.set(recording)
             }
             Err(e) => self.message.set(e),
         }
@@ -1291,15 +1348,19 @@ impl Studio {
         self.start(Page::Captions, Source::Text(Task::Translate, source))
     }
     pub fn align(self) {
-        if !self.finish_caption() {
-            return;
+        if self.busy.get_untracked().is_none() && self.finish_caption() {
+            self.run_alignment(self.script.get_untracked(), false)
         }
+    }
+    fn run_alignment(self, script: String, from_file: bool) {
         let doc = self.captions;
         let before = doc.snapshot();
-        let script = self.script.get_untracked();
+        let cancel = Arc::new(crate::cancellation::CancellationFlag::new(false));
+        self.cancel.replace(cancel.clone());
+        self.status.set("正在对齐文稿…".into());
+        self.busy.set(Some((Page::Captions, Activity::Processing)));
         spawn(async move {
             let source = before.clone();
-            let original_script = script.clone();
             let result = nsh_core::element::blocking(move || {
                 crate::application::align(
                     &source.track,
@@ -1311,16 +1372,38 @@ impl Studio {
             .await
             .map_err(|e| e.to_string())
             .and_then(|v| v);
-            if self.busy.get_untracked().is_some()
-                || before != doc.snapshot()
-                || self.script.get_untracked() != original_script
-            {
-                self.message.set("字幕或文稿已更改，请重新对齐".into());
+            self.busy.set(None);
+            self.status.set(String::new());
+            if self.exiting.get() {
+                self.finish_exit();
                 return;
             }
+            let cancelled = cancel.load(Ordering::Acquire);
+            let result = if cancelled {
+                Err("已取消文稿对齐".into())
+            } else if before != doc.snapshot() {
+                Err("字幕已更改，请重新对齐".into())
+            } else {
+                result
+            };
             match result {
-                Ok(track) => doc.edit_track(track),
-                Err(e) => self.message.set(e),
+                Ok([exact, corrected]) => {
+                    doc.edit_track(exact);
+                    doc.recording.update(|r| {
+                        r.words.clear();
+                        r.alignment =
+                            (!corrected.is_empty()).then_some((0, corrected, r.offset_ms));
+                    });
+                    if from_file {
+                        self.remember("已完成", doc.text.get_untracked())
+                    }
+                }
+                Err(e) => {
+                    if from_file {
+                        self.remember(if cancelled { "已取消" } else { "失败" }, String::new());
+                    }
+                    self.message.set(e)
+                }
             }
         });
     }
@@ -1452,7 +1535,11 @@ impl Studio {
             }
             match result {
                 Ok(cues) => {
+                    let paired = before.track.is_empty() && before.recording.file.is_some();
                     self.captions.replace_track(cues);
+                    if paired {
+                        self.captions.recording.set(before.recording);
+                    }
                     self.captions
                         .recording
                         .update(|r| r.subtitle_file = Some(file));
@@ -1632,6 +1719,47 @@ mod tests {
             assert_eq!(doc.text.get(), "校对稿");
             assert_eq!(doc.track()[0].start, 100);
             assert!(doc.edit.get().is_none());
+        });
+        owner.dispose();
+    }
+    #[test]
+    fn alignment_switch_keeps_original_and_edits_on_both_tracks() {
+        let runtime = nsh_core::element::Runtime::default();
+        let _guard = runtime.enter();
+        let (owner, ()) = nsh_core::element::create_root(|| {
+            let doc = Document::new();
+            let message = signal(String::new());
+            let track = |text: &str| {
+                vec![Cue {
+                    start: 100,
+                    end: 400,
+                    text: text.into(),
+                }]
+            };
+            doc.replace_track(track("识别"));
+            doc.edit_track(track("文稿"));
+            doc.recording
+                .update(|r| r.alignment = Some((0, track("修正"), 50)));
+            doc.select_alignment(1, message);
+            assert_eq!(doc.recording.get().offset_ms, 50);
+            doc.text.set("修改".into());
+            doc.select_alignment(0, message);
+            assert_eq!(doc.text.get(), "文稿");
+            assert_eq!(doc.recording.get().offset_ms, 0);
+            doc.swap();
+            assert_eq!(doc.text.get(), "识别");
+            doc.swap();
+            doc.select_alignment(1, message);
+            assert_eq!(doc.text.get(), "修改");
+            doc.edit.set(Some(CueEdit {
+                index: 0,
+                start: "600".into(),
+                end: "400".into(),
+                text: "未保存".into(),
+            }));
+            doc.select_alignment(0, message);
+            assert_eq!(doc.text.get(), "修改");
+            assert!(doc.edit.get().is_some());
         });
         owner.dispose();
     }
