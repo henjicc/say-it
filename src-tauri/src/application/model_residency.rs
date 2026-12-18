@@ -851,14 +851,36 @@ fn apply_decision(
             }),
         );
     }
-    crate::providers::local_llm::set_resident(polish, app);
     if let Some(release_id) = decision.release_polish_id {
         let _ = crate::providers::local_llm::release_if_idle(&release_id);
     }
     if !decision.evict_lingering_asr_ids.is_empty() {
         let _ = crate::providers::local_asr::cache::evict_lingering_for(&decision.evict_lingering_asr_ids);
     }
+    // 先下发识别模型预载；若本次触发了后台识别模型加载且润色模型尚未加载，则等识别预载完成后再错峰加载润色，
+    // 避免两个大模型同时抢占磁盘、PCIe 与 Vulkan 驱动导致双双变慢。
     let res = crate::providers::local_asr::cache::reconcile(recognizers, app);
+    let stagger_polish = polish
+        .as_ref()
+        .is_some_and(|spec| !crate::providers::local_llm::has_loaded_plugin(&spec.plugin_id))
+        && crate::providers::local_asr::cache::has_preload_in_flight();
+    if stagger_polish {
+        let deferred_app = app.clone();
+        tauri::async_runtime::spawn(async move {
+            crate::providers::local_asr::cache::wait_preloads_settled().await;
+            let rt = runtime();
+            let Ok(_guard) = rt.apply_lock.lock() else {
+                return;
+            };
+            if gen != rt.generation.load(Ordering::Acquire) {
+                return;
+            }
+            crate::providers::local_llm::set_resident(polish, &deferred_app);
+            let _ = deferred_app.emit("plugin-registry-changed", ());
+        });
+    } else {
+        crate::providers::local_llm::set_resident(polish, app);
+    }
     if !decision.events.is_empty() {
         let _ = app.emit("plugin-registry-changed", ());
     }

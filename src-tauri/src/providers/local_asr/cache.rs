@@ -1,6 +1,7 @@
 //! 仅实时会话共享识别器：开了常驻的一直留着，没开的用完再留一小段时间；
 //! 文件识别独占临时识别器，音频流与 VAD 归会话所有。
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use serde::Serialize;
@@ -211,6 +212,38 @@ fn cache() -> &'static Mutex<ResidentCache<Recognizer>> {
     CACHE.get_or_init(|| Mutex::new(ResidentCache::default()))
 }
 
+static PRELOAD_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+
+fn preload_settled_notify() -> &'static tokio::sync::Notify {
+    static NOTIFY: OnceLock<tokio::sync::Notify> = OnceLock::new();
+    NOTIFY.get_or_init(tokio::sync::Notify::new)
+}
+
+/// 当前是否有后台识别模型正在预载中。
+pub(crate) fn has_preload_in_flight() -> bool {
+    PRELOAD_IN_FLIGHT.load(Ordering::Acquire) > 0
+}
+
+/// 等待当前所有进行中的后台识别模型预载完成，供弹性托管错峰启动润色模型，避免并发抢占 PCIe 与 Vulkan。
+pub(crate) async fn wait_preloads_settled() {
+    loop {
+        let notified = preload_settled_notify().notified();
+        if PRELOAD_IN_FLIGHT.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        notified.await;
+    }
+}
+
+struct PreloadFlightGuard;
+impl Drop for PreloadFlightGuard {
+    fn drop(&mut self) {
+        if PRELOAD_IN_FLIGHT.fetch_sub(1, Ordering::AcqRel) == 1 {
+            preload_settled_notify().notify_waiters();
+        }
+    }
+}
+
 /// 同一个模型同一时间只加载一份：几次会话接连开始、或常驻预载还没完成时，后来的等先开始的那次
 /// 加载完再取用，不各自再加载一份。多份大模型同时加载会把显存挤满，谁都加载不完。
 fn load_gate(key: &ModelKey) -> Arc<Mutex<()>> {
@@ -371,8 +404,10 @@ pub fn reconcile(specs: Vec<LocalModelSpec>, app: &tauri::AppHandle) -> Result<(
         });
     }
     for (spec, entry) in jobs {
+        PRELOAD_IN_FLIGHT.fetch_add(1, Ordering::AcqRel);
         let app = app.clone();
         tauri::async_runtime::spawn_blocking(move || {
+            let _flight_guard = PreloadFlightGuard;
             let gate = load_gate(&ModelKey::from(&spec));
             let _loading = pass_gate(&gate);
             // 排队期间会话已经加载好并交给了这个条目，不再加载第二份。
@@ -842,5 +877,25 @@ mod tests {
             assert!(weak.upgrade().is_none(), "最后一个会话结束后必须释放识别器");
         }
         cache().lock().unwrap().reconcile(vec![]);
+    }
+
+    #[tokio::test]
+    async fn wait_preloads_settled_wakes_after_flight_guard_drops() {
+        PRELOAD_IN_FLIGHT.fetch_add(1, Ordering::AcqRel);
+        let guard = PreloadFlightGuard;
+        assert!(has_preload_in_flight());
+
+        let waiter = tokio::spawn(async {
+            wait_preloads_settled().await;
+        });
+        tokio::task::yield_now().await;
+        assert!(!waiter.is_finished());
+
+        drop(guard);
+        tokio::time::timeout(std::time::Duration::from_secs(2), waiter)
+            .await
+            .expect("预载计数归零后等待方应立即被唤醒")
+            .unwrap();
+        assert!(!has_preload_in_flight());
     }
 }

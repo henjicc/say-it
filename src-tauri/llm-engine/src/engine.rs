@@ -460,11 +460,26 @@ impl Engine {
             return Err("模型预热分词结果为空".into());
         };
         // 后端第一次遇到某个输出位置数要花几百毫秒做准备，生成阶段只用这几种，加载时各跑一遍。
-        let mut sizes = vec![1, 1 + self.short_draft(), 1 + self.draft_tokens];
-        sizes.dedup();
-        for size in sizes {
+        let mut decode_sizes = vec![1, 1 + self.short_draft(), 1 + self.draft_tokens];
+        decode_sizes.dedup();
+        for size in decode_sizes {
             self.decode(&vec![filler_token; size], 0, true)?;
             unsafe { sys::llama_memory_clear(sys::llama_get_memory(self.context), true) };
+        }
+        // Vulkan 后端（尤其启用 coopmat/coopmat2 时）首次遇到中/大批量 prefill 会现场编译着色器管线；
+        // 在后台加载期把预填充常用的 64 与 512（默认 n_ubatch）档位一并预热，避免首次松手润色撞上十余秒卡顿。
+        if self.on_gpu {
+            let mut prefill_sizes = vec![
+                SPECULATIVE_PREFILL_CHUNK.min(self.context_tokens),
+                512usize.min(self.context_tokens),
+            ];
+            prefill_sizes.dedup();
+            for size in prefill_sizes {
+                if size > 1 + self.draft_tokens {
+                    self.decode(&vec![filler_token; size], 0, false)?;
+                    unsafe { sys::llama_memory_clear(sys::llama_get_memory(self.context), true) };
+                }
+            }
         }
         Ok(())
     }
