@@ -856,4 +856,12 @@ mod tests {
         assert!(peak_max > 0.9 && peak_max <= 1.0);
         assert!(peak_min < -0.9 && peak_min >= -1.0);
     }
+
+    #[test]
+    fn symphonia_registers_alac_decoder_for_apple_voice_memos_m4a() {
+        use symphonia::core::codecs::audio::well_known::CODEC_ID_ALAC;
+        assert!(symphonia::default::get_codecs()
+            .get_audio_decoder(CODEC_ID_ALAC)
+            .is_some());
+    }
 }
