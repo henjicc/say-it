@@ -102,12 +102,13 @@ describe("floating orb interaction", () => {
       glassTint: 99,
       glassBorder: -5,
     })).toEqual({
-      sizePercent: 25,
+      sizePercent: 15,
       opacity: 100,
       glassEnabled: false,
       glassMaterial: "sidebar",
       glassTint: 40,
       glassBorder: 0,
     });
+    expect(normalizeFloatingOrbAppearance({ sizePercent: 150 }).sizePercent).toBe(100);
   });
 });

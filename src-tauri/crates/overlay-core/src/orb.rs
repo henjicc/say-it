@@ -1036,7 +1036,7 @@ impl Orb {
     }
     fn draw_mode_badge<C: Canvas>(&self, canvas: &mut C, logical: f32, style: OrbStyle) {
         let center = logical / 2.0;
-        let badge_r = (logical * 0.145).clamp(4.5, 7.5);
+        let badge_r = (logical * 0.145).max(4.5);
         let offset = center * 0.44;
         let bx = center + offset;
         let by = center + offset;
@@ -1127,7 +1127,7 @@ impl Orb {
     }
     fn draw_spinner<C: Canvas>(&self, canvas: &mut C, logical: f32, style: OrbStyle) {
         let side = logical * ICON_RATIO;
-        let stroke = 1.8f32;
+        let stroke = (1.8 / 24.0 * side).max(1.8);
         let radius = side / 2.0 - stroke / 2.0;
         let center = logical / 2.0;
         let point =

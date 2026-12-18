@@ -17,12 +17,17 @@ pub(crate) const FLOATING_ORB_LABEL: &str = "floating-orb";
 pub(crate) const FLOATING_ORB_MENU_LABEL: &str = "floating-orb-menu";
 const DEFAULT_MARGIN: f64 = 24.0;
 const MIN_VISIBLE_EDGE: i32 = 16;
-/// 悬浮球实际像素尺寸的安全下限/上限，无论百分比与显示器如何组合都不会突破。
+/// 悬浮球实际像素尺寸的安全下限，保证在极小屏幕上依然清晰可点。
 const ORB_SIZE_PX_MIN: f64 = 28.0;
-const ORB_SIZE_PX_MAX: f64 = 72.0;
-/// 大小设置的取值范围，单位为十分之一百分比（25 = 2.5%，80 = 8.0%）。
-const ORB_SIZE_PERCENT_MIN: u16 = 25;
-const ORB_SIZE_PERCENT_MAX: u16 = 80;
+/// 相对大小设置的取值范围（整数百分比 15% ~ 100%）。
+const ORB_SIZE_PERCENT_MIN: u16 = 15;
+const ORB_SIZE_PERCENT_MAX: u16 = 100;
+/// 相对大小 15% ~ 100% 非线性等比映射到的屏幕短边占比区间（最小 2.5%，最大屏幕短边 1/3）。
+const ORB_SCREEN_RATIO_MIN: f64 = 0.025;
+const ORB_SCREEN_RATIO_MAX: f64 = 1.0 / 3.0;
+/// 旧版 schema（v5 及以前）存储的屏幕短边十分之一百分比范围（2.5% ~ 8.0%）。
+const LEGACY_ORB_SIZE_TENTHS_MIN: u16 = 25;
+const LEGACY_ORB_SIZE_TENTHS_MAX: u16 = 80;
 const ORB_OPACITY_MIN: u8 = 40;
 const ORB_OPACITY_MAX: u8 = 100;
 const ORB_GLASS_TINT_MAX: u8 = 40;
@@ -164,32 +169,70 @@ fn monitor_reference_extent(monitor: Option<&tauri::Monitor>) -> f64 {
         .unwrap_or(1080.0)
 }
 
-/// 把百分比大小换算为当前显示器下的逻辑像素边长，并夹在绝对安全范围内。
+/// 将 15..=100 的相对大小刻度按等比指数曲线映射为屏幕短边占比：
+/// 每 +1% 按恒定倍率平滑放大，小尺寸区细腻微调、大尺寸区可顺滑拉至屏幕短边 1/3。
+fn orb_screen_ratio(size_percent: u16) -> f64 {
+    let clamped = normalized_orb_size_percent(size_percent);
+    let progress = f64::from(clamped - ORB_SIZE_PERCENT_MIN)
+        / f64::from(ORB_SIZE_PERCENT_MAX - ORB_SIZE_PERCENT_MIN);
+    ORB_SCREEN_RATIO_MIN * (ORB_SCREEN_RATIO_MAX / ORB_SCREEN_RATIO_MIN).powf(progress)
+}
+
+/// 将 v5 及以前的「屏幕短边十分之一百分比」（25..=80，如 30 表示 3.0%）
+/// 迁移到新版 15..=100 非线性相对刻度，使老用户升级后视觉大小基本不变。
+pub(crate) fn migrate_legacy_orb_size_percent(legacy_value: u16) -> u16 {
+    const _: () = assert!(
+        crate::state::DEFAULT_FLOATING_ORB_SIZE_PERCENT < LEGACY_ORB_SIZE_TENTHS_MIN
+    );
+    // 旧版合法存储区间为 25..=80；若旧配置缺失 floating_orb 字段，反序列化时会填入
+    // 落在旧区间以下的新版默认值（< 25），直接按新刻度规范化保留，避免被夹持到 25 再折算成 15。
+    if legacy_value < LEGACY_ORB_SIZE_TENTHS_MIN {
+        return normalized_orb_size_percent(legacy_value);
+    }
+    let ratio = (f64::from(
+        legacy_value.clamp(LEGACY_ORB_SIZE_TENTHS_MIN, LEGACY_ORB_SIZE_TENTHS_MAX),
+    ) / 1000.0)
+        .clamp(ORB_SCREEN_RATIO_MIN, ORB_SCREEN_RATIO_MAX);
+    let progress = (ratio / ORB_SCREEN_RATIO_MIN).ln()
+        / (ORB_SCREEN_RATIO_MAX / ORB_SCREEN_RATIO_MIN).ln();
+    let mapped = f64::from(ORB_SIZE_PERCENT_MIN)
+        + progress * f64::from(ORB_SIZE_PERCENT_MAX - ORB_SIZE_PERCENT_MIN);
+    normalized_orb_size_percent(mapped.round() as u16)
+}
+
+/// 把相对大小百分比按非线性曲线换算为当前显示器下的逻辑像素边长，
+/// 下限保底 28 DIP，上限仅约束不超过当前显示器短边。
 fn orb_window_extent(size_percent: u16, monitor: Option<&tauri::Monitor>) -> f64 {
-    let percent = normalized_orb_size_percent(size_percent) as f64 / 10.0;
     let reference = monitor_reference_extent(monitor);
-    let extent = (reference * percent / 100.0).clamp(ORB_SIZE_PX_MIN, ORB_SIZE_PX_MAX);
+    let max_extent = reference.max(ORB_SIZE_PX_MIN);
+    let extent = (reference * orb_screen_ratio(size_percent)).clamp(ORB_SIZE_PX_MIN, max_extent);
     #[cfg(windows)]
     let extent = windows_orb_extent(
         extent,
         monitor.map_or(1.0, |monitor| monitor.scale_factor()),
+        max_extent,
     );
     extent
 }
 
 #[cfg(windows)]
-fn windows_orb_extent(extent: f64, scale: f64) -> f64 {
+fn windows_orb_extent(extent: f64, scale: f64, max_extent: f64) -> f64 {
     // 同时对齐 CSS 和物理像素，而不是只取整 DIP：150% 下 65 DIP 会变成
     // 98px 窗口，但 WebView2 的绘制区域会向上取到 99px，裁掉右侧和底部。
-    // 在允许范围内选最近的双重整数尺寸（150% 为偶数 DIP，125% 为 4 的倍数）。
-    (ORB_SIZE_PX_MIN as u32..=ORB_SIZE_PX_MAX as u32)
+    // 在目标值邻域内选最近的双重整数尺寸（150% 为偶数 DIP，125% 为 4 的倍数）。
+    let min_dip = ORB_SIZE_PX_MIN as u32;
+    let max_dip = max_extent.floor().max(ORB_SIZE_PX_MIN) as u32;
+    let center = extent.round().clamp(ORB_SIZE_PX_MIN, max_extent) as u32;
+    let low = center.saturating_sub(20).max(min_dip);
+    let high = center.saturating_add(20).min(max_dip);
+    (low..=high)
         .map(f64::from)
         .filter(|logical| {
             let physical = logical * scale;
             (physical - physical.round()).abs() < 1e-6
         })
         .min_by(|a, b| (a - extent).abs().total_cmp(&(b - extent).abs()))
-        .unwrap_or_else(|| extent.round())
+        .unwrap_or_else(|| extent.round().clamp(ORB_SIZE_PX_MIN, f64::from(max_dip)))
 }
 
 fn any_existing_window(app: &tauri::AppHandle) -> Option<tauri::WebviewWindow> {
@@ -3009,21 +3052,24 @@ mod tests {
         assert_eq!(normalized_orb_opacity(85), 85);
         assert_eq!(normalized_orb_opacity(20), ORB_OPACITY_MIN);
         assert_eq!(normalized_orb_opacity(120), ORB_OPACITY_MAX);
-        // Windows 对齐整数 CSS 像素；其他平台保留原有的小数尺寸。
-        assert_eq!(
-            orb_window_extent(45, None),
-            if cfg!(windows) { 49.0 } else { 48.6 }
-        );
+        // 非线性等比曲线：前半段增量温和，后半段可平滑拉至屏幕短边 1/3（无 72px 硬上限）。
+        let small_step = orb_screen_ratio(25) - orb_screen_ratio(15);
+        let large_step = orb_screen_ratio(100) - orb_screen_ratio(90);
+        assert!(large_step > small_step * 4.0);
+        assert!((orb_screen_ratio(ORB_SIZE_PERCENT_MIN) - ORB_SCREEN_RATIO_MIN).abs() < 1e-9);
+        assert!((orb_screen_ratio(ORB_SIZE_PERCENT_MAX) - ORB_SCREEN_RATIO_MAX).abs() < 1e-9);
     }
 
     #[cfg(windows)]
     #[test]
     fn windows_orb_extent_does_not_round_a_css_circle_outside_its_window() {
+        let max_extent = 1080.0;
         for scale in [1.0, 1.25, 1.5, 1.75, 2.0, 2.25, 2.5, 2.75, 3.0] {
-            for tenth in 280..=720 {
-                let extent = windows_orb_extent(tenth as f64 / 10.0, scale);
+            for percent in ORB_SIZE_PERCENT_MIN..=ORB_SIZE_PERCENT_MAX {
+                let raw = (max_extent * orb_screen_ratio(percent)).clamp(ORB_SIZE_PX_MIN, max_extent);
+                let extent = windows_orb_extent(raw, scale, max_extent);
                 assert_eq!(extent.fract(), 0.0);
-                assert!((ORB_SIZE_PX_MIN..=ORB_SIZE_PX_MAX).contains(&extent));
+                assert!((ORB_SIZE_PX_MIN..=max_extent).contains(&extent));
                 let physical = tauri::LogicalSize::new(extent, extent).to_physical::<u32>(scale);
                 assert_eq!(physical.width as f64, extent * scale);
                 assert_eq!(physical.height, physical.width);
@@ -3034,19 +3080,26 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn windows_fractional_scale_avoids_the_reported_98px_viewport() {
-        assert_eq!(windows_orb_extent(64.8, 1.5), 64.0);
-        assert_eq!(windows_orb_extent(48.6, 1.25), 48.0);
+        assert_eq!(windows_orb_extent(64.8, 1.5, 1080.0), 64.0);
+        assert_eq!(windows_orb_extent(48.6, 1.25, 1080.0), 48.0);
+        assert_eq!(windows_orb_extent(360.0, 1.5, 1080.0), 360.0);
     }
 
     #[test]
-    fn orb_extent_is_clamped_to_absolute_pixel_bounds() {
+    fn orb_extent_reaches_one_third_screen_without_72px_cap_and_migrates_legacy_sizes() {
+        // 无显示器信息时回退到 1080 逻辑短边：最大 100% 对应 1/3 屏高（360 DIP），最小保底 28 DIP。
+        assert_eq!(orb_window_extent(ORB_SIZE_PERCENT_MAX, None), 360.0);
+        assert_eq!(orb_window_extent(ORB_SIZE_PERCENT_MIN, None), ORB_SIZE_PX_MIN);
+        assert!(orb_window_extent(60, None) > 72.0);
+        // 旧版 25..=80（2.5%..=8.0%）映射到新版 15..=100 后屏占比基本一致。
+        assert_eq!(migrate_legacy_orb_size_percent(25), 15);
+        assert_eq!(migrate_legacy_orb_size_percent(30), 21);
+        assert_eq!(migrate_legacy_orb_size_percent(45), 34);
+        assert_eq!(migrate_legacy_orb_size_percent(80), 53);
+        // 缺失旧字段由 serde 填入的新默认值保持不变。
         assert_eq!(
-            orb_window_extent(ORB_SIZE_PERCENT_MAX, None),
-            ORB_SIZE_PX_MAX
-        );
-        assert_eq!(
-            orb_window_extent(ORB_SIZE_PERCENT_MIN, None),
-            ORB_SIZE_PX_MIN
+            migrate_legacy_orb_size_percent(crate::state::DEFAULT_FLOATING_ORB_SIZE_PERCENT),
+            crate::state::DEFAULT_FLOATING_ORB_SIZE_PERCENT
         );
     }
 

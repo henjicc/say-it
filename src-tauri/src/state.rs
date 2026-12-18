@@ -71,8 +71,8 @@ pub(crate) struct FloatingOrbPosition {
     pub(crate) y: i32,
 }
 
-/// 悬浮球大小，单位为屏幕参考边长的十分之一百分比（如 30 表示 3%）。
-pub(crate) const DEFAULT_FLOATING_ORB_SIZE_PERCENT: u16 = 30;
+/// 悬浮球相对大小刻度，整数百分比 15..=100（非线性映射到屏幕短边 2.5%..=1/3）。
+pub(crate) const DEFAULT_FLOATING_ORB_SIZE_PERCENT: u16 = 20;
 pub(crate) const DEFAULT_FLOATING_ORB_OPACITY: u8 = 100;
 pub(crate) const DEFAULT_FLOATING_ORB_GLASS_TINT: u8 = 8;
 pub(crate) const DEFAULT_FLOATING_ORB_GLASS_BORDER: u8 = 0;
@@ -113,9 +113,8 @@ pub(crate) struct FloatingOrbSettings {
     pub(crate) enabled: bool,
     #[serde(default)]
     pub(crate) position: Option<FloatingOrbPosition>,
-    /// 屏幕参考边长（较短逻辑边）的十分之一百分比，如 45 表示 4.5%；
-    /// 换算为实际像素时综合考虑显示器分辨率与缩放比例，详见
-    /// desktop::floating_orb::orb_window_extent。
+    /// 悬浮球相对大小刻度（15..=100 整数百分比），按非线性等比曲线映射到显示器
+    /// 参考短边的 2.5%..=1/3，详见 desktop::floating_orb::orb_window_extent。
     #[serde(default = "default_floating_orb_size_percent")]
     pub(crate) size_percent: u16,
     #[serde(default = "default_floating_orb_opacity")]

@@ -12,10 +12,11 @@ use std::sync::{Mutex, MutexGuard};
 
 const STATE_FILE_NAME: &str = "say-it-state.json";
 const LEGACY_APP_IDENTIFIERS: &[&str] = &["com.vibecode.sayit"];
-const CURRENT_STATE_SCHEMA_VERSION: u32 = 5;
+const CURRENT_STATE_SCHEMA_VERSION: u32 = 6;
 const FOUR_CLICK_DEFAULT_SCHEMA_VERSION: u32 = 2;
 const CREDENTIAL_MIGRATION_SCHEMA_VERSION: u32 = 4;
 const INDEPENDENT_RAPID_CLICK_SCHEMA_VERSION: u32 = 5;
+const ORB_NONLINEAR_SIZE_SCHEMA_VERSION: u32 = 6;
 static CREDENTIAL_MIGRATION_PROCESS_LOCK: Mutex<()> = Mutex::new(());
 
 struct CredentialMigrationLock {
@@ -274,6 +275,15 @@ fn migrate_post_credential_persisted_data(data: &mut PersistedData) {
             data.mouse_gesture.rapid_click_enabled = false;
         }
         data.schema_version = INDEPENDENT_RAPID_CLICK_SCHEMA_VERSION;
+    }
+    // v6 起悬浮球大小改为 15..=100 的非线性相对刻度（映射至屏幕短边 2.5%..=1/3）；
+    // 旧版 25..=80（屏幕短边十分之一百分比）按视觉等大折算迁移一次。
+    if data.schema_version < ORB_NONLINEAR_SIZE_SCHEMA_VERSION {
+        data.floating_orb.size_percent =
+            crate::desktop::floating_orb::migrate_legacy_orb_size_percent(
+                data.floating_orb.size_percent,
+            );
+        data.schema_version = ORB_NONLINEAR_SIZE_SCHEMA_VERSION;
     }
 }
 
@@ -906,7 +916,7 @@ mod tests {
         assert_eq!(data.schema_version, 1);
         assert!(!data.floating_orb.enabled);
         assert!(data.floating_orb.position.is_none());
-        assert_eq!(data.floating_orb.size_percent, 30);
+        assert_eq!(data.floating_orb.size_percent, 20);
         assert_eq!(data.floating_orb.opacity, 100);
         assert!(!data.floating_orb.glass_enabled);
         assert_eq!(
@@ -1006,6 +1016,37 @@ mod tests {
         .unwrap();
         migrate_post_credential_persisted_data(&mut current_rapid_only);
         assert!(current_rapid_only.mouse_gesture.rapid_click_enabled);
+    }
+
+    #[test]
+    fn schema_v5_migrates_legacy_orb_size_once_and_preserves_v6_values() {
+        let mut legacy_saved: PersistedData = serde_json::from_value(serde_json::json!({
+            "schema_version": INDEPENDENT_RAPID_CLICK_SCHEMA_VERSION,
+            "floating_orb": {
+                "sizePercent": 45
+            }
+        }))
+        .unwrap();
+        migrate_post_credential_persisted_data(&mut legacy_saved);
+        assert_eq!(legacy_saved.schema_version, CURRENT_STATE_SCHEMA_VERSION);
+        assert_eq!(legacy_saved.floating_orb.size_percent, 34);
+
+        let mut legacy_missing: PersistedData = serde_json::from_value(serde_json::json!({
+            "schema_version": INDEPENDENT_RAPID_CLICK_SCHEMA_VERSION
+        }))
+        .unwrap();
+        migrate_post_credential_persisted_data(&mut legacy_missing);
+        assert_eq!(legacy_missing.floating_orb.size_percent, 20);
+
+        let mut current_v6: PersistedData = serde_json::from_value(serde_json::json!({
+            "schema_version": CURRENT_STATE_SCHEMA_VERSION,
+            "floating_orb": {
+                "sizePercent": 80
+            }
+        }))
+        .unwrap();
+        migrate_post_credential_persisted_data(&mut current_v6);
+        assert_eq!(current_v6.floating_orb.size_percent, 80);
     }
 
     #[test]

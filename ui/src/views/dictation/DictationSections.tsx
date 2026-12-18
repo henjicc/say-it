@@ -426,9 +426,8 @@ export function OrbSection({ page = false }: { page?: boolean }) {
               max={FLOATING_ORB_SIZE_PERCENT_RANGE.max}
               step={1}
               defaultValue={DEFAULT_FLOATING_ORB_APPEARANCE.sizePercent}
-              inputScale={0.1}
               value={floatingOrb.sizePercent}
-              format={(value) => `${(value / 10).toFixed(1)}%`}
+              format={(value) => `${value}%`}
               onChange={(sizePercent) => void updateFloatingOrbAppearance({ sizePercent }).catch(() => undefined)}
             />
             <SliderRow
