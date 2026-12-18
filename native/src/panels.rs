@@ -79,7 +79,7 @@ pub fn sections(page: Page) -> Vec<(usize, &'static str, &'static str)> {
             .collect(),
         Models => vec![
             (0, "用途", GRID),
-            (1, "本地模型", icon_path(Models)),
+            (1, "本地模型", "M3 4h18v6H3zM3 14h18v6H3zM6 7h1M6 17h1"),
             (2, "大模型服务", icon_path(Assistant)),
         ],
         Lexicon => vec![
@@ -259,6 +259,7 @@ fn uses(s: Studio) -> View {
         )
         .child(group("听写"))
         .child(dropdown(s, Picker::Polish))
+        .child(dropdown(s, Picker::SubtitleModel))
         .child(group("手动处理"))
         .children(
             [
@@ -276,47 +277,31 @@ fn uses(s: Studio) -> View {
             theme().muted,
         ))
 }
-fn models(s: Studio) -> View {
+pub fn model_actions(s: Studio) -> View {
+    view()
+        .flex_row()
+        .items_center()
+        .gap(px(8.))
+        .child(button("重新扫描", false, move || {
+            s.available
+                .set(engine::Models::detect(&s.prefs.get_untracked()));
+            s.message.set("已重新扫描本地模型".into());
+        }))
+        .child(secondary("模型目录", move || {
+            s.modal.set(Some((Page::Models, 1)))
+        }))
+}
+pub fn model_folder(s: Studio) -> View {
     let t = theme();
     view()
         .flex_col()
-        .gap(px(8.))
-        .child(dynamic(move || {
-            let models = s.available.get();
-            let mark = |ok| {
-                if ok {
-                    line("已就绪", 12.5, t.success)
-                } else {
-                    line("缺少文件", 12.5, RED)
-                }
-            };
-            view()
-                .flex_col()
-                .child(group("语音识别"))
-                .child(row("Paraformer Online · 中英双语", mark(models.paraformer)))
-                .child(row("SenseVoice Small · 多语种",mark(models.sense_voice)))
-                .child(group("文本处理"))
-                .child(row("CT-Transformer · 中英标点",mark(models.punctuation)))
-                .child(row(
-                    "SayIt Polish · 4B",
-                    match models.polish {
-                        Model::Legacy => line("旧版 · 仅润色", 13., t.muted),
-                        Model::Current => mark(true),
-                        Model::Missing => mark(false),
-                    },
-                ))
-        }))
-        .child(group("模型文件"))
+        .gap(px(14.))
         .child(dynamic(move || {
             if s.preview {
                 return line("本地模型目录", 12., t.muted);
             }
             let dir = engine::model_root(&s.prefs.get());
-            line(
-                dir.display().to_string(),
-                12.,
-                t.muted,
-            )
+            line(dir.display().to_string(), 12., t.muted)
         }))
         .child(
             view()
@@ -338,11 +323,10 @@ fn models(s: Studio) -> View {
                 }))
                 .child(button("恢复默认", false, move || {
                     s.prefs.update(|p| p.models.clear())
-                }))
-                .child(button("重新检测",false,move||s.available.set(engine::Models::detect(&s.prefs.get_untracked())))),
+                })),
         )
         .child(line(
-            "在目录下识别 paraformer-online、sensevoice-small、ct-punct-zh-en 与 polish-4b。翻译和纪要需要 SayIt Polish v2.2。",
+            "下载的模型保存在测试版中，优先于此目录。翻译和纪要需要 SayIt Polish v2.2。",
             12.,
             t.muted,
         ))
@@ -365,20 +349,7 @@ fn translation(s: Studio, pro: bool) -> View {
             move || s.prefs.with(|p| p.style.translate),
             move || {
                 view()
-                    .child(dynamic(move || {
-                        row(
-                            "翻译模型",
-                            value(
-                                if s.available.get().polish == Model::Current {
-                                    "SayIt Polish · 4B"
-                                } else {
-                                    "需要本地 Polish v2.2"
-                                },
-                                NEXT,
-                                move || s.go(Page::Models),
-                            ),
-                        )
-                    }))
+                    .child(dropdown(s, Picker::SubtitleModel))
                     .child(dropdown(s, Picker::Language))
                     .when(pro, |v| {
                         v.child(select(
@@ -579,7 +550,7 @@ fn dropzone(s: Studio, page: Page, edit: bool) -> View {
 fn trigger(s: Studio) -> View {
     let t = theme();
     let polish = computed(move || s.prefs.with(|p| p.polish));
-    let usable = computed(move || polish.get() && s.available.get().polish == Model::Current);
+    let usable = computed(move || polish.get() && s.local_status(None) == Model::Current);
     view()
         .child(crate::shortcuts::rows(s))
         .child(row(
@@ -798,7 +769,11 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
             .child(group("已有字幕"))
             .child(when(
                 move || !s.prefs.with(|p| p.style.translate),
-                move || dropdown(s, Picker::Language),
+                move || {
+                    view()
+                        .child(dropdown(s, Picker::SubtitleModel))
+                        .child(dropdown(s, Picker::Language))
+                },
             ))
             .child(pref(s, "双语字幕", |p| &mut p.caption_bilingual))
             .child(
@@ -1078,7 +1053,9 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
             ))
         }
         (Page::Models, 0) => uses(s),
-        (Page::Models, 1) => models(s),
+        (Page::Models, 1) => body
+            .when(!pro, |v| v.child(model_actions(s)))
+            .child(crate::model_list::list(s, pro)),
         (Page::Models, _) => crate::services::list(s),
         (Page::Lexicon, 1) => rules(s),
         (Page::Lexicon, 0) if pro => vocabulary(s),
@@ -1302,7 +1279,7 @@ pub fn primary(s: Studio, page: Page, tab: usize) -> AnyElement {
             && task.is_some_and(|task| {
                 s.prefs.with(|p| p.service(task).is_none())
                     && (task == Task::Ask
-                        || (task != Task::Polish && s.available.get().polish != Model::Current))
+                        || (task != Task::Polish && s.local_status(Some(task)) != Model::Current))
             })
         {
             return primary_face(action("配置模型", move || s.go(Page::Models)))

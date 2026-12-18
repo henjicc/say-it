@@ -1,0 +1,422 @@
+use crate::{
+    application::{Polish, Preferences},
+    engine::{self, Model},
+};
+use nsh_core::prelude::*;
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use std::{
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+    sync::{LazyLock, OnceLock},
+    time::{Duration, Instant},
+};
+use tokio::sync::{mpsc, watch};
+
+static ROOT: OnceLock<PathBuf> = OnceLock::new();
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Pack {
+    Sense,
+    Online,
+    Text(Polish),
+    Punctuation,
+}
+
+#[derive(Deserialize)]
+struct Document {
+    manifest: Manifest,
+}
+#[derive(Deserialize)]
+pub struct Manifest {
+    pub name: String,
+    pub version: String,
+    #[serde(rename = "modelPack")]
+    pub data: Data,
+}
+#[derive(Deserialize)]
+pub struct Data {
+    pub params: serde_json::Value,
+    pub files: Vec<Entry>,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Entry {
+    pub path: String,
+    pub size_bytes: u64,
+    sha256: String,
+    download: Download,
+}
+#[derive(Deserialize)]
+struct Download {
+    url: String,
+}
+
+impl Pack {
+    pub const ALL: [Self; 6] = [
+        Self::Sense,
+        Self::Online,
+        Self::Text(Polish::Large),
+        Self::Text(Polish::Balanced),
+        Self::Text(Polish::Light),
+        Self::Punctuation,
+    ];
+    fn source(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Sense => (
+                "sensevoice-small",
+                include_str!("../../model-packs/sensevoice-small-int8.json"),
+            ),
+            Self::Online => (
+                "paraformer-online",
+                include_str!("../../model-packs/paraformer-online-int8.json"),
+            ),
+            Self::Punctuation => (
+                "ct-punct-zh-en",
+                include_str!("../../model-packs/ct-punct-zh-en-int8.json"),
+            ),
+            Self::Text(Polish::Large) => (
+                "polish-9b",
+                include_str!("../../model-packs/polish-9b-q4.json"),
+            ),
+            Self::Text(Polish::Balanced) => (
+                "polish-4b",
+                include_str!("../../model-packs/polish-4b-q4.json"),
+            ),
+            Self::Text(Polish::Light) => (
+                "polish-1.7b",
+                include_str!("../../model-packs/polish-1.7b-q5.json"),
+            ),
+        }
+    }
+    pub fn manifest(self) -> &'static Manifest {
+        static CATALOG: LazyLock<[Manifest; 6]> = LazyLock::new(|| {
+            Pack::ALL.map(|v| {
+                serde_json::from_str::<Document>(v.source().1)
+                    .expect("内置模型清单格式错误")
+                    .manifest
+            })
+        });
+        &CATALOG[Self::ALL.iter().position(|p| *p == self).unwrap()]
+    }
+    pub fn size(self) -> u64 {
+        self.manifest()
+            .data
+            .files
+            .iter()
+            .map(|f| f.size_bytes)
+            .sum()
+    }
+    fn installed(self, root: &Path) -> PathBuf {
+        root.join(format!("{}-{}", self.source().0, self.manifest().version))
+    }
+    fn complete(self, dir: &Path) -> bool {
+        self.manifest().data.files.iter().all(|entry| {
+            dir.join(&entry.path)
+                .metadata()
+                .is_ok_and(|m| m.is_file() && m.len() == entry.size_bytes)
+        })
+    }
+    pub fn dir(self, p: &Preferences) -> PathBuf {
+        if let Some(dir) = ROOT
+            .get()
+            .map(|d| self.installed(d))
+            .filter(|d| self.complete(d))
+        {
+            return dir;
+        }
+        engine::model_root(p).join(self.source().0)
+    }
+    pub fn status(self, models: engine::Models) -> Model {
+        let ready = match self {
+            Self::Sense => models.sense_voice,
+            Self::Online => models.paraformer,
+            Self::Text(model) => return models.polish[model as usize],
+            Self::Punctuation => models.punctuation,
+        };
+        if ready {
+            Model::Current
+        } else {
+            Model::Missing
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Command {
+    Run,
+    Pause,
+    Cancel,
+}
+#[derive(Clone, Copy, PartialEq)]
+pub struct Progress {
+    pub pack: Pack,
+    pub bytes: u64,
+    pub command: Command,
+}
+
+#[derive(Clone, Copy)]
+pub struct Manager {
+    pub progress: Signal<Option<Progress>>,
+    pub error: Signal<Option<(Pack, String)>>,
+    start: Stored<mpsc::UnboundedSender<Pack>>,
+    control: Stored<watch::Sender<Command>>,
+}
+impl Manager {
+    pub fn new(
+        persist: bool,
+        available: Signal<engine::Models>,
+        prefs: Signal<Preferences>,
+    ) -> Self {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (control, _) = watch::channel(Command::Run);
+        let manager = Self {
+            progress: signal(None),
+            error: signal(None),
+            start: stored(tx),
+            control: stored(control),
+        };
+        if persist {
+            let root = nsh_core::element::data_dir().map(|d| d.join("model-packs"));
+            if let Some(dir) = root {
+                ROOT.get_or_init(|| dir);
+            }
+            // 任务属于托盘应用，切页或关掉主窗口后继续接收进度。
+            spawn(async move {
+                while let Some(pack) = rx.recv().await {
+                    let control = manager.control.with(|tx| tx.subscribe());
+                    let (report, mut updates) = mpsc::unbounded_channel();
+                    let work = nsh_core::element::blocking(move || install(pack, control, report));
+                    tokio::pin!(work);
+                    let result = loop {
+                        tokio::select! {
+                            Some(bytes)=updates.recv()=>manager.progress.update(|p|if let Some(p)=p{p.bytes=bytes}),
+                            done=&mut work=>break done.map_err(|e|e.to_string()).and_then(|r|r)
+                        }
+                    };
+                    match result {
+                        Ok(true) => available.set(engine::Models::detect(&prefs.get_untracked())),
+                        Ok(false) => {}
+                        Err(e) => manager.error.set(Some((pack, e))),
+                    }
+                    manager.progress.set(None);
+                }
+            });
+        }
+        manager
+    }
+    pub fn download(self, pack: Pack) {
+        if self.progress.get_untracked().is_some() {
+            return;
+        }
+        self.error.set(None);
+        self.control.with(|c| c.send_replace(Command::Run));
+        self.progress.set(Some(Progress {
+            pack,
+            bytes: 0,
+            command: Command::Run,
+        }));
+        if self.start.with(|tx| tx.send(pack)).is_err() {
+            self.progress.set(None);
+            self.error.set(Some((pack, "下载任务不可用".into())))
+        }
+    }
+    pub fn command(self, cmd: Command) {
+        self.control.with(|c| c.send_replace(cmd));
+        self.progress.update(|p| {
+            if let Some(p) = p {
+                p.command = cmd
+            }
+        })
+    }
+}
+
+fn install(
+    pack: Pack,
+    control: watch::Receiver<Command>,
+    report: mpsc::UnboundedSender<u64>,
+) -> Result<bool, String> {
+    let root = ROOT.get().ok_or("无法定位测试版数据目录")?;
+    let dest = pack.installed(root);
+    if pack.complete(&dest) {
+        return Ok(true);
+    }
+    fs::create_dir_all(root).map_err(|e| e.to_string())?;
+    let stage = root.join(format!(".part-{}", uuid::Uuid::new_v4()));
+    fs::create_dir(&stage).map_err(|e| e.to_string())?;
+    let result = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())
+        .and_then(|rt| rt.block_on(transfer(pack, &stage, control, report)))
+        .and_then(|ready| {
+            if ready {
+                // 损坏的版本保留在同一模型目录，只有新文件全部校验通过才切换。
+                if dest.try_exists().map_err(|e| e.to_string())? {
+                    let backup = root.join(format!(".incomplete-{}", uuid::Uuid::new_v4()));
+                    fs::rename(&dest, &backup).map_err(|e| e.to_string())?;
+                    if let Err(error) = fs::rename(&stage, &dest) {
+                        fs::rename(backup, &dest)
+                            .map_err(|restore| format!("安装失败：{error}，恢复失败：{restore}"))?;
+                        return Err(error.to_string());
+                    }
+                } else {
+                    fs::rename(&stage, &dest).map_err(|e| e.to_string())?
+                }
+            }
+            Ok(ready)
+        });
+    if !matches!(result, Ok(true)) {
+        fs::remove_dir_all(&stage).map_err(|e| format!("清理未完成的下载失败：{e}"))?;
+    }
+    result
+}
+
+fn checked_write(
+    entry: &Entry,
+    output: &mut impl Write,
+    hasher: &mut Sha256,
+    offset: &mut u64,
+    chunk: &[u8],
+) -> Result<(), String> {
+    if chunk.len() as u64 > entry.size_bytes - *offset {
+        return Err("下载文件超出清单大小".into());
+    }
+    output.write_all(chunk).map_err(|e| e.to_string())?;
+    hasher.update(chunk);
+    *offset += chunk.len() as u64;
+    Ok(())
+}
+fn verify(entry: &Entry, offset: u64, hasher: Sha256) -> Result<(), String> {
+    if offset != entry.size_bytes
+        || hasher
+            .finalize()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+            != entry.sha256
+    {
+        return Err(format!("{} 校验失败，请重新下载", entry.path));
+    }
+    Ok(())
+}
+
+async fn transfer(
+    pack: Pack,
+    stage: &Path,
+    mut control: watch::Receiver<Command>,
+    report: mpsc::UnboundedSender<u64>,
+) -> Result<bool, String> {
+    let client = reqwest::Client::builder()
+        .https_only(true)
+        .connect_timeout(Duration::from_secs(15))
+        .read_timeout(Duration::from_secs(45))
+        .build()
+        .map_err(|_| "无法初始化下载")?;
+    let mut total = 0;
+    let mut last = Instant::now();
+    for entry in &pack.manifest().data.files {
+        let mut output =
+            fs::File::create_new(stage.join(&entry.path)).map_err(|e| e.to_string())?;
+        let mut hash = Sha256::new();
+        let mut offset = 0;
+        // 暂停时释放连接，恢复时保留本地校验状态。服务端不支持 Range 时从头重读当前文件。
+        'resume: loop {
+            if control.wait_for(|c| *c != Command::Pause).await.is_err()
+                || *control.borrow() == Command::Cancel
+            {
+                return Ok(false);
+            }
+            if offset == entry.size_bytes {
+                break;
+            }
+            let mut req = client.get(&entry.download.url);
+            if offset > 0 {
+                req = req.header(reqwest::header::RANGE, format!("bytes={offset}-"))
+            }
+            let mut res = tokio::select! {
+                biased;
+                _=control.changed()=>continue,
+                r=req.send()=>r.map_err(|_|"连接下载服务失败，请检查网络")?
+            };
+            match res.status() {
+                reqwest::StatusCode::OK if offset > 0 => {
+                    output.set_len(0).map_err(|e| e.to_string())?;
+                    std::io::Seek::rewind(&mut output).map_err(|e| e.to_string())?;
+                    offset = 0;
+                    hash = Sha256::new()
+                }
+                reqwest::StatusCode::OK | reqwest::StatusCode::PARTIAL_CONTENT => {}
+                code => return Err(format!("下载失败（HTTP {}）", code.as_u16())),
+            }
+            loop {
+                let next = tokio::select! {
+                    biased;
+                    _=control.changed()=>continue 'resume,
+                    chunk=res.chunk()=>chunk.map_err(|_|"下载中断，请重试")?
+                };
+                let Some(chunk) = next else { break 'resume };
+                checked_write(entry, &mut output, &mut hash, &mut offset, &chunk)?;
+                if last.elapsed() >= Duration::from_millis(80) {
+                    report.send(total + offset).map_err(|_| "下载窗口已退出")?;
+                    last = Instant::now();
+                }
+            }
+        }
+        verify(entry, offset, hash)?;
+        output.sync_all().map_err(|e| e.to_string())?;
+        total += offset;
+    }
+    Ok(control
+        .wait_for(|v| *v != Command::Pause)
+        .await
+        .is_ok_and(|v| *v == Command::Run))
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn chunks_are_bounded_and_must_match_the_manifest_before_install() {
+        let entry = Entry {
+            path: "fixture".into(),
+            size_bytes: 3,
+            sha256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad".into(),
+            download: Download { url: String::new() },
+        };
+        let mut output = vec![];
+        let mut offset = 0;
+        let mut hash = Sha256::new();
+        checked_write(&entry, &mut output, &mut hash, &mut offset, b"ab").unwrap();
+        assert!(verify(&entry, offset, hash.clone()).is_err());
+        assert!(checked_write(&entry, &mut output, &mut hash, &mut offset, b"cd").is_err());
+        checked_write(&entry, &mut output, &mut hash, &mut offset, b"c").unwrap();
+        assert_eq!(output, b"abc");
+        verify(&entry, offset, hash).unwrap();
+        assert!(verify(&entry, 3, Sha256::new_with_prefix(b"abd")).is_err());
+    }
+    #[test]
+    fn caption_and_assistant_models_do_not_change_each_others_routes() {
+        let mut p = Preferences::default();
+        p.assistant_models
+            .insert(engine::Task::Translate.usage().into(), Polish::Large);
+        p.caption_model = Some(Polish::Light);
+        assert_eq!(p.subtitle_model(), Polish::Light);
+        assert_eq!(p.local_model(None), Polish::Balanced);
+        assert_eq!(p.local_model(Some(engine::Task::Translate)), Polish::Large);
+        assert_eq!(p.local_model(Some(engine::Task::Summary)), Polish::Balanced);
+    }
+    #[tokio::test]
+    async fn cancelling_paused_download_does_not_connect_or_install() {
+        let stage = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        fs::create_dir(&stage).unwrap();
+        let (tx, control) = watch::channel(Command::Pause);
+        let (report, _) = mpsc::unbounded_channel();
+        let (result, _) = tokio::join!(transfer(Pack::Sense, &stage, control, report), async {
+            tokio::task::yield_now().await;
+            tx.send(Command::Cancel).unwrap();
+        });
+        fs::remove_dir_all(&stage).unwrap();
+        assert!(!result.unwrap());
+    }
+}

@@ -1,6 +1,6 @@
 //! 下拉层跟随触发按钮，所在的滚动区只参与按钮本身的排版。
 use super::*;
-use application::{Recognition, SpeechModel};
+use application::{Polish, Recognition, SpeechModel};
 use nsh_core::{
     TransformOrigin,
     element::input,
@@ -75,6 +75,7 @@ pub enum Picker {
     HistoryStatus,
     Asr(Recognition),
     Polish,
+    SubtitleModel,
     Usage(engine::Task),
 }
 pub const HISTORY_TYPES: [&str; 9] = [
@@ -116,9 +117,20 @@ fn system_fonts() -> Vec<String> {
     families
 }
 
-fn local_supported(s: Studio, task: engine::Task) -> bool {
-    task != engine::Task::Ask
-        && (task == engine::Task::Polish || s.available.get().polish == engine::Model::Current)
+fn local_options(s: Studio, task: engine::Task) -> Vec<String> {
+    let available = s.available.get();
+    Polish::ALL
+        .into_iter()
+        .filter(|&model| {
+            task != engine::Task::Ask
+                && match available.local(model) {
+                    engine::Model::Current => true,
+                    engine::Model::Legacy => task == engine::Task::Polish,
+                    engine::Model::Missing => false,
+                }
+        })
+        .map(|v| v.label().into())
+        .collect()
 }
 impl Picker {
     fn title(self) -> &'static str {
@@ -136,6 +148,7 @@ impl Picker {
             Self::HistoryStatus => "结果状态",
             Self::Asr(_) => "识别模型",
             Self::Polish => "润色模型",
+            Self::SubtitleModel => "字幕翻译模型",
             Self::Usage(task) => task.usage(),
         }
     }
@@ -168,14 +181,22 @@ impl Picker {
                 .prefs
                 .with(|p| p.service(task).map(application::Service::title))
                 .unwrap_or_else(|| {
-                    if !local_supported(s, task) {
-                        String::new()
-                    } else {
-                        Self::Polish.current(s)
-                    }
+                    let selected = s.prefs.with(|p| p.local_model(Some(task)).label());
+                    local_options(s, task)
+                        .into_iter()
+                        .find(|name| name == selected)
+                        .unwrap_or_default()
                 }),
-            Self::Polish if s.available.get().polish != engine::Model::Missing => {
-                "SayIt Polish 4B".into()
+            Self::SubtitleModel => {
+                let model = s.prefs.with(|p| p.subtitle_model());
+                if s.available.get().local(model) == engine::Model::Current {
+                    model.label().into()
+                } else {
+                    String::new()
+                }
+            }
+            Self::Polish if s.local_status(None) != engine::Model::Missing => {
+                s.prefs.with(|p| p.local_polish.label().into())
             }
             _ => String::new(),
         }
@@ -197,11 +218,7 @@ impl Picker {
             Self::Motion | Self::Fade => Ok(CURVES.map(String::from).to_vec()),
             Self::Language => Ok(application::LANGUAGES.map(String::from).to_vec()),
             Self::Usage(task) => {
-                let mut list = if !local_supported(s, task) {
-                    Vec::new()
-                } else {
-                    Self::Polish.options(s)?
-                };
+                let mut list = local_options(s, task);
                 list.extend(s.prefs.with(|p| {
                     p.services
                         .iter()
@@ -215,10 +232,8 @@ impl Picker {
                 .filter(|m| s.available.get().has(*m))
                 .map(|m| m.title(usage).to_owned())
                 .collect()),
-            Self::Polish => {
-                let name = self.current(s);
-                Ok(if name.is_empty() { vec![] } else { vec![name] })
-            }
+            Self::SubtitleModel => Ok(local_options(s, engine::Task::Translate)),
+            Self::Polish => Ok(local_options(s, engine::Task::Polish)),
         }
     }
     fn choose(
@@ -262,6 +277,12 @@ impl Picker {
                     p.routes.insert(task.usage().to_owned(), service.id.clone());
                 } else {
                     p.routes.remove(task.usage());
+                    if let Some(model) = Polish::ALL
+                        .into_iter()
+                        .find(|m| entries.with_untracked(|items| items[index] == m.label()))
+                    {
+                        p.assistant_models.insert(task.usage().into(), model);
+                    }
                 }
             }),
             Self::Asr(usage) => s.prefs.update(|p| {
@@ -273,7 +294,20 @@ impl Picker {
                 };
                 p.recognition.insert(usage, selected);
             }),
-            Self::Polish => {}
+            Self::Polish | Self::SubtitleModel => {
+                if let Some(model) = Polish::ALL
+                    .into_iter()
+                    .find(|m| entries.with_untracked(|items| items[index] == m.label()))
+                {
+                    s.prefs.update(|p| {
+                        if self == Self::SubtitleModel {
+                            p.caption_model = Some(model)
+                        } else {
+                            p.local_polish = model
+                        }
+                    })
+                }
+            }
         }
     }
 }
@@ -303,7 +337,10 @@ pub fn dropdown(s: Studio, kind: Picker) -> View {
         _ => 1,
     };
     let standalone = matches!(kind, Picker::HistoryType | Picker::HistoryStatus);
-    let model = matches!(kind, Picker::Asr(_) | Picker::Polish | Picker::Usage(_));
+    let model = matches!(
+        kind,
+        Picker::Asr(_) | Picker::Polish | Picker::SubtitleModel | Picker::Usage(_)
+    );
     let (enter_ms, leave_ms) = if model { (220., 170.) } else { (150., 115.) };
     let t = theme();
     let anchor = element_ref();
@@ -328,7 +365,7 @@ pub fn dropdown(s: Studio, kind: Picker) -> View {
         &["全部", "本地模型"][..]
     };
     let source_of = move |v: &str| {
-        if matches!(kind, Picker::Usage(_)) && v != "SayIt Polish 4B" {
+        if matches!(kind, Picker::Usage(_)) && !Polish::ALL.iter().any(|m| m.label() == v) {
             2
         } else {
             1

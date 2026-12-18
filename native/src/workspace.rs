@@ -255,6 +255,9 @@ fn workspace_body(
                                     }
                                 }))
                             })
+                            .when(page == Models && selected == 1, |v| {
+                                v.child(panels::model_actions(s))
+                            })
                             .when(page == Lexicon && selected == 0, |v| {
                                 v.child(
                                     text(move || {
@@ -848,6 +851,22 @@ fn nodes(s: Studio, page: Page, target: search::Target) -> View {
                                             || page == Assistant && id == 3,
                                         |v| v.child(view().h(px(1.)).my(px(8.)).bg(rgb(t.line))),
                                     )
+                                    .when(page == Models && id == 1, |v| {
+                                        v.child(
+                                            view()
+                                                .flex_row()
+                                                .mt(px(8.))
+                                                .px(px(10.))
+                                                .items_center()
+                                                .justify_between()
+                                                .child(line("模型来源", 12., t.faint))
+                                                .child(tool(
+                                                    "添加大模型服务",
+                                                    "M12 5v14M5 12h14",
+                                                    move || s.modal.set(Some((Models, 0))),
+                                                )),
+                                        )
+                                    })
                                     .when(page == Captions && matches!(id, 0 | 1), |v| {
                                         v.child(
                                             group(if id == 1 {
@@ -1468,6 +1487,7 @@ fn dialog(s: Studio) -> AnyElement {
             (Captions, 4) => "实时字幕词语过滤",
             (Captions, _) => "文稿对齐",
             (Lexicon, 3) => "快捷短语",
+            (Models, 1) => "模型目录",
             (Models, _) => "添加大模型服务",
             (Dictation, 0) => "新增快捷短语",
             (Dictation, _) => "编辑快捷短语",
@@ -1529,7 +1549,7 @@ fn dialog(s: Studio) -> AnyElement {
                                 _ => 446.,
                             }
                         } else if page == Models {
-                            458.
+                            if tab == 1 { 246. } else { 458. }
                         } else {
                             720.
                         }))
@@ -1583,6 +1603,8 @@ fn dialog(s: Studio) -> AnyElement {
                                     about::environment(s)
                                 } else if page == Lexicon && tab == 3 {
                                     panels::snippets(s)
+                                } else if page == Models && tab == 1 {
+                                    panels::model_folder(s)
                                 } else if page == Models {
                                     services::form(s)
                                 } else if page == Dictation {

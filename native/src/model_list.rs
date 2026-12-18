@@ -1,0 +1,288 @@
+use crate::{
+    application::Polish,
+    engine::Model,
+    packs::{Command, Pack},
+    state::Studio,
+    widgets::*,
+};
+use nsh_core::prelude::*;
+
+const TYPES: [&str; 3] = ["语音识别", "听写整理", "标点补全"];
+const HINTS: [&str; 3] = [
+    "把声音转成文字，至少装一个",
+    "给识别出的文字去口误、纠错、分段，可选",
+    "给不带标点的识别结果补标点，可选",
+];
+const DOWNLOAD: &str = "M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5";
+
+fn describe(pack: Pack) -> (usize, &'static str) {
+    match pack {
+        Pack::Sense => (
+            0,
+            "多语种识别，还能听粤语、日语和韩语，带逐字时间、能生成字幕，不带标点。",
+        ),
+        Pack::Online => (0, "边说边出字，适合实时字幕，准确率较低。"),
+        Pack::Text(Polish::Light) => (
+            1,
+            "轻量本地听写整理，去口误、补标点、自动分段并保留疑问句，速度极快。",
+        ),
+        Pack::Text(Polish::Balanced) => (
+            1,
+            "均衡高精度本地听写整理，去口误、同音纠错与长段重组更稳。",
+        ),
+        Pack::Text(Polish::Large) => (
+            1,
+            "旗舰级本地听写整理，复杂口误改口、语境纠错与长段忠实度最高。",
+        ),
+        Pack::Punctuation => (2, "给不带标点的识别结果自动补标点。"),
+    }
+}
+fn bytes(n: u64) -> String {
+    let mb = n as f64 / 1_048_576.;
+    if mb >= 1024. {
+        format!("{:.2} GB", mb / 1024.)
+    } else {
+        format!("{mb:.1} MB")
+    }
+}
+pub fn item(s: Studio, pack: Pack) -> View {
+    let t = theme();
+    let manager = s.downloads;
+    let manifest = pack.manifest();
+    let size = pack.size();
+    let progress = computed(move || manager.progress.get().filter(|p| p.pack == pack));
+    let active = computed(move || progress.get().map(|p| p.command));
+    let status = computed(move || pack.status(s.available.get()));
+    view()
+        .flex_col()
+        .py(px(12.))
+        .gap(px(5.))
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(8.))
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .gap(px(4.))
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .flex_wrap()
+                                .gap(px(8.))
+                                .child(
+                                    line(&manifest.name, 13., t.fg).font_weight(FontWeight::MEDIUM),
+                                )
+                                .child(line(format!("v{}", manifest.version), 12., t.muted))
+                                .child(line(bytes(size), 12., t.muted)),
+                        )
+                        .child(line(describe(pack).1, 12., t.muted))
+                        .child(when(
+                            move || status.get() == Model::Legacy,
+                            move || line("已安装旧版，仅支持润色", 12., t.muted),
+                        )),
+                )
+                .child(dynamic(move || {
+                    if let Some(cmd) = active.get() {
+                        return view()
+                            .flex_row()
+                            .items_center()
+                            .child(button(
+                                if cmd == Command::Pause {
+                                    "继续"
+                                } else {
+                                    "暂停"
+                                },
+                                false,
+                                move || {
+                                    manager.command(if cmd == Command::Pause {
+                                        Command::Run
+                                    } else {
+                                        Command::Pause
+                                    })
+                                },
+                            ))
+                            .child(button("取消", false, move || {
+                                manager.command(Command::Cancel)
+                            }))
+                            .disabled(move || cmd == Command::Cancel);
+                    }
+                    if status.get() == Model::Current {
+                        let missing =
+                            matches!(pack, Pack::Text(_)) && !s.available.get().text_engine;
+                        return view().child(line(
+                            if missing {
+                                "缺少整理引擎"
+                            } else {
+                                "已就绪"
+                            },
+                            12.,
+                            if missing { RED } else { t.success },
+                        ));
+                    }
+                    let label = if status.get() == Model::Legacy {
+                        "更新"
+                    } else {
+                        "下载"
+                    };
+                    action(label, move || manager.download(pack))
+                        .child(glyph(DOWNLOAD, t.accent, 14.))
+                        .child(line(label, 12., t.accent))
+                        .disabled(move || manager.progress.get().is_some())
+                        .opacity(move || {
+                            if manager.progress.get().is_some() {
+                                0.45_f32
+                            } else {
+                                1.
+                            }
+                        })
+                })),
+        )
+        .child(when(
+            move || active.get().is_some(),
+            move || {
+                let count = move || progress.get().map_or(0, |p| p.bytes);
+                entrance(
+                    view()
+                        .gap(px(4.))
+                        .child(
+                            view().h(px(4.)).rounded(px(2.)).bg(rgb(t.well)).child(
+                                view()
+                                    .h_full()
+                                    .rounded(px(2.))
+                                    .bg(rgb(t.accent))
+                                    .w(move || {
+                                        Length::from(relative(count() as f32 / size as f32))
+                                    }),
+                            ),
+                        )
+                        .child(
+                            text(move || {
+                                format!(
+                                    "{} / {}    {:.0}%",
+                                    bytes(count()),
+                                    bytes(size),
+                                    100. * count() as f64 / size as f64
+                                )
+                            })
+                            .font_family(FONT)
+                            .text_size(px(12.))
+                            .text_color(rgb(t.muted)),
+                        ),
+                    0.,
+                )
+            },
+        ))
+        .child(dynamic(move || {
+            view().when_some(
+                manager.error.get().filter(|(p, _)| *p == pack),
+                |v, (_, e)| v.child(line(e, 12., RED)),
+            )
+        }))
+}
+
+pub fn list(s: Studio, pro: bool) -> View {
+    let t = theme();
+    if !pro {
+        return view()
+            .child(group("全部模型"))
+            .children(TYPES.into_iter().enumerate().map(move |(i, name)| {
+                let open = signal(true);
+                view()
+                    .child(row(
+                        name,
+                        dynamic(move || {
+                            tool(
+                                if open.get() { "收起" } else { "展开" },
+                                if open.get() { DOWN } else { NEXT },
+                                move || open.update(|b| *b = !*b),
+                            )
+                        }),
+                    ))
+                    .child(when(
+                        move || open.get(),
+                        move || {
+                            entrance(
+                                view().child(line(HINTS[i], 12., t.muted)).children(
+                                    Pack::ALL
+                                        .into_iter()
+                                        .filter(|p| describe(*p).0 == i)
+                                        .map(|p| item(s, p)),
+                                ),
+                                0.,
+                            )
+                        },
+                    ))
+            }));
+    }
+    #[cfg(windows)]
+    let initial = if s.preview {
+        match std::env::args().nth(11).as_deref() {
+            Some("polishpacks") => 1,
+            Some("punctuation") => 2,
+            _ => 0,
+        }
+    } else {
+        0
+    };
+    #[cfg(not(windows))]
+    let initial = 0;
+    let kind = signal(initial);
+    let filter = signal(0usize);
+    view()
+        .flex_col()
+        .items_start()
+        .gap(px(12.))
+        .child(view().w(px(234.)).max_w(relative(1.)).child(segments(
+            &TYPES,
+            move || kind.get(),
+            move |id| kind.set(id),
+        )))
+        .child(dynamic(move || line(HINTS[kind.get()], 12., t.muted)))
+        .child(when(
+            move || kind.get() == 0,
+            move || {
+                view().w(px(350.)).max_w(relative(1.)).child(segments(
+                    &["全部", "能生成字幕", "支持热词", "纯处理器可用"],
+                    move || filter.get(),
+                    move |id| filter.set(id),
+                ))
+            },
+        ))
+        .child(dynamic(move || {
+            let models = s.available.get();
+            let category = kind.get();
+            let items = Pack::ALL
+                .into_iter()
+                .filter(|&p| {
+                    describe(p).0 == category
+                        && (category != 0
+                            || match filter.get() {
+                                1 => p == Pack::Sense,
+                                2 => false,
+                                _ => true,
+                            })
+                })
+                .collect::<Vec<_>>();
+            let mut body = view().w_full();
+            if items.is_empty() {
+                body = body.child(group("没有符合筛选条件的模型"))
+            }
+            for (ready, label) in [(true, "已下载"), (false, "可下载")] {
+                let group_items = items
+                    .iter()
+                    .copied()
+                    .filter(|p| (p.status(models) == Model::Current) == ready)
+                    .collect::<Vec<_>>();
+                if !group_items.is_empty() {
+                    body = body
+                        .child(group(label))
+                        .children(group_items.into_iter().map(|p| item(s, p)))
+                }
+            }
+            entrance(body, 0.)
+        }))
+}

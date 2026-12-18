@@ -27,6 +27,10 @@ mod history;
 #[cfg(any(windows, target_os = "ios", target_os = "android"))]
 mod mobile;
 #[cfg(any(windows, target_os = "macos"))]
+mod model_list;
+#[cfg(any(windows, target_os = "macos"))]
+mod packs;
+#[cfg(any(windows, target_os = "macos"))]
 mod panels;
 #[cfg(any(windows, target_os = "macos"))]
 mod picker;

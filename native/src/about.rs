@@ -246,12 +246,12 @@ fn checks(s: Studio, orb_trigger: bool) -> Vec<Check> {
         },
     ];
     if polish {
-        let ok = models.polish != engine::Model::Missing;
+        let ok = s.local_status(None) != engine::Model::Missing;
         list.push(Check {
             title: "智能润色",
             ok,
             detail: if ok {
-                "SayIt Polish · 4B"
+                s.prefs.with(|p| p.local_polish.label())
             } else {
                 "缺少本地润色模型"
             }

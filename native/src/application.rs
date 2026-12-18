@@ -77,12 +77,34 @@ pub struct Preferences {
     pub mic: String,
     pub caption_output: Option<String>,
     pub models: String,
+    pub local_polish: Polish,
+    pub caption_model: Option<Polish>,
+    pub assistant_models: std::collections::BTreeMap<String, Polish>,
     pub services: Vec<Service>,
     pub routes: std::collections::BTreeMap<String, String>,
     pub snippets: Vec<Snippet>,
     pub snippets_enabled: bool,
     pub profiles: Vec<Profile>,
     pub caption_bilingual: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub enum Polish {
+    Light,
+    #[default]
+    Balanced,
+    Large,
+}
+
+impl Polish {
+    pub const ALL: [Self; 3] = [Self::Light, Self::Balanced, Self::Large];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Light => "SayIt Polish 1.7B",
+            Self::Balanced => "SayIt Polish 4B",
+            Self::Large => "SayIt Polish 9B",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]

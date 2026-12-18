@@ -206,6 +206,7 @@ pub struct Studio {
     pub trying: Signal<bool>,
     pub more: Signal<bool>,
 
+    pub downloads: crate::packs::Manager,
     pub available: Signal<crate::engine::Models>,
     pub exiting: Stored<bool>,
     pub global_key: Signal<bool>,
@@ -280,10 +281,23 @@ fn visit(
         .unwrap_or_else(|| usize::from(to == (Page::Captions, true)))
 }
 impl Studio {
+    pub fn local_status(self, task: Option<Task>) -> crate::engine::Model {
+        self.available
+            .get()
+            .local(self.prefs.with(|p| p.local_model(task)))
+    }
     pub fn new(persist: bool) -> Self {
         let message = signal(String::new());
         let (prefs, can_save) = crate::settings::preferences(persist, message);
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let available = signal(crate::engine::Models {
+            paraformer: false,
+            sense_voice: false,
+            punctuation: false,
+            polish: [crate::engine::Model::Missing; 3],
+            text_engine: false,
+        });
+        let downloads = crate::packs::Manager::new(persist, available, prefs);
         let s = Self {
             width: signal(1060.),
             layout: signal(Layout::default().resolve(
@@ -354,13 +368,8 @@ impl Studio {
             #[cfg(windows)]
             output: signal(None),
             recording_key: signal(None),
-            available: signal(crate::engine::Models {
-                paraformer: false,
-                sense_voice: false,
-                punctuation: false,
-                polish: crate::engine::Model::Missing,
-            }),
-
+            available,
+            downloads,
             tx: stored(tx),
             cancel: stored(Arc::default()),
             stop: stored(Arc::new(AtomicBool::new(false))),
@@ -402,6 +411,11 @@ impl Studio {
         spawn(async move {
             while let Some(update) = rx.recv().await {
                 s.receive(update)
+            }
+        });
+        effect(move || {
+            if s.downloads.progress.get().is_none() {
+                s.finish_exit()
             }
         });
         let models = computed(move || s.prefs.with(|p| p.models.clone()));
@@ -618,13 +632,23 @@ impl Studio {
     }
 
     pub fn quit(self) {
-        if self.busy.get_untracked().is_none() {
-            nsh_core::element::desktop::quit();
-            return;
-        }
         self.exiting.replace(true);
-        self.cancel.get().store(true, Ordering::Release);
-        self.stop();
+        if self.downloads.progress.get_untracked().is_some() {
+            self.downloads.command(crate::packs::Command::Cancel);
+        }
+        if self.busy.get_untracked().is_some() {
+            self.cancel.get().store(true, Ordering::Release);
+            self.stop();
+        }
+        self.finish_exit();
+    }
+    fn finish_exit(self) {
+        if self.exiting.get()
+            && self.busy.get_untracked().is_none()
+            && self.downloads.progress.get_untracked().is_none()
+        {
+            nsh_core::element::desktop::quit()
+        }
     }
 
     #[cfg(windows)]
@@ -786,7 +810,8 @@ impl Studio {
                 self.cues.with(|v| v.push(cue));
             }
             Update::Recorded(..) | Update::Complete(_) if self.exiting.get() => {
-                nsh_core::element::desktop::quit()
+                self.busy.set(None);
+                self.finish_exit()
             }
             Update::Recorded(path, warning) => {
                 self.busy.set(None);

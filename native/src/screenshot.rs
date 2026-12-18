@@ -57,10 +57,10 @@ pub fn popup(s: Studio, kind: picker::Picker) -> bool {
         HistoryType => "type",
         HistoryStatus => "status",
         Asr(application::Recognition::File) if s.page.get_untracked() == Page::Models => "model",
-        Asr(_) | Polish | Usage(_) if s.page.get_untracked() == Page::Models => "",
+        Asr(_) | Polish | SubtitleModel | Usage(_) if s.page.get_untracked() == Page::Models => "",
         Asr(application::Recognition::Recording) if s.tab.get_untracked() == 2 => "",
         Usage(engine::Task::Summary) if s.page.get_untracked() == Page::Transcript => "",
-        Asr(_) | Polish | Usage(_) => "model",
+        Asr(_) | Polish | SubtitleModel | Usage(_) => "model",
     };
     std::env::args_os()
         .nth(11)
@@ -135,6 +135,14 @@ fn Preview() -> impl IntoElement {
         tab.min(panels::tabs(page).len() - 1)
     };
     s.tab.set(tab);
+    if page == Page::Models
+        && matches!(
+            std::env::args().nth(11).as_deref(),
+            Some("download" | "catalog")
+        )
+    {
+        s.prefs.update(|p| p.models = "fixture-empty-models".into());
+    }
     let expanded = expanded();
     s.prefs.update(|p| {
         p.polish = expanded;
@@ -172,6 +180,14 @@ fn Preview() -> impl IntoElement {
         s.orb.set(true)
     }
     match std::env::args().nth(11).as_deref() {
+        Some("download") if page == Page::Models => {
+            let pack = packs::Pack::Sense;
+            s.downloads.progress.set(Some(packs::Progress {
+                pack,
+                bytes: (pack.size() as f32 * frame().unwrap_or(50.) / 100.) as u64,
+                command: packs::Command::Run,
+            }));
+        }
         Some("sensevoice") => s.prefs.update(|p| {
             let usage = application::Recognition::for_source(
                 page,

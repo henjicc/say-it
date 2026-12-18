@@ -1,4 +1,5 @@
 use crate::application::{Cue, LANGUAGES, Page, Preferences, Recognition, SpeechModel};
+use crate::{application::Polish, packs::Pack as Package};
 mod meeting;
 pub(crate) mod mic;
 mod recognition;
@@ -188,18 +189,27 @@ pub enum Model {
     Current,
 }
 
-fn llm_model(p: &Preferences) -> Result<(PathBuf, Model), String> {
-    let dir = model_root(p).join("polish-4b");
-    let manifest: Value = serde_json::from_str(include_str!("../../model-packs/polish-4b-q4.json"))
-        .map_err(|e| e.to_string())?;
-    let current = manifest["manifest"]["modelPack"]["params"]["model"]
-        .as_str()
-        .ok_or("缺少整理模型参数")?;
+impl Preferences {
+    pub fn subtitle_model(&self) -> Polish {
+        self.caption_model.unwrap_or(self.local_polish)
+    }
+    pub fn local_model(&self, assistant: Option<Task>) -> Polish {
+        assistant
+            .and_then(|task| self.assistant_models.get(task.usage()).copied())
+            .unwrap_or(self.local_polish)
+    }
+}
+fn llm_model(p: &Preferences, model: Polish) -> Result<(PathBuf, Model), String> {
+    let pack = Package::Text(model);
+    let dir = pack.dir(p);
+    let data = &pack.manifest().data;
+    let current = data.params["model"].as_str().ok_or("缺少整理模型参数")?;
     let file = dir.join(current);
-    let expected = manifest["manifest"]["modelPack"]["files"]
-        .as_array()
-        .and_then(|files| files.iter().find(|f| f["path"] == current))
-        .and_then(|f| f["sizeBytes"].as_u64());
+    let expected = data
+        .files
+        .iter()
+        .find(|e| e.path == current)
+        .map(|e| e.size_bytes);
     if file.exists() {
         let size = file.metadata().map_err(|e| e.to_string())?.len();
         if Some(size) != expected {
@@ -208,10 +218,10 @@ fn llm_model(p: &Preferences) -> Result<(PathBuf, Model), String> {
         return Ok((file, Model::Current));
     }
     let legacy = dir.join("sayit-polish-4b-intent-Q4_K_M.gguf");
-    if legacy.metadata().is_ok_and(|m| m.len() == 2_708_804_000) {
+    if model == Polish::Balanced && legacy.metadata().is_ok_and(|m| m.len() == 2_708_804_000) {
         return Ok((legacy, Model::Legacy));
     }
-    Err("未找到本地整理模型，请检查模型目录中的 polish-4b".into())
+    Err(format!("未找到 {}，请在本地模型页下载", model.label()))
 }
 
 fn engine_path() -> Result<PathBuf, String> {
@@ -224,13 +234,6 @@ fn engine_path() -> Result<PathBuf, String> {
         Err("测试版缺少本地整理引擎".into())
     }
 }
-pub fn polish_available(p: &Preferences) -> Model {
-    if engine_path().is_err() {
-        return Model::Missing;
-    }
-    llm_model(p).map_or(Model::Missing, |(_, kind)| kind)
-}
-
 #[derive(Clone, PartialEq, Debug)]
 pub enum Device {
     Input(String),
@@ -382,11 +385,14 @@ impl Job {
             && self.settings.style.translate
             && matches!(self.source, Source::Live)
         {
-            if polish_available(&self.settings) != Model::Current {
+            if llm_model(&self.settings, self.settings.subtitle_model()).map(|v| v.1)
+                != Ok(Model::Current)
+            {
                 return Err(
                     "实时翻译需要 SayIt Polish v2.2 模型，请在模型页选择或关闭实时翻译".into(),
                 );
             }
+            engine_path()?;
             return std::thread::scope(|scope| {
                 let (tx, rx) = tokio::sync::mpsc::channel(8);
                 let cancel = Arc::new(crate::cancellation::CancellationFlag::new(false));
@@ -656,7 +662,12 @@ impl Job {
     fn local_text(&self, task: Task, text: &str) -> Result<String, String> {
         use prompt::*;
         let p = &self.settings;
-        let (model, kind) = llm_model(p)?;
+        let selected = if self.page == Page::Captions && task == Task::Translate {
+            p.subtitle_model()
+        } else {
+            p.local_model((self.page == Page::Assistant).then_some(task))
+        };
+        let (model, kind) = llm_model(p, selected)?;
         let automatic = task == Task::Polish
             && self.page == Page::Dictation
             && matches!(self.source, Source::Live)
@@ -762,7 +773,7 @@ impl Job {
         cancel: &crate::cancellation::CancellationFlag,
     ) {
         let run = || -> Result<(), String> {
-            let (model, _) = llm_model(&self.settings)?;
+            let (model, _) = llm_model(&self.settings, self.settings.subtitle_model())?;
             let runtime = local_runtime()?;
             let lang = LANGUAGES[self.settings.language];
             let rules = self.settings.subtitle_rules();

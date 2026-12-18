@@ -10,7 +10,8 @@ pub struct Models {
     pub paraformer: bool,
     pub sense_voice: bool,
     pub punctuation: bool,
-    pub polish: Model,
+    pub polish: [Model; 3],
+    pub text_engine: bool,
 }
 
 impl Models {
@@ -19,7 +20,16 @@ impl Models {
             paraformer: Pack::speech(p, SpeechModel::Paraformer).is_ok(),
             sense_voice: Pack::speech(p, SpeechModel::SenseVoice).is_ok(),
             punctuation: Pack::punctuation(p).is_ok(),
-            polish: polish_available(p),
+            polish: Polish::ALL
+                .map(|model| llm_model(p, model).map_or(Model::Missing, |(_, kind)| kind)),
+            text_engine: engine_path().is_ok(),
+        }
+    }
+    pub fn local(self, model: Polish) -> Model {
+        if self.text_engine {
+            self.polish[model as usize]
+        } else {
+            Model::Missing
         }
     }
     pub fn has(self, model: SpeechModel) -> bool {
@@ -36,42 +46,32 @@ struct Pack {
 }
 impl Pack {
     fn speech(p: &Preferences, model: SpeechModel) -> Result<Self, String> {
-        match model {
-            SpeechModel::Paraformer => Self::load(
-                p,
-                "paraformer-online",
-                include_str!("../../../model-packs/paraformer-online-int8.json"),
-            ),
-            SpeechModel::SenseVoice => Self::load(
-                p,
-                "sensevoice-small",
-                include_str!("../../../model-packs/sensevoice-small-int8.json"),
-            ),
-        }
-    }
-    fn punctuation(p: &Preferences) -> Result<Self, String> {
         Self::load(
             p,
-            "ct-punct-zh-en",
-            include_str!("../../../model-packs/ct-punct-zh-en-int8.json"),
+            match model {
+                SpeechModel::Paraformer => Package::Online,
+                SpeechModel::SenseVoice => Package::Sense,
+            },
         )
     }
-    fn load(p: &Preferences, folder: &str, manifest: &str) -> Result<Self, String> {
-        let mut data: Value = serde_json::from_str(manifest).map_err(|e| e.to_string())?;
-        let pack = &mut data["manifest"]["modelPack"];
-        let dir = model_root(p).join(folder);
-        for entry in pack["files"].as_array().ok_or("缺少模型文件清单")? {
-            let file = entry["path"].as_str().ok_or("缺少模型路径")?;
+    fn punctuation(p: &Preferences) -> Result<Self, String> {
+        Self::load(p, Package::Punctuation)
+    }
+    fn load(p: &Preferences, package: Package) -> Result<Self, String> {
+        let pack = &package.manifest().data;
+        let dir = package.dir(p);
+        for entry in &pack.files {
+            let file = &entry.path;
             let size = std::fs::metadata(dir.join(file))
-                .map_err(|_| format!("缺少 {folder}/{file}，请在模型页选择本地模型目录"))?
+                .map_err(|_| format!("缺少 {file}，请在本地模型页下载"))?
                 .len();
-            if Some(size) != entry["sizeBytes"].as_u64() {
-                return Err(format!("{folder}/{file} 大小与模型清单不一致"));
+            if size != entry.size_bytes {
+                return Err(format!("{file} 大小与模型清单不一致"));
             }
         }
         Ok(Self {
             dir,
-            params: pack["params"].take(),
+            params: pack.params.clone(),
         })
     }
     fn path(&self, key: &str) -> Result<String, String> {
@@ -87,7 +87,7 @@ impl Pack {
 }
 
 pub(super) fn punctuate(p: &Preferences, text: &str) -> Result<String, String> {
-    if !model_root(p).join("ct-punct-zh-en").exists() {
+    if !Package::Punctuation.dir(p).exists() {
         return Ok(text.to_owned());
     }
     let pack = Pack::punctuation(p)?;
