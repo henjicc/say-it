@@ -1475,7 +1475,7 @@ impl CaptionFrame {
         let flow = (font_size * 1.38).round() * lines as f32;
         let height = flow
             + 28.
-            + if style.translate && style.translation_layout != 2 {
+            + if style.translate && !style.translation_only {
                 flow + 30.
             } else {
                 0.
@@ -1503,7 +1503,7 @@ impl CaptionFrame {
         if !style.translate {
             return self.block(s, source, false);
         }
-        if style.translation_layout == 2 {
+        if style.translation_only {
             return self.block(s, translation, false);
         }
         let original = self.block(s, source, false);
@@ -1512,7 +1512,7 @@ impl CaptionFrame {
             .w(px(self.width))
             .h(px(self.height))
             .gap(px(10.))
-            .children(if style.translation_layout == 0 {
+            .children(if !style.source_first {
                 [translated, original]
             } else {
                 [original, translated]
@@ -1525,8 +1525,7 @@ impl CaptionFrame {
         let size = self.font_size;
         let font = format!("600 {size}px {family}");
         let width = self.width;
-        let phrase = if self.lines == 1
-            && (translated || style.translate && style.translation_layout == 2)
+        let phrase = if self.lines == 1 && (translated || style.translate && style.translation_only)
         {
             translation_page(phrase, font.clone(), width - 46.)
         } else {
@@ -2079,7 +2078,7 @@ mod tests {
         let both = CaptionFrame::new(&style, 1920., 1080.);
         assert_eq!(both.top + both.height, source.top + source.height);
         assert_eq!(both.height, 2. * source.height + 2.);
-        style.translation_layout = 2;
+        style.translation_only = true;
         let translation = CaptionFrame::new(&style, 1920., 1080.);
         assert_eq!(translation.height, source.height);
         assert_eq!(translation.top, source.top)

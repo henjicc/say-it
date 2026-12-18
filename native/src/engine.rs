@@ -1,4 +1,4 @@
-use crate::application::{Cue, LANGUAGES, Page, Preferences, Recognition, SpeechModel};
+use crate::application::{Cue, Page, Preferences, Recognition, SpeechModel};
 use crate::{application::Polish, packs::Pack as Package};
 #[path = "../../src-tauri/src/desktop/audio_player.rs"]
 mod audio_player;
@@ -1098,11 +1098,11 @@ impl Job {
                 &hotwords,
                 ["meeting_notes", "brief", "action_items"][p.summary_style],
             ),
-            Task::Translate if self.page == Page::Assistant => {
-                let (source, target) = p.assistant.local_languages()?;
+            Task::Translate => {
+                let (source, target) =
+                    p.languages(self.page == Page::Captions).local_languages()?;
                 subtitle_translate_prompt(text, source, target)
             }
-            Task::Translate => subtitle_translate_prompt(text, "auto", LANGUAGES[p.language]),
             Task::Optimize => return Err("请从字幕编辑器启动 AI 优化".into()),
             Task::Ask => return Err("请先选择问答模型".into()),
             Task::Edit | Task::Polish => {
@@ -1121,7 +1121,7 @@ impl Job {
                         Some(IntentInput {
                             editable: true,
                             selection: text.into(),
-                            target_lang: LANGUAGES[p.language],
+                            target_lang: route.language,
                             forced: Some(Intent::Edit),
                         })
                     } else {
@@ -1212,13 +1212,12 @@ impl Job {
             }
             let (model, _) = llm_model(&self.settings, self.settings.subtitle_model())?;
             let runtime = local_runtime()?;
-            let lang = LANGUAGES[self.settings.language];
+            let (from, to) = self.settings.caption_languages.local_languages()?;
             let rules = self.settings.subtitle_rules();
             runtime.block_on(async move {
                 let mut client = LocalModel::open(model, cancel).await?;
                 while let Some((start, source)) = rx.recv().await {
-                    let (head, body, tail) =
-                        prompt::subtitle_translate_prompt(&source, "auto", lang);
+                    let (head, body, tail) = prompt::subtitle_translate_prompt(&source, from, to);
                     let value = client.generate(&source, &head, &body, &tail).await?;
                     let line = value.lines().collect::<Vec<_>>().join(" ");
                     self.send(Event::Translation(

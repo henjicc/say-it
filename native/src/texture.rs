@@ -34,7 +34,7 @@ pub fn start(appearance: Memo<CaptionStyle>) {
 fn channels(text: String, translation: String, p: &CaptionStyle) -> (String, String) {
     if !p.translate {
         (text, String::new())
-    } else if p.translation_layout == 2 {
+    } else if p.translation_only {
         (translation, String::new())
     } else {
         (text, translation)
@@ -54,7 +54,7 @@ pub fn publish(text: String, translation: String, p: &CaptionStyle) {
 fn translation_only_uses_the_visible_main_channel() {
     let p = CaptionStyle {
         translate: true,
-        translation_layout: 2,
+        translation_only: true,
         ..Default::default()
     };
     assert_eq!(

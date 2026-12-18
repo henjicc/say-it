@@ -10,13 +10,29 @@ fn decode(value: &str) -> serde_json::Result<Preferences> {
     #[cfg(any(windows, target_os = "macos"))]
     {
         let raw: serde_json::Value = serde_json::from_str(value)?;
-        let legacy = raw.get("assistant").is_none() && raw.get("language").is_some();
+        let legacy = raw
+            .get("language")
+            .and_then(|v| v.as_u64())
+            .and_then(|n| crate::templates::LOCAL.get(n as usize));
+        let assistant = raw.get("assistant").is_some();
+        let captions = raw.get("caption_languages").is_some();
+        let layout = raw
+            .pointer("/style/translation_layout")
+            .and_then(|v| v.as_u64());
         let mut prefs: Preferences = serde_json::from_value(raw)?;
-        if legacy {
-            if let Some(code) = crate::templates::LOCAL.get(prefs.language) {
-                prefs.assistant.target = (*code).into();
+        if let Some(code) = legacy {
+            if !assistant {
+                prefs.assistant.languages.target = (*code).into();
+            }
+            if !captions {
+                prefs.caption_languages.target = (*code).into();
             }
         }
+        if let Some(layout) = layout {
+            prefs.style.translation_only = layout == 2;
+            prefs.style.source_first = layout == 1;
+        }
+        prefs.caption_languages.normalize();
         Ok(prefs)
     }
     #[cfg(not(any(windows, target_os = "macos")))]
@@ -27,12 +43,44 @@ fn decode(value: &str) -> serde_json::Result<Preferences> {
 #[test]
 fn preserves_old_translation_target_until_assistant_has_its_own() {
     let mut p = decode(r#"{"language":2}"#).unwrap();
-    assert_eq!(p.assistant.target_name(), "日语");
-    p.assistant.target = "lo".into();
+    assert_eq!(p.assistant.languages.target_name(), "日语");
+    p.assistant.languages.target = "lo".into();
     let saved = decode(&serde_json::to_string(&p).unwrap()).unwrap();
-    assert_eq!(saved.assistant.target_name(), "老挝语");
-    assert!(saved.assistant.local_languages().is_err());
-    assert_eq!(decode("{}").unwrap().assistant.target_name(), "简体中文");
+    assert_eq!(saved.assistant.languages.target_name(), "老挝语");
+    assert!(saved.assistant.languages.local_languages().is_err());
+    assert_eq!(
+        decode("{}").unwrap().assistant.languages.target_name(),
+        "简体中文"
+    );
+}
+
+#[cfg(all(test, any(windows, target_os = "macos")))]
+#[test]
+fn subtitle_languages_migrate_independently_and_preserve_order() {
+    let mut p=decode(r#"{"language":4,"style":{"translation_layout":1},"assistant":{"source":"en","target":"ko"}}"#).unwrap();
+    assert_eq!(
+        p.caption_languages.local_languages().unwrap(),
+        ("auto", "fr")
+    );
+    assert!(p.style.source_first);
+    p.style.translation_only = true;
+    p.caption_languages.source = "ja".into();
+    let saved = decode(&serde_json::to_string(&p).unwrap()).unwrap();
+    assert!(saved.style.translation_only && saved.style.source_first);
+    assert_eq!(
+        saved.caption_languages.local_languages().unwrap(),
+        ("ja", "fr")
+    );
+    assert_eq!(
+        saved.assistant.languages.local_languages().unwrap(),
+        ("en", "ko")
+    );
+    assert!(
+        decode(r#"{"style":{"translation_layout":2}}"#)
+            .unwrap()
+            .style
+            .translation_only
+    );
 }
 
 pub fn preferences(persist: bool, message: Signal<String>) -> (Signal<Preferences>, bool) {
@@ -69,7 +117,6 @@ pub fn preferences(persist: bool, message: Signal<String>) -> (Signal<Preference
     #[cfg(any(windows, target_os = "macos"))]
     crate::audio_dsp::normalize(&mut prefs.dsp);
     prefs.theme = prefs.theme.min(2);
-    prefs.language = prefs.language.min(crate::application::LANGUAGES.len() - 1);
     prefs.level = prefs.level.min(2);
     prefs.polish_min_chars = prefs.polish_min_chars.min(Preferences::MAX_POLISH_MIN);
     prefs.orb.size = prefs.orb.size.clamp(25, 80);
@@ -82,7 +129,6 @@ pub fn preferences(persist: bool, message: Signal<String>) -> (Signal<Preference
         prefs.broadcast.mode = 0
     }
     let style = &mut prefs.style;
-    style.translation_layout = style.translation_layout.min(2);
     style.scroll = style.scroll.min(1);
     style.lines = style.lines.clamp(1, 4);
     style.size = style.size.clamp(15, 60);

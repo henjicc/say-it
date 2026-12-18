@@ -348,8 +348,8 @@ pub fn controls(s: Studio, tab: usize, pro: bool) -> View {
     let body = view()
         .child(shortcuts::assistant_row(s, tab, "快捷键"))
         .when(tab == 0, |v| {
-            v.child(dropdown(s, Picker::SourceLanguage))
-                .child(dropdown(s, Picker::TargetLanguage))
+            v.child(dropdown(s, Picker::SourceLanguage(Page::Assistant)))
+                .child(dropdown(s, Picker::TargetLanguage(Page::Assistant)))
         })
         .child(dropdown(s, Picker::Usage(task)))
         .when(tab == 2, |v| {

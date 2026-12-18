@@ -63,8 +63,8 @@ pub fn popup(s: Studio, kind: picker::Picker) -> bool {
         MicHold => "keepalive",
         Motion => "motion",
         Fade => "fade",
-        Language | TargetLanguage => "language",
-        SourceLanguage => "source",
+        TargetLanguage(_) => "language",
+        SourceLanguage(_) => "source",
         ClickCount => "clicks",
         GestureMode => "gesture",
         Template(_) => "template",
@@ -89,6 +89,7 @@ pub fn popup(s: Studio, kind: picker::Picker) -> bool {
     };
     std::env::args_os().nth(11).is_some_and(|v| {
         v == key
+            || (v == "unsupported" && key == "language")
             || (v == "mtpicker" && matches!(kind, SubtitleModel | Usage(engine::Task::Translate)))
             || ((v == "sdkpicker" || v == "pluginpicker") && key == "model")
             || (v == "cloud" && kind == Usage(engine::Task::Translate))
@@ -333,7 +334,18 @@ fn Preview() -> impl IntoElement {
         Some(
             mode @ ("plugins" | "plugininstall" | "pluginremove" | "pluginpicker" | "pluginkey"),
         ) => crate::plugins::sample(s, mode),
-        Some("bilingual") => s.prefs.update(|p| p.style.translate = true),
+        Some(mode @ ("source" | "language" | "bilingual" | "translatedonly" | "unsupported"))
+            if page == Page::Captions =>
+        {
+            s.prefs.update(|p| {
+                p.style.translate = true;
+                p.style.translation_only = mode == "translatedonly";
+                if mode == "unsupported" {
+                    p.caption_languages.target = "yue".into();
+                    p.caption_languages.source = "lo".into();
+                }
+            })
+        }
         Some("benchmark" | "scene") if page == Page::Developer => benchmark::sample(s, tab == 7),
         Some("records" | "runs") if page == Page::Developer => developer::sample(s),
         Some("records") => {

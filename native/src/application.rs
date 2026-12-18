@@ -104,7 +104,8 @@ pub struct Preferences {
     pub cues: CueSettings,
     pub mic_hold: MicHold,
     pub orb: OrbAppearance,
-    pub language: usize,
+    #[cfg(any(windows, target_os = "macos"))]
+    pub caption_languages: crate::templates::Languages,
     #[serde(rename = "caption_size", skip_serializing)]
     pub legacy_size: Option<usize>,
     pub style: CaptionStyle,
@@ -289,7 +290,8 @@ impl Default for OrbAppearance {
 #[serde(default)]
 pub struct CaptionStyle {
     pub translate: bool,
-    pub translation_layout: usize,
+    pub translation_only: bool,
+    pub source_first: bool,
     pub scroll: usize,
     pub lines: i32,
     pub size: i32,
@@ -339,7 +341,8 @@ impl Default for CaptionStyle {
     fn default() -> Self {
         Self {
             translate: false,
-            translation_layout: 0,
+            translation_only: false,
+            source_first: false,
             scroll: 0,
             lines: 1,
             size: 26,
@@ -390,7 +393,6 @@ pub struct Profile {
     pub rules: bool,
     pub context: String,
 }
-pub const LANGUAGES: [&str; 7] = ["英文", "中文", "日文", "韩文", "法文", "德文", "西班牙文"];
 
 #[derive(
     Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,

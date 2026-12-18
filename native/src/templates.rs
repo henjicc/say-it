@@ -39,14 +39,15 @@ pub const LANGUAGES: &[(&str, &str)] = &[
     ("km", "高棉语"),
     ("lo", "老挝语"),
 ];
+const EXTRA: &[(&str, &str)] = &[("nb", "挪威语"), ("hr", "克罗地亚语"), ("tl", "塔加洛语")];
 pub const LOCAL: [&str; 7] = ["en", "zh", "ja", "ko", "fr", "de", "es"];
 
-fn language_name(code: &str) -> &'static str {
+pub fn language_name(code: &str) -> &'static str {
     LANGUAGES
         .iter()
+        .chain(EXTRA)
         .find(|v| v.0 == code)
-        .expect("已验证助手语言")
-        .1
+        .map_or("未知语言", |v| v.1)
 }
 
 const DEFAULTS: [&[(&str, &str, &str)]; 3] = [
@@ -193,44 +194,29 @@ impl Collection {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
-pub struct Assistant {
-    pub templates: [Collection; 3],
+pub struct Languages {
     pub source: String,
     pub target: String,
-    pub auto_fold: bool,
-    #[serde(default)]
-    pub reasoning: crate::services::Thinking,
 }
-impl Default for Assistant {
+impl Default for Languages {
     fn default() -> Self {
         Self {
-            templates: DEFAULTS.map(|rows| Collection {
-                active: 0,
-                items: rows.iter().map(Template::built_in).collect(),
-                trash: Vec::new(),
-            }),
             source: "auto".into(),
             target: "zh".into(),
-            auto_fold: true,
-            reasoning: crate::services::Thinking::Low,
         }
     }
 }
-impl Assistant {
+impl Languages {
     pub fn normalize(&mut self) {
-        if !LANGUAGES.iter().any(|v| v.0 == self.source) {
+        if !LANGUAGES.iter().chain(EXTRA).any(|v| v.0 == self.source) {
             self.source = "auto".into()
         }
-        if !LANGUAGES[1..].iter().any(|v| v.0 == self.target) {
+        if !LANGUAGES[1..]
+            .iter()
+            .chain(EXTRA)
+            .any(|v| v.0 == self.target)
+        {
             self.target = "zh".into()
-        }
-        for (i, c) in self.templates.iter_mut().enumerate() {
-            if c.items.is_empty() {
-                c.items = DEFAULTS[i].iter().map(Template::built_in).collect()
-            }
-            if c.active >= c.items.len() {
-                c.active = 0
-            }
         }
     }
     pub fn source_name(&self) -> &'static str {
@@ -250,6 +236,44 @@ impl Assistant {
         }
         Ok((&self.source, &self.target))
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Assistant {
+    pub templates: [Collection; 3],
+    #[serde(flatten)]
+    pub languages: Languages,
+    pub auto_fold: bool,
+    #[serde(default)]
+    pub reasoning: crate::services::Thinking,
+}
+impl Default for Assistant {
+    fn default() -> Self {
+        Self {
+            templates: DEFAULTS.map(|rows| Collection {
+                active: 0,
+                items: rows.iter().map(Template::built_in).collect(),
+                trash: Vec::new(),
+            }),
+            languages: Languages::default(),
+            auto_fold: true,
+            reasoning: crate::services::Thinking::Low,
+        }
+    }
+}
+impl Assistant {
+    pub fn normalize(&mut self) {
+        self.languages.normalize();
+        for (i, c) in self.templates.iter_mut().enumerate() {
+            if c.items.is_empty() {
+                c.items = DEFAULTS[i].iter().map(Template::built_in).collect()
+            }
+            if c.active >= c.items.len() {
+                c.active = 0
+            }
+        }
+    }
     pub fn system(&self, task: Task, command: &str) -> String {
         let (tab, instruction) = match task {
             Task::Ask => (2, "请回答用户的问题。".to_owned()),
@@ -261,8 +285,8 @@ impl Assistant {
                 0,
                 format!(
                     "源语言：{}。翻译为{}，仅输出译文。",
-                    self.source_name(),
-                    self.target_name()
+                    self.languages.source_name(),
+                    self.languages.target_name()
                 ),
             ),
             _ => unreachable!(),
@@ -287,7 +311,7 @@ mod tests {
         let a = prefs.assistant;
         assert!(a.system(Task::Edit, "重排").contains("重排\n用测试格式"));
         assert!(!a.system(Task::Ask, "").contains("测试格式"));
-        assert_eq!(a.local_languages().unwrap(), ("auto", "zh"));
-        assert_eq!(p.language, 0);
+        assert_eq!(a.languages.local_languages().unwrap(), ("auto", "zh"));
+        assert_eq!(p.caption_languages.target, "zh");
     }
 }

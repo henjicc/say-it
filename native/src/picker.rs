@@ -40,8 +40,7 @@ fn label(value: &str) -> &str {
 fn next_option(ids: &[usize], cursor: Option<usize>, forward: bool) -> Option<usize> {
     let pos = cursor.and_then(|id| ids.iter().position(|v| *v == id));
     match pos {
-        None if forward => ids.first().copied(),
-        None => ids.last().copied(),
+        None => ids.first().copied(),
         Some(i) => Some(
             ids[if forward {
                 (i + 1) % ids.len()
@@ -52,12 +51,18 @@ fn next_option(ids: &[usize], cursor: Option<usize>, forward: bool) -> Option<us
     }
 }
 
-fn matches(entries: &[String], query: &str) -> Vec<usize> {
+fn matches(kind: Picker, entries: &[String], query: &str) -> Vec<usize> {
     let needle = query.trim().to_lowercase();
     entries
         .iter()
         .enumerate()
-        .filter_map(|(i, v)| label(v).to_lowercase().contains(&needle).then_some(i))
+        .filter_map(|(i, v)| {
+            let alias = match kind {
+                Picker::Interpret(Field::Target) => engine::interpreting::TARGETS[i].0,
+                _ => "",
+            };
+            (label(v).to_lowercase().contains(&needle) || alias.contains(&needle)).then_some(i)
+        })
         .collect()
 }
 
@@ -74,9 +79,8 @@ pub enum Picker {
     ObsScene,
     Motion,
     Fade,
-    Language,
-    SourceLanguage,
-    TargetLanguage,
+    SourceLanguage(Page),
+    TargetLanguage(Page),
     Template(usize),
     Reasoning,
     #[cfg(windows)]
@@ -180,9 +184,8 @@ impl Picker {
             Self::ObsScene => "安装场景",
             Self::Motion => "位移曲线",
             Self::Fade => "淡入曲线",
-            Self::Language => "翻译成",
-            Self::SourceLanguage => "源语言",
-            Self::TargetLanguage => "目标语言",
+            Self::SourceLanguage(_) => "源语言",
+            Self::TargetLanguage(_) => "目标语言",
             #[cfg(windows)]
             Self::ClickCount => "连击次数",
             #[cfg(windows)]
@@ -250,9 +253,21 @@ impl Picker {
                 .into(),
             Self::Anchor => s.prefs.with(|p| ANCHORS[p.style.position].into()),
             Self::Font => s.prefs.with(|p| p.style.font.clone()),
-            Self::Language => s.prefs.with(|p| application::LANGUAGES[p.language].into()),
-            Self::SourceLanguage => s.prefs.with(|p| p.assistant.source_name().into()),
-            Self::TargetLanguage => s.prefs.with(|p| p.assistant.target_name().into()),
+            Self::SourceLanguage(page) | Self::TargetLanguage(page) => s.prefs.with(|p| {
+                let captions = page == Page::Captions;
+                let pair = p.languages(captions);
+                let code = if matches!(self, Self::SourceLanguage(_)) {
+                    &pair.source
+                } else {
+                    &pair.target
+                };
+                let name = crate::templates::language_name(code);
+                if code == "auto" || p.translation_targets(captions).contains(&code.as_str()) {
+                    name.into()
+                } else {
+                    format!("{name}（当前模型不支持）")
+                }
+            }),
             #[cfg(windows)]
             Self::ClickCount => format!("连击 {} 次", s.gestures.get().count),
             #[cfg(windows)]
@@ -375,26 +390,8 @@ impl Picker {
                 .to_vec()),
             Self::Anchor => Ok(ANCHORS.map(String::from).to_vec()),
             Self::Motion | Self::Fade => Ok(CURVES.map(String::from).to_vec()),
-            Self::Language => Ok(application::LANGUAGES.map(String::from).to_vec()),
-            Self::SourceLanguage | Self::TargetLanguage => {
-                let local = s
-                    .prefs
-                    .with_untracked(|p| !p.uses_service(engine::Task::Translate))
-                    && s.local_status(Some(engine::Task::Translate)) == engine::Model::Current;
-                let model = s.prefs.with_untracked(|p| p.dedicated_translation());
-                let list = crate::templates::LANGUAGES
-                    .iter()
-                    .filter(|(code, _)| {
-                        if *code == "auto" {
-                            self == Self::SourceLanguage
-                        } else {
-                            model.as_ref().is_none_or(|m| m.supports(code))
-                                && (!local || crate::templates::LOCAL.contains(code))
-                        }
-                    })
-                    .map(|v| v.1.to_owned())
-                    .collect();
-                Ok(list)
+            Self::SourceLanguage(_) | Self::TargetLanguage(_) => {
+                unreachable!("语种菜单保留语言代码")
             }
             #[cfg(windows)]
             Self::ClickCount => Ok((gestures::MIN_MOUSE_RAPID_CLICK_COUNT
@@ -517,23 +514,7 @@ impl Picker {
             Self::Font => s
                 .prefs
                 .update(|p| p.style.font = entries.with_untracked(|items| items[index].clone())),
-            Self::Language => s.prefs.update(|p| p.language = index),
-            Self::SourceLanguage | Self::TargetLanguage => {
-                let code = entries.with_untracked(|items| {
-                    crate::templates::LANGUAGES
-                        .iter()
-                        .find(|v| v.1 == items[index])
-                        .expect("语言选项")
-                        .0
-                });
-                s.prefs.update(|p| {
-                    if self == Self::SourceLanguage {
-                        p.assistant.source = code.into()
-                    } else {
-                        p.assistant.target = code.into()
-                    }
-                })
-            }
+            Self::SourceLanguage(_) | Self::TargetLanguage(_) => unreachable!("语种使用代码提交"),
             #[cfg(windows)]
             Self::ClickCount => s
                 .gestures
@@ -716,6 +697,7 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
     let opened = signal(false);
     let devices = stored(Vec::<engine::Device>::new());
     let interpreter_ids = stored(Vec::<String>::new());
+    let languages = stored(Vec::<Option<&'static str>>::new());
     let loading = signal(false);
     let disabled = move || {
         #[cfg(windows)]
@@ -806,7 +788,7 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
         let query = query.get();
         entries.with(|items| {
             if !model {
-                return matches(items, &query);
+                return matches(kind, items, &query);
             }
             let needle = query.trim().to_lowercase();
             items
@@ -830,6 +812,14 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
             .collect::<Vec<_>>()
     };
     let visible = computed(move || count(provider.get()));
+    let selectable = move |i: usize| languages.with(|codes| !matches!(codes.get(i), Some(None)));
+    let enabled = computed(move || {
+        visible
+            .get()
+            .into_iter()
+            .filter(|&i| selectable(i))
+            .collect::<Vec<_>>()
+    });
     let searchable = computed(move || {
         kind == Picker::Font
             || matches!(kind, Picker::Interpret(Field::Target) | Picker::Ignored(..))
@@ -887,6 +877,26 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
             return;
         }
         match kind {
+            Picker::SourceLanguage(page) | Picker::TargetLanguage(page) => {
+                let mut codes = s
+                    .prefs
+                    .with_untracked(|p| p.translation_targets(page == Page::Captions));
+                if matches!(kind, Picker::SourceLanguage(_)) {
+                    codes.insert(0, "auto")
+                }
+                let mut items = codes
+                    .iter()
+                    .map(|code| crate::templates::language_name(code).to_owned())
+                    .collect::<Vec<_>>();
+                let mut keys = codes.into_iter().map(Some).collect::<Vec<_>>();
+                let current = selected.get_untracked();
+                if !items.contains(&current) {
+                    items.insert(0, current);
+                    keys.insert(0, None);
+                }
+                languages.replace(keys);
+                show(items)
+            }
             Picker::Interpret(Field::Model) => {
                 let (ids, labels) = s
                     .prefs
@@ -995,9 +1005,25 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
         }
     };
     let close = move || opened.set(false);
-    let commit = move |i: usize| {
+    let choose = move |i: usize| {
         if !disabled() {
-            if kind == Picker::Interpret(Field::Model) {
+            if let Picker::SourceLanguage(page) | Picker::TargetLanguage(page) = kind {
+                let Some(code) = languages.with(|v| v[i]) else {
+                    return;
+                };
+                s.prefs.update(|p| {
+                    let pair = if page == Page::Captions {
+                        &mut p.caption_languages
+                    } else {
+                        &mut p.assistant.languages
+                    };
+                    if matches!(kind, Picker::SourceLanguage(_)) {
+                        pair.source = code.into()
+                    } else {
+                        pair.target = code.into()
+                    }
+                });
+            } else if kind == Picker::Interpret(Field::Model) {
                 let id = interpreter_ids.with(|ids| ids[i].clone());
                 if s.prefs
                     .with_untracked(|p| p.interpreters().any(|m| m.id == id))
@@ -1010,6 +1036,9 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                 kind.choose(s, i, entries, devices);
             }
         }
+    };
+    let commit = move |i: usize| {
+        choose(i);
         close();
         anchor.focus();
     };
@@ -1019,7 +1048,8 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
         }
         if let Some(id) = cursor
             .get_untracked()
-            .or_else(|| visible.get_untracked().first().copied())
+            .or_else(|| enabled.get_untracked().first().copied())
+            .filter(|&id| selectable(id))
         {
             commit(id)
         }
@@ -1036,12 +1066,20 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
             open();
             return;
         }
-        let ids = visible.get_untracked();
-        if ids.is_empty() {
-            return;
+        let ids = enabled.get_untracked();
+        if let Some(next) = next_option(&ids, cursor.get_untracked(), forward) {
+            if matches!(
+                kind,
+                Picker::SourceLanguage(_)
+                    | Picker::TargetLanguage(_)
+                    | Picker::Interpret(Field::Target)
+            ) {
+                choose(next)
+            } else {
+                // 设备、模型、润色时机等选项会触发额外操作，确认后再应用。
+                pending.set(Some(next))
+            }
         }
-        let next = next_option(&ids, cursor.get_untracked(), forward);
-        pending.set(next);
     };
     let size_menu = move || {
         let viewport = window();
@@ -1398,6 +1436,7 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                             let title = label(&items[i]);
                             let option = element_ref();
                             action(title, move || commit(i))
+                                .disabled(!selectable(i))
                                 .when(model, |v| v.tooltip(line(title, 12., t.fg)))
                                 .role(AccessibilityRole::Option)
                                 .accessibility_state(AccessibilityState {
@@ -1502,7 +1541,9 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                             .when(!pos.up, |v| v.border_b_1())
                             .child(
                                 input()
-                                    .label(if matches!(kind, Picker::Ignored(..)) {
+                                    .label(if kind == Picker::Interpret(Field::Target) {
+                                        "搜索语言"
+                                    } else if matches!(kind, Picker::Ignored(..)) {
                                         "搜索软件"
                                     } else if kind == Picker::Font {
                                         "搜索字体"
@@ -1788,9 +1829,16 @@ mod tests {
         assert_eq!(super::next_option(&[], None, false), None);
     }
     #[test]
+    fn interpretation_filters_on_language_code_and_localized_name() {
+        let labels = engine::interpreting::TARGETS.map(|v| v.1.into());
+        let kind = Picker::Interpret(Field::Target);
+        assert_eq!(matches(kind, &labels, " JA "), vec![2]);
+        assert_eq!(matches(kind, &labels, "日本語"), vec![2]);
+    }
+    #[test]
     fn filtered_options_keep_their_original_indices() {
         let items = vec![String::new(), "USB Mic".into(), "Virtual".into()];
-        assert_eq!(matches(&items, " usb "), vec![1]);
-        assert_eq!(matches(&items, "系统"), vec![0]);
+        assert_eq!(matches(Picker::Microphone, &items, " usb "), vec![1]);
+        assert_eq!(matches(Picker::Microphone, &items, "系统"), vec![0]);
     }
 }

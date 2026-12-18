@@ -113,13 +113,13 @@ pub(super) fn style(p: &CaptionStyle) -> ObsOverlayStyle {
         fade_duration_ms: p.fade_ms as u32,
         fade_easing: curves[p.fade_curve].into(),
         translation_enabled: p.translate,
-        translation_layout: if p.translation_layout == 2 {
+        translation_layout: if p.translation_only {
             "translationOnly"
         } else {
             "bilingual"
         }
         .into(),
-        translation_order: if p.translation_layout == 0 {
+        translation_order: if !p.source_first {
             "translationFirst"
         } else {
             "originalFirst"
@@ -1030,7 +1030,7 @@ mod tests {
         };
         let pair = style(&p);
         assert_eq!(pair.translation_order, "translationFirst");
-        p.translation_layout = 2;
+        p.translation_only = true;
         let single = style(&p);
         assert_eq!(single.translation_layout, "translationOnly");
         assert!(dimensions([1920, 1080], &pair).1 > dimensions([1920, 1080], &single).1);

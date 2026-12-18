@@ -209,7 +209,7 @@ impl Field {
                     };
                 }
                 Self::Subtitle => Some(prefs.broadcast.mode),
-                Self::Layout => Some(usize::from(prefs.style.translation_layout == 2)),
+                Self::Layout => Some(usize::from(prefs.style.translation_only)),
                 Self::Kind => Some(s.interpreting.export.get().kind),
                 Self::Time => Some(usize::from(s.interpreting.export.get().realtime)),
                 Self::Text => Some(usize::from(s.interpreting.export.get().translated)),
@@ -256,7 +256,7 @@ impl Field {
                 Self::Preset => p.preset = PRESETS[index].into(),
                 Self::OutputMode => p.route = ROUTES[index].0,
                 Self::Subtitle => prefs.broadcast.mode = index,
-                Self::Layout => prefs.style.translation_layout = if index == 1 { 2 } else { 1 },
+                Self::Layout => prefs.style.translation_only = index == 1,
                 _ => unreachable!(),
             }
         })

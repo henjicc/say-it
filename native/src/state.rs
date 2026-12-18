@@ -1213,7 +1213,7 @@ impl Studio {
                     } else {
                         1
                     },
-                    p.style.translation_layout == 2,
+                    p.style.translation_only,
                 )
             })
         });

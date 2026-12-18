@@ -31,6 +31,14 @@ const fn hit(
 
 const ITEMS: &[Hit] = &[
     hit(
+        Page::Captions,
+        3,
+        "翻译字幕",
+        "实时字幕",
+        "翻译字幕",
+        "字幕翻译 语种与显示 源语言 目标语言 双语顺序 仅译文 translation",
+    ),
+    hit(
         Page::Assistant,
         2,
         "深度思考",

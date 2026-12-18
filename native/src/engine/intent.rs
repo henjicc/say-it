@@ -94,7 +94,7 @@ impl Output {
 pub(super) struct Routing<'a> {
     plan: OnlineIntentPlan,
     selection: &'a str,
-    language: &'static str,
+    pub(super) language: &'static str,
 }
 impl<'a> Routing<'a> {
     pub fn new(p: &Preferences, focus: Option<&'a Focus>, automatic: bool) -> Self {
@@ -123,7 +123,7 @@ impl<'a> Routing<'a> {
         Self {
             plan,
             selection,
-            language: match p.assistant.target.as_str() {
+            language: match p.assistant.languages.target.as_str() {
                 "ja" => "日文",
                 "ko" => "韩文",
                 "fr" => "法文",
@@ -316,7 +316,7 @@ mod tests {
             auto_intent: true,
             ..Default::default()
         };
-        p.assistant.target = "ja".into();
+        p.assistant.languages.target = "ja".into();
         let mut focus = Focus {
             selection: "示例".into(),
             screen: String::new(),

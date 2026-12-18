@@ -560,32 +560,111 @@ pub fn model_folder(s: Studio) -> View {
 fn translation(s: Studio, pro: bool) -> View {
     let t = theme();
     let active = move || s.busy.get() == Some((Page::Captions, Activity::Mic));
-    view()
-        .child(row(
-            "双语翻译",
-            switch(
-                "双语翻译",
-                move || s.prefs.with(|p| p.style.translate),
-                move || s.prefs.update(|p| p.style.translate = !p.style.translate),
-            )
-            .disabled(active),
+    let enabled = move || s.prefs.with(|p| p.style.translate);
+    let title = if pro { "翻译字幕" } else { "双语翻译" };
+    let model = move || {
+        dropdown(s, Picker::SubtitleModel).tooltip(line(
+            "字幕和助手的翻译输入共用这个模型。大模型的译文会比专用翻译模型晚一些出来。",
+            12.,
+            t.fg,
         ))
+    };
+    let fields = move || {
+        view()
+            .gap(px(2.))
+            .child(model())
+            .when(pro, |v| {
+                v.child(group("语种与显示").pt(px(30.)))
+                    .child(dropdown(s, Picker::SourceLanguage(Page::Captions)))
+            })
+            .when(!pro, |v| {
+                v.child(when(
+                    move || {
+                        s.prefs.with(|p| {
+                            let code = p.caption_languages.source.as_str();
+                            code != "auto" && !p.translation_targets(true).contains(&code)
+                        })
+                    },
+                    move || dropdown(s, Picker::SourceLanguage(Page::Captions)),
+                ))
+            })
+            .child(dropdown(s, Picker::TargetLanguage(Page::Captions)))
+            .child(when(active, move || {
+                line("下次开始字幕时应用新语言。", 12., t.muted)
+            }))
+    };
+    view()
+        .child(
+            row(
+                title,
+                switch(title, enabled, move || {
+                    reveal();
+                    s.prefs.update(|p| p.style.translate = !p.style.translate)
+                })
+                .disabled(active),
+            )
+            .tooltip(line("每句话识别完成后自动翻译。", 12., t.fg)),
+        )
+        .child(when(enabled, move || {
+            fields().pt(px(2.)).when(pro, |v| {
+                v.child(
+                    row(
+                        "显示方式",
+                        segments(
+                            &["双语", "仅译文"],
+                            move || s.prefs.with(|p| usize::from(p.style.translation_only)),
+                            move |i| {
+                                reveal();
+                                s.prefs.update(|p| p.style.translation_only = i == 1)
+                            },
+                        )
+                        .w(px(130.)),
+                    )
+                    .tooltip(line(
+                        "双语：同时显示原文和译文；仅译文：只显示翻译结果。",
+                        12.,
+                        t.fg,
+                    )),
+                )
+                .child(when(
+                    move || !s.prefs.with(|p| p.style.translation_only),
+                    move || {
+                        row(
+                            "双语顺序",
+                            segments(
+                                &["原文在上", "译文在上"],
+                                move || s.prefs.with(|p| usize::from(!p.style.source_first)),
+                                move |i| s.prefs.update(|p| p.style.source_first = i == 0),
+                            )
+                            .w(px(158.)),
+                        )
+                    },
+                ))
+            })
+        }))
         .child(when(
-            move || s.prefs.with(|p| p.style.translate),
+            move || pro && !s.captions.text.with(String::is_empty),
             move || {
                 view()
-                    .child(dropdown(s, Picker::SubtitleModel))
-                    .child(dropdown(s, Picker::Language))
-                    .when(pro, |v| {
-                        v.child(select(
-                            s,
-                            "显示方式",
-                            &["译文在上", "原文在上", "仅译文"],
-                            |p| &mut p.style.translation_layout,
+                    .child(group("已有字幕"))
+                    .child(when(move || !enabled(), fields))
+                    .child(pref(s, "双语字幕", |p| &mut p.caption_bilingual))
+                    .child(
+                        button("翻译字幕", true, move || s.translate_track()).disabled(move || {
+                            s.prefs.with(|p| p.check_translation(true).is_err())
+                                || s.busy.get().is_some()
+                        }),
+                    )
+                    .child(dynamic(move || {
+                        view().child(line(
+                            if s.prefs.with(|p| p.cloud_captions()) {
+                                "按句发送当前字幕，可能产生费用。"
+                            } else {
+                                "使用本地模型翻译当前字幕，保留时间轴。"
+                            },
+                            12.,
+                            t.muted,
                         ))
-                    })
-                    .child(when(active, move || {
-                        line("下次开始字幕时应用新语言。", 12., t.muted)
                     }))
             },
         ))
@@ -1117,36 +1196,7 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
                     .child(group("样式"))
                     .child(style(s))
             }),
-        (Page::Captions, 3) => body
-            .child(translation(s, pro))
-            .child(group("已有字幕"))
-            .child(when(
-                move || !s.prefs.with(|p| p.style.translate),
-                move || {
-                    view()
-                        .child(dropdown(s, Picker::SubtitleModel))
-                        .child(dropdown(s, Picker::Language))
-                },
-            ))
-            .child(pref(s, "双语字幕", |p| &mut p.caption_bilingual))
-            .child(
-                button("翻译字幕", true, move || s.translate_track()).disabled(move || {
-                    s.prefs.with(|p| p.check_translation(true).is_err())
-                        || s.captions.text.with(String::is_empty)
-                        || s.busy.get().is_some()
-                }),
-            )
-            .child(dynamic(move || {
-                view().child(line(
-                    if s.prefs.with(|p| p.cloud_captions()) {
-                        "按句发送当前字幕，可能产生费用。"
-                    } else {
-                        "使用本地模型翻译当前字幕，保留时间轴。"
-                    },
-                    12.,
-                    t.muted,
-                ))
-            })),
+        (Page::Captions, 3) => body.child(translation(s, pro)),
         (Page::Captions, 4) => filters(s),
         (Page::Captions, 5) => style(s),
         (Page::Captions, 6) => crate::broadcast::panel(s),
