@@ -87,6 +87,15 @@ const ITEMS: &[Hit] = &[
         "数字规范化（ITN）",
         "中文数字 阿拉伯数字 小数 百分比 sensevoice number formatting",
     ),
+    #[cfg(windows)]
+    hit(
+        Dictation,
+        0,
+        "输入方式",
+        "输出",
+        "输入方式",
+        "粘贴 剪贴板 逐字输入 paste type",
+    ),
     hit(
         Dictation,
         4,

@@ -9,6 +9,13 @@ pub mod local_rules_schema;
 use local_rules_engine::{ApplyOptions, apply_local_rules, validate_local_rule};
 use local_rules_schema::LocalRule;
 
+#[cfg(windows)]
+pub(crate) mod diagnostics {
+    pub fn event(level: &str, name: &str, _: serde_json::Value) {
+        eprintln!("[{level}] {name}");
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Binding {
     pub key: String,
@@ -72,6 +79,7 @@ pub struct Preferences {
     pub polish: bool,
     pub auto_intent: bool,
     pub mute_system_audio: bool,
+    pub paste: bool,
     pub cues: CueSettings,
     pub mic_hold: MicHold,
     pub orb: OrbAppearance,
@@ -338,6 +346,8 @@ pub struct Snippet {
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Profile {
     pub name: String,
+    #[serde(default)]
+    pub paste: Option<bool>,
     pub polish: bool,
     pub level: usize,
     pub digits: bool,

@@ -112,10 +112,10 @@ fn workspace_body(s: Studio, page: Page, mode: Layout, split: Signal<f32>) -> Vi
     let target = search::Target::new();
     #[cfg(windows)]
     if s.preview
-        && let Some(kind @ ("lab" | "tuning" | "templates" | "trial")) =
+        && let Some(kind @ ("lab" | "tuning" | "templates" | "trial" | "injection")) =
             std::env::args().nth(11).as_deref()
     {
-        let y = if matches!(kind, "lab" | "trial") {
+        let y = if matches!(kind, "lab" | "trial" | "injection") {
             2000.
         } else {
             415.
@@ -182,7 +182,7 @@ fn workspace_body(s: Studio, page: Page, mode: Layout, split: Signal<f32>) -> Vi
         } else {
             20.
         }))
-        .pb(px(24.))
+        .pb(px(if pro { 40. } else { 24. }))
         .when(directory, |v| {
             v.child(dynamic(move || {
                 heading(if page == Settings {

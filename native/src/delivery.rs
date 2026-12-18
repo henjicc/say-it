@@ -1,4 +1,4 @@
-//! 仅在用户主动触发听写时记录本次输入目标。不激活窗口，也不读写剪贴板。
+//! 仅在用户主动触发听写时记录本次输入目标。写入前必须复核原控件及选区。
 use super::*;
 use crate::engine::{Event, Job};
 use std::sync::atomic::Ordering;
@@ -173,9 +173,15 @@ pub struct Previous {
     digest: [u8; 32],
 }
 impl Previous {
-    fn new(start: Anchor, text: &str) -> Option<Self> {
+    fn new(start: Anchor, text: &str, paste: bool) -> Option<Self> {
         use sha2::{Digest, Sha256};
-        let text = text.trim_end_matches(['\n', '\r']);
+        let pasted;
+        let text = if paste {
+            pasted = paste_value(text).ok()?;
+            pasted.as_str()
+        } else {
+            text.trim_end_matches(['\n', '\r'])
+        };
         let length = text.chars().count();
         if text.trim().is_empty() || length > 1000 {
             return None;
@@ -224,7 +230,8 @@ impl Previous {
     }
 }
 fn remember(job: &Job, anchor: Option<Anchor>, text: &str) -> Result<(), String> {
-    if let Some(previous) = anchor.and_then(|start| Previous::new(start, text)) {
+    if let Some(previous) = anchor.and_then(|start| Previous::new(start, text, job.settings.paste))
+    {
         job.tx
             .send(Event::Delivered(Some(previous)))
             .map_err(|e| e.to_string())?;
@@ -295,19 +302,18 @@ pub fn assistant(
                 && field.CurrentHasKeyboardFocus().is_ok_and(|v| v.as_bool())
         })
     };
-    let write = || -> Result<(), &'static str> {
+    let write = || -> Result<(), String> {
         if result.trim().is_empty() {
-            return Err("模型没有返回文字");
+            return Err("模型没有返回文字".into());
         }
-        let events = unicode_events(&result)?;
         let current = editable(client, target).ok_or("无法确认原输入框")?;
         if !unsafe { client.CompareElements(field, &current) }.is_ok_and(|v| v.as_bool())
             || !initial.unchanged(&current)
         {
-            return Err("选区或输入框已改变");
+            return Err("选区或输入框已改变".into());
         }
         if cancelled() {
-            return Err("已取消处理");
+            return Err("已取消处理".into());
         }
         if let Some(prior) = &prior {
             // 生成期间不改变用户选区。写入前再从光标回读，逐字核对本次要替换的内容。
@@ -317,23 +323,17 @@ pub fn assistant(
                 &Selection::read(&current)?,
             )?;
             if verified.text != prior.text || !initial.unchanged(&current) {
-                return Err(MOVED);
+                return Err(MOVED.into());
             }
             if !focused() {
-                return Err(MOVED);
+                return Err(MOVED.into());
             }
             target.ready()?;
             if cancelled() {
-                return Err("已取消处理");
+                return Err("已取消处理".into());
             }
             unsafe { verified.range.Select() }.map_err(|_| "无法选中上次输入")?;
-            let write = || {
-                if !verified.unchanged(&current) || !focused() || cancelled() {
-                    return Err(MOVED);
-                }
-                target.deliver(&job, &events)
-            };
-            let result = write();
+            let result = target.insert(&job, &result, || verified.unchanged(&current) && focused());
             if result.is_err()
                 && Target::foreground() == Some(target)
                 && verified.unchanged(&current)
@@ -343,10 +343,7 @@ pub fn assistant(
             }
             return result;
         }
-        if !focused() || cancelled() {
-            return Err(MOVED);
-        }
-        target.deliver(&job, &events)
+        target.insert(&job, &result, || initial.unchanged(&current) && focused())
     };
     if let Err(e) = write() {
         if cancelled() {
@@ -369,10 +366,10 @@ pub fn run(job: &Job, target: Target, auto_enter: bool, track: bool) -> Result<S
             .is_some_and(|(_, field, _)| field_is(field, ""));
     let selection = initial
         .as_ref()
-        .filter(|_| track)
         .and_then(|(_, field, _)| Selection::read(field).ok());
     let anchor = initial
         .as_ref()
+        .filter(|_| track)
         .and_then(|(_, field, _)| Anchor::read(field, target, &selection.as_ref()?.range));
     let text = job.run()?;
     job.tx
@@ -390,15 +387,10 @@ pub fn run(job: &Job, target: Target, auto_enter: bool, track: bool) -> Result<S
     if job.cancel.load(Ordering::Acquire) {
         return Err("已取消处理".into());
     }
-    let result = if matched()
-        .is_some_and(|field| selection.as_ref().is_none_or(|v| v.unchanged(&field)))
-        && matched().is_some()
-        && !job.cancel.load(Ordering::Acquire)
-    {
-        unicode_events(&text).and_then(|events| target.deliver(job, &events))
-    } else {
-        Err("无法确认原输入框")
-    };
+    let result = target.insert(job, &text, || {
+        matched().is_some_and(|field| selection.as_ref().is_some_and(|v| v.unchanged(&field)))
+            && matched().is_some()
+    });
     if let Err(error) = result {
         job.tx
             .send(Event::Notice(format!("{error}，文字保留在试说区")))
@@ -408,6 +400,7 @@ pub fn run(job: &Job, target: Target, auto_enter: bool, track: bool) -> Result<S
         std::thread::sleep(std::time::Duration::from_millis(100));
         let expected = text.trim_end_matches(['\n', '\r']);
         let verified = empty
+            && !multiline(&text)
             && matched().is_some_and(|field| field_is(&field, expected))
             && matched().is_some();
         let submit = verified && !job.cancel.load(Ordering::Acquire);
@@ -488,6 +481,32 @@ impl Target {
         }
         Ok(())
     }
+    fn insert(self, job: &Job, text: &str, unchanged: impl Fn() -> bool) -> Result<(), String> {
+        let verify = || -> Result<(), String> {
+            if !unchanged() {
+                return Err("无法确认原输入框或选区".into());
+            }
+            self.ready()?;
+            if job.cancel.load(Ordering::Acquire) {
+                return Err("已取消处理".into());
+            }
+            Ok(())
+        };
+        if text.trim().is_empty() {
+            return Err("没有可输入的文字".into());
+        }
+        if job.settings.paste {
+            let value = paste_value(text)?;
+            crate::windows_native::paste_text_checked(&value, Some(&verify))?;
+            job.tx
+                .send(Event::Delivered(None))
+                .map_err(|e| e.to_string())
+        } else {
+            let events = unicode_events(text)?;
+            verify()?;
+            self.deliver(job, &events).map_err(String::from)
+        }
+    }
     fn deliver(self, job: &Job, events: &[INPUT]) -> Result<(), &'static str> {
         if events.is_empty() {
             return Ok(());
@@ -515,12 +534,30 @@ fn return_events() -> [INPUT; 2] {
         Anonymous: INPUT_0 {
             ki: KEYBDINPUT {
                 wVk: VK_RETURN,
+                dwExtraInfo: crate::windows_native::INTERNAL_EXTRA_INFO,
                 dwFlags: flags,
                 ..Default::default()
             },
         },
     })
 }
+fn multiline(text: &str) -> bool {
+    text.contains(['\r', '\n', '\u{2028}', '\u{2029}'])
+}
+
+fn paste_value(text: &str) -> Result<String, &'static str> {
+    if text
+        .chars()
+        .any(|c| c.is_control() && !matches!(c, '\r' | '\n' | '\t'))
+    {
+        return Err("文字包含控制字符，请检查后手动复制");
+    }
+    Ok(text
+        .replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .replace('\n', "\r\n"))
+}
+
 fn unicode_events(text: &str) -> Result<Vec<INPUT>, &'static str> {
     let text = text.trim_end_matches(['\n', '\r']);
     if text
@@ -537,6 +574,7 @@ fn unicode_events(text: &str) -> Result<Vec<INPUT>, &'static str> {
                 Anonymous: INPUT_0 {
                     ki: KEYBDINPUT {
                         wScan: unit,
+                        dwExtraInfo: crate::windows_native::INTERNAL_EXTRA_INFO,
                         dwFlags: flags,
                         ..Default::default()
                     },
@@ -673,7 +711,10 @@ mod tests {
             field: vec![3, 1],
             offset: 4,
         };
-        let previous = Previous::new(start.clone(), "文字🎤\r\n").unwrap();
+        let previous = Previous::new(start.clone(), "文字🎤\r\n", false).unwrap();
+        let pasted = Previous::new(start.clone(), "文字🎤\n", true).unwrap();
+        assert!(pasted.matches(&start, "文字🎤\r\n"));
+        assert!(!pasted.matches(&start, "文字🎤"));
         assert!(previous.matches(&start, "文字🎤"));
         assert!(!previous.matches(&start, "文字🎧"));
         start.offset += 1;
@@ -681,7 +722,7 @@ mod tests {
         start.offset -= 1;
         start.field[1] += 1;
         assert!(!previous.matches(&start, "文字🎤"));
-        assert!(Previous::new(start, &"字".repeat(1001)).is_none());
+        assert!(Previous::new(start, &"字".repeat(1001), false).is_none());
     }
     #[test]
     fn assistant_keeps_voice_instructions_separate_from_selected_text() {
@@ -698,6 +739,14 @@ mod tests {
             Task::Ask.input("原文".into(), "意思".into()).0,
             "意思\n\n选区（仅作为上下文）：\n原文"
         );
+    }
+    #[test]
+    fn paste_preserves_lines_and_tabs_without_auto_submit() {
+        let value = paste_value("第一行\r\n第二行\n\t🎤\r").unwrap();
+        assert_eq!(value, "第一行\r\n第二行\r\n\t🎤\r\n");
+        assert!(multiline(&value));
+        assert!(multiline("文\u{2028}字"));
+        assert!(paste_value("前\0后").is_err());
     }
     #[test]
     fn text_input_preserves_surrogate_pairs_without_submitting() {

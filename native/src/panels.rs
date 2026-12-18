@@ -884,6 +884,24 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
                             .child(line(label.clone(), 13., t.accent))
                         }),
                     ))
+            })
+            .when(pro && cfg!(windows), |v| {
+                v.child(group("输出").pt(px(34.)).pb(px(10.))).child(
+                    row(
+                        "输入方式",
+                        segments(
+                            &["粘贴", "逐字输入"],
+                            move || s.prefs.with(|p| usize::from(!p.paste)),
+                            move |i| s.prefs.update(|p| p.paste = i == 0),
+                        )
+                        .w(px(142.)),
+                    )
+                    .tooltip(line(
+                        "剪贴板粘贴适合长中文；个别软件不支持粘贴时改用逐字输入。",
+                        12.,
+                        t.fg,
+                    )),
+                )
             }),
         (Page::Dictation, 1) => ai(s),
         (Page::Dictation, 3) => rules(s),
@@ -2612,6 +2630,7 @@ fn profiles(s: Studio) -> View {
         s.prefs.update(|p| {
             p.profiles.push(crate::application::Profile {
                 name: value,
+                paste: cfg!(windows).then_some(p.paste),
                 polish: p.polish,
                 level: p.level,
                 digits: p.digits,
@@ -2643,7 +2662,11 @@ fn profiles(s: Studio) -> View {
                 ),
         )
         .child(line(
-            "应用方案会切换智能润色、整理程度、中文数字转写、本地规则开关及上下文。",
+            if cfg!(windows) {
+                "应用方案会切换智能润色、整理程度、中文数字转写、本地规则开关、上下文及输入方式。"
+            } else {
+                "应用方案会切换智能润色、整理程度、中文数字转写、本地规则开关及上下文。"
+            },
             12.,
             theme().muted,
         ))
@@ -2656,6 +2679,9 @@ fn profiles(s: Studio) -> View {
                     .map(move |(i, profile)| {
                         let apply = move || {
                             s.prefs.update(|p| {
+                                if let Some(paste) = profile.paste {
+                                    p.paste = paste;
+                                }
                                 p.polish = profile.polish;
                                 p.rules = profile.rules;
                                 p.level = profile.level.min(2);

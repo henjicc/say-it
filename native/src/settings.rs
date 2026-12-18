@@ -51,6 +51,7 @@ pub fn preferences(persist: bool, message: Signal<String>) -> (Signal<Preference
             #[cfg(any(windows, target_os = "macos"))]
             needs_setup: persist && loaded.is_ok(),
             digits: true,
+            paste: cfg!(windows),
             history: true,
             ..Default::default()
         });

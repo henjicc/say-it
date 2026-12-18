@@ -16,6 +16,9 @@ pub mod engine;
 #[cfg(windows)]
 #[path = "../../src-tauri/src/desktop/system_mute.rs"]
 mod system_mute;
+#[cfg(windows)]
+#[path = "../../src-tauri/src/windows_native.rs"]
+mod windows_native;
 
 #[cfg(any(windows, target_os = "macos"))]
 mod about;

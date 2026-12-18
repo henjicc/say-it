@@ -74,9 +74,7 @@ const MAX_ASSISTANT_BINDINGS: usize = 3;
 /// 不带注入标记、扫描码与真实键盘一致，只有按住时长在 1ms 内；人手按键至少持续数十毫秒。
 /// 快捷键按下后延迟这么久才生效，期间抬起的视为模拟点击：作废触发，不再补发成锁定键切换。
 const MIN_HUMAN_PRESS_MS: u32 = 15;
-/// 本应用自行注入的按键标记（关闭已开启的锁定键、长按模式短按补发、屏蔽修饰键抬起、模拟粘贴/键入）。
-/// 钩子识别到此标记后始终放行且绝不触发热键，避免自我回环，同时放开 Logi Options+ 等外设软件映射。
-pub(crate) const INTERNAL_EXTRA_INFO: usize = 0x5341_5949_544B;
+pub(crate) use crate::windows_native::INTERNAL_EXTRA_INFO;
 /// `SendInput` 切换锁定键状态异步生效，短时间内不重复关闭同一锁定键，避免再次翻开。
 const FORCE_LOCK_OFF_COOLDOWN: Duration = Duration::from_millis(150);
 

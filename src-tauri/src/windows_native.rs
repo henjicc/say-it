@@ -1,9 +1,10 @@
 use std::cell::RefCell;
+use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
 use windows::core::w;
 use windows::Win32::Foundation::{
-    GlobalFree, SetLastError, BOOL, HANDLE, HWND, LPARAM, LRESULT, WIN32_ERROR, WPARAM,
+    GetLastError, GlobalFree, SetLastError, BOOL, HANDLE, HWND, LPARAM, LRESULT, WIN32_ERROR, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{HBITMAP, HENHMETAFILE};
 use windows::Win32::System::Com::{
@@ -30,6 +31,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     RegisterClassW, HMENU, HWND_MESSAGE, MSG, PM_REMOVE, QS_ALLINPUT, WINDOW_EX_STYLE,
     WINDOW_STYLE, WM_RENDERALLFORMATS, WM_RENDERFORMAT, WNDCLASSW,
 };
+
+/// 本应用自行注入的按键标记（关闭已开启的锁定键、长按模式短按补发、屏蔽修饰键抬起、模拟粘贴/键入）。
+/// 钩子识别到此标记后始终放行且绝不触发热键，避免自我回环，同时放开 Logi Options+ 等外设软件映射。
+pub(crate) const INTERNAL_EXTRA_INFO: usize = 0x5341_5949_544B;
 
 const CLIPBOARD_OPEN_ATTEMPTS: usize = 10;
 const CLIPBOARD_OPEN_RETRY_DELAY: Duration = Duration::from_millis(5);
@@ -200,13 +205,16 @@ fn transfer_all<T>(
 }
 
 impl ClipboardSnapshot {
-    fn capture() -> Result<Self, String> {
-        let _clipboard = ClipboardGuard::open(HWND::default())?;
+    fn capture(_clipboard: &ClipboardGuard) -> Result<Self, String> {
         let mut available = Vec::new();
         let mut format = 0;
         loop {
+            unsafe { SetLastError(WIN32_ERROR(0)) };
             format = unsafe { EnumClipboardFormats(format) };
             if format == 0 {
+                if unsafe { GetLastError() }.is_err() {
+                    return Err("无法枚举 Windows 剪贴板格式".into());
+                }
                 break;
             }
             available.push(format);
@@ -218,13 +226,17 @@ impl ClipboardSnapshot {
                 .map_err(|error| format!("读取 Windows 剪贴板格式 {format} 失败：{error}"))?;
             OwnedClipboardFormat::duplicate(format, source)
         });
+        if !available.is_empty() && formats.is_empty() {
+            return Err("无法备份当前剪贴板，请使用逐字输入".into());
+        }
         Ok(Self { formats })
     }
 
-    fn restore(mut self) -> Result<(), String> {
-        let _clipboard = ClipboardGuard::open(HWND::default())?;
+    fn restore(mut self, _clipboard: &ClipboardGuard) -> Result<(), String> {
         unsafe { EmptyClipboard() }
             .map_err(|error| format!("清空临时 Windows 剪贴板失败：{error}"))?;
+        // 临时内容已清空。即便只还原了部分格式，也不能再交出听写文字覆盖它们。
+        OFFERED.set(None);
         let mut restored_any = false;
         let transfer_result = transfer_all(&mut self.formats, |format| {
             format.transfer_to_clipboard().inspect(|()| restored_any = true)
@@ -350,20 +362,11 @@ unsafe extern "system" fn paste_window_proc(
         hand_over_offered_text(hwnd);
         return LRESULT(0);
     }
-    DefWindowProcW(hwnd, message, wparam, lparam)
+    unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
 }
 
 fn render_offered_text() {
-    let utf16 = OFFERED.with_borrow_mut(|offered| {
-        offered.as_mut().map(|offered| {
-            if offered.keys_sent {
-                offered.rendered_after_keys = true;
-            } else {
-                offered.rendered_before_keys = true;
-            }
-            offered.utf16.clone()
-        })
-    });
+    let utf16 = OFFERED.with_borrow(|offered| offered.as_ref().map(|item| item.utf16.clone()));
     let Some(utf16) = utf16 else { return };
     let bytes: Vec<u8> = utf16.iter().flat_map(|unit| unit.to_ne_bytes()).collect();
     // 处理 WM_RENDERFORMAT 时剪贴板已由读取方打开，直接放入数据。
@@ -373,7 +376,17 @@ fn render_offered_text() {
             "clipboard.renderFailed",
             serde_json::json!({ "error": error }),
         );
+        return;
     }
+    OFFERED.with_borrow_mut(|offered| {
+        if let Some(offered) = offered {
+            if offered.keys_sent {
+                offered.rendered_after_keys = true;
+            } else {
+                offered.rendered_before_keys = true;
+            }
+        }
+    });
 }
 
 /// 把还没交出的文字真正放上剪贴板。粘贴线程不处理消息时，剪贴板上不能留着要等它交出数据的格式，
@@ -502,12 +515,46 @@ fn pump_messages_until(deadline: Instant, done: impl Fn() -> bool) {
     }
 }
 
-struct PasteJob {
-    text: String,
-    pasted: std::sync::mpsc::Sender<Result<(), String>>,
+type Check = Result<(), String>;
+
+enum PasteStep {
+    Verify(Sender<Check>),
+    Done(Check),
 }
 
-pub(crate) fn paste_text(text: &str) -> Result<(), String> {
+struct PasteJob {
+    text: String,
+    checked: bool,
+    reply: Sender<PasteStep>,
+}
+
+impl PasteJob {
+    // UIA 选区不能跨 COM 套间传递。由持有它的调用线程复核，等待时继续处理延迟渲染消息。
+    fn verify(&self) -> Check {
+        if !self.checked {
+            return Ok(());
+        }
+        let (tx, rx) = channel();
+        self.reply.send(PasteStep::Verify(tx)).map_err(|_| "粘贴已取消")?;
+        loop {
+            match rx.recv_timeout(Duration::from_millis(4)) {
+                Ok(result) => return result,
+                Err(RecvTimeoutError::Disconnected) => return Err("粘贴已取消".into()),
+                Err(RecvTimeoutError::Timeout) => pump_messages_until(Instant::now(), || false),
+            }
+        }
+    }
+}
+
+pub(crate) fn paste_text(text: &str) -> Check {
+    paste_text_checked(text, None)
+}
+
+/// 传入校验时，调用方持有任务和目标，直到还原剪贴板。未读时调用方自己保留结果。
+pub(crate) fn paste_text_checked(text: &str, verify: Option<&dyn Fn() -> Check>) -> Check {
+    if text.contains('\0') {
+        return Err("待粘贴文本包含空字符".into());
+    }
     static WORKER: std::sync::OnceLock<Result<std::sync::mpsc::Sender<PasteJob>, String>> =
         std::sync::OnceLock::new();
     let worker = WORKER
@@ -521,11 +568,18 @@ pub(crate) fn paste_text(text: &str) -> Result<(), String> {
         })
         .as_ref()
         .map_err(Clone::clone)?;
-    let (pasted, result) = std::sync::mpsc::channel();
+    let (reply, steps) = channel();
     worker
-        .send(PasteJob { text: text.to_string(), pasted })
+        .send(PasteJob { text: text.to_string(), checked: verify.is_some(), reply })
         .map_err(|_| "粘贴线程已退出".to_string())?;
-    result.recv().map_err(|_| "粘贴线程已退出".to_string())?
+    loop {
+        match steps.recv().map_err(|_| "粘贴线程已退出")? {
+            PasteStep::Verify(reply) => {
+                reply.send(verify.ok_or("缺少粘贴校验")?()).map_err(|_| "粘贴线程已退出")?;
+            }
+            PasteStep::Done(result) => return result,
+        }
+    }
 }
 
 fn run_paste_worker(jobs: std::sync::mpsc::Receiver<PasteJob>) {
@@ -540,79 +594,94 @@ fn run_paste_worker(jobs: std::sync::mpsc::Receiver<PasteJob>) {
             .map(|()| OleGuard)
             .map_err(|error| format!("初始化 Windows OLE 剪贴板失败：{error}"));
         let pasted = match (&ole, &window) {
-            (Ok(_), Ok(window)) => paste_once(*window, &job.text).map(|backup| (*window, backup)),
+            (Ok(_), Ok(window)) => paste_once(*window, &job).map(|backup| (*window, backup)),
             (Err(error), _) | (_, Err(error)) => Err(error.clone()),
         };
-        let (result, pending_restore) = match pasted {
-            Ok(pending) => (Ok(()), Some(pending)),
-            Err(error) => (Err(error), None),
-        };
-        let _ = job.pasted.send(result);
-        if let Some((window, backup)) = pending_restore {
-            pump_messages_until(Instant::now() + PASTE_READ_TIMEOUT, offered_text_read);
-            match offered_render_outcome() {
-                PasteRenderOutcome::ReadAfterKeys => {
-                    pump_messages_until(Instant::now() + PASTE_SETTLE, || false);
-                    if let Err(error) = restore_if_owned(backup, window) {
-                        hand_over_offered_text(window);
-                        crate::application::diagnostics::event(
-                            "warn",
-                            "clipboard.restoreFailed",
-                            serde_json::json!({ "error": error }),
-                        );
-                    }
-                }
-                PasteRenderOutcome::PreRenderedBeforeKeys => {
-                    // 按键前已被监视程序或 Chromium 预渲染，无法再通过 WM_RENDERFORMAT 判断粘贴是否读取。
+        let result = pasted.and_then(|(window, backup)| {
+            if !job.checked {
+                let _ = job.reply.send(PasteStep::Done(Ok(())));
+            }
+            finish_paste(window, backup, job.checked)
+        });
+        OFFERED.set(None);
+        if job.checked || result.is_err() {
+            let _ = job.reply.send(PasteStep::Done(result));
+        }
+    }
+}
+
+fn finish_paste(window: HWND, backup: ClipboardSnapshot, checked: bool) -> Check {
+    pump_messages_until(Instant::now() + PASTE_READ_TIMEOUT, offered_text_read);
+    let outcome = offered_render_outcome();
+    match outcome {
+        PasteRenderOutcome::ReadAfterKeys => {
+            pump_messages_until(Instant::now() + PASTE_SETTLE, || false);
+        }
+        PasteRenderOutcome::PreRenderedBeforeKeys => {
+            crate::application::diagnostics::event(
+                "info",
+                "clipboard.pasteReadTimeout",
+                serde_json::json!({ "renderedBeforeKeys": true }),
+            );
+        }
+        PasteRenderOutcome::NeverRendered if !checked => {
+            // 全程没有任何进程读取过文字，说明粘贴确定未生效：若本窗口仍是剪贴板所有者，
+            // 把文字作为普通剪贴板内容实体化留存，不再用旧剪贴板覆盖。
+            match materialize_unread_text(window) {
+                Ok(true) => {
                     crate::application::diagnostics::event(
-                        "info",
-                        "clipboard.pasteReadTimeout",
-                        serde_json::json!({ "renderedBeforeKeys": true }),
+                        "warn",
+                        "clipboard.pasteUnread",
+                        serde_json::json!({ "renderedBeforeKeys": false }),
                     );
-                    if let Err(error) = restore_if_owned(backup, window) {
-                        hand_over_offered_text(window);
-                        crate::application::diagnostics::event(
-                            "warn",
-                            "clipboard.restoreFailed",
-                            serde_json::json!({ "error": error }),
-                        );
-                    }
                 }
-                PasteRenderOutcome::NeverRendered => {
-                    // 全程没有任何进程读取过文字，说明粘贴确定未生效：若本窗口仍是剪贴板所有者，
-                    // 把文字作为普通剪贴板内容实体化留存，不再用旧剪贴板覆盖。
-                    match materialize_unread_text(window) {
-                        Ok(true) => {
-                            crate::application::diagnostics::event(
-                                "warn",
-                                "clipboard.pasteUnread",
-                                serde_json::json!({ "renderedBeforeKeys": false }),
-                            );
-                        }
-                        Ok(false) => {}
-                        Err(error) => {
-                            crate::application::diagnostics::event(
-                                "warn",
-                                "clipboard.handOverFailed",
-                                serde_json::json!({ "error": error }),
-                            );
-                        }
-                    }
+                Ok(false) => {}
+                Err(error) => {
+                    crate::application::diagnostics::event(
+                        "warn",
+                        "clipboard.handOverFailed",
+                        serde_json::json!({ "error": error }),
+                    );
                 }
             }
+            return Ok(());
         }
-        OFFERED.set(None);
+        PasteRenderOutcome::NeverRendered => {}
     }
+    if let Err(error) = restore_if_owned(backup, window) {
+        hand_over_offered_text(window);
+        crate::application::diagnostics::event(
+            "warn",
+            "clipboard.restoreFailed",
+            serde_json::json!({ "error": error }),
+        );
+        if checked {
+            return Err(error);
+        }
+    }
+    if matches!(outcome, PasteRenderOutcome::NeverRendered) {
+        return Err("目标软件未读取粘贴内容".into());
+    }
+    Ok(())
 }
 
 /// 写入文本并按下粘贴键。成功时返回还原所需的备份，由调用方等目标软件读完后还原；
 /// 写入或按键失败时当场还原并返回错误。
-fn paste_once(window: HWND, text: &str) -> Result<ClipboardSnapshot, String> {
-    let backup = ClipboardSnapshot::capture()?;
-    let pasted = offer_text(window, text).and_then(|()| {
+fn paste_once(window: HWND, job: &PasteJob) -> Result<ClipboardSnapshot, String> {
+    job.verify()?;
+    // 同一次打开中完成备份与交付，其他应用无法在两者之间写入新内容。
+    let clipboard = ClipboardGuard::open(window)?;
+    let backup = ClipboardSnapshot::capture(&clipboard)?;
+    let offered = offer_text(&clipboard, &job.text);
+    drop(clipboard);
+    let pasted = offered.and_then(|()| {
         // 等待期间照常处理消息：剪贴板监视程序这时来读，不能让它卡住。
         pump_messages_until(Instant::now() + PASTE_KEY_DELAY, || false);
         wait_interfering_modifiers_released(true)?;
+        job.verify()?;
+        if unsafe { GetClipboardOwner() }.ok() != Some(window) {
+            return Err("剪贴板已改变，取消粘贴".into());
+        }
         OFFERED.with_borrow_mut(|offered| {
             if let Some(offered) = offered {
                 offered.keys_sent = true;
@@ -672,7 +741,7 @@ fn key_input(vk: VIRTUAL_KEY, scan: u16, up: bool) -> INPUT {
                     KEYBD_EVENT_FLAGS(0)
                 },
                 time: 0,
-                dwExtraInfo: crate::hotkey::INTERNAL_EXTRA_INFO,
+                dwExtraInfo: INTERNAL_EXTRA_INFO,
             },
         },
     }
@@ -706,7 +775,7 @@ pub(crate) fn send_paste_shortcut() -> Result<(), String> {
 }
 
 /// 剪贴板上只登记文字格式，数据等读取时再交出；临时标记直接写入。
-fn offer_text(window: HWND, text: &str) -> Result<(), String> {
+fn offer_text(_clipboard: &ClipboardGuard, text: &str) -> Result<(), String> {
     let utf16 = text.encode_utf16().chain(std::iter::once(0)).collect();
     OFFERED.set(Some(OfferedText {
         utf16,
@@ -714,7 +783,6 @@ fn offer_text(window: HWND, text: &str) -> Result<(), String> {
         rendered_before_keys: false,
         rendered_after_keys: false,
     }));
-    let _clipboard = ClipboardGuard::open(window)?;
     unsafe {
         EmptyClipboard().map_err(|error| format!("清空 Windows 剪贴板失败：{error}"))?;
         // 延迟渲染成功时返回空句柄，windows 库会把它当作失败，所以按错误码判断。
@@ -734,7 +802,11 @@ fn restore_if_owned(backup: ClipboardSnapshot, window: HWND) -> Result<(), Strin
     if unsafe { GetClipboardOwner() }.ok() != Some(window) {
         return Ok(());
     }
-    backup.restore()
+    let clipboard = ClipboardGuard::open(window)?;
+    if unsafe { GetClipboardOwner() }.ok() != Some(window) {
+        return Ok(());
+    }
+    backup.restore(&clipboard)
 }
 
 #[cfg(test)]
@@ -771,6 +843,16 @@ mod tests {
         });
         assert_eq!(restored, vec![1, 2]);
         assert!(result.is_err(), "失败仍然要报出来");
+    }
+
+    #[test]
+    fn paste_verification_refusal_reaches_worker_without_dispatching_keys() {
+        let (reply, steps) = channel();
+        let job = PasteJob { text: "测试".into(), checked: true, reply };
+        let task = std::thread::spawn(move || job.verify());
+        let PasteStep::Verify(response) = steps.recv().unwrap() else { panic!() };
+        response.send(Err("选区已改变".into())).unwrap();
+        assert_eq!(task.join().unwrap(), Err("选区已改变".into()));
     }
 
     #[test]
