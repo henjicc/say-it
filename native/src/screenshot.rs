@@ -54,6 +54,7 @@ pub fn popup(s: Studio, kind: picker::Picker) -> bool {
     use picker::Picker::*;
     let key = match kind {
         Microphone | CaptionSource => "microphone",
+        PolishTiming => "timing",
         CueHold => "hold",
         MicHold => "keepalive",
         Motion => "motion",

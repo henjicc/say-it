@@ -688,7 +688,7 @@ impl Job {
         if let Some(original) = original {
             original.clone_from(&raw);
         }
-        let result = if self.settings.polish {
+        let result = if self.settings.should_polish(&raw) {
             self.transform(Task::Polish, &raw)
         } else {
             self.send(Event::Processing(Stage::Process))?;

@@ -733,6 +733,98 @@ pub fn segmented(
         )
 }
 
+pub fn number_input(
+    label: &'static str,
+    range: (u32, u32, u32),
+    read: impl Fn() -> u32 + Copy + 'static,
+    write: impl Fn(u32) + Copy + 'static,
+) -> View {
+    let (min, max, step) = range;
+    let t = theme();
+    let draft = signal(None::<String>);
+    let apply = move |delta: i64| {
+        let n = draft
+            .get_untracked()
+            .and_then(|text| text.trim().parse::<i64>().ok())
+            .unwrap_or_else(|| i64::from(read()));
+        let value = n.saturating_add(delta).clamp(min.into(), max.into()) as u32;
+        if value != read() {
+            write(value);
+        }
+        draft.set(None);
+    };
+    let focused = signal(false);
+    effect(move || {
+        if focused.get() {
+            for (key, delta) in [
+                ("up", i64::from(step)),
+                ("down", -i64::from(step)),
+                ("escape", 0),
+            ] {
+                on_key_with(
+                    key,
+                    KeyOptions {
+                        when: nsh_core::keymap::When::Always,
+                        for_focus: true,
+                        repeat: delta != 0,
+                        ..Default::default()
+                    },
+                    move |_| {
+                        if delta == 0 {
+                            draft.set(None)
+                        } else {
+                            apply(delta)
+                        }
+                    },
+                );
+            }
+        }
+    });
+    view()
+        .relative()
+        .w(px(128.))
+        .h(px(32.))
+        .justify_center()
+        .child(
+            editor(
+                label,
+                "",
+                32.,
+                move || draft.get().unwrap_or_else(|| read().to_string()),
+                move |v| draft.set(Some(v.to_string())),
+            )
+            .w_full()
+            .pr(px(28.))
+            .text_size(px(13.))
+            .on_submit(move |_: &str| apply(0))
+            .on_focus(move || focused.set(true))
+            .on_blur(move || {
+                focused.set(false);
+                if draft.get_untracked().is_some() {
+                    apply(0)
+                }
+            }),
+        )
+        .child(
+            view().absolute().right(px(1.)).gap(px(1.)).children(
+                [
+                    ("增加", i64::from(step), "M6 15l6-6 6 6"),
+                    ("减少", -i64::from(step), "M6 9l6 6 6-6"),
+                ]
+                .map(|(verb, delta, art)| {
+                    action(&format!("{verb}{label}"), move || apply(delta))
+                        .h(px(12.))
+                        .w(px(24.))
+                        .px(px(0.))
+                        .rounded(px(3.))
+                        .focusable(false)
+                        .hover(move |v| v.bg(rgb(t.soft)))
+                        .child(glyph(art, t.muted, 12.))
+                }),
+            ),
+        )
+}
+
 pub fn editor(
     label: &str,
     placeholder: impl IntoReactive<String>,

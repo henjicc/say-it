@@ -265,6 +265,35 @@ fn ai(s: Studio, pro: bool) -> View {
     if pro {
         return view()
             .child(dropdown(s, Picker::Polish))
+            .child(dropdown(s, Picker::PolishTiming))
+            .child(when(
+                move || s.prefs.with(|p| p.polish_min_chars > 0),
+                move || {
+                    let minimum = move || s.prefs.with(|p| p.polish_min_chars);
+                    let control = number_input(
+                        "最少文本长度",
+                        (1, Preferences::MAX_POLISH_MIN, 10),
+                        minimum,
+                        move |n| s.prefs.update(|p| p.polish_min_chars = n),
+                    );
+                    slide(
+                        row("最少文本长度", control).tooltip(
+                            text(move || {
+                                format!(
+                                    "少于 {} 个字符时跳过智能处理，仍会执行本地处理。",
+                                    minimum()
+                                )
+                            })
+                            .font_family(FONT)
+                            .text_size(px(12.))
+                            .text_color(rgb(theme().fg)),
+                        ),
+                        -4.,
+                        true,
+                        180.,
+                    )
+                },
+            ))
             .child(row(
                 "热词与全局上下文",
                 button("前往词库", false, move || s.go(Page::Lexicon)),
@@ -2147,6 +2176,15 @@ pub(crate) fn slider(
                 if editing.get() {
                     let input = element_ref();
                     let select = input.clone();
+                    on_key_with(
+                        "escape",
+                        KeyOptions {
+                            when: nsh_core::keymap::When::Always,
+                            for_focus: true,
+                            ..Default::default()
+                        },
+                        move |_| editing.set(false),
+                    );
                     return editor(
                         name,
                         "",
@@ -2157,11 +2195,6 @@ pub(crate) fn slider(
                     .element_ref(&input)
                     .auto_focus(true)
                     .on_focus(move || select.select_all())
-                    .on_key_press(move |key: &str| {
-                        if key == "Escape" {
-                            editing.set(false)
-                        }
-                    })
                     .on_blur(commit)
                     .on_submit(move |_: &str| commit())
                     .w(px(56.))
@@ -2728,6 +2761,7 @@ fn profiles(s: Studio) -> View {
                 name: value,
                 paste: cfg!(windows).then_some(p.paste),
                 polish: p.polish,
+                polish_min_chars: Some(p.polish_min_chars),
                 level: p.level,
                 digits: p.digits,
                 rules: p.rules,
@@ -2759,9 +2793,9 @@ fn profiles(s: Studio) -> View {
         )
         .child(line(
             if cfg!(windows) {
-                "应用方案会切换智能润色、整理程度、中文数字转写、本地规则开关、上下文及输入方式。"
+                "应用方案会切换智能润色、处理时机、整理程度、中文数字转写、本地规则开关、上下文及输入方式。"
             } else {
-                "应用方案会切换智能润色、整理程度、中文数字转写、本地规则开关及上下文。"
+                "应用方案会切换智能润色、处理时机、整理程度、中文数字转写、本地规则开关及上下文。"
             },
             12.,
             theme().muted,
@@ -2778,7 +2812,13 @@ fn profiles(s: Studio) -> View {
                                 if let Some(paste) = profile.paste {
                                     p.paste = paste;
                                 }
-                                if profile.polish && !p.polish && p.dictation_route().is_some() {
+                                let previous = p.polish_min_chars;
+                                if let Some(n) = profile.polish_min_chars {
+                                    p.polish_min_chars = n.min(Preferences::MAX_POLISH_MIN);
+                                }
+                                let expanded = !p.polish || p.polish_min_chars < previous;
+                                if profile.polish && expanded && p.dictation_route().is_some() {
+                                    p.polish = false;
                                     s.message.set(
                                         "已应用方案。如需发送听写文字，请手动开启智能润色。".into(),
                                     );

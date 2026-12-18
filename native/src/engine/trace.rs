@@ -106,8 +106,9 @@ impl Job {
         let time = chrono::Local::now().timestamp_millis();
         let id = format!("{}-{}", time, uuid::Uuid::new_v4());
         let mut errors = Vec::new();
+        let polished = self.settings.should_polish(&raw);
         if trace.samples
-            && !(self.settings.polish && self.settings.dictation_service().is_some())
+            && !(polished && self.settings.dictation_service().is_some())
             && matches!(self.settings.online_asr(Recognition::Dictation), Ok(None))
             && !raw.is_empty()
             && let Ok(text) = &result
@@ -116,7 +117,7 @@ impl Job {
             let sample = json!({
                 "time":time,"traceId":id,"rawText":raw,"outputText":text,
                 "asrModel":self.settings.speech_model(Recognition::Dictation),
-                "smartApplied":self.settings.polish
+                "smartApplied":polished
             });
             let write = std::fs::create_dir_all(&path)
                 .map_err(|e| e.to_string())

@@ -31,6 +31,14 @@ const fn hit(
 
 const ITEMS: &[Hit] = &[
     hit(
+        Dictation,
+        1,
+        "处理时机",
+        "智能处理",
+        "处理时机",
+        "润色模型 智能润色 每次语音输入 达到指定长度 最少文本长度 门槛 polish timing",
+    ),
+    hit(
         Models,
         0,
         "用途",

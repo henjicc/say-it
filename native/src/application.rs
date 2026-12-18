@@ -77,6 +77,7 @@ pub struct Preferences {
     pub context: String,
     pub level: usize,
     pub polish: bool,
+    pub polish_min_chars: u32,
     pub auto_intent: bool,
     pub mute_system_audio: bool,
     pub paste: bool,
@@ -357,6 +358,8 @@ pub struct Profile {
     pub name: String,
     #[serde(default)]
     pub paste: Option<bool>,
+    #[serde(default)]
+    pub polish_min_chars: Option<u32>,
     pub polish: bool,
     pub level: usize,
     pub digits: bool,
@@ -510,6 +513,13 @@ impl Preferences {
                 ..Default::default()
             })
             .collect()
+    }
+    pub const DEFAULT_POLISH_MIN: u32 = 140;
+    pub const MAX_POLISH_MIN: u32 = 10_000;
+
+    pub fn should_polish(&self, raw: &str) -> bool {
+        let text = raw.trim();
+        self.polish && !text.is_empty() && text.chars().count() >= self.polish_min_chars as usize
     }
     pub fn snippet(&self, raw: &str) -> Option<String> {
         if !self.snippets_enabled {
@@ -1542,6 +1552,17 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn polish_threshold_counts_characters_and_preserves_existing_dictation() {
+        let mut p: Preferences = serde_json::from_str(r#"{"polish":true}"#).unwrap();
+        assert!(p.should_polish("短"));
+        p.polish_min_chars = 3;
+        assert!(!p.should_polish(" 文字 "));
+        assert!(p.should_polish(" 文 A "));
+        p.polish = false;
+        assert!(!p.should_polish("文 A"));
+    }
+
     #[test]
     fn snippets_require_the_full_utterance_and_an_enabled_switch() {
         let mut p = Preferences::default();

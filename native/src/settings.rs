@@ -50,6 +50,8 @@ pub fn preferences(persist: bool, message: Signal<String>) -> (Signal<Preference
         .unwrap_or(Preferences {
             #[cfg(any(windows, target_os = "macos"))]
             needs_setup: persist && loaded.is_ok(),
+            // 已保存偏好缺少此字段时沿用每次处理，首次设置采用桌面端的长度门槛。
+            polish_min_chars: Preferences::DEFAULT_POLISH_MIN,
             digits: true,
             paste: cfg!(windows),
             history: true,
@@ -66,6 +68,7 @@ pub fn preferences(persist: bool, message: Signal<String>) -> (Signal<Preference
     prefs.theme = prefs.theme.min(2);
     prefs.language = prefs.language.min(crate::application::LANGUAGES.len() - 1);
     prefs.level = prefs.level.min(2);
+    prefs.polish_min_chars = prefs.polish_min_chars.min(Preferences::MAX_POLISH_MIN);
     prefs.orb.size = prefs.orb.size.clamp(25, 80);
     prefs.orb.opacity = prefs.orb.opacity.clamp(40, 100);
     if let Some(old) = prefs.legacy_size.take() {

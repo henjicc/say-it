@@ -62,6 +62,7 @@ fn matches(entries: &[String], query: &str) -> Vec<usize> {
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Picker {
+    PolishTiming,
     Microphone,
     CueHold,
     MicHold,
@@ -160,9 +161,11 @@ fn local_options(s: Studio, task: engine::Task) -> Vec<String> {
         .collect()
 }
 impl Picker {
+    const TIMING: [&'static str; 2] = ["每次语音输入", "达到指定长度"];
     fn title(self) -> &'static str {
         match self {
             Self::Microphone => "麦克风",
+            Self::PolishTiming => "处理时机",
             Self::CueHold => "保持时长",
             Self::MicHold => "麦克风保活",
             Self::CaptionSource => "声音来源",
@@ -213,6 +216,9 @@ impl Picker {
             Self::CueHold => s
                 .prefs
                 .with(|p| crate::cues::hold_label(p.cues.minutes).into()),
+            Self::PolishTiming => s
+                .prefs
+                .with(|p| Self::TIMING[usize::from(p.polish_min_chars > 0)].into()),
             Self::MicHold => s.prefs.with(|p| p.mic_hold.label().into()),
             Self::Microphone => s.prefs.with(|p| p.mic.clone()),
             Self::CaptionSource => s
@@ -329,6 +335,7 @@ impl Picker {
             Self::CueHold => Ok(crate::cues::HOLD
                 .map(|(_, label)| label.to_owned())
                 .to_vec()),
+            Self::PolishTiming => Ok(Self::TIMING.map(str::to_owned).to_vec()),
             Self::MicHold => Ok(application::MicHold::ALL
                 .map(|v| v.label().to_owned())
                 .to_vec()),
@@ -455,6 +462,16 @@ impl Picker {
             Self::MicHold => s
                 .prefs
                 .update(|p| p.mic_hold = application::MicHold::ALL[index]),
+            Self::PolishTiming => {
+                reveal();
+                s.prefs.update(|p| {
+                    if index == 0 {
+                        p.polish_min_chars = 0
+                    } else if p.polish_min_chars == 0 {
+                        p.polish_min_chars = application::Preferences::DEFAULT_POLISH_MIN;
+                    }
+                });
+            }
             Self::Motion => s.prefs.update(|p| p.style.motion_curve = index),
             Self::Fade => s.prefs.update(|p| p.style.fade_curve = index),
             Self::HistoryType => s.history_kind.set(index),
@@ -1159,7 +1176,7 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                 s.prefs.with(|p| {
                     if let Some(provider) = p.dictation_service() {
                         let action = if p.polish {
-                            "每次听写会将识别文字发送到"
+                            "润色时会将听写文字发送到"
                         } else {
                             "开启智能润色后，听写文字会发送到"
                         };
