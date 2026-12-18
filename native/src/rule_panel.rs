@@ -699,7 +699,8 @@ pub fn optimize(s:Studio, doc:crate::state::Document)->View{
     let main=move||{
         if disabled() { return }
         if s.prefs.with_untracked(|p|!p.substitutions.trim().is_empty() || p.rule_table.iter().any(|r|r.enabled)){
-            close();s.adjust_captions(rules::Adjustment::Enabled)
+            close();
+            s.adjust_captions(rules::Adjustment::Enabled);
         }else{shown.set(true)}
     };
     let arrow=action("选择本地优化预设",move||shown.update(|v|*v=!*v)).w(px(24.)).px(px(0.)).h(px(28.)).disabled(disabled)

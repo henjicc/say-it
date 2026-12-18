@@ -670,12 +670,8 @@ impl Job {
             };
         let mut samples = 0u64;
         let mut lines = Vec::new();
-        let live_captions = self.page == Page::Captions && matches!(self.source, Source::Live);
-        let filter = if live_captions {
-            crate::application::local_rules_schema::SubtitleFilterConfig::default()
-        } else {
-            self.settings.subtitle_filter.clone()
-        };
+        // 实时字幕词语过滤仅作用于直播/预览展示边界（state.rs/interpret.rs），文件生成字幕仅应用 media_rules。
+        let filter = crate::application::local_rules_schema::SubtitleFilterConfig::default();
         let format = (self.page == Page::Captions
             && matches!(self.source, Source::File(..))
             && !self.settings.disable_caption_format)
@@ -727,11 +723,7 @@ impl Job {
                 }
             }
             if let Some(s) = out.partial {
-                self.send(Event::Partial(if self.page == Page::Captions {
-                    crate::application::caption_text(&s, &filter, true, true)?
-                } else {
-                    s
-                }))?;
+                self.send(Event::Partial(s))?;
             }
             Ok(())
         };

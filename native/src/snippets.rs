@@ -387,7 +387,7 @@ pub fn current_local_datetime() -> LocalDateTimeParts {
     }
 }
 
-#[cfg(all(unix, not(target_os = "macos")))]
+#[cfg(all(unix, not(target_os = "macos"), target_pointer_width = "64"))]
 pub fn current_local_datetime() -> LocalDateTimeParts {
     use std::ffi::{c_char, c_int, c_long};
     #[repr(C)]
@@ -405,11 +405,11 @@ pub fn current_local_datetime() -> LocalDateTimeParts {
         tm_zone: *const c_char,
     }
     unsafe extern "C" {
-        fn localtime_r(timep: *const i64, result: *mut Tm) -> *mut Tm;
+        fn localtime_r(timep: *const c_long, result: *mut Tm) -> *mut Tm;
     }
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
+        .map(|d| d.as_secs() as c_long)
         .unwrap_or(0);
     let mut out = std::mem::MaybeUninit::<Tm>::zeroed();
     let ptr = unsafe { localtime_r(&secs, out.as_mut_ptr()) };
@@ -434,7 +434,12 @@ pub fn current_local_datetime() -> LocalDateTimeParts {
     }
 }
 
-#[cfg(not(any(windows, unix)))]
+// 32 位 Unix / 非 Unix 目标为避免 c_long/time_t ABI 差异，安全回退为纯 Rust UTC 计算。
+#[cfg(not(any(
+    windows,
+    target_os = "macos",
+    all(unix, target_pointer_width = "64")
+)))]
 pub fn current_local_datetime() -> LocalDateTimeParts {
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

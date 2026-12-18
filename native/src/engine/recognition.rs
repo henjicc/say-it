@@ -352,7 +352,11 @@ impl Sentence {
                 } else {
                     Vec::new()
                 },
-                context: p.render_context_preview(),
+                context: if manifest.supports_context() {
+                    p.render_context_preview()
+                } else {
+                    String::new()
+                },
                 recent: String::new(),
                 draft: String::new(),
                 cancel,

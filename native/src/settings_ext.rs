@@ -1216,17 +1216,22 @@ pub fn data_root_section(s: Studio) -> View {
     let is_error = signal(false);
 
     let run_migrate = move |target: PathBuf| {
-        if s.preview || migrating.get_untracked() {
+        if s.preview {
             return;
         }
-        let st = status.get_untracked();
+        let Some(false) = migrating.try_get() else {
+            return;
+        };
+        let Some(st) = status.try_get() else {
+            return;
+        };
         if st.restart_required {
             return;
         }
-        migrating.set(true);
-        progress.set((0, 0));
-        message.set(String::new());
-        is_error.set(false);
+        migrating.try_set(true);
+        progress.try_set((0, 0));
+        message.try_set(String::new());
+        is_error.try_set(false);
         let default_root = st.default_root.clone();
         let active_root = st.active_root.clone();
         spawn(async move {
@@ -1239,23 +1244,23 @@ pub fn data_root_section(s: Studio) -> View {
             tokio::pin!(work);
             let res = loop {
                 tokio::select! {
-                    Some(p) = rx.recv() => progress.set(p),
+                    Some(p) = rx.recv() => { progress.try_set(p); }
                     done = &mut work => break done.map_err(|e| e.to_string()).and_then(|r| r),
                 }
             };
             while let Ok(p) = rx.try_recv() {
-                progress.set(p);
+                progress.try_set(p);
             }
-            migrating.set(false);
+            migrating.try_set(false);
             match res {
                 Ok(next) => {
-                    status.set(next);
-                    is_error.set(false);
-                    message.set("测试版数据目录迁移完成，重启测试版后生效。".into());
+                    status.try_set(next);
+                    is_error.try_set(false);
+                    message.try_set("测试版数据目录迁移完成，重启测试版后生效。".into());
                 }
                 Err(err) => {
-                    is_error.set(true);
-                    message.set(format!("迁移失败：{err}"));
+                    is_error.try_set(true);
+                    message.try_set(format!("迁移失败：{err}"));
                 }
             }
         });

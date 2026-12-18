@@ -272,7 +272,6 @@ pub struct Assistant {
     pub screen_vision_notice_dismissed: bool,
     #[cfg(windows)]
     pub auto_speak: Option<String>,
-    #[serde(default)]
     pub reasoning: crate::services::Thinking,
     pub acp_permission_mode: AcpPermissionMode,
     pub acp_workspace_dir: String,

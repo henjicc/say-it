@@ -152,6 +152,10 @@ impl Manager {
         }
     }
 
+    pub fn clear_pending(self) {
+        self.pending.replace(None);
+    }
+
     pub fn watch(self, s: Studio) {
         if s.preview {
             return;

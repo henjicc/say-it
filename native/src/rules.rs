@@ -54,12 +54,15 @@ pub fn upgrade(p:&mut Preferences) {
     }
 }
 
+#[cfg(any(windows, target_os = "macos"))]
 pub fn custom(r:&LocalRule)->bool{
     r.is_find_mode() && r.enabled && !r.find.trim().is_empty()
 }
+#[cfg(any(windows, target_os = "macos"))]
 pub fn run(text:&str,rules:&[LocalRule])->Result<String,String>{
     apply_local_rules(text,rules,&ApplyOptions::dictation())
 }
+#[cfg(any(windows, target_os = "macos"))]
 #[derive(Clone,Copy)]
 pub enum Adjustment {
     Enabled,
@@ -67,6 +70,7 @@ pub enum Adjustment {
     Typography
 }
 
+#[cfg(any(windows, target_os = "macos"))]
 fn preset_rules(p:&Preferences, preset:&Preset)->Result<Vec<LocalRule>,String>{
     if preset.id=="custom-find"{
         if !p.substitutions.trim().is_empty() {
@@ -81,6 +85,7 @@ fn preset_rules(p:&Preferences, preset:&Preset)->Result<Vec<LocalRule>,String>{
     }).collect())
 }
 
+#[cfg(any(windows, target_os = "macos"))]
 pub fn adjust(track:&mut Vec<Cue>,p:&Preferences,action:Adjustment)->Result<String,String>{
     if track.is_empty(){return Err("当前没有可优化的字幕".into())}
     let fmt=matches!(action,Adjustment::Typography).then(||p.typography());
@@ -128,10 +133,12 @@ pub fn adjust(track:&mut Vec<Cue>,p:&Preferences,action:Adjustment)->Result<Stri
     Ok(format!("{label}完成：调整 {changed} 条{detail}（{key} 可撤销）"))
 }
 
+#[cfg(any(windows, target_os = "macos"))]
 pub fn terms(value:&str)->Vec<String>{
     let mut seen=std::collections::HashSet::new();
     value.split([',','，','、','|']).map(str::trim).filter(|s|!s.is_empty()&&seen.insert(s.to_lowercase())).map(str::to_owned).collect()
 }
+#[cfg(any(windows, target_os = "macos"))]
 pub fn new_rule(find:bool)->LocalRule {
     LocalRule {
         id:uuid::Uuid::new_v4().to_string(),
@@ -273,6 +280,7 @@ pub fn serialize(table:&[LocalRule],find:bool)->String{
     }).collect::<Vec<_>>().join("\n")
 }
 
+#[cfg(any(windows, target_os = "macos"))]
 pub fn parse(text:&str,find:bool)->Result<Vec<LocalRule>,String>{
     parse_with(text,find,false)
 }
@@ -286,9 +294,11 @@ pub fn parse_with(text:&str,find:bool,allow_bare:bool)->Result<Vec<LocalRule>,St
     Ok(rules)
 }
 
+#[cfg(any(windows, target_os = "macos"))]
 pub fn count_bulk_entries(text:&str,find:bool)->usize{
     count_bulk_entries_with(text,find,false)
 }
+#[cfg(any(windows, target_os = "macos"))]
 pub fn count_bulk_entries_with(text:&str,find:bool,allow_bare:bool)->usize{
     text.lines().enumerate().filter(|&(i,line)|matches!(parse_line(line,i+1,find,allow_bare),Ok(Some(_)))).count()
 }
@@ -363,6 +373,7 @@ pub fn edited_with(text:&str,find:bool,allow_bare:bool,current:&[LocalRule])->Re
 }
 
 /// 将字幕过滤规则序列化为纯文本（查找替换 + 正则表达式），便于 TXT 导出与再导入。
+#[cfg(any(windows, target_os = "macos"))]
 pub fn serialize_filter_text(rules:&[LocalRule])->String{
     let find_text=serialize(rules,true);
     let regex_text=serialize(rules,false);
@@ -374,6 +385,7 @@ pub fn serialize_filter_text(rules:&[LocalRule])->String{
     }
 }
 
+#[cfg(any(windows, target_os = "macos"))]
 fn normalize_json_rule(raw:&serde_json::Value)->Option<LocalRule>{
     let obj=raw.as_object()?;
     let str_field=|k:&str|->String{ obj.get(k).and_then(|v|v.as_str()).unwrap_or_default().to_owned() };
@@ -412,6 +424,7 @@ fn normalize_json_rule(raw:&serde_json::Value)->Option<LocalRule>{
 }
 
 /// 导入字幕过滤 TXT 或 JSON 文件，兼容规则数组、完整 `SubtitleFilterConfig` 对象、裸词行、查找替换、正则与停用（`# `）规则。
+#[cfg(any(windows, target_os = "macos"))]
 pub fn parse_imported_filter(content:&str, file_name:&str)->Result<Vec<LocalRule>,String>{
     let trimmed=content.trim();
     if trimmed.is_empty() { return Ok(Vec::new()) }
@@ -455,6 +468,7 @@ pub fn parse_imported_filter(content:&str, file_name:&str)->Result<Vec<LocalRule
 }
 
 /// 将导入的字幕过滤规则合并到现有规则列表（按模糊键 / 正则模式去重），保护已有规则不被截断，返回 `(合并后列表, 实际导入条数, 达上限略过条数)`。
+#[cfg(any(windows, target_os = "macos"))]
 pub fn merge_imported_filter_rules(existing:&[LocalRule], imported:Vec<LocalRule>)->(Vec<LocalRule>, usize, usize){
     let mut next=existing.to_vec();
     let mut new_regex:Vec<LocalRule>=Vec::new();
@@ -512,7 +526,7 @@ pub fn merge_imported_filter_rules(existing:&[LocalRule], imported:Vec<LocalRule
     (cleaned, applied, skipped)
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(windows, target_os = "macos")))]
 mod tests {
     use super::*;
     #[test]

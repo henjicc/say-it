@@ -115,7 +115,6 @@ mod widgets;
 
 #[cfg(any(windows, target_os = "macos"))]
 mod script;
-#[cfg(any(windows, target_os="macos"))]
 mod rules;
 #[cfg(any(windows, target_os="macos"))]
 mod rule_panel;
@@ -129,7 +128,10 @@ mod timeline;
 mod transcript;
 #[cfg(any(windows, target_os = "macos"))]
 mod workspace;
-use application::{Layout, Page};
+#[cfg(any(windows, target_os = "macos"))]
+use application::Layout;
+use application::Page;
+#[cfg(any(windows, target_os = "macos"))]
 use nsh_core::{
     desktop::{QuitMode, WindowAttributes, WindowKind, WindowLevel},
     element::desktop as desk,

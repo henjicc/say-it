@@ -87,8 +87,7 @@ pub struct Preferences {
     pub keep_caption_punctuation: bool,
     pub rules: bool,
     pub substitutions: String,
-    #[cfg(any(windows,target_os="macos"))]
-    pub rule_table:Vec<LocalRule>,
+    pub rule_table: Vec<LocalRule>,
     #[serde(default, skip_serializing)]
     pub vocabulary: String,
     #[serde(default)]
@@ -1480,9 +1479,8 @@ impl Preferences {
         self.apply_rules(&text)
     }
     pub fn apply_rules(&self, text: &str) -> Result<String, String> {
-        #[cfg(any(windows,target_os="macos"))]
-        if self.substitutions.trim().is_empty(){
-            return apply_local_rules(text, &self.rule_table, &ApplyOptions::dictation())
+        if self.substitutions.trim().is_empty() {
+            return apply_local_rules(text, &self.rule_table, &ApplyOptions::dictation());
         }
         apply_local_rules(text, &self.text_rules()?, &ApplyOptions::dictation())
     }

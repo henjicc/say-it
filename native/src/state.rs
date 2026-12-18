@@ -70,6 +70,7 @@ pub struct Document {
     pub text: Signal<String>,
     pub original: Signal<String>,
     pub(crate) track: Signal<Vec<Cue>>,
+    pub(crate) revision: Signal<u64>,
     pub recording: Signal<Recording>,
     previous: Signal<Option<Draft>>,
     changes: Stored<Revisions>,
@@ -107,6 +108,7 @@ impl Document {
             text: signal(String::new()),
             original: signal(String::new()),
             track: signal(Vec::new()),
+            revision: signal(0),
             recording: signal(Recording::default()),
             previous: signal(None),
             changes: stored(Revisions::default()),
@@ -238,6 +240,7 @@ impl Document {
         };
         self.track
             .update(|v| inverse.cues = v.splice(range.clone(), cues).collect());
+        self.revision.update(|n| *n = n.wrapping_add(1));
         self.recording.update(|r| {
             if !r.words.is_empty() || !words.is_empty() {
                 inverse.words = r.words.splice(range, words).collect()
@@ -304,6 +307,7 @@ impl Document {
         self.edit.set(None);
         self.recording.set(Recording::default());
         self.track.set(Vec::new());
+        self.revision.update(|n| *n = n.wrapping_add(1));
         self.original.set(text.clone());
         self.text.set(text);
     }
@@ -328,6 +332,7 @@ impl Document {
                 self.original.set(text.clone());
                 self.text.set(text);
                 self.track.set(next);
+                self.revision.update(|n| *n = n.wrapping_add(1));
                 self.recording.update(|r| {
                     r.alignment = Some((index, old, r.offset_ms));
                     r.offset_ms = offset;
@@ -347,6 +352,7 @@ impl Document {
             self.text.set(draft.text);
             self.original.set(draft.original);
             self.track.set(draft.track);
+            self.revision.update(|n| *n = n.wrapping_add(1));
             self.recording.set(draft.recording);
         }
     }
@@ -831,17 +837,28 @@ impl Studio {
         s
     }
 
+    pub fn clear_modal_state(self) {
+        self.pending_vision_switch.set(None);
+        self.renaming_speaker.set(None);
+        self.pending_remove_provider.set(None);
+        self.llm_picker_provider.set(None);
+        self.pending_delete_profile.set(None);
+        self.editing_profile.set(None);
+        self.plugins.clear_pending();
+    }
+
     pub fn go(self, page: Page) {
         self.try_go(page);
     }
     pub fn try_go(self, page: Page) -> bool {
-        if self.prefs.with_untracked(|p| p.needs_setup) {
+        if self.resetting.get_untracked() || self.prefs.with_untracked(|p| p.needs_setup) {
             return false;
         }
         if self.page.get_untracked() == Page::Captions && !self.finish_caption() {
             return false;
         }
         self.modal.set(None);
+        self.clear_modal_state();
         self.more.set(false);
         if self.page.get_untracked() != page {
             let pro = self.layout.get_untracked() == Layout::Pro;
@@ -1793,6 +1810,7 @@ impl Studio {
                         r.peaks = self.waveform.replace(Vec::new());
                     });
                     doc.track.set(cues);
+                    doc.revision.update(|n| *n = n.wrapping_add(1));
                     if let Some(script) = align {
                         self.run_alignment(script, Alignment::File);
                     }

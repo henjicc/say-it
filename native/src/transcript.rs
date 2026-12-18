@@ -928,7 +928,8 @@ pub fn dialogue(s: Studio, inline: bool) -> View {
                 &["对话原文", "AI 纪要"],
                 move || summary.get() as usize,
                 move |i| {
-                    if editing.get_untracked()
+                    if i == 1
+                        && editing.get_untracked()
                         && let Err(e) =
                             application::edited_track(&doc.track(), &doc.text.get_untracked())
                     {
@@ -936,7 +937,9 @@ pub fn dialogue(s: Studio, inline: bool) -> View {
                         return;
                     }
                     summary.set(i == 1);
-                    editing.set(false)
+                    if i == 1 {
+                        editing.set(false);
+                    }
                 },
             )
             .w(px(168.)),
@@ -984,7 +987,20 @@ pub fn dialogue(s: Studio, inline: bool) -> View {
                 ))
                 .child(when(
                     move || doc.has_previous() && s.busy.get().is_none(),
-                    move || tool("切换至上一份草稿", SWAP, move || doc.swap()),
+                    move || {
+                        tool("切换至上一份草稿", SWAP, move || {
+                            doc.swap();
+                            let need_edit = application::edited_track(
+                                &doc.track(),
+                                &doc.text.get_untracked(),
+                            )
+                            .is_err();
+                            editing.set(need_edit);
+                            if need_edit || doc.recording.with_untracked(|r| r.summary.is_empty()) {
+                                summary.set(false);
+                            }
+                        })
+                    },
                 ))
                 .child(copy_button(
                     move || {

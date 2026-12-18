@@ -56,6 +56,7 @@ fn decode(value: &str) -> serde_json::Result<Preferences> {
         prefs.normalize_settings_ext();
         prefs.upgrade_profiles();
         prefs.snippets = crate::snippets::normalize_snippets(std::mem::take(&mut prefs.snippets));
+        crate::rules::upgrade(&mut prefs);
         Ok(prefs)
     }
 }
@@ -402,6 +403,15 @@ fn dictation_profiles_migrate_legacy_snapshots_and_resolve_priority_safely() {
     assert!(local_formal.allow_unredacted);
 }
 
+#[cfg(all(test, any(windows, target_os = "macos")))]
+#[test]
+fn assistant_reasoning_defaults_to_low_when_omitted() {
+    let parsed = decode(r#"{"assistant":{}}"#).unwrap();
+    assert_eq!(parsed.assistant.reasoning, crate::services::Thinking::Low);
+    let explicit_off = decode(r#"{"assistant":{"reasoning":"off"}}"#).unwrap();
+    assert_eq!(explicit_off.assistant.reasoning, crate::services::Thinking::Off);
+}
+
 fn normalize_preferences(prefs: &mut Preferences) {
     #[cfg(any(windows, target_os = "macos"))]
     crate::cues::normalize(&mut prefs.cues);
@@ -442,11 +452,10 @@ fn normalize_preferences(prefs: &mut Preferences) {
     prefs.summary_style = prefs.summary_style.min(2);
 }
 
-pub(crate) fn fresh_install_preferences(needs_setup: bool) -> Preferences {
+pub(crate) fn fresh_install_preferences(_needs_setup: bool) -> Preferences {
     let mut prefs = Preferences {
         #[cfg(any(windows, target_os = "macos"))]
-        needs_setup,
-        #[cfg(any(windows, target_os = "macos"))]
+        needs_setup: _needs_setup,
         rule_table: crate::rules::CATALOG.defaults.clone(),
         // 已保存偏好缺少此字段时沿用每次处理，首次设置采用桌面端的长度门槛。
         polish_min_chars: Preferences::DEFAULT_POLISH_MIN,

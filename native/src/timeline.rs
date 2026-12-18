@@ -96,6 +96,7 @@ struct Timeline {
     zoom: Signal<usize>,
     amplitude: Signal<usize>,
     selected: Signal<Option<usize>>,
+    seen_revision: Stored<u64>,
     list: ElementRef,
     ruler: ElementRef,
 }
@@ -113,6 +114,7 @@ impl Timeline {
         if !self.s.finish_caption() {
             return;
         }
+        self.seen_revision.replace(self.doc.revision.get_untracked());
         let i = i + usize::from(inserted_before);
         self.selected.set(Some(i));
         self.list.scroll_to(
@@ -1174,9 +1176,16 @@ pub fn workbench(s: Studio, doc: Document, tab: usize, inline: bool) -> View {
         zoom: signal(2),
         amplitude: signal(2),
         selected: signal(doc.edit.with_untracked(|v| v.as_ref().map(|e| e.index))),
+        seen_revision: stored(doc.revision.get_untracked()),
         list: element_ref(),
         ruler: element_ref(),
     };
+    effect(move || {
+        let rev = doc.revision.get();
+        if rev != ctl.seen_revision.replace(rev) {
+            ctl.selected.set(None);
+        }
+    });
     let raw = signal(false);
     let valid = computed(move || {
         doc.track.with(|cues| {

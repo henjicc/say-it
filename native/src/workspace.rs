@@ -1823,11 +1823,7 @@ pub fn dialog(s: Studio) -> AnyElement {
             if s.resetting.get_untracked() {
                 return;
             }
-            s.pending_vision_switch.set(None);
-            s.renaming_speaker.set(None);
-            s.pending_remove_provider.set(None);
-            s.llm_picker_provider.set(None);
-            s.pending_delete_profile.set(None);
+            s.clear_modal_state();
             let parent = page == Settings && tab == 2 && s.layout.get_untracked() != Layout::Pro;
             s.modal.set(parent.then_some((Settings, 3)));
         };

@@ -1456,17 +1456,18 @@ pub fn form(s: Studio) -> View {
                                     )
                                     .child(glyph("M6 9l6 6 6-6", t.muted, 14.)),
                             )
-                            .child(
+                            .child(dynamic(move || {
+                                if !menu_open.get() || outgoing() {
+                                    return view().into_element();
+                                }
                                 overlay()
                                     .anchor(&menu_anchor)
                                     .placement(Placement::Bottom)
                                     .align(Align::Start)
                                     .offset(px(4.))
                                     .on_cancel(move || menu_open.set(false))
-                                    .child(dynamic(move || {
-                                        if !menu_open.get() || outgoing() {
-                                            return view().into_element();
-                                        }
+                                    .on_press_outside(move |_: &Point<Points>| menu_open.set(false))
+                                    .child(
                                         view()
                                             .w(px(340.))
                                             .max_h(px(280.))
@@ -1493,7 +1494,7 @@ pub fn form(s: Studio) -> View {
                                                                 .h(px(32.))
                                                                 .w_full()
                                                                 .px(px(8.))
-                                                                .rounded(px(5.))
+                                                                .rounded(px(4.))
                                                                 .justify_start()
                                                                 .gap(px(8.))
                                                                 .bg(rgb(if active {
@@ -1514,10 +1515,10 @@ pub fn form(s: Studio) -> View {
                                                         ),
                                                     ),
                                                 ),
-                                            )
-                                            .into_element()
-                                    })),
-                            ),
+                                            ),
+                                    )
+                                    .into_element()
+                            })),
                     )
                     .when(preset.adapter == "custom", |v| {
                         v.child(

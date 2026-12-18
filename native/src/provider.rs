@@ -115,14 +115,20 @@ pub(crate) fn secret_field(
     let label_for_editor = label_str.clone();
     let id = stored(owner);
     let t = theme();
-    let draft = signal(String::new());
+    let draft = signal(zeroize::Zeroizing::new(String::new()));
     let generation = signal(0u64);
+    let reveal_gen = signal(0u64);
     let visible = signal(false);
     let field = element_ref();
-    let reveal = signal(String::new());
+    let reveal = signal(zeroize::Zeroizing::new(String::new()));
+    let hide_reveal = move || {
+        reveal_gen.update(|n| *n = n.wrapping_add(1));
+        visible.set(false);
+        reveal.set(zeroize::Zeroizing::new(String::new()));
+    };
     let saved = move || s.prefs.with(|p| p.asr_keys.contains(&id.get()));
     let commit = move || {
-        let key = zeroize::Zeroizing::new(draft.get_untracked());
+        let key = draft.get_untracked();
         if key.trim().is_empty() {
             return;
         }
@@ -131,7 +137,7 @@ pub(crate) fn secret_field(
         apply_secret_saved(&mut next, &id.get());
         match services::save_credential(s, next, &account(), key.trim()) {
             Ok(()) => {
-                draft.set(String::new());
+                draft.set(zeroize::Zeroizing::new(String::new()));
                 visible.set(false);
             }
             Err(e) => s.message.set(e),
@@ -175,22 +181,22 @@ pub(crate) fn secret_field(
                         },
                         32.,
                         move || {
-                            if visible.get() && !reveal.with(String::is_empty) {
-                                reveal.get()
+                            if visible.get() && !reveal.with(|v| v.is_empty()) {
+                                reveal.with(|v| v.as_str().to_owned())
                             } else {
-                                draft.get()
+                                draft.with(|v| v.as_str().to_owned())
                             }
                         },
                         move |v| {
-                            if !reveal.with_untracked(String::is_empty) {
+                            if !reveal.with_untracked(|s| s.is_empty()) {
                                 return;
                             }
-                            draft.set(v.to_owned());
+                            draft.set(zeroize::Zeroizing::new(v.to_owned()));
                             generation.update(|n| *n += 1);
                             let token = generation.get_untracked();
                             spawn(async move {
                                 timer(std::time::Duration::from_millis(650)).await;
-                                if generation.get_untracked() == token {
+                                if generation.try_get() == Some(token) {
                                     commit()
                                 }
                             });
@@ -198,11 +204,10 @@ pub(crate) fn secret_field(
                     )
                     .element_ref(&field)
                     .masked(move || !visible.get())
-                    .readonly(move || s.mode_locked() || !reveal.with(String::is_empty))
+                    .readonly(move || s.mode_locked() || !reveal.with(|v| v.is_empty()))
                     .on_blur(move || {
                         commit();
-                        visible.set(false);
-                        reveal.set(String::new());
+                        hide_reveal();
                     })
                     .pr(px(40.))
                     .text_size(px(13.)),
@@ -213,11 +218,10 @@ pub(crate) fn secret_field(
                         "M2 12Q6 4 12 4T22 12Q18 20 12 20T2 12ZM15 12a3 3 0 1 1-6 0 3 3 0 1 1 6 0",
                         move || {
                             if visible.get_untracked() {
-                                visible.set(false);
-                                reveal.set(String::new());
+                                hide_reveal();
                                 return;
                             }
-                            if !draft.with_untracked(String::is_empty) {
+                            if !draft.with_untracked(|v| v.is_empty()) {
                                 visible.set(true);
                                 field.focus();
                                 return;
@@ -225,13 +229,19 @@ pub(crate) fn secret_field(
                             if untracked(saved) && !s.preview {
                                 match services::credential(services::directory(), &account()) {
                                     Ok(Some(v)) => {
-                                        reveal.set(v);
+                                        reveal_gen.update(|n| *n = n.wrapping_add(1));
+                                        let token = reveal_gen.get_untracked();
+                                        reveal.set(zeroize::Zeroizing::new(v));
                                         visible.set(true);
                                         field.focus();
                                         spawn(async move {
                                             timer(std::time::Duration::from_secs(10)).await;
-                                            reveal.set(String::new());
-                                            visible.set(false);
+                                            if reveal_gen.try_get() == Some(token) {
+                                                reveal.try_set(zeroize::Zeroizing::new(
+                                                    String::new(),
+                                                ));
+                                                visible.try_set(false);
+                                            }
                                         });
                                     }
                                     _ => s.message.set("无法读取已保存的密钥".into()),
@@ -593,21 +603,22 @@ fn thinking_picker(
             )
             .child(glyph("M6 9l6 6 6-6", t.muted, 12.)),
         )
-        .child(
+        .child(dynamic(move || {
+            if !open.get() || outgoing() {
+                return view().into_element();
+            }
+            let saved = s
+                .prefs
+                .with(|p| p.llm_thinking.get(&vis_key.get()).cloned())
+                .unwrap_or_else(|| def.get());
             overlay()
                 .anchor(&anchor)
                 .placement(Placement::Bottom)
                 .align(Align::End)
                 .offset(px(4.))
                 .on_cancel(move || open.set(false))
-                .child(dynamic(move || {
-                    if !open.get() || outgoing() {
-                        return view().into_element();
-                    }
-                    let saved = s
-                        .prefs
-                        .with(|p| p.llm_thinking.get(&vis_key.get()).cloned())
-                        .unwrap_or_else(|| def.get());
+                .on_press_outside(move |_: &Point<Points>| open.set(false))
+                .child(
                     view()
                         .min_w(px(112.))
                         .rounded(px(8.))
@@ -630,15 +641,15 @@ fn thinking_picker(
                             .h(px(28.))
                             .w_full()
                             .px(px(8.))
-                            .rounded(px(5.))
+                            .rounded(px(4.))
                             .justify_start()
                             .bg(rgb(if active { t.soft } else { t.overlay }))
                             .hover(move |v| v.bg(rgb(t.hover)))
                             .child(line(lbl, 12., if active { t.accent } else { t.fg }))
-                        }))
-                        .into_element()
-                })),
-        )
+                        })),
+                )
+                .into_element()
+        }))
 }
 
 fn llm_group(
@@ -1483,10 +1494,16 @@ fn acp_connection_group(s: Studio, cp_id: String, simple: bool) -> View {
                                                                 msg
                                                             });
                                                         }
-                                                        Ok(_) => error.set("启动登录终端失败".into()),
-                                                        Err(e) => error.set(format!("启动登录终端失败：{e}")),
+                                                        Ok(_) => {
+                                                            error.try_set("启动登录终端失败".into());
+                                                        }
+                                                        Err(e) => {
+                                                            error.try_set(format!(
+                                                                "启动登录终端失败：{e}"
+                                                            ));
+                                                        }
                                                     }
-                                                    logging_in.set(false);
+                                                    logging_in.try_set(false);
                                                 });
                                             },
                                         )

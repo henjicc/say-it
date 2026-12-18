@@ -40,6 +40,7 @@ pub struct Manifest {
 struct Capability {
     supports_alignment_timestamps: bool,
     supports_vocabulary: bool,
+    supports_context: bool,
 }
 impl Manifest {
     pub fn word_timing(&self) -> bool {
@@ -47,6 +48,9 @@ impl Manifest {
     }
     pub fn hotwords(&self) -> bool {
         self.models.iter().any(|m| m.supports_vocabulary)
+    }
+    pub fn supports_context(&self) -> bool {
+        self.models.iter().any(|m| m.supports_context)
     }
 }
 #[derive(Deserialize)]
@@ -491,6 +495,10 @@ mod tests {
         assert_eq!(p.local_model(None), Polish::Balanced);
         assert_eq!(p.local_model(Some(engine::Task::Translate)), Polish::Large);
         assert_eq!(p.local_model(Some(engine::Task::Summary)), Polish::Balanced);
+        assert!(Pack::Speech(SpeechModel::Qwen06).manifest().supports_context());
+        assert!(Pack::Speech(SpeechModel::Qwen17).manifest().supports_context());
+        assert!(!Pack::Speech(SpeechModel::Cohere).manifest().supports_context());
+        assert!(!Pack::Speech(SpeechModel::CohereNano).manifest().supports_context());
     }
     #[tokio::test]
     async fn cancelling_paused_download_does_not_connect_or_install() {
