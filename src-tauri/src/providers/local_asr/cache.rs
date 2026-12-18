@@ -263,7 +263,7 @@ fn load(spec: &LocalModelSpec) -> Result<Recognizer, String> {
             }
         }
     }
-    crate::application::diagnostics::event("debug", "localAsr.loaded", payload);
+    crate::application::diagnostics::event("info", "localAsr.loaded", payload);
     Ok(recognizer)
 }
 
@@ -328,9 +328,17 @@ pub(super) fn acquire(spec: &LocalModelSpec) -> Result<Arc<Recognizer>, String> 
 
 pub fn status(spec: &LocalModelSpec) -> Result<ResidencyStatus, String> {
     let cache = cache().lock().map_err(|_| "本地模型缓存锁失败")?;
-    let Some(entry) = cache.entries.get(&ModelKey::from(spec)) else {
+    let key = ModelKey::from(spec);
+    let Some(entry) = cache.entries.get(&key) else {
+        let state = if cache.lingering.contains_key(&key) {
+            "loaded"
+        } else if crate::application::model_residency::is_yielded(&spec.plugin_id) {
+            "yielded"
+        } else {
+            "unloaded"
+        };
         return Ok(ResidencyStatus {
-            state: "unloaded".into(),
+            state: state.into(),
             error: None,
         });
     };
@@ -378,7 +386,10 @@ pub fn reconcile(specs: Vec<LocalModelSpec>, app: &tauri::AppHandle) -> Result<(
                     crate::application::diagnostics::event(
                         "error",
                         "localAsr.preloadFailed",
-                        serde_json::json!({ "pluginId": spec.plugin_id, "message": error }),
+                        serde_json::json!({
+                            "pluginId": spec.plugin_id,
+                            "errorDetail": crate::application::diagnostics::redact_paths(error),
+                        }),
                     );
                 }
                 match entry.state.lock() {
@@ -398,6 +409,40 @@ pub fn reconcile(specs: Vec<LocalModelSpec>, app: &tauri::AppHandle) -> Result<(
         });
     }
     Ok(())
+}
+
+/// 检查指定插件是否存在处于 LINGER 短期缓存中的识别器实例。
+pub(crate) fn has_lingering(plugin_id: &str) -> bool {
+    cache()
+        .lock()
+        .is_ok_and(|c| c.lingering.keys().any(|k| k.plugin_id == plugin_id))
+}
+
+/// 立即清理指定插件处于 LINGER 短期缓存中的识别器实例（不影响正在使用中的会话引用）。
+pub(crate) fn evict_lingering_for(plugin_ids: &[String]) -> bool {
+    if plugin_ids.is_empty() {
+        return false;
+    }
+    let evicted = match cache().lock() {
+        Ok(mut c) => {
+            let mut removed = Vec::new();
+            c.lingering.retain(|key, item| {
+                if plugin_ids.iter().any(|id| id == &key.plugin_id) {
+                    removed.push(item.value.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+            removed
+        }
+        Err(_) => return false,
+    };
+    let had = !evicted.is_empty();
+    if had {
+        tauri::async_runtime::spawn_blocking(move || drop(evicted));
+    }
+    had
 }
 
 /// 包文件正在替换时禁止重新预载；完成后的注册表同步负责再次加载。

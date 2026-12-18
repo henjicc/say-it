@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { getName, getVersion } from "@tauri-apps/api/app";
+import { save as saveDialog } from "@tauri-apps/plugin-dialog";
 import { Button } from "@/components/ui/Button";
 import { Group, Row } from "@/components/ui/Group";
 import { IconButton } from "@/components/ui/IconButton";
@@ -8,6 +9,7 @@ import { Modal } from "@/components/ui/Modal";
 import { Pill } from "@/components/ui/Pill";
 import { Switch } from "@/components/ui/Switch";
 import { useT } from "@/i18n";
+import { copyText } from "@/lib/clipboard";
 import { cmd, CMD } from "@/lib/tauri";
 import { useDeveloperStore } from "@/store/useDeveloperStore";
 import { useAvailableUpdates, useUpdaterStore } from "@/store/useUpdaterStore";
@@ -99,6 +101,34 @@ export function AboutDialog({
     });
   };
 
+  const copyDiagnostics = async () => {
+    setError("");
+    setMessage("");
+    try {
+      const summary = await cmd<string>(CMD.getDiagnosticSummary);
+      await copyText(summary);
+      setMessage(t("settings.about.diagnosticsCopied"));
+    } catch (reason) {
+      setError(String(reason));
+    }
+  };
+
+  const exportDiagnostics = async () => {
+    setError("");
+    setMessage("");
+    try {
+      const destination = await saveDialog({
+        defaultPath: "say-it-diagnostics.zip",
+        filters: [{ name: t("settings.diag.zipFilterName"), extensions: ["zip"] }],
+      });
+      if (!destination) return;
+      await cmd(CMD.exportDiagnosticBundle, { destination, includeContent: false });
+      setMessage(t("settings.about.diagnosticsExported"));
+    } catch (reason) {
+      setError(String(reason));
+    }
+  };
+
   const normalizedAppName = appName.replace(/！/g, "!");
   const displayName = normalizedAppName === "说吧!" || normalizedAppName === "說吧!" || normalizedAppName === "SayIt"
     ? t("common.brand")
@@ -112,7 +142,7 @@ export function AboutDialog({
       scope="container"
       ariaLabel={t("settings.about.ariaLabel")}
       padded={false}
-      className="max-w-[340px]"
+      className="max-w-[380px]"
     >
       <div className="relative flex flex-col items-center px-6 pt-7 pb-6">
         <IconButton size="sm" label={t("settings.about.close")} onClick={onClose} className="absolute top-3 right-3">
@@ -224,6 +254,16 @@ export function AboutDialog({
                 {updaterSnapshot?.phase === "checking" ? t("settings.about.checking") : t("settings.about.checkUpdate")}
               </Button>
             )}
+          </Row>
+          <Row label={t("settings.about.diagnostics")} hint={t("settings.about.diagnosticsHint")}>
+            <div className="flex items-center gap-1.5">
+              <Button size="sm" variant="text" onClick={() => void copyDiagnostics()}>
+                {t("settings.about.copyDiagnostics")}
+              </Button>
+              <Button size="sm" onClick={() => void exportDiagnostics()}>
+                {t("settings.about.exportDiagnostics")}
+              </Button>
+            </div>
           </Row>
           {developer && !import.meta.env.DEV && (
             <Row label={t("settings.about.developerMode")} controlId="about-developer-mode">

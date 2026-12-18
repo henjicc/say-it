@@ -168,6 +168,12 @@ export const zhSettings = {
   "settings.about.allUpToDate": "软件、本地模型与插件均已是最新版本",
   "settings.about.checking": "检查中…",
   "settings.about.checkUpdate": "检查更新",
+  "settings.about.diagnostics": "诊断信息",
+  "settings.about.diagnosticsHint": "仅包含软硬件配置与性能耗时，不含输入内容、热词或密钥，适合附在 Issue 或邮件中反馈问题。",
+  "settings.about.copyDiagnostics": "复制摘要",
+  "settings.about.exportDiagnostics": "导出诊断包",
+  "settings.about.diagnosticsCopied": "脱敏诊断摘要已复制，可直接粘贴到 GitHub Issue 或邮件",
+  "settings.about.diagnosticsExported": "脱敏诊断包已导出（不含输入内容）",
   "settings.about.developerMode": "开发者模式",
 
   // HistoryView
@@ -330,6 +336,10 @@ export const zhSettings = {
   "settings.diag.openLogDir": "打开日志目录",
   "settings.diag.clearLogsLabel": "清空日志",
   "settings.diag.clearLogsButton": "清空诊断日志",
+  "settings.diag.copySummaryLabel": "诊断摘要",
+  "settings.diag.copySummaryButton": "复制诊断摘要",
+  "settings.diag.copySummaryHint": "复制不含隐私的软硬件配置与本地模型耗时摘要，适合直接粘贴到 GitHub Issue 或邮件。",
+  "settings.diag.summaryCopiedToast": "脱敏诊断摘要已复制",
   "settings.diag.exportLabel": "导出诊断包",
   "settings.diag.exportHint": "默认仅包含版本、平台、不含隐私的设置和运行日志，不包含历史记录、密钥、音频或截图。",
   "settings.diag.exportRisk": "风险：导出包包含输入文本",

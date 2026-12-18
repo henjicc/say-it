@@ -12,6 +12,7 @@ import { RangeInput } from "@/components/ui/RangeInput";
 import { useConfirm } from "@/components/ui/useConfirm";
 import { Switch } from "@/components/ui/Switch";
 import { cn } from "@/lib/cn";
+import { copyText } from "@/lib/clipboard";
 import { useT } from "@/i18n";
 import { CMD, cmd, cmdSilent, type DiagnosticStatus } from "@/lib/tauri";
 import { setQueryData, useCachedQuery } from "@/hooks/useCachedQuery";
@@ -114,6 +115,16 @@ export function DiagnosticSection() {
     }
   }
 
+  async function copySummary() {
+    try {
+      const summary = await cmd<string>(CMD.getDiagnosticSummary);
+      await copyText(summary);
+      notify(t("settings.diag.summaryCopiedToast"));
+    } catch (error) {
+      notifyError(error);
+    }
+  }
+
   async function exportBundle() {
     const destination = await saveDialog({
       defaultPath: "say-it-diagnostics.zip",
@@ -151,6 +162,15 @@ export function DiagnosticSection() {
         </Row>
         <Row label={t("settings.diag.clearLogsLabel")} controlId="diagnostic-clear-logs">
           <Button id="diagnostic-clear-logs" size="sm" variant="danger" onClick={() => void clearLogs()}>{t("settings.diag.clearLogsButton")}</Button>
+        </Row>
+        <Row
+          label={t("settings.diag.copySummaryLabel")}
+          controlId="diagnostic-copy-summary"
+          hint={t("settings.diag.copySummaryHint")}
+        >
+          <Button id="diagnostic-copy-summary" size="sm" onClick={() => void copySummary()}>
+            {t("settings.diag.copySummaryButton")}
+          </Button>
         </Row>
         <Row
           label={t("settings.diag.exportLabel")}

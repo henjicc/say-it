@@ -2,9 +2,17 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/re
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 const cmd = vi.fn();
+const saveDialog = vi.fn();
+const copyText = vi.fn();
 vi.mock("@/lib/tauri", () => ({
   CMD: new Proxy({}, { get: (_target, key) => String(key) }),
   cmd: (...args: unknown[]) => cmd(...args),
+}));
+vi.mock("@tauri-apps/plugin-dialog", () => ({
+  save: (...args: unknown[]) => saveDialog(...args),
+}));
+vi.mock("@/lib/clipboard", () => ({
+  copyText: (...args: unknown[]) => copyText(...args),
 }));
 vi.mock("@tauri-apps/api/app", () => ({
   getName: async () => "说吧!",
@@ -61,5 +69,30 @@ describe("关于", () => {
         url: "https://github.com/henjicc/say-it/blob/main/LICENSE",
       }),
     );
+  });
+
+  it("支持复制脱敏诊断摘要并导出不含正文的诊断包", async () => {
+    cmd.mockReset();
+    copyText.mockReset();
+    saveDialog.mockReset();
+    cmd.mockImplementation(async (name: string) => {
+      if (name === "getDiagnosticSummary") return "### SayIt 诊断摘要";
+      return undefined;
+    });
+    saveDialog.mockResolvedValue("C:\\Users\\example\\say-it-diagnostics.zip");
+    render(<AboutDialog open onClose={() => {}} />);
+
+    fireEvent.click(screen.getByRole("button", { name: "复制摘要" }));
+    await waitFor(() => expect(copyText).toHaveBeenCalledWith("### SayIt 诊断摘要"));
+    expect(screen.getByRole("status").textContent).toContain("脱敏诊断摘要已复制");
+
+    fireEvent.click(screen.getByRole("button", { name: "导出诊断包" }));
+    await waitFor(() =>
+      expect(cmd).toHaveBeenCalledWith("exportDiagnosticBundle", {
+        destination: "C:\\Users\\example\\say-it-diagnostics.zip",
+        includeContent: false,
+      }),
+    );
+    expect(screen.getByRole("status").textContent).toContain("不含输入内容");
   });
 });

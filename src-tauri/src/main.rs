@@ -61,7 +61,7 @@ use application::data_root::{
 };
 use application::execution_mode::set_execution_mode;
 use application::diagnostics::{
-    clear_diagnostic_logs, export_diagnostic_bundle, get_diagnostic_status,
+    clear_diagnostic_logs, export_diagnostic_bundle, get_diagnostic_status, get_diagnostic_summary,
     open_diagnostic_directory, set_content_diagnostics,
 };
 use application::dictation::{
@@ -900,6 +900,7 @@ fn main() {
             get_history_audio_path,
             clear_history,
             get_diagnostic_status,
+            get_diagnostic_summary,
             set_content_diagnostics,
             clear_diagnostic_logs,
             open_diagnostic_directory,
@@ -1029,6 +1030,7 @@ fn handle_exit_events(app: &tauri::AppHandle, event: tauri::RunEvent) {
             desktop::restore_system_mute_if_active();
             desktop::spout_subtitle::shutdown();
             ime::shutdown(app);
+            application::model_residency::disable_until_restart();
             providers::local_llm::release(None);
             app.state::<RuntimeState>().acp_runtime.shutdown_all();
             #[cfg(debug_assertions)]

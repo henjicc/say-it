@@ -117,6 +117,9 @@ fn main() {
                     Ok(json!({
                         "loadMs": started.elapsed().as_millis() as u64,
                         "gpu": loaded.on_gpu(),
+                        "gpuDevice": loaded.gpu_device(),
+                        "gpuTotalMb": loaded.gpu_total_mb(),
+                        "gpuFreeMb": loaded.gpu_free_mb(),
                         "stagesMs": loaded.load_stages(),
                     }))
                 }),

@@ -167,6 +167,12 @@ async fn run(app: AppHandle) -> Result<(), String> {
 
 #[cfg(windows)]
 fn eligible(state: &RuntimeState) -> bool {
+    pipeline_is_idle(state)
+}
+
+/// 检查当前是否没有任何活跃的音频采集、识别、听写、字幕或转写任务。
+/// 供堆回收与本地模型显存自动让出共用，确保正在使用时绝不打断。
+pub(crate) fn pipeline_is_idle(state: &crate::state::RuntimeState) -> bool {
     use super::contract::DomainRunState;
     let settled = |state| matches!(state, DomainRunState::Idle | DomainRunState::Failed);
     !state.audio_session.is_busy()
@@ -182,6 +188,7 @@ fn eligible(state: &RuntimeState) -> bool {
         && super::subtitles::domain_snapshot(state).is_ok_and(|snapshot| settled(snapshot.state))
         && state.compare_runtime.is_settled()
         && state.audio_lab_runtime.is_idle_for_reclaim()
+        && !crate::providers::local_llm::is_busy()
 }
 
 /// 系统堆管理器只回收空闲缓存，不修剪工作集，也不卸载仍被使用的对象。

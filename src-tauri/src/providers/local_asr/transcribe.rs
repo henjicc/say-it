@@ -69,7 +69,10 @@ pub(super) fn create_recognizer(spec: &LocalModelSpec) -> Result<TranscribeRecog
         crate::application::diagnostics::event(
             "warn",
             "localAsr.gpuFallback",
-            serde_json::json!({ "pluginId": spec.plugin_id, "message": gpu_error }),
+            serde_json::json!({
+                "pluginId": spec.plugin_id,
+                "errorDetail": crate::application::diagnostics::redact_paths(&gpu_error),
+            }),
         );
         Ok(recognizer)
     })

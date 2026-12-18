@@ -21,6 +21,7 @@
 #import <mach/mach.h>
 #import <math.h>
 #import <objc/runtime.h>
+#import <sys/sysctl.h>
 
 @interface SayItNonactivatingFloatingPanel : NSPanel
 @end
@@ -854,6 +855,46 @@ void sayit_macos_hardware(
     // 显卡一次能常驻的内存上限；统一内存的 Mac 上它就是本地模型实际可用的「显存」。
     *workingSet = device == nil ? 0 : device.recommendedMaxWorkingSetSize;
     *unifiedMemory = device != nil && device.hasUnifiedMemory;
+}
+
+static _Atomic int32_t gSayItMemoryPressureLevel = 0;
+
+/// 懒初始化内核内存压力事件源，返回当前系统内存压力等级：0=正常，1=警告，2=严重。
+int32_t sayit_macos_memory_pressure_level(void) {
+    static dispatch_once_t onceToken;
+    static dispatch_source_t pressureSource = nil;
+    dispatch_once(&onceToken, ^{
+        int32_t initialLevel = 0;
+        size_t size = sizeof(initialLevel);
+        if (sysctlbyname("kern.memorystatus_vm_pressure_level", &initialLevel, &size, NULL, 0) == 0) {
+            // macOS kern.memorystatus_vm_pressure_level: 1=NORMAL, 2=WARN, 4=CRITICAL
+            if (initialLevel >= 4) {
+                gSayItMemoryPressureLevel = 2;
+            } else if (initialLevel >= 2) {
+                gSayItMemoryPressureLevel = 1;
+            }
+        }
+        pressureSource = dispatch_source_create(
+            DISPATCH_SOURCE_TYPE_MEMORYPRESSURE,
+            0,
+            DISPATCH_MEMORYPRESSURE_NORMAL | DISPATCH_MEMORYPRESSURE_WARN | DISPATCH_MEMORYPRESSURE_CRITICAL,
+            dispatch_get_global_queue(QOS_CLASS_UTILITY, 0)
+        );
+        if (pressureSource != nil) {
+            dispatch_source_set_event_handler(pressureSource, ^{
+                unsigned long flags = dispatch_source_get_data(pressureSource);
+                if (flags & DISPATCH_MEMORYPRESSURE_CRITICAL) {
+                    gSayItMemoryPressureLevel = 2;
+                } else if (flags & DISPATCH_MEMORYPRESSURE_WARN) {
+                    gSayItMemoryPressureLevel = 1;
+                } else {
+                    gSayItMemoryPressureLevel = 0;
+                }
+            });
+            dispatch_resume(pressureSource);
+        }
+    });
+    return gSayItMemoryPressureLevel;
 }
 
 static NSScreen *SayItIndicatorScreen(NSWindow *window) {

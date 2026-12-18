@@ -217,6 +217,7 @@ export const CMD = {
   getUsageSummary: "get_usage_summary",
   clearUsageSummary: "clear_usage_summary",
   getDiagnosticStatus: "get_diagnostic_status",
+  getDiagnosticSummary: "get_diagnostic_summary",
   setContentDiagnostics: "set_content_diagnostics",
   clearDiagnosticLogs: "clear_diagnostic_logs",
   openDiagnosticDirectory: "open_diagnostic_directory",
@@ -559,7 +560,7 @@ export function emitEvent(event: string, payload?: unknown): Promise<void> {
 }
 
 export interface ModelResidencyStatus {
-  state: "unloaded" | "loading" | "loaded" | "failed";
+  state: "unloaded" | "loading" | "loaded" | "yielded" | "failed";
   error?: string;
 }
 
