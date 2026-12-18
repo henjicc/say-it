@@ -56,6 +56,8 @@ pub fn popup(s: Studio, kind: picker::Picker) -> bool {
         Anchor => "anchor",
         HistoryType => "type",
         HistoryStatus => "status",
+        Compare(0) => "model",
+        Compare(_) => "",
         Asr(application::Recognition::File) if s.page.get_untracked() == Page::Models => "model",
         Asr(_) | Polish | SubtitleModel | Usage(_) if s.page.get_untracked() == Page::Models => "",
         Asr(application::Recognition::Recording) if s.tab.get_untracked() == 2 => "",
@@ -180,21 +182,53 @@ fn Preview() -> impl IntoElement {
         s.orb.set(true)
     }
     match std::env::args().nth(11).as_deref() {
+        Some(mode @ ("compare" | "comparisonfile" | "compareprogress")) => {
+            use application::SpeechModel::*;
+            s.prefs.update(|p| {
+                p.comparison.slots = vec![Some(Paraformer), Some(FunAsr)];
+                p.comparison.upload = mode != "compare";
+            });
+            if mode == "compareprogress" {
+                s.comparison.file.set(Some("示例会议.wav".into()));
+                s.comparison.duration.set(60000);
+                s.elapsed.set((frame().unwrap_or(50.) * 600.) as u64);
+                s.busy.set(Some((Page::Models, Activity::File)));
+                s.status.set("正在转写".into());
+            }
+            if mode == "compare" {
+                for model in [Paraformer, FunAsr] {
+                    s.comparison.receive(
+                        model,
+                        engine::Compared::Text {
+                            finals: "下周三开会，记得带周报。".into(),
+                            partial: String::new(),
+                        },
+                    );
+                    s.comparison.receive(model, engine::Compared::Done);
+                }
+            }
+        }
         Some("download") if page == Page::Models => {
-            let pack = packs::Pack::Sense;
+            let pack = packs::Pack::Speech(application::SpeechModel::SenseVoice);
             s.downloads.progress.set(Some(packs::Progress {
                 pack,
                 bytes: (pack.size() as f32 * frame().unwrap_or(50.) / 100.) as u64,
                 command: packs::Command::Run,
             }));
         }
-        Some("sensevoice") => s.prefs.update(|p| {
+        Some(label @ ("sensevoice" | "funasr")) => s.prefs.update(|p| {
             let usage = application::Recognition::for_source(
                 page,
                 matches!(page, Page::Transcript | Page::Captions) && tab == 0,
             );
-            p.recognition
-                .insert(usage, application::SpeechModel::SenseVoice);
+            p.recognition.insert(
+                usage,
+                if label == "funasr" {
+                    application::SpeechModel::FunAsr
+                } else {
+                    application::SpeechModel::SenseVoice
+                },
+            );
         }),
         Some("theme") => s.prefs.update(|p| {
             p.colors.accent = 0xffe560;

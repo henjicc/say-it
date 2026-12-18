@@ -1,5 +1,5 @@
 use crate::{
-    application::Polish,
+    application::{Polish, SpeechModel},
     engine::Model,
     packs::{Command, Pack},
     state::Studio,
@@ -17,11 +17,15 @@ const DOWNLOAD: &str = "M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5";
 
 fn describe(pack: Pack) -> (usize, &'static str) {
     match pack {
-        Pack::Sense => (
+        Pack::Speech(SpeechModel::FunAsr) => (
             0,
-            "多语种识别，还能听粤语、日语和韩语，带逐字时间、能生成字幕，不带标点。",
+            "没有显卡时的首选，速度快，带分段时间、能生成字幕，不带标点。",
         ),
-        Pack::Online => (0, "边说边出字，适合实时字幕，准确率较低。"),
+        Pack::Speech(SpeechModel::SenseVoice) => (
+            0,
+            "多语种识别，还能听粤语、日语和韩语，带分段时间、能生成字幕，不带标点。",
+        ),
+        Pack::Speech(SpeechModel::Paraformer) => (0, "边说边出字，适合实时字幕，准确率较低。"),
         Pack::Text(Polish::Light) => (
             1,
             "轻量本地听写整理，去口误、补标点、自动分段并保留疑问句，速度极快。",
@@ -266,7 +270,7 @@ pub fn list(s: Studio, pro: bool) -> View {
                     describe(p).0 == category
                         && (category != 0
                             || match filter.get() {
-                                1 => p == Pack::Sense,
+                                1 => p != Pack::Speech(SpeechModel::Paraformer),
                                 2 => false,
                                 _ => true,
                             })

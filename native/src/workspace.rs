@@ -856,6 +856,9 @@ fn nodes(s: Studio, page: Page, target: search::Target) -> View {
                                             || page == Assistant && id == 3,
                                         |v| v.child(view().h(px(1.)).my(px(8.)).bg(rgb(t.line))),
                                     )
+                                    .when(page == Models && id == 3, |v| {
+                                        v.child(view().h(px(1.)).my(px(8.)).bg(rgb(t.line)))
+                                    })
                                     .when(page == Models && id == 1, |v| {
                                         v.child(
                                             view()

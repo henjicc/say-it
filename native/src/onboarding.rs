@@ -275,10 +275,7 @@ impl Guide {
             )
     }
     fn required(self) -> Vec<Pack> {
-        let mut packs = vec![match self.speech.get() {
-            SpeechModel::Paraformer => Pack::Online,
-            SpeechModel::SenseVoice => Pack::Sense,
-        }];
+        let mut packs = vec![Pack::Speech(self.speech.get())];
         if self.full.get() {
             packs.push(Pack::Text(self.polish.get()))
         } else {
@@ -348,16 +345,10 @@ impl Guide {
             )
             .child(row(
                 "听写底座",
-                view().w(px(275.)).max_w(relative(0.74)).child(segments(
-                    &["Paraformer Online", "SenseVoice Small"],
-                    move || usize::from(self.speech.get() == SpeechModel::SenseVoice),
-                    move |i| {
-                        self.speech.set(if i == 0 {
-                            SpeechModel::Paraformer
-                        } else {
-                            SpeechModel::SenseVoice
-                        })
-                    },
+                view().w(px(342.)).max_w(relative(0.77)).child(segments(
+                    &["Paraformer", "SenseVoice", "Fun-ASR"],
+                    move || self.speech.get() as usize,
+                    move |i| self.speech.set(SpeechModel::ALL[i]),
                 )),
             ))
             .child(
@@ -644,7 +635,13 @@ pub fn show(s: Studio) -> AnyElement {
         assistant,
         step,
         full: signal(p.polish),
-        speech: signal(p.speech_model(Recognition::Dictation)),
+        speech: signal(
+            if required && !p.recognition.contains_key(&Recognition::Dictation) {
+                SpeechModel::FunAsr
+            } else {
+                p.speech_model(Recognition::Dictation)
+            },
+        ),
         polish: signal(p.local_polish),
         hybrid: signal(!p.services.is_empty()),
         context: signal(p.context),

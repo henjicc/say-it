@@ -43,6 +43,8 @@ impl Default for Shortcuts {
 pub struct Preferences {
     #[cfg(any(windows, target_os = "macos"))]
     pub needs_setup: bool,
+    #[cfg(any(windows, target_os = "macos"))]
+    pub comparison: Comparison,
     pub pro: bool,
     pub silent_start: bool,
     pub split_width: Option<u32>,
@@ -320,6 +322,7 @@ pub enum SpeechModel {
     #[default]
     Paraformer,
     SenseVoice,
+    FunAsr,
 }
 
 impl Recognition {
@@ -345,10 +348,50 @@ impl Recognition {
         }
     }
 }
+#[cfg(any(windows, target_os = "macos"))]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct Comparison {
+    pub upload: bool,
+    pub slots: Vec<Option<SpeechModel>>,
+}
+#[cfg(any(windows, target_os = "macos"))]
+impl Default for Comparison {
+    fn default() -> Self {
+        Self {
+            upload: false,
+            slots: vec![None; 2],
+        }
+    }
+}
+#[cfg(any(windows, target_os = "macos"))]
+impl Comparison {
+    pub const LIMIT: usize = 8;
+    pub fn normalize(&mut self) {
+        let count = self.slots.len().clamp(2, Self::LIMIT).next_multiple_of(2);
+        self.slots.resize(count, None)
+    }
+    pub fn usage(&self) -> Recognition {
+        if self.upload {
+            Recognition::File
+        } else {
+            Recognition::Dictation
+        }
+    }
+    pub fn models(&self) -> impl Iterator<Item = SpeechModel> + '_ {
+        SpeechModel::ALL
+            .into_iter()
+            .filter(|&model| self.slots.contains(&Some(model)))
+    }
+}
+
 impl SpeechModel {
+    pub const ALL: [Self; 3] = [Self::Paraformer, Self::SenseVoice, Self::FunAsr];
     pub fn title(self, usage: Recognition) -> &'static str {
         match self {
             Self::Paraformer => "Paraformer Online",
+            Self::FunAsr if usage.uses_file_audio() => "Fun-ASR-Nano CTC 文件识别 INT8（无标点）",
+            Self::FunAsr => "Fun-ASR-Nano CTC 整句 INT8（无标点）",
             Self::SenseVoice if usage.uses_file_audio() => "SenseVoice Small 文件识别 INT8",
             Self::SenseVoice => "SenseVoice Small 整句 INT8",
         }

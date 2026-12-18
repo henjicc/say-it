@@ -186,6 +186,7 @@ pub struct Studio {
     recent: Stored<CaptionBuffer>,
     pub partial: Signal<String>,
     pub stage: Signal<crate::engine::Stage>,
+    pub comparison: crate::comparison::Results,
     pub status: Signal<String>,
     pub message: Signal<String>,
     pub busy: Signal<Option<(Page, Activity)>>,
@@ -291,8 +292,7 @@ impl Studio {
         let (prefs, can_save) = crate::settings::preferences(persist, message);
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let available = signal(crate::engine::Models {
-            paraformer: false,
-            sense_voice: false,
+            speech: [false; crate::application::SpeechModel::ALL.len()],
             punctuation: false,
             polish: [crate::engine::Model::Missing; 3],
             text_engine: false,
@@ -341,6 +341,7 @@ impl Studio {
             recent: stored(CaptionBuffer::default()),
             partial: signal(String::new()),
             stage: signal(crate::engine::Stage::Process),
+            comparison: crate::comparison::Results::new(),
             status: signal(String::new()),
             message,
             busy: signal(None),
@@ -761,6 +762,8 @@ impl Studio {
                 })
             }
             Update::Notice(message) => self.message.set(message),
+            Update::CompareDuration(ms) => self.comparison.duration.set(ms),
+            Update::Compared(model, event) => self.comparison.receive(model, event),
             Update::Status(label) => self.status.set(label.into()),
             Update::Processing(stage) => {
                 self.stage.set(stage);
@@ -768,7 +771,7 @@ impl Studio {
                 self.status.set(stage.status().into())
             }
             Update::Level(peak, time) => {
-                if activity == Activity::File {
+                if activity == Activity::File && page != Page::Models {
                     self.waveform.with(|v| v.push(peak));
                 }
                 self.elapsed.set(time);
@@ -832,6 +835,19 @@ impl Studio {
                 self.start(page, Source::File(path, Recognition::Recording));
                 if !warning.is_empty() {
                     self.message.set(warning)
+                }
+            }
+            Update::Complete(result) if page == Page::Models => {
+                self.busy.set(None);
+                self.status.set(String::new());
+                if let Err(e) = result {
+                    let stopped = self.stop.get().load(Ordering::Acquire);
+                    for model in self.prefs.get_untracked().comparison.models() {
+                        self.comparison.fail_if_running(model, &e, stopped);
+                    }
+                    if !stopped {
+                        self.message.set(e)
+                    }
                 }
             }
             Update::Complete(result) => {
@@ -957,7 +973,9 @@ impl Studio {
     }
 
     pub fn media(self, page: Page) -> Signal<Option<std::path::PathBuf>> {
-        if page == Page::Captions {
+        if page == Page::Models {
+            self.comparison.file
+        } else if page == Page::Captions {
             self.caption_media
         } else {
             self.transcript_media
@@ -1164,12 +1182,22 @@ impl Studio {
         });
     }
 
+    pub fn select_media(self, page: Page, path: std::path::PathBuf) {
+        if page == Page::Models {
+            if self.busy.get_untracked().is_some() {
+                return;
+            }
+            self.comparison.clear();
+        }
+        self.media(page).set(Some(path))
+    }
+
     pub fn file(self, page: Page) {
         spawn(async move {
             match pick_paths(nsh_core::file_dialog::OpenDialog::files()).await {
                 Ok(Some(paths)) => {
                     if let Some(path) = paths.into_iter().next() {
-                        self.media(page).set(Some(path))
+                        self.select_media(page, path)
                     }
                 }
                 Ok(None) => {}

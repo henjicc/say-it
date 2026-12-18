@@ -7,8 +7,7 @@ use sherpa_onnx::{
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Models {
-    pub paraformer: bool,
-    pub sense_voice: bool,
+    pub speech: [bool; SpeechModel::ALL.len()],
     pub punctuation: bool,
     pub polish: [Model; 3],
     pub text_engine: bool,
@@ -17,8 +16,7 @@ pub struct Models {
 impl Models {
     pub fn detect(p: &Preferences) -> Self {
         Self {
-            paraformer: Pack::speech(p, SpeechModel::Paraformer).is_ok(),
-            sense_voice: Pack::speech(p, SpeechModel::SenseVoice).is_ok(),
+            speech: SpeechModel::ALL.map(|model| Pack::speech(p, model).is_ok()),
             punctuation: Pack::punctuation(p).is_ok(),
             polish: Polish::ALL
                 .map(|model| llm_model(p, model).map_or(Model::Missing, |(_, kind)| kind)),
@@ -33,10 +31,7 @@ impl Models {
         }
     }
     pub fn has(self, model: SpeechModel) -> bool {
-        match model {
-            SpeechModel::Paraformer => self.paraformer,
-            SpeechModel::SenseVoice => self.sense_voice,
-        }
+        self.speech[model as usize]
     }
 }
 
@@ -46,13 +41,7 @@ struct Pack {
 }
 impl Pack {
     fn speech(p: &Preferences, model: SpeechModel) -> Result<Self, String> {
-        Self::load(
-            p,
-            match model {
-                SpeechModel::Paraformer => Package::Online,
-                SpeechModel::SenseVoice => Package::Sense,
-            },
-        )
+        Self::load(p, Package::Speech(model))
     }
     fn punctuation(p: &Preferences) -> Result<Self, String> {
         Self::load(p, Package::Punctuation)
@@ -180,7 +169,7 @@ impl Session {
                     0,
                 ))
             }
-            SpeechModel::SenseVoice => Ok(Self::Sentence(Sentence::new(
+            SpeechModel::SenseVoice | SpeechModel::FunAsr => Ok(Self::Sentence(Sentence::new(
                 pack,
                 !usage.uses_file_audio(),
             )?)),
@@ -244,7 +233,7 @@ impl Sentence {
         config.model_config.tokens = Some(pack.path("tokens")?);
         config.model_config.num_threads = online::int_param(params, "numThreads", 4);
         config.model_config.provider = Some("cpu".into());
-        let recognizer = OfflineRecognizer::create(&config).ok_or("无法启动 SenseVoice Small")?;
+        let recognizer = OfflineRecognizer::create(&config).ok_or("无法启动整句识别模型")?;
         let window = online::int_param(params, "vadWindowSize", 512);
         let silence = online::float_param(params, "vadMinSilenceDuration", 1.2);
         let speech = online::float_param(params, "vadMinSpeechDuration", 0.25);
@@ -354,6 +343,24 @@ impl Sentence {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[ignore = "需要本地 Fun-ASR-Nano 模型文件"]
+    fn fun_asr_offline_accepts_silent_audio() {
+        let mut prefs = Preferences::default();
+        prefs
+            .recognition
+            .insert(Recognition::File, SpeechModel::FunAsr);
+        let mut session = Session::new(&prefs, Recognition::File).unwrap();
+        let stop = AtomicBool::new(false);
+        assert!(
+            session
+                .accept(&[0f32; RATE], 1000, &stop)
+                .unwrap()
+                .finals
+                .is_empty()
+        );
+        assert!(session.finish(1000).unwrap().finals.is_empty())
+    }
     #[test]
     #[ignore = "需要本地 SenseVoice 和 CT-Transformer 模型文件"]
     fn offline_silence_and_punctuation_use_local_packs() {

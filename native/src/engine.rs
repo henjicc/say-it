@@ -1,5 +1,7 @@
 use crate::application::{Cue, LANGUAGES, Page, Preferences, Recognition, SpeechModel};
 use crate::{application::Polish, packs::Pack as Package};
+mod comparison;
+pub use comparison::Compared;
 mod meeting;
 pub(crate) mod mic;
 mod recognition;
@@ -143,6 +145,8 @@ impl Stage {
     }
 }
 pub enum Event {
+    CompareDuration(u64),
+    Compared(SpeechModel, Compared),
     Status(&'static str),
     Processing(Stage),
     Level(f32, u64),
@@ -378,6 +382,9 @@ impl Job {
     }
 
     pub fn run(&self) -> Result<String, String> {
+        if self.page == Page::Models {
+            return self.compare().map(|_| String::new());
+        }
         if let Source::Text(task, text) = &self.source {
             return self.transform(*task, text);
         }
@@ -499,24 +506,7 @@ impl Job {
             }
             receive(session.accept(pcm, elapsed, &self.stop)?)
         };
-        match &self.source {
-            Source::File(path, _) => {
-                self.send(Event::Status("正在转写"))?;
-                decode::decode_with_symphonia(
-                    path.to_str().ok_or("文件路径不是有效的 Unicode")?,
-                    &mut || {
-                        if self.stop.load(Ordering::Acquire) {
-                            Err("已取消转写".into())
-                        } else {
-                            Ok(())
-                        }
-                    },
-                    &mut feed,
-                )?;
-            }
-            Source::Live => self.record(&mut feed)?,
-            Source::Text(..) => unreachable!(),
-        }
+        self.audio(&mut feed)?;
         if self.page == Page::Dictation {
             self.send(Event::Processing(Stage::Recognize))?;
         }
@@ -550,6 +540,28 @@ impl Job {
             self.settings.process(&raw)
         }?;
         Ok(correct(&self.corrections, result))
+    }
+
+    fn audio(&self, feed: &mut impl FnMut(&[f32]) -> Result<(), String>) -> Result<(), String> {
+        match &self.source {
+            Source::File(path, _) => {
+                self.send(Event::Status("正在转写"))?;
+                decode::decode_with_symphonia(
+                    path.to_str().ok_or("文件路径不是有效的 Unicode")?,
+                    &mut || {
+                        if self.stop.load(Ordering::Acquire) {
+                            Err("已取消转写".into())
+                        } else {
+                            Ok(())
+                        }
+                    },
+                    feed,
+                )?;
+            }
+            Source::Live => self.record(feed)?,
+            Source::Text(..) => unreachable!(),
+        }
+        Ok(())
     }
 
     fn record(&self, feed: &mut impl FnMut(&[f32]) -> Result<(), String>) -> Result<(), String> {

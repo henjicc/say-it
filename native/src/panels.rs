@@ -81,6 +81,11 @@ pub fn sections(page: Page) -> Vec<(usize, &'static str, &'static str)> {
             (0, "用途", GRID),
             (1, "本地模型", "M3 4h18v6H3zM3 14h18v6H3zM6 7h1M6 17h1"),
             (2, "大模型服务", icon_path(Assistant)),
+            (
+                3,
+                "模型对比",
+                "M5 6a2 2 0 1 1 0-4 2 2 0 0 1 0 4M5 6v9q0 3 3 3h3m-3-3 3 3-3 3M19 18a2 2 0 1 1 0 4 2 2 0 0 1 0-4M19 18V9q0-3-3-3h-3m3-3-3 3 3 3",
+            ),
         ],
         Lexicon => vec![
             (0, "热词", "M5 9h15M4 15h15M10 3 6 21M18 3l-4 18"),
@@ -411,11 +416,14 @@ fn filters(s: Studio) -> View {
         .child(line("下次开始字幕时生效。", 12., theme().muted).mt(px(8.)))
 }
 
-fn dropzone(s: Studio, page: Page, edit: bool) -> View {
+pub fn dropzone(s: Studio, page: Page, edit: bool) -> View {
     let t = theme();
     let path = s.media(page);
     let hover = signal(false);
     let pick = move || {
+        if page == Page::Models && s.busy.get_untracked().is_some() {
+            return;
+        }
         if edit {
             s.import_captions()
         } else {
@@ -427,6 +435,9 @@ fn dropzone(s: Studio, page: Page, edit: bool) -> View {
         .on_file_drag_leave(move || hover.set(false))
         .on_file_drop(move |e: &FileDropEvent| {
             hover.set(false);
+            if page == Page::Models && s.busy.get_untracked().is_some() {
+                return;
+            }
             if let Some(file) = e
                 .uris
                 .first()
@@ -435,7 +446,7 @@ fn dropzone(s: Studio, page: Page, edit: bool) -> View {
                 if edit {
                     s.open_captions(file)
                 } else {
-                    path.set(Some(file))
+                    s.select_media(page, file)
                 }
             } else {
                 s.message.set("无法读取拖入的文件".into())
@@ -1051,6 +1062,7 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
         (Page::Models, 1) => body
             .when(!pro, |v| v.child(model_actions(s)))
             .child(crate::model_list::list(s, pro)),
+        (Page::Models, 3) if pro => crate::comparison::panel(s),
         (Page::Models, _) => crate::services::list(s),
         (Page::Lexicon, 1) => rules(s),
         (Page::Lexicon, 0) if pro => vocabulary(s),

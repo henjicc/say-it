@@ -3,6 +3,8 @@ use nsh_core::prelude::*;
 pub const ID: &str = "com.henjicc.sayit.nshbeta";
 pub mod application;
 #[cfg(any(windows, target_os = "macos"))]
+mod comparison;
+#[cfg(any(windows, target_os = "macos"))]
 mod cues;
 #[cfg(any(windows, target_os = "macos"))]
 pub(crate) use std::eprintln as dlog;

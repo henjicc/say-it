@@ -44,7 +44,7 @@ const ITEMS: &[Hit] = &[
         "本地模型",
         "模型目录",
         "本地模型",
-        "离线 模型包 识别 local models offline pack Paraformer SenseVoice",
+        "离线 模型包 识别 local models offline pack Paraformer SenseVoice Fun-ASR FunASR Nano 标点 Polish",
     ),
     hit(
         Models,
@@ -53,6 +53,14 @@ const ITEMS: &[Hit] = &[
         "添加大模型服务",
         "大模型服务",
         "供应商 api key 密钥 openai provider",
+    ),
+    hit(
+        Models,
+        3,
+        "识别模型对比",
+        "模型对比",
+        "模型对比",
+        "录音 音频文件 识别效果 compare comparison",
     ),
     hit(
         Dictation,
@@ -566,6 +574,8 @@ mod tests {
         assert_eq!(matches("麦克风")[0].page, Dictation);
         assert_eq!(matches("模型")[0].label, "本地模型");
         assert_eq!(matches("  ASR   模型 ")[0].page, Models);
+        assert_eq!(matches("模型对比")[0].tab, 3);
+        assert_eq!(matches("Fun-ASR")[0].tab, 1);
         assert!(matches("   ").is_empty());
     }
 }

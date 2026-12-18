@@ -1,5 +1,5 @@
 use crate::{
-    application::{Polish, Preferences},
+    application::{Polish, Preferences, SpeechModel},
     engine::{self, Model},
 };
 use nsh_core::prelude::*;
@@ -18,8 +18,7 @@ static ROOT: OnceLock<PathBuf> = OnceLock::new();
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Pack {
-    Sense,
-    Online,
+    Speech(SpeechModel),
     Text(Polish),
     Punctuation,
 }
@@ -54,9 +53,10 @@ struct Download {
 }
 
 impl Pack {
-    pub const ALL: [Self; 6] = [
-        Self::Sense,
-        Self::Online,
+    pub const ALL: [Self; 7] = [
+        Self::Speech(SpeechModel::FunAsr),
+        Self::Speech(SpeechModel::SenseVoice),
+        Self::Speech(SpeechModel::Paraformer),
         Self::Text(Polish::Large),
         Self::Text(Polish::Balanced),
         Self::Text(Polish::Light),
@@ -64,11 +64,15 @@ impl Pack {
     ];
     fn source(self) -> (&'static str, &'static str) {
         match self {
-            Self::Sense => (
+            Self::Speech(SpeechModel::FunAsr) => (
+                "funasr-nano-ctc",
+                include_str!("../../model-packs/funasr-nano-ctc-int8.json"),
+            ),
+            Self::Speech(SpeechModel::SenseVoice) => (
                 "sensevoice-small",
                 include_str!("../../model-packs/sensevoice-small-int8.json"),
             ),
-            Self::Online => (
+            Self::Speech(SpeechModel::Paraformer) => (
                 "paraformer-online",
                 include_str!("../../model-packs/paraformer-online-int8.json"),
             ),
@@ -91,7 +95,7 @@ impl Pack {
         }
     }
     pub fn manifest(self) -> &'static Manifest {
-        static CATALOG: LazyLock<[Manifest; 6]> = LazyLock::new(|| {
+        static CATALOG: LazyLock<[Manifest; Pack::ALL.len()]> = LazyLock::new(|| {
             Pack::ALL.map(|v| {
                 serde_json::from_str::<Document>(v.source().1)
                     .expect("内置模型清单格式错误")
@@ -130,8 +134,7 @@ impl Pack {
     }
     pub fn status(self, models: engine::Models) -> Model {
         let ready = match self {
-            Self::Sense => models.sense_voice,
-            Self::Online => models.paraformer,
+            Self::Speech(m) => models.has(m),
             Self::Text(model) => return models.polish[model as usize],
             Self::Punctuation => models.punctuation,
         };
@@ -410,8 +413,11 @@ mod tests {
     use super::*;
     #[test]
     fn queue_only_starts_the_next_pack_after_success() {
-        let mut pending = vec![Pack::Sense, Pack::Punctuation];
-        assert_eq!(advance(&mut pending, &Ok(true)), Some(Pack::Sense));
+        let mut pending = vec![Pack::Speech(SpeechModel::SenseVoice), Pack::Punctuation];
+        assert_eq!(
+            advance(&mut pending, &Ok(true)),
+            Some(Pack::Speech(SpeechModel::SenseVoice))
+        );
         assert_eq!(pending, [Pack::Punctuation]);
         for end in [Ok(false), Err("校验失败".into())] {
             let mut tail = pending.clone();
@@ -455,10 +461,18 @@ mod tests {
         fs::create_dir(&stage).unwrap();
         let (tx, control) = watch::channel(Command::Pause);
         let (report, _) = mpsc::unbounded_channel();
-        let (result, _) = tokio::join!(transfer(Pack::Sense, &stage, control, report), async {
-            tokio::task::yield_now().await;
-            tx.send(Command::Cancel).unwrap();
-        });
+        let (result, _) = tokio::join!(
+            transfer(
+                Pack::Speech(SpeechModel::SenseVoice),
+                &stage,
+                control,
+                report
+            ),
+            async {
+                tokio::task::yield_now().await;
+                tx.send(Command::Cancel).unwrap();
+            }
+        );
         fs::remove_dir_all(&stage).unwrap();
         assert!(!result.unwrap());
     }

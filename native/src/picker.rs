@@ -74,6 +74,7 @@ pub enum Picker {
     HistoryType,
     HistoryStatus,
     Asr(Recognition),
+    Compare(usize),
     Polish,
     SubtitleModel,
     Usage(engine::Task),
@@ -147,6 +148,7 @@ impl Picker {
             Self::HistoryType => "任务类型",
             Self::HistoryStatus => "结果状态",
             Self::Asr(_) => "识别模型",
+            Self::Compare(_) => "选择语音识别模型",
             Self::Polish => "润色模型",
             Self::SubtitleModel => "字幕翻译模型",
             Self::Usage(task) => task.usage(),
@@ -169,6 +171,15 @@ impl Picker {
             Self::Anchor => s.prefs.with(|p| ANCHORS[p.style.position].into()),
             Self::Font => s.prefs.with(|p| p.style.font.clone()),
             Self::Language => s.prefs.with(|p| application::LANGUAGES[p.language].into()),
+            Self::Compare(i) => s.prefs.with(|p| {
+                p.comparison
+                    .slots
+                    .get(i)
+                    .copied()
+                    .flatten()
+                    .map_or("不选择模型", |m| m.title(p.comparison.usage()))
+                    .into()
+            }),
             Self::Asr(usage) => {
                 let model = s.prefs.with(|p| p.speech_model(usage));
                 if s.available.get().has(model) {
@@ -227,7 +238,13 @@ impl Picker {
                 }));
                 Ok(list)
             }
-            Self::Asr(usage) => Ok([SpeechModel::Paraformer, SpeechModel::SenseVoice]
+            Self::Compare(_) => {
+                let mut entries =
+                    Self::Asr(s.prefs.with_untracked(|p| p.comparison.usage())).options(s)?;
+                entries.insert(0, "不选择模型".into());
+                Ok(entries)
+            }
+            Self::Asr(usage) => Ok(SpeechModel::ALL
                 .into_iter()
                 .filter(|m| s.available.get().has(*m))
                 .map(|m| m.title(usage).to_owned())
@@ -285,14 +302,22 @@ impl Picker {
                     }
                 }
             }),
+            Self::Compare(i) => s.prefs.update(|p| {
+                let usage = p.comparison.usage();
+                if let Some(slot) = p.comparison.slots.get_mut(i) {
+                    *slot = SpeechModel::ALL
+                        .into_iter()
+                        .find(|m| entries.with_untracked(|v| v[index] == m.title(usage)))
+                }
+            }),
             Self::Asr(usage) => s.prefs.update(|p| {
                 let name = entries.with_untracked(|list| list[index].clone());
-                let selected = if name == SpeechModel::SenseVoice.title(usage) {
-                    SpeechModel::SenseVoice
-                } else {
-                    SpeechModel::Paraformer
-                };
-                p.recognition.insert(usage, selected);
+                if let Some(model) = SpeechModel::ALL
+                    .into_iter()
+                    .find(|m| m.title(usage) == name)
+                {
+                    p.recognition.insert(usage, model);
+                }
             }),
             Self::Polish | Self::SubtitleModel => {
                 if let Some(model) = Polish::ALL
@@ -330,16 +355,21 @@ pub fn dropdown(s: Studio, kind: Picker) -> View {
     };
     let category = move |v: &str| match kind {
         Picker::Asr(usage)
-            if usage.uses_file_audio() && v == SpeechModel::SenseVoice.title(usage) =>
+            if usage.uses_file_audio() && v != SpeechModel::Paraformer.title(usage) =>
         {
             2
         }
         _ => 1,
     };
-    let standalone = matches!(kind, Picker::HistoryType | Picker::HistoryStatus);
+    let compare = matches!(kind, Picker::Compare(_));
+    let standalone = compare || matches!(kind, Picker::HistoryType | Picker::HistoryStatus);
     let model = matches!(
         kind,
-        Picker::Asr(_) | Picker::Polish | Picker::SubtitleModel | Picker::Usage(_)
+        Picker::Asr(_)
+            | Picker::Compare(_)
+            | Picker::Polish
+            | Picker::SubtitleModel
+            | Picker::Usage(_)
     );
     let (enter_ms, leave_ms) = if model { (220., 170.) } else { (150., 115.) };
     let t = theme();
@@ -351,6 +381,7 @@ pub fn dropdown(s: Studio, kind: Picker) -> View {
     let loading = signal(false);
     let disabled = move || {
         loading.get()
+            || compare && s.busy.get().is_some()
             || kind == Picker::CueHold && !s.prefs.with(|p| p.cues.hold)
             || matches!(kind, Picker::CaptionSource | Picker::Asr(_))
                 && s.busy.get() == Some((Page::Captions, Activity::Mic))
@@ -654,7 +685,9 @@ pub fn dropdown(s: Studio, kind: Picker) -> View {
             }
         })
         .hover(move |v| v.bg(rgb(t.well)).border_color(rgb(t.line)))
-        .when(model, |v| v.child(icon(Page::Models, t.subtle, 15.)))
+        .when(model && !compare, |v| {
+            v.child(icon(Page::Models, t.subtle, 15.))
+        })
         .child(
             text(move || {
                 selected.with(|v| {
@@ -687,7 +720,13 @@ pub fn dropdown(s: Studio, kind: Picker) -> View {
     }
     view()
         .flex_col()
-        .child(if standalone {
+        .child(if compare {
+            trigger
+                .w_full()
+                .max_w(relative(1.))
+                .h(px(32.))
+                .justify_between()
+        } else if standalone {
             trigger
                 .w(px(160.))
                 .max_w(px(160.))
@@ -1035,7 +1074,13 @@ pub fn dropdown(s: Studio, kind: Picker) -> View {
                                     |v| {
                                         v.child(button("管理模型", false, move || {
                                             close();
-                                            s.go(Page::Models)
+                                            if s.try_go(Page::Models) {
+                                                s.tab.set(if matches!(kind, Picker::Usage(_)) {
+                                                    2
+                                                } else {
+                                                    1
+                                                })
+                                            }
                                         }))
                                     },
                                 ),
