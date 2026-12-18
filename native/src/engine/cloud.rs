@@ -228,13 +228,28 @@ impl Drop for Process {
     }
 }
 impl Process {
+    fn encode(request: &impl serde::Serialize) -> Result<Zeroizing<Vec<u8>>, String> {
+        serde_json::to_vec(request)
+            .map(Zeroizing::new)
+            .map_err(|_| "无法编码服务参数".into())
+    }
     fn start(mut request: Request) -> Result<Self, String> {
-        let mut header =
-            Zeroizing::new(serde_json::to_vec(&request).map_err(|_| "无法编码服务参数")?);
+        let task = if request.interpret.is_some() {
+            "同传"
+        } else if request.translation.is_some() {
+            "翻译"
+        } else {
+            "识别"
+        };
+        let header = Self::encode(&request);
         zeroize::Zeroize::zeroize(&mut request.key);
+        Self::launch(task, header?)
+    }
+
+    fn launch(task: &'static str, mut header: Zeroizing<Vec<u8>>) -> Result<Self, String> {
         header.push(b'\n');
         if header.len() as u64 >= wire::MAX_HEADER {
-            return Err("热词与上下文过长".into());
+            return Err(format!("{task}内容过长"));
         }
         let child = command()?
             .spawn()
@@ -242,13 +257,7 @@ impl Process {
         let (input, rx) = mpsc::sync_channel::<Vec<u8>>(64);
         let (tx, replies) = mpsc::sync_channel(128);
         let mut process = Self {
-            task: if request.interpret.is_some() {
-                "同传"
-            } else if request.translation.is_some() {
-                "翻译"
-            } else {
-                "识别"
-            },
+            task,
             child,
             input,
             replies,
@@ -313,6 +322,35 @@ impl Process {
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
             }
         }
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn read_aloud(
+    provider: wire::VoiceProvider,
+    account: String,
+    dir: Option<PathBuf>,
+    answer: String,
+    cancel: &crate::cancellation::CancellationFlag,
+) -> Result<(), String> {
+    if cancel.load(Ordering::Acquire) {
+        return Ok(());
+    }
+    let key = crate::services::credential(dir, &account)?.ok_or("请重新配置语音播报密钥")?;
+    let mut request = wire::ReadAloud {
+        voice_provider: provider,
+        key,
+        answer,
+    };
+    let header = Process::encode(&request);
+    zeroize::Zeroize::zeroize(&mut request.key);
+    if cancel.load(Ordering::Acquire) {
+        return Ok(());
+    }
+    let process = Process::launch("播报", header?)?;
+    match process.next(cancel, Instant::now() + Duration::from_secs(1800))? {
+        Reply::Done => Ok(()),
+        _ => Err("无效的播报响应".into()),
     }
 }
 

@@ -63,11 +63,17 @@ pub(crate) enum TtsBackend {
 
 /// 根据当前智能助手所选的大模型供应商自动解析配套的 TTS 能力；无配套能力或缺少对应密钥时返回 `None`。
 pub(crate) fn resolve_tts_backend(profile: &ProviderProfile) -> Option<TtsBackend> {
+    // 火山 TTS 走豆包语音密钥，仅配置方舟密钥时不可用。
+    if !has_non_empty_key(profile, "apiKey") {
+        return None;
+    }
+    with_speech_key(profile)
+}
+
+/// 调用方已从凭据库取得对应供应商的语音密钥，配置中不需要密钥副本。
+pub(crate) fn with_speech_key(profile: &ProviderProfile) -> Option<TtsBackend> {
     match profile.kind.as_str() {
         "llm:deepseek" => {
-            if !has_non_empty_key(profile, "apiKey") {
-                return None;
-            }
             let custom_base_url = profile
                 .config
                 .get("endpoint")
@@ -82,19 +88,12 @@ pub(crate) fn resolve_tts_backend(profile: &ProviderProfile) -> Option<TtsBacken
             })
         }
         "sdk:bailian" => {
-            if !has_non_empty_key(profile, "apiKey") {
-                return None;
-            }
             Some(TtsBackend::Bailian {
                 profile: profile.clone(),
                 voice_id: BAILIAN_DEFAULT_VOICE_ID.to_string(),
             })
         }
         "sdk:volcengine" => {
-            // 火山 TTS 走豆包语音密钥（`apiKey`），仅配置方舟密钥（`arkApiKey`）时不可用。
-            if !has_non_empty_key(profile, "apiKey") {
-                return None;
-            }
             Some(TtsBackend::Volcengine {
                 profile: profile.clone(),
             })

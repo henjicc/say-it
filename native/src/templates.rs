@@ -245,6 +245,8 @@ pub struct Assistant {
     #[serde(flatten)]
     pub languages: Languages,
     pub auto_fold: bool,
+    #[cfg(windows)]
+    pub auto_speak: Option<String>,
     #[serde(default)]
     pub reasoning: crate::services::Thinking,
 }
@@ -258,6 +260,8 @@ impl Default for Assistant {
             }),
             languages: Languages::default(),
             auto_fold: true,
+            #[cfg(windows)]
+            auto_speak: None,
             reasoning: crate::services::Thinking::Low,
         }
     }

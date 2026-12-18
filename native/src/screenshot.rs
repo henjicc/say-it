@@ -398,6 +398,17 @@ fn Preview() -> impl IntoElement {
                 _ => {}
             }
         }
+        Some("tts" | "speaking") => s.prefs.update(|p| {
+            p.services.push(application::Service {
+                id: "preview".into(),
+                endpoint: "https://api.deepseek.com/v1/chat/completions".into(),
+                model: "示例问答模型".into(),
+            });
+            p.selection
+                .routes
+                .insert(engine::Task::Ask.usage().into(), "preview".into());
+            p.assistant.auto_speak = Some("preview".into());
+        }),
         Some("cloud" | "defaultmodel") => s.prefs.update(|p| {
             p.services.push(application::Service {
                 id: "preview".into(),

@@ -343,6 +343,35 @@ pub fn manage(s: Studio, tab: usize, modal: bool) -> View {
             )
         })
 }
+#[cfg(windows)]
+fn capabilities(s: Studio) -> View {
+    let t = theme();
+    let badge = move |path: &str, active: bool, hint: String| {
+        view()
+            .w(px(28.))
+            .h(px(28.))
+            .rounded(px(6.))
+            .items_center()
+            .justify_center()
+            .focusable(true)
+            .label(hint.clone())
+            .tooltip(line(hint, 12., t.fg))
+            .transition_colors()
+            .duration(duration(FAST))
+            .bg(rgb(if active { t.soft } else { t.well }))
+            .when(!active, |v| v.opacity(0.55))
+            .child(glyph(path, if active { t.accent } else { t.subtle }, 14.))
+    };
+    view().child(when(move||s.prefs.with(|p|p.voice().is_some()),move||{
+        row("自动启用能力",dynamic(move||{
+            let level=s.prefs.with(|p|p.assistant.reasoning);
+            view().flex_row().gap(px(6.))
+                .child(badge("M12 5a3 3 0 0 0-6 0 4 4 0 0 0-2 6 4 4 0 0 0 1 6 4 4 0 0 0 7 2V5a3 3 0 0 1 6 0 4 4 0 0 1 2 6 4 4 0 0 1-1 6 4 4 0 0 1-7 2M6 5v2m12-2v2M8 13a4 4 0 0 0 4-4 4 4 0 0 0 4 4",level!=services::Thinking::Off,format!("深度思考：{}",level.label())))
+                .child(badge("M11 4 5 9H2v6h3l6 5zM15 9a4 4 0 0 1 0 6m3-9a8 8 0 0 1 0 12",true,"语音播报：已自动启用（回答卡片可一键朗读）".into()))
+        }))
+    }))
+}
+
 pub fn controls(s: Studio, tab: usize, pro: bool) -> View {
     let task = Task::assistant(tab).expect("助手功能");
     let body = view()
@@ -353,6 +382,8 @@ pub fn controls(s: Studio, tab: usize, pro: bool) -> View {
         })
         .child(dropdown(s, Picker::Usage(task)))
         .when(tab == 2, |v| {
+            #[cfg(windows)]
+            let v = v.child(capabilities(s));
             v.child(dropdown(s, Picker::Reasoning).tooltip(line(
                 "思考档位取决于所选模型，较高档位可能增加耗时和费用。",
                 12.,
@@ -376,6 +407,38 @@ pub fn controls(s: Studio, tab: usize, pro: bool) -> View {
                 theme().fg,
             )),
         )
+        .child(when(
+            move || s.prefs.with(|p| p.voice().is_some()),
+            move || {
+                let t = theme();
+                view()
+                    .child(
+                        toggle(
+                            "回答完成后自动语音播报",
+                            move || s.prefs.with(|p| p.auto_speak()),
+                            move || {
+                                s.prefs.update(|p| {
+                                    p.assistant.auto_speak = if p.auto_speak() {
+                                        None
+                                    } else {
+                                        p.service(Task::Ask).map(|v| v.id.clone())
+                                    }
+                                })
+                            },
+                        )
+                        .tooltip(line(
+                            "所选模型配套支持语音合成时，回答生成完毕自动朗读。",
+                            12.,
+                            t.fg,
+                        )),
+                    )
+                    .child(line(
+                        "朗读会将回答发送给配套的语音服务，可能收费。",
+                        12.,
+                        t.muted,
+                    ))
+            },
+        ))
         .child(row(
             "历史记录",
             button("查看", false, move || {

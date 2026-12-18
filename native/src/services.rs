@@ -97,6 +97,34 @@ pub const DICTATION_POLISH: &str = "语音输入整理";
 pub const DEFAULT_MODEL: &str = "默认大模型";
 pub const FOLLOW: &str = "跟随默认大模型";
 impl Preferences {
+    #[cfg(windows)]
+    pub(crate) fn voice(&self) -> Option<(engine::cloud::wire::VoiceProvider, String)> {
+        use engine::cloud::wire::VoiceProvider::*;
+        let service = self.service(Task::Ask)?;
+        // 只有官方问答地址能复用对应凭据。方舟和豆包语音使用不同密钥。
+        match service.endpoint.as_str() {
+            "https://api.deepseek.com/v1/chat/completions"
+            | "https://api.deepseek.com/chat/completions" => Some((DeepSeek, service.account())),
+            "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions" => {
+                Some((Bailian, service.account()))
+            }
+            "https://ark.cn-beijing.volces.com/api/v3/chat/completions"
+                if self.asr_keys.contains("volcengine") =>
+            {
+                Some((Volcengine, engine::cloud::account("volcengine")))
+            }
+            _ => None,
+        }
+    }
+    #[cfg(windows)]
+    pub(crate) fn auto_speak(&self) -> bool {
+        self.assistant
+            .auto_speak
+            .as_ref()
+            .is_some_and(|id| self.service(Task::Ask).is_some_and(|s| &s.id == id))
+            && self.voice().is_some()
+    }
+
     fn caption_service_id(&self) -> Option<&str> {
         if !self.cloud_captions() {
             return None;
@@ -267,6 +295,10 @@ impl Preferences {
         self.services.iter().find(|v| v.id == id)
     }
     fn remove_service(&mut self, id: &str) {
+        #[cfg(windows)]
+        if self.assistant.auto_speak.as_deref() == Some(id) {
+            self.assistant.auto_speak = None;
+        }
         if self.dictation_service().is_some_and(|s| s.id == id) {
             self.polish = false;
         }
@@ -677,6 +709,41 @@ pub(crate) mod tests {
         p.switch_execution(ExecutionMode::Cloud, INSTALLED);
         assert!(p.uses_service(Task::Translate));
         assert!(p.service(Task::Translate).is_none());
+    }
+    #[test]
+    #[cfg(windows)]
+    fn answer_voice_binds_only_to_explicit_official_services() {
+        use engine::cloud::wire::VoiceProvider;
+        let mut p = Preferences::default();
+        p.selection
+            .routes
+            .insert(Task::Ask.usage().into(), "test".into());
+        p.services.push(Service {
+            id: "test".into(),
+            model: "fixture".into(),
+            endpoint: "https://api.deepseek.com.example.org/v1/chat/completions".into(),
+        });
+        assert!(p.voice().is_none());
+        p.services[0].endpoint = "https://api.deepseek.com/v1/chat/completions".into();
+        assert_eq!(
+            p.voice(),
+            Some((VoiceProvider::DeepSeek, p.services[0].account()))
+        );
+        assert!(!p.auto_speak());
+        p.services[0].endpoint = "https://ark.cn-beijing.volces.com/api/v3/chat/completions".into();
+        assert!(p.voice().is_none());
+        p.asr_keys.insert("volcengine".into());
+        assert_eq!(
+            p.voice(),
+            Some((
+                VoiceProvider::Volcengine,
+                engine::cloud::account("volcengine")
+            ))
+        );
+        p.assistant.auto_speak = Some("test".into());
+        assert!(p.auto_speak());
+        p.execution = ExecutionMode::Local;
+        assert!(!p.auto_speak());
     }
     #[test]
     fn service_targets_require_transport_security_and_keep_credentials_separate() {

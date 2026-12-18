@@ -99,6 +99,19 @@ pub(crate) enum PackageResult {
     Installed(Vec<Connector>, Vec<String>),
     Preview(Inspection),
 }
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) enum VoiceProvider {
+    DeepSeek,
+    Bailian,
+    Volcengine,
+}
+#[derive(Serialize, Deserialize)]
+pub(crate) struct ReadAloud {
+    pub voice_provider: VoiceProvider,
+    pub key: String,
+    pub answer: String,
+}
+
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Translation {
     pub source: String,

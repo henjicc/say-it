@@ -945,6 +945,9 @@ impl Studio {
             Source::Live | Source::Interpret(_) => Activity::Mic,
             Source::File(..) => Activity::File,
         };
+        #[cfg(windows)]
+        let speaker = matches!(source, Source::Live | Source::Interpret(_))
+            .then(|| self.answer.with(|c| c.before_capture()));
         let meeting = if activity == Activity::Preparing {
             self.meters.set([Some([0.; 4]); 2]);
             let Some(dir) = self.meetings_dir() else {
@@ -1080,6 +1083,11 @@ impl Studio {
             .name("sayit-local".into())
             .spawn(move || {
                 let tx = job.tx.clone();
+                // 等朗读进程释放音频输出后再启动采集，避免录入朗读尾音。只在工作线程等待。
+                #[cfg(windows)]
+                if let Some(speaker) = speaker {
+                    drop(speaker.lock().unwrap_or_else(|e| e.into_inner()));
+                }
                 let event = match (meeting, trace) {
                     (Some(dir), _) => match job.record_meeting(&dir) {
                         Ok((path, warning)) => Update::Recorded(path, warning),
@@ -1110,6 +1118,8 @@ impl Studio {
 
     pub fn quit(self) {
         self.exiting.replace(true);
+        #[cfg(windows)]
+        self.answer.with(|c| c.stop_speech());
         self.plugins.cancel_refresh();
         if self.downloads.progress.get_untracked().is_some() {
             self.downloads.command(crate::packs::Command::Cancel);

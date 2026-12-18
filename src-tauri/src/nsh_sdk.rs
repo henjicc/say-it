@@ -136,6 +136,48 @@ fn translate(
     }
 }
 
+fn read_aloud(task: crate::nsh_wire::ReadAloud) -> Result<(), String> {
+    use crate::application::assistant_tts;
+    use crate::nsh_wire::VoiceProvider;
+    let key = Zeroizing::new(task.key);
+    let profile = match task.voice_provider {
+        VoiceProvider::Bailian => providers::bailian_profile(),
+        VoiceProvider::Volcengine => providers::volcengine_profile(),
+        VoiceProvider::DeepSeek => ProviderProfile {
+            id: "llm-deepseek".into(),
+            kind: "llm:deepseek".into(),
+            display_name: "DeepSeek".into(),
+            auth_kind: "api-key".into(),
+            enabled: true,
+            keep_loaded: false,
+            capabilities: vec!["llm".into()],
+            config: serde_json::json!({}),
+            config_fields: Vec::new(),
+            actions: Vec::new(),
+        },
+    };
+    let keys = credentials(&profile.id, key)?;
+    let backend = assistant_tts::with_speech_key(&profile).ok_or("当前服务不支持语音播报")?;
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let disconnected = cancel.clone();
+    // 父进程关闭管道时停止合成和播放，不能留下独立播音的后台进程。
+    std::thread::Builder::new()
+        .name("nsh-voice-lifetime".into())
+        .spawn(move || {
+            let _ = io::stdin().read(&mut [0u8; 1]);
+            disconnected.cancel();
+        })
+        .map_err(|_| "无法监听语音播报会话")?;
+    tauri::async_runtime::block_on(assistant_tts::speak_answer(
+        backend,
+        keys,
+        &task.answer,
+        cancel,
+    ))
+    .map_err(|_| "播报失败，请检查语音权限、额度和输出设备")?;
+    send(Reply::Done)
+}
+
 fn dispatch() -> Result<(), String> {
     let mut header = Zeroizing::new(Vec::new());
     io::stdin()
@@ -147,10 +189,15 @@ fn dispatch() -> Result<(), String> {
     #[serde(untagged)]
     enum Command {
         Speech(Request),
+        ReadAloud(crate::nsh_wire::ReadAloud),
         Packages(crate::nsh_wire::Packages),
     }
     let mut request = match serde_json::from_slice(&header).map_err(|_| "无效的工作任务")? {
         Command::Speech(task) => task,
+        Command::ReadAloud(task) => {
+            drop(header);
+            return read_aloud(task);
+        }
         Command::Packages(op) => {
             return send(Reply::Packages(providers::plugin_package::native::run(op)?))
         }
@@ -605,6 +652,16 @@ mod tests {
         assert!(translation_profile("qwen-mt-lite", "bailian").is_ok());
         assert!(translation_profile("qwen-mt-lite", "volcengine").is_err());
         assert!(translation_profile("seed-asr-realtime-2.0", "volcengine").is_err());
+    }
+    #[test]
+    fn speech_playback_requires_a_scoped_key_before_synthesis() {
+        assert!(read_aloud(crate::nsh_wire::ReadAloud {
+            voice_provider: crate::nsh_wire::VoiceProvider::Bailian,
+            answer: "测试朗读".into(),
+            key: String::new(),
+        })
+        .unwrap_err()
+        .contains("API Key"));
     }
     #[test]
     fn worker_rejects_cross_provider_and_wrong_audio_mode() {

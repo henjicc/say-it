@@ -180,6 +180,8 @@ pub struct Session {
     monitor: Option<Monitor>,
     dock: Option<(Option<(i32, i32)>, DockEdge)>,
     focused: bool,
+    speech: Option<crate::cancellation::CancelOnDrop>,
+    speaker: std::sync::Arc<std::sync::Mutex<()>>,
 }
 fn fresh(label: &str) -> AnswerView {
     AnswerView {
@@ -216,6 +218,7 @@ impl Session {
         if self.parked.len() >= MAX_BUBBLES - 1 {
             return Err("请先关闭一个挂起的对话。".into());
         }
+        self.stop_speech();
         self.parked.push(Parked {
             view: std::mem::take(&mut self.view),
             service: self.service.take(),
@@ -245,6 +248,7 @@ impl Session {
                 return;
             }
         };
+        self.view.tts_supported = s.prefs.with_untracked(|p| self.supports_speech(p));
         self.monitor = Some(m);
         let mut pointer = m.pointer;
         let mut motion = MotionKind::Appear;
@@ -342,6 +346,7 @@ impl Session {
         }
     }
     fn close(&mut self, s: Studio) {
+        self.stop_speech();
         if self.pending != Pending::None {
             self.pending = Pending::Discard;
             s.stop();
@@ -415,6 +420,62 @@ impl Session {
         }
         Ok(())
     }
+    fn supports_speech(&self, p: &crate::application::Preferences) -> bool {
+        self.service.is_some()
+            && p.service(Task::Ask) == self.service.as_ref()
+            && p.voice().is_some()
+    }
+
+    pub(crate) fn stop_speech(&mut self) {
+        self.speech = None;
+        self.view.tts_playing = false;
+    }
+    pub(crate) fn before_capture(&mut self) -> std::sync::Arc<std::sync::Mutex<()>> {
+        if self.view.tts_playing {
+            self.stop_speech();
+            self.update();
+        }
+        self.speaker.clone()
+    }
+    fn speak(&mut self, s: Studio) -> Result<(), String> {
+        self.check_service(s)?;
+        if s.preview || s.exiting.get() || self.view.streaming || self.view.text.trim().is_empty() {
+            return Err("没有可朗读的回答".into());
+        }
+        let (provider, account) = s
+            .prefs
+            .with_untracked(|p| p.voice())
+            .ok_or("当前模型不支持语音播报")?;
+        let answer = self.view.text.clone();
+        let dir = crate::services::directory();
+        let cancel = std::sync::Arc::new(crate::cancellation::CancellationFlag::new(false));
+        let speaker = self.speaker.clone();
+        self.speech = Some(cancel.cancel_on_drop());
+        self.view.tts_playing = true;
+        self.view.error = None;
+        self.update();
+        spawn(async move {
+            let flag = cancel.clone();
+            let result = nsh_core::element::blocking(move || {
+                let _playing = speaker.lock().map_err(|_| "语音播放线程异常退出")?;
+                crate::engine::cloud::read_aloud(provider, account, dir, answer, &flag)
+            })
+            .await
+            .map_err(|_| "语音播报线程退出".to_owned())
+            .and_then(|v| v);
+            if cancel.load(std::sync::atomic::Ordering::Acquire) || s.exiting.get() {
+                return;
+            }
+            s.answer.with(|c| {
+                c.stop_speech();
+                if let Err(e) = result {
+                    c.view.error = Some(e)
+                }
+                c.update();
+            });
+        });
+        Ok(())
+    }
     pub fn resume(&self, s: Studio) -> Result<Source, String> {
         self.check_service(s)?;
         Ok(Source::Text(Task::Ask, self.steered_prompt()?))
@@ -454,6 +515,8 @@ impl Session {
             view.question = Some(question);
         }
         let prompt = conversation(&view)?;
+        self.stop_speech();
+        view.tts_playing = false;
         view.text.clear();
         view.reasoning.clear();
         view.steps.clear();
@@ -555,6 +618,12 @@ impl Session {
                         record.question_service = self.service.clone();
                         s.history.insert(record, false, s.message);
                     }
+                    if self.view.tts_supported
+                        && s.prefs.with_untracked(|p| p.auto_speak())
+                        && let Err(e) = self.speak(s)
+                    {
+                        self.view.error = Some(e);
+                    }
                 } else {
                     let reason = match result {
                         Err(e) if !cancelled => e.clone(),
@@ -610,6 +679,7 @@ impl Session {
                 if self.service != record.question_service {
                     self.view.can_follow_up = false;
                     self.service = None;
+                    self.view.tts_supported = false;
                     self.view.label = "历史记录".into();
                     self.view.error = Some("问答模型已切换，当前记录仅供查看。".into());
                 }
@@ -647,6 +717,8 @@ impl Session {
                 {
                     return Err("请在助手主界面确认云端语音输入，或选择本地识别模型。".into());
                 }
+                self.stop_speech();
+                self.update();
                 self.pending = Pending::Voice;
                 post(Command::Voice {
                     active: true,
@@ -718,7 +790,13 @@ impl Session {
             Regenerate | StartVoice | SelectHistory(_) | NewSession => {
                 return Err("请先结束当前任务。".into());
             }
-            ToggleScreen | ToggleWeb | ToggleTts | Insert | RespondPermission { .. } => {
+            ToggleTts if self.view.tts_playing => {
+                self.stop_speech();
+                self.update();
+            }
+            ToggleTts if !busy => self.speak(s)?,
+            ToggleTts => return Err("请先结束当前任务。".into()),
+            ToggleScreen | ToggleWeb | Insert | RespondPermission { .. } => {
                 return Err("当前模型不支持此操作。".into());
             }
         }
@@ -833,6 +911,24 @@ fn conversation(view: &AnswerView) -> Result<String, String> {
 pub fn attach(s: Studio) {
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     ACTIONS.set(tx).expect("助手窗口只初始化一次");
+    effect(move || {
+        if s.exiting.get() {
+            return;
+        }
+        s.prefs.with(|p| {
+            s.answer.with(|c| {
+                let supported = c.supports_speech(p);
+                let stopping = c.view.tts_playing && !supported;
+                if stopping {
+                    c.stop_speech();
+                }
+                if stopping || c.view.tts_supported != supported {
+                    c.view.tts_supported = supported;
+                    c.update()
+                }
+            })
+        })
+    });
     effect(move || host::set_look(look(dark(), s.prefs.with(|p| p.colors))));
     spawn(async move {
         while let Some(action) = rx.recv().await {
@@ -1007,6 +1103,8 @@ pub fn snapshot(
     view.question = Some(question.into());
     view.can_follow_up = true;
     view.streaming = busy;
+    view.tts_supported = matches!(popup, Some("tts" | "speaking"));
+    view.tts_playing = popup == Some("speaking");
     if popup == Some("supplement") {
         supplement(&mut view, "用三句话概括");
     }
@@ -1181,6 +1279,19 @@ mod tests {
         assert_eq!(session.view.text, "前后");
     }
 
+    #[test]
+    fn parking_an_answer_stops_its_voice_and_clears_playback_state() {
+        let flag = std::sync::Arc::new(crate::cancellation::CancellationFlag::new(false));
+        let mut c = Session {
+            mode: Mode::Open,
+            speech: Some(flag.cancel_on_drop()),
+            ..Default::default()
+        };
+        c.view.tts_playing = true;
+        c.park().unwrap();
+        assert!(flag.load(std::sync::atomic::Ordering::Acquire));
+        assert!(!c.parked[0].view.tts_playing);
+    }
     #[test]
     fn answer_follow_up_keeps_turns_in_order_and_requires_a_question() {
         let mut v = fresh("提问");
