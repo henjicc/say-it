@@ -204,6 +204,31 @@ impl Preferences {
     }
 }
 
+pub(crate) fn polish_prompt(p: &Preferences) -> String {
+    format!(
+        "整理口述文字，纠正改口、补全标点，整理程度为{}，仅输出整理结果。",
+        ["标准", "轻度", "深度"][p.level]
+    )
+}
+#[derive(Clone, Copy, Default)]
+pub enum Thinking {
+    #[default]
+    Model,
+    Off,
+    Low,
+    High,
+}
+impl Thinking {
+    fn effort(self) -> Option<&'static str> {
+        match self {
+            Self::Model => None,
+            Self::Off => Some("none"),
+            Self::Low => Some("low"),
+            Self::High => Some("high"),
+        }
+    }
+}
+
 pub async fn request(
     service: &Service,
     dir: Option<PathBuf>,
@@ -218,10 +243,7 @@ pub async fn request(
             "将录音转写内容整理为{}，仅使用原文提供的信息。",
             ["会议纪要", "简报", "待办事项"][p.summary_style]
         ),
-        Task::Polish => format!(
-            "整理口述文字，纠正改口、补全标点，整理程度为{}，仅输出整理结果。",
-            ["标准", "轻度", "深度"][p.level]
-        ),
+        Task::Polish => polish_prompt(p),
     };
     complete(service, dir, &system, text).await
 }
@@ -232,6 +254,18 @@ pub async fn complete(
     system: &str,
     text: &str,
 ) -> Result<String, String> {
+    let mut response = chat(service, dir, system, text, None).await?;
+    let value = read_response(&mut response).await?;
+    response_text(&value)
+}
+
+pub(crate) async fn chat(
+    service: &Service,
+    dir: Option<PathBuf>,
+    system: &str,
+    text: &str,
+    stream: Option<Thinking>,
+) -> Result<reqwest::Response, String> {
     let url = endpoint(&service.endpoint)?;
     let vault = LocalCredentialVault::open(dir.ok_or("无法定位测试版凭据目录")?)?;
     let key = Zeroizing::new(vault.get(&service.account())?.ok_or("请重新填写 API Key")?);
@@ -241,24 +275,54 @@ pub async fn complete(
         .timeout(std::time::Duration::from_secs(90))
         .build()
         .map_err(|_| "无法初始化模型服务")?;
-    let mut response=client.post(url).bearer_auth(key.as_str()).json(&serde_json::json!({
+    let mut request = serde_json::json!({
         "model":service.model,"messages":[{"role":"system","content":system},{"role":"user","content":text}]
-    })).send().await.map_err(|e|if e.is_timeout(){"模型响应超时"}else{"连接模型服务失败，请检查服务地址"})?;
+    });
+    if let Some(effort) = stream {
+        request["stream"] = true.into();
+        request["stream_options"] = serde_json::json!({"include_usage":true});
+        if let Some(value) = effort.effort() {
+            request["reasoning_effort"] = value.into();
+        }
+    }
+    let response = client
+        .post(url)
+        .bearer_auth(key.as_str())
+        .json(&request)
+        .send()
+        .await
+        .map_err(|e| {
+            if e.is_timeout() {
+                "模型响应超时"
+            } else {
+                "连接模型服务失败，请检查服务地址"
+            }
+        })?;
     if !response.status().is_success() {
         return Err(format!(
             "模型请求失败（HTTP {}）",
             response.status().as_u16()
         ));
     }
+
+    Ok(response)
+}
+
+pub(crate) const MAX_REPLY_BYTES: usize = 4 * 1024 * 1024;
+pub(crate) async fn read_response(
+    response: &mut reqwest::Response,
+) -> Result<serde_json::Value, String> {
     let mut bytes = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(|_| "模型响应中断")? {
-        if bytes.len() + chunk.len() > 4 * 1024 * 1024 {
+        if bytes.len() + chunk.len() > MAX_REPLY_BYTES {
             return Err("模型返回内容过长".into());
         }
         bytes.extend_from_slice(&chunk);
     }
-    let value: serde_json::Value =
-        serde_json::from_slice(&bytes).map_err(|_| "服务返回的内容格式不正确")?;
+    serde_json::from_slice(&bytes).map_err(|_| "服务返回的内容格式不正确".into())
+}
+
+pub(crate) fn response_text(value: &serde_json::Value) -> Result<String, String> {
     value["choices"][0]["message"]["content"]
         .as_str()
         .map(str::trim)

@@ -34,7 +34,14 @@ pub fn tabs(page: Page) -> &'static [&'static str] {
         Page::Models => &["用途", "本地模型", "大模型服务"],
         Page::Lexicon => &["热词与上下文", "本地规则"],
         Page::History => &["本次运行"],
-        Page::Developer => &["统计", "运行记录", "智能处理测试", "原生窗口测试"],
+        Page::Developer => &[
+            "统计",
+            "运行记录",
+            "智能处理测试",
+            "模型测速",
+            "原生窗口测试",
+            "本地模型对比",
+        ],
         Page::Settings => &["通用与外观", "麦克风与提示音", "引导与关于"],
     }
 }
@@ -105,7 +112,9 @@ pub fn sections(page: Page) -> Vec<(usize, &'static str, &'static str)> {
             "M4 4v16h16M8 16v-4m5 4V6m5 10V9",
             icon_path(History),
             "M9 3h6M10 3v7L4 20h16l-6-10V3M8 14h8",
+            "M2 17a10 10 0 1 1 20 0M12 14l5-6",
             "M3 5h18v14H3zM3 10h18M6 7h1m2 0h1",
+            "M5 5h14v14H5zM9 9h6v6H9zM9 2v3m6-3v3M9 19v3m6-3v3M2 9h3m-3 6h3m14-6h3m-3 6h3",
         ]
         .into_iter()
         .enumerate()

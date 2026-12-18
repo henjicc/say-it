@@ -631,7 +631,7 @@ impl Studio {
                 self.message.set("请先输入文本".into());
                 return;
             }
-            Source::Text(..) | Source::Replay(_) => Activity::Processing,
+            Source::Text(..) | Source::Replay(_) | Source::Benchmark(_) => Activity::Processing,
             Source::Live if page == Page::Transcript => Activity::Preparing,
             Source::Live => Activity::Mic,
             Source::File(..) => Activity::File,
@@ -714,7 +714,8 @@ impl Studio {
             cancel,
             settings: {
                 let mut settings = self.prefs.get_untracked();
-                if page == Page::Developer {
+                if page == Page::Developer && matches!(source, Source::Text(..) | Source::Replay(_))
+                {
                     self.tools.apply_context(&mut settings);
                 }
                 settings
@@ -924,6 +925,7 @@ impl Studio {
             Update::Notice(message) => self.message.set(message),
             Update::CompareDuration(ms) => self.comparison.duration.set(ms),
             Update::Compared(model, event) => self.comparison.receive(model, event),
+            Update::Measured(row, round, sample) => self.tools.measure(row, round, sample),
             Update::NextReplay => {
                 if self.developer.get_untracked() {
                     self.tools.finish("成功");
@@ -1019,6 +1021,15 @@ impl Studio {
             }
             Update::Complete(result) => {
                 let cancelled = self.cancel.get().load(Ordering::Acquire);
+                if page == Page::Dictation && result.is_ok() && !cancelled && self.tools.tracking()
+                {
+                    self.tools.latest.set(self.cues.with(|v| {
+                        v.iter()
+                            .map(|c| c.text.as_str())
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    }));
+                }
                 self.tools.finish(if cancelled {
                     "已取消"
                 } else if result.is_ok() {

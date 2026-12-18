@@ -22,6 +22,8 @@ mod about;
 #[cfg(any(windows, target_os = "macos"))]
 mod audio_dsp;
 #[cfg(any(windows, target_os = "macos"))]
+mod benchmark;
+#[cfg(any(windows, target_os = "macos"))]
 #[path = "../../src-tauri/src/application/learning/correction.rs"]
 mod correction;
 #[cfg(any(windows, target_os = "macos"))]

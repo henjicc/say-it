@@ -419,6 +419,61 @@ pub fn value(label: &str, chevron: &str, f: impl Fn() + 'static) -> View {
         .child(line(label, 13., t.muted).min_w(px(0.)).truncate())
         .child(glyph(chevron, t.muted, 14.))
 }
+pub fn checkbox(
+    label: &str,
+    checked: impl Fn() -> bool + 'static,
+    flip: impl Fn() + 'static,
+) -> View {
+    let t = theme();
+    let active = computed(checked);
+    action(label, flip)
+        .role(AccessibilityRole::Checkbox)
+        .accessibility_state(move || {
+            let mut state = AccessibilityState::default();
+            state.checked = Some(if active.get() {
+                Checked::True
+            } else {
+                Checked::False
+            });
+            state
+        })
+        .flex_none()
+        .w(px(36.))
+        .mr(px(-9.))
+        .px(px(0.))
+        .child(
+            view()
+                .w(px(18.))
+                .h(px(18.))
+                .rounded(px(4.))
+                .border_1()
+                .items_center()
+                .justify_center()
+                .transition_colors()
+                .duration(duration(FAST))
+                .border_color(move || -> AdaptiveColor {
+                    rgb(if active.get() { t.control.bg } else { t.track }).into()
+                })
+                .bg(move || -> AdaptiveColor {
+                    rgb(if active.get() {
+                        t.control.bg
+                    } else {
+                        t.surface
+                    })
+                    .into()
+                })
+                .child(
+                    view()
+                        .transition()
+                        .duration(duration(FAST))
+                        .ease_out()
+                        .opacity(move || if active.get() { 1_f32 } else { 0. })
+                        .scale(move || if active.get() { 1_f32 } else { 0.5 })
+                        .child(glyph(CHECK, t.control.fg, 14.)),
+                ),
+        )
+}
+
 pub fn toggle(
     label: &'static str,
     checked: impl Fn() -> bool + 'static,

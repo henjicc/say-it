@@ -62,6 +62,7 @@ pub fn popup(s: Studio, kind: picker::Picker) -> bool {
         HistoryType => "type",
         HistoryStatus => "status",
         Run => "runs",
+        BenchScene => "scene",
         Compare(0) => "model",
         Compare(_) => "",
         Asr(application::Recognition::File) if s.page.get_untracked() == Page::Models => "model",
@@ -263,6 +264,7 @@ fn Preview() -> impl IntoElement {
         Some("developer") => s.developer.set(true),
         Some("filter") => s.modal.set(Some((Page::Captions, 4))),
         Some("bilingual") => s.prefs.update(|p| p.style.translate = true),
+        Some("benchmark" | "scene") if page == Page::Developer => benchmark::sample(s, tab == 5),
         Some("records" | "runs") if page == Page::Developer => developer::sample(s),
         Some("records") => {
             for kind in ["选区编辑", "翻译输入", "语音输入"] {

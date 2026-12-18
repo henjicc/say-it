@@ -81,6 +81,7 @@ pub enum Picker {
     HistoryType,
     HistoryStatus,
     Run,
+    BenchScene,
     Asr(Recognition),
     Compare(usize),
     Polish,
@@ -167,6 +168,7 @@ impl Picker {
             Self::HistoryType => "任务类型",
             Self::HistoryStatus => "结果状态",
             Self::Run => "选择运行记录",
+            Self::BenchScene => "场景",
             Self::Asr(_) => "识别模型",
             Self::Compare(_) => "选择语音识别模型",
             Self::Polish => "润色模型",
@@ -205,6 +207,9 @@ impl Picker {
             Self::HistoryType => HISTORY_TYPES[s.history_kind.get()].into(),
             Self::HistoryStatus => HISTORY_STATUS[s.history_status.get()].into(),
             Self::Run => s.tools.selection(),
+            Self::BenchScene => crate::engine::bench::SCENES[s.tools.bench[1].scene.get()]
+                .1
+                .into(),
             Self::Anchor => s.prefs.with(|p| ANCHORS[p.style.position].into()),
             Self::Font => s.prefs.with(|p| p.style.font.clone()),
             Self::Language => s.prefs.with(|p| application::LANGUAGES[p.language].into()),
@@ -287,6 +292,9 @@ impl Picker {
             Self::HistoryType => Ok(HISTORY_TYPES.map(str::to_owned).to_vec()),
             Self::HistoryStatus => Ok(HISTORY_STATUS.map(str::to_owned).to_vec()),
             Self::Run => Ok(s.tools.labels()),
+            Self::BenchScene => Ok(crate::engine::bench::SCENES
+                .map(|v| v.1.to_owned())
+                .to_vec()),
             Self::Anchor => Ok(ANCHORS.map(String::from).to_vec()),
             Self::Motion | Self::Fade => Ok(CURVES.map(String::from).to_vec()),
             Self::Language => Ok(application::LANGUAGES.map(String::from).to_vec()),
@@ -382,6 +390,7 @@ impl Picker {
             Self::Fade => s.prefs.update(|p| p.style.fade_curve = index),
             Self::HistoryType => s.history_kind.set(index),
             Self::HistoryStatus => s.history_status.set(index),
+            Self::BenchScene => s.tools.bench[1].scene.set(index),
             Self::Run => {
                 let picked = entries.with_untracked(|items| items[index].clone());
                 if s.tools.labels().contains(&picked) {

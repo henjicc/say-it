@@ -37,6 +37,9 @@ impl Pending {
 
 #[derive(Clone, Copy)]
 pub struct Tools {
+    pub active: Signal<Option<bool>>,
+    pub latest: Signal<String>,
+    pub bench: [benchmark::Panel; 2],
     pending: Stored<Option<Pending>>,
     pub runs: Signal<Vec<Run>>,
     pub selected: Signal<String>,
@@ -49,6 +52,9 @@ pub struct Tools {
 impl Tools {
     pub fn new() -> Self {
         Self {
+            active: signal(None),
+            latest: signal(String::new()),
+            bench: [benchmark::Panel::new(false), benchmark::Panel::new(true)],
             pending: stored(None),
             runs: signal(Vec::new()),
             selected: signal(String::new()),
@@ -61,6 +67,11 @@ impl Tools {
     }
     pub fn clear(self) {
         self.pending.replace(None);
+        self.active.set(None);
+        self.latest.set(String::new());
+        for b in self.bench {
+            b.clear()
+        }
         self.runs.set(Vec::new());
         self.selected.set(String::new());
         self.output.set(String::new());
@@ -69,11 +80,21 @@ impl Tools {
         self.custom.set(false);
         self.input.set(String::new());
     }
+    pub fn tracking(self) -> bool {
+        self.pending.with(|v| v.is_some())
+    }
     pub fn begin(self, page: Page, live: bool) {
+        if page == Page::Dictation {
+            self.latest.set(String::new());
+        }
         let kind = match page {
             Page::Dictation => "听写",
             Page::Assistant => "助手",
-            Page::Developer => "智能处理测试",
+            Page::Developer => match self.active.get_untracked() {
+                Some(true) => "本地模型对比",
+                Some(false) => "模型测速",
+                None => "智能处理测试",
+            },
             _ => return,
         };
         let id = self
@@ -169,7 +190,7 @@ impl Tools {
         } else if self.custom.get_untracked() {
             self.source.get_untracked()
         } else {
-            s.draft.original.get_untracked()
+            self.latest.get_untracked()
         };
         if text.trim().is_empty() {
             s.message.set("请先输入测试文本或完成一次语音输入。".into());
@@ -186,8 +207,21 @@ impl Tools {
             },
         )
     }
+    pub fn measure(self, row: usize, round: usize, sample: engine::bench::Measurement) {
+        if let Some(compare) = self.active.get_untracked() {
+            self.bench[compare as usize].measure(row, round, sample)
+        }
+    }
     pub fn complete(self, s: Studio, result: Result<String, String>, cancelled: bool) {
         if !s.developer.get_untracked() {
+            return;
+        }
+        if let Some(compare) = self.active.get_untracked() {
+            self.active.set(None);
+            self.bench[compare as usize].finish(cancelled);
+            if let Err(e) = result {
+                s.message.set(e)
+            }
             return;
         }
         if cancelled {
@@ -201,7 +235,7 @@ impl Tools {
     }
 }
 
-fn ms(n: u64) -> String {
+pub(crate) fn ms(n: u64) -> String {
     if n < 1000 {
         format!("{n} 毫秒")
     } else {
@@ -348,7 +382,8 @@ fn smart(s: Studio) -> View {
     };
     let run = move |repeat: bool| {
         dynamic(move || {
-            if s.busy.get().is_some_and(|v| v.0 == Page::Developer) {
+            if s.busy.get().is_some_and(|v| v.0 == Page::Developer) && tools.active.get().is_none()
+            {
                 return stop_button("取消测试", 28., move || s.stop());
             }
             button(
@@ -358,7 +393,10 @@ fn smart(s: Studio) -> View {
             )
             .h(px(28.))
             .disabled(move || {
-                active() || s.cloud_only() || s.local_status(None) == engine::Model::Missing
+                active()
+                    || s.cloud_only()
+                    || s.local_status(None) == engine::Model::Missing
+                    || repeat && !tools.custom.get() && tools.latest.with(String::is_empty)
             })
         })
     };
@@ -536,7 +574,9 @@ pub fn page(s: Studio, tab: usize) -> View {
         0 => view().child(dynamic(move || stats(s))),
         1 => view().child(dynamic(move || records(s))),
         2 => smart(s),
-        _ => windows(s),
+        3 => s.tools.bench[0].view(s),
+        4 => windows(s),
+        _ => s.tools.bench[1].view(s),
     }
 }
 

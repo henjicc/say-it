@@ -1,5 +1,6 @@
 use crate::application::{Cue, LANGUAGES, Page, Preferences, Recognition, SpeechModel};
 use crate::{application::Polish, packs::Pack as Package};
+pub mod bench;
 mod comparison;
 pub use comparison::Compared;
 pub(crate) mod lab;
@@ -134,6 +135,12 @@ impl Task {
 
 impl Preferences {
     pub fn check_source(&self, page: Page, source: &Source) -> Result<(), &'static str> {
+        if let Source::Benchmark(request) = source {
+            if page != Page::Developer {
+                return Err("请在开发者页面开始测试");
+            }
+            return request.validate(self);
+        }
         if self.execution != crate::application::ExecutionMode::Cloud {
             return Ok(());
         }
@@ -155,6 +162,7 @@ pub enum Source {
     File(PathBuf, Recognition),
     Text(Task, String),
     Replay(String),
+    Benchmark(bench::Request),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -181,6 +189,7 @@ pub enum Event {
         command: String,
     },
     NextReplay,
+    Measured(usize, usize, bench::Measurement),
     CompareDuration(u64),
     Compared(SpeechModel, Compared),
     Status(&'static str),
@@ -424,6 +433,9 @@ impl Job {
         if self.page == Page::Models {
             return self.compare().map(|_| String::new());
         }
+        if let Source::Benchmark(request) = &self.source {
+            return self.benchmark(request);
+        }
         if let Source::Replay(text) = &self.source {
             for _ in 1..3 {
                 self.transform(Task::Polish, text)?;
@@ -608,7 +620,7 @@ impl Job {
                 )?;
             }
             Source::Live => self.record(feed)?,
-            Source::Text(..) | Source::Replay(_) => unreachable!(),
+            Source::Text(..) | Source::Replay(_) | Source::Benchmark(_) => unreachable!(),
         }
         Ok(())
     }
@@ -981,8 +993,17 @@ impl<'a> LocalModel<'a> {
         body: &str,
         tail: &str,
     ) -> Result<String, String> {
-        let reply=self.exchange(json!({"op":"run","head":head,"body":body,"tail":tail,"source":source,"previous":"","maxTokens":MAX_OUTPUT_TOKENS,"speculative":false})).await?;
+        let reply = self.generate_reply(source, head, body, tail).await?;
         complete_text(&reply)
+    }
+    async fn generate_reply(
+        &mut self,
+        source: &str,
+        head: &str,
+        body: &str,
+        tail: &str,
+    ) -> Result<Value, String> {
+        self.exchange(json!({"op":"run","head":head,"body":body,"tail":tail,"source":source,"previous":"","maxTokens":MAX_OUTPUT_TOKENS,"speculative":false})).await
     }
 }
 
