@@ -122,16 +122,22 @@ use state::{Activity, Studio};
 use widgets::*;
 
 #[cfg(any(windows, target_os = "macos"))]
-fn studio_window(s: Studio) {
-    if s.preview {
-        return;
-    }
+fn studio_attributes() -> WindowAttributes {
     let mut attrs = WindowAttributes::default();
     let mut title = nsh_core::desktop::TitleBarOptions::default();
     title.style = nsh_core::desktop::TitleBarStyle::Hidden;
     title.height = Some(px(42.));
     attrs.title_bar = Some(title);
     attrs.min_size = Some(Some(size(px(360.), px(360.))));
+    attrs
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+fn studio_window(s: Studio) {
+    if s.preview {
+        return;
+    }
+    let attrs = studio_attributes();
     let window = desk::window()
         .id("studio")
         .title("说吧！测试版")

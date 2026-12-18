@@ -722,6 +722,20 @@ pub fn sample(s: Studio, key: &str) {
             p.interpret.voice = "preset".into()
         }
     });
+    if matches!(key, "liveexpand" | "livecollapse") {
+        let open = key == "liveexpand";
+        s.prefs.update(|p| {
+            p.interpret.route = Route::Device;
+            if !open {
+                p.interpret.voice = "preset".into()
+            }
+        });
+        let devices = stored(Vec::new());
+        spawn(async move {
+            screenshot::transition().await;
+            Field::Voice.choose(s, if open { 2 } else { 0 }, devices);
+        });
+    }
     if matches!(key, "liverun" | "liveexport") {
         let first = Turn::example("第一句测试", "First test");
         s.interpreting.receive(s, first, true);

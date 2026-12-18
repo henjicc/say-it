@@ -110,6 +110,16 @@ pub fn devices() -> Vec<String> {
 }
 
 #[component]
+fn PreviewFrame() -> impl IntoElement {
+    // 让 NSH 在客户区绘制实际的 Windows 标题栏按钮，预览窗口始终禁止激活。
+    let mut attrs = studio_attributes();
+    attrs.focusable = Some(false);
+    attrs.taskbar = Some(false);
+    desk::current_window().set(attrs);
+    view()
+}
+
+#[component]
 fn Preview() -> impl IntoElement {
     if std::env::args_os().nth(3).is_some_and(|arg| arg == "phone") {
         return mobile::home(false, expanded());
@@ -522,7 +532,7 @@ fn Preview() -> impl IntoElement {
         }
         Some(
             key @ ("liveidle" | "livelanguage" | "liverun" | "livepreset" | "liveexport"
-            | "liveobs"),
+            | "liveobs" | "liveexpand" | "livecollapse"),
         ) if page == Page::Assistant && tab == 3 => {
             s.more.set(true);
             crate::interpret::sample(s, key);
@@ -677,6 +687,33 @@ fn render(size: (i32, i32)) -> Result<(Vec<u8>, u32, u32), Box<dyn Error>> {
     unsafe {
         let yes = 1i32;
         DwmSetWindowAttribute(hwnd, DWMWA_CLOAK, (&yes as *const i32).cast(), 4)?;
+        SetWindowPos(
+            hwnd,
+            None,
+            GetSystemMetrics(SM_XVIRTUALSCREEN) - size.0 * 4,
+            0,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER,
+        )?;
+    }
+    // 隐藏期间切换无系统标题栏，NSH 会保持原客户区尺寸。显示后切换会多出系统标题栏的高度。
+    if !matches!(
+        std::env::args().nth(3).as_deref(),
+        Some("phone" | "recorder" | "indicator")
+    ) {
+        app.load(Root::new::<PreviewFrame>(|| ()).app_id(id).into());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } & WS_EX_NOACTIVATE.0 as isize == 0 {
+            if Instant::now() >= deadline {
+                return Err("预览标题栏未就绪".into());
+            }
+            pump();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        app.stop();
+    }
+    unsafe {
         SetWindowLongPtrW(
             hwnd,
             GWL_EXSTYLE,
@@ -685,30 +722,35 @@ fn render(size: (i32, i32)) -> Result<(Vec<u8>, u32, u32), Box<dyn Error>> {
         SetWindowPos(
             hwnd,
             None,
-            GetSystemMetrics(SM_XVIRTUALSCREEN) - size.0 * 4,
             0,
             0,
             0,
-            SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER | SWP_SHOWWINDOW,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER | SWP_SHOWWINDOW,
         )?;
     }
+    // NSH 在窗口位置变化时把锚定菜单分派给独立 HWND。等客户区和位置确定后再挂载内容，
+    // 保持所有浮层在本次 PrintWindow 的客户区内。
     app.load(Root::new::<Preview>(|| ()).app_id(id).into());
     let start = Instant::now();
     let sample = sample_time();
     let timed_transition = matches!(
         std::env::args().nth(11).as_deref(),
-        Some("navigate" | "switchtab" | "guideslide" | "switchmode" | "intentopen" | "intentclose")
+        Some(
+            "navigate"
+                | "switchtab"
+                | "guideslide"
+                | "switchmode"
+                | "intentopen"
+                | "intentclose"
+                | "liveexpand"
+                | "livecollapse"
+        )
     );
     let deadline = start + sample.unwrap_or_default() + Duration::from_secs(6);
     let mut previous = None;
     let result = loop {
-        let mut msg = MSG::default();
-        unsafe {
-            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
-                let _ = TranslateMessage(&msg);
-                DispatchMessageW(&msg);
-            }
-        }
+        pump();
         if Instant::now() > deadline {
             break Err("预览窗口未产生稳定画面".into());
         }
@@ -738,6 +780,16 @@ fn render(size: (i32, i32)) -> Result<(Vec<u8>, u32, u32), Box<dyn Error>> {
         DestroyWindow(hwnd)?;
     }
     result
+}
+
+fn pump() {
+    let mut msg = MSG::default();
+    unsafe {
+        while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
 }
 
 fn capture(hwnd: HWND) -> Result<(Vec<u8>, u32, u32), Box<dyn Error>> {
