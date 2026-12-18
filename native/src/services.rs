@@ -3,7 +3,7 @@ mod credential_vault;
 pub(crate) use credential_vault::write_private_file_atomically;
 
 use super::*;
-use application::{Preferences, Service};
+use application::{ExecutionMode, Polish, Preferences, Recognition, Service, SpeechModel};
 use credential_vault::LocalCredentialVault;
 use engine::Task;
 use reqwest::Url;
@@ -78,16 +78,129 @@ impl Service {
 pub const DEFAULT_MODEL: &str = "默认大模型";
 pub const FOLLOW: &str = "跟随默认大模型";
 impl Preferences {
+    pub fn switch_execution(&mut self, target: ExecutionMode, models: engine::Models) {
+        if self.execution == target {
+            return;
+        }
+        let active = std::mem::replace(&mut self.execution, target);
+        self.saved_choices
+            .insert(active, std::mem::take(&mut self.selection));
+        self.selection = self.saved_choices.remove(&target).unwrap_or_else(|| {
+            self.saved_choices
+                .get(&ExecutionMode::Custom)
+                .cloned()
+                .unwrap_or_default()
+        });
+        match target {
+            ExecutionMode::Custom => {}
+            ExecutionMode::Cloud => {
+                if self.default_service().is_none()
+                    && let Some(service) = self.services.first()
+                {
+                    self.selection
+                        .routes
+                        .insert(DEFAULT_MODEL.into(), service.id.clone());
+                }
+            }
+            ExecutionMode::Local => {
+                self.selection.routes.clear();
+                if let Some(speech) = SpeechModel::ALL
+                    .into_iter()
+                    .find(|&model| models.has(model))
+                {
+                    for usage in [
+                        Recognition::Dictation,
+                        Recognition::Captions,
+                        Recognition::Recording,
+                        Recognition::File,
+                    ] {
+                        if !models.has(self.speech_model(usage)) {
+                            self.selection.recognition.insert(usage, speech);
+                        }
+                    }
+                }
+                let current = Polish::ALL
+                    .into_iter()
+                    .find(|&m| models.local(m) == engine::Model::Current);
+                let polish = current.or_else(|| {
+                    Polish::ALL
+                        .into_iter()
+                        .find(|&m| models.local(m) == engine::Model::Legacy)
+                });
+                if models.local(self.selection.local_polish) == engine::Model::Missing
+                    && let Some(model) = polish
+                {
+                    self.selection.local_polish = model;
+                }
+                if models.local(self.subtitle_model()) != engine::Model::Current
+                    && current.is_some()
+                {
+                    self.selection.caption_model = current;
+                }
+                for task in [Task::Edit, Task::Translate, Task::Summary, Task::Polish] {
+                    let available = models.local(self.local_model(Some(task)));
+                    let fallback = if task == Task::Polish {
+                        polish
+                    } else {
+                        current
+                    };
+                    if !matches!(
+                        (available, task),
+                        (engine::Model::Current, _) | (engine::Model::Legacy, Task::Polish)
+                    ) && let Some(model) = fallback
+                    {
+                        self.selection
+                            .assistant_models
+                            .insert(task.usage().into(), model);
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn uses_service(&self, task: Task) -> bool {
+        match self.execution {
+            ExecutionMode::Cloud => true,
+            ExecutionMode::Local => false,
+            ExecutionMode::Custom => self.selection.routes.contains_key(task.usage()),
+        }
+    }
+
+    pub fn route(&self, task: Task) -> Option<&str> {
+        if !self.uses_service(task) {
+            return None;
+        }
+        Some(
+            self.selection
+                .routes
+                .get(task.usage())
+                .map(String::as_str)
+                .unwrap_or(FOLLOW),
+        )
+    }
+
     pub fn default_service(&self) -> Option<&Service> {
-        let id = self.routes.get(DEFAULT_MODEL)?;
+        if self.execution == ExecutionMode::Local {
+            return None;
+        }
+        let id = self.selection.routes.get(DEFAULT_MODEL)?;
         self.services.iter().find(|s| s.id == *id)
     }
     pub fn service(&self, task: Task) -> Option<&Service> {
-        let id = self.routes.get(task.usage())?;
+        let id = self.route(task)?;
         if id == FOLLOW {
             return self.default_service();
         }
-        self.services.iter().find(|v| &v.id == id)
+        self.services.iter().find(|v| v.id == id)
+    }
+    fn remove_service(&mut self, id: &str) {
+        for choices in std::iter::once(&mut self.selection).chain(self.saved_choices.values_mut()) {
+            let default = choices.routes.get(DEFAULT_MODEL).is_some_and(|v| v == id);
+            choices
+                .routes
+                .retain(|_, v| v != id && !(default && v == FOLLOW));
+        }
+        self.services.retain(|v| v.id != id);
     }
 }
 
@@ -279,10 +392,7 @@ pub fn list(s: Studio) -> View {
                                 return;
                             }
                             let mut next = s.prefs.get_untracked();
-                            let default = next.routes.get(DEFAULT_MODEL) == Some(&id);
-                            next.routes
-                                .retain(|_, v| v != &id && !(default && v == FOLLOW));
-                            next.services.retain(|v| v.id != id);
+                            next.remove_service(&id);
                             if let Err(e) = change_service(s, next, |vault| vault.delete(&account))
                             {
                                 s.message.set(e)
@@ -319,6 +429,66 @@ pub fn list(s: Studio) -> View {
 #[cfg(test)]
 mod tests {
     use super::*;
+    const INSTALLED: engine::Models = engine::Models {
+        speech: [false, false, true],
+        polish: [
+            engine::Model::Current,
+            engine::Model::Missing,
+            engine::Model::Missing,
+        ],
+        punctuation: false,
+        text_engine: true,
+    };
+    #[test]
+    fn execution_cloud_pauses_recording_and_never_falls_back_to_local() {
+        let mut p = Preferences::default();
+        p.switch_execution(ExecutionMode::Cloud, INSTALLED);
+        assert!(
+            p.check_source(Page::Transcript, &engine::Source::Live)
+                .is_err()
+        );
+        assert!(
+            p.check_source(
+                Page::Assistant,
+                &engine::Source::Text(Task::Edit, "测试".into())
+            )
+            .is_err()
+        );
+    }
+    #[test]
+    fn execution_mode_restores_old_choices_and_removes_inactive_routes() {
+        let mut p:Preferences = serde_json::from_str(r#"{"recognition":{"Dictation":"SenseVoice"},"routes":{"默认大模型":"mock","智能助手":"跟随默认大模型"}}"#).unwrap();
+        p.services.push(Service {
+            id: "mock".into(),
+            model: "test".into(),
+            endpoint: "https://example.org".into(),
+        });
+        p.switch_execution(ExecutionMode::Local, INSTALLED);
+        assert_eq!(p.speech_model(Recognition::Dictation), SpeechModel::FunAsr);
+        assert_eq!(p.selection.local_polish, Polish::Light);
+        assert!(!p.uses_service(Task::Ask));
+        assert!(p.default_service().is_none());
+        p.selection
+            .recognition
+            .insert(Recognition::Dictation, SpeechModel::FunAsr);
+        p.switch_execution(ExecutionMode::Cloud, INSTALLED);
+        assert_eq!(p.service(Task::Translate), p.services.first());
+        let mut p: Preferences = serde_json::from_str(&serde_json::to_string(&p).unwrap()).unwrap();
+        p.switch_execution(ExecutionMode::Custom, INSTALLED);
+        assert_eq!(
+            p.speech_model(Recognition::Dictation),
+            SpeechModel::SenseVoice
+        );
+        assert_eq!(p.service(Task::Ask), p.services.first());
+        assert!(!p.uses_service(Task::Translate));
+        p.switch_execution(ExecutionMode::Local, INSTALLED);
+        assert_eq!(p.speech_model(Recognition::Dictation), SpeechModel::FunAsr);
+        p.remove_service("mock");
+        assert!(p.saved_choices.values().all(|v| v.routes.is_empty()));
+        p.switch_execution(ExecutionMode::Cloud, INSTALLED);
+        assert!(p.uses_service(Task::Translate));
+        assert!(p.service(Task::Translate).is_none());
+    }
     #[test]
     fn service_targets_require_transport_security_and_keep_credentials_separate() {
         assert_eq!(
@@ -350,11 +520,15 @@ mod tests {
             model: "test".into(),
             endpoint: "https://example.org".into(),
         });
-        p.routes.insert(DEFAULT_MODEL.into(), "mock".into());
-        p.routes.insert(Task::Ask.usage().into(), FOLLOW.into());
+        p.selection
+            .routes
+            .insert(DEFAULT_MODEL.into(), "mock".into());
+        p.selection
+            .routes
+            .insert(Task::Ask.usage().into(), FOLLOW.into());
         assert!(p.service(Task::Polish).is_none());
         assert_eq!(p.service(Task::Ask), p.services.first());
-        p.routes.remove(DEFAULT_MODEL);
+        p.selection.routes.remove(DEFAULT_MODEL);
         assert!(p.service(Task::Ask).is_none());
     }
 
@@ -406,6 +580,7 @@ mod tests {
             ..Default::default()
         };
         settings
+            .selection
             .routes
             .insert(Task::Polish.usage().into(), service.id.clone());
         settings.services.push(service);

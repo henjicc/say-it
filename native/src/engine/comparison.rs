@@ -64,7 +64,7 @@ impl Job {
             if self.stop.load(Ordering::Acquire) {
                 return Err("已取消对比".into());
             }
-            prefs.recognition.insert(usage, model);
+            prefs.selection.recognition.insert(usage, model);
             match recognition::Session::new(&prefs, usage) {
                 Ok(session) => sessions.push((model, session)),
                 Err(e) => self.send(Event::Compared(model, Compared::Error(e)))?,
@@ -180,6 +180,6 @@ mod tests {
             })
             .collect::<Vec<_>>();
         assert_eq!(done, [SpeechModel::Paraformer, SpeechModel::FunAsr]);
-        assert!(job.settings.recognition.is_empty());
+        assert!(job.settings.selection.recognition.is_empty());
     }
 }

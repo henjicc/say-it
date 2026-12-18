@@ -122,6 +122,22 @@ impl Task {
     }
 }
 
+impl Preferences {
+    pub fn check_source(&self, page: Page, source: &Source) -> Result<(), &'static str> {
+        if self.execution != crate::application::ExecutionMode::Cloud {
+            return Ok(());
+        }
+        match source {
+            Source::Text(task, _) if page == Page::Assistant => self
+                .service(*task)
+                .map(|_| ())
+                .ok_or("请先为此用途选择云端大模型"),
+            Source::Text(..) => Err("纯云端模式已暂停本地处理，请在助手中选择模型并手动提交"),
+            _ => Err("测试版暂未接入云端识别，请在「模型与服务 → 用途」切换运行模式"),
+        }
+    }
+}
+
 pub enum Source {
     Live,
     File(PathBuf, Recognition),
@@ -196,12 +212,14 @@ pub enum Model {
 
 impl Preferences {
     pub fn subtitle_model(&self) -> Polish {
-        self.caption_model.unwrap_or(self.local_polish)
+        self.selection
+            .caption_model
+            .unwrap_or(self.selection.local_polish)
     }
     pub fn local_model(&self, assistant: Option<Task>) -> Polish {
         assistant
-            .and_then(|task| self.assistant_models.get(task.usage()).copied())
-            .unwrap_or(self.local_polish)
+            .and_then(|task| self.selection.assistant_models.get(task.usage()).copied())
+            .unwrap_or(self.selection.local_polish)
     }
 }
 fn llm_model(p: &Preferences, model: Polish) -> Result<(PathBuf, Model), String> {
@@ -383,6 +401,7 @@ impl Job {
     }
 
     pub fn run(&self) -> Result<String, String> {
+        self.settings.check_source(self.page, &self.source)?;
         if self.page == Page::Models {
             return self.compare().map(|_| String::new());
         }
@@ -669,7 +688,7 @@ impl Job {
             return Err("请先输入文本".into());
         }
         // 后台听写和自动字幕只在本机运行。仅助手中明确提交的任务读取云端凭据。
-        let output = if self.page == Page::Assistant && p.routes.contains_key(task.usage()) {
+        let output = if self.page == Page::Assistant && p.uses_service(task) {
             let service = p.service(task).ok_or("请重新选择模型")?;
             self.send(Event::Status("正在请求模型"))?;
             let runtime = local_runtime()?;
@@ -697,7 +716,7 @@ impl Job {
         let selected = if self.page == Page::Captions && task == Task::Translate {
             p.subtitle_model()
         } else {
-            p.local_model((self.page == Page::Assistant).then_some(task))
+            p.local_model((self.page == Page::Assistant || task == Task::Summary).then_some(task))
         };
         let (model, kind) = llm_model(p, selected)?;
         let automatic = task == Task::Polish

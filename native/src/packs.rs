@@ -447,9 +447,10 @@ mod tests {
     #[test]
     fn caption_and_assistant_models_do_not_change_each_others_routes() {
         let mut p = Preferences::default();
-        p.assistant_models
+        p.selection
+            .assistant_models
             .insert(engine::Task::Translate.usage().into(), Polish::Large);
-        p.caption_model = Some(Polish::Light);
+        p.selection.caption_model = Some(Polish::Light);
         assert_eq!(p.subtitle_model(), Polish::Light);
         assert_eq!(p.local_model(None), Polish::Balanced);
         assert_eq!(p.local_model(Some(engine::Task::Translate)), Polish::Large);

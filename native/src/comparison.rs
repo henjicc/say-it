@@ -202,7 +202,11 @@ pub fn panel(s: Studio) -> View {
     let t = theme();
     let upload = computed(move || s.prefs.with(|p| p.comparison.upload));
     let rows = computed(move || s.prefs.with(|p| p.comparison.slots.len() / 2));
-    let disabled = move || s.busy.get().is_some();
+    let cloud = move || {
+        s.prefs
+            .with(|p| p.execution == crate::application::ExecutionMode::Cloud)
+    };
+    let disabled = move || s.busy.get().is_some() || cloud();
     let change = move |add: bool| {
         reveal();
         s.prefs.update(|p| {
@@ -350,7 +354,17 @@ pub fn panel(s: Studio) -> View {
                             button(label, true, move || toggle(s))
                                 .disabled(move || disabled() && !running(s))
                         }))
-                        .child(line("使用本地模型，音频不会上传。", 12., t.subtle)),
+                        .child(dynamic(move || {
+                            line(
+                                if cloud() {
+                                    "纯云端模式已暂停本地模型对比。"
+                                } else {
+                                    "使用本地模型，音频不会上传。"
+                                },
+                                12.,
+                                t.subtle,
+                            )
+                        })),
                 ),
         )
 }

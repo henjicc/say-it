@@ -1,5 +1,5 @@
 use crate::{
-    application::{Layout, Page, Polish, Recognition, SpeechModel},
+    application::{ExecutionMode, Layout, Page, Polish, Recognition, SpeechModel},
     demo,
     engine::{Model, Task},
     model_list,
@@ -469,7 +469,10 @@ impl Guide {
                 if draft.service(Task::Ask).is_none() {
                     return;
                 }
-                p.routes.insert(key.to_owned(), draft.routes[key].clone());
+                p.selection.routes.insert(
+                    key.to_owned(),
+                    draft.route(Task::Ask).expect("已选择助手模型").to_owned(),
+                );
                 p.assistant_keys[2] = draft.assistant_keys[2].clone();
             }
             p.needs_setup = false;
@@ -485,12 +488,34 @@ impl Guide {
         let s = self.s;
         let step = self.step.get_untracked();
         match step {
+            2 => {
+                if s.mode_locked() {
+                    s.message.set("请先结束当前任务".into());
+                    return;
+                }
+                let mode = if self.hybrid.get_untracked() {
+                    ExecutionMode::Custom
+                } else {
+                    ExecutionMode::Local
+                };
+                s.switch_execution(mode);
+                let p = s.prefs.get_untracked();
+                if !p.needs_setup
+                    || p.selection
+                        .recognition
+                        .contains_key(&Recognition::Dictation)
+                {
+                    self.speech.set(p.speech_model(Recognition::Dictation));
+                }
+                self.polish.set(p.selection.local_polish);
+            }
             3 => s.prefs.update(|p| {
-                p.recognition
+                p.selection
+                    .recognition
                     .insert(Recognition::Dictation, self.speech.get_untracked());
                 p.polish = self.full.get_untracked();
                 if p.polish {
-                    p.local_polish = self.polish.get_untracked()
+                    p.selection.local_polish = self.polish.get_untracked()
                 } else {
                     p.disable_punctuation = false
                 }
@@ -501,6 +526,10 @@ impl Guide {
                 }
                 p.context = self.context.get_untracked().trim().into();
             }),
+            5 if !self.hybrid.get_untracked() => {
+                self.finish(false);
+                return;
+            }
             6 => {
                 self.finish(true);
                 return;
@@ -654,7 +683,9 @@ impl Guide {
                             .child(dynamic(move || {
                                 let finish = step.get() == 6;
                                 button(
-                                    if finish {
+                                    if step.get() == 5 && !self.hybrid.get() {
+                                        "开始使用"
+                                    } else if finish {
                                         "启用并开始使用"
                                     } else {
                                         "下一步 →"
@@ -723,14 +754,21 @@ pub fn show(s: Studio) -> AnyElement {
         step,
         full: signal(p.polish),
         speech: signal(
-            if required && !p.recognition.contains_key(&Recognition::Dictation) {
+            if required
+                && !p
+                    .selection
+                    .recognition
+                    .contains_key(&Recognition::Dictation)
+            {
                 SpeechModel::FunAsr
             } else {
                 p.speech_model(Recognition::Dictation)
             },
         ),
-        polish: signal(p.local_polish),
-        hybrid: signal(!p.services.is_empty()),
+        polish: signal(p.selection.local_polish),
+        hybrid: signal(
+            p.execution != ExecutionMode::Local && (!p.needs_setup || !p.services.is_empty()),
+        ),
         context: signal(p.context),
         level: signal(p.level),
     };

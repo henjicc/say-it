@@ -1,5 +1,5 @@
 use crate::{
-    application::{ACCENTS, Layout, Page, Preferences, Recognition},
+    application::{ACCENTS, ExecutionMode, Layout, Page, Preferences, Recognition},
     engine::{self, Model, Source, Task},
     picker::{Picker, dropdown},
     state::{Activity, Studio},
@@ -252,8 +252,79 @@ fn intensity(s: Studio) -> View {
     })
 }
 
-fn uses(s: Studio) -> View {
+fn execution_mode(s: Studio) -> View {
+    use ExecutionMode::*;
+    let mode = computed(move || s.prefs.with(|p| p.execution));
+    let t = theme();
+    let blocked = move || s.mode_locked();
+    let options = segments(
+        &["自定义", "纯本地", "纯云端"],
+        move || mode.get() as usize,
+        move |i| {
+            let next = [Custom, Local, Cloud][i];
+            if blocked() || next == mode.get_untracked() {
+                return;
+            }
+            s.switch_execution(next);
+        },
+    );
     view()
+        .child(
+            row(
+                "运行模式",
+                view()
+                    .w(px(194.))
+                    .max_w(relative(0.74))
+                    .disabled(blocked)
+                    .child(options),
+            )
+            .tooltip(line(
+                "分别记住自定义、纯本地、纯云端的模型组合，切回自定义自动还原原搭配。",
+                12.,
+                t.fg,
+            )),
+        )
+        .child(dynamic(move || {
+            let notice = match mode.get() {
+                Custom => return view(),
+                Local => {
+                    let models = s.available.get();
+                    let mut missing = Vec::new();
+                    if !models.speech.contains(&true) {
+                        missing.push("本地语音识别");
+                    }
+                    if !models.text_engine || models.polish.iter().all(|m| *m == Model::Missing) {
+                        missing.push("本地润色模型");
+                    }
+                    if missing.is_empty() {
+                        "纯本地已生效，数据不上传云端。".to_owned()
+                    } else {
+                        format!(
+                            "纯本地已生效，但尚未安装{}，对应能力已暂停且不会回落在线。",
+                            missing.join("、")
+                        )
+                    }
+                }
+                Cloud => {
+                    let model = if s.prefs.with(|p| p.default_service().is_none()) {
+                        "请先配置默认大模型。"
+                    } else {
+                        "助手仅在手动提交后发送文本，可能收费。"
+                    };
+                    format!("测试版暂未接入云端识别，语音功能已暂停。{model}")
+                }
+            };
+            slide(
+                view().pb(px(4.)).child(line(notice, 12., t.subtle)),
+                -4.,
+                true,
+                180.,
+            )
+        }))
+}
+fn uses(s: Studio, pro: bool) -> View {
+    view()
+        .child(execution_mode(s))
         .child(group("识别"))
         .children(
             [
@@ -266,23 +337,41 @@ fn uses(s: Studio) -> View {
         )
         .child(group("文本处理"))
         .child(dropdown(s, Picker::DefaultModel))
+        .child(when(
+            move || s.prefs.with(|p| p.execution == ExecutionMode::Local),
+            move || {
+                slide(
+                    view().child(line(
+                        "纯本地模式下不会使用在线默认大模型。",
+                        12.,
+                        theme().subtle,
+                    )),
+                    -4.,
+                    true,
+                    180.,
+                )
+            },
+        ))
         .child(dropdown(s, Picker::Polish))
         .child(dropdown(s, Picker::SubtitleModel))
-        .child(group("手动处理"))
-        .children(
-            [
-                Task::Translate,
-                Task::Edit,
-                Task::Ask,
-                Task::Polish,
-                Task::Summary,
-            ]
-            .map(|task| dropdown(s, Picker::Usage(task))),
-        )
-        .child(line(
-            "选择服务后，手动提交的内容将发给该服务，可能收费。后台听写仅在本机处理。",
-            12.,
-            theme().muted,
+        .when(pro, |v| {
+            v.children([Task::Edit, Task::Ask].map(|task| dropdown(s, Picker::Usage(task))))
+        })
+        .child(dropdown(s, Picker::Usage(Task::Translate)))
+        .when(pro, |v| {
+            v.child(group("手动处理")).children(
+                [Task::Polish, Task::Summary].map(|task| dropdown(s, Picker::Usage(task))),
+            )
+        })
+        .child(when(
+            move || s.prefs.with(|p| p.execution == ExecutionMode::Custom),
+            move || {
+                line(
+                    "选择服务后，手动提交的内容将发给该服务，可能收费。后台听写仅在本机处理。",
+                    12.,
+                    theme().muted,
+                )
+            },
         ))
 }
 pub fn model_actions(s: Studio) -> View {
@@ -824,7 +913,9 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
             .child(pref(s, "双语字幕", |p| &mut p.caption_bilingual))
             .child(
                 button("翻译字幕", true, move || s.translate_track()).disabled(move || {
-                    s.captions.text.with(String::is_empty) || s.busy.get().is_some()
+                    s.cloud_only()
+                        || s.captions.text.with(String::is_empty)
+                        || s.busy.get().is_some()
                 }),
             )
             .child(line("使用本地模型翻译当前字幕，保留时间轴。", 12., t.muted)),
@@ -993,7 +1084,7 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
                                 s.start(Page::Transcript, Source::Live)
                             })
                             .h(px(28.))
-                            .disabled(busy.is_some()),
+                            .disabled(busy.is_some() || s.cloud_only()),
                         }),
                     )
                     .tooltip(line(MEETING_HINT, 12., t.fg)),
@@ -1050,7 +1141,7 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
                             "语音输入"
                         },
                         button("开始录音", false, move || s.voice_input(tab))
-                            .disabled(move || s.busy.get().is_some()),
+                            .disabled(move || s.cloud_only() || s.busy.get().is_some()),
                     ))
                 })
                 .when(task == Task::Edit, |v| {
@@ -1106,7 +1197,7 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
                     },
                 ))
         }
-        (Page::Models, 0) => uses(s),
+        (Page::Models, 0) => uses(s, pro),
         (Page::Models, 1) => body
             .when(!pro, |v| v.child(model_actions(s)))
             .child(crate::model_list::list(s, pro)),
@@ -1334,7 +1425,8 @@ pub fn primary(s: Studio, page: Page, tab: usize) -> AnyElement {
         if page == Page::Assistant
             && task.is_some_and(|task| {
                 s.prefs.with(|p| p.service(task).is_none())
-                    && (task == Task::Ask
+                    && (s.prefs.with(|p| p.uses_service(task))
+                        || task == Task::Ask
                         || (task != Task::Polish && s.local_status(Some(task)) != Model::Current))
             })
         {
@@ -1344,6 +1436,18 @@ pub fn primary(s: Studio, page: Page, tab: usize) -> AnyElement {
                 .child(line("配置模型", 13., on_accent()));
         }
         let editing = page == Page::Captions && tab == 2;
+        if page != Page::Assistant
+            && !editing
+            && s.prefs.with(|p| p.execution == ExecutionMode::Cloud)
+        {
+            return primary_face(action("切换运行模式", move || {
+                if s.try_go(Page::Models) {
+                    s.tab.set(0)
+                }
+            }))
+            .h(px(height))
+            .child(line("切换运行模式", 13., on_accent()));
+        }
         let file = tab == 0 && matches!(page, Page::Captions | Page::Transcript);
         let label = match page {
             Page::Transcript if file => "开始转写",

@@ -348,6 +348,7 @@ mod tests {
     fn fun_asr_offline_accepts_silent_audio() {
         let mut prefs = Preferences::default();
         prefs
+            .selection
             .recognition
             .insert(Recognition::File, SpeechModel::FunAsr);
         let mut session = Session::new(&prefs, Recognition::File).unwrap();
@@ -366,6 +367,7 @@ mod tests {
     fn offline_silence_and_punctuation_use_local_packs() {
         let mut prefs = Preferences::default();
         prefs
+            .selection
             .recognition
             .insert(Recognition::File, SpeechModel::SenseVoice);
         let mut session = Session::new(&prefs, Recognition::File).unwrap();

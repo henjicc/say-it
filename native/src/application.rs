@@ -59,7 +59,6 @@ pub struct Preferences {
     pub colors: Colors,
     pub digits: bool,
     pub media_rules: bool,
-    pub recognition: std::collections::BTreeMap<Recognition, SpeechModel>,
     pub disable_punctuation: bool,
     pub disable_caption_format: bool,
     pub rules: bool,
@@ -87,11 +86,11 @@ pub struct Preferences {
     pub mic: String,
     pub caption_output: Option<String>,
     pub models: String,
-    pub local_polish: Polish,
-    pub caption_model: Option<Polish>,
-    pub assistant_models: std::collections::BTreeMap<String, Polish>,
     pub services: Vec<Service>,
-    pub routes: std::collections::BTreeMap<String, String>,
+    pub execution: ExecutionMode,
+    #[serde(flatten)]
+    pub selection: ModelChoices,
+    pub saved_choices: std::collections::BTreeMap<ExecutionMode, ModelChoices>,
     pub snippets: Vec<Snippet>,
     pub snippets_enabled: bool,
     pub profiles: Vec<Profile>,
@@ -104,6 +103,35 @@ pub enum Polish {
     #[default]
     Balanced,
     Large,
+}
+
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Default,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+pub enum ExecutionMode {
+    #[default]
+    Custom,
+    Local,
+    Cloud,
+}
+
+#[derive(Clone, Debug, PartialEq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct ModelChoices {
+    pub recognition: std::collections::BTreeMap<Recognition, SpeechModel>,
+    pub local_polish: Polish,
+    pub assistant_models: std::collections::BTreeMap<String, Polish>,
+    pub caption_model: Option<Polish>,
+    pub routes: std::collections::BTreeMap<String, String>,
 }
 
 impl Polish {
@@ -405,7 +433,11 @@ impl SpeechModel {
 }
 impl Preferences {
     pub fn speech_model(&self, usage: Recognition) -> SpeechModel {
-        self.recognition.get(&usage).copied().unwrap_or_default()
+        self.selection
+            .recognition
+            .get(&usage)
+            .copied()
+            .unwrap_or_default()
     }
     pub fn subtitle_rules(&self) -> Vec<LocalRule> {
         if !self.filter_captions {
@@ -1022,6 +1054,7 @@ mod tests {
             SpeechModel::Paraformer
         );
         prefs
+            .selection
             .recognition
             .insert(Recognition::File, SpeechModel::SenseVoice);
         let restored: Preferences =

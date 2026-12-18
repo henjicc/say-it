@@ -188,7 +188,10 @@ fn checks(s: Studio, orb_trigger: bool) -> Vec<Check> {
         )
     });
     let models = s.available.get();
-    let ready = models.has(model);
+    let cloud = s
+        .prefs
+        .with(|p| p.execution == crate::application::ExecutionMode::Cloud);
+    let ready = !cloud && models.has(model);
     let mic = s
         .mic_status
         .get()
@@ -212,15 +215,19 @@ fn checks(s: Studio, orb_trigger: bool) -> Vec<Check> {
         Check {
             title: "语音识别",
             ok: ready,
-            detail: format!(
-                "{} · {}",
-                model.title(Recognition::Dictation),
-                if ready {
-                    "模型文件已就绪"
-                } else {
-                    "请在本地模型中检查模型目录"
-                }
-            ),
+            detail: if cloud {
+                "测试版暂未接入云端识别".into()
+            } else {
+                format!(
+                    "{} · {}",
+                    model.title(Recognition::Dictation),
+                    if ready {
+                        "模型文件已就绪"
+                    } else {
+                        "请在本地模型中检查模型目录"
+                    }
+                )
+            },
         },
         Check {
             title: "快捷键",
@@ -245,13 +252,13 @@ fn checks(s: Studio, orb_trigger: bool) -> Vec<Check> {
             .into(),
         },
     ];
-    if polish {
+    if polish && !cloud {
         let ok = s.local_status(None) != engine::Model::Missing;
         list.push(Check {
             title: "智能润色",
             ok,
             detail: if ok {
-                s.prefs.with(|p| p.local_polish.label())
+                s.prefs.with(|p| p.selection.local_polish.label())
             } else {
                 "缺少本地润色模型"
             }

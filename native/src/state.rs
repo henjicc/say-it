@@ -289,7 +289,25 @@ fn visit(
         .unwrap_or_else(|| usize::from(to == (Page::Captions, true)))
 }
 impl Studio {
+    pub fn cloud_only(self) -> bool {
+        self.prefs
+            .with(|p| p.execution == crate::application::ExecutionMode::Cloud)
+    }
+    pub fn mode_locked(self) -> bool {
+        self.busy.get().is_some() || self.history.generating_profile()
+    }
+    pub fn switch_execution(self, mode: crate::application::ExecutionMode) {
+        if untracked(|| self.mode_locked()) {
+            self.message.set("请先结束当前任务".into());
+            return;
+        }
+        self.prefs
+            .update(|p| p.switch_execution(mode, self.available.get_untracked()))
+    }
     pub fn local_status(self, task: Option<Task>) -> crate::engine::Model {
+        if self.cloud_only() {
+            return crate::engine::Model::Missing;
+        }
         self.available
             .get()
             .local(self.prefs.with(|p| p.local_model(task)))
@@ -564,6 +582,16 @@ impl Studio {
         }
         if self.busy.get_untracked().is_some() {
             self.message.set("请先结束当前任务".into());
+            return;
+        }
+        if let Err(reason) = self.prefs.with_untracked(|p| p.check_source(page, &source)) {
+            self.voice.replace(None);
+            #[cfg(windows)]
+            {
+                self.output.set(None);
+                self.held.set(None);
+            }
+            self.message.set(reason.into());
             return;
         }
         let activity = match &source {
@@ -1008,10 +1036,7 @@ impl Studio {
             Task::Polish => 4,
             Task::Summary => 5,
         });
-        if !self
-            .prefs
-            .with_untracked(|p| p.routes.contains_key(task.usage()))
-        {
+        if !self.prefs.with_untracked(|p| p.uses_service(task)) {
             self.start(Page::Assistant, Source::Text(task, text));
         }
     }

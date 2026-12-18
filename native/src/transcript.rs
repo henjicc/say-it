@@ -427,9 +427,9 @@ fn summary_panel(s: Studio) -> View {
                 .child(panels::summary_style(s))
                 .child(
                     button("生成 AI 纪要", true, move || {
-                        if s.prefs.with_untracked(|p| {
-                            p.routes.contains_key(engine::Task::Summary.usage())
-                        }) {
+                        if s.prefs
+                            .with_untracked(|p| p.uses_service(engine::Task::Summary))
+                        {
                             s.transform(engine::Task::Summary, doc.text)
                         } else {
                             s.start(

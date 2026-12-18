@@ -1,6 +1,6 @@
 //! 下拉层跟随触发按钮，所在的滚动区只参与按钮本身的排版。
 use super::*;
-use application::{Polish, Recognition, SpeechModel};
+use application::{ExecutionMode, Polish, Recognition, SpeechModel};
 use nsh_core::{
     TransformOrigin,
     element::input,
@@ -127,6 +127,9 @@ fn system_fonts() -> Vec<String> {
 }
 
 fn local_options(s: Studio, task: engine::Task) -> Vec<String> {
+    if s.prefs.with(|p| p.execution == ExecutionMode::Cloud) {
+        return vec![];
+    }
     let available = s.available.get();
     Polish::ALL
         .into_iter()
@@ -170,7 +173,22 @@ impl Picker {
             Self::Usage(task) => task.usage(),
         }
     }
+    fn paused(self, s: Studio) -> bool {
+        s.prefs.with(|p| match p.execution {
+            ExecutionMode::Local => {
+                matches!(self, Self::DefaultModel | Self::Usage(engine::Task::Ask))
+            }
+            ExecutionMode::Cloud => matches!(
+                self,
+                Self::Asr(_) | Self::Compare(_) | Self::Polish | Self::SubtitleModel
+            ),
+            ExecutionMode::Custom => false,
+        })
+    }
     fn current(self, s: Studio) -> String {
+        if self.paused(s) {
+            return String::new();
+        }
         match self {
             Self::CueHold => s
                 .prefs
@@ -222,16 +240,16 @@ impl Picker {
             Self::Usage(task) => s
                 .prefs
                 .with(|p| {
-                    if p.routes
-                        .get(task.usage())
-                        .is_some_and(|v| v == services::FOLLOW)
-                    {
+                    if p.route(task) == Some(services::FOLLOW) && p.default_service().is_some() {
                         Some(services::FOLLOW.to_string())
                     } else {
                         p.service(task).map(application::Service::title)
                     }
                 })
                 .unwrap_or_else(|| {
+                    if s.prefs.with(|p| p.uses_service(task)) {
+                        return String::new();
+                    }
                     let selected = s.prefs.with(|p| p.local_model(Some(task)).label());
                     local_options(s, task)
                         .into_iter()
@@ -247,7 +265,7 @@ impl Picker {
                 }
             }
             Self::Polish if s.local_status(None) != engine::Model::Missing => {
-                s.prefs.with(|p| p.local_polish.label().into())
+                s.prefs.with(|p| p.selection.local_polish.label().into())
             }
             _ => String::new(),
         }
@@ -302,6 +320,11 @@ impl Picker {
                 .with_untracked(|p| p.services.iter().map(application::Service::title).collect())),
             Self::Usage(task) => {
                 let mut list = local_options(s, task);
+                if s.prefs
+                    .with_untracked(|p| p.execution == ExecutionMode::Local)
+                {
+                    return Ok(list);
+                }
                 if s.prefs.with_untracked(|p| p.default_service().is_some()) {
                     list.insert(0, services::FOLLOW.into())
                 }
@@ -392,16 +415,22 @@ impl Picker {
                     .iter()
                     .find(|v| entries.with_untracked(|list| v.title() == list[index]))
                 {
-                    p.routes.insert(key.to_owned(), service.id.clone());
+                    p.selection
+                        .routes
+                        .insert(key.to_owned(), service.id.clone());
                 } else if entries.with_untracked(|list| list[index] == services::FOLLOW) {
-                    p.routes.insert(key.to_owned(), services::FOLLOW.to_owned());
+                    p.selection
+                        .routes
+                        .insert(key.to_owned(), services::FOLLOW.to_owned());
                 } else if let Self::Usage(task) = self {
-                    p.routes.remove(key);
+                    p.selection.routes.remove(key);
                     if let Some(model) = Polish::ALL
                         .into_iter()
                         .find(|m| entries.with_untracked(|items| items[index] == m.label()))
                     {
-                        p.assistant_models.insert(task.usage().into(), model);
+                        p.selection
+                            .assistant_models
+                            .insert(task.usage().into(), model);
                     }
                 }
             }),
@@ -419,7 +448,7 @@ impl Picker {
                     .into_iter()
                     .find(|m| m.title(usage) == name)
                 {
-                    p.recognition.insert(usage, model);
+                    p.selection.recognition.insert(usage, model);
                 }
             }),
             Self::Polish | Self::SubtitleModel => {
@@ -429,9 +458,9 @@ impl Picker {
                 {
                     s.prefs.update(|p| {
                         if self == Self::SubtitleModel {
-                            p.caption_model = Some(model)
+                            p.selection.caption_model = Some(model)
                         } else {
-                            p.local_polish = model
+                            p.selection.local_polish = model
                         }
                     })
                 }
@@ -449,6 +478,8 @@ pub fn dropdown(s: Studio, kind: Picker) -> View {
             "输入设备"
         }
         Picker::Asr(usage) if s.page.get_untracked() == Page::Models => usage.title(),
+        Picker::Polish if s.page.get_untracked() == Page::Models => "语音输入整理",
+        Picker::Usage(engine::Task::Translate) if s.page.get_untracked() == Page::Models => "翻译",
         Picker::Asr(Recognition::File)
             if s.page.get_untracked() == Page::Transcript && s.tab.get_untracked() == 2 =>
         {
@@ -495,6 +526,7 @@ pub fn dropdown(s: Studio, kind: Picker) -> View {
     let loading = signal(false);
     let disabled = move || {
         loading.get()
+            || kind.paused(s)
             || compare && s.busy.get().is_some()
             || kind == Picker::CueHold && !s.prefs.with(|p| p.cues.hold)
             || matches!(kind, Picker::CaptionSource | Picker::Asr(_))
@@ -812,6 +844,8 @@ pub fn dropdown(s: Studio, kind: Picker) -> View {
                 selected.with(|v| {
                     if loading.get() {
                         "加载中…".into()
+                    } else if kind.paused(s) {
+                        "当前模式已暂停".into()
                     } else if model && v.is_empty() {
                         "请选择模型".into()
                     } else {

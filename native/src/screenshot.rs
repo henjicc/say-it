@@ -233,7 +233,7 @@ fn Preview() -> impl IntoElement {
                 page,
                 matches!(page, Page::Transcript | Page::Captions) && tab == 0,
             );
-            p.recognition.insert(
+            p.selection.recognition.insert(
                 usage,
                 if label == "funasr" {
                     application::SpeechModel::FunAsr
@@ -241,6 +241,11 @@ fn Preview() -> impl IntoElement {
                     application::SpeechModel::SenseVoice
                 },
             );
+        }),
+        Some(mode @ ("localonly" | "cloudonly")) => s.switch_execution(if mode == "localonly" {
+            application::ExecutionMode::Local
+        } else {
+            application::ExecutionMode::Cloud
         }),
         Some("theme") => s.prefs.update(|p| {
             p.colors.accent = 0xffe560;
@@ -274,7 +279,8 @@ fn Preview() -> impl IntoElement {
                     endpoint: "https://example.com/v1".into(),
                     model: "测试模型".into(),
                 });
-                p.routes
+                p.selection
+                    .routes
                     .insert(services::DEFAULT_MODEL.into(), "preview".into());
             });
             history::preview_learning(s, mode)
@@ -329,6 +335,12 @@ fn Preview() -> impl IntoElement {
         Some("rules") => s.modal.set(Some((Page::Lexicon, 1))),
         Some("persona") => s.modal.set(Some((Page::Lexicon, 0))),
         Some(name) if name.starts_with("guide") => s.modal.set(Some(crate::onboarding::DIALOG)),
+        Some("switchmode") => {
+            spawn(async move {
+                timer(Duration::from_millis(400)).await;
+                s.switch_execution(application::ExecutionMode::Local);
+            });
+        }
         Some("navigate" | "switchtab") => {
             let navigation = std::env::args_os().nth(11).is_some_and(|v| v == "navigate");
             if navigation {

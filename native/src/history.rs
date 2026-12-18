@@ -115,6 +115,9 @@ fn encode(entries: &[Record]) -> Result<String, String> {
     Ok(data)
 }
 impl History {
+    pub fn generating_profile(self) -> bool {
+        self.profile.running.get()
+    }
     pub fn new(persist: bool, message: Signal<String>) -> Self {
         let loaded = if persist {
             Storage::get_item(KEY)
