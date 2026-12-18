@@ -148,6 +148,7 @@ impl Output {
 }
 
 pub(super) enum Session {
+    Cloud(Box<cloud::Session>),
     Streaming(online::OnlineSession, u64),
     Sentence(Sentence),
 }
@@ -189,6 +190,7 @@ impl Session {
         stop: &AtomicBool,
     ) -> Result<Output, String> {
         match self {
+            Self::Cloud(s) => s.accept(pcm, elapsed),
             Self::Streaming(session, start) => {
                 Ok(Output::online(session.accept(pcm, None)?, start, elapsed))
             }
@@ -197,6 +199,7 @@ impl Session {
     }
     pub fn finish(self, elapsed: u64) -> Result<Output, String> {
         match self {
+            Self::Cloud(s) => s.finish(elapsed),
             Self::Streaming(session, mut start) => {
                 Ok(Output::online(session.finish(None)?, &mut start, elapsed))
             }

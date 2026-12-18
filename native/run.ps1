@@ -4,10 +4,10 @@ param(
     [string]$Screenshot,
     [ValidateSet('simple','pro','compact','narrow','phone','recorder','indicator')][string]$Mode = 'simple',
     [ValidateSet('dictation','captions','assistant','transcript','settings','models','history','lexicon','developer')][string]$Page = 'dictation',
-    [ValidateRange(0,7)][int]$Tab = 0,
+    [ValidateRange(0,16)][int]$Tab = 0,
     [ValidateRange(0,100)][int]$Frame = 45,
     [ValidateRange(0,10000)][int]$SampleMs = 0,
-    [ValidateSet('none','microphone','language','model','real','shortcut','assistantkey','interpret','interpreten','compose','backup','history','rules','persona','try','processing','result','detail','provider','track','cloud','type','status','runs','benchmark','scene','duration','pointing','script','aligned','optimize','captionexport','cueedit','cueinsert','cuewave','spout','obs','obsposition','records','defaultmodel','localonly','cloudonly','switchmode','learning','evidence','draft','font','snippet','dialogue','export','summary','bilingual','anchor','motion','fade','filter','color','palette','sensevoice','funasr','cohere','qwen','setupmodel','compare','comparisonfile','compareprogress','download','catalog','polishpacks','punctuation','search','about','environment','cues','sound','hold','keepalive','meter','lab','injection','tuning','template','templates','source','trial','manage','clicks','gesture','direct','shake','startup','noinput','navigate','switchtab','guide0','guide1','guide2','guide3','guide4','guide5','guide6','guideslide','developer','collect','accent','theme')][string]$Popup = 'none',
+    [ValidateSet('none','microphone','language','model','real','shortcut','assistantkey','interpret','interpreten','compose','backup','history','rules','persona','try','processing','result','detail','provider','track','cloud','type','status','runs','benchmark','scene','duration','pointing','script','aligned','optimize','captionexport','cueedit','cueinsert','cuewave','spout','obs','obsposition','records','defaultmodel','localonly','cloudonly','sdk','sdkadd','sdkpicker','switchmode','learning','evidence','draft','font','snippet','dialogue','export','summary','bilingual','anchor','motion','fade','filter','color','palette','sensevoice','funasr','cohere','qwen','setupmodel','compare','comparisonfile','compareprogress','download','catalog','polishpacks','punctuation','search','about','environment','cues','sound','hold','keepalive','meter','lab','injection','tuning','template','templates','source','trial','manage','clicks','gesture','direct','shake','startup','noinput','navigate','switchtab','guide0','guide1','guide2','guide3','guide4','guide5','guide6','guideslide','developer','collect','accent','theme')][string]$Popup = 'none',
     [switch]$Expanded,
     [switch]$Busy,
     [switch]$Dark
@@ -39,6 +39,18 @@ cargo build --locked --manifest-path $manifest --target-dir $target --message-fo
 if ($LASTEXITCODE -ne 0 -or !$exe) { throw 'NSH build failed.' }
 $dir = Split-Path $exe
 $runtime = Join-Path $env:CARGO_TARGET_DIR 'debug'
+if (!$Screenshot) {
+    # SDK 与桌面后端共用源码。只复制本次构建的程序，工作进程入口在窗口初始化前返回。
+    $backend = Join-Path $PSScriptRoot '../src-tauri/Cargo.toml'
+    cargo build --locked --manifest-path $backend --bin say-it --message-format=json |
+        ForEach-Object {
+            $item = $_ | ConvertFrom-Json
+            if ($item.reason -eq 'compiler-message' -and $item.message.level -eq 'error') { Write-Host $item.message.rendered }
+            if ($item.reason -eq 'compiler-artifact' -and $item.target.name -eq 'say-it' -and $item.executable) { $worker = $item.executable }
+        }
+    if ($LASTEXITCODE -ne 0 -or !$worker) { throw 'SDK worker build failed.' }
+    Copy-Item -LiteralPath $worker -Destination (Join-Path $dir 'sayit-sdk.exe')
+}
 $libraries = @('sherpa-onnx-c-api.dll','onnxruntime.dll','onnxruntime_providers_shared.dll','sayit-llm.exe','transcribe.dll','ggml.dll','ggml-base.dll')
 if (!$asrRuntime) { throw 'Cannot find the compiled transcribe.cpp runtime.' }
 $libraries += Get-ChildItem -LiteralPath $asrRuntime -Filter 'ggml-*.dll' -File | Where-Object Name -ne 'ggml-base.dll' | Select-Object -ExpandProperty Name

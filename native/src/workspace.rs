@@ -296,7 +296,20 @@ fn workspace_body(s: Studio, page: Page, mode: Layout, split: Signal<f32>) -> Vi
                                 .justify_between()
                                 .mb(px(20.))
                                 .child(search::mark(
-                                    view().child(heading(panels::title(page, selected, true))),
+                                    view()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(12.))
+                                        .when(page == Models, |v| {
+                                            if let Some((id, _)) =
+                                                crate::provider::provider(selected)
+                                            {
+                                                v.child(crate::provider::brand(id, 18.))
+                                            } else {
+                                                v
+                                            }
+                                        })
+                                        .child(heading(panels::title(page, selected, true))),
                                     panels::title(page, selected, true),
                                 ))
                                 .when(page == Developer && selected == 2, |v| {
@@ -956,6 +969,18 @@ fn nodes(s: Studio, page: Page, target: search::Target) -> View {
                         .map(move |(id, name, art)| {
                             dynamic(move || {
                                 let active = s.tab.get() == id;
+                                let source = if page == Models {
+                                    crate::provider::provider(id)
+                                } else {
+                                    None
+                                };
+                                if let Some((key, _)) = source
+                                    && id >= crate::provider::FIRST + 4
+                                    && !active
+                                    && !s.prefs.with(|p| p.asr_keys.contains(key))
+                                {
+                                    return view();
+                                }
                                 let color = if active { t.accent } else { t.muted };
                                 view()
                                     .when(
@@ -977,9 +1002,9 @@ fn nodes(s: Studio, page: Page, target: search::Target) -> View {
                                                 .justify_between()
                                                 .child(line("模型来源", 12., t.faint))
                                                 .child(tool(
-                                                    "添加大模型服务",
+                                                    "添加供应商",
                                                     "M12 5v14M5 12h14",
-                                                    move || s.modal.set(Some((Models, 0))),
+                                                    move || s.modal.set(Some((Models, 2))),
                                                 )),
                                         )
                                     })
@@ -1010,9 +1035,38 @@ fn nodes(s: Studio, page: Page, target: search::Target) -> View {
                                         })
                                     })
                                     .child(
-                                        node(name, active, glyph(art, color, 15.), move || {
-                                            select_tab(s, id)
-                                        })
+                                        node(
+                                            name,
+                                            active,
+                                            if let Some((key, _)) = source {
+                                                crate::provider::brand(key, 15.)
+                                            } else {
+                                                view().child(glyph(art, color, 15.))
+                                            },
+                                            move || select_tab(s, id),
+                                        )
+                                        .when(
+                                            page == Models
+                                                && crate::provider::provider(id).is_some(),
+                                            |v| {
+                                                let (key, _) =
+                                                    crate::provider::provider(id).unwrap();
+                                                let ready =
+                                                    s.prefs.with(|p| p.asr_keys.contains(key));
+                                                v.child(view().flex_1()).child(
+                                                    view()
+                                                        .size(px(8.))
+                                                        .rounded_full()
+                                                        .border_1()
+                                                        .border_color(rgb(if ready {
+                                                            t.success
+                                                        } else {
+                                                            t.faint
+                                                        }))
+                                                        .when(ready, |v| v.bg(rgb(t.success))),
+                                                )
+                                            },
+                                        )
                                         .when(
                                             s.prefs.with(|p| match (page, id) {
                                                 (Dictation, 1) => !p.polish,
@@ -1648,6 +1702,13 @@ pub fn dialog(s: Studio) -> AnyElement {
             (Captions, _) => "文稿对齐",
             (Lexicon, 3) => "快捷短语",
             (Models, 1) => "模型目录",
+            (Models, 2) => "添加供应商",
+            (Models, i) if i >= crate::provider::FIRST + engine::cloud::PROVIDERS.len() => {
+                "添加识别模型"
+            }
+            (Models, i) if crate::provider::provider(i).is_some() => {
+                crate::provider::provider(i).unwrap().1
+            }
             (Models, _) => "添加大模型服务",
             (Dictation, 0) => "新增快捷短语",
             (Dictation, _) => "编辑快捷短语",
@@ -1719,7 +1780,7 @@ pub fn dialog(s: Studio) -> AnyElement {
                                 _ => 446.,
                             }
                         } else if page == Models {
-                            if tab == 1 { 246. } else { 458. }
+                            if tab == 1 { 246. } else if tab>=crate::provider::FIRST {600.} else { 458. }
                         } else {
                             720.
                         }))
@@ -1782,8 +1843,13 @@ pub fn dialog(s: Studio) -> AnyElement {
                                         crate::template_panel::manage(s, tab, true)
                                     } else if page == Lexicon && tab == 3 {
                                         panels::snippets(s)
+                                    } else if page == Models && tab == 2 {
+                                        crate::provider::directory(s).child(services::list(s))
                                     } else if page == Models && tab == 1 {
                                         panels::model_folder(s)
+                                    } else if page == Models && tab>=crate::provider::FIRST {
+                                        let all=tab>=crate::provider::FIRST+engine::cloud::PROVIDERS.len();
+                                        crate::provider::panel(s,if all{tab-engine::cloud::PROVIDERS.len()}else{tab},all)
                                     } else if page == Models {
                                         services::form(s)
                                     } else if page == Dictation {

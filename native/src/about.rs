@@ -201,7 +201,12 @@ fn checks(s: Studio, orb_trigger: bool) -> Vec<Check> {
     let cloud = s
         .prefs
         .with(|p| p.execution == crate::application::ExecutionMode::Cloud);
-    let ready = !cloud && models.has(model);
+    let route = s.prefs.with(|p| p.online_asr(Recognition::Dictation));
+    let ready = match route {
+        Ok(Some(_)) => true,
+        Ok(None) => models.has(model),
+        Err(_) => false,
+    };
     let mic = s
         .mic_status
         .get()
@@ -225,8 +230,10 @@ fn checks(s: Studio, orb_trigger: bool) -> Vec<Check> {
         Check {
             title: "语音识别",
             ok: ready,
-            detail: if cloud {
-                "测试版暂未接入云端识别".into()
+            detail: if let Ok(Some(m)) = route {
+                format!("{} · 云端", m.label)
+            } else if let Err(e) = route {
+                e.into()
             } else {
                 format!(
                     "{} · {}",

@@ -21,6 +21,8 @@ mod ime;
 #[cfg(target_os = "macos")]
 mod macos_native;
 mod obs_overlay;
+mod nsh_sdk;
+mod nsh_wire;
 mod ocr;
 mod persistence;
 #[cfg(all(test, windows))]
@@ -260,6 +262,13 @@ fn exit_with_dev_launcher() {
 }
 
 fn main() {
+    let worker = std::env::current_exe().ok().is_some_and(|path| {
+        path.file_stem().is_some_and(|name| name.eq_ignore_ascii_case("sayit-sdk"))
+    });
+    let sdk_arg = std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(nsh_wire::ARG));
+    if worker != sdk_arg {
+        std::process::exit(2);
+    }
     #[cfg(windows)]
     if let Some(code) = ime::installer_windows::handle_cli_subcommand_if_present() {
         std::process::exit(code);
@@ -292,6 +301,12 @@ fn main() {
     let _ = ASYNC_RUNTIME.set(async_runtime);
 
     let _ = rustls::crypto::ring::default_provider().install_default();
+
+    // 无界面工作进程只使用匿名管道，不初始化 WebView、托盘、设置或系统快捷键。
+    if worker {
+        nsh_sdk::run();
+        return;
+    }
 
     #[cfg(windows)]
     {

@@ -120,6 +120,11 @@ pub fn load_row(s: Studio) -> View {
 
 fn can_align(s: Studio) -> bool {
     s.prefs.with(|p| {
+        match p.online_asr(Recognition::File) {
+            Ok(Some(m)) => return m.supports_alignment_timestamps,
+            Err(_) => return false,
+            Ok(None) => {}
+        }
         packs::Pack::Speech(p.speech_model(Recognition::File))
             .manifest()
             .word_timing()

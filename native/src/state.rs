@@ -527,11 +527,15 @@ impl Studio {
     }
     #[cfg(windows)]
     pub fn external_ready(self, index: usize) -> bool {
-        !self.cloud_only()
-            && self
-                .available
-                .get()
-                .has(self.prefs.with(|p| p.speech_model(Recognition::Dictation)))
+        self.prefs
+            .with(|p| match p.online_asr(Recognition::Dictation) {
+                Ok(Some(_)) => true,
+                Ok(None) => self
+                    .available
+                    .get()
+                    .has(p.speech_model(Recognition::Dictation)),
+                Err(_) => false,
+            })
             && Task::assistant(index).is_some_and(|task| self.assistant_ready(task))
     }
     pub fn local_status(self, task: Option<Task>) -> crate::engine::Model {
@@ -1186,10 +1190,10 @@ impl Studio {
                     self.tab.set(tab);
                     self.more.set(true);
                     self.message
-                        .set("请检查内容后手动提交，尚未发送给服务商。".into());
+                        .set("请检查草稿，文本尚未提交给助手模型。".into());
                 } else {
                     self.message
-                        .update(|msg| msg.push_str("；助手草稿已保留，尚未发送。"));
+                        .update(|msg| msg.push_str("；助手草稿已保留，文本尚未提交给助手模型。"));
                 }
                 crate::studio_window(self);
             }

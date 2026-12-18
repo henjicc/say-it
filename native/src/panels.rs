@@ -31,7 +31,7 @@ pub fn tabs(page: Page) -> &'static [&'static str] {
             "智能润色",
             "会议纪要",
         ],
-        Page::Models => &["用途", "本地模型", "大模型服务"],
+        Page::Models => &["用途", "本地模型", "供应商"],
         Page::Lexicon => &["热词与上下文", "本地规则"],
         Page::History => &["本次运行"],
         Page::Developer => &[
@@ -89,16 +89,27 @@ pub fn sections(page: Page) -> Vec<(usize, &'static str, &'static str)> {
             .enumerate()
             .map(|(i, path)| (i, tabs(page)[i], path))
             .collect(),
-        Models => vec![
-            (0, "用途", GRID),
-            (1, "本地模型", "M3 4h18v6H3zM3 14h18v6H3zM6 7h1M6 17h1"),
+        Models => {
+            let mut sources = vec![
+                (0, "用途", GRID),
+                (1, "本地模型", "M3 4h18v6H3zM3 14h18v6H3zM6 7h1M6 17h1"),
+            ];
+            sources.extend(
+                engine::cloud::PROVIDERS
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (_, name))| (crate::provider::FIRST + i, *name, icon_path(Models))),
+            );
+            sources.extend([
             (2, "大模型服务", icon_path(Assistant)),
             (
                 3,
                 "模型对比",
                 "M5 6a2 2 0 1 1 0-4 2 2 0 0 1 0 4M5 6v9q0 3 3 3h3m-3-3 3 3-3 3M19 18a2 2 0 1 1 0 4 2 2 0 0 1 0-4M19 18V9q0-3-3-3h-3m3-3-3 3 3 3",
             ),
-        ],
+        ]);
+            sources
+        }
         Lexicon => vec![
             (0, "热词", "M5 9h15M4 15h15M10 3 6 21M18 3l-4 18"),
             (2, "上下文", icon_path(Lexicon)),
@@ -339,7 +350,7 @@ fn execution_mode(s: Studio) -> View {
                     } else {
                         "助手仅在手动提交后发送文本，可能收费。"
                     };
-                    format!("测试版暂未接入云端识别，语音功能已暂停。{model}")
+                    format!("仅使用已选云端模型，识别会发送音频，可能收费。{model}")
                 }
             };
             slide(
@@ -396,7 +407,7 @@ fn uses(s: Studio, pro: bool) -> View {
             move || s.prefs.with(|p| p.execution == ExecutionMode::Custom),
             move || {
                 line(
-                    "选择服务后，手动提交的内容将发给该服务，可能收费。后台听写仅在本机处理。",
+                    "使用云端识别会发送音频和模型支持的热词或上下文，可能收费。",
                     12.,
                     theme().muted,
                 )
@@ -832,8 +843,9 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
                 v.child(dropdown(s, Picker::Asr(Recognition::Dictation)))
                     .child(dynamic(move || {
                         if s.prefs.with(|p| {
-                            p.speech_model(Recognition::Dictation)
-                                .built_in_punctuation()
+                            !matches!(p.online_asr(Recognition::Dictation), Ok(None))
+                                || p.speech_model(Recognition::Dictation)
+                                    .built_in_punctuation()
                         }) {
                             return view();
                         }
@@ -1147,7 +1159,11 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
                                 s.start(Page::Transcript, Source::Live)
                             })
                             .h(px(28.))
-                            .disabled(busy.is_some() || s.cloud_only()),
+                            .disabled(
+                                busy.is_some()
+                                    || s.prefs
+                                        .with(|p| p.online_asr(Recognition::Recording).is_err()),
+                            ),
                         }),
                     )
                     .tooltip(line(MEETING_HINT, 12., t.fg)),
@@ -1212,7 +1228,9 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
                                                 s.voice_input(tab)
                                             })
                                             .disabled(move || {
-                                                s.cloud_only() || s.busy.get().is_some()
+                                                s.prefs.with(|p| {
+                                                    p.online_asr(Recognition::Dictation).is_err()
+                                                }) || s.busy.get().is_some()
                                             }),
                                         )
                                         .child(
@@ -1292,7 +1310,12 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
             .when(!pro, |v| v.child(model_actions(s)))
             .child(crate::model_list::list(s, pro)),
         (Page::Models, 3) if pro => crate::comparison::panel(s),
-        (Page::Models, _) => crate::services::list(s),
+        (Page::Models, id) if pro && crate::provider::provider(id).is_some() => {
+            crate::provider::panel(s, id, false)
+        }
+        (Page::Models, _) => view()
+            .when(!pro, |v| v.child(crate::provider::directory(s)))
+            .child(crate::services::list(s)),
         (Page::Lexicon, 1) => rules(s),
         (Page::Lexicon, 0) if pro => vocabulary(s),
         (Page::Lexicon, _) => body
@@ -1522,17 +1545,18 @@ pub fn primary(s: Studio, page: Page, tab: usize) -> AnyElement {
                 .child(line("配置模型", 13., on_accent()));
         }
         let editing = page == Page::Captions && tab == 2;
-        if page != Page::Assistant
-            && !editing
-            && s.prefs.with(|p| p.execution == ExecutionMode::Cloud)
-        {
-            return primary_face(action("切换运行模式", move || {
+        let usage = Recognition::for_source(
+            page,
+            tab == 7 || tab == 0 && matches!(page, Page::Captions | Page::Transcript),
+        );
+        if page != Page::Assistant && !editing && s.prefs.with(|p| p.online_asr(usage).is_err()) {
+            return primary_face(action("配置识别模型", move || {
                 if s.try_go(Page::Models) {
                     s.tab.set(0)
                 }
             }))
             .h(px(height))
-            .child(line("切换运行模式", 13., on_accent()));
+            .child(line("配置识别模型", 13., on_accent()));
         }
         let align = page == Page::Captions
             && (tab == 7 || !pro && tab == 0 && s.script.with(|v| !v.trim().is_empty()));

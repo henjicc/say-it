@@ -1,6 +1,7 @@
 use crate::application::{Cue, LANGUAGES, Page, Preferences, Recognition, SpeechModel};
 use crate::{application::Polish, packs::Pack as Package};
 pub mod bench;
+pub(crate) mod cloud;
 mod comparison;
 mod optimize;
 pub use comparison::Compared;
@@ -170,6 +171,23 @@ impl Preferences {
             }
             return Ok(());
         }
+        if matches!(source, Source::File(..) | Source::Live) && page != Page::Models {
+            let usage = match source {
+                Source::File(_, u) => *u,
+                _ => Recognition::for_source(page, false),
+            };
+            self.online_asr(usage)?;
+            if self.execution == crate::application::ExecutionMode::Cloud {
+                if page == Page::Captions && matches!(source, Source::Live) && self.style.translate
+                {
+                    return Err("纯云端模式下请先关闭本地字幕翻译");
+                }
+                if page == Page::Dictation && self.polish {
+                    return Err("纯云端听写请先关闭本地智能润色");
+                }
+            }
+            return Ok(());
+        }
         if self.execution != crate::application::ExecutionMode::Cloud {
             return Ok(());
         }
@@ -181,7 +199,7 @@ impl Preferences {
             Source::Text(..) | Source::Replay(_) => {
                 Err("纯云端模式已暂停本地处理，请在助手中选择模型并手动提交")
             }
-            _ => Err("测试版暂未接入云端识别，请在「模型与服务 → 用途」切换运行模式"),
+            _ => Err("纯云端模式已暂停本地模型对比"),
         }
     }
 }
@@ -535,12 +553,30 @@ impl Job {
         recording: Option<&mut trace::Recording>,
         original: Option<&mut String>,
     ) -> Result<String, String> {
-        self.send(Event::Status("载入本地识别模型"))?;
         let usage = match &self.source {
             Source::File(_, usage) => *usage,
             _ => Recognition::for_source(self.page, false),
         };
-        let open = recognition::Session::prepare(&self.settings, usage, self.cancel.clone())?;
+        let online = self.settings.online_asr(usage)?;
+        let open: Box<dyn FnOnce() -> Result<recognition::Session, String> + '_> =
+            if let Some(model) = online {
+                self.send(Event::Status(if model.category == "file" {
+                    "准备云端转写"
+                } else {
+                    "连接云端识别"
+                }))?;
+                Box::new(move || {
+                    cloud::Session::open(self, model)
+                        .map(|s| recognition::Session::Cloud(Box::new(s)))
+                })
+            } else {
+                self.send(Event::Status("载入本地识别模型"))?;
+                Box::new(recognition::Session::prepare(
+                    &self.settings,
+                    usage,
+                    self.cancel.clone(),
+                )?)
+            };
         let mut samples = 0u64;
         let mut lines = Vec::new();
         let filter = self.settings.subtitle_rules();
@@ -607,7 +643,9 @@ impl Job {
             },
             recording,
         )?;
-        if self.page == Page::Dictation {
+        if matches!(self.page, Page::Dictation | Page::Assistant)
+            && matches!(self.source, Source::Live)
+        {
             self.send(Event::Processing(Stage::Recognize))?;
         }
         receive(session.finish(samples * 1000 / TARGET_SAMPLE_RATE as u64)?)?;
@@ -629,7 +667,8 @@ impl Job {
             self.transform(Task::Polish, &raw)
         } else {
             self.send(Event::Processing(Stage::Process))?;
-            let raw = if !self.settings.disable_punctuation
+            let raw = if online.is_none()
+                && !self.settings.disable_punctuation
                 && !self.settings.speech_model(usage).built_in_punctuation()
             {
                 match recognition::punctuate(&self.settings, &raw) {
@@ -837,7 +876,7 @@ impl Job {
         if text.trim().is_empty() {
             return Err("请先输入文本".into());
         }
-        // 后台听写和自动字幕只在本机运行。仅助手中明确提交的任务读取云端凭据。
+        // 仅助手中明确提交的文本使用此处的大模型服务。
         let output = if self.page == Page::Assistant && p.uses_service(task) {
             let service = p.service(task).ok_or("请重新选择模型")?;
             self.send(Event::Status("正在请求模型"))?;

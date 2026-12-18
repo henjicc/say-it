@@ -503,9 +503,7 @@ impl Guide {
                 self.polish.set(p.selection.local_polish);
             }
             3 => s.prefs.update(|p| {
-                p.selection
-                    .recognition
-                    .insert(Recognition::Dictation, self.speech.get_untracked());
+                p.select_local_asr(Recognition::Dictation, self.speech.get_untracked());
                 p.polish = self.full.get_untracked();
                 if p.polish {
                     p.selection.local_polish = self.polish.get_untracked()

@@ -107,6 +107,7 @@ impl Job {
         let id = format!("{}-{}", time, uuid::Uuid::new_v4());
         let mut errors = Vec::new();
         if trace.samples
+            && matches!(self.settings.online_asr(Recognition::Dictation), Ok(None))
             && !raw.is_empty()
             && let Ok(text) = &result
         {

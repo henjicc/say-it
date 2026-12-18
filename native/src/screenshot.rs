@@ -81,9 +81,11 @@ pub fn popup(s: Studio, kind: picker::Picker) -> bool {
         Usage(engine::Task::Summary) if s.page.get_untracked() == Page::Transcript => "",
         Asr(_) | Polish | SubtitleModel | Usage(_) => "model",
     };
-    std::env::args_os()
-        .nth(11)
-        .is_some_and(|v| v == key || (v == "cloud" && kind == Usage(engine::Task::Translate)))
+    std::env::args_os().nth(11).is_some_and(|v| {
+        v == key
+            || (v == "sdkpicker" && key == "model")
+            || (v == "cloud" && kind == Usage(engine::Task::Translate))
+    })
 }
 pub fn devices() -> Vec<String> {
     [
@@ -260,6 +262,23 @@ fn Preview() -> impl IntoElement {
                 },
             );
         }),
+        Some(mode @ ("sdk" | "sdkadd" | "sdkpicker")) => {
+            s.prefs.update(|p| {
+                for (id, _) in engine::cloud::PROVIDERS.iter().take(4) {
+                    p.asr_keys.insert((*id).into());
+                }
+                p.selection.online_asr.insert(
+                    application::Recognition::Dictation,
+                    "qwen-audio-3.1-asr-flash-streaming".into(),
+                );
+            });
+            if mode == "sdkadd" {
+                s.modal.set(Some((
+                    Page::Models,
+                    crate::provider::FIRST + engine::cloud::PROVIDERS.len(),
+                )))
+            }
+        }
         Some(mode @ ("localonly" | "cloudonly")) => s.switch_execution(if mode == "localonly" {
             application::ExecutionMode::Local
         } else {

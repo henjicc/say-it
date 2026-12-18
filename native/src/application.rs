@@ -101,6 +101,10 @@ pub struct Preferences {
     pub models: String,
     pub services: Vec<Service>,
     pub execution: ExecutionMode,
+    #[cfg(any(windows, target_os = "macos"))]
+    pub bailian: crate::engine::cloud::Bailian,
+    pub asr_keys: std::collections::BTreeSet<String>,
+    pub asr_visibility: std::collections::BTreeMap<String, bool>,
     #[serde(flatten)]
     pub selection: ModelChoices,
     pub saved_choices: std::collections::BTreeMap<ExecutionMode, ModelChoices>,
@@ -140,6 +144,7 @@ pub enum ExecutionMode {
 #[derive(Clone, Debug, PartialEq, Default, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct ModelChoices {
+    pub online_asr: std::collections::BTreeMap<Recognition, String>,
     pub recognition: std::collections::BTreeMap<Recognition, SpeechModel>,
     pub local_polish: Polish,
     pub assistant_models: std::collections::BTreeMap<String, Polish>,
@@ -473,6 +478,10 @@ impl SpeechModel {
     }
 }
 impl Preferences {
+    pub fn select_local_asr(&mut self, usage: Recognition, model: SpeechModel) {
+        self.selection.online_asr.remove(&usage);
+        self.selection.recognition.insert(usage, model);
+    }
     pub fn speech_model(&self, usage: Recognition) -> SpeechModel {
         self.selection
             .recognition
@@ -1249,6 +1258,16 @@ mod tests {
         let restored: Preferences =
             serde_json::from_str(&serde_json::to_string(&p).unwrap()).unwrap();
         assert!(restored.needs_setup);
+    }
+
+    #[test]
+    fn legacy_model_choices_survive_cloud_provider_settings() {
+        let p:Preferences=serde_json::from_str(r#"{"recognition":{"File":"SenseVoice"},"local_polish":"Light","routes":{"test":"mock"}}"#).unwrap();
+        assert_eq!(p.speech_model(Recognition::File), SpeechModel::SenseVoice);
+        assert_eq!(p.selection.local_polish, Polish::Light);
+        assert_eq!(p.selection.routes["test"], "mock");
+        let saved = serde_json::to_value(&p).unwrap();
+        assert_eq!(saved["recognition"]["File"], "SenseVoice");
     }
 
     #[test]

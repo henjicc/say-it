@@ -122,6 +122,7 @@ impl Preferences {
             }
             ExecutionMode::Local => {
                 self.selection.routes.clear();
+                self.selection.online_asr.clear();
                 if let Some(speech) = SpeechModel::ALL
                     .into_iter()
                     .find(|&model| models.has(model))
@@ -133,7 +134,7 @@ impl Preferences {
                         Recognition::File,
                     ] {
                         if !models.has(self.speech_model(usage)) {
-                            self.selection.recognition.insert(usage, speech);
+                            self.select_local_asr(usage, speech);
                         }
                     }
                 }

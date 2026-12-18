@@ -133,6 +133,14 @@ fn system_fonts() -> Vec<String> {
     families
 }
 
+fn local_asr(s: Studio, usage: Recognition) -> impl Iterator<Item = String> {
+    let enabled = !s.cloud_only();
+    let available = s.available.get();
+    SpeechModel::ALL
+        .into_iter()
+        .filter(move |&m| enabled && available.has(m))
+        .map(move |m| m.title(usage).to_owned())
+}
 fn local_options(s: Studio, task: engine::Task) -> Vec<String> {
     if s.prefs.with(|p| p.execution == ExecutionMode::Cloud) {
         return vec![];
@@ -191,10 +199,9 @@ impl Picker {
             ExecutionMode::Local => {
                 matches!(self, Self::DefaultModel | Self::Usage(engine::Task::Ask))
             }
-            ExecutionMode::Cloud => matches!(
-                self,
-                Self::Asr(_) | Self::Compare(_) | Self::Polish | Self::SubtitleModel
-            ),
+            ExecutionMode::Cloud => {
+                matches!(self, Self::Compare(_) | Self::Polish | Self::SubtitleModel)
+            }
             ExecutionMode::Custom => false,
         })
     }
@@ -246,6 +253,11 @@ impl Picker {
                     .into()
             }),
             Self::Asr(usage) => {
+                match s.prefs.with(|p| p.online_asr(usage)) {
+                    Ok(Some(m)) => return m.label.clone(),
+                    Err(_) => return String::new(),
+                    Ok(None) => {}
+                }
                 let model = s.prefs.with(|p| p.speech_model(usage));
                 if s.available.get().has(model) {
                     model.title(usage).into()
@@ -369,16 +381,20 @@ impl Picker {
                 Ok(list)
             }
             Self::Compare(_) => {
-                let mut entries =
-                    Self::Asr(s.prefs.with_untracked(|p| p.comparison.usage())).options(s)?;
+                let mut entries = local_asr(s, s.prefs.with_untracked(|p| p.comparison.usage()))
+                    .collect::<Vec<_>>();
                 entries.insert(0, "不选择模型".into());
                 Ok(entries)
             }
-            Self::Asr(usage) => Ok(SpeechModel::ALL
-                .into_iter()
-                .filter(|m| s.available.get().has(*m))
-                .map(|m| m.title(usage).to_owned())
-                .collect()),
+            Self::Asr(usage) => Ok(s.prefs.with(|p| {
+                local_asr(s, usage)
+                    .chain(
+                        engine::cloud::models()
+                            .filter(|m| p.offers_asr(m, usage))
+                            .map(|m| m.label.clone()),
+                    )
+                    .collect()
+            })),
             Self::SubtitleModel => Ok(local_options(s, engine::Task::Translate)),
             Self::Polish => Ok(local_options(s, engine::Task::Polish)),
         }
@@ -491,7 +507,11 @@ impl Picker {
                     .into_iter()
                     .find(|m| m.title(usage) == name)
                 {
-                    p.selection.recognition.insert(usage, model);
+                    p.select_local_asr(usage, model);
+                } else if let Some(m) =
+                    engine::cloud::by_label(&name).filter(|m| p.offers_asr(m, usage))
+                {
+                    p.selection.online_asr.insert(usage, m.id.clone());
                 }
             }),
             Self::Polish | Self::SubtitleModel => {
@@ -546,13 +566,16 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
         }
         _ => kind.title(),
     };
-    let category = move |v: &str| match kind {
-        Picker::Asr(usage)
-            if usage.uses_file_audio() && v != SpeechModel::Paraformer.title(usage) =>
-        {
-            2
+    let category = move |v: &str| {
+        if let Picker::Asr(usage) = kind {
+            if let Some(m) = engine::cloud::by_label(v) {
+                return if m.category == "file" { 2 } else { 1 };
+            }
+            if usage.uses_file_audio() && v != SpeechModel::Paraformer.title(usage) {
+                return 2;
+            }
         }
-        _ => 1,
+        1
     };
     let inline = matches!(kind, Picker::Template(_));
     #[cfg(windows)]
@@ -589,7 +612,7 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
             || kind.paused(s)
             || kind == Picker::Anchor && s.prefs.with(|p| p.broadcast.mode != 0)
             || kind == Picker::ObsScene && !s.broadcast.can_select()
-            || compare && s.busy.get().is_some()
+            || (compare || matches!(kind, Picker::Asr(_))) && s.busy.get().is_some()
             || kind == Picker::CueHold && !s.prefs.with(|p| p.cues.hold)
             || matches!(kind, Picker::CaptionSource | Picker::Asr(_))
                 && s.busy.get() == Some((Page::Captions, Activity::Mic))
@@ -603,7 +626,22 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
     } else {
         &["全部", "本地模型"][..]
     };
+    let source_name = move |i: usize| {
+        if i < sources.len() {
+            sources[i]
+        } else {
+            engine::cloud::PROVIDERS[i - 2].1
+        }
+    };
     let source_of = move |v: &str| {
+        if matches!(kind, Picker::Asr(_))
+            && let Some(m) = engine::cloud::by_label(v)
+        {
+            return 2 + engine::cloud::PROVIDERS
+                .iter()
+                .position(|(id, _)| *id == m.provider_id)
+                .expect("模型目录供应商");
+        }
         if matches!(kind, Picker::Usage(_) | Picker::DefaultModel)
             && !Polish::ALL.iter().any(|m| m.label() == v)
         {
@@ -625,7 +663,7 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                 .filter_map(|(i, v)| {
                     let source = source_of(v);
                     ((filter.get() == 0 || filter.get() == category(v))
-                        && (sources[source].contains(&needle)
+                        && (source_name(source).to_lowercase().contains(&needle)
                             || v.to_lowercase().contains(&needle)))
                     .then_some(i)
                 })
@@ -899,7 +937,15 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
         })
         .hover(move |v| v.bg(rgb(t.well)).border_color(rgb(t.line)))
         .when(model && !compare && !toolbar, |v| {
-            v.child(icon(Page::Models, t.subtle, 15.))
+            v.child(dynamic(move || {
+                if matches!(kind, Picker::Asr(_))
+                    && let Some(m) = selected.with(|name| engine::cloud::by_label(name))
+                {
+                    crate::provider::brand(&m.provider_id, 15.)
+                } else {
+                    view().child(icon(Page::Models, t.subtle, 15.))
+                }
+            }))
         })
         .when(!toolbar, |v| {
             v.child(
@@ -1004,6 +1050,31 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
         } else {
             row(name, trigger)
         })
+        .when(matches!(kind, Picker::Asr(_)), |v| {
+            v.child(dynamic(move || {
+                let Picker::Asr(usage) = kind else {
+                    return view();
+                };
+                match s.prefs.with(|p| p.online_asr(usage)) {
+                    Ok(Some(m)) => {
+                        let note =
+                            if matches!(m.id.as_str(), "fun-asr" | "fun-asr-realtime-2026-02-28") {
+                                "音频将发往云端，可能收费。暂不支持云端词表。"
+                            } else {
+                                "音频将发往云端，可能收费。"
+                            };
+                        view().pb(px(4.)).child(line(note, 12., t.muted))
+                    }
+                    Err(e)
+                        if s.prefs
+                            .with(|p| p.selection.online_asr.contains_key(&usage)) =>
+                    {
+                        view().child(line(e, 12., t.muted))
+                    }
+                    _ => view(),
+                }
+            }))
+        })
         .child(dynamic(move || {
             let Some(pos) = place.get().filter(|_| !outgoing()) else {
                 return view().h(px(0.)).into_element();
@@ -1053,7 +1124,7 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                                     .items_center()
                                     .flex_row()
                                     .child(icon(Page::Models, t.subtle, 14.))
-                                    .child(line(sources[provider.get()], 12., t.subtle)),
+                                    .child(line(source_name(provider.get()), 12., t.subtle)),
                             )
                         })
                         .when(ids.is_empty(), |v| {
@@ -1209,20 +1280,33 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                     )
                 });
             let list = scroll().flex_1().min_h(px(0.)).child(list);
-            let panel =
-                if !model {
-                    panel.child(list)
-                } else {
-                    let compact = pos.width < 500.;
-                    let sources =
-                        scroll()
-                            .flex_none()
-                            .w(px(if compact { 116. } else { 160. }))
-                            .border_r_1()
-                            .border_color(rgb(t.line))
-                            .child(view().p(px(8.)).children(
-                                sources.iter().copied().enumerate().map(|(i, title)| {
+            let panel = if !model {
+                panel.child(list)
+            } else {
+                let compact = pos.width < 500.;
+                let sources = scroll()
+                    .flex_none()
+                    .w(px(if compact { 116. } else { 160. }))
+                    .border_r_1()
+                    .border_color(rgb(t.line))
+                    .child(
+                        view().p(px(8.)).children(
+                            (0..if matches!(kind, Picker::Asr(_)) {
+                                2 + engine::cloud::PROVIDERS.len()
+                            } else {
+                                sources.len()
+                            })
+                                .map(|i| {
+                                    let title = source_name(i);
                                     dynamic(move || {
+                                        if matches!(kind, Picker::Asr(_))
+                                            && i > 0
+                                            && !entries.with(|items| {
+                                                items.iter().any(|v| source_of(v) == i)
+                                            })
+                                        {
+                                            return view();
+                                        }
                                         let active = i == provider.get();
                                         action(title, move || {
                                             pending.set(None);
@@ -1232,6 +1316,12 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                                         .h(px(32.))
                                         .when(active, |v| v.bg(rgb(t.hover)))
                                         .when(!compact, |v| {
+                                            if i >= 2 && matches!(kind, Picker::Asr(_)) {
+                                                return v.child(crate::provider::brand(
+                                                    engine::cloud::PROVIDERS[i - 2].0,
+                                                    14.,
+                                                ));
+                                            }
                                             v.child(glyph(
                                                 if i == 0 {
                                                     GRID
@@ -1254,112 +1344,140 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                                         )
                                     })
                                 }),
-                            ));
-                    panel
-                        .child(
-                            view()
-                                .p(px(12.))
-                                .flex_row()
-                                .gap(px(8.))
-                                .items_center()
-                                .border_b_1()
-                                .border_color(rgb(t.line))
-                                .child(
-                                    view()
-                                        .flex_1()
-                                        .min_w(px(0.))
-                                        .relative()
-                                        .justify_center()
-                                        .child(
-                                            input()
-                                                .label("搜索模型")
-                                                .placeholder(if compact {
-                                                    "搜索模型…"
-                                                } else {
-                                                    "搜索模型名称或供应商…"
-                                                })
-                                                .auto_focus(!s.preview)
-                                                .value(move || query.get())
-                                                .on_change(move |v: &str| {
-                                                    pending.set(None);
-                                                    query.set(v.into())
-                                                })
-                                                .on_submit(move |_: &str| submit())
-                                                .font_family(FONT)
-                                                .text_size(px(13.))
-                                                .text_color(rgb(t.fg))
-                                                .h(px(32.))
-                                                .pl(px(36.))
-                                                .pr(px(8.))
-                                                .rounded(px(6.))
-                                                .bg(rgb(t.surface))
-                                                .border_1()
-                                                .border_color(rgb(t.edge))
-                                                .focus(move |v| v.border_color(rgb(t.accent))),
-                                        )
-                                        .child(
-                                            view()
-                                                .absolute()
-                                                .left(px(12.))
-                                                .pointer_events(PointerEvents::None)
-                                                .child(glyph(
-                                                    "M18 10a8 8 0 1 1-16 0 8 8 0 0 1 16 0m-2 6 6 6",
-                                                    t.faint,
-                                                    16.,
-                                                )),
-                                        ),
-                                )
-                                .when(matches!(kind, Picker::Asr(_)), |v| {
-                                    v.child(
-                                        segments(
-                                            &["全部", "实时", "非实时"],
-                                            move || filter.get(),
-                                            move |i| {
+                        ),
+                    );
+                panel
+                    .child(
+                        view()
+                            .p(px(12.))
+                            .flex_row()
+                            .gap(px(8.))
+                            .items_center()
+                            .border_b_1()
+                            .border_color(rgb(t.line))
+                            .child(
+                                view()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .relative()
+                                    .justify_center()
+                                    .child(
+                                        input()
+                                            .label("搜索模型")
+                                            .placeholder(if compact {
+                                                "搜索模型…"
+                                            } else {
+                                                "搜索模型名称或供应商…"
+                                            })
+                                            .auto_focus(!s.preview)
+                                            .value(move || query.get())
+                                            .on_change(move |v: &str| {
                                                 pending.set(None);
-                                                filter.set(i)
-                                            },
-                                        )
-                                        .w(px(if compact { 160. } else { 184. })),
+                                                query.set(v.into())
+                                            })
+                                            .on_submit(move |_: &str| submit())
+                                            .font_family(FONT)
+                                            .text_size(px(13.))
+                                            .text_color(rgb(t.fg))
+                                            .h(px(32.))
+                                            .pl(px(36.))
+                                            .pr(px(8.))
+                                            .rounded(px(6.))
+                                            .bg(rgb(t.surface))
+                                            .border_1()
+                                            .border_color(rgb(t.edge))
+                                            .focus(move |v| v.border_color(rgb(t.accent))),
                                     )
-                                }),
-                        )
-                        .child(
-                            view()
-                                .flex_1()
-                                .min_h(px(0.))
-                                .flex_row()
-                                .child(sources)
-                                .child(list),
-                        )
-                        .child(
-                            view()
-                                .flex_row()
-                                .px(px(10.))
-                                .py(px(8.))
-                                .border_t_1()
-                                .border_color(rgb(t.line))
-                                .when(
-                                    s.modal.get_untracked() != Some(crate::onboarding::DIALOG),
-                                    |v| {
-                                        v.child(button("管理模型", false, move || {
-                                            close();
-                                            if s.try_go(Page::Models) {
-                                                s.tab.set(
-                                                    if matches!(
-                                                        kind,
-                                                        Picker::Usage(_) | Picker::DefaultModel
-                                                    ) {
-                                                        2
-                                                    } else {
-                                                        1
-                                                    },
-                                                )
-                                            }
-                                        }))
-                                    },
-                                ),
-                        )
-                };
+                                    .child(
+                                        view()
+                                            .absolute()
+                                            .left(px(12.))
+                                            .pointer_events(PointerEvents::None)
+                                            .child(glyph(
+                                                "M18 10a8 8 0 1 1-16 0 8 8 0 0 1 16 0m-2 6 6 6",
+                                                t.faint,
+                                                16.,
+                                            )),
+                                    ),
+                            )
+                            .when(matches!(kind, Picker::Asr(_)), |v| {
+                                v.child(
+                                    segments(
+                                        &["全部", "实时", "非实时"],
+                                        move || filter.get(),
+                                        move |i| {
+                                            pending.set(None);
+                                            filter.set(i)
+                                        },
+                                    )
+                                    .w(px(if compact {
+                                        160.
+                                    } else {
+                                        184.
+                                    })),
+                                )
+                            }),
+                    )
+                    .child(
+                        view()
+                            .flex_1()
+                            .min_h(px(0.))
+                            .flex_row()
+                            .child(sources)
+                            .child(list),
+                    )
+                    .child(
+                        view()
+                            .flex_row()
+                            .px(px(10.))
+                            .py(px(8.))
+                            .border_t_1()
+                            .border_color(rgb(t.line))
+                            .when(
+                                s.modal.get_untracked() != Some(crate::onboarding::DIALOG),
+                                |v| {
+                                    v.child(button("管理模型", false, move || {
+                                        close();
+                                        if s.try_go(Page::Models) {
+                                            s.tab.set(
+                                                if matches!(kind, Picker::Asr(_))
+                                                    && s.layout.get_untracked()
+                                                        == application::Layout::Pro
+                                                {
+                                                    crate::provider::FIRST
+                                                        + provider.get_untracked().saturating_sub(2)
+                                                } else if matches!(
+                                                    kind,
+                                                    Picker::Usage(_)
+                                                        | Picker::DefaultModel
+                                                        | Picker::Asr(_)
+                                                ) {
+                                                    2
+                                                } else {
+                                                    1
+                                                },
+                                            )
+                                        }
+                                    }))
+                                },
+                            )
+                            .when(
+                                matches!(kind, Picker::Asr(_))
+                                    && entries.with(|v| v.iter().any(|name| source_of(name) > 1)),
+                                |v| {
+                                    v.items_center().child(view().flex_1()).child(
+                                        line(
+                                            "云端将接收音频、热词或上下文，可能收费",
+                                            12.,
+                                            t.muted,
+                                        )
+                                        .min_w(px(0.))
+                                        .truncate(),
+                                    )
+                                },
+                            ),
+                    )
+            };
             overlay()
                 .anchor(&anchor)
                 .align(Align::End)

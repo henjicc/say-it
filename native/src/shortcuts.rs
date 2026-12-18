@@ -336,7 +336,7 @@ pub fn assistant_access(s: Studio, index: usize) -> View {
         .child(dynamic(move || {
             line(
                 if unavailable() {
-                    "请先配置本地语音识别和助手模型。"
+                    "请先配置语音识别和助手模型。"
                 } else {
                     name
                 },
