@@ -345,10 +345,10 @@ export default function App() {
         })}
       </main>
 
-      {/* 底栏：桌面端展示 9 幕章节切换与备案号，手机端仅保留精简备案号 */}
-      <footer className="z-40 flex-none">
+      {/* 底栏：仅桌面端展示 9 幕章节切换，手机端隐藏释放宝贵纵向空间 */}
+      <footer className="z-40 hidden flex-none md:block">
         <nav
-          className="relative mx-auto hidden h-13 w-full max-w-[1040px] grid-cols-9 border-t px-4 sm:px-10 md:grid"
+          className="relative mx-auto grid h-15 w-full max-w-[1040px] grid-cols-9 border-t px-4 sm:px-10"
           style={{ borderColor: "var(--si-line)" }}
           aria-label="Chapters"
         >
@@ -382,20 +382,6 @@ export default function App() {
             );
           })}
         </nav>
-        <div
-          className="mx-auto flex w-full max-w-[1040px] items-center justify-center px-4 pt-1 pb-2 text-[11px] leading-none sm:px-10 md:pt-0 md:pb-2.5"
-          style={{ color: "var(--si-fg-subtle)" }}
-        >
-          <a
-            href="https://beian.miit.gov.cn/"
-            target="_blank"
-            rel="noreferrer"
-            className="no-underline transition-opacity hover:opacity-80 hover:underline"
-            style={{ color: "inherit" }}
-          >
-            苏ICP备2026104281号-1
-          </a>
-        </div>
       </footer>
       {/* 极简插件开发 Skill 下载悬浮窗 */}
       <PluginSkillModal

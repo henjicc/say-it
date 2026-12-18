@@ -108,6 +108,16 @@ export function DownloadScene({
           </div>
         ))}
       </div>
+
+      <a
+        href="https://beian.miit.gov.cn/"
+        target="_blank"
+        rel="noreferrer"
+        className="mt-7 text-[11px] no-underline transition-opacity hover:opacity-85 hover:underline sm:mt-10"
+        style={{ color: "var(--si-fg-faint)" }}
+      >
+        苏ICP备2026104281号-1
+      </a>
     </div>
   );
 }
