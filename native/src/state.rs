@@ -1032,7 +1032,7 @@ impl Studio {
                                 .unwrap_or_else(|error| Update::Complete(Err(error)))
                         }
                         Some((target, origin)) => Update::Complete(crate::delivery::run(
-                            &job,
+                            job,
                             target,
                             enter && origin != crate::delivery::Origin::Shortcut,
                             remember,

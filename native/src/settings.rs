@@ -52,6 +52,7 @@ pub fn preferences(persist: bool, message: Signal<String>) -> (Signal<Preference
             needs_setup: persist && loaded.is_ok(),
             // 已保存偏好缺少此字段时沿用每次处理，首次设置采用桌面端的长度门槛。
             polish_min_chars: Preferences::DEFAULT_POLISH_MIN,
+            app_levels: Some([0, 1]),
             digits: true,
             paste: cfg!(windows),
             history: true,

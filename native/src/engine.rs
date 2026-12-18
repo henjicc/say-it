@@ -993,7 +993,7 @@ impl Job {
             Task::Edit | Task::Polish => {
                 let editing = task == Task::Edit;
                 let (head, body) = PolishInput {
-                    scene: "general",
+                    scene: crate::scene_apps::scene_tag(p.dictation_scene.unwrap_or("通用")),
                     level: ["", "light", "high"][p.level],
                     hotwords,
                     note: if self.page == Page::Dictation && p.history && !p.expression.is_empty() {

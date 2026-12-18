@@ -76,6 +76,10 @@ pub struct Preferences {
     pub vocabulary: String,
     pub context: String,
     pub level: usize,
+    pub app_levels: Option<[usize; 2]>,
+    pub scene_overrides: serde_json::Map<String, serde_json::Value>,
+    #[serde(skip)]
+    pub dictation_scene: Option<&'static str>,
     pub polish: bool,
     pub polish_min_chars: u32,
     pub auto_intent: bool,
@@ -362,6 +366,8 @@ pub struct Profile {
     pub polish_min_chars: Option<u32>,
     pub polish: bool,
     pub level: usize,
+    #[serde(default)]
+    pub app_levels: Option<[usize; 2]>,
     pub digits: bool,
     pub rules: bool,
     pub context: String,
@@ -514,6 +520,11 @@ impl Preferences {
             })
             .collect()
     }
+    pub fn set_all_levels(&mut self, level: usize) {
+        self.level = level;
+        self.app_levels = Some([level; 2]);
+    }
+
     pub const DEFAULT_POLISH_MIN: u32 = 140;
     pub const MAX_POLISH_MIN: u32 = 10_000;
 

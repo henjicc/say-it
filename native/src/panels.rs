@@ -311,7 +311,7 @@ fn ai(s: Studio, pro: bool) -> View {
                         move || s.prefs.update(|p| p.rules = !p.rules),
                     )),
             ))
-            .child(intensity(s));
+            .child(crate::scenes::levels(s));
     }
     view()
         .child(row("启用智能润色", polish_switch(s)))
@@ -325,7 +325,7 @@ fn ai(s: Studio, pro: bool) -> View {
         ))
         .child(when(
             move || s.prefs.with(|p| p.polish),
-            move || intensity(s),
+            move || crate::scenes::intensity(s),
         ))
         .child(group("个性化与规则"))
         .child(row(
@@ -360,25 +360,6 @@ fn ai(s: Studio, pro: bool) -> View {
                 value(&label, NEXT, move || s.modal.set(Some((Page::Lexicon, 3))))
             }),
         ))
-}
-
-fn intensity(s: Studio) -> View {
-    let levels = [1, 0, 2];
-    row(
-        "整理程度",
-        segments(
-            &["轻", "中", "高"],
-            move || s.prefs.with(|p| levels[p.level.min(2)]),
-            move |index| s.prefs.update(|p| p.level = levels[index]),
-        )
-        .w(px(188.))
-        .max_w(relative(0.72)),
-    )
-    .tooltip(line(
-        "轻度去语气词、加标点，中度去口头禅和改口，高度重组语序、分点。",
-        12.,
-        theme().fg,
-    ))
 }
 
 fn execution_mode(s: Studio) -> View {
@@ -1310,7 +1291,7 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
             } else {
                 body.child(dropdown(s, Picker::Usage(task)))
             };
-            body.when(task == Task::Polish, |v| v.child(intensity(s)))
+            body.when(task == Task::Polish, |v| v.child(crate::scenes::manual(s)))
                 .when(task == Task::Summary, |v| v.child(summary_style(s)))
                 .child(when(
                     move || tab >= 3 || s.composing.get(),
@@ -2763,6 +2744,7 @@ fn profiles(s: Studio) -> View {
                 polish: p.polish,
                 polish_min_chars: Some(p.polish_min_chars),
                 level: p.level,
+                app_levels: p.app_levels,
                 digits: p.digits,
                 rules: p.rules,
                 context: p.context.clone(),
@@ -2827,6 +2809,7 @@ fn profiles(s: Studio) -> View {
                                 }
                                 p.rules = profile.rules;
                                 p.level = profile.level.min(2);
+                                p.app_levels = profile.app_levels;
                                 p.digits = profile.digits;
                                 p.context = profile.context.clone();
                             })

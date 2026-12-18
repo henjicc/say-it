@@ -515,17 +515,6 @@ impl PolishInput {
     }
 }
 
-/// 应用按前台软件判定的场景 → 训练时的场景标签。终端里口述的多半是在给 AI 编程助手提需求。
-pub(crate) fn scene_tag(app_scene: &str) -> &'static str {
-    match app_scene {
-        "AI 对话" | "终端" => "assistant",
-        "聊天" => "chat",
-        "写作" => "writing",
-        "代码编辑器" => "code",
-        _ => "general",
-    }
-}
-
 /// 与推理进程通信的两端：命令逐行写入，回复按命令编号送回等待者。
 #[derive(Clone)]
 struct Link {

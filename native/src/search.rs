@@ -33,6 +33,14 @@ const ITEMS: &[Hit] = &[
     hit(
         Dictation,
         1,
+        "整理程度",
+        "智能处理",
+        "开发",
+        "场景 软件名单 开发 聊天 通用 轻 中 高 polish level scene",
+    ),
+    hit(
+        Dictation,
+        1,
         "处理时机",
         "智能处理",
         "处理时机",

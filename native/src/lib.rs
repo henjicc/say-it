@@ -55,8 +55,18 @@ mod panels;
 mod picker;
 #[cfg(any(windows, target_os = "macos"))]
 mod plugins;
+#[cfg(windows)]
+#[path = "../../src-tauri/src/active_app_context/process_name.rs"]
+mod process;
 #[cfg(any(windows, target_os = "macos"))]
 mod provider;
+#[cfg(any(windows, target_os = "macos"))]
+#[path = "../../src-tauri/src/application/scene_apps.rs"]
+mod scene_apps;
+#[cfg(any(windows, target_os = "macos"))]
+mod scene_settings;
+#[cfg(any(windows, target_os = "macos"))]
+mod scenes;
 #[cfg(any(windows, target_os = "macos"))]
 mod search;
 #[cfg(any(windows, target_os = "macos"))]

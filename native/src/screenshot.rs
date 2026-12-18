@@ -361,6 +361,7 @@ fn Preview() -> impl IntoElement {
                 model: "示例模型".into(),
             })
         }),
+        Some("sceneapps" | "scenelist") => s.modal.set(Some(crate::scenes::DIALOG)),
         Some("snippet") => s.modal.set(Some((Page::Dictation, 0))),
         Some("provider") => s.modal.set(Some((Page::Models, 0))),
         Some("dialogue" | "export" | "summary") => {

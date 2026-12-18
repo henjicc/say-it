@@ -358,8 +358,16 @@ pub fn assistant(
     Ok(Event::Complete(Ok(result)))
 }
 
-pub fn run(job: &Job, target: Target, auto_enter: bool, track: bool) -> Result<String, String> {
-    let initial = inspect(target).filter(|_| Target::foreground() == Some(target));
+pub fn run(mut job: Job, target: Target, auto_enter: bool, track: bool) -> Result<String, String> {
+    let initial = inspect(target);
+    let same_target = Target::foreground() == Some(target);
+    let initial = initial.filter(|_| same_target);
+    if same_target && job.settings.polish {
+        if let Some(app) = target.app_name() {
+            job.settings.apply_scene(&app);
+        }
+    }
+    let job = &job;
     let empty = auto_enter
         && initial
             .as_ref()
@@ -460,6 +468,24 @@ impl Target {
                 focus: info.hwndFocus.0 as usize,
             })
         }
+    }
+    fn app_name(self) -> Option<String> {
+        let name = crate::process::process_name(self.process)?;
+        if !name.eq_ignore_ascii_case("ApplicationFrameHost.exe") {
+            return Some(name);
+        }
+        // 打包应用只按焦点窗口区分真实进程，不读取窗口标题。
+        let mut focused = 0;
+        unsafe {
+            GetWindowThreadProcessId(
+                windows_nsh::Win32::Foundation::HWND(self.focus as *mut _),
+                Some(&mut focused),
+            );
+        }
+        if focused == self.process || focused == 0 {
+            return None;
+        }
+        crate::process::process_name(focused)
     }
     pub fn contains_input(self, (x, y): (i32, i32)) -> bool {
         inspect(self).is_some_and(|(_, field, _)| unsafe {
