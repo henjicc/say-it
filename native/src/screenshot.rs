@@ -407,6 +407,10 @@ fn Preview() -> impl IntoElement {
             s.more.set(true);
             s.assistant.replace("这是用于检查输入框的示例。".into());
         }
+        Some("interpret" | "interpreten") if page == Page::Assistant && tab == 3 => {
+            s.more.set(true);
+            s.modal.set(Some((Page::Assistant, 3)))
+        }
         Some("assistantkey") => {
             s.more.set(true);
             s.prefs.update(|p| {

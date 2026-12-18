@@ -1183,10 +1183,7 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
                     .child(line(label, 12., t.muted))
                 },
             )),
-        (Page::Assistant, 3) => body
-            .gap(px(12.))
-            .child(group("尚未安装同声传译插件"))
-            .child(line("测试版暂未接入同声传译插件。", 13., t.muted)),
+        (Page::Assistant, 3) => crate::interpret::controls(s, pro),
         (Page::Assistant, _) => {
             let task = Task::assistant(tab).expect("助手操作");
             let body = if tab < 3 {
@@ -1726,7 +1723,7 @@ pub fn more(s: Studio) -> View {
                         .child(card(
                             3,
                             "同声传译",
-                            "实时翻译语音和字幕，测试版暂未接入插件。",
+                            "边说边翻，用模仿本人的音色实时输出外语语音与双语字幕。",
                             AUDIO,
                         )),
                 ),

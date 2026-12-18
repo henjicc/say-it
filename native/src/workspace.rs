@@ -326,6 +326,9 @@ fn workspace_body(s: Studio, page: Page, mode: Layout, split: Signal<f32>) -> Vi
                                 .when(work, |v| {
                                     v.child(dynamic(move || {
                                         let idle = s.busy.get().is_none();
+                                        if page == Assistant && selected == 3 {
+                                            return crate::interpret::header(s).into_element();
+                                        }
                                         if page == Captions && matches!(selected, 0 | 7)
                                             || page == Assistant
                                                 && selected < 3
@@ -458,7 +461,9 @@ fn workspace_body(s: Studio, page: Page, mode: Layout, split: Signal<f32>) -> Vi
                                 .child(about::readiness(s).flex_1())
                                 .child(panels::compose_button(s))
                                 .into_element()
-                        } else if page == Dictation && s.busy.get().is_none() {
+                        } else if (page == Dictation || page == Assistant && tab.get() == 3)
+                            && s.busy.get().is_none()
+                        {
                             about::readiness(s).into_element()
                         } else {
                             primary(s, page, tab.get())
@@ -1299,13 +1304,7 @@ fn stage(s: Studio, page: Page, inline: bool, tab: usize) -> View {
         return view().flex_1().justify_center().child(dynamic(move || {
             let id = tab;
             if id == 3 {
-                return view()
-                    .flex_1()
-                    .items_center()
-                    .justify_center()
-                    .gap(px(12.))
-                    .child(glyph(panels::AUDIO, theme().faint, 30.))
-                    .child(line("尚未安装同声传译插件", 13., theme().muted));
+                return crate::interpret::stage(inline);
             }
             if !has.get() && id < 3 {
                 return if inline && s.layout.get() == Layout::Pro {
@@ -1623,6 +1622,10 @@ pub fn dialog(s: Studio) -> AnyElement {
             s.modal.set(parent.then_some((Settings, 3)));
         };
         let about = page == Settings && tab == 0;
+        let guide = (page, tab) == (Assistant, 3);
+        let lang = signal(usize::from(
+            guide && s.preview && std::env::args().nth(11).as_deref() == Some("interpreten"),
+        ));
         let position = (page, tab) == (Captions, 6);
         let script = (page, tab) == (Captions, 7);
         let title = match (page, tab) {
@@ -1638,6 +1641,7 @@ pub fn dialog(s: Studio) -> AnyElement {
             (Dictation, 0) => "新增快捷短语",
             (Dictation, _) => "编辑快捷短语",
             (History, _) => "听写历史",
+            (Assistant, 3) => "同声传译使用指南",
             (Assistant, 0) => "翻译输入模板",
             (Assistant, 1) => "选区编辑模板",
             (Assistant, _) => "智能助手模板",
@@ -1673,7 +1677,7 @@ pub fn dialog(s: Studio) -> AnyElement {
             .child(
                 view()
                     .w_full()
-                    .max_w(px(if position{448.}else if script {
+                    .max_w(px(if guide{660.}else if position{448.}else if script {
                         600.
                     } else if about {
                         340.
@@ -1684,7 +1688,7 @@ pub fn dialog(s: Studio) -> AnyElement {
                     } else {
                         768.
                     }))
-                    .h(relative(if script {
+                    .h(relative(if guide { 0.92 } else if script {
                         0.68
                     } else if about || page == Settings && tab == 2 {
                         1.
@@ -1728,7 +1732,7 @@ pub fn dialog(s: Studio) -> AnyElement {
                                 .py(px(14.))
                                 .border_b_1()
                                 .border_color(rgb(t.line))
-                                .child(line(title, 15., t.fg).font_weight(FontWeight::SEMIBOLD))
+                                .child(dynamic(move||line(if guide && lang.get()==1 {"Live Interpretation Quick Guide"} else {title},15.,t.fg).font_weight(FontWeight::SEMIBOLD).flex_1().min_w(px(0.)).truncate()))
                                 .when(page == History, |v| {
                                     v.child(view().flex_1()).child(secondary(
                                         "历史设置",
@@ -1761,6 +1765,8 @@ pub fn dialog(s: Studio) -> AnyElement {
                                         crate::cues::sound(s, true)
                                     } else if page == Settings {
                                         about::environment(s)
+                                    } else if guide {
+                                        view().child(dynamic(move||crate::interpret::guide(lang.get()==1)))
                                     } else if page == Assistant {
                                         crate::template_panel::manage(s, tab, true)
                                     } else if page == Lexicon && tab == 3 {
@@ -1776,6 +1782,7 @@ pub fn dialog(s: Studio) -> AnyElement {
                                     }),
                             ))
                         })
+                        .when(guide,|v|v.child(crate::interpret::footer(s,lang)))
                     }),
             )
             .into_element()

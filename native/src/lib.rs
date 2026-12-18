@@ -38,6 +38,8 @@ mod developer;
 #[cfg(any(windows, target_os = "macos"))]
 mod history;
 #[cfg(any(windows, target_os = "macos"))]
+mod interpret;
+#[cfg(any(windows, target_os = "macos"))]
 mod lab;
 #[cfg(any(windows, target_os = "ios", target_os = "android"))]
 mod mobile;
