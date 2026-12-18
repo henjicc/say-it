@@ -6,13 +6,42 @@ pub fn save(p: &Preferences) -> Result<(), String> {
     Storage::set_item("preferences", encoded).map_err(|e| format!("偏好保存失败：{e}"))
 }
 
+fn decode(value: &str) -> serde_json::Result<Preferences> {
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        let raw: serde_json::Value = serde_json::from_str(value)?;
+        let legacy = raw.get("assistant").is_none() && raw.get("language").is_some();
+        let mut prefs: Preferences = serde_json::from_value(raw)?;
+        if legacy {
+            if let Some(code) = crate::templates::LOCAL.get(prefs.language) {
+                prefs.assistant.target = (*code).into();
+            }
+        }
+        Ok(prefs)
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    serde_json::from_str(value)
+}
+
+#[cfg(all(test, any(windows, target_os = "macos")))]
+#[test]
+fn preserves_old_translation_target_until_assistant_has_its_own() {
+    let mut p = decode(r#"{"language":2}"#).unwrap();
+    assert_eq!(p.assistant.target_name(), "日语");
+    p.assistant.target = "lo".into();
+    let saved = decode(&serde_json::to_string(&p).unwrap()).unwrap();
+    assert_eq!(saved.assistant.target_name(), "老挝语");
+    assert!(saved.assistant.local_languages().is_err());
+    assert_eq!(decode("{}").unwrap().assistant.target_name(), "简体中文");
+}
+
 pub fn preferences(persist: bool, message: Signal<String>) -> (Signal<Preferences>, bool) {
     let loaded = if persist {
         Storage::get_item("preferences")
     } else {
         None
     }
-    .map(|value| serde_json::from_str::<Preferences>(&value))
+    .map(|value| decode(&value))
     .transpose();
     let mut prefs = loaded
         .as_ref()
@@ -29,6 +58,8 @@ pub fn preferences(persist: bool, message: Signal<String>) -> (Signal<Preference
     crate::cues::normalize(&mut prefs.cues);
     #[cfg(any(windows, target_os = "macos"))]
     prefs.comparison.normalize();
+    #[cfg(any(windows, target_os = "macos"))]
+    prefs.assistant.normalize();
     #[cfg(any(windows, target_os = "macos"))]
     crate::audio_dsp::normalize(&mut prefs.dsp);
     prefs.theme = prefs.theme.min(2);

@@ -722,6 +722,10 @@ impl Job {
                 &hotwords,
                 ["meeting_notes", "brief", "action_items"][p.summary_style],
             ),
+            Task::Translate if self.page == Page::Assistant => {
+                let (source, target) = p.assistant.local_languages()?;
+                subtitle_translate_prompt(text, source, target)
+            }
             Task::Translate => subtitle_translate_prompt(text, "auto", LANGUAGES[p.language]),
             Task::Ask => return Err("请先选择问答模型".into()),
             Task::Edit | Task::Polish => {

@@ -24,9 +24,14 @@ pub fn workspace(s: Studio) -> View {
     let target = search::Target::new();
     #[cfg(windows)]
     if s.preview
-        && let Some(kind @ ("lab" | "tuning")) = std::env::args().nth(11).as_deref()
+        && let Some(kind @ ("lab" | "tuning" | "templates" | "trial")) =
+            std::env::args().nth(11).as_deref()
     {
-        let y = if kind == "lab" { 2000. } else { 415. };
+        let y = if matches!(kind, "lab" | "trial") {
+            2000.
+        } else {
+            415.
+        };
         spawn(async move {
             timer(std::time::Duration::from_millis(200)).await;
             target.scroll.scroll_to(point(px(0.), px(y)), false);
@@ -282,15 +287,19 @@ fn workspace_body(
                             .when(work, |v| {
                                 v.child(dynamic(move || {
                                     let idle = s.busy.get().is_none();
-                                    if page == Transcript
-                                        && selected == 1
-                                        && !matches!(
-                                            s.busy.get(),
-                                            Some((
-                                                Transcript,
-                                                Activity::File | Activity::Processing
-                                            ))
-                                        )
+                                    if page == Assistant
+                                        && selected < 3
+                                        && idle
+                                        && s.assistant.text.with(String::is_empty)
+                                        || page == Transcript
+                                            && selected == 1
+                                            && !matches!(
+                                                s.busy.get(),
+                                                Some((
+                                                    Transcript,
+                                                    Activity::File | Activity::Processing
+                                                ))
+                                            )
                                         || page == Dictation && idle
                                         || page == Transcript
                                             && selected == 0
@@ -1513,6 +1522,9 @@ pub fn dialog(s: Studio) -> AnyElement {
             (Dictation, 0) => "新增快捷短语",
             (Dictation, _) => "编辑快捷短语",
             (History, _) => "听写历史",
+            (Assistant, 0) => "翻译输入模板",
+            (Assistant, 1) => "选区编辑模板",
+            (Assistant, _) => "智能助手模板",
             (Lexicon, 0) => "个性设定",
             _ => "本地规则",
         };
@@ -1622,6 +1634,8 @@ pub fn dialog(s: Studio) -> AnyElement {
                                     crate::cues::sound(s, true)
                                 } else if page == Settings {
                                     about::environment(s)
+                                } else if page == Assistant {
+                                    crate::template_panel::manage(s, tab, true)
                                 } else if page == Lexicon && tab == 3 {
                                     panels::snippets(s)
                                 } else if page == Models && tab == 1 {

@@ -69,6 +69,9 @@ pub enum Picker {
     Motion,
     Fade,
     Language,
+    SourceLanguage,
+    TargetLanguage,
+    Template(usize),
     Font,
     Anchor,
     HistoryType,
@@ -143,6 +146,9 @@ impl Picker {
             Self::Motion => "位移曲线",
             Self::Fade => "淡入曲线",
             Self::Language => "翻译成",
+            Self::SourceLanguage => "源语言",
+            Self::TargetLanguage => "目标语言",
+            Self::Template(_) => "当前模板",
             Self::Font => "字体",
             Self::Anchor => "位置",
             Self::HistoryType => "任务类型",
@@ -171,6 +177,12 @@ impl Picker {
             Self::Anchor => s.prefs.with(|p| ANCHORS[p.style.position].into()),
             Self::Font => s.prefs.with(|p| p.style.font.clone()),
             Self::Language => s.prefs.with(|p| application::LANGUAGES[p.language].into()),
+            Self::SourceLanguage => s.prefs.with(|p| p.assistant.source_name().into()),
+            Self::TargetLanguage => s.prefs.with(|p| p.assistant.target_name().into()),
+            Self::Template(tab) => s.prefs.with(|p| {
+                let c = &p.assistant.templates[tab];
+                c.label(c.active)
+            }),
             Self::Compare(i) => s.prefs.with(|p| {
                 p.comparison
                     .slots
@@ -228,6 +240,28 @@ impl Picker {
             Self::Anchor => Ok(ANCHORS.map(String::from).to_vec()),
             Self::Motion | Self::Fade => Ok(CURVES.map(String::from).to_vec()),
             Self::Language => Ok(application::LANGUAGES.map(String::from).to_vec()),
+            Self::SourceLanguage | Self::TargetLanguage => {
+                let local = s
+                    .prefs
+                    .with_untracked(|p| p.service(engine::Task::Translate).is_none())
+                    && s.local_status(Some(engine::Task::Translate)) == engine::Model::Current;
+                let list = crate::templates::LANGUAGES
+                    .iter()
+                    .filter(|(code, _)| {
+                        if *code == "auto" {
+                            self == Self::SourceLanguage
+                        } else {
+                            !local || crate::templates::LOCAL.contains(code)
+                        }
+                    })
+                    .map(|v| v.1.to_owned())
+                    .collect();
+                Ok(list)
+            }
+            Self::Template(tab) => Ok(s.prefs.with_untracked(|p| {
+                let c = &p.assistant.templates[tab];
+                (0..c.items.len()).map(|i| c.label(i)).collect()
+            })),
             Self::Usage(task) => {
                 let mut list = local_options(s, task);
                 list.extend(s.prefs.with(|p| {
@@ -285,6 +319,25 @@ impl Picker {
                 .prefs
                 .update(|p| p.style.font = entries.with_untracked(|items| items[index].clone())),
             Self::Language => s.prefs.update(|p| p.language = index),
+            Self::SourceLanguage | Self::TargetLanguage => {
+                let code = entries.with_untracked(|items| {
+                    crate::templates::LANGUAGES
+                        .iter()
+                        .find(|v| v.1 == items[index])
+                        .expect("语言选项")
+                        .0
+                });
+                s.prefs.update(|p| {
+                    if self == Self::SourceLanguage {
+                        p.assistant.source = code.into()
+                    } else {
+                        p.assistant.target = code.into()
+                    }
+                })
+            }
+            Self::Template(tab) => s
+                .prefs
+                .update(|p| p.assistant.templates[tab].active = index),
             Self::Usage(task) => s.prefs.update(|p| {
                 if let Some(service) = p
                     .services
@@ -350,6 +403,13 @@ pub fn dropdown(s: Studio, kind: Picker) -> View {
             if s.page.get_untracked() == Page::Transcript && s.tab.get_untracked() == 2 =>
         {
             "文件识别"
+        }
+        Picker::Usage(task) if s.page.get_untracked() == Page::Assistant => {
+            if task == engine::Task::Translate {
+                "翻译模型"
+            } else {
+                "智能模型"
+            }
         }
         _ => kind.title(),
     };
@@ -443,13 +503,16 @@ pub fn dropdown(s: Studio, kind: Picker) -> View {
                 })
     });
     let pending = signal(None::<usize>);
+    let chosen = move |i: usize, items: &[String], current: &str| match kind {
+        Picker::Template(tab) => s.prefs.with(|p| p.assistant.templates[tab].active == i),
+        _ => items[i] == current,
+    };
     let cursor = computed(move || {
         let ids = visible.get();
         let current = selected.get();
-        pending
-            .get()
-            .filter(|i| ids.contains(i))
-            .or_else(|| entries.with(|items| ids.iter().find(|&&i| items[i] == current).copied()))
+        pending.get().filter(|i| ids.contains(i)).or_else(|| {
+            entries.with(|items| ids.iter().find(|&&i| chosen(i, items, &current)).copied())
+        })
     });
     let show = move |items: Vec<String>| {
         pending.set(None);
@@ -726,6 +789,8 @@ pub fn dropdown(s: Studio, kind: Picker) -> View {
                 .max_w(relative(1.))
                 .h(px(32.))
                 .justify_between()
+        } else if matches!(kind, Picker::Template(_)) {
+            trigger.max_w(relative(1.))
         } else if standalone {
             trigger
                 .w(px(160.))
@@ -808,7 +873,7 @@ pub fn dropdown(s: Studio, kind: Picker) -> View {
                                 .when(model, |v| v.tooltip(line(title, 12., t.fg)))
                                 .role(AccessibilityRole::Option)
                                 .accessibility_state(AccessibilityState {
-                                    selected: items[i] == current,
+                                    selected: chosen(i, &items, &current),
                                     ..Default::default()
                                 })
                                 .element_ref(&option)

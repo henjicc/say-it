@@ -995,68 +995,66 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
             .child(line("测试版暂未接入同声传译插件。", 13., t.muted)),
         (Page::Assistant, _) => {
             let task = Task::assistant(tab).expect("助手操作");
-            body.when(tab < 3, |v| {
-                v.child(crate::shortcuts::assistant_row(s, tab, "快捷键"))
-            })
-            .child(dropdown(s, Picker::Usage(task)))
-            .when(task == Task::Translate, |v| {
-                v.child(dropdown(s, Picker::Language))
-            })
-            .when(task == Task::Polish, |v| v.child(intensity(s)))
-            .when(task == Task::Summary, |v| v.child(summary_style(s)))
-            .when(tab < 3, |v| {
-                v.child(row(
-                    if tab == 1 {
-                        "语音指令"
-                    } else {
-                        "语音输入"
+            let body = if tab < 3 {
+                crate::template_panel::controls(s, tab, pro)
+            } else {
+                body.child(dropdown(s, Picker::Usage(task)))
+            };
+            body.when(task == Task::Polish, |v| v.child(intensity(s)))
+                .when(task == Task::Summary, |v| v.child(summary_style(s)))
+                .when(tab < 3, |v| {
+                    v.child(row(
+                        if tab == 1 {
+                            "语音指令"
+                        } else {
+                            "语音输入"
+                        },
+                        button("开始录音", false, move || s.voice_input(tab))
+                            .disabled(move || s.busy.get().is_some()),
+                    ))
+                })
+                .when(task == Task::Edit, |v| {
+                    v.child(group("修改要求")).child(editor(
+                        "修改要求",
+                        "例如，改得正式一点",
+                        36.,
+                        move || s.command.get(),
+                        move |v| s.command.set(v.into()),
+                    ))
+                })
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .child(group(if task == Task::Ask {
+                            "问题"
+                        } else {
+                            "原文"
+                        }))
+                        .child(when(
+                            move || s.assistant.has_previous(),
+                            move || button("切换草稿", false, move || s.assistant.swap()),
+                        )),
+                )
+                .child(editor(
+                    "助手输入",
+                    "输入或粘贴文本",
+                    144.,
+                    move || s.assistant.text.get(),
+                    move |v| s.assistant.text.set(v.into()),
+                ))
+                .child(when(
+                    move || s.prefs.with(|p| p.service(task).is_some()),
+                    move || {
+                        line(
+                            "提交后会将文本和指令发送给所选服务，可能收费。",
+                            12.,
+                            t.muted,
+                        )
+                        .mt(px(8.))
                     },
-                    button("开始录音", false, move || s.voice_input(tab))
-                        .disabled(move || s.busy.get().is_some()),
                 ))
-            })
-            .when(task == Task::Edit, |v| {
-                v.child(group("修改要求")).child(editor(
-                    "修改要求",
-                    "例如，改得正式一点",
-                    36.,
-                    move || s.command.get(),
-                    move |v| s.command.set(v.into()),
-                ))
-            })
-            .child(
-                view()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .child(group(if task == Task::Ask {
-                        "问题"
-                    } else {
-                        "原文"
-                    }))
-                    .child(when(
-                        move || s.assistant.has_previous(),
-                        move || button("切换草稿", false, move || s.assistant.swap()),
-                    )),
-            )
-            .child(editor(
-                "助手输入",
-                "输入或粘贴文本",
-                144.,
-                move || s.assistant.text.get(),
-                move |v| s.assistant.text.set(v.into()),
-            ))
-            .child(when(
-                move || s.prefs.with(|p| p.service(task).is_some()),
-                move || {
-                    line(
-                        "提交后会将文本和指令发送给所选服务，可能收费。",
-                        12.,
-                        t.muted,
-                    )
-                    .mt(px(8.))
-                },
-            ))
         }
         (Page::Models, 0) => uses(s),
         (Page::Models, 1) => body

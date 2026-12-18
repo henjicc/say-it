@@ -51,7 +51,9 @@ pub fn popup(s: Studio, kind: picker::Picker) -> bool {
         MicHold => "keepalive",
         Motion => "motion",
         Fade => "fade",
-        Language => "language",
+        Language | TargetLanguage => "language",
+        SourceLanguage => "source",
+        Template(_) => "template",
         Font => "font",
         Anchor => "anchor",
         HistoryType => "type",
@@ -286,6 +288,14 @@ fn Preview() -> impl IntoElement {
         }
         Some("model" | "detail" | "language") if page == Page::Assistant => s.more.set(true),
         Some("real") if page == Page::Captions => s.floating.set(true),
+        Some("template" | "templates" | "source" | "trial" | "manage")
+            if page == Page::Assistant && tab < 3 =>
+        {
+            s.more.set(true);
+            if std::env::args().nth(11).as_deref() == Some("manage") {
+                s.modal.set(Some((Page::Assistant, tab)))
+            }
+        }
         Some("shortcut") => s.recording_key.set(Some(0)),
         Some("backup") => s.prefs.update(|p| {
             p.shortcuts.0.push(application::Binding {

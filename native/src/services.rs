@@ -94,9 +94,7 @@ pub async fn request(
     let vault = LocalCredentialVault::open(dir.ok_or("无法定位测试版凭据目录")?)?;
     let key = Zeroizing::new(vault.get(&service.account())?.ok_or("请重新填写 API Key")?);
     let system = match task {
-        Task::Ask => "请回答用户的问题。".into(),
-        Task::Edit => format!("按以下指令编辑用户提供的文本，仅输出修改结果。指令：{command}"),
-        Task::Translate => format!("翻译为{}，仅输出译文。", application::LANGUAGES[p.language]),
+        Task::Ask | Task::Edit | Task::Translate => p.assistant.system(task, command),
         Task::Summary => format!(
             "将录音转写内容整理为{}，仅使用原文提供的信息。",
             ["会议纪要", "简报", "待办事项"][p.summary_style]

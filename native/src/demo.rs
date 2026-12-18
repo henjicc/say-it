@@ -282,7 +282,7 @@ fn shortcut(s: Studio, clock: AnimatedValue, live: bool) -> View {
             line(
                 if s.page.get() == Page::Assistant {
                     shortcuts::assistant_label(s, s.tab.get())
-                        .unwrap_or_else(|| "快捷键".to_owned())
+                        .unwrap_or_else(|| "开始录音".to_owned())
                 } else {
                     shortcuts::key_label(s)
                 },
@@ -396,69 +396,94 @@ fn send(ready: AnimatedNode) -> View {
         )
 }
 
-fn spoken(s: Studio, clock: AnimatedValue, tab: usize) -> View {
+fn output_text(clock: AnimatedValue, delivered: AnimatedNode, phrase: &str, period: f32) -> View {
+    let width = measure_text(&format!("13px {FONT}"), phrase).0;
+    let blink = clock.modulo(period).interpolate(
+        &[0., period * 0.499, period * 0.5, period],
+        &[1., 1., 0., 0.],
+    );
+    view()
+        .flex_1()
+        .relative()
+        .justify_center()
+        .child(
+            line(phrase, 13., theme().fg)
+                .truncate()
+                .bind_opacity(&delivered),
+        )
+        .child(
+            view()
+                .absolute()
+                .left(px(1.))
+                .w(px(2.))
+                .h(px(15.))
+                .bg(rgb(accent()))
+                .bind_opacity(&blink)
+                .bind_translate_x(&delivered.mul(width)),
+        )
+}
+
+fn speech_overlay(clock: AnimatedValue, say: &str) -> View {
     let t = theme();
+    let show = clock.interpolate(
+        &[0., 19., 20., 22., 55., 56., 59., 100.],
+        &[0., 0., 0.9, 1., 1., 0.2, 0., 0.],
+    );
+    let rise = clock.interpolate(&[0., 19., 20., 22., 100.], &[10., 10., 1., 0., 0.]);
+    view()
+        .absolute()
+        .inset(px(0.))
+        .pointer_events(PointerEvents::None)
+        .child(
+            view()
+                .absolute()
+                .top(px(72.))
+                .w_full()
+                .items_center()
+                .child(
+                    view()
+                        .h(px(32.))
+                        .px(px(12.))
+                        .justify_center()
+                        .bg(rgb(t.overlay))
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(rgb(t.edge))
+                        .bind_opacity(&show)
+                        .bind_translate_y(&rise)
+                        .child(words(clock, say, 22., 46., t.fg, 13.5)),
+                ),
+        )
+        .child(
+            view()
+                .absolute()
+                .top(px(118.))
+                .w_full()
+                .items_center()
+                .child(capsule(clock)),
+        )
+}
+
+fn spoken(s: Studio, clock: AnimatedValue, tab: usize) -> View {
     let ball = tab == 2;
     let end = if ball { 54. } else { 66. };
     let delivered = clock.interpolate(&[0., end - 0.1, end, 100.], &[0., 0., 1., 1.]);
-    let blink = clock
-        .modulo(if ball { 20. } else { 12.5 })
-        .interpolate(&[0., 5., 6., 11., 12.5], &[1., 1., 0., 0., 1.]);
-    let show = envelope(clock, 19., 59.);
     view()
         .w_full()
         .h_full()
         .child(
             demo_field(s, tab, false)
-                .child(
-                    view()
-                        .flex_1()
-                        .relative()
-                        .justify_center()
-                        .child(line(PHRASE, 13., t.fg).bind_opacity(&delivered))
-                        .child(
-                            view()
-                                .absolute()
-                                .left(px(1.))
-                                .w(px(2.))
-                                .h(px(15.))
-                                .bg(rgb(accent()))
-                                .bind_opacity(&blink)
-                                .bind_translate_x(&delivered.mul(156.)),
-                        ),
-                )
+                .child(output_text(
+                    clock,
+                    delivered.clone(),
+                    PHRASE,
+                    if ball { 20. } else { 12.5 },
+                ))
                 .child(send(delivered)),
         )
         .when(!ball, |v| {
             v.child(shortcut(s, clock, false))
-                .child(
-                    view()
-                        .absolute()
-                        .top(px(72.))
-                        .w_full()
-                        .items_center()
-                        .child(
-                            view()
-                                .h(px(32.))
-                                .px(px(12.))
-                                .justify_center()
-                                .bg(rgb(t.overlay))
-                                .rounded(px(6.))
-                                .border_1()
-                                .border_color(rgb(t.edge))
-                                .bind_opacity(&show)
-                                .bind_translate_y(&show.mul(-10.).add(10.))
-                                .child(words(clock, PHRASE, 22., 46., t.fg, 13.5)),
-                        ),
-                )
-                .child(
-                    view()
-                        .absolute()
-                        .top(px(118.))
-                        .w_full()
-                        .items_center()
-                        .child(capsule(clock)),
-                )
+                .child(speech_overlay(clock, PHRASE))
         })
         .when(ball, |v| {
             v.child(
@@ -974,20 +999,25 @@ pub fn trigger_guide(s: Studio) -> View {
         }))
 }
 
-pub fn scene(s: Studio) -> AnyElement {
-    let layout = signal((1., 44.));
-    let pro = s.layout.get_untracked() == Layout::Pro;
-    let last = stored(s.tab.get_untracked());
-    let filled = computed(move || s.draft.text.with(|v| !v.trim().is_empty()));
+fn demo_stage(pro: bool, layout: Signal<(f32, f32)>) -> View {
     view()
         .w_full()
-        .h(px(if pro { 214. } else { 292. }))
+        .h(px(if pro { 204. } else { 292. }))
         .items_center()
         .relative()
         .on_layout(move |b: &Bounds<Points>| {
             let w = b.size.width.0;
             layout.set(if pro {
-                ((w / 440.).min(1.), 16.)
+                (
+                    if w > 470. {
+                        1.
+                    } else if w > 400. {
+                        0.84
+                    } else {
+                        0.72
+                    },
+                    10.,
+                )
             } else if w > 580. {
                 (1.25, 32.)
             } else if w > 510. {
@@ -1000,6 +1030,14 @@ pub fn scene(s: Studio) -> AnyElement {
                 (0.74, 56.)
             });
         })
+}
+
+pub fn scene(s: Studio) -> AnyElement {
+    let layout = signal((1., 44.));
+    let pro = s.layout.get_untracked() == Layout::Pro;
+    let last = stored(s.tab.get_untracked());
+    let filled = computed(move || s.draft.text.with(|v| !v.trim().is_empty()));
+    demo_stage(pro, layout)
         .child(dynamic(move || {
             let tab = s.tab.get().min(2);
             let live = s.trying.get() || matches!(s.busy.get(), Some((Page::Dictation, _)));
@@ -1593,19 +1631,28 @@ pub fn subtitles(s: Studio) -> View {
 }
 
 pub fn assistant(s: Studio, id: usize) -> View {
+    let shortcut_label = computed(move || shortcuts::assistant_label(s, id));
+    view().child(dynamic(move || {
+        let key = shortcut_label.get().unwrap_or_else(|| "开始录音".into());
+        untracked(|| assistant_scene(s, id, &key))
+    }))
+}
+
+fn assistant_scene(s: Studio, id: usize, key: &str) -> View {
     let t = theme();
     let clock = timeline(s, 8000., 85.);
     let say = ["明天下午把方案发你", "改得正式一点", "这段代码在做什么？"][id];
+    let press = format!("按 {key}");
+    let edit = format!("粘贴原文，{press}");
     let labels = match id {
-        1 => ["粘贴原文，开始录音", "说出要求，结束录音", "应用修改"],
-        2 => ["开始录音", "说出问题，结束录音", "提交问题，查看回答"],
-        _ => ["开始录音", "说话，结束录音", "开始翻译，查看译文"],
+        1 => [edit.as_str(), "说出修改要求", "提交后查看改写"],
+        2 => [press.as_str(), "说出问题", "提交后查看回答"],
+        _ => [press.as_str(), "说出原文", "提交后查看译文"],
     };
     let done = clock.interpolate(&[0., 65.9, 66., 100.], &[0., 0., 1., 1.]);
-    let sound = envelope(clock, 19., 59.);
     let answer = clock.interpolate(&[0., 63., 65., 67., 100.], &[0., 0., 0.88, 1., 1.]);
     let pro = s.layout.get_untracked() == Layout::Pro;
-    let scale = signal(1.);
+    let layout = signal((1., 10.));
     let field = if id == 2 {
         view()
             .child(
@@ -1689,64 +1736,42 @@ pub fn assistant(s: Studio, id: usize) -> View {
                         .bind_opacity(&done),
                 )
         } else {
-            view().flex_1().child(
-                line("I'll send you the proposal tomorrow afternoon.", 13., t.fg)
-                    .bind_opacity(&done),
+            output_text(
+                clock,
+                done.clone(),
+                "I'll send you the proposal tomorrow afternoon.",
+                12.5,
             )
         };
         demo_field(s, 0, false).child(content).child(send(done))
     };
-    view()
-        .w_full()
-        .h(px(if pro { 206. } else { 292. }))
-        .items_center()
-        .justify_center()
-        .on_layout(move |b: &Bounds<Points>| {
-            scale.set((b.size.width.0 / 460.).min(if pro { 1. } else { 1.25 }))
-        })
+    let label_width = labels
+        .iter()
+        .map(|v| measure_text(&format!("12px {FONT}"), v).0 + 24.)
+        .sum::<f32>()
+        + 48.;
+    demo_stage(pro, layout)
         .child(
             view()
+                .absolute()
+                .top(move || Length::from(px(layout.get().1)))
                 .w(px(440.))
                 .h(px(160.))
-                .relative()
-                .scale(move || scale.get())
+                .scale(move || layout.get().0)
+                .transform_origin(nsh_core::TransformOrigin {
+                    y: px(0.).into(),
+                    ..Default::default()
+                })
                 .child(field)
                 .child(shortcut(s, clock, false))
-                .child(
-                    view()
-                        .absolute()
-                        .top(px(72.))
-                        .w_full()
-                        .items_center()
-                        .child(
-                            view()
-                                .h(px(32.))
-                                .justify_center()
-                                .px(px(12.))
-                                .bg(rgb(t.overlay))
-                                .rounded(px(6.))
-                                .border_1()
-                                .border_color(rgb(t.edge))
-                                .bind_opacity(&sound)
-                                .bind_translate_y(&sound.mul(-10.).add(10.))
-                                .child(words(clock, say, 22., 46., t.fg, 13.5)),
-                        ),
-                )
-                .child(
-                    view()
-                        .absolute()
-                        .top(px(118.))
-                        .w_full()
-                        .items_center()
-                        .child(capsule(clock)),
-                ),
+                .child(speech_overlay(clock, say)),
         )
         .child(
             view()
                 .absolute()
-                .bottom(px(4.))
-                .w(px(540.))
-                .scale(move || scale.get().min(1.) * 0.88)
+                .bottom(px(if pro { 10. } else { 12. }))
+                .w(px(label_width))
+                .scale(move || layout.get().0.min(1.) * (440. / label_width).min(1.))
                 .child(steps(clock, labels, 0, true, None)),
         )
 }

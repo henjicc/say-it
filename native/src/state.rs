@@ -170,6 +170,8 @@ pub struct Studio {
     pub assistant: Document,
     responses: [Document; 6],
     job_tab: Stored<usize>,
+    pub trials: [crate::template_panel::Trial; 3],
+    pub trial: Signal<Option<usize>>,
     source_file: Stored<Option<std::path::PathBuf>>,
     waveform: Stored<Vec<f32>>,
     pub developer: Signal<bool>,
@@ -319,6 +321,8 @@ impl Studio {
             assistant: Document::new(),
             responses: std::array::from_fn(|_| Document::new()),
             job_tab: stored(0),
+            trials: std::array::from_fn(crate::template_panel::Trial::new),
+            trial: signal(None),
             source_file: stored(None),
             waveform: stored(Vec::new()),
             developer: signal(false),
@@ -532,6 +536,18 @@ impl Studio {
     }
 
     pub fn start(self, page: Page, source: Source) {
+        self.begin(page, source, None);
+    }
+    pub fn test_assistant(self, tab: usize) {
+        let trial = self.trials[tab];
+        let (text, command) = trial.input(tab);
+        self.begin(
+            Page::Assistant,
+            Source::Text(Task::assistant(tab).expect("助手操作"), text),
+            Some((tab, command)),
+        )
+    }
+    fn begin(self, page: Page, source: Source, trial: Option<(usize, String)>) {
         if self.preview {
             return;
         }
@@ -562,6 +578,10 @@ impl Studio {
             None
         };
         if page == Page::Assistant {
+            if let Some((tab, _)) = &trial {
+                self.trials[*tab].result.set(String::new());
+                self.trial.set(Some(*tab))
+            }
             self.job_tab.replace(self.tab.get_untracked());
         }
         self.source_file
@@ -607,7 +627,7 @@ impl Studio {
                 Vec::new()
             },
             page,
-            command: self.command.get_untracked(),
+            command: trial.map_or_else(|| self.command.get_untracked(), |v| v.1),
             credentials: crate::services::directory(),
             cue_dir: crate::cues::directory(),
             mic: self.input.get(),
@@ -868,6 +888,14 @@ impl Studio {
                 #[cfg(windows)]
                 if page == Page::Dictation {
                     self.output.set(None);
+                }
+                if let Some(tab) = self.trial.get_untracked() {
+                    self.trial.set(None);
+                    match result {
+                        Ok(text) => self.trials[tab].result.set(text),
+                        Err(e) => self.message.set(format!("试运行失败：{e}")),
+                    }
+                    return;
                 }
                 if let Some(tab) = self.voice.replace(None) {
                     match result {

@@ -47,6 +47,8 @@ pub struct Preferences {
     pub comparison: Comparison,
     #[cfg(any(windows, target_os = "macos"))]
     pub dsp: crate::audio_dsp::DspParams,
+    #[cfg(any(windows, target_os = "macos"))]
+    pub assistant: crate::templates::Assistant,
     pub pro: bool,
     pub silent_start: bool,
     pub split_width: Option<u32>,
