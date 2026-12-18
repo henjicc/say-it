@@ -1,6 +1,90 @@
 use super::*;
 use engine::{Source, Stage, Task};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::Instant;
+fn directory() -> Option<std::path::PathBuf> {
+    nsh_core::element::data_dir().map(|d| d.join("dev-traces"))
+}
+fn trial_source(task: Page, visible: Page, external: bool) -> bool {
+    task == Page::Dictation && visible == Page::Dictation && !external
+}
+#[cfg(test)]
+#[test]
+fn capture_is_limited_to_visible_dictation_trials() {
+    assert!(trial_source(Page::Dictation, Page::Dictation, false));
+    assert!(!trial_source(Page::Dictation, Page::Settings, false));
+    assert!(!trial_source(Page::Dictation, Page::Dictation, true));
+}
+fn collect(s: Studio) -> View {
+    let t = theme();
+    let tools = s.tools;
+    let active = move || tools.collection().is_some();
+    let mut body = view();
+    for (label, value, hint) in [
+        (
+            "保存训练样本",
+            tools.samples,
+            "保存听写原文、处理结果和识别模型，不保存快捷短语。样本不会自动清理。",
+        ),
+        (
+            "保存语音输入录音",
+            tools.audio,
+            "保存原始声音和识别音频，最长 10 分钟。保活时含最多 300 毫秒预录。存满 40 次后暂停。",
+        ),
+    ] {
+        body = body.child(
+            toggle(
+                label,
+                move || value.get(),
+                move || {
+                    if s.preview || s.busy.get_untracked().is_some() {
+                        return;
+                    }
+                    if directory().is_none() {
+                        s.message.set("找不到测试版数据目录".into());
+                        return;
+                    }
+                    value.update(|v| *v = !*v);
+                },
+            )
+            .disabled(move || s.busy.get().is_some())
+            .tooltip(line(format!("{hint} 仅本次运行，限试说区。"), 12., t.fg).max_w(px(280.))),
+        );
+    }
+    body.child(when(active, move || {
+        view()
+            .child(line(
+                "仅本次运行，采集主窗口按钮发起的听写，文件保存在本机。麦克风保活时包含最多 300 毫秒预录。",
+                12.,
+                t.muted,
+            ))
+            .child(group("数据位置"))
+            .child(row(
+                "记录目录",
+                secondary("打开文件夹", move || {
+                    if s.preview {
+                        return;
+                    }
+                    let Some(path) = directory() else {
+                        s.message.set("找不到测试版数据目录".into());
+                        return;
+                    };
+                    if !path.exists() {
+                        s.message.set("尚未保存采集数据".into());
+                        return;
+                    }
+                    spawn(async move {
+                        if let Err(e) = nsh_core::element::open_path(path).await {
+                            s.message.set(e)
+                        }
+                    });
+                }),
+            ))
+    }))
+}
 
 #[derive(Clone, PartialEq)]
 pub struct Run {
@@ -37,6 +121,9 @@ impl Pending {
 
 #[derive(Clone, Copy)]
 pub struct Tools {
+    samples: Signal<bool>,
+    audio: Signal<bool>,
+    permit: Stored<Arc<AtomicBool>>,
     pub active: Signal<Option<bool>>,
     pub latest: Signal<String>,
     pub bench: [benchmark::Panel; 2],
@@ -52,6 +139,9 @@ pub struct Tools {
 impl Tools {
     pub fn new() -> Self {
         Self {
+            samples: signal(false),
+            audio: signal(false),
+            permit: stored(Arc::new(AtomicBool::new(true))),
             active: signal(None),
             latest: signal(String::new()),
             bench: [benchmark::Panel::new(false), benchmark::Panel::new(true)],
@@ -65,7 +155,52 @@ impl Tools {
             source: signal(String::new()),
         }
     }
+    pub fn collection(self) -> Option<&'static str> {
+        match (self.samples.get(), self.audio.get()) {
+            (true, true) => Some("试说区正在保存训练样本和录音"),
+            (true, false) => Some("试说区正在保存训练样本"),
+            (false, true) => Some("试说区正在保存录音"),
+            _ => None,
+        }
+    }
+    #[cfg(windows)]
+    pub fn preview_collection(self) {
+        self.samples.set(true);
+        self.audio.set(true);
+    }
+    pub fn trace(self, s: Studio, page: Page) -> Option<engine::trace::Trace> {
+        #[cfg(not(windows))]
+        let external = false;
+        #[cfg(windows)]
+        let external = s.output.get_untracked().is_some();
+        if s.preview
+            || !s.developer.get_untracked()
+            || !trial_source(page, s.page.get_untracked(), external)
+        {
+            return None;
+        }
+        let samples = self.samples.get_untracked();
+        let audio = self.audio.get_untracked();
+        if !samples && !audio {
+            return None;
+        }
+        let Some(directory) = directory() else {
+            s.message.set("找不到测试版数据目录，已跳过采集".into());
+            return None;
+        };
+        Some(engine::trace::Trace {
+            directory,
+            samples,
+            audio,
+            active: self.permit.get(),
+        })
+    }
     pub fn clear(self) {
+        self.samples.set(false);
+        self.audio.set(false);
+        self.permit
+            .replace(Arc::new(AtomicBool::new(true)))
+            .store(false, Ordering::Release);
         self.pending.replace(None);
         self.active.set(None);
         self.latest.set(String::new());
@@ -571,11 +706,12 @@ fn windows(s: Studio) -> View {
 
 pub fn page(s: Studio, tab: usize) -> View {
     match tab {
-        0 => view().child(dynamic(move || stats(s))),
-        1 => view().child(dynamic(move || records(s))),
-        2 => smart(s),
-        3 => s.tools.bench[0].view(s),
-        4 => windows(s),
+        0 => collect(s),
+        1 => view().child(dynamic(move || stats(s))),
+        2 => view().child(dynamic(move || records(s))),
+        3 => smart(s),
+        4 => s.tools.bench[0].view(s),
+        5 => windows(s),
         _ => s.tools.bench[1].view(s),
     }
 }

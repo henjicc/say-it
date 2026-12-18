@@ -262,9 +262,13 @@ fn Preview() -> impl IntoElement {
         Some("about") => s.modal.set(Some((Page::Settings, 0))),
         Some("environment") => s.modal.set(Some((Page::Settings, 1))),
         Some("developer") => s.developer.set(true),
+        Some("collect") => {
+            s.developer.set(true);
+            s.tools.preview_collection();
+        }
         Some("filter") => s.modal.set(Some((Page::Captions, 4))),
         Some("bilingual") => s.prefs.update(|p| p.style.translate = true),
-        Some("benchmark" | "scene") if page == Page::Developer => benchmark::sample(s, tab == 5),
+        Some("benchmark" | "scene") if page == Page::Developer => benchmark::sample(s, tab == 6),
         Some("records" | "runs") if page == Page::Developer => developer::sample(s),
         Some("records") => {
             for kind in ["选区编辑", "翻译输入", "语音输入"] {

@@ -35,6 +35,7 @@ pub fn tabs(page: Page) -> &'static [&'static str] {
         Page::Lexicon => &["热词与上下文", "本地规则"],
         Page::History => &["本次运行"],
         Page::Developer => &[
+            "数据采集",
             "统计",
             "运行记录",
             "智能处理测试",
@@ -109,6 +110,7 @@ pub fn sections(page: Page) -> Vec<(usize, &'static str, &'static str)> {
             (2, "诊断与数据", INFO),
         ],
         Developer => [
+            "M4 6a8 3 0 1 0 16 0 8 3 0 1 0-16 0m0 0v12a8 3 0 0 0 16 0V6M4 12a8 3 0 0 0 16 0",
             "M4 4v16h16M8 16v-4m5 4V6m5 10V9",
             icon_path(History),
             "M9 3h6M10 3v7L4 20h16l-6-10V3M8 14h8",
@@ -1516,6 +1518,7 @@ pub fn primary(s: Studio, page: Page, tab: usize) -> AnyElement {
                 page,
                 Source::Text(task.expect("助手操作"), s.assistant.text.get_untracked()),
             ),
+            Page::Dictation => s.start_trial_dictation(),
             _ => s.start(page, Source::Live),
         };
         let disabled = (editing

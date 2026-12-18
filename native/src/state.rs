@@ -601,7 +601,15 @@ impl Studio {
     }
 
     pub fn start(self, page: Page, source: Source) {
-        self.begin(page, source, None);
+        self.begin(page, source, None, None);
+    }
+    pub fn start_trial_dictation(self) {
+        self.begin(
+            Page::Dictation,
+            Source::Live,
+            None,
+            self.tools.trace(self, Page::Dictation),
+        );
     }
     pub fn test_assistant(self, tab: usize) {
         let trial = self.trials[tab];
@@ -610,9 +618,16 @@ impl Studio {
             Page::Assistant,
             Source::Text(Task::assistant(tab).expect("助手操作"), text),
             Some((tab, command)),
+            None,
         )
     }
-    fn begin(self, page: Page, source: Source, trial: Option<(usize, String)>) {
+    fn begin(
+        self,
+        page: Page,
+        source: Source,
+        trial: Option<(usize, String)>,
+        trace: Option<crate::engine::trace::Trace>,
+    ) {
         if self.preview {
             return;
         }
@@ -748,13 +763,14 @@ impl Studio {
             .name("sayit-local".into())
             .spawn(move || {
                 let tx = job.tx.clone();
-                let event = match meeting {
-                    Some(dir) => match job.record_meeting(&dir) {
+                let event = match (meeting, trace) {
+                    (Some(dir), _) => match job.record_meeting(&dir) {
                         Ok((path, warning)) => Update::Recorded(path, warning),
                         Err(e) => Update::Complete(Err(e)),
                     },
+                    (None, Some(trace)) => Update::Complete(job.trial_dictation(trace)),
                     #[cfg(windows)]
-                    None => match output {
+                    (None, None) => match output {
                         Some((target, crate::delivery::Origin::Assistant(tab))) => {
                             crate::delivery::assistant(job, target, tab, previous, remember)
                                 .unwrap_or_else(|error| Update::Complete(Err(error)))
@@ -768,7 +784,7 @@ impl Studio {
                         None => Update::Complete(job.run()),
                     },
                     #[cfg(not(windows))]
-                    None => Update::Complete(job.run()),
+                    (None, None) => Update::Complete(job.run()),
                 };
                 let _ = tx.send(event);
             });

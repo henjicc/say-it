@@ -75,32 +75,35 @@ impl Job {
         }
         let mut samples = 0u64;
         let mut last = 0;
-        self.audio(&mut |pcm| {
-            samples += pcm.len() as u64;
-            let elapsed = samples * 1000 / u64::from(TARGET_SAMPLE_RATE);
-            if elapsed - last >= 100 {
-                self.send(Event::Level(0., elapsed))?;
-                last = elapsed;
-            }
-            let mut i = 0;
-            while i < sessions.len() {
-                let (model, session) = &mut sessions[i];
-                match session.accept(pcm, elapsed, &self.stop) {
-                    Ok(out) => {
-                        emit(self, *model, out)?;
-                        i += 1;
-                    }
-                    Err(e) => {
-                        self.send(Event::Compared(*model, Compared::Error(e)))?;
-                        sessions.swap_remove(i);
+        self.audio(
+            &mut |pcm| {
+                samples += pcm.len() as u64;
+                let elapsed = samples * 1000 / u64::from(TARGET_SAMPLE_RATE);
+                if elapsed - last >= 100 {
+                    self.send(Event::Level(0., elapsed))?;
+                    last = elapsed;
+                }
+                let mut i = 0;
+                while i < sessions.len() {
+                    let (model, session) = &mut sessions[i];
+                    match session.accept(pcm, elapsed, &self.stop) {
+                        Ok(out) => {
+                            emit(self, *model, out)?;
+                            i += 1;
+                        }
+                        Err(e) => {
+                            self.send(Event::Compared(*model, Compared::Error(e)))?;
+                            sessions.swap_remove(i);
+                        }
                     }
                 }
-            }
-            if sessions.is_empty() {
-                return Err("所有识别模型均已停止".into());
-            }
-            Ok(())
-        })?;
+                if sessions.is_empty() {
+                    return Err("所有识别模型均已停止".into());
+                }
+                Ok(())
+            },
+            None,
+        )?;
         self.send(Event::Status("正在收尾…"))?;
         for (model, session) in sessions {
             let state = match session.finish(samples * 1000 / u64::from(TARGET_SAMPLE_RATE)) {

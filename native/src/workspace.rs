@@ -264,7 +264,7 @@ fn workspace_body(
                                 view().child(heading(panels::title(page, selected, true))),
                                 panels::title(page, selected, true),
                             ))
-                            .when(page == Developer && selected == 1, |v| {
+                            .when(page == Developer && selected == 2, |v| {
                                 v.child(when(
                                     move || !s.tools.runs.with(Vec::is_empty),
                                     move || picker::dropdown(s, picker::Picker::Run),
@@ -605,6 +605,11 @@ fn notice(s: Studio) -> AnyElement {
         view()
             .flex_none()
             .flex_col()
+            .when(s.page.get() == Dictation, |v| {
+                v.when_some(s.tools.collection(), |v, label| {
+                    v.child(line(label, 12., t.muted).px(px(16.)).py(px(4.)))
+                })
+            })
             .when(!message.is_empty(), |v| {
                 v.child(
                     view()
@@ -902,7 +907,7 @@ fn nodes(s: Studio, page: Page, target: search::Target) -> View {
                                     .when(
                                         page == Dictation && (id == 1 || id == 5)
                                             || page == Assistant && id == 3
-                                            || page == Developer && id == 2,
+                                            || page == Developer && id == 3,
                                         |v| v.child(view().h(px(1.)).my(px(8.)).bg(rgb(t.line))),
                                     )
                                     .when(page == Models && id == 3, |v| {

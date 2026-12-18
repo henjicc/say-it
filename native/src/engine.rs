@@ -7,6 +7,7 @@ pub(crate) mod lab;
 mod meeting;
 pub(crate) mod mic;
 mod recognition;
+pub(crate) mod trace;
 use cpal::{
     FromSample, Sample, SampleFormat, SizedSample,
     traits::{DeviceTrait, HostTrait, StreamTrait},
@@ -471,13 +472,13 @@ impl Job {
                     .name("sayit-caption-translation".into())
                     .spawn_scoped(scope, move || self.translate_live(rx, &worker))
                     .map_err(|e| e.to_string())?;
-                let result = self.recognize(Some((tx, &cancel)));
+                let result = self.recognize(Some((tx, &cancel)), None, None);
                 cancel.store(true, Ordering::Release);
                 translator.join().map_err(|_| "字幕翻译线程异常退出")?;
                 result
             });
         }
-        self.recognize(None)
+        self.recognize(None, None, None)
     }
 
     fn recognize(
@@ -486,6 +487,8 @@ impl Job {
             tokio::sync::mpsc::Sender<(u64, String)>,
             &crate::cancellation::CancellationFlag,
         )>,
+        recording: Option<&mut trace::Recording>,
+        original: Option<&mut String>,
     ) -> Result<String, String> {
         self.send(Event::Status("载入本地识别模型"))?;
         let usage = match &self.source {
@@ -569,7 +572,7 @@ impl Job {
             }
             receive(session.accept(pcm, elapsed, &self.stop)?)
         };
-        self.audio(&mut feed)?;
+        self.audio(&mut feed, recording)?;
         if self.page == Page::Dictation {
             self.send(Event::Processing(Stage::Recognize))?;
         }
@@ -583,6 +586,9 @@ impl Job {
         let raw = lines.join(" ");
         if let Some(snippet) = self.settings.snippet(&raw) {
             return Ok(snippet);
+        }
+        if let Some(original) = original {
+            original.clone_from(&raw);
         }
         let result = if self.settings.polish {
             self.transform(Task::Polish, &raw)
@@ -605,7 +611,11 @@ impl Job {
         Ok(correct(&self.corrections, result))
     }
 
-    fn audio(&self, feed: &mut impl FnMut(&[f32]) -> Result<(), String>) -> Result<(), String> {
+    fn audio(
+        &self,
+        feed: &mut impl FnMut(&[f32]) -> Result<(), String>,
+        recording: Option<&mut trace::Recording>,
+    ) -> Result<(), String> {
         match &self.source {
             Source::File(path, _) => {
                 self.send(Event::Status("正在转写"))?;
@@ -621,13 +631,17 @@ impl Job {
                     feed,
                 )?;
             }
-            Source::Live => self.record(feed)?,
+            Source::Live => self.record(feed, recording)?,
             Source::Text(..) | Source::Replay(_) | Source::Benchmark(_) => unreachable!(),
         }
         Ok(())
     }
 
-    fn record(&self, feed: &mut impl FnMut(&[f32]) -> Result<(), String>) -> Result<(), String> {
+    fn record(
+        &self,
+        feed: &mut impl FnMut(&[f32]) -> Result<(), String>,
+        mut recording: Option<&mut trace::Recording>,
+    ) -> Result<(), String> {
         if self.stop.load(Ordering::Acquire) {
             return Err("已取消录音".into());
         }
@@ -661,6 +675,9 @@ impl Job {
         let mut push = |block: &[f32]| {
             if let Some(dsp) = &mut dsp {
                 let samples = dsp.samples(Some(block));
+                if let Some(rec) = recording.as_deref_mut() {
+                    rec.append(rate, block, &samples);
+                }
                 if samples.is_empty() {
                     return Ok(());
                 }
@@ -716,6 +733,9 @@ impl Job {
         }
         if let Some(mut dsp) = dsp {
             let tail = dsp.samples(None);
+            if let Some(rec) = recording {
+                rec.append(rate, &[], &tail);
+            }
             if !tail.is_empty() {
                 feed(&tail)?
             }
