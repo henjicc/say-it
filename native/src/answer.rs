@@ -6,7 +6,10 @@ use crate::{
 };
 use nsh_core::prelude::*;
 use sayit_overlay_core::{
-    answer::{Answer, AnswerAction, AnswerView, Command, HistoryItem, MotionKind, Turn},
+    answer::{
+        Answer, AnswerAction, AnswerStep, AnswerView, Command, HistoryItem, MotionKind, StepState,
+        Turn,
+    },
     assistant_dock::{
         AssistantDock, DockAction, DockBubble, DockCommand, DockEdge, DockStatus, MAX_BUBBLES,
         predict_dock_pill_screen_rect,
@@ -169,6 +172,7 @@ pub struct Session {
     parked: Vec<Parked>,
     drafts: std::collections::HashMap<String, String>,
     previous: Option<AnswerView>,
+    steers: Vec<String>,
     view: AnswerView,
     service: Option<Service>,
     mode: Mode,
@@ -343,6 +347,7 @@ impl Session {
             s.stop();
         }
         self.drafts.remove(&self.view.session_id);
+        self.steers.clear();
         self.previous = None;
         self.mode = Mode::Closed;
         self.view = AnswerView::default();
@@ -398,7 +403,7 @@ impl Session {
         self.show(s, false, None);
     }
 
-    fn request(&mut self, s: Studio, question: Option<String>) -> Result<Source, String> {
+    fn check_service(&self, s: Studio) -> Result<(), String> {
         let Some(service) = &self.service else {
             return Err("请在助手中确认要提交的内容和模型。".into());
         };
@@ -408,6 +413,33 @@ impl Session {
         {
             return Err("问答模型已切换，请新建对话。".into());
         }
+        Ok(())
+    }
+    pub fn resume(&self, s: Studio) -> Result<Source, String> {
+        self.check_service(s)?;
+        Ok(Source::Text(Task::Ask, self.steered_prompt()?))
+    }
+    fn steered_prompt(&self) -> Result<String, String> {
+        let mut text = conversation(&self.view)?;
+        if !self.steers.is_empty() {
+            text.push_str("\n\n用户中途补充要求（请直接融入本次回答）：");
+            for item in &self.steers {
+                text.push_str("\n- ");
+                text.push_str(item);
+            }
+        }
+        Ok(text)
+    }
+    fn merge_steers(&mut self) {
+        if let Some(question) = &mut self.view.question {
+            for item in self.steers.drain(..) {
+                question.push_str("\n补充：");
+                question.push_str(&item);
+            }
+        }
+    }
+    fn request(&mut self, s: Studio, question: Option<String>) -> Result<Source, String> {
+        self.check_service(s)?;
         let regenerate = question.is_none();
         let mut view = self.view.clone();
         if let Some(question) = question {
@@ -424,6 +456,7 @@ impl Session {
         let prompt = conversation(&view)?;
         view.text.clear();
         view.reasoning.clear();
+        view.steps.clear();
         view.error = None;
         view.is_blank = false;
         view.streaming = true;
@@ -464,8 +497,10 @@ impl Session {
         let restore = if let Some(mut old) = self.previous.take() {
             old.pinned = self.view.pinned;
             self.view = old;
-            None
+            let steers = std::mem::take(&mut self.steers);
+            (!steers.is_empty()).then(|| steers.join("\n"))
         } else {
+            self.merge_steers();
             self.view.text.clear();
             self.view.reasoning.clear();
             self.view.question.clone()
@@ -502,10 +537,12 @@ impl Session {
             }
             Pending::Question | Pending::FollowUp => {
                 self.view.streaming = false;
+                self.view.steps.retain(|step| step.state == StepState::Done);
                 if let Ok(text) = result
                     && !cancelled
                 {
                     self.previous = None;
+                    self.merge_steers();
                     self.view.text = text.clone();
                     self.view.error = None;
                     if pending == Pending::Question {
@@ -582,6 +619,13 @@ impl Session {
                 self.park()?;
                 self.blank(s);
                 self.show(s, false, None);
+            }
+            Send(text) if matches!(self.pending, Pending::Question | Pending::FollowUp) => {
+                self.check_service(s)?;
+                s.interrupt_answer()?;
+                supplement(&mut self.view, &text);
+                self.steers.push(text);
+                self.update();
             }
             Send(text) => {
                 if busy {
@@ -739,7 +783,23 @@ impl Session {
     }
 }
 
-// 已发送过的会话只允许续发给同一模型。窗口历史和本地释义没有可复用的提交授权。
+fn supplement(view: &mut AnswerView, text: &str) {
+    view.text.clear();
+    view.reasoning.clear();
+    view.error = None;
+    view.steps.retain(|step| step.state == StepState::Done);
+    let preview = text.chars().take(16).collect::<String>();
+    view.steps.push(AnswerStep {
+        label: format!("已融入补充：{preview}"),
+        state: StepState::Done,
+    });
+    view.steps.push(AnswerStep {
+        label: "复用上下文重新生成".into(),
+        state: StepState::Active,
+    });
+}
+
+// 只带入完整问答，排除尚未完成的回答、思考内容和本地界面状态。
 fn conversation(view: &AnswerView) -> Result<String, String> {
     let question = view
         .question
@@ -947,6 +1007,9 @@ pub fn snapshot(
     view.question = Some(question.into());
     view.can_follow_up = true;
     view.streaming = busy;
+    if popup == Some("supplement") {
+        supplement(&mut view, "用三句话概括");
+    }
     if popup == Some("reasoning") {
         view.reasoning = "整理纪要的结构与示例。".into();
     }
@@ -1018,6 +1081,59 @@ pub fn snapshot(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn answer_supplements_only_reuse_completed_context() {
+        let mut view = fresh("助手");
+        view.question = Some("问题".into());
+        view.text = "半条回复".into();
+        view.reasoning = "临时思考".into();
+        view.earlier.push(Turn {
+            question: "第一问".into(),
+            answer: "第一答".into(),
+        });
+        let mut session = Session {
+            view,
+            ..Default::default()
+        };
+        for text in ["简化", "分条"] {
+            supplement(&mut session.view, text);
+            session.steers.push(text.into());
+        }
+        let prompt = session.steered_prompt().unwrap();
+        assert_eq!(prompt.matches("用户中途补充要求").count(), 1);
+        session.merge_steers();
+        let view = session.view;
+        assert_eq!(
+            view.question.as_deref(),
+            Some("问题\n补充：简化\n补充：分条")
+        );
+        assert!(prompt.contains("第一答"));
+        assert!(prompt.ends_with("- 简化\n- 分条"));
+        assert!(!prompt.contains("半条回复") && !prompt.contains("临时思考"));
+        assert_eq!(
+            view.steps
+                .iter()
+                .filter(|step| step.state == StepState::Active)
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn answer_steered_regeneration_failure_restores_the_notes_and_old_reply() {
+        let mut session = Session {
+            previous: Some(AnswerView {
+                text: "完整回答".into(),
+                ..Default::default()
+            }),
+            steers: vec!["简化".into(), "分条".into()],
+            ..Default::default()
+        };
+        assert_eq!(session.failed("中断".into()).as_deref(), Some("简化\n分条"));
+        assert_eq!(session.view.text, "完整回答");
+        assert!(session.steers.is_empty());
+    }
+
     #[test]
     fn answer_failed_request_restores_unsent_text_or_prior_answer() {
         let mut session = Session::default();

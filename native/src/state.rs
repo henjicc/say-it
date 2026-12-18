@@ -373,6 +373,8 @@ pub struct Studio {
     pub assistant: Document,
     #[cfg(windows)]
     pub answer: Stored<crate::answer::Session>,
+    #[cfg(windows)]
+    restart_answer: Stored<bool>,
     pub(crate) responses: [Document; 6],
     job_tab: Stored<usize>,
     pub trials: [crate::template_panel::Trial; 3],
@@ -597,6 +599,8 @@ impl Studio {
             assistant: Document::new(),
             #[cfg(windows)]
             answer: stored(Default::default()),
+            #[cfg(windows)]
+            restart_answer: stored(false),
             responses: std::array::from_fn(|_| Document::new()),
             job_tab: stored(0),
             trials: std::array::from_fn(crate::template_panel::Trial::new),
@@ -1146,7 +1150,23 @@ impl Studio {
         });
     }
 
+    // 旧请求的完成消息是流的分界，收到后才能复用当前任务通道。
+    #[cfg(windows)]
+    pub fn interrupt_answer(self) -> Result<(), String> {
+        if self.busy.get_untracked() != Some((Page::Assistant, Activity::Processing))
+            || self.exiting.get()
+            || self.cancel.get().load(Ordering::Acquire) && !self.restart_answer.get()
+        {
+            return Err("本次回答已停止，请重新发送。".into());
+        }
+        self.restart_answer.replace(true);
+        self.cancel.get().store(true, Ordering::Release);
+        self.partial.set(String::new());
+        Ok(())
+    }
     pub fn stop(self) {
+        #[cfg(windows)]
+        self.restart_answer.replace(false);
         if self
             .busy
             .get_untracked()
@@ -1476,10 +1496,22 @@ impl Studio {
                     }
                 }
                 #[cfg(windows)]
-                if page == Page::Assistant
-                    && self.answer.with(|c| c.complete(self, &result, cancelled))
-                {
-                    return;
+                if page == Page::Assistant {
+                    if self.restart_answer.replace(false) && !self.exiting.get() {
+                        let replacement = self.answer.with(|c| c.resume(self));
+                        match replacement {
+                            Ok(source) => self.start(Page::Assistant, source),
+                            Err(e) => {
+                                self.answer
+                                    .with(|c| c.complete(self, &Err(e.clone()), false));
+                                self.message.set(e);
+                            }
+                        }
+                        return;
+                    }
+                    if self.answer.with(|c| c.complete(self, &result, cancelled)) {
+                        return;
+                    }
                 }
                 if let Some(tab) = self.trial.get_untracked() {
                     self.trial.set(None);
@@ -2023,6 +2055,42 @@ impl Studio {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
+    #[test]
+    fn answer_replacement_rechecks_model_and_respects_explicit_stop() {
+        #[component]
+        fn InterruptProbe() -> impl IntoElement {
+            let s = Studio::new(false);
+            s.prefs.update(|p| {
+                p.execution = crate::application::ExecutionMode::Custom;
+                p.services.push(crate::application::Service {
+                    id: "example".into(),
+                    endpoint: "https://example.org".into(),
+                    model: "example".into(),
+                });
+                p.selection
+                    .routes
+                    .insert(Task::Ask.usage().into(), "example".into());
+            });
+            s.busy.set(Some((Page::Assistant, Activity::Processing)));
+            s.answer.with(|c| c.manual(s, "测试问题"));
+            s.interrupt_answer().unwrap();
+            assert!(s.answer.with(|c| c.resume(s)).is_ok());
+            s.prefs.update(|p| p.services[0].model = "another".into());
+            assert!(s.answer.with(|c| c.resume(s)).is_err());
+            s.stop();
+            assert!(s.interrupt_answer().is_err());
+            s.receive(Update::Complete(Ok("过期答复".into())));
+            assert!(s.busy.get_untracked().is_none());
+            assert!(s.responses[2].text.get_untracked().is_empty());
+            assert!(!s.answer.with(|c| c.active()));
+            view()
+        }
+        let mut core = nsh_core::Core::new(nsh_core::ApproxTextEngine, size(px(1060.), px(720.)));
+        core.mount_root(&nsh_core::element::Root::new::<InterruptProbe>(|| ()));
+        core.commit().expect("离屏助手");
+    }
+
     #[cfg(windows)]
     #[test]
     fn intent_draft_keeps_unsent_text_and_discards_the_capture_cues() {
