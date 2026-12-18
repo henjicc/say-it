@@ -533,6 +533,7 @@ pub enum Page {
     Lexicon,
     History,
     Settings,
+    Developer,
 }
 
 impl Page {
@@ -546,6 +547,7 @@ impl Page {
             Self::Lexicon => "个人词库",
             Self::History => "历史记录",
             Self::Settings => "设置",
+            Self::Developer => "开发者",
         }
     }
 }

@@ -80,6 +80,7 @@ pub enum Picker {
     Anchor,
     HistoryType,
     HistoryStatus,
+    Run,
     Asr(Recognition),
     Compare(usize),
     Polish,
@@ -165,6 +166,7 @@ impl Picker {
             Self::Anchor => "位置",
             Self::HistoryType => "任务类型",
             Self::HistoryStatus => "结果状态",
+            Self::Run => "选择运行记录",
             Self::Asr(_) => "识别模型",
             Self::Compare(_) => "选择语音识别模型",
             Self::Polish => "润色模型",
@@ -202,6 +204,7 @@ impl Picker {
             Self::Fade => s.prefs.with(|p| CURVES[p.style.fade_curve].into()),
             Self::HistoryType => HISTORY_TYPES[s.history_kind.get()].into(),
             Self::HistoryStatus => HISTORY_STATUS[s.history_status.get()].into(),
+            Self::Run => s.tools.selection(),
             Self::Anchor => s.prefs.with(|p| ANCHORS[p.style.position].into()),
             Self::Font => s.prefs.with(|p| p.style.font.clone()),
             Self::Language => s.prefs.with(|p| application::LANGUAGES[p.language].into()),
@@ -283,6 +286,7 @@ impl Picker {
             }
             Self::HistoryType => Ok(HISTORY_TYPES.map(str::to_owned).to_vec()),
             Self::HistoryStatus => Ok(HISTORY_STATUS.map(str::to_owned).to_vec()),
+            Self::Run => Ok(s.tools.labels()),
             Self::Anchor => Ok(ANCHORS.map(String::from).to_vec()),
             Self::Motion | Self::Fade => Ok(CURVES.map(String::from).to_vec()),
             Self::Language => Ok(application::LANGUAGES.map(String::from).to_vec()),
@@ -378,6 +382,12 @@ impl Picker {
             Self::Fade => s.prefs.update(|p| p.style.fade_curve = index),
             Self::HistoryType => s.history_kind.set(index),
             Self::HistoryStatus => s.history_status.set(index),
+            Self::Run => {
+                let picked = entries.with_untracked(|items| items[index].clone());
+                if s.tools.labels().contains(&picked) {
+                    s.tools.selected.set(picked);
+                }
+            }
             Self::Anchor => s.prefs.update(|p| p.style.position = index),
             Self::Font => s
                 .prefs
@@ -506,7 +516,11 @@ pub fn dropdown(s: Studio, kind: Picker) -> View {
     #[cfg(windows)]
     let inline = inline || kind == Picker::ClickCount;
     let compare = matches!(kind, Picker::Compare(_));
-    let standalone = compare || matches!(kind, Picker::HistoryType | Picker::HistoryStatus);
+    let standalone = compare
+        || matches!(
+            kind,
+            Picker::HistoryType | Picker::HistoryStatus | Picker::Run
+        );
     let model = matches!(
         kind,
         Picker::Asr(_)
@@ -883,8 +897,8 @@ pub fn dropdown(s: Studio, kind: Picker) -> View {
             trigger.max_w(relative(1.))
         } else if standalone {
             trigger
-                .w(px(160.))
-                .max_w(px(160.))
+                .w(px(if kind == Picker::Run { 280. } else { 160. }))
+                .max_w(px(if kind == Picker::Run { 280. } else { 160. }))
                 .h(px(28.))
                 .justify_between()
         } else {

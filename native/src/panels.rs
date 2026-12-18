@@ -34,6 +34,7 @@ pub fn tabs(page: Page) -> &'static [&'static str] {
         Page::Models => &["用途", "本地模型", "大模型服务"],
         Page::Lexicon => &["热词与上下文", "本地规则"],
         Page::History => &["本次运行"],
+        Page::Developer => &["统计", "运行记录", "智能处理测试", "原生窗口测试"],
         Page::Settings => &["通用与外观", "麦克风与提示音", "引导与关于"],
     }
 }
@@ -100,6 +101,16 @@ pub fn sections(page: Page) -> Vec<(usize, &'static str, &'static str)> {
             (4, "历史与学习", icon_path(History)),
             (2, "诊断与数据", INFO),
         ],
+        Developer => [
+            "M4 4v16h16M8 16v-4m5 4V6m5 10V9",
+            icon_path(History),
+            "M9 3h6M10 3v7L4 20h16l-6-10V3M8 14h8",
+            "M3 5h18v14H3zM3 10h18M6 7h1m2 0h1",
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, path)| (i, tabs(Developer)[i], path))
+        .collect(),
         History => vec![(0, "历史", icon_path(History))],
     }
 }
@@ -1256,6 +1267,7 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
                 ))
             }),
         (Page::History, _) => crate::history::page(s),
+        (Page::Developer, _) => crate::developer::page(s, tab),
         (Page::Settings, 0) => body
             .when(pro, |v| v.child(crate::startup::panel(s, true)))
             .child(

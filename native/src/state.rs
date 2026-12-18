@@ -175,6 +175,7 @@ pub struct Studio {
     source_file: Stored<Option<std::path::PathBuf>>,
     waveform: Stored<Vec<f32>>,
     pub developer: Signal<bool>,
+    pub tools: crate::developer::Tools,
     pub mic_status: Signal<Option<Result<(), String>>>,
     pub recheck: Signal<u32>,
     pub checking: Signal<bool>,
@@ -370,6 +371,7 @@ impl Studio {
             source_file: stored(None),
             waveform: stored(Vec::new()),
             developer: signal(false),
+            tools: crate::developer::Tools::new(),
             mic_status: signal(None),
             recheck: signal(0),
             checking: signal(false),
@@ -462,6 +464,9 @@ impl Studio {
                     s.more.set(true)
                 }
                 s.layout.set(next);
+                if page == Page::Developer && next != Layout::Pro {
+                    s.go(Page::Dictation);
+                }
             }
         });
         effect(move || {
@@ -626,7 +631,7 @@ impl Studio {
                 self.message.set("请先输入文本".into());
                 return;
             }
-            Source::Text(..) => Activity::Processing,
+            Source::Text(..) | Source::Replay(_) => Activity::Processing,
             Source::Live if page == Page::Transcript => Activity::Preparing,
             Source::Live => Activity::Mic,
             Source::File(..) => Activity::File,
@@ -682,6 +687,9 @@ impl Studio {
                 .replace(self.floating.get_untracked());
             self.floating.set(true);
         }
+        if self.developer.get_untracked() {
+            self.tools.begin(page, matches!(source, Source::Live));
+        }
         self.busy.set(Some((page, activity)));
         self.message.set(String::new());
         self.partial.set(String::new());
@@ -704,7 +712,13 @@ impl Studio {
             cue_dir: crate::cues::directory(),
             mic: self.input.get(),
             cancel,
-            settings: self.prefs.get_untracked(),
+            settings: {
+                let mut settings = self.prefs.get_untracked();
+                if page == Page::Developer {
+                    self.tools.apply_context(&mut settings);
+                }
+                settings
+            },
             source,
             stop,
             tx: self.tx.get(),
@@ -810,6 +824,7 @@ impl Studio {
         {
             self.cancel.get().store(true, Ordering::Release);
         }
+        self.tools.stop();
         self.stop.get().store(true, Ordering::Release);
         if self.busy.get_untracked() == Some((Page::Transcript, Activity::Mic)) {
             self.busy.set(Some((Page::Transcript, Activity::Saving)));
@@ -848,6 +863,7 @@ impl Studio {
         match event {
             #[cfg(windows)]
             Update::AssistantDraft { text, command } => {
+                self.tools.finish("待确认");
                 self.busy.set(None);
                 self.output.set(None);
                 self.partial.set(String::new());
@@ -878,7 +894,15 @@ impl Studio {
             }
             Update::Recording => {
                 self.busy.set(Some((page, Activity::Mic)));
-                self.status.set("正在录制会议".into());
+                self.tools.recording();
+                self.status.set(
+                    if page == Page::Transcript {
+                        "正在录制会议"
+                    } else {
+                        "正在录音"
+                    }
+                    .into(),
+                );
             }
             Update::Saving => {
                 self.busy.set(Some((page, Activity::Saving)));
@@ -900,8 +924,15 @@ impl Studio {
             Update::Notice(message) => self.message.set(message),
             Update::CompareDuration(ms) => self.comparison.duration.set(ms),
             Update::Compared(model, event) => self.comparison.receive(model, event),
+            Update::NextReplay => {
+                if self.developer.get_untracked() {
+                    self.tools.finish("成功");
+                    self.tools.begin(Page::Developer, false);
+                }
+            }
             Update::Status(label) => self.status.set(label.into()),
             Update::Processing(stage) => {
+                self.tools.stage(stage);
                 self.stage.set(stage);
                 self.busy.set(Some((page, Activity::Processing)));
                 self.status.set(stage.status().into())
@@ -987,6 +1018,20 @@ impl Studio {
                 }
             }
             Update::Complete(result) => {
+                let cancelled = self.cancel.get().load(Ordering::Acquire);
+                self.tools.finish(if cancelled {
+                    "已取消"
+                } else if result.is_ok() {
+                    "成功"
+                } else {
+                    "失败"
+                });
+                if page == Page::Developer {
+                    self.busy.set(None);
+                    self.status.set(String::new());
+                    self.tools.complete(self, result, cancelled);
+                    return;
+                }
                 if page == Page::Captions && activity == Activity::Mic {
                     self.floating.set(self.preview_before_mic.get());
                     self.translated.set(String::new());

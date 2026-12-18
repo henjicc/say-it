@@ -142,7 +142,9 @@ impl Preferences {
                 .service(*task)
                 .map(|_| ())
                 .ok_or("请先为此用途选择云端大模型"),
-            Source::Text(..) => Err("纯云端模式已暂停本地处理，请在助手中选择模型并手动提交"),
+            Source::Text(..) | Source::Replay(_) => {
+                Err("纯云端模式已暂停本地处理，请在助手中选择模型并手动提交")
+            }
             _ => Err("测试版暂未接入云端识别，请在「模型与服务 → 用途」切换运行模式"),
         }
     }
@@ -152,6 +154,7 @@ pub enum Source {
     Live,
     File(PathBuf, Recognition),
     Text(Task, String),
+    Replay(String),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -177,6 +180,7 @@ pub enum Event {
         text: String,
         command: String,
     },
+    NextReplay,
     CompareDuration(u64),
     Compared(SpeechModel, Compared),
     Status(&'static str),
@@ -420,6 +424,16 @@ impl Job {
         if self.page == Page::Models {
             return self.compare().map(|_| String::new());
         }
+        if let Source::Replay(text) = &self.source {
+            for _ in 1..3 {
+                self.transform(Task::Polish, text)?;
+                if self.cancel.load(Ordering::Acquire) {
+                    return Err("已取消测试".into());
+                }
+                self.send(Event::NextReplay)?;
+            }
+            return self.transform(Task::Polish, text);
+        }
         if let Source::Text(task, text) = &self.source {
             return self.transform(*task, text);
         }
@@ -594,7 +608,7 @@ impl Job {
                 )?;
             }
             Source::Live => self.record(feed)?,
-            Source::Text(..) => unreachable!(),
+            Source::Text(..) | Source::Replay(_) => unreachable!(),
         }
         Ok(())
     }
@@ -659,7 +673,7 @@ impl Job {
             .then(|| crate::cues::DelayedMute::new(started));
         #[cfg(not(windows))]
         drop(started);
-        self.send(Event::Status("正在录音"))?;
+        self.send(Event::Recording)?;
         while !self.stop.load(Ordering::Acquire) {
             #[cfg(windows)]
             if let Some(mute) = &mut mute {

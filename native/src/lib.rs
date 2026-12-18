@@ -27,6 +27,8 @@ mod correction;
 #[cfg(any(windows, target_os = "macos"))]
 mod demo;
 #[cfg(any(windows, target_os = "macos"))]
+mod developer;
+#[cfg(any(windows, target_os = "macos"))]
 mod history;
 #[cfg(any(windows, target_os = "macos"))]
 mod lab;

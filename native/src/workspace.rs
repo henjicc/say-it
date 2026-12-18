@@ -59,7 +59,8 @@ pub fn workspace(s: Studio) -> View {
             let vertical = mode == Layout::Pro;
             let rank = |p| {
                 [
-                    Dictation, Assistant, Captions, Transcript, Models, Lexicon, History, Settings,
+                    Dictation, Assistant, Captions, Transcript, Models, Lexicon, Developer,
+                    History, Settings,
                 ]
                 .iter()
                 .position(|&v| v == p)
@@ -152,7 +153,7 @@ fn workspace_body(
     let form = view()
         .w_full()
         .when(!dual, |v| {
-            v.max_w(px(if page == History {
+            v.max_w(px(if matches!(page, History | Developer) {
                 920. + 2. * pad
             } else if directory {
                 632.
@@ -263,6 +264,12 @@ fn workspace_body(
                                 view().child(heading(panels::title(page, selected, true))),
                                 panels::title(page, selected, true),
                             ))
+                            .when(page == Developer && selected == 1, |v| {
+                                v.child(when(
+                                    move || !s.tools.runs.with(Vec::is_empty),
+                                    move || picker::dropdown(s, picker::Picker::Run),
+                                ))
+                            })
                             .when(page == History, |v| {
                                 v.child(secondary("历史设置", move || {
                                     if s.try_go(Settings) {
@@ -817,7 +824,16 @@ fn rail(s: Studio, page: Page) -> View {
                         .map(item),
                     )
                     .child(view().w(px(24.)).h(px(1.)).my(px(8.)).bg(rgb(t.line)))
-                    .children([(Models, "模型"), (Lexicon, "词库")].map(item)),
+                    .children([(Models, "模型"), (Lexicon, "词库")].map(item))
+                    .child(when(
+                        move || s.developer.get(),
+                        move || {
+                            view()
+                                .items_center()
+                                .child(view().w(px(24.)).h(px(1.)).my(px(8.)).bg(rgb(t.line)))
+                                .child(nav(s, Developer, "开发者", page == Developer, true, false))
+                        },
+                    )),
             ),
         )
         .child(
@@ -885,7 +901,8 @@ fn nodes(s: Studio, page: Page, target: search::Target) -> View {
                                 view()
                                     .when(
                                         page == Dictation && (id == 1 || id == 5)
-                                            || page == Assistant && id == 3,
+                                            || page == Assistant && id == 3
+                                            || page == Developer && id == 2,
                                         |v| v.child(view().h(px(1.)).my(px(8.)).bg(rgb(t.line))),
                                     )
                                     .when(page == Models && id == 3, |v| {

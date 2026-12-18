@@ -54,7 +54,7 @@ pub fn about(s: Studio) -> View {
                     _ => {
                         last.replace(None);
                         s.developer.set(true);
-                        info.set("已开启开发者模式，可在诊断与数据中调试听写".into())
+                        info.set("已开启开发者模式，可在专业模式中查看运行记录".into())
                     }
                 }
             })
@@ -113,6 +113,16 @@ pub fn about(s: Studio) -> View {
                             || true,
                             move || {
                                 s.developer.set(false);
+                                if s.busy
+                                    .get_untracked()
+                                    .is_some_and(|v| v.0 == Page::Developer)
+                                {
+                                    s.stop();
+                                }
+                                s.tools.clear();
+                                if s.page.get_untracked() == Page::Developer {
+                                    s.go(Page::Dictation);
+                                }
                                 info.set("已关闭开发者模式".into());
                                 icon.focus();
                             },

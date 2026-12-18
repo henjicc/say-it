@@ -641,6 +641,9 @@ pub fn icon_path(page: Page) -> &'static str {
             "M5 5a3 3 0 0 1 3-3h11v20H8a3 3 0 0 1-3-3zM5 19a3 3 0 0 1 3-3h11M10 2v9l3-2 3 2V2"
         }
         Page::History => "M3 4v6h6M3 10a9 9 0 1 1 1 7M12 7v6l3 2",
+        Page::Developer => {
+            "M8 4l2 2h4l2-2M6 12a6 6 0 0 1 12 0v3a6 6 0 0 1-12 0zM6 13H2m20 0h-4M7 9 3 6m14 3 4-3M7 17l-4 3m14-3 4 3m-9 1v-8"
+        }
         Page::Settings => {
             "M3 6h4m4 0h10M3 12h11m4 0h3M3 18h6m4 0h8M7 4h4v4H7zM14 10h4v4h-4zM9 16h4v4H9z"
         }
