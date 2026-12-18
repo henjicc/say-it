@@ -1525,12 +1525,7 @@ pub fn primary(s: Studio, page: Page, tab: usize) -> AnyElement {
             || (page == Page::Assistant && tab == 1 && s.command.with(|v| v.trim().is_empty()))
             || (page == Page::Assistant && s.assistant.text.with(|v| v.trim().is_empty()));
         let t = theme();
-        action(label, start)
-            .when(!disabled, primary_face)
-            .when(disabled, |v| {
-                v.bg(rgb(t.strong))
-                    .disabled_style(move |v| v.opacity(1.).bg(rgb(t.strong)))
-            })
+        primary_face(action(label, start))
             .h(px(height))
             .disabled(disabled)
             .gap(px(7.))
@@ -1545,7 +1540,9 @@ pub fn primary(s: Studio, page: Page, tab: usize) -> AnyElement {
                 },
             )
             .child(
-                line(label, 13.5, if disabled { t.faint } else { on_accent() })
+                text(label.to_owned())
+                    .font_family(FONT)
+                    .text_size(px(13.5))
                     .font_weight(FontWeight::MEDIUM),
             )
     })

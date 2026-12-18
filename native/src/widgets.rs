@@ -320,18 +320,45 @@ pub fn stop_button(label: &str, height: f32, f: impl Fn() + 'static) -> View {
 }
 
 pub fn primary_face(v: View) -> View {
-    let c = theme().control;
+    let t = theme();
+    let c = t.control;
+    let shadow = |blur, color, inset| nsh_core::BoxShadow {
+        offset_x: px(0.),
+        offset_y: px(1.),
+        blur: px(blur),
+        spread: px(0.),
+        color: rgba(color).into(),
+        inset,
+    };
     v.bg(rgb(c.bg))
+        .text_color(rgb(c.fg))
+        .border_1()
+        .border_color(rgb(blend(c.bg, 0, 18)))
+        .shadow([
+            shadow(0., 0xffffff33, true),
+            shadow(2., (c.bg << 8) | 0x3d, false),
+        ])
         .hover(move |v| v.bg(rgb(c.hover)))
-        .active(move |v| v.bg(rgb(c.pressed)))
+        .active(move |v| v.opacity(1.).translate_y(px(0.5)).bg(rgb(c.pressed)))
+        .disabled_style(move |v| {
+            v.opacity(1.)
+                .bg(rgb(t.strong))
+                .text_color(rgb(t.faint))
+                .border_color(rgba(0))
+                .shadow_none()
+        })
 }
 pub fn button(label: &str, primary: bool, f: impl Fn() + 'static) -> View {
     let t = theme();
     action(label, f)
-        .h(px(if primary { 32. } else { 28. }))
+        .h(px(if primary { 30. } else { 26. }))
         .when(primary, primary_face)
         .child(if primary {
-            line(label, 13., on_accent()).font_weight(FontWeight::MEDIUM)
+            text(label.to_owned())
+                .font_family(FONT)
+                .text_size(px(13.))
+                .line_height(LineHeight::Multiple(1.45))
+                .font_weight(FontWeight::MEDIUM)
         } else {
             line(label, 12., t.muted)
         })
@@ -540,7 +567,7 @@ pub fn switch(
     .child(track)
 }
 
-// 选择值单独绑定，切换面板不会销毁滑块或键盘焦点。
+// 选项保留在同一视图树里，切换面板不重建键盘焦点。
 pub fn segments(
     names: &[&str],
     read: impl Fn() -> usize + 'static,
@@ -560,21 +587,8 @@ pub fn segmented(
     let count = names.len();
     let set = std::rc::Rc::new(set);
     let refs = std::rc::Rc::new((0..count).map(|_| element_ref()).collect::<Vec<_>>());
-    let thumb = view()
-        .absolute()
-        .left(px(0.))
-        .top(px(0.))
-        .w(relative(1. / count as f32))
-        .h_full()
-        .rounded(px(5.))
-        .bg(rgb(t.selected))
-        .border_1()
-        .shadow_2xs()
-        .border_color(rgb(t.edge))
-        .transition_transform()
-        .duration(duration(180.))
-        .ease_out()
-        .translate_x(move || relative(selected.get() as f32));
+    let tabs = !paths.is_empty();
+    let ms = duration(if tabs { 200. } else { FAST });
     view()
         .bg(rgb(t.well))
         .border_1()
@@ -583,69 +597,113 @@ pub fn segmented(
         .p(px(2.))
         .h(px(if paths.is_empty() { 30. } else { 32. }))
         .flex_none()
-        .role(AccessibilityRole::Radiogroup)
-        .child(view().relative().flex_row().flex_1().child(thumb).children(
-            names.iter().enumerate().map(|(i, name)| {
-                let refs = refs.clone();
-                let change = set.clone();
-                let keyboard = set.clone();
-                action(name, move || change(i))
-                    .element_ref(&refs[i])
-                    .role(AccessibilityRole::Radio)
-                    .accessibility_state(move || {
-                        let mut state = AccessibilityState::default();
-                        state.checked = Some(if selected.get() == i {
-                            Checked::True
+        .role(if tabs {
+            AccessibilityRole::Tablist
+        } else {
+            AccessibilityRole::Radiogroup
+        })
+        .child(
+            view()
+                .flex_row()
+                .flex_1()
+                .gap(px(2.))
+                .children(names.iter().enumerate().map(|(i, name)| {
+                    let refs = refs.clone();
+                    let change = set.clone();
+                    let keyboard = set.clone();
+                    action(name, move || change(i))
+                        .element_ref(&refs[i])
+                        .focusable(move || selected.get() == i)
+                        .role(if tabs {
+                            AccessibilityRole::Tab
                         } else {
-                            Checked::False
-                        });
-                        state
-                    })
-                    .on_key_down(move |event: &KeyEvent| {
-                        let to = match event.key.as_ref() {
-                            "ArrowLeft" => (i + count - 1) % count,
-                            "ArrowRight" => (i + 1) % count,
-                            "Home" => 0,
-                            "End" => count - 1,
-                            _ => return,
-                        };
-                        keyboard(to);
-                        refs[to].focus();
-                    })
-                    .flex_1()
-                    .h_full()
-                    .px(px(6.))
-                    .rounded(px(5.))
-                    .hover(|v| v.bg(rgba(0x8080800c)))
-                    .when_some(paths.get(i).copied(), |v, path| {
-                        v.child(dynamic(move || {
-                            glyph(
-                                path,
-                                if selected.get() == i {
-                                    active_color
+                            AccessibilityRole::Radio
+                        })
+                        .accessibility_state(move || {
+                            let mut state = AccessibilityState::default();
+                            if tabs {
+                                state.selected = selected.get() == i;
+                            } else {
+                                state.checked = Some(if selected.get() == i {
+                                    Checked::True
                                 } else {
-                                    t.muted
-                                },
-                                14.,
-                            )
-                        }))
-                    })
-                    .child(
-                        line(*name, 12., t.fg)
-                            .font_weight(FontWeight::MEDIUM)
-                            .transition_colors()
-                            .duration(duration(FAST))
-                            .text_color(move || -> AdaptiveColor {
-                                rgb(if selected.get() == i {
-                                    active_color
+                                    Checked::False
+                                });
+                            }
+                            state
+                        })
+                        .on_key_down(move |event: &KeyEvent| {
+                            let to = match event.key.as_ref() {
+                                "ArrowLeft" => (i + count - 1) % count,
+                                "ArrowRight" => (i + 1) % count,
+                                "Home" => 0,
+                                "End" => count - 1,
+                                _ => return,
+                            };
+                            keyboard(to);
+                            refs[to].focus();
+                        })
+                        .when(tabs, |v| v.flex_1())
+                        .when(!tabs, |v| v.flex_grow(1.).flex_shrink(1.))
+                        .min_w(px(0.))
+                        .h_full()
+                        .px(px(5.))
+                        .rounded(px(5.))
+                        .relative()
+                        .duration(ms)
+                        .hover(|v| v.bg(rgba(0)))
+                        .child(
+                            view()
+                                .absolute()
+                                .left(px(0.))
+                                .top(px(0.))
+                                .w_full()
+                                .h_full()
+                                .rounded(px(5.))
+                                .border_1()
+                                .border_color(rgb(t.edge))
+                                .bg(rgb(t.selected))
+                                .shadow_2xs()
+                                .pointer_events(PointerEvents::None)
+                                .transition()
+                                .duration(ms)
+                                .opacity(move || if selected.get() == i { 1_f32 } else { 0. }),
+                        )
+                        .when_some(paths.get(i).copied(), |v, path| {
+                            v.child(dynamic(move || {
+                                glyph(
+                                    path,
+                                    if selected.get() == i {
+                                        active_color
+                                    } else {
+                                        t.muted
+                                    },
+                                    14.,
+                                )
+                            }))
+                        })
+                        .child(
+                            line(*name, if tabs { 12. } else { 12.5 }, t.fg)
+                                .min_w(px(0.))
+                                .truncate()
+                                .font_weight(if tabs {
+                                    FontWeight::SEMIBOLD
                                 } else {
-                                    t.muted
+                                    FontWeight::MEDIUM
                                 })
-                                .into()
-                            }),
-                    )
-            }),
-        ))
+                                .transition_colors()
+                                .duration(ms)
+                                .text_color(move || -> AdaptiveColor {
+                                    rgb(if selected.get() == i {
+                                        active_color
+                                    } else {
+                                        t.muted
+                                    })
+                                    .into()
+                                }),
+                        )
+                })),
+        )
 }
 
 pub fn editor(
