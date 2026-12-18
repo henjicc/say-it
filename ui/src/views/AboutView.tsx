@@ -28,13 +28,7 @@ const DEVELOPER_HINT_FROM = 3;
 /** 两次点击间隔超过这个时间就重新计数。 */
 const TAP_RESET_MS = 1500;
 
-export function AboutDialog({
-  open,
-  onClose,
-}: {
-  open: boolean;
-  onClose: () => void;
-}) {
+function useAboutState(active: boolean) {
   const t = useT();
   const [appName, setAppName] = useState(() => t("common.brand"));
   const [appVersion, setAppVersion] = useState("");
@@ -42,25 +36,17 @@ export function AboutDialog({
   const [error, setError] = useState("");
   const developer = useDeveloperStore((s) => s.enabled);
   const setDeveloper = useDeveloperStore((s) => s.setEnabled);
-  const updaterSnapshot = useUpdaterStore((s) => s.snapshot);
-  const checkForUpdates = useUpdaterStore((s) => s.checkForUpdates);
-  const openUpdateModal = useUpdaterStore((s) => s.openModal);
-  const { appUpdate, modelUpdates, pluginUpdates } = useAvailableUpdates();
-  const extraUpdateCount = modelUpdates.length + pluginUpdates.length;
-  const activeAppUpdate = (updaterSnapshot?.phase === "downloading" || updaterSnapshot?.phase === "verifying" || updaterSnapshot?.phase === "ready")
-    ? (updaterSnapshot.available ?? null)
-    : appUpdate;
   const taps = useRef({ count: 0, at: 0 });
   const iconRef = useRef<HTMLButtonElement>(null);
 
   useEffect(() => {
-    if (!open) return;
+    if (!active) return;
     taps.current = { count: 0, at: 0 };
     setMessage("");
     setError("");
     getName().then(setAppName).catch(() => {});
     getVersion().then(setAppVersion).catch(() => setAppVersion(t("settings.about.unknownVersion")));
-  }, [open, t]);
+  }, [active, t]);
 
   const tapIcon = () => {
     if (developer) return;
@@ -135,6 +121,203 @@ export function AboutDialog({
     : normalizedAppName;
   const prerelease = appVersion.includes("-");
 
+  return {
+    displayName,
+    appVersion,
+    prerelease,
+    message,
+    setMessage,
+    error,
+    setError,
+    developer,
+    iconRef,
+    tapIcon,
+    turnOffDeveloper,
+    openExternal,
+    copyDiagnostics,
+    exportDiagnostics,
+  };
+}
+
+function AboutInfoRows({
+  state,
+  developerControlId,
+  updateRow,
+}: {
+  state: ReturnType<typeof useAboutState>;
+  developerControlId: string;
+  updateRow?: React.ReactNode;
+}) {
+  const t = useT();
+  return (
+    <>
+      <Row label={t("settings.about.author")}>
+        <button
+          type="button"
+          onClick={() => state.openExternal(AUTHOR_HOME, t("settings.about.homepageLabel"))}
+          className={LINK_BUTTON_CLASS}
+        >
+          {AUTHOR_NAME}
+        </button>
+      </Row>
+      <Row label="GitHub">
+        <button
+          type="button"
+          onClick={() => state.openExternal(REPO_HOME, t("settings.about.githubLabel"))}
+          className={LINK_BUTTON_CLASS}
+        >
+          {REPO_NAME}
+        </button>
+      </Row>
+      <Row label={t("settings.about.license")}>
+        <button
+          type="button"
+          onClick={() => state.openExternal(LICENSE_URL, t("settings.about.license"))}
+          className={LINK_BUTTON_CLASS}
+        >
+          GPL-3.0
+        </button>
+      </Row>
+      {updateRow}
+      <Row label={t("settings.about.diagnostics")} hint={t("settings.about.diagnosticsHint")}>
+        <div className="flex items-center gap-1.5">
+          <Button size="sm" variant="text" onClick={() => void state.copyDiagnostics()}>
+            {t("settings.about.copyDiagnostics")}
+          </Button>
+          <Button size="sm" onClick={() => void state.exportDiagnostics()}>
+            {t("settings.about.exportDiagnostics")}
+          </Button>
+        </div>
+      </Row>
+      {state.developer && !import.meta.env.DEV && (
+        <Row label={t("settings.about.developerMode")} controlId={developerControlId}>
+          <Switch
+            id={developerControlId}
+            checked
+            onChange={state.turnOffDeveloper}
+            label={t("settings.about.developerMode")}
+          />
+        </Row>
+      )}
+    </>
+  );
+}
+
+/** 平铺嵌入设置页「软件信息」区域的关于区块：无需二次弹窗即可查看信息、开启开发者模式与导出诊断。 */
+export function AboutInfoSection() {
+  const t = useT();
+  const state = useAboutState(true);
+
+  return (
+    <Group title={t("settings.simple.appInfoGroup")}>
+      <div className="flex items-center gap-3.5 py-2.5">
+        <button
+          ref={state.iconRef}
+          type="button"
+          onClick={state.tapIcon}
+          aria-label={t("settings.about.iconAria", { name: state.displayName })}
+          className="block h-11 w-11 shrink-0 rounded-[10px] p-0 focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-ring)] focus-visible:ring-offset-2 focus-visible:ring-offset-[var(--color-bg)]"
+        >
+          <img src={appIcon} alt="" draggable={false} className="pointer-events-none block h-11 w-11 max-w-none scale-[1.243] select-none" />
+        </button>
+        <div className="min-w-0 flex-1">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-[15px] font-semibold text-[var(--color-fg)]">{state.displayName}</span>
+            {state.appVersion && (
+              <span className="text-xs tabular-nums text-[var(--color-fg-muted)]">
+                {t("settings.about.version", { version: state.appVersion })}
+              </span>
+            )}
+            {state.prerelease && (
+              <Pill className="px-1.5 py-px text-[11px]">{t("settings.about.prerelease")}</Pill>
+            )}
+          </div>
+          {state.error ? (
+            <p role="alert" className="mt-1 text-xs text-[var(--color-err)]">{state.error}</p>
+          ) : state.message ? (
+            <p role="status" aria-live="polite" className="mt-1 text-xs text-[var(--color-fg-subtle)]">{state.message}</p>
+          ) : null}
+        </div>
+      </div>
+
+      <AboutInfoRows state={state} developerControlId="settings-about-developer-mode" />
+    </Group>
+  );
+}
+
+export function AboutDialog({
+  open,
+  onClose,
+}: {
+  open: boolean;
+  onClose: () => void;
+}) {
+  const t = useT();
+  const state = useAboutState(open);
+  const updaterSnapshot = useUpdaterStore((s) => s.snapshot);
+  const checkForUpdates = useUpdaterStore((s) => s.checkForUpdates);
+  const openUpdateModal = useUpdaterStore((s) => s.openModal);
+  const { appUpdate, modelUpdates, pluginUpdates } = useAvailableUpdates();
+  const extraUpdateCount = modelUpdates.length + pluginUpdates.length;
+  const activeAppUpdate = (updaterSnapshot?.phase === "downloading" || updaterSnapshot?.phase === "verifying" || updaterSnapshot?.phase === "ready")
+    ? (updaterSnapshot.available ?? null)
+    : appUpdate;
+
+  const updateRow = (
+    <Row label={t("settings.about.softwareUpdate")}>
+      {activeAppUpdate || extraUpdateCount > 0 ? (
+        <Button
+          size="sm"
+          variant="primary"
+          onClick={() => {
+            onClose();
+            openUpdateModal();
+          }}
+        >
+          {updaterSnapshot?.phase === "ready"
+            ? t("settings.about.installNow")
+            : activeAppUpdate && extraUpdateCount > 0
+              ? t("settings.about.viewUpdates")
+              : activeAppUpdate
+                ? t("settings.about.newVersion", { version: activeAppUpdate.version })
+                : modelUpdates.length > 0 && pluginUpdates.length > 0
+                  ? t("settings.about.itemsUpdatable", { count: extraUpdateCount })
+                  : pluginUpdates.length > 0
+                    ? t(pluginUpdates.length === 1 ? "settings.about.pluginsUpdatableOne" : "settings.about.pluginsUpdatableOther", { count: pluginUpdates.length })
+                    : t(modelUpdates.length === 1 ? "settings.about.modelsUpdatableOne" : "settings.about.modelsUpdatableOther", { count: modelUpdates.length })}
+        </Button>
+      ) : (
+        <Button
+          size="sm"
+          disabled={updaterSnapshot?.phase === "checking"}
+          onClick={() => {
+            state.setError("");
+            state.setMessage("");
+            void checkForUpdates(true).then((snap) => {
+              const store = useUpdaterStore.getState();
+              if (!snap) {
+                const err = store.actionError || store.snapshot?.error;
+                if (err) state.setError(err);
+                return;
+              }
+              if (store.modalOpen) {
+                onClose();
+              } else if (store.catalogCheckError) {
+                state.setError(store.catalogCheckError);
+              } else if (snap.phase === "upToDate" || snap.phase === "available") {
+                state.setMessage(t("settings.about.allUpToDate"));
+              } else if (snap.error) {
+                state.setError(snap.error);
+              }
+            });
+          }}
+        >
+          {updaterSnapshot?.phase === "checking" ? t("settings.about.checking") : t("settings.about.checkUpdate")}
+        </Button>
+      )}
+    </Row>
+  );
+
   return (
     <Modal
       open={open}
@@ -151,125 +334,36 @@ export function AboutDialog({
         {/* 图标是可点的：连点打开开发者模式。源图（1024）四周各留 100 的透明边，按 1024/824 放大，
             让圆角块正好铺满按钮；只用变换放大，不裁切，保留图标自身的圆角形状。 */}
         <button
-          ref={iconRef}
+          ref={state.iconRef}
           type="button"
-          onClick={tapIcon}
-          aria-label={t("settings.about.iconAria", { name: displayName })}
+          onClick={state.tapIcon}
+          aria-label={t("settings.about.iconAria", { name: state.displayName })}
           className="block h-20 w-20 rounded-[18px] p-0 focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-ring)] focus-visible:ring-offset-4 focus-visible:ring-offset-[var(--color-overlay)]"
         >
           <img src={appIcon} alt="" draggable={false} className="pointer-events-none block h-20 w-20 max-w-none scale-[1.243] select-none" />
         </button>
 
-        <h2 className="mt-4 text-xl font-semibold text-[var(--color-fg)]">{displayName}</h2>
+        <h2 className="mt-4 text-xl font-semibold text-[var(--color-fg)]">{state.displayName}</h2>
         <p className="mt-1 flex items-center gap-2 text-[13px] text-[var(--color-fg-muted)]">
-          <span className="tabular-nums">{appVersion ? t("settings.about.version", { version: appVersion }) : "\u00A0"}</span>
-          {prerelease && (
+          <span className="tabular-nums">{state.appVersion ? t("settings.about.version", { version: state.appVersion }) : "\u00A0"}</span>
+          {state.prerelease && (
             <Pill className="px-2 py-px text-[11px]">{t("settings.about.prerelease")}</Pill>
           )}
         </p>
-        {error ? (
-          <p role="alert" className="mt-2 min-h-[18px] text-center text-xs text-[var(--color-err)]">{error}</p>
+        {state.error ? (
+          <p role="alert" className="mt-2 min-h-[18px] text-center text-xs text-[var(--color-err)]">{state.error}</p>
         ) : (
           <p role="status" aria-live="polite" className="mt-2 min-h-[18px] text-xs text-[var(--color-fg-subtle)]">
-            {message}
+            {state.message}
           </p>
         )}
 
         <Group className="mt-3 w-full">
-          <Row label={t("settings.about.author")}>
-            <button
-              type="button"
-              onClick={() => openExternal(AUTHOR_HOME, t("settings.about.homepageLabel"))}
-              className={LINK_BUTTON_CLASS}
-            >
-              {AUTHOR_NAME}
-            </button>
-          </Row>
-          <Row label="GitHub">
-            <button
-              type="button"
-              onClick={() => openExternal(REPO_HOME, t("settings.about.githubLabel"))}
-              className={LINK_BUTTON_CLASS}
-            >
-              {REPO_NAME}
-            </button>
-          </Row>
-          <Row label={t("settings.about.license")}>
-            <button
-              type="button"
-              onClick={() => openExternal(LICENSE_URL, t("settings.about.license"))}
-              className={LINK_BUTTON_CLASS}
-            >
-              GPL-3.0
-            </button>
-          </Row>
-          <Row label={t("settings.about.softwareUpdate")}>
-            {activeAppUpdate || extraUpdateCount > 0 ? (
-              <Button
-                size="sm"
-                variant="primary"
-                onClick={() => {
-                  onClose();
-                  openUpdateModal();
-                }}
-              >
-                {updaterSnapshot?.phase === "ready"
-                  ? t("settings.about.installNow")
-                  : activeAppUpdate && extraUpdateCount > 0
-                    ? t("settings.about.viewUpdates")
-                    : activeAppUpdate
-                      ? t("settings.about.newVersion", { version: activeAppUpdate.version })
-                      : modelUpdates.length > 0 && pluginUpdates.length > 0
-                        ? t("settings.about.itemsUpdatable", { count: extraUpdateCount })
-                        : pluginUpdates.length > 0
-                          ? t(pluginUpdates.length === 1 ? "settings.about.pluginsUpdatableOne" : "settings.about.pluginsUpdatableOther", { count: pluginUpdates.length })
-                          : t(modelUpdates.length === 1 ? "settings.about.modelsUpdatableOne" : "settings.about.modelsUpdatableOther", { count: modelUpdates.length })}
-              </Button>
-            ) : (
-              <Button
-                size="sm"
-                disabled={updaterSnapshot?.phase === "checking"}
-                onClick={() => {
-                  setError("");
-                  setMessage("");
-                  void checkForUpdates(true).then((snap) => {
-                    const store = useUpdaterStore.getState();
-                    if (!snap) {
-                      const err = store.actionError || store.snapshot?.error;
-                      if (err) setError(err);
-                      return;
-                    }
-                    if (store.modalOpen) {
-                      onClose();
-                    } else if (store.catalogCheckError) {
-                      setError(store.catalogCheckError);
-                    } else if (snap.phase === "upToDate" || snap.phase === "available") {
-                      setMessage(t("settings.about.allUpToDate"));
-                    } else if (snap.error) {
-                      setError(snap.error);
-                    }
-                  });
-                }}
-              >
-                {updaterSnapshot?.phase === "checking" ? t("settings.about.checking") : t("settings.about.checkUpdate")}
-              </Button>
-            )}
-          </Row>
-          <Row label={t("settings.about.diagnostics")} hint={t("settings.about.diagnosticsHint")}>
-            <div className="flex items-center gap-1.5">
-              <Button size="sm" variant="text" onClick={() => void copyDiagnostics()}>
-                {t("settings.about.copyDiagnostics")}
-              </Button>
-              <Button size="sm" onClick={() => void exportDiagnostics()}>
-                {t("settings.about.exportDiagnostics")}
-              </Button>
-            </div>
-          </Row>
-          {developer && !import.meta.env.DEV && (
-            <Row label={t("settings.about.developerMode")} controlId="about-developer-mode">
-              <Switch id="about-developer-mode" checked onChange={turnOffDeveloper} label={t("settings.about.developerMode")} />
-            </Row>
-          )}
+          <AboutInfoRows
+            state={state}
+            developerControlId="about-developer-mode"
+            updateRow={updateRow}
+          />
         </Group>
       </div>
     </Modal>

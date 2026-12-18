@@ -20,7 +20,7 @@ vi.mock("@tauri-apps/api/app", () => ({
 }));
 vi.stubEnv("DEV", false);
 
-const { AboutDialog } = await import("./AboutView");
+const { AboutDialog, AboutInfoSection } = await import("./AboutView");
 const { useDeveloperStore } = await import("@/store/useDeveloperStore");
 const { useAppSettings } = await import("@/store/useAppSettingsStore");
 
@@ -94,5 +94,23 @@ describe("关于", () => {
       }),
     );
     expect(screen.getByRole("status").textContent).toContain("不含输入内容");
+  });
+
+  it("内联软件信息区直接平铺展示品牌、链接与诊断入口，无需弹窗", async () => {
+    cmd.mockReset();
+    copyText.mockReset();
+    cmd.mockImplementation(async (name: string) => {
+      if (name === "getDiagnosticSummary") return "### SayIt 诊断摘要";
+      return undefined;
+    });
+    render(<AboutInfoSection />);
+
+    await waitFor(() => expect(screen.getByText("说吧!")).toBeTruthy());
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(screen.getByRole("button", { name: "henjicc/say-it" })).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "复制摘要" }));
+    await waitFor(() => expect(copyText).toHaveBeenCalledWith("### SayIt 诊断摘要"));
+    expect(screen.getByRole("status").textContent).toContain("脱敏诊断摘要已复制");
   });
 });

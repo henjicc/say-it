@@ -1,5 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
-import { getVersion } from "@tauri-apps/api/app";
+import { useMemo, useState } from "react";
 import { Box, Info, LayoutGrid, Play, Volume2 } from "lucide-react";
 import { Button } from "@/components/ui/Button";
 import { ColorInput } from "@/components/ui/ColorInput";
@@ -23,6 +22,7 @@ import { ModelsPage } from "@/views/models/ModelsPage";
 import { localizedCueLabel, MicKeepAliveRow, SettingsMicCuePanel } from "@/views/SettingsMicCuePanel";
 import { EnvironmentStatus, setupStatusQuery } from "@/views/SettingsSetupPanel";
 import { DataRootSection, useStartupSettings } from "@/views/SettingsStartupPanel";
+import { AboutInfoSection } from "@/views/AboutView";
 import { SettingsUpdateSection } from "@/views/SettingsUpdateSection";
 import { McpIntegrationSection } from "@/views/McpIntegrationSection";
 
@@ -57,11 +57,9 @@ export function SimpleSettings() {
   }
   const [envOpen, setEnvOpen] = useState(false);
   const [cueModalOpen, setCueModalOpen] = useState(false);
-  const [appVersion, setAppVersion] = useState("");
 
   const layoutMode = useUiStore((s) => s.layoutMode);
   const switchLayoutMode = useUiStore((s) => s.switchLayoutMode);
-  const openAbout = useUiStore((s) => s.openAbout);
   const theme = useThemeStore((s) => s.theme);
   const patchTheme = useThemeStore((s) => s.patch);
   const resetTheme = useThemeStore((s) => s.reset);
@@ -70,11 +68,6 @@ export function SimpleSettings() {
   const dictPrefs = useDictPrefs((s) => s.prefs);
   const patchDict = useDictPrefs((s) => s.patch);
   const { data: setupStatus, error: setupError, refresh: refreshSetup } = useCachedQuery(setupStatusQuery);
-
-  useEffect(() => {
-    if (section !== "about") return;
-    getVersion().then(setAppVersion).catch(() => setAppVersion(""));
-  }, [section]);
 
   const pendingChecks = setupStatus
     ? setupStatus.checks.filter((check) => check.status !== "ready").length
@@ -294,11 +287,7 @@ export function SimpleSettings() {
 
                 <SettingsUpdateSection />
 
-                <Group title={t("settings.simple.appInfoGroup")}>
-                  <Row label={`${t("common.brand")}${appVersion ? ` v${appVersion}` : ""}`}>
-                    <Button size="sm" onClick={openAbout}>{t("settings.simple.aboutButton")}</Button>
-                  </Row>
-                </Group>
+                <AboutInfoSection />
               </>
             )}
             </div>
