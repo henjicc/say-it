@@ -414,6 +414,7 @@ pub struct Studio {
     pub more: Signal<bool>,
     pub composing: Signal<bool>,
 
+    pub plugins: crate::plugins::Manager,
     pub downloads: crate::packs::Manager,
     pub available: Signal<crate::engine::Models>,
     pub exiting: Stored<bool>,
@@ -659,11 +660,13 @@ impl Studio {
             recording_key: signal(None),
             available,
             downloads,
+            plugins: crate::plugins::Manager::new(),
             tx: stored(tx),
             cancel: stored(Arc::default()),
             stop: stored(Arc::new(crate::engine::Stop::default())),
         };
         s.lab.watch(s);
+        s.plugins.watch(s);
         effect(move || {
             let width = s.width.get();
             let preferred = s.prefs.with(|p| p.pro);
@@ -1043,6 +1046,7 @@ impl Studio {
 
     pub fn quit(self) {
         self.exiting.replace(true);
+        self.plugins.cancel_refresh();
         if self.downloads.progress.get_untracked().is_some() {
             self.downloads.command(crate::packs::Command::Cancel);
         }
@@ -1055,6 +1059,8 @@ impl Studio {
     pub(crate) fn finish_exit(self) {
         if self.exiting.get()
             && !self.broadcast.busy.get_untracked()
+            && !self.plugins.busy.get_untracked()
+            && !self.plugins.refreshing()
             && self.busy.get_untracked().is_none()
             && self.downloads.progress.get_untracked().is_none()
         {

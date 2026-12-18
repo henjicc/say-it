@@ -24,6 +24,61 @@ pub(crate) static QWEN_MT: std::sync::LazyLock<Vec<Preset>> = std::sync::LazyLoc
         .expect("翻译模型目录无效")
 });
 
+// 插件操作也使用独立的匿名管道，每个请求只返回一条结果。
+#[derive(Serialize, Deserialize)]
+pub(crate) enum Packages {
+    Scan,
+    Catalog,
+    Inspect(std::path::PathBuf),
+    Install {
+        file: std::path::PathBuf,
+        digest: String,
+        trust: String,
+    },
+    Official {
+        id: String,
+        version: String,
+    },
+    Remove {
+        id: String,
+        version: String,
+    },
+    Enable {
+        id: String,
+        version: String,
+        enabled: bool,
+    },
+}
+
+#[derive(Clone, Default, Serialize, Deserialize, PartialEq)]
+pub(crate) struct Connector {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub version: String,
+    pub capabilities: Vec<String>,
+    pub hosts: Vec<String>,
+    pub trust: String,
+    pub enabled: bool,
+    pub bytes: u64,
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
+pub(crate) struct Inspection {
+    pub plugin: Connector,
+    pub digest: String,
+    pub signer: Option<String>,
+    pub previous: Option<String>,
+    pub permissions: Vec<String>,
+    pub credential_provider: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) enum PackageResult {
+    Catalog(Vec<Connector>),
+    Installed(Vec<Connector>, Vec<String>),
+    Preview(Inspection),
+}
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Translation {
     pub source: String,
@@ -45,6 +100,7 @@ pub(crate) struct Request {
 }
 #[derive(Serialize, Deserialize)]
 pub(crate) enum Reply {
+    Packages(PackageResult),
     Ready,
     Partial(String),
     Final(String),

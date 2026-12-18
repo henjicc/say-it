@@ -1,0 +1,682 @@
+use super::*;
+use crate::engine::cloud::{
+    self,
+    wire::{Connector, Inspection, PackageResult, Packages, Reply},
+};
+use nsh_core::file_dialog::{FileFilter, OpenDialog};
+use std::{path::PathBuf, sync::Arc};
+use tokio::io::AsyncWriteExt;
+use tokio::sync::mpsc;
+
+#[path = "../../src-tauri/src/application/model_version.rs"]
+mod version;
+
+pub const TAB: usize = crate::provider::FIRST + cloud::PROVIDERS.len();
+pub const ICON: &str = "M4.8 3.2h3.8a1.6 1.6 0 0 1 1.6 1.6v3.8a1.6 1.6 0 0 1-1.6 1.6H4.8a1.6 1.6 0 0 1-1.6-1.6V4.8a1.6 1.6 0 0 1 1.6-1.6zM4.8 13.8h3.8q1.6 0 1.6 1.6v3.8q0 1.6-1.6 1.6H4.8q-1.6 0-1.6-1.6v-3.8q0-1.6 1.6-1.6zM15.4 13.8h3.8q1.6 0 1.6 1.6v3.8q0 1.6-1.6 1.6h-3.8q-1.6 0-1.6-1.6v-3.8q0-1.6 1.6-1.6zM16.4 3.5q1-1 2 0l2.1 2.1q1 1 0 2l-2.1 2.1q-1 1-2 0l-2.1-2.1q-1-1 0-2z";
+const DIALOG: (Page, usize) = (Page::Models, 3);
+
+fn request(
+    op: Packages,
+    cancel: Option<Arc<crate::cancellation::CancellationFlag>>,
+) -> Result<PackageResult, String> {
+    let mut input = serde_json::to_vec(&op).map_err(|e| e.to_string())?;
+    input.push(b'\n');
+    let response = crate::engine::local_runtime()?.block_on(async {
+        let mut child = tokio::process::Command::from(cloud::command()?)
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|e| format!("启动插件管理失败：{e}"))?;
+        let mut stdin = child.stdin.take().expect("已创建输入管道");
+        stdin.write_all(&input).await.map_err(|e| e.to_string())?;
+        drop(stdin);
+        let output = if let Some(cancel) = cancel {
+            tokio::select! {
+                _ = cancel.cancelled()=>return Err("已取消目录刷新".to_owned()),
+                result=child.wait_with_output()=>result,
+            }
+        } else {
+            child.wait_with_output().await
+        };
+        output.map_err(|e| e.to_string())
+    })?;
+    if !response.status.success() {
+        return Err("插件管理进程异常退出".into());
+    }
+    match serde_json::from_slice(&response.stdout) {
+        Ok(Reply::Packages(value)) => Ok(value),
+        Ok(Reply::Error(e)) => Err(e),
+        _ => Err("无法读取插件管理结果，请检查工作程序版本".into()),
+    }
+}
+
+#[derive(Clone)]
+enum Pending {
+    Install(PathBuf, Inspection),
+    Remove(Connector),
+}
+
+#[derive(Clone, Copy)]
+pub struct Manager {
+    installed: Signal<Vec<Connector>>,
+    catalog: Signal<Vec<Connector>>,
+    errors: Signal<Vec<String>>,
+    catalog_error: Signal<String>,
+    refreshing: Signal<bool>,
+    cancel: Stored<Arc<crate::cancellation::CancellationFlag>>,
+    pending: Stored<Option<Pending>>,
+    pub busy: Signal<bool>,
+    status: Signal<&'static str>,
+    active: Signal<String>,
+    tx: Stored<mpsc::UnboundedSender<Packages>>,
+    rx: Stored<Option<mpsc::UnboundedReceiver<Packages>>>,
+}
+
+impl Manager {
+    pub fn new() -> Self {
+        let (tx, rx) = mpsc::unbounded_channel();
+        Self {
+            installed: signal(vec![]),
+            catalog: signal(vec![]),
+            errors: signal(vec![]),
+            catalog_error: signal(String::new()),
+            refreshing: signal(false),
+            cancel: stored(Arc::default()),
+            pending: stored(None),
+            busy: signal(false),
+            status: signal(""),
+            active: signal(String::new()),
+            tx: stored(tx),
+            rx: stored(Some(rx)),
+        }
+    }
+
+    pub fn watch(self, s: Studio) {
+        if s.preview {
+            return;
+        }
+        let section = computed(move || match (s.page.get(), s.tab.get(), s.layout.get()) {
+            (Page::Models, tab, layout) if tab == if layout == Layout::Pro { TAB } else { 3 } => {
+                Some(Page::Models)
+            }
+            (Page::Assistant, 3, _) => Some(Page::Assistant),
+            _ => None,
+        });
+        effect(move || {
+            if let Some(page) = section.get() {
+                if page == Page::Models {
+                    self.refresh_catalog(s);
+                }
+                self.dispatch(Packages::Scan);
+            }
+        });
+        let mut rx = self.rx.replace(None).expect("插件管理队列");
+        spawn(async move {
+            while let Some(op) = rx.recv().await {
+                self.handle(s, op).await;
+                self.busy.set(false);
+                self.active.set(String::new());
+                self.status.set("");
+                s.finish_exit();
+            }
+        });
+    }
+
+    pub fn cancel_refresh(self) {
+        self.cancel
+            .get()
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+    fn refresh_catalog(self, s: Studio) {
+        if self.refreshing.get_untracked() {
+            return;
+        }
+        self.refreshing.set(true);
+        self.catalog_error.set(String::new());
+        let cancel = self.cancel.get();
+        spawn(async move {
+            let response =
+                nsh_core::element::blocking(move || request(Packages::Catalog, Some(cancel)))
+                    .await
+                    .map_err(|e| e.to_string())
+                    .and_then(|r| r);
+            match response {
+                Ok(PackageResult::Catalog(_)) => {
+                    self.errors.set(vec!["插件管理响应格式不正确".into()])
+                }
+                Ok(_) => self.catalog_error.set("目录响应格式不正确".into()),
+                Err(e) => self.catalog_error.set(e),
+            }
+            self.refreshing.set(false);
+            s.finish_exit();
+        });
+    }
+    pub fn refreshing(self) -> bool {
+        self.refreshing.get_untracked()
+    }
+
+    async fn handle(self, s: Studio, op: Packages) {
+        let mut id = String::new();
+        let label = match &op {
+            Packages::Scan => "正在扫描…",
+            Packages::Inspect(_) => "正在校验插件包…",
+            Packages::Install { .. } => "正在安装…",
+            Packages::Official { id: key, .. } => {
+                id = key.clone();
+                "正在下载并校验官方插件包…"
+            }
+            Packages::Catalog => unreachable!("官方目录独立刷新"),
+            Packages::Enable { id: key, .. } => {
+                id = key.clone();
+                "正在更新插件状态…"
+            }
+            Packages::Remove { id: key, .. } => {
+                id = key.clone();
+                "正在卸载…"
+            }
+        };
+        self.active.set(id);
+        self.status.set(label);
+        let file = if let Packages::Inspect(file) = &op {
+            Some(file.clone())
+        } else {
+            None
+        };
+        let result = nsh_core::element::blocking(move || request(op, None))
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|r| r);
+        match result {
+            Ok(PackageResult::Catalog(_)) => self.errors.set(vec!["插件管理响应格式不正确".into()]),
+            Ok(PackageResult::Installed(list, errors)) => {
+                self.installed.set(list);
+                self.errors.set(errors);
+            }
+            Ok(PackageResult::Preview(info)) => {
+                if let Some(file) = file
+                    && s.modal.get_untracked().is_none()
+                    && self.on_page(s)
+                {
+                    self.open(s, Pending::Install(file, info));
+                }
+            }
+
+            Err(e) => self.errors.set(vec![e]),
+        }
+    }
+
+    fn on_page(self, s: Studio) -> bool {
+        s.page.get_untracked() == Page::Models
+            && s.tab.get_untracked()
+                == if s.layout.get_untracked() == Layout::Pro {
+                    TAB
+                } else {
+                    3
+                }
+    }
+    pub fn interpret_status(self) -> &'static str {
+        if self.busy.get() {
+            return "正在检查同声传译插件…";
+        }
+        if !self.errors.with(Vec::is_empty) {
+            return "请检查同声传译插件状态";
+        }
+        self.installed.with(|items| {
+            match items.iter().find(|p| {
+                p.capabilities
+                    .iter()
+                    .any(|kind| kind == "speech-translation")
+            }) {
+                Some(p) if p.enabled => "已安装同声传译插件",
+                Some(_) => "同声传译插件未启用",
+                None => "尚未安装同声传译插件",
+            }
+        })
+    }
+
+    fn dispatch(self, op: Packages) {
+        if self.busy.get_untracked() {
+            return;
+        }
+        self.busy.set(true);
+        if self.tx.with(|tx| tx.send(op)).is_err() {
+            self.busy.set(false);
+            self.errors.set(vec!["插件管理已停止".into()]);
+        }
+    }
+    fn open(self, s: Studio, value: Pending) {
+        self.pending.replace(Some(value));
+        s.modal.set(Some(DIALOG));
+    }
+}
+
+pub fn actions(s: Studio) -> View {
+    let manager = s.plugins;
+    let disabled = move || manager.busy.get() || s.busy.get().is_some();
+    view()
+        .flex_row()
+        .items_center()
+        .gap(px(8.))
+        .child(
+            button("重新扫描", false, move || {
+                manager.refresh_catalog(s);
+                manager.dispatch(Packages::Scan)
+            })
+            .disabled(disabled),
+        )
+        .child(
+            button("安装 .sayit 包", true, move || {
+                spawn(async move {
+                    let dialog = OpenDialog::files().filter(FileFilter::new("说吧包", ["sayit"]));
+                    match pick_paths(dialog).await {
+                        Ok(Some(paths)) => {
+                            if let Some(file) = paths.into_iter().next() {
+                                manager.dispatch(Packages::Inspect(file))
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(e) => s.message.set(e),
+                    }
+                });
+            })
+            .h(px(26.))
+            .disabled(disabled),
+        )
+}
+
+fn capability(code: &str) -> &str {
+    match code {
+        "asr" => "语音识别",
+        "llm" => "大模型",
+        "translation" => "翻译",
+        "speech-translation" => "同声传译",
+        "ocr" => "屏幕识别",
+        "customization" => "热词",
+        _ => code,
+    }
+}
+
+fn version_label(v: &str) -> String {
+    if v.starts_with(['v', 'V']) || v.is_empty() {
+        v.to_owned()
+    } else {
+        format!("v{v}")
+    }
+}
+
+fn item(s: Studio, plugin: Connector, installed: bool, update: Option<Connector>) -> View {
+    let t = theme();
+    let manager = s.plugins;
+    let current = plugin.clone();
+    let key = plugin.id.clone();
+    let active = move || manager.active.with(|v| *v == key);
+    let disabled = move || manager.busy.get() || s.busy.get().is_some();
+    let info = view()
+        .flex_1()
+        .min_w(px(0.))
+        .gap(px(6.))
+        .child(
+            view()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(8.))
+                .child(line(plugin.name.clone(), 13.5, t.fg).font_weight(FontWeight::MEDIUM))
+                .child(line(version_label(&plugin.version), 12., t.faint))
+                .when(!installed, |v| {
+                    v.child(line(crate::model_list::bytes(plugin.bytes), 12., t.faint))
+                        .children(plugin.capabilities.iter().map(|c| {
+                            view()
+                                .px(px(6.))
+                                .py(px(1.))
+                                .rounded(px(5.))
+                                .bg(rgb(t.surface))
+                                .child(line(capability(c), 11., t.muted))
+                        }))
+                }),
+        )
+        .when(!plugin.description.is_empty(), |v| {
+            v.child(line(plugin.description.clone(), 12., t.muted))
+        })
+        .when(!plugin.hosts.is_empty(), |v| {
+            v.child(line(
+                format!("访问域名：{}", plugin.hosts.join("、")),
+                12.,
+                t.faint,
+            ))
+        })
+        .when(installed && plugin.trust != "trusted", |v| {
+            v.child(line(trust(&plugin.trust), 12., RED))
+        });
+    let install = move |candidate: Connector, label: &'static str| {
+        action(label, move || {
+            manager.dispatch(Packages::Official {
+                id: candidate.id.clone(),
+                version: candidate.version.clone(),
+            })
+        })
+        .child(glyph("M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4", t.accent, 14.))
+        .child(line(label, 12., t.accent))
+        .disabled(disabled)
+    };
+    view()
+        .mx(px(-12.))
+        .px(px(12.))
+        .py(px(14.))
+        .rounded(px(6.))
+        .transition_colors()
+        .duration(duration(FAST))
+        .hover(move |v| v.bg(rgb(t.hover)))
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(8.))
+                .child(info)
+                .when_some(update, |v, next| v.child(install(next, "更新")))
+                .when(!installed, |v| v.child(install(plugin.clone(), "安装")))
+                .when(installed, |v| {
+                    let id = current.id.clone();
+                    let version = current.version.clone();
+                    let enabled = current.enabled;
+                    v.child(
+                        switch(
+                            "启用插件",
+                            move || enabled,
+                            move || {
+                                manager.dispatch(Packages::Enable {
+                                    id: id.clone(),
+                                    version: version.clone(),
+                                    enabled: !enabled,
+                                })
+                            },
+                        )
+                        .disabled(disabled),
+                    )
+                    .child(
+                        tool(
+                            "卸载插件",
+                            "M4 6h16M9 6V3h6v3m-9 0 1 15h10l1-15m-8 4v7m4-7v7",
+                            move || manager.open(s, Pending::Remove(current.clone())),
+                        )
+                        .disabled(disabled),
+                    )
+                }),
+        )
+        .child(when(active, move || {
+            line(manager.status.get(), 12., t.muted)
+        }))
+}
+
+pub fn panel(s: Studio, pro: bool) -> View {
+    let manager = s.plugins;
+    let t = theme();
+    let drag = signal(false);
+    view()
+        .flex_col()
+        .min_h(px(320.))
+        .on_file_drag_enter(move |_: &FileDragEvent| drag.set(true))
+        .on_file_drag_leave(move || drag.set(false))
+        .on_file_drop(move |e: &FileDropEvent| {
+            drag.set(false);
+            if manager.busy.get_untracked() || s.busy.get_untracked().is_some() {
+                s.message.set("请先结束当前任务".into());
+                return;
+            }
+            if e.uris.len() == 1
+                && let Some(path) = nsh_core::access::file_url_path(&e.uris[0])
+            {
+                manager.dispatch(Packages::Inspect(path));
+            } else {
+                s.message.set("请一次选择一个 .sayit 包".into());
+            }
+        })
+        .when(!pro, |v| v.child(actions(s)))
+        .child(when(
+            move || drag.get(),
+            move || line("松开以预览 .sayit 包", 12., t.accent),
+        ))
+        .child(dynamic(move || {
+            let list = manager.installed.get();
+            let catalog = manager.catalog.get();
+            let available: Vec<_> = catalog
+                .iter()
+                .filter(|entry| !list.iter().any(|p| p.id == entry.id))
+                .cloned()
+                .collect();
+            let empty = available.is_empty() && list.is_empty();
+            let error = manager.catalog_error.get();
+            let loading = manager.busy.get() && manager.active.with(String::is_empty);
+            view()
+                .when(!list.is_empty(), |v| {
+                    v.child(group("已安装").pt(px(if pro { 4. } else { 22. })))
+                        .children(list.into_iter().map(|p| {
+                            let update = catalog
+                                .iter()
+                                .find(|e| {
+                                    e.id == p.id
+                                        && version::is_newer_model_version(&e.version, &p.version)
+                                })
+                                .cloned();
+                            item(s, p, true, update)
+                        }))
+                })
+                .when(!available.is_empty(), |v| {
+                    v.child(group("官方插件").pt(px(
+                        if !pro || !manager.installed.with(Vec::is_empty) {
+                            32.
+                        } else {
+                            4.
+                        },
+                    )))
+                    .children(available.into_iter().map(|p| item(s, p, false, None)))
+                })
+                .when(manager.refreshing.get() && !loading, |v| {
+                    v.child(line("正在读取官方插件列表…", 12., t.faint))
+                })
+                .when(loading, |v| {
+                    v.child(line(manager.status.get(), 12., t.faint))
+                })
+                .when(!error.is_empty(), |v| {
+                    v.child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .child(line(error.clone(), 12., RED))
+                            .child(secondary("重试", move || manager.refresh_catalog(s))),
+                    )
+                })
+                .when(
+                    empty && !loading && !manager.refreshing.get() && error.is_empty(),
+                    |v| v.child(line("将 .sayit 文件拖进窗口也能安装", 12., t.faint)),
+                )
+                .children(manager.errors.get().into_iter().map(|e| line(e, 12., RED)))
+        }))
+}
+
+fn trust(state: &str) -> &'static str {
+    match state {
+        "trusted" => "签名可信",
+        "signed-untrusted" => "签名有效，密钥未信任",
+        "integrity-only" => "仅校验完整性",
+        _ => "未签名",
+    }
+}
+
+#[cfg(windows)]
+pub fn sample(s: Studio, mode: &str) {
+    let installed = Connector {
+        id: "example".into(),
+        name: "示例语音服务".into(),
+        description: "连接本地语音服务".into(),
+        version: "1.0.0".into(),
+        capabilities: vec!["asr".into()],
+        trust: "trusted".into(),
+        enabled: true,
+        ..Default::default()
+    };
+    let entry = Connector {
+        id: "example-translation".into(),
+        name: "示例翻译服务".into(),
+        description: "翻译输入和字幕文本".into(),
+        version: "1.2.0".into(),
+        capabilities: vec!["translation".into()],
+        hosts: vec!["example.org".into()],
+        trust: "unsigned".into(),
+        bytes: 24576,
+        ..Default::default()
+    };
+    let m = s.plugins;
+    m.installed.set(vec![installed.clone()]);
+    m.catalog.set(vec![entry.clone()]);
+    if mode == "pluginremove" {
+        m.open(s, Pending::Remove(installed));
+    }
+    if mode == "plugininstall" {
+        m.open(
+            s,
+            Pending::Install(
+                PathBuf::new(),
+                Inspection {
+                    plugin: entry,
+                    signer: None,
+                    digest: String::new(),
+                    previous: None,
+                    permissions: vec!["network".into()],
+                    credential_provider: None,
+                },
+            ),
+        );
+    }
+}
+
+pub fn removing(s: Studio) -> bool {
+    s.plugins
+        .pending
+        .with(|p| matches!(p, Some(Pending::Remove(_))))
+}
+
+pub fn dialog(s: Studio) -> View {
+    let t = theme();
+    let manager = s.plugins;
+    let close = move || s.modal.set(None);
+    let accepted = signal(false);
+    let mut body = view().gap(px(12.));
+    let Some(pending) = manager.pending.get() else {
+        return body;
+    };
+    let (label, op, consent) = match pending {
+        Pending::Remove(plugin) => {
+            body = body.child(text(format!("确认卸载“{}”吗？插件代码和插件数据会被删除，非敏感配置和本地加密凭据会保留，重新安装后可继续使用。",plugin.name)).font_family(FONT).text_size(px(14.)).line_height(nsh_core::LineHeight::Multiple(1.625)).text_color(rgb(t.muted)));
+            (
+                "卸载",
+                Packages::Remove {
+                    id: plugin.id,
+                    version: plugin.version,
+                },
+                false,
+            )
+        }
+        Pending::Install(file, inspection) => {
+            let p = inspection.plugin;
+            let consent = p.trust != "trusted";
+            body = body
+                .child(
+                    line(
+                        format!("{}  {}", p.name, version_label(&p.version)),
+                        14.,
+                        t.fg,
+                    )
+                    .font_weight(FontWeight::MEDIUM),
+                )
+                .when(!p.description.is_empty(), |v| {
+                    v.child(line(&p.description, 12., t.muted))
+                })
+                .child(line(
+                    trust(&p.trust),
+                    12.,
+                    if consent { RED } else { t.success },
+                ));
+            for text in [
+                inspection
+                    .previous
+                    .map(|v| format!("将替换已安装的 {}", version_label(&v))),
+                inspection.signer,
+                (!p.capabilities.is_empty()).then(|| {
+                    format!(
+                        "功能：{}",
+                        p.capabilities
+                            .iter()
+                            .map(|v| capability(v))
+                            .collect::<Vec<_>>()
+                            .join("、")
+                    )
+                }),
+                (!inspection.permissions.is_empty())
+                    .then(|| format!("权限：{}", inspection.permissions.join("、"))),
+                (!p.hosts.is_empty()).then(|| format!("访问域名：{}", p.hosts.join("、"))),
+                inspection
+                    .credential_provider
+                    .map(|v| format!("使用已保存的 {v} 密钥")),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                body = body.child(line(text, 12., t.muted));
+            }
+            if consent {
+                let message = if p.trust == "signed-untrusted" {
+                    "信任此签名密钥和今后由它签名的插件"
+                } else {
+                    "我了解运行未签名插件的风险，并允许本次安装"
+                };
+                body = body.child(row(
+                    message,
+                    checkbox(
+                        message,
+                        move || accepted.get(),
+                        move || accepted.update(|v| *v = !*v),
+                    ),
+                ));
+            }
+            (
+                "安装",
+                Packages::Install {
+                    file,
+                    digest: inspection.digest,
+                    trust: p.trust,
+                },
+                consent,
+            )
+        }
+    };
+    let remove = matches!(op, Packages::Remove { .. });
+    let op = stored(Some(op));
+    let submit = move || {
+        if let Some(op) = op.replace(None) {
+            close();
+            manager.dispatch(op);
+        }
+    };
+    let disabled =
+        move || (consent && !accepted.get()) || s.busy.get().is_some() || manager.busy.get();
+    let footer = view()
+        .flex_row()
+        .justify_end()
+        .items_center()
+        .gap(px(8.))
+        .mt(px(4.));
+    body.child(if remove {
+        footer
+            .child(
+                secondary(label, submit)
+                    .hover(|v| v.border_color(rgb(RED)))
+                    .disabled(disabled),
+            )
+            .child(button("取消", true, close))
+    } else {
+        footer
+            .child(secondary("取消", close))
+            .child(button(label, true, submit).disabled(disabled))
+    })
+}

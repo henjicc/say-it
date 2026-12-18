@@ -57,7 +57,10 @@ fn describe(pack: Pack) -> (usize, &'static str) {
         Pack::Punctuation => (2, "给不带标点的识别结果自动补标点。"),
     }
 }
-fn bytes(n: u64) -> String {
+pub(crate) fn bytes(n: u64) -> String {
+    if n < 1_048_576 {
+        return format!("{:.1} KB", n as f64 / 1024.);
+    }
     let mb = n as f64 / 1_048_576.;
     if mb >= 1024. {
         format!("{:.2} GB", mb / 1024.)

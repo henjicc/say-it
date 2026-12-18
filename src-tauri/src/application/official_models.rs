@@ -211,7 +211,7 @@ async fn fetch_catalog(client: &reqwest::Client) -> Result<Vec<OfficialModelPack
     Ok(catalog.packs)
 }
 
-async fn fetch_plugin_catalog(
+pub(crate) async fn fetch_plugin_catalog(
     client: &reqwest::Client,
 ) -> Result<Vec<OfficialProviderPlugin>, String> {
     let response = send_official_get(client, "plugins.json", "读取官方插件目录失败").await?;
@@ -219,26 +219,9 @@ async fn fetch_plugin_catalog(
     parse_plugin_catalog_bytes(&bytes)
 }
 
-/// 按点分数字段比较模型包版本号，只有目录版本更高才算有更新。
-pub(crate) fn is_newer_model_version(candidate: &str, installed: &str) -> bool {
-    let parse = |raw: &str| {
-        raw.trim()
-            .trim_start_matches(['v', 'V'])
-            .split('.')
-            .map(|part| part.parse::<u64>().unwrap_or(0))
-            .collect::<Vec<_>>()
-    };
-    let left = parse(candidate);
-    let right = parse(installed);
-    for index in 0..left.len().max(right.len()) {
-        let diff = left.get(index).copied().unwrap_or(0) as i128
-            - right.get(index).copied().unwrap_or(0) as i128;
-        if diff != 0 {
-            return diff > 0;
-        }
-    }
-    false
-}
+#[path = "model_version.rs"]
+mod version;
+pub(crate) use version::is_newer_model_version;
 
 pub(crate) fn cached_official_catalog() -> Option<Vec<OfficialModelPack>> {
     LAST_CATALOG.lock().ok().and_then(|guard| guard.clone())
@@ -363,16 +346,7 @@ pub(crate) fn cached_official_provider_plugins(
         .clone())
 }
 
-/// 从官方插件目录下载并安装经官方内置公钥签名的 `.sayit` 供应商插件（支持首次安装与更新）。
-#[tauri::command]
-pub(crate) async fn install_official_provider_plugin(
-    app: tauri::AppHandle,
-    plugin_id: String,
-    state: tauri::State<'_, RuntimeState>,
-) -> Result<PluginRegistrySnapshot, String> {
-    crate::application::data_root::ensure_writable(&app)?;
-    // 复用下载租约实现同 ID 互斥，并阻止安装期间卸载或迁移数据目录。
-    let _lease = model_download::begin_download(&plugin_id)?;
+pub(crate) async fn download_official_plugin(plugin_id: &str) -> Result<(OfficialProviderPlugin, Vec<u8>), String> {
     let client = model_download::https_client()?;
     let catalog = fetch_plugin_catalog(&client).await?;
     let plugin = catalog
@@ -388,6 +362,20 @@ pub(crate) async fn install_official_provider_plugin(
     {
         return Err("官方插件包与目录校验不一致，请稍后重试".into());
     }
+    Ok((plugin, bytes))
+}
+
+/// 从官方插件目录下载并安装经官方内置公钥签名的 `.sayit` 供应商插件（支持首次安装与更新）。
+#[tauri::command]
+pub(crate) async fn install_official_provider_plugin(
+    app: tauri::AppHandle,
+    plugin_id: String,
+    state: tauri::State<'_, RuntimeState>,
+) -> Result<PluginRegistrySnapshot, String> {
+    crate::application::data_root::ensure_writable(&app)?;
+    // 复用下载租约实现同 ID 互斥，并阻止安装期间卸载或迁移数据目录。
+    let _lease = model_download::begin_download(&plugin_id)?;
+    let (plugin, bytes) = download_official_plugin(&plugin_id).await?;
     let path =
         plugin_staging_dir(&app)?.join(format!(".official-plugin-{}.sayit", uuid::Uuid::new_v4()));
     std::fs::write(&path, &bytes).map_err(|error| error.to_string())?;

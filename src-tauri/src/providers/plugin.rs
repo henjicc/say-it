@@ -397,7 +397,7 @@ pub fn load_registry_from(root: &Path) -> Result<PluginRegistry, String> {
     load_registry_from_with_trust(root, &HashMap::new())
 }
 
-fn load_registry_from_with_trust(
+pub(crate) fn load_registry_from_with_trust(
     root: &Path,
     trusted: &HashMap<String, String>,
 ) -> Result<PluginRegistry, String> {
@@ -1892,6 +1892,17 @@ impl PluginRegistry {
         !self.errors.is_empty()
     }
 
+    /// 用临时注册表试装候选目录，同 ID 的旧版本由注册入口排除。
+    pub(crate) fn check_replacement(mut self, root: &Path, id: &str, keys: &HashMap<String,String>) -> Result<(),String> {
+        let loaded = load_manifest(root, &root.join(MANIFEST_FILE_NAME), keys);
+        self.errors.clear();
+        self.register_loaded_plugin(root, id, loaded);
+        match self.errors.pop() {
+            Some(error) => Err(error.message),
+            None => Ok(()),
+        }
+    }
+
     pub fn remove_plugin(&mut self, plugin_id: &str) -> bool {
         let before = self.plugins.len();
         self.plugins.retain(|plugin| plugin.manifest.id != plugin_id);
@@ -2040,7 +2051,7 @@ fn models_dir_from_plugin_root(plugin_root: &Path) -> PathBuf {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     #[test]
@@ -2095,7 +2106,7 @@ mod tests {
         assert!(validate_id("插件", "Upper").is_err());
     }
 
-    fn write_plugin_fixture(dir: &Path, id: &str, version: &str) {
+    pub(crate) fn write_plugin_fixture(dir: &Path, id: &str, version: &str) {
         let connector = dir.join("connector");
         std::fs::create_dir_all(&connector).unwrap();
         std::fs::write(connector.join("index.js"), b"export default () => ({})").unwrap();

@@ -16,6 +16,8 @@ use super::plugin::{
     PluginSignatureManifest,
 };
 
+pub(crate) mod native;
+
 const TRUST_FILE: &str = "trusted-plugin-keys.json";
 pub const SAYIT_PACKAGE_EXTENSION: &str = "sayit";
 const PACKAGE_DECLARATION_FILE: &str = "sayit-package.json";
@@ -109,7 +111,10 @@ const OFFICIAL_SIGNING_KEYS: &[(&str, &str)] = &[(
 )];
 
 pub fn load_trusted_keys(app: &tauri::AppHandle) -> Result<HashMap<String, String>, String> {
-    let path = crate::application::data_root::data_file(app, TRUST_FILE)?;
+    read_trusted_keys(&crate::application::data_root::data_file(app, TRUST_FILE)?)
+}
+
+fn read_trusted_keys(path: &Path) -> Result<HashMap<String, String>, String> {
     let mut keys = if path.exists() {
         let text = std::fs::read_to_string(path).map_err(|error| error.to_string())?;
         serde_json::from_str::<TrustedKeyFile>(&text)
@@ -132,8 +137,7 @@ fn user_trusted_keys(keys: &HashMap<String, String>) -> HashMap<String, String> 
         .collect()
 }
 
-fn save_trusted_keys(app: &tauri::AppHandle, keys: &HashMap<String, String>) -> Result<(), String> {
-    let path = crate::application::data_root::data_file(app, TRUST_FILE)?;
+fn save_trusted_keys(path: &Path, keys: &HashMap<String, String>) -> Result<(), String> {
     let bytes = serde_json::to_vec_pretty(&TrustedKeyFile {
         keys: user_trusted_keys(keys),
     })
@@ -142,7 +146,7 @@ fn save_trusted_keys(app: &tauri::AppHandle, keys: &HashMap<String, String>) -> 
     // 所有已签名插件同时失效，而且没有备份可恢复。复用 credential_vault 里已有的
     // 原子替换（Windows 走 MoveFileExW REPLACE_EXISTING|WRITE_THROUGH），旧文件在
     // 新文件完整落盘前始终有效。
-    crate::providers::credential_vault::write_private_file_atomically(&path, &bytes)
+    crate::providers::credential_vault::write_private_file_atomically(path, &bytes)
         .map_err(|error| format!("保存插件信任库失败：{error}"))
 }
 
@@ -324,12 +328,18 @@ pub fn install_from_directory(
     allow_unsigned: bool,
     trust_signing_key: bool,
 ) -> Result<InstallResult, String> {
-    install_from_directory_inner(app, source, allow_unsigned, trust_signing_key, false)
+    install_from_directory_inner(InstallHome::Desktop(app), source, allow_unsigned, trust_signing_key, false)
 }
 
 /// `take_source` 为真时安装源是本模块自己解包出来的暂存目录：直接挪过去用，不再复制和重复校验。
+#[derive(Clone, Copy)]
+enum InstallHome<'a> {
+    Desktop(&'a tauri::AppHandle),
+    Native(&'a Path),
+}
+
 fn install_from_directory_inner(
-    app: &tauri::AppHandle,
+    home: InstallHome<'_>,
     source: &Path,
     allow_unsigned: bool,
     trust_signing_key: bool,
@@ -344,7 +354,16 @@ fn install_from_directory_inner(
     let manifest = validate_plugin_dir(&source)?;
     ensure_model_pack_installable(&manifest)?;
     ensure_no_native_files(&source)?;
-    let mut trusted = load_trusted_keys(app)?;
+    let trust_file = match home {
+        InstallHome::Desktop(app) => crate::application::data_root::data_file(app, TRUST_FILE)?,
+        InstallHome::Native(root) => {
+            if manifest.runtime.kind != "javascript" || manifest.model_pack.is_some() {
+                return Err("请在本地模型页管理模型包".into());
+            }
+            root.join(TRUST_FILE)
+        }
+    };
+    let mut trusted = read_trusted_keys(&trust_file)?;
     let trust = verify_installation(&source, &manifest, &trusted)?;
     if manifest.provider.credential_provider_id.is_some()
         && !is_official_signed(&manifest, &trust)
@@ -373,13 +392,17 @@ fn install_from_directory_inner(
                 ));
             }
             trusted.insert(signature.key_id.clone(), signature.public_key.clone());
-            save_trusted_keys(app, &trusted)?;
+            if matches!(home, InstallHome::Desktop(_)) {
+                save_trusted_keys(&trust_file, &trusted)?;
+            }
         }
         _ => {}
     }
 
-    let plugins = plugins_dir(app)?;
-    let staging = plugin_staging_dir(app)?;
+    let (plugins, staging) = match home {
+        InstallHome::Desktop(app) => (plugins_dir(app)?, plugin_staging_dir(app)?),
+        InstallHome::Native(root) => (root.join("plugins"), root.join("plugin-staging")),
+    };
     let target = plugins.join(&manifest.id);
     let stage = staging.join(format!(".install-{}-{}", manifest.id, Uuid::new_v4()));
     let staged_manifest = if take_source {
@@ -427,12 +450,22 @@ fn install_from_directory_inner(
         }
         return Err(format!("启用新插件失败：{error}"));
     }
-    if let Some(pack) = &staged_manifest.model_pack {
+    if let (InstallHome::Desktop(app), Some(pack)) = (home, &staged_manifest.model_pack) {
         if let Err(error) = install_model_files(app, &target, &staged_manifest.id, pack) {
             let _ = std::fs::remove_dir_all(&target);
             if let Some(previous) = displaced.as_ref() {
                 let _ = std::fs::rename(previous, &target);
             }
+            return Err(error);
+        }
+    }
+    if matches!(home, InstallHome::Native(_)) && trust == "signed-untrusted" {
+        if let Err(error) = save_trusted_keys(&trust_file, &trusted) {
+            std::fs::rename(&target, &stage).map_err(|e|format!("{error}，撤回新插件失败：{e}"))?;
+            if let Some(previous) = displaced.as_ref() {
+                std::fs::rename(previous, &target).map_err(|e|format!("{error}，恢复旧版本失败：{e}"))?;
+            }
+            std::fs::remove_dir_all(&stage).map_err(|e|format!("{error}，清理暂存文件失败：{e}"))?;
             return Err(error);
         }
     }
@@ -646,7 +679,7 @@ fn dispatch_sayit_package(
     let declaration = read_package_declaration(root)?;
     let manifest = validate_plugin_dir(root)?;
     validate_declared_package_kind(&declaration, &manifest)?;
-    install_from_directory_inner(app, root, allow_unsigned, trust_signing_key, true)
+    install_from_directory_inner(InstallHome::Desktop(app), root, allow_unsigned, trust_signing_key, true)
 }
 
 fn read_package_declaration(root: &Path) -> Result<SayItPackageDeclaration, String> {
@@ -837,18 +870,29 @@ fn extract_archive_capped(
 }
 
 pub fn uninstall(app: &tauri::AppHandle, plugin_id: &str) -> Result<(), String> {
+    remove_plugin_dir(&plugins_dir(app)?, plugin_id, None)?;
+    remove_extra_files(app, plugin_id)
+}
+
+fn remove_plugin_dir(plugins: &Path, plugin_id: &str, expected_version: Option<&str>) -> Result<(), String> {
     super::plugin::validate_id("插件", plugin_id)?;
-    let plugins = plugins_dir(app)?;
     let target = plugins.join(plugin_id);
     if !target.is_dir() {
         return Err(format!("插件 {plugin_id} 不存在"));
     }
-    let (installed_id, _) = installed_identity(&target)?;
+    let (installed_id, version) = installed_identity(&target)?;
+    if expected_version.is_some_and(|v| v != version) {
+        return Err("插件版本已变化，请重新扫描后确认".into());
+    }
     if installed_id != plugin_id {
         return Err("已安装插件目录与插件 ID 不一致".into());
     }
     std::fs::remove_dir_all(&target).map_err(|error| error.to_string())?;
 
+    Ok(())
+}
+
+fn remove_extra_files(app: &tauri::AppHandle, plugin_id: &str) -> Result<(), String> {
     let model_dir = super::model_download::models_dir(app)?.join(plugin_id);
     if model_dir.exists() {
         std::fs::remove_dir_all(model_dir).map_err(|error| error.to_string())?;

@@ -1,0 +1,359 @@
+//! NSH 连接器与桌面版共用签名、清单和解包校验，所有写入都在测试版目录中。
+use super::*;
+use crate::application::official_models;
+use crate::nsh_wire::{Connector, Inspection, PackageResult, Packages};
+use crate::providers::{model_download, plugin};
+use std::fs;
+
+pub(crate) fn run(op: Packages) -> Result<PackageResult, String> {
+    if matches!(op, Packages::Catalog) {
+        let catalog = tauri::async_runtime::block_on(async {
+            official_models::fetch_plugin_catalog(&model_download::https_client()?).await
+        })?;
+        return Ok(PackageResult::Catalog(
+            catalog
+                .into_iter()
+                .map(|p| Connector {
+                    id: p.id,
+                    name: p.name,
+                    version: p.version,
+                    description: p.description,
+                    capabilities: p.capabilities,
+                    hosts: p.allowed_hosts,
+                    bytes: p.size_bytes,
+                    ..Default::default()
+                })
+                .collect(),
+        ));
+    }
+    // 与 NSH 桌面端的 support_dir 保持一致，不接受管道传入的写入目录。
+    #[cfg(windows)]
+    let base = std::env::var_os("APPDATA").map(PathBuf::from);
+    #[cfg(not(windows))]
+    let base =
+        std::env::var_os("HOME").map(|p| PathBuf::from(p).join("Library/Application Support"));
+    let root = base
+        .filter(|path| path.is_absolute())
+        .ok_or("无法定位测试版插件目录")?
+        .join("com.henjicc.sayit.nshbeta")
+        .join("connectors");
+    fs::create_dir_all(&root).map_err(|e| e.to_string())?;
+    let lock = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(root.join("packages.lock"))
+        .map_err(|e| e.to_string())?;
+    fs2::FileExt::try_lock_exclusive(&lock).map_err(|_| "正在管理插件，请稍后重试")?;
+    execute(&root, op)
+}
+
+fn execute(root: &Path, op: Packages) -> Result<PackageResult, String> {
+    let plugins = root.join("plugins");
+    let staging = root.join("plugin-staging");
+    for dir in [&plugins, &staging] {
+        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    match op {
+        Packages::Catalog => unreachable!("目录查询不获取插件写锁"),
+        Packages::Inspect(file) => {
+            return prepare(root, &read_local(&file)?, Approval::Preview)
+                .and_then(|v| v.map(PackageResult::Preview).ok_or("无法预览插件".into()));
+        }
+        Packages::Install {
+            file,
+            digest,
+            trust,
+        } => {
+            let bytes = read_local(&file)?;
+            if digest != format!("{:x}", Sha256::digest(&bytes)) {
+                return Err("所选文件已变化，请重新预览".into());
+            }
+            prepare(root, &bytes, Approval::Local(&trust))?;
+        }
+        Packages::Official { id, version } => {
+            let (plugin, bytes) =
+                tauri::async_runtime::block_on(official_models::download_official_plugin(&id))?;
+            if plugin.version != version {
+                return Err("官方目录已更新，请重新扫描".into());
+            }
+            prepare(root, &bytes, Approval::Official(&id, &version))?;
+        }
+        Packages::Enable {
+            id,
+            version,
+            enabled,
+        } => {
+            plugin::validate_id("插件", &id)?;
+            if installed_identity(&plugins.join(&id))? != (id.clone(), version) {
+                return Err("插件已变化，请重新扫描".into());
+            }
+            let flag = root.join(format!("disabled-{id}"));
+            if enabled {
+                clear_disabled(root, &id)?;
+            } else {
+                fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(flag)
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        Packages::Remove { id, version } => {
+            remove_plugin_dir(&plugins, &id, Some(&version))?;
+            clear_disabled(root, &id)?;
+            let data = root.join("plugin-data").join(&id);
+            if data.exists() {
+                fs::remove_dir_all(data).map_err(|e| format!("未能清理插件数据：{e}"))?;
+            }
+        }
+        Packages::Scan => {}
+    }
+    let keys = read_trusted_keys(&root.join(TRUST_FILE))?;
+    let registry = plugin::load_registry_from_with_trust(&plugins, &keys)?;
+    let snapshot = registry.snapshot_with_provider_settings(None);
+    let installed = snapshot
+        .plugins
+        .into_iter()
+        .map(|p| Connector {
+            enabled: p.enabled && !root.join(format!("disabled-{}", p.id)).exists(),
+            id: p.id,
+            name: p.name,
+            description: p.description.unwrap_or_default(),
+            version: p.version,
+            capabilities: p.capabilities,
+            trust: p.trust,
+            ..Default::default()
+        })
+        .collect();
+    Ok(PackageResult::Installed(
+        installed,
+        snapshot.errors.into_iter().map(|e| e.message).collect(),
+    ))
+}
+
+fn clear_disabled(root: &Path, id: &str) -> Result<(), String> {
+    match fs::remove_file(root.join(format!("disabled-{id}"))) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.to_string()),
+        _ => Ok(()),
+    }
+}
+
+fn read_local(path: &Path) -> Result<Vec<u8>, String> {
+    if !path.is_file()
+        || !path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case(SAYIT_PACKAGE_EXTENSION))
+    {
+        return Err("请选择 .sayit 说吧包".into());
+    }
+    let mut bytes = Vec::new();
+    fs::File::open(path)
+        .map_err(|e| e.to_string())?
+        .take(MAX_PREVIEW_UNCOMPRESSED_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > MAX_PREVIEW_UNCOMPRESSED_BYTES {
+        return Err("连接器插件包过大。模型包请在本地模型页管理".into());
+    }
+    Ok(bytes)
+}
+
+enum Approval<'a> {
+    Preview,
+    Local(&'a str),
+    Official(&'a str, &'a str),
+}
+
+fn prepare(
+    root: &Path,
+    bytes: &[u8],
+    approval: Approval<'_>,
+) -> Result<Option<Inspection>, String> {
+    let stage = root.join("plugin-staging").join(Uuid::new_v4().to_string());
+    fs::create_dir(&stage).map_err(|e| e.to_string())?;
+    let result =
+        (|| {
+            let archive = stage.join("connector.sayit");
+            let dir = stage.join("payload");
+            fs::write(&archive, bytes).map_err(|e| e.to_string())?;
+            if extract_archive_capped(&archive, &dir, None, MAX_PREVIEW_UNCOMPRESSED_BYTES, true)? {
+                return Err("插件文件过大，模型包请在本地模型页管理".into());
+            }
+            let declaration = read_package_declaration(&dir)?;
+            let manifest = validate_plugin_dir(&dir)?;
+            validate_declared_package_kind(&declaration, &manifest)?;
+            if manifest.runtime.kind != "javascript" {
+                return Err("请在本地模型页管理模型包".into());
+            }
+            let keys = read_trusted_keys(&root.join(TRUST_FILE))?;
+            let trust = verify_installation(&dir, &manifest, &keys)?;
+            let official = is_official_signed(&manifest, &trust);
+            if manifest.provider.credential_provider_id.is_some() && !official {
+                return Err("仅官方签名插件允许复用内置供应商密钥".into());
+            }
+            match approval {
+                Approval::Preview => {
+                    let target = root.join("plugins").join(&manifest.id);
+                    let previous = target
+                        .exists()
+                        .then(|| installed_identity(&target))
+                        .transpose()?
+                        .map(|(_, v)| v);
+                    let signer = manifest.signature.as_ref().map(|s| {
+                        format!("{} · {}", s.key_id, public_key_fingerprint(&s.public_key))
+                    });
+                    return Ok(Some(Inspection {
+                        previous,
+                        signer,
+                        digest: format!("{:x}", Sha256::digest(bytes)),
+                        permissions: manifest.runtime.permissions,
+                        credential_provider: manifest.provider.credential_provider_id,
+                        plugin: Connector {
+                            id: manifest.id,
+                            name: manifest.name,
+                            description: manifest.description.unwrap_or_default(),
+                            version: manifest.version,
+                            capabilities: manifest.provider.capabilities,
+                            hosts: manifest.runtime.network.allowed_hosts,
+                            trust,
+                            bytes: bytes.len() as u64,
+                            enabled: false,
+                        },
+                    }));
+                }
+                Approval::Official(id, version)
+                    if !official || manifest.id != id || manifest.version != version =>
+                {
+                    return Err("插件的官方签名、标识或版本与目录不符".into());
+                }
+                Approval::Local(expected) if expected != trust => {
+                    return Err("插件信任状态已变化，请重新确认".into());
+                }
+                _ => {}
+            }
+            plugin::load_registry_from_with_trust(&root.join("plugins"), &keys)?
+                .check_replacement(&dir, &manifest.id, &keys)?;
+            install_from_directory_inner(
+                InstallHome::Native(root),
+                &dir,
+                matches!(approval, Approval::Local("unsigned" | "integrity-only")),
+                matches!(approval, Approval::Local("signed-untrusted")),
+                true,
+            )?;
+            Ok(None)
+        })();
+    fs::remove_dir_all(&stage).map_err(|e| format!("无法清理插件暂存目录：{e}"))?;
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn conflicting_update_keeps_the_installed_connector() {
+        let root = std::env::temp_dir().join(format!("nsh-update-{}", Uuid::new_v4()));
+        let plugins = root.join("plugins");
+        let id = "demo-speech";
+        let dir = plugins.join(id);
+        plugin::tests::write_plugin_fixture(&dir, id, "1");
+        let next = root.join("candidate");
+        plugin::tests::write_plugin_fixture(&next, id, "2");
+        let keys = HashMap::new();
+        plugin::load_registry_from(&plugins)
+            .unwrap()
+            .check_replacement(&next, id, &keys)
+            .unwrap();
+        let path = next.join("manifest.json");
+        let text = fs::read_to_string(&path)
+            .unwrap()
+            .replace("demo-speech-rt", "seed-asr-realtime-2.0");
+        fs::write(path, text).unwrap();
+        assert!(plugin::load_registry_from(&plugins)
+            .unwrap()
+            .check_replacement(&next, id, &keys)
+            .is_err());
+        assert_eq!(installed_identity(&dir).unwrap().1, "1");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn native_connector_requires_the_reviewed_bytes_and_confirmed_version() {
+        let root = std::env::temp_dir().join(format!("nsh-plugins-{}", Uuid::new_v4()));
+        let id = "example-provider";
+        let version = "1.0.0";
+        let source = root.join("source");
+        plugin::tests::write_plugin_fixture(&source, id, version);
+        fs::write(
+            source.join(PACKAGE_DECLARATION_FILE),
+            br#"{"formatVersion":1,"kind":"provider-plugin","entry":"manifest.json"}"#,
+        )
+        .unwrap();
+        let file = root.join("example.sayit");
+        let mut zip = zip::ZipWriter::new(fs::File::create(&file).unwrap());
+        for name in [
+            PACKAGE_DECLARATION_FILE,
+            "manifest.json",
+            "connector/index.js",
+        ] {
+            zip.start_file(name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(&fs::read(source.join(name)).unwrap())
+                .unwrap();
+        }
+        drop(zip.finish().unwrap());
+        let PackageResult::Preview(p) = execute(&root, Packages::Inspect(file.clone())).unwrap()
+        else {
+            panic!()
+        };
+        assert!(!root.join("plugins").join(id).exists());
+        let install = || Packages::Install {
+            file: file.clone(),
+            digest: p.digest.clone(),
+            trust: p.plugin.trust.clone(),
+        };
+        let bytes = fs::read(&file).unwrap();
+        fs::write(&file, b"changed").unwrap();
+        assert!(execute(&root, install()).is_err());
+        fs::write(&file, bytes).unwrap();
+        let PackageResult::Installed(list, errors) = execute(&root, install()).unwrap() else {
+            panic!()
+        };
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(list[0].id, id);
+        let PackageResult::Installed(list, _) = execute(
+            &root,
+            Packages::Enable {
+                id: id.into(),
+                version: version.into(),
+                enabled: false,
+            },
+        )
+        .unwrap() else {
+            panic!()
+        };
+        assert!(!list[0].enabled);
+        assert!(execute(
+            &root,
+            Packages::Remove {
+                id: id.into(),
+                version: "0".into()
+            }
+        )
+        .is_err());
+        let PackageResult::Installed(list, _) = execute(
+            &root,
+            Packages::Remove {
+                id: id.into(),
+                version: version.into(),
+            },
+        )
+        .unwrap() else {
+            panic!()
+        };
+        assert!(list.is_empty());
+        assert!(source.join("manifest.json").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+}

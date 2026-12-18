@@ -325,6 +325,9 @@ fn workspace_body(s: Studio, page: Page, mode: Layout, split: Signal<f32>) -> Vi
                                         }
                                     }))
                                 })
+                                .when(page == Models && selected == crate::plugins::TAB, |v| {
+                                    v.child(crate::plugins::actions(s))
+                                })
                                 .when(page == Models && selected == 1, |v| {
                                     v.child(panels::model_actions(s))
                                 })
@@ -989,7 +992,7 @@ fn nodes(s: Studio, page: Page, target: search::Target) -> View {
                                             || page == Developer && id == 3,
                                         |v| v.child(view().h(px(1.)).my(px(8.)).bg(rgb(t.line))),
                                     )
-                                    .when(page == Models && id == 3, |v| {
+                                    .when(page == Models && id == crate::plugins::TAB, |v| {
                                         v.child(view().h(px(1.)).my(px(8.)).bg(rgb(t.line)))
                                     })
                                     .when(page == Models && id == 1, |v| {
@@ -1691,6 +1694,7 @@ pub fn dialog(s: Studio) -> AnyElement {
         let lang = signal(usize::from(
             guide && s.preview && std::env::args().nth(11).as_deref() == Some("interpreten"),
         ));
+        let remove_plugin = (page, tab) == (Models, 3) && crate::plugins::removing(s);
         let position = (page, tab) == (Captions, 6);
         let script = (page, tab) == (Captions, 7);
         let title = match (page, tab) {
@@ -1703,6 +1707,8 @@ pub fn dialog(s: Studio) -> AnyElement {
             (Lexicon, 3) => "快捷短语",
             (Models, 1) => "模型目录",
             (Models, 2) => "添加供应商",
+            (Models, 3) if remove_plugin => "确认卸载插件",
+            (Models, 3) => "安装 .sayit 包",
             (Models, i) if i >= crate::provider::FIRST + engine::cloud::PROVIDERS.len() => {
                 "添加识别模型"
             }
@@ -1749,7 +1755,7 @@ pub fn dialog(s: Studio) -> AnyElement {
             .child(
                 view()
                     .w_full()
-                    .max_w(px(if guide{660.}else if position{448.}else if script {
+                    .max_w(px(if remove_plugin{430.}else if guide{660.}else if position{448.}else if script {
                         600.
                     } else if about {
                         340.
@@ -1780,7 +1786,7 @@ pub fn dialog(s: Studio) -> AnyElement {
                                 _ => 446.,
                             }
                         } else if page == Models {
-                            if tab == 1 { 246. } else if tab>=crate::provider::FIRST {600.} else { 458. }
+                            if remove_plugin { 210. } else if tab==3 { 400. } else if tab == 1 { 246. } else if tab>=crate::provider::FIRST {600.} else { 458. }
                         } else {
                             720.
                         }))
@@ -1815,7 +1821,7 @@ pub fn dialog(s: Studio) -> AnyElement {
                                         },
                                     ))
                                 })
-                                .when(!position,|v|v.child(tool("关闭", CLOSE, close).w(px(26.)).h(px(26.)))),
+                                .when(!position && !remove_plugin,|v|v.child(tool("关闭", CLOSE, close).w(px(26.)).h(px(26.)))),
                         )
                         .when(script, |v| v.child(crate::script::form(s, true)))
                         .when(!script, |v| {
@@ -1843,6 +1849,8 @@ pub fn dialog(s: Studio) -> AnyElement {
                                         crate::template_panel::manage(s, tab, true)
                                     } else if page == Lexicon && tab == 3 {
                                         panels::snippets(s)
+                                    } else if page == Models && tab == 3 {
+                                        crate::plugins::dialog(s)
                                     } else if page == Models && tab == 2 {
                                         crate::provider::directory(s).child(services::list(s))
                                     } else if page == Models && tab == 1 {

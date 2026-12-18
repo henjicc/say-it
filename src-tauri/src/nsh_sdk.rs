@@ -146,7 +146,18 @@ fn dispatch() -> Result<(), String> {
         .take(MAX_HEADER)
         .read_until(b'\n', &mut header)
         .map_err(|_| "读取任务失败")?;
-    let request: Request = serde_json::from_slice(&header).map_err(|_| "无效的识别任务")?;
+    #[derive(serde::Deserialize)]
+    #[serde(untagged)]
+    enum Command {
+        Speech(Request),
+        Packages(crate::nsh_wire::Packages),
+    }
+    let request = match serde_json::from_slice(&header).map_err(|_| "无效的工作任务")? {
+        Command::Speech(task) => task,
+        Command::Packages(op) => {
+            return send(Reply::Packages(providers::plugin_package::native::run(op)?))
+        }
+    };
     drop(header);
     if let Some(pair) = request.translation {
         if request.audio.is_some() {

@@ -9,7 +9,7 @@ use std::{
 use zeroize::Zeroizing;
 
 #[path = "../../../src-tauri/src/nsh_wire.rs"]
-mod wire;
+pub(crate) mod wire;
 pub use wire::Bailian;
 use wire::{Reply, Request};
 #[path = "../../../src-tauri/src/providers/registry.rs"]
@@ -92,6 +92,20 @@ fn executable() -> Result<PathBuf, String> {
         .ok_or("缺少云端服务组件，请重新构建原生版".into())
 }
 
+pub(crate) fn command() -> Result<Command, String> {
+    let mut cmd = Command::new(executable()?);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    cmd.arg(wire::ARG)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    Ok(cmd)
+}
+
 pub(super) struct Process {
     task: &'static str,
     child: Child,
@@ -117,17 +131,7 @@ impl Process {
         if header.len() as u64 >= wire::MAX_HEADER {
             return Err("热词与上下文过长".into());
         }
-        let mut cmd = Command::new(executable()?);
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x08000000);
-        }
-        let child = cmd
-            .arg(wire::ARG)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+        let child = command()?
             .spawn()
             .map_err(|e| format!("启动服务进程失败：{e}"))?;
         let (input, rx) = mpsc::sync_channel::<Vec<u8>>(64);

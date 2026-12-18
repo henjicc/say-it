@@ -54,6 +54,8 @@ mod panels;
 #[cfg(any(windows, target_os = "macos"))]
 mod picker;
 #[cfg(any(windows, target_os = "macos"))]
+mod plugins;
+#[cfg(any(windows, target_os = "macos"))]
 mod provider;
 #[cfg(any(windows, target_os = "macos"))]
 mod search;

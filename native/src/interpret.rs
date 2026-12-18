@@ -2,7 +2,7 @@ use super::*;
 
 const BOOK: &str = "M12 7c-2-3-6-3-10-2v15c4-1 8-1 10 2 2-3 6-3 10-2V5c-4-1-8-1-10 2v15";
 const AUDIO_OUT: &str = "M11 5 6 9H3v6h3l5 4zM15 8a6 6 0 0 1 0 8M18 5a10 10 0 0 1 0 14";
-const UNAVAILABLE: &str = "测试版暂未接入插件管理，无法启动同传。";
+const UNAVAILABLE: &str = "测试版暂未接入同声传译音频输出。";
 const GUIDE: (Page, usize) = (Page::Assistant, 3);
 
 fn guide_button(s: Studio, outlined: bool) -> View {
@@ -45,10 +45,10 @@ pub fn controls(s: Studio, pro: bool) -> View {
         .child(
             surface()
                 .p(px(16.))
-                .child(line("尚未安装同声传译插件", 13.5, t.fg).font_weight(FontWeight::MEDIUM))
+                .child(dynamic(move||line(s.plugins.interpret_status(),13.5,t.fg).font_weight(FontWeight::MEDIUM)))
                 .child(
                     line(
-                        "同声传译需要「阿里云百炼同声传译」.sayit 插件。测试版暂未接入插件管理。",
+                        "同声传译需要「阿里云百炼同声传译」.sayit 插件。测试版暂未接入同声传译音频输出。",
                         12.5,
                         t.muted,
                     )
@@ -61,6 +61,11 @@ pub fn controls(s: Studio, pro: bool) -> View {
                         .flex_wrap()
                         .mt(px(14.))
                         .gap(px(8.))
+                        .child(button("前往插件管理",true,move||{
+                            if s.try_go(Page::Models){
+                                s.tab.set(if s.layout.get_untracked()==Layout::Pro{crate::plugins::TAB}else{3})
+                            }
+                        }).h(px(28.)))
                         .child(guide_button(s, true)),
                 ),
         )

@@ -309,6 +309,9 @@ fn Preview() -> impl IntoElement {
             s.tools.preview_collection();
         }
         Some("filter") => s.modal.set(Some((Page::Captions, 4))),
+        Some(mode @ ("plugins" | "plugininstall" | "pluginremove")) => {
+            crate::plugins::sample(s, mode)
+        }
         Some("bilingual") => s.prefs.update(|p| p.style.translate = true),
         Some("benchmark" | "scene") if page == Page::Developer => benchmark::sample(s, tab == 7),
         Some("records" | "runs") if page == Page::Developer => developer::sample(s),

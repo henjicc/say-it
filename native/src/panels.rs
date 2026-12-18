@@ -31,7 +31,7 @@ pub fn tabs(page: Page) -> &'static [&'static str] {
             "智能润色",
             "会议纪要",
         ],
-        Page::Models => &["用途", "本地模型", "供应商"],
+        Page::Models => &["用途", "本地模型", "供应商", "插件"],
         Page::Lexicon => &["热词与上下文", "本地规则"],
         Page::History => &["本次运行"],
         Page::Developer => &[
@@ -102,6 +102,7 @@ pub fn sections(page: Page) -> Vec<(usize, &'static str, &'static str)> {
             );
             sources.extend([
             (2, "大模型服务", icon_path(Assistant)),
+            (crate::plugins::TAB, "插件", crate::plugins::ICON),
             (
                 3,
                 "模型对比",
@@ -1319,6 +1320,7 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
             .when(!pro, |v| v.child(model_actions(s)))
             .child(crate::model_list::list(s, pro)),
         (Page::Models, 3) if pro => crate::comparison::panel(s),
+        (Page::Models, 3 | crate::plugins::TAB) => crate::plugins::panel(s, pro),
         (Page::Models, id) if pro && crate::provider::provider(id).is_some() => {
             crate::provider::panel(s, id, false)
         }

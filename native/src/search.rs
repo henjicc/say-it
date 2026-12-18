@@ -63,6 +63,14 @@ const ITEMS: &[Hit] = &[
         "录音 音频文件 识别效果 compare comparison",
     ),
     hit(
+        Models,
+        crate::plugins::TAB,
+        "插件",
+        "安装 .sayit 包",
+        "插件",
+        "插件 安装 卸载 官方 重新扫描 plugin sayit",
+    ),
+    hit(
         Dictation,
         0,
         "麦克风",
