@@ -351,6 +351,13 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
             format!("Version {v} · Beta"),
         ));
     }
+    if let Some(v) = s.strip_prefix("版本 ")
+        && !v.is_empty()
+        && v.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+' | b'_'))
+    {
+        return Some(pick(locale, format!("版本 {v}"), format!("Version {v}")));
+    }
     if let Some(v) = s.strip_prefix("说吧! v") {
         return Some(pick(
             locale,
@@ -1350,10 +1357,15 @@ mod tests {
             t_for(Locale::En, "成功 1 次 · 输出 9 字 · 口述 0 分钟 · 估算节省 0 分钟"),
             "1 sessions · 9 chars · Spoken 0 min · Est. saved 0 min"
         );
+        assert_eq!(
+            t_for(Locale::En, "版本 0.1.0-nsh-beta"),
+            "Version 0.1.0-nsh-beta"
+        );
         // 未知用户内容原样保留
         assert_eq!(
             t_for(Locale::En, "明天下午三点在会议室讨论"),
             "明天下午三点在会议室讨论"
         );
+        assert_eq!(t_for(Locale::En, "版本 很有意思"), "版本 很有意思");
     }
 }

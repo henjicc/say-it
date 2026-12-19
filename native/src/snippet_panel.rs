@@ -50,7 +50,7 @@ pub fn panel(s: Studio, embedded: bool) -> View {
     let editor_mode = signal(initial_editor);
     let test_input = signal(initial_test);
     let clip_text = signal(String::new());
-    let clip_seq = stored(0u64);
+    let clip_seq = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
 
     // 仅当试一试命中的模板实际引用 {{clipboard}} 且非截图预览时读取剪贴板。
     effect(move || {
@@ -66,12 +66,12 @@ pub fn panel(s: Studio, embedded: bool) -> View {
         if !needs_clip {
             return;
         }
-        let seq = clip_seq.get().wrapping_add(1);
-        clip_seq.replace(seq);
+        let seq = clip_seq.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+        let clip_seq_async = clip_seq.clone();
         spawn(async move {
             let text = nsh_core::element::clipboard_text().await;
-            if clip_text.try_get().is_some() && clip_seq.get() == seq {
-                clip_text.set(text);
+            if clip_seq_async.load(std::sync::atomic::Ordering::Acquire) == seq {
+                clip_text.try_set(text);
             }
         });
     });

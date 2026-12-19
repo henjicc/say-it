@@ -1217,7 +1217,7 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
         });
         spawn(async move {
             if let Some(m) = anchor.measure().await {
-                if !opened.get_untracked() {
+                if opened.try_get() != Some(true) {
                     return;
                 }
                 let (up, limit) = position(
@@ -1234,7 +1234,7 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                         .min(m.page.x.0 + m.frame.size.width.0 - 8.)
                         .max(m.frame.size.width.0)
                 };
-                place.set(Some(Position { width, limit, up }));
+                place.try_set(Some(Position { width, limit, up }));
             }
         });
     };
@@ -1245,8 +1245,8 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
             let ms = duration(leave_ms);
             spawn(async move {
                 timer(std::time::Duration::from_millis(ms as u64)).await;
-                if !opened.get_untracked() {
-                    place.set(None)
+                if opened.try_get() == Some(false) {
+                    place.try_set(None);
                 }
             });
         }

@@ -398,6 +398,14 @@ const ITEMS: &[Hit] = &[
     hit(
         Settings,
         2,
+        "诊断摘要",
+        "诊断日志",
+        "诊断摘要",
+        "诊断 摘要 复制 issue 脱敏 diagnostic summary copy",
+    ),
+    hit(
+        Settings,
+        2,
         "导出诊断包",
         "诊断日志",
         "导出诊断包",
@@ -441,7 +449,7 @@ const ITEMS: &[Hit] = &[
         "数据目录",
         "存储位置",
         "存储位置",
-        "数据目录 迁移 路径 SayItData 更改位置 恢复默认 data root migration",
+        "数据目录 迁移 路径 SayItData SayItBetaData 更改位置 恢复默认 data root migration",
     ),
     hit(
         Settings,
@@ -594,9 +602,10 @@ pub fn mark(v: View, label: &str) -> View {
             timer(std::time::Duration::from_millis(32)).await;
             if let (Some(row), Some(panel)) =
                 (anchor.measure().await, target.scroll.measure().await)
-                && active.get_untracked()
+                && active.try_get() == Some(true)
+                && let Some(off) = target.offset.try_get()
             {
-                let y = target.offset.get_untracked() + row.page.y.0
+                let y = off + row.page.y.0
                     - panel.page.y.0
                     - (panel.frame.size.height.0 - row.frame.size.height.0) / 2.;
                 target
@@ -605,8 +614,8 @@ pub fn mark(v: View, label: &str) -> View {
                 anchor.focus();
             }
             timer(std::time::Duration::from_millis(1400)).await;
-            if active.get_untracked() {
-                target.hit.set(None)
+            if active.try_get() == Some(true) {
+                target.hit.try_set(None);
             }
         });
     });

@@ -833,7 +833,12 @@ pub fn trigger_guide(s: Studio) -> View {
         spawn(async move {
             loop {
                 timer(std::time::Duration::from_millis(1550)).await;
-                phase.update(|p| *p = (*p + 1) % 4);
+                let Some(cur) = phase.try_get() else {
+                    break;
+                };
+                if !phase.try_set((cur + 1) % 4) {
+                    break;
+                }
             }
         });
     });
@@ -1430,8 +1435,10 @@ fn caption_pages(mut line: &str, fits: impl Fn(&str) -> bool) -> Vec<String> {
 fn translation_page(phrase: Signal<String>, font: String, width: f32) -> Signal<String> {
     let page = signal(String::new());
     let previous = stored(String::new());
+    let seq = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     effect(move || {
         let line = phrase.get();
+        let my_seq = seq.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
         let old = previous.replace(line.clone());
         let pages = caption_pages(&line, |v| measure_text(&font, v).0.ceil() + 2. <= width);
         if !old.is_empty() && line.starts_with(&old) {
@@ -1439,10 +1446,15 @@ fn translation_page(phrase: Signal<String>, font: String, width: f32) -> Signal<
         } else {
             page.set(pages.first().cloned().unwrap_or_default());
             if pages.len() > 1 {
+                let seq_async = seq.clone();
                 spawn(async move {
                     for text in pages.into_iter().skip(1) {
                         timer(std::time::Duration::from_millis(1450)).await;
-                        page.set(text)
+                        if seq_async.load(std::sync::atomic::Ordering::Acquire) != my_seq
+                            || !page.try_set(text)
+                        {
+                            break;
+                        }
                     }
                 });
             }

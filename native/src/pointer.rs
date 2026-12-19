@@ -368,7 +368,7 @@ pub fn page(s: Studio) -> View {
             if token.load(Ordering::Acquire) {
                 return;
             }
-            status.set("正在记录，晃动或停住鼠标指着要测的地方".into());
+            status.try_set("正在记录，晃动或停住鼠标指着要测的地方".into());
             let worker = token.clone();
             let result = nsh_core::element::blocking(move || {
                 pointer_probe::run(Duration::from_secs(seconds), &worker)
@@ -379,13 +379,15 @@ pub fn page(s: Studio) -> View {
             if token.load(Ordering::Acquire) {
                 return;
             }
-            active.set(false);
+            active.try_set(false);
             match result {
                 Ok(data) => {
                     report.replace(Some(data));
-                    status.set(String::new());
+                    status.try_set(String::new());
                 }
-                Err(e) => status.set(format!("失败：{e}")),
+                Err(e) => {
+                    status.try_set(format!("失败：{e}"));
+                }
             }
         });
     };
