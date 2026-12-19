@@ -9,12 +9,16 @@ use std::{
     fs,
     io::Write,
     path::{Path, PathBuf},
-    sync::{LazyLock, OnceLock},
+    sync::LazyLock,
     time::{Duration, Instant},
 };
 use tokio::sync::{mpsc, watch};
 
-static ROOT: OnceLock<PathBuf> = OnceLock::new();
+fn model_packs_root() -> Option<PathBuf> {
+    crate::settings_ext::cached_effective_data_dir()
+        .or_else(crate::settings_ext::effective_data_dir)
+        .map(|d| d.join("model-packs"))
+}
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Pack {
@@ -163,9 +167,8 @@ impl Pack {
         })
     }
     pub fn dir(self, p: &Preferences) -> PathBuf {
-        if let Some(dir) = ROOT
-            .get()
-            .map(|d| self.installed(d))
+        if let Some(dir) = crate::settings_ext::cached_effective_data_dir()
+            .map(|d| self.installed(&d.join("model-packs")))
             .filter(|d| self.complete(d))
         {
             return dir;
@@ -223,10 +226,7 @@ impl Manager {
             control: stored(control),
         };
         if persist {
-            let root = crate::settings_ext::effective_data_dir().map(|d| d.join("model-packs"));
-            if let Some(dir) = root {
-                ROOT.get_or_init(|| dir);
-            }
+            let _ = crate::settings_ext::effective_data_dir();
             // 任务属于托盘应用，切页或关掉主窗口后继续接收进度。
             spawn(async move {
                 while let Some(pack) = rx.recv().await {
@@ -312,12 +312,13 @@ fn install(
     control: watch::Receiver<Command>,
     report: mpsc::UnboundedSender<u64>,
 ) -> Result<bool, String> {
-    let root = ROOT.get().ok_or("无法定位测试版数据目录")?;
-    let dest = pack.installed(root);
+    let _write_guard = crate::settings_ext::try_enter_data_write()?;
+    let root = model_packs_root().ok_or("无法定位测试版数据目录")?;
+    let dest = pack.installed(&root);
     if pack.complete(&dest) {
         return Ok(true);
     }
-    fs::create_dir_all(root).map_err(|e| e.to_string())?;
+    fs::create_dir_all(&root).map_err(|e| e.to_string())?;
     let stage = root.join(format!(".part-{}", uuid::Uuid::new_v4()));
     fs::create_dir(&stage).map_err(|e| e.to_string())?;
     let result = tokio::runtime::Builder::new_current_thread()

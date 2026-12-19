@@ -569,7 +569,11 @@ impl Guide {
                                         ),
                                 )
                                 .child(dynamic(move || {
-                                    if self.data_root.with(|st| st.restart_required) {
+                                    if let Some(notice) =
+                                        self.data_root.with(|st| st.fallback_notice.clone())
+                                    {
+                                        line(notice, 12., 0xd97706)
+                                    } else if self.data_root.with(|st| st.restart_required) {
                                         line(
                                             "目录已迁移，重启测试版后生效",
                                             12.,
@@ -2315,6 +2319,7 @@ pub fn show(s: Studio) -> AnyElement {
             default_root: PathBuf::from(r"C:\Users\example\AppData\Local\com.henjicc.sayit.nshbeta"),
             is_custom: false,
             restart_required: false,
+            fallback_notice: None,
         }
     } else if let (Some(def), Some(active)) = (
         nsh_core::element::data_dir(),
@@ -2367,6 +2372,18 @@ pub fn show(s: Studio) -> AnyElement {
     }
 
     let data_dir_busy = signal(false);
+    let data_root_sig = signal(initial_root);
+    if !s.preview {
+        effect(move || {
+            let _ = s.data_root_rev.get();
+            if let (Some(def), Some(active)) = (
+                nsh_core::element::data_dir(),
+                settings_ext::effective_data_dir(),
+            ) {
+                data_root_sig.set(settings_ext::load_data_root_status(&def, &active));
+            }
+        });
+    }
     let g = Guide {
         s,
         nested,
@@ -2382,7 +2399,7 @@ pub fn show(s: Studio) -> AnyElement {
         hybrid_online_asr: signal(true),
         hybrid_idx: signal(0),
         hybrid_key: signal(String::new()),
-        data_root: signal(initial_root),
+        data_root: data_root_sig,
         data_dir_open,
         data_dir_busy,
         assistant_source,
@@ -2477,7 +2494,7 @@ pub fn show(s: Studio) -> AnyElement {
                 return view().into_element();
             }
             let close_dir = move || {
-                if !g.data_dir_busy.get_untracked() {
+                if g.data_dir_busy.try_get() == Some(false) {
                     g.data_dir_open.try_set(false);
                 }
             };

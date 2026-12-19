@@ -410,6 +410,7 @@ pub struct Studio {
     #[cfg(windows)]
     pub ime: crate::ime_panel::ImeRuntime,
     pub resetting: Signal<bool>,
+    pub migrating_data_root: Signal<bool>,
     pub active_profile_id: Stored<Option<String>>,
     pub editing_profile: Signal<Option<String>>,
     pub pending_delete_profile: Signal<Option<(String, String)>>,
@@ -435,6 +436,7 @@ pub struct Studio {
     pub lexicon: crate::lexicon_panel::LexiconState,
     pub mcp_ui_rev: Signal<u64>,
     pub mcp_sync_rev: Signal<u64>,
+    pub data_root_rev: Signal<u64>,
     mcp_epoch: Stored<Arc<std::sync::atomic::AtomicU64>>,
     mcp_paused: Stored<Arc<std::sync::atomic::AtomicBool>>,
     mcp_proposal_epoch: Stored<Arc<std::sync::atomic::AtomicU64>>,
@@ -762,6 +764,7 @@ impl Studio {
             #[cfg(windows)]
             ime: crate::ime_panel::ImeRuntime::new(!persist),
             resetting: signal(false),
+            migrating_data_root: signal(false),
             active_profile_id: stored(None),
             editing_profile: signal(None),
             pending_delete_profile: signal(None),
@@ -794,6 +797,7 @@ impl Studio {
             lexicon: crate::lexicon_panel::LexiconState::new(!persist),
             mcp_ui_rev: signal(0),
             mcp_sync_rev: signal(0),
+            data_root_rev: signal(0),
             mcp_epoch: stored(Arc::new(std::sync::atomic::AtomicU64::new(0))),
             mcp_paused: stored(Arc::new(std::sync::atomic::AtomicBool::new(false))),
             mcp_proposal_epoch: stored(Arc::new(std::sync::atomic::AtomicU64::new(0))),
@@ -904,6 +908,7 @@ impl Studio {
         });
         let models = computed(move || s.prefs.with(|p| p.models.clone()));
         effect(move || {
+            let _ = s.data_root_rev.get();
             let p = Preferences {
                 models: models.get(),
                 ..Default::default()
@@ -1304,6 +1309,14 @@ impl Studio {
         if page == Page::Captions && !self.finish_caption() {
             return;
         }
+        if self.resetting.get_untracked()
+            || self.migrating_data_root.get_untracked()
+            || crate::settings_ext::is_data_root_op_active()
+        {
+            self.message
+                .set("正在迁移或重置数据目录，请等待完成后再试".into());
+            return;
+        }
         if self.busy.get_untracked().is_some() {
             self.message.set("请先结束当前任务".into());
             return;
@@ -1606,6 +1619,8 @@ impl Studio {
             && !self.plugins.busy.get_untracked()
             && !self.plugins.refreshing()
             && !self.update_check.with_untracked(|u| u.downloading)
+            && !self.resetting.get_untracked()
+            && !self.migrating_data_root.get_untracked()
             && self.busy.get_untracked().is_none()
             && self.downloads.progress.get_untracked().is_none()
         {
@@ -2256,6 +2271,14 @@ impl Studio {
     }
 
     pub fn transform_text(self, task: Task, text: String) {
+        if self.resetting.get_untracked()
+            || self.migrating_data_root.get_untracked()
+            || crate::settings_ext::is_data_root_op_active()
+        {
+            self.message
+                .set("正在迁移或重置数据目录，请等待完成后再试".into());
+            return;
+        }
         if self.busy.get_untracked().is_some() {
             self.message.set("请先结束当前任务".into());
             return;
@@ -2503,6 +2526,14 @@ impl Studio {
         if !self.finish_caption() {
             return;
         }
+        if self.resetting.get_untracked()
+            || self.migrating_data_root.get_untracked()
+            || crate::settings_ext::is_data_root_op_active()
+        {
+            self.message
+                .set("正在迁移或重置数据目录，请等待完成后再试".into());
+            return;
+        }
         if self.busy.get_untracked().is_some() {
             self.message.set("请先结束当前任务".into());
             return;
@@ -2548,6 +2579,14 @@ impl Studio {
 
     pub fn select_media(self, page: Page, path: std::path::PathBuf) {
         if page == Page::Models {
+            if self.resetting.get_untracked()
+                || self.migrating_data_root.get_untracked()
+                || crate::settings_ext::is_data_root_op_active()
+            {
+                self.message
+                    .set("正在迁移或重置数据目录，请等待完成后再试".into());
+                return;
+            }
             if self.busy.get_untracked().is_some() {
                 return;
             }

@@ -9,8 +9,8 @@ use nsh_core::platform::Lifecycle;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{
-    OnceLock,
-    atomic::{AtomicBool, Ordering},
+    OnceLock, RwLock,
+    atomic::{AtomicUsize, Ordering},
 };
 use std::time::{Duration, Instant};
 
@@ -22,7 +22,16 @@ pub const RESET_DATA_DIALOG: (Page, usize) = (Page::Settings, 13);
 const RELEASES_PAGE: &str = "https://github.com/henjicc/say-it/releases";
 const CUSTOM_ROOT_SUBDIR: &str = "SayItBetaData";
 const FORBIDDEN_PROD_NAMES: &[&str] = &["SayItData", "com.henjicc.sayit"];
+const PRODUCTION_ARTIFACT_FILES: &[&str] = &[
+    "say-it-state.json",
+    "history.sqlite3",
+    "history.sqlite3-wal",
+    "history.sqlite3-shm",
+];
 const POINTER_FILE: &str = "data-root.json";
+const MIGRATED_BACKUPS_DIR: &str = "migrated-backups";
+const DISK_SPACE_SAFETY_MARGIN: u64 = 16 * 1024 * 1024;
+const COPY_CHUNK_BYTES: usize = 256 * 1024;
 const LOGS_DIR: &str = "logs";
 const RUNTIME_LOG_FILE: &str = "runtime.log";
 const CONTENT_LOG_FILE: &str = "say-it-content.log";
@@ -40,10 +49,20 @@ const MIGRATABLE_FILES: &[&str] = &[
 ];
 const MIGRATABLE_DIRS: &[&str] = &["model-packs", "cues", "logs", "meetings", "dev-traces", "ime"];
 /// 仅在执行测试版完整重置时额外清理的默认私有目录子项（`sayit-sdk` 固定读取默认私有目录下的插件）。
-const RESETTABLE_DEFAULT_DIRS: &[&str] = &["connectors"];
+const RESETTABLE_DEFAULT_DIRS: &[&str] = &["connectors", MIGRATED_BACKUPS_DIR];
 
-static ACTIVE_ROOT: OnceLock<PathBuf> = OnceLock::new();
-static MIGRATING: AtomicBool = AtomicBool::new(false);
+static DATA_ROOT_SLOT: OnceLock<RwLock<Option<PathBuf>>> = OnceLock::new();
+/// 单原子门控状态机：最高位表示迁移/重置独占锁，其余低位表示活跃业务写者计数（单变量 CAS 避免 ARM64 跨原子重排）。
+const GATE_LOCK_BIT: usize = 1usize << (usize::BITS - 1);
+static DATA_ROOT_GATE: AtomicUsize = AtomicUsize::new(0);
+
+fn root_slot() -> &'static RwLock<Option<PathBuf>> {
+    DATA_ROOT_SLOT.get_or_init(|| RwLock::new(None))
+}
+
+pub(crate) fn is_data_root_op_active() -> bool {
+    (DATA_ROOT_GATE.load(Ordering::Acquire) & GATE_LOCK_BIT) != 0
+}
 
 pub const UI_LOCALES: [(&str, &str); 4] = [
     ("system", "跟随系统"),
@@ -197,6 +216,13 @@ pub struct DataRootStatus {
     pub default_root: PathBuf,
     pub is_custom: bool,
     pub restart_required: bool,
+    pub fallback_notice: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MigrationOutcome {
+    pub status: DataRootStatus,
+    pub backup_dir: Option<PathBuf>,
 }
 
 #[derive(serde::Deserialize, serde::Serialize)]
@@ -204,19 +230,194 @@ struct PointerFile {
     root: String,
 }
 
+/// 业务写路径在操作测试版数据目录（录音、下载、提示音、日志、MCP、开发者采样）期间持有的轻量守卫；
+/// 与 `MigrateLock` 配合确保迁移/重置期间绝无并发文件写入，且零阻塞主线程。
+pub(crate) struct DataWriteGuard {
+    _private: (),
+}
+
+impl Drop for DataWriteGuard {
+    fn drop(&mut self) {
+        DATA_ROOT_GATE.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+pub(crate) fn try_enter_data_write() -> Result<DataWriteGuard, String> {
+    let mut cur = DATA_ROOT_GATE.load(Ordering::Acquire);
+    loop {
+        if (cur & GATE_LOCK_BIT) != 0 {
+            return Err("数据目录正在迁移或重置中，请稍后重试".into());
+        }
+        let next = cur
+            .checked_add(1)
+            .filter(|v| (*v & GATE_LOCK_BIT) == 0)
+            .ok_or_else(|| "数据目录并发写入过多，请稍后重试".to_string())?;
+        match DATA_ROOT_GATE.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return Ok(DataWriteGuard { _private: () }),
+            Err(observed) => cur = observed,
+        }
+    }
+}
+
 struct MigrateLock;
 impl MigrateLock {
     fn acquire() -> Result<Self, String> {
-        MIGRATING
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .map(|_| Self)
-            .map_err(|_| "已有数据目录迁移正在进行，请等待完成".to_owned())
+        Self::acquire_with_timeout(Duration::from_millis(1500))
+    }
+
+    fn acquire_with_timeout(wait: Duration) -> Result<Self, String> {
+        let mut cur = DATA_ROOT_GATE.load(Ordering::Acquire);
+        loop {
+            if (cur & GATE_LOCK_BIT) != 0 {
+                return Err("已有数据目录迁移或重置正在进行，请等待完成".to_owned());
+            }
+            match DATA_ROOT_GATE.compare_exchange_weak(
+                cur,
+                cur | GATE_LOCK_BIT,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(observed) => cur = observed,
+            }
+        }
+        let guard = Self;
+        // 等待短时后台写盘（如诊断日志、MCP 快照）自然结束；若长时间仍被占用则拒绝迁移并由 Drop 释放锁位。
+        let deadline = Instant::now() + wait;
+        while (DATA_ROOT_GATE.load(Ordering::Acquire) & !GATE_LOCK_BIT) > 0 {
+            if Instant::now() >= deadline {
+                return Err("当前仍有后台文件写入正在访问数据目录，请稍后重试".into());
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        Ok(guard)
     }
 }
 impl Drop for MigrateLock {
     fn drop(&mut self) {
-        MIGRATING.store(false, Ordering::Release);
+        DATA_ROOT_GATE.fetch_and(!GATE_LOCK_BIT, Ordering::Release);
     }
+}
+
+fn has_production_artifacts(dir: &Path) -> bool {
+    PRODUCTION_ARTIFACT_FILES
+        .iter()
+        .any(|name| std::fs::symlink_metadata(dir.join(name)).is_ok())
+}
+
+#[cfg(target_os = "macos")]
+fn is_macos_system_root_symlink(ancestor: &Path) -> bool {
+    let expected_suffix = match ancestor.to_str() {
+        Some("/var") => "private/var",
+        Some("/tmp") => "private/tmp",
+        Some("/etc") => "private/etc",
+        _ => return false,
+    };
+    std::fs::read_link(ancestor).ok().is_some_and(|target| {
+        let s = target.to_string_lossy();
+        let trimmed = s.trim_start_matches('/');
+        trimmed == expected_suffix
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
+fn is_macos_system_root_symlink(_ancestor: &Path) -> bool {
+    false
+}
+
+pub(crate) fn verify_no_link_in_ancestors(path: &Path) -> Result<(), String> {
+    for ancestor in path.ancestors() {
+        let Ok(meta) = std::fs::symlink_metadata(ancestor) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            if is_macos_system_root_symlink(ancestor) {
+                continue;
+            }
+            return Err("路径或其上级目录包含符号链接或目录联接点，已拒绝操作".into());
+        }
+        if let Ok(canon) = std::fs::canonicalize(ancestor).map(strip_verbatim)
+            && touches_production_dir(&canon)
+        {
+            return Err("路径解析后指向正式版数据目录，已拒绝操作".into());
+        }
+    }
+    Ok(())
+}
+
+/// 校验目录在磁盘层真实可写（且既有 `storage.json` 非只读），避免重置磁盘文件后因存储层不可写造成半重置分裂。
+fn probe_dir_writable(dir: &Path) -> Result<(), String> {
+    let storage_file = dir.join("storage.json");
+    if let Ok(meta) = std::fs::symlink_metadata(&storage_file) {
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err("本地存储文件（storage.json）异常，已拒绝重置".into());
+        }
+        if meta.permissions().readonly() {
+            return Err("本地偏好与历史存储文件为只读状态，无法完成重置".into());
+        }
+    }
+    let probe = dir.join(format!(
+        ".write-probe-{}.{}.tmp",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    ));
+    let res = (|| -> Result<(), String> {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&probe)
+            .map_err(|e| format!("测试版数据目录不可写：{e}"))?;
+        f.write_all(b"ok")
+            .and_then(|_| f.sync_all())
+            .map_err(|e| format!("测试版数据目录写入校验失败：{e}"))?;
+        Ok(())
+    })();
+    let _ = std::fs::remove_file(&probe);
+    res
+}
+
+/// 严格校验数据根归属于原生测试版，绝不仅依赖目录名黑名单：
+/// 1. 拒绝相对路径、任何祖先或自身的符号链接/目录联接点、正式版目录名及正式版持久化特征文件；
+/// 2. 自定义数据根必须携带有效的 `.sayit-nsh-beta-root.json` 归属标记；默认根在允许初始化时可补写该标记。
+pub(crate) fn verify_beta_owned_root(
+    root: &Path,
+    default_root: &Path,
+    allow_init_default: bool,
+) -> Result<PathBuf, String> {
+    if !root.is_absolute() || touches_production_dir(root) {
+        return Err("数据目录非法或指向正式版目录，已拒绝".into());
+    }
+    verify_no_link_in_ancestors(root)?;
+    let meta =
+        std::fs::symlink_metadata(root).map_err(|_| "数据目录不存在或无法访问".to_string())?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err("数据目录是符号链接、联接点或非目录，已拒绝".into());
+    }
+    let canon = std::fs::canonicalize(root)
+        .map(strip_verbatim)
+        .map_err(|_| "无法解析数据目录真实路径".to_string())?;
+    if touches_production_dir(&canon) {
+        return Err("数据目录真实路径指向正式版目录，已拒绝".into());
+    }
+    if has_production_artifacts(&canon) {
+        return Err("检测到正式版数据文件（say-it-state.json / history.sqlite3），已拒绝操作".into());
+    }
+    let canon_default = canonical_or_lexical(default_root);
+    if path_eq(&canon, &canon_default) {
+        if allow_init_default {
+            crate::mcp::ensure_beta_root_marker(&canon)?;
+        } else {
+            crate::mcp::verify_beta_root_marker(&canon)?;
+        }
+    } else {
+        crate::mcp::verify_beta_root_marker(&canon)?;
+    }
+    Ok(canon)
+}
+
+fn commit_active_root(next_active: PathBuf) {
+    let mut guard = root_slot().write().unwrap_or_else(|e| e.into_inner());
+    *guard = Some(next_active);
 }
 
 pub(crate) fn strip_verbatim(path: PathBuf) -> PathBuf {
@@ -275,11 +476,11 @@ fn path_is_inside(child: &Path, parent: &Path) -> bool {
         let c = child.to_string_lossy().to_ascii_lowercase();
         let p = parent.to_string_lossy().to_ascii_lowercase();
         let p_sep = if p.ends_with(['\\', '/']) {
-            p
+            p.clone()
         } else {
             format!("{p}\\")
         };
-        c.starts_with(&p_sep)
+        c.starts_with(&p_sep) && c != p
     }
     #[cfg(not(windows))]
     {
@@ -311,44 +512,62 @@ fn read_configured_root(default_root: &Path) -> PathBuf {
 
 /// 返回已初始化的进程有效数据目录（纯内存读取，不触碰 UI 线程上下文，可安全在后台线程与测试中调用）。
 pub(crate) fn cached_effective_data_dir() -> Option<PathBuf> {
-    ACTIVE_ROOT.get().cloned()
+    root_slot()
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
 }
 
-/// 返回本进程启动时解析并锁定的有效数据目录（支持自定义迁移目录，失败时安全回退默认测试目录）。
+fn resolve_initial_active_root(default_root: &Path) -> PathBuf {
+    let _ = verify_beta_owned_root(default_root, default_root, true);
+    let candidate = read_configured_root(default_root);
+    if !path_eq(&candidate, default_root)
+        && let Ok(canon) = verify_beta_owned_root(&candidate, default_root, false)
+    {
+        return canon;
+    }
+    canonical_or_lexical(default_root)
+}
+
+/// 返回当前实时生效的测试版数据目录（迁移或重置后无需重启即可实时切换，失败时安全回退默认测试目录）。
 pub(crate) fn effective_data_dir() -> Option<PathBuf> {
-    if let Some(root) = ACTIVE_ROOT.get() {
-        return Some(root.clone());
+    if let Some(root) = cached_effective_data_dir() {
+        return Some(root);
     }
     let default_root = nsh_core::element::data_dir()?;
-    Some(
-        ACTIVE_ROOT
-            .get_or_init(|| {
-                let candidate = read_configured_root(&default_root);
-                if !path_eq(&candidate, &default_root)
-                    && let Ok(meta) = std::fs::symlink_metadata(&candidate)
-                    && !meta.file_type().is_symlink()
-                    && meta.is_dir()
-                    && let Ok(canon) = std::fs::canonicalize(&candidate).map(strip_verbatim)
-                    && !touches_production_dir(&canon)
-                {
-                    return canon;
-                }
-                default_root
-            })
-            .clone(),
-    )
+    let mut guard = root_slot().write().unwrap_or_else(|e| e.into_inner());
+    if let Some(root) = guard.as_ref() {
+        return Some(root.clone());
+    }
+    let active_root = resolve_initial_active_root(&default_root);
+    *guard = Some(active_root.clone());
+    Some(active_root)
 }
 
 pub(crate) fn load_data_root_status(default_root: &Path, active_root: &Path) -> DataRootStatus {
     let configured = read_configured_root(default_root);
     let is_custom = !path_eq(&configured, default_root);
-    let restart_required = !path_eq(active_root, &configured);
+    let mismatch = !path_eq(active_root, &configured);
+    // 若配置指向的外置目录已拔出或未通过测试版归属校验，启动已自动回退到默认目录；
+    // 此时绝不能永久锁定 UI，允许用户重新选择目录或一键「恢复默认位置」清理失效指针。
+    let (restart_required, fallback_notice) = if mismatch
+        && is_custom
+        && verify_beta_owned_root(&configured, default_root, false).is_err()
+    {
+        (
+            false,
+            Some("原自定义数据目录当前不可用或未通过归属校验，已临时回退默认目录；可重新更改位置或点击「恢复默认位置」。".into()),
+        )
+    } else {
+        (mismatch, None)
+    };
     DataRootStatus {
         active_root: active_root.to_path_buf(),
         configured_root: configured,
         default_root: default_root.to_path_buf(),
         is_custom,
         restart_required,
+        fallback_notice,
     }
 }
 
@@ -360,17 +579,22 @@ pub(crate) fn resolve_target_root(
     if !picked.is_absolute() {
         return Err("请选择有效的绝对目录路径".into());
     }
+    verify_no_link_in_ancestors(picked)?;
     let meta = std::fs::symlink_metadata(picked).map_err(|_| "所选目录不存在或无法访问")?;
     if meta.file_type().is_symlink() || !meta.is_dir() {
-        return Err("不支持将符号链接或非目录路径作为数据目录".into());
+        return Err("不支持将符号链接、目录联接点或非目录路径作为数据目录".into());
     }
-    let canon_picked =
-        std::fs::canonicalize(picked).map(strip_verbatim).map_err(|_| "无法解析目标目录真实路径")?;
+    let canon_picked = std::fs::canonicalize(picked)
+        .map(strip_verbatim)
+        .map_err(|_| "无法解析目标目录真实路径")?;
     let canon_default = canonical_or_lexical(default_root);
     let canon_active = canonical_or_lexical(active_root);
 
     if touches_production_dir(picked) || touches_production_dir(&canon_picked) {
         return Err("禁止选择正式版数据目录，请选择独立文件夹".into());
+    }
+    if has_production_artifacts(&canon_picked) {
+        return Err("所选目录包含正式版数据文件，禁止作为测试版数据目录".into());
     }
 
     let restoring_default = path_eq(&canon_picked, &canon_default);
@@ -387,16 +611,17 @@ pub(crate) fn resolve_target_root(
     if touches_production_dir(&target) {
         return Err("禁止迁移到正式版数据目录".into());
     }
+    verify_no_link_in_ancestors(&target)?;
 
     let canon_target = if let Ok(tmeta) = std::fs::symlink_metadata(&target) {
         if tmeta.file_type().is_symlink() || !tmeta.is_dir() {
-            return Err("目标路径是符号链接或非目录文件，已拒绝迁移".into());
+            return Err("目标路径是符号链接、联接点或非目录文件，已拒绝迁移".into());
         }
         let resolved = std::fs::canonicalize(&target)
             .map(strip_verbatim)
             .map_err(|_| "无法解析目标目录真实路径")?;
-        if touches_production_dir(&resolved) {
-            return Err("目标路径指向正式版数据目录，已拒绝迁移".into());
+        if touches_production_dir(&resolved) || has_production_artifacts(&resolved) {
+            return Err("目标路径指向正式版数据目录或包含正式版文件，已拒绝迁移".into());
         }
         resolved
     } else {
@@ -410,10 +635,16 @@ pub(crate) fn resolve_target_root(
     {
         return Err("新目录不能位于当前数据目录内部或包含当前目录".into());
     }
-
-    // 除恢复到默认目录外，要求目标目录为空（或尚不存在），避免覆盖无关文件。
     if !restoring_default
-        && canon_target.exists()
+        && (path_is_inside(&canon_target, &canon_default)
+            || path_is_inside(&canon_default, &canon_target))
+    {
+        return Err("自定义数据目录不能位于默认数据目录内部或包含默认数据目录".into());
+    }
+
+    if restoring_default {
+        verify_beta_owned_root(&canon_target, &canon_default, true)?;
+    } else if canon_target.exists()
         && std::fs::read_dir(&canon_target)
             .map_err(|e| format!("无法检查目标目录内容：{e}"))?
             .next()
@@ -428,11 +659,12 @@ pub(crate) fn resolve_target_root(
     Ok(canon_target)
 }
 
-fn count_dir_files(dir: &Path) -> usize {
+fn count_dir_stats(dir: &Path) -> (usize, u64) {
     let Ok(entries) = std::fs::read_dir(dir) else {
-        return 0;
+        return (0, 0);
     };
-    let mut total = 0;
+    let mut files = 0usize;
+    let mut bytes = 0u64;
     for entry in entries.flatten() {
         let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
             continue;
@@ -441,35 +673,325 @@ fn count_dir_files(dir: &Path) -> usize {
             continue;
         }
         if meta.is_file() {
-            total += 1;
+            files += 1;
+            bytes = bytes.saturating_add(meta.len());
         } else if meta.is_dir() {
-            total += count_dir_files(&entry.path());
+            let (f, b) = count_dir_stats(&entry.path());
+            files += f;
+            bytes = bytes.saturating_add(b);
         }
     }
-    total
+    (files, bytes)
 }
 
-fn copy_dir_recursive(
+fn available_disk_bytes(target: &Path) -> Result<u64, String> {
+    let probe = target
+        .ancestors()
+        .find(|p| p.exists())
+        .ok_or_else(|| "无法定位目标磁盘分区".to_string())?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+        use windows::core::PCWSTR;
+        let wide: Vec<u16> = probe
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut free_caller = 0u64;
+        unsafe {
+            GetDiskFreeSpaceExW(
+                PCWSTR(wide.as_ptr()),
+                Some(&mut free_caller),
+                None,
+                None,
+            )
+        }
+        .map_err(|e| format!("无法查询目标磁盘剩余空间：{e}"))?;
+        Ok(free_caller)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        // Apple Darwin `<sys/statvfs.h>` 中 fsblkcnt_t / fsfilcnt_t 为 u32。
+        #[repr(C)]
+        struct StatVfs {
+            f_bsize: std::ffi::c_ulong,
+            f_frsize: std::ffi::c_ulong,
+            f_blocks: u32,
+            f_bfree: u32,
+            f_bavail: u32,
+            f_files: u32,
+            f_ffree: u32,
+            f_favail: u32,
+            f_fsid: std::ffi::c_ulong,
+            f_flag: std::ffi::c_ulong,
+            f_namemax: std::ffi::c_ulong,
+        }
+        unsafe extern "C" {
+            fn statvfs(path: *const std::ffi::c_char, buf: *mut StatVfs) -> std::ffi::c_int;
+        }
+        let cpath = CString::new(probe.as_os_str().as_bytes())
+            .map_err(|_| "目标路径包含非法字符".to_string())?;
+        let mut out = std::mem::MaybeUninit::<StatVfs>::zeroed();
+        let rc = unsafe { statvfs(cpath.as_ptr(), out.as_mut_ptr()) };
+        if rc != 0 {
+            return Err("无法查询目标磁盘剩余空间".into());
+        }
+        let st = unsafe { out.assume_init() };
+        let unit = if st.f_frsize > 0 {
+            st.f_frsize as u64
+        } else {
+            st.f_bsize as u64
+        };
+        Ok((st.f_bavail as u64).saturating_mul(unit))
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        #[repr(C)]
+        struct StatVfs {
+            f_bsize: std::ffi::c_ulong,
+            f_frsize: std::ffi::c_ulong,
+            f_blocks: u64,
+            f_bfree: u64,
+            f_bavail: u64,
+            f_files: u64,
+            f_ffree: u64,
+            f_favail: u64,
+            f_fsid: std::ffi::c_ulong,
+            f_flag: std::ffi::c_ulong,
+            f_namemax: std::ffi::c_ulong,
+            __f_spare: [std::ffi::c_int; 6],
+        }
+        unsafe extern "C" {
+            fn statvfs(path: *const std::ffi::c_char, buf: *mut StatVfs) -> std::ffi::c_int;
+        }
+        let cpath = CString::new(probe.as_os_str().as_bytes())
+            .map_err(|_| "目标路径包含非法字符".to_string())?;
+        let mut out = std::mem::MaybeUninit::<StatVfs>::zeroed();
+        let rc = unsafe { statvfs(cpath.as_ptr(), out.as_mut_ptr()) };
+        if rc != 0 {
+            return Err("无法查询目标磁盘剩余空间".into());
+        }
+        let st = unsafe { out.assume_init() };
+        let unit = if st.f_frsize > 0 {
+            st.f_frsize as u64
+        } else {
+            st.f_bsize as u64
+        };
+        Ok(st.f_bavail.saturating_mul(unit))
+    }
+}
+
+#[derive(Default)]
+struct MigrationTxn {
+    created_files: Vec<PathBuf>,
+    created_dirs: Vec<PathBuf>,
+    moved_originals: Vec<(PathBuf, PathBuf)>,
+    backup_root: Option<PathBuf>,
+    target_dir: PathBuf,
+    target_existed: bool,
+}
+
+impl MigrationTxn {
+    fn ensure_backup_root(&mut self) -> Result<PathBuf, String> {
+        if let Some(ref root) = self.backup_root {
+            return Ok(root.clone());
+        }
+        let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+        let short = &uuid::Uuid::new_v4().simple().to_string()[..8];
+        let backups_base = self.target_dir.join(MIGRATED_BACKUPS_DIR);
+        let base_existed = match std::fs::symlink_metadata(&backups_base) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err("备份基础目录是符号链接或非目录，已拒绝恢复备份".into());
+                }
+                true
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+            Err(err) => return Err(format!("检查备份目录属性失败：{err}")),
+        };
+        let root = backups_base.join(format!("restore-{stamp}-{short}"));
+        std::fs::create_dir_all(&root).map_err(|e| format!("创建恢复备份目录失败：{e}"))?;
+        if !base_existed {
+            self.created_dirs.push(backups_base);
+        }
+        self.backup_root = Some(root.clone());
+        Ok(root)
+    }
+
+    fn backup_existing_if_needed(&mut self, dst: &Path, rel: &Path) -> Result<(), String> {
+        let Ok(meta) = std::fs::symlink_metadata(dst) else {
+            return Ok(());
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(format!(
+                "目标中存在无法安全备份的符号链接或目录碰撞：{}",
+                rel.display()
+            ));
+        }
+        let backup_root = self.ensure_backup_root()?;
+        let backup_path = backup_root.join(rel);
+        if let Some(parent) = backup_path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("创建备份子目录失败：{e}"))?;
+        }
+        std::fs::rename(dst, &backup_path)
+            .map_err(|e| format!("备份目标目录已有文件失败（{}）：{e}", rel.display()))?;
+        self.moved_originals.push((dst.to_path_buf(), backup_path));
+        Ok(())
+    }
+
+    fn ensure_dir(&mut self, dir: &Path) -> Result<(), String> {
+        if let Ok(meta) = std::fs::symlink_metadata(dir) {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err("目标子路径是符号链接或非目录，已拒绝迁移".into());
+            }
+            return Ok(());
+        }
+        std::fs::create_dir_all(dir).map_err(|e| format!("创建目录失败：{e}"))?;
+        self.created_dirs.push(dir.to_path_buf());
+        Ok(())
+    }
+
+    fn rollback(self) {
+        for file in self.created_files.into_iter().rev() {
+            let _ = std::fs::remove_file(file);
+        }
+        let mut all_restored = true;
+        for (orig, bak) in self.moved_originals.into_iter().rev() {
+            if let Some(parent) = orig.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            if let Err(err) = std::fs::rename(&bak, &orig) {
+                all_restored = false;
+                crate::dlog!(
+                    "[data-root] 回滚恢复备份文件失败（保留原备份）：{} -> {} ({err})",
+                    bak.display(),
+                    orig.display()
+                );
+            }
+        }
+        // 仅当全部被移动的原始文件都已成功归位后，才清理备份目录；若有任意文件还原失败，绝不删除备份目录。
+        if all_restored && let Some(backup_root) = self.backup_root {
+            let _ = std::fs::remove_dir_all(&backup_root);
+        }
+        for dir in self.created_dirs.into_iter().rev() {
+            let _ = std::fs::remove_dir(dir);
+        }
+        if !self.target_existed && all_restored {
+            let _ = std::fs::remove_dir_all(&self.target_dir);
+        }
+    }
+}
+
+fn copy_file_cancellable(
     src: &Path,
     dst: &Path,
+    cancel: &crate::cancellation::CancellationFlag,
+) -> Result<(), String> {
+    if cancel.load(Ordering::Acquire) {
+        return Err("已取消数据目录迁移".into());
+    }
+    let mut reader = std::fs::File::open(src).map_err(|e| format!("打开源文件失败：{e}"))?;
+    let mut writer = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dst)
+        .map_err(|e| format!("创建目标文件失败：{e}"))?;
+    let mut buf = vec![0u8; COPY_CHUNK_BYTES];
+    loop {
+        if cancel.load(Ordering::Acquire) {
+            drop(writer);
+            let _ = std::fs::remove_file(dst);
+            return Err("已取消数据目录迁移".into());
+        }
+        let n = match reader.read(&mut buf) {
+            Ok(n) => n,
+            Err(e) => {
+                drop(writer);
+                let _ = std::fs::remove_file(dst);
+                return Err(format!("读取源文件失败：{e}"));
+            }
+        };
+        if n == 0 {
+            break;
+        }
+        if let Err(e) = writer.write_all(&buf[..n]) {
+            drop(writer);
+            let _ = std::fs::remove_file(dst);
+            return Err(format!("写入目标文件失败：{e}"));
+        }
+    }
+    if let Err(e) = writer.sync_all() {
+        drop(writer);
+        let _ = std::fs::remove_file(dst);
+        return Err(format!("落盘目标文件失败：{e}"));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Default)]
+struct MigrationFaults {
+    free_bytes: Option<u64>,
+    fail_after_files: Option<usize>,
+}
+
+fn copy_dir_recursive_txn(
+    src: &Path,
+    dst: &Path,
+    rel_prefix: &Path,
+    txn: &mut MigrationTxn,
+    cancel: &crate::cancellation::CancellationFlag,
     copied: &mut usize,
     total: usize,
+    #[cfg(test)] faults: MigrationFaults,
     on_progress: &mut impl FnMut(usize, usize),
 ) -> Result<(), String> {
-    std::fs::create_dir_all(dst).map_err(|e| format!("创建目录失败：{e}"))?;
+    if cancel.load(Ordering::Acquire) {
+        return Err("已取消数据目录迁移".into());
+    }
+    txn.ensure_dir(dst)?;
     let entries = std::fs::read_dir(src).map_err(|e| format!("读取目录失败：{e}"))?;
     for entry in entries {
+        if cancel.load(Ordering::Acquire) {
+            return Err("已取消数据目录迁移".into());
+        }
         let entry = entry.map_err(|e| format!("枚举文件失败：{e}"))?;
         let from = entry.path();
-        let meta = std::fs::symlink_metadata(&from).map_err(|e| format!("读取文件属性失败：{e}"))?;
+        let meta =
+            std::fs::symlink_metadata(&from).map_err(|e| format!("读取文件属性失败：{e}"))?;
         if meta.file_type().is_symlink() {
             continue;
         }
-        let to = dst.join(entry.file_name());
+        let name = entry.file_name();
+        let to = dst.join(&name);
+        let rel = rel_prefix.join(&name);
         if meta.is_dir() {
-            copy_dir_recursive(&from, &to, copied, total, on_progress)?;
+            copy_dir_recursive_txn(
+                &from,
+                &to,
+                &rel,
+                txn,
+                cancel,
+                copied,
+                total,
+                #[cfg(test)]
+                faults,
+                on_progress,
+            )?;
         } else if meta.is_file() {
-            std::fs::copy(&from, &to).map_err(|e| format!("复制文件失败：{e}"))?;
+            #[cfg(test)]
+            if faults.fail_after_files.is_some_and(|limit| *copied >= limit) {
+                return Err("注入目标磁盘写入失败".into());
+            }
+            txn.backup_existing_if_needed(&to, &rel)?;
+            copy_file_cancellable(&from, &to, cancel)?;
+            txn.created_files.push(to);
             *copied += 1;
             on_progress(*copied, total);
         }
@@ -477,134 +999,217 @@ fn copy_dir_recursive(
     Ok(())
 }
 
-pub(crate) fn migrate_test_data_root(
+fn migrate_test_data_root_impl(
     default_root: &Path,
     active_root: &Path,
     picked: &Path,
+    cancel: &crate::cancellation::CancellationFlag,
+    #[cfg(test)] faults: MigrationFaults,
     mut on_progress: impl FnMut(usize, usize),
-) -> Result<DataRootStatus, String> {
+) -> Result<MigrationOutcome, String> {
     let _guard = MigrateLock::acquire()?;
-    let target = resolve_target_root(picked, default_root, active_root)?;
-    let target_existed = target.exists();
-    if !target_existed {
-        std::fs::create_dir_all(&target).map_err(|e| format!("无法创建目标目录：{e}"))?;
+    if cancel.load(Ordering::Acquire) {
+        return Err("已取消数据目录迁移".into());
+    }
+    let canon_default = verify_beta_owned_root(default_root, default_root, true)?;
+    let canon_active = verify_beta_owned_root(active_root, &canon_default, true)?;
+
+    // 若启动时因外置目录失效已临时回退到默认目录，用户选择「恢复默认位置」时仅清理失效指针即可。
+    let configured = read_configured_root(&canon_default);
+    if path_eq(&canon_active, &canon_default)
+        && !path_eq(&configured, &canon_default)
+        && path_eq(&canonical_or_lexical(picked), &canon_default)
+    {
+        let pointer = canon_default.join(POINTER_FILE);
+        if let Ok(pmeta) = std::fs::symlink_metadata(&pointer)
+            && !pmeta.file_type().is_symlink()
+            && pmeta.is_file()
+        {
+            std::fs::remove_file(&pointer).map_err(|e| format!("清理目录指针失败：{e}"))?;
+        }
+        crate::mcp::ensure_beta_root_marker(&canon_default)?;
+        commit_active_root(canon_default.clone());
+        return Ok(MigrationOutcome {
+            status: load_data_root_status(&canon_default, &canon_default),
+            backup_dir: None,
+        });
     }
 
-    let mut total = 0usize;
+    let target = resolve_target_root(picked, &canon_default, &canon_active)?;
+
+    let mut total_files = 0usize;
+    let mut total_bytes = 0u64;
     for name in MIGRATABLE_FILES {
-        let p = active_root.join(name);
+        let p = canon_active.join(name);
         if let Ok(meta) = std::fs::symlink_metadata(&p)
             && !meta.file_type().is_symlink()
             && meta.is_file()
         {
-            total += 1;
+            total_files += 1;
+            total_bytes = total_bytes.saturating_add(meta.len());
         }
     }
     for name in MIGRATABLE_DIRS {
-        let p = active_root.join(name);
+        let p = canon_active.join(name);
         if let Ok(meta) = std::fs::symlink_metadata(&p)
             && !meta.file_type().is_symlink()
             && meta.is_dir()
         {
-            total += count_dir_files(&p);
+            let (f, b) = count_dir_stats(&p);
+            total_files += f;
+            total_bytes = total_bytes.saturating_add(b);
         }
     }
 
-    let mut created_entries: Vec<(PathBuf, bool)> = Vec::new();
-    let mut copied = 0usize;
-    on_progress(0, total);
+    #[cfg(test)]
+    let free_bytes = match faults.free_bytes {
+        Some(v) => v,
+        None => available_disk_bytes(&target)?,
+    };
+    #[cfg(not(test))]
+    let free_bytes = available_disk_bytes(&target)?;
 
-    let copy_result: Result<(), String> = (|| {
+    let required_bytes = total_bytes.saturating_add(DISK_SPACE_SAFETY_MARGIN);
+    if free_bytes < required_bytes {
+        return Err(format!(
+            "目标磁盘剩余空间不足（可用 {}，至少需要 {}）",
+            crate::model_list::bytes(free_bytes),
+            crate::model_list::bytes(required_bytes)
+        ));
+    }
+
+    let target_existed = target.exists();
+    if !target_existed {
+        std::fs::create_dir_all(&target).map_err(|e| format!("无法创建目标目录：{e}"))?;
+    }
+    let canon_target = std::fs::canonicalize(&target)
+        .map(strip_verbatim)
+        .map_err(|e| format!("解析目标目录真实路径失败：{e}"))?;
+
+    let mut txn = MigrationTxn {
+        target_dir: canon_target.clone(),
+        target_existed,
+        ..Default::default()
+    };
+    let mut copied = 0usize;
+    on_progress(0, total_files);
+
+    let copy_and_commit: Result<(), String> = (|| {
         for name in MIGRATABLE_FILES {
-            let from = active_root.join(name);
+            if cancel.load(Ordering::Acquire) {
+                return Err("已取消数据目录迁移".into());
+            }
+            let from = canon_active.join(name);
             if let Ok(meta) = std::fs::symlink_metadata(&from)
                 && !meta.file_type().is_symlink()
                 && meta.is_file()
             {
-                let dst = target.join(name);
-                let existed = dst.exists();
-                std::fs::copy(&from, &dst).map_err(|e| format!("复制 {name} 失败：{e}"))?;
-                if !existed {
-                    created_entries.push((dst, false));
+                #[cfg(test)]
+                if faults.fail_after_files.is_some_and(|limit| copied >= limit) {
+                    return Err("注入目标磁盘写入失败".into());
                 }
+                let dst = canon_target.join(name);
+                txn.backup_existing_if_needed(&dst, Path::new(name))?;
+                copy_file_cancellable(&from, &dst, cancel)?;
+                txn.created_files.push(dst);
                 copied += 1;
-                on_progress(copied, total);
+                on_progress(copied, total_files);
             }
         }
         for name in MIGRATABLE_DIRS {
-            let from = active_root.join(name);
+            if cancel.load(Ordering::Acquire) {
+                return Err("已取消数据目录迁移".into());
+            }
+            let from = canon_active.join(name);
             if let Ok(meta) = std::fs::symlink_metadata(&from)
                 && !meta.file_type().is_symlink()
                 && meta.is_dir()
             {
-                let dst = target.join(name);
-                let existed = dst.exists();
-                if !existed {
-                    created_entries.push((dst.clone(), true));
-                }
-                copy_dir_recursive(&from, &dst, &mut copied, total, &mut on_progress)?;
+                let dst = canon_target.join(name);
+                copy_dir_recursive_txn(
+                    &from,
+                    &dst,
+                    Path::new(name),
+                    &mut txn,
+                    cancel,
+                    &mut copied,
+                    total_files,
+                    #[cfg(test)]
+                    faults,
+                    &mut on_progress,
+                )?;
             }
         }
-        Ok(())
-    })();
-
-    if let Err(err) = copy_result {
-        // 复制中断时清理本次新建的目标条目，避免残留半成品并保持原目录指针不变。
-        for (path, is_dir) in created_entries.into_iter().rev() {
-            if is_dir {
-                let _ = std::fs::remove_dir_all(&path);
-            } else {
-                let _ = std::fs::remove_file(&path);
-            }
+        if cancel.load(Ordering::Acquire) {
+            return Err("已取消数据目录迁移".into());
         }
-        if !target_existed {
-            let _ = std::fs::remove_dir(&target);
-        }
-        return Err(err);
-    }
 
-    let pointer = default_root.join(POINTER_FILE);
-    let is_custom = !path_eq(&target, default_root);
-    let commit_result: Result<(), String> = (|| {
-        crate::mcp::ensure_beta_root_marker(&target)?;
+        let marker_path = canon_target.join(crate::mcp::BETA_ROOT_MARKER_FILE);
+        let marker_existed = std::fs::symlink_metadata(&marker_path).is_ok();
+        crate::mcp::ensure_beta_root_marker(&canon_target)?;
+        if !marker_existed {
+            txn.created_files.push(marker_path);
+        }
+        let pointer = canon_default.join(POINTER_FILE);
+        let is_custom = !path_eq(&canon_target, &canon_default);
         if is_custom {
             let payload = serde_json::to_vec_pretty(&PointerFile {
-                root: target.to_string_lossy().into_owned(),
+                root: canon_target.to_string_lossy().into_owned(),
             })
             .map_err(|e| e.to_string())?;
             services::write_private_file_atomically(&pointer, &payload)?;
-        } else if pointer.exists() {
+        } else if let Ok(pmeta) = std::fs::symlink_metadata(&pointer)
+            && !pmeta.file_type().is_symlink()
+            && pmeta.is_file()
+        {
             std::fs::remove_file(&pointer).map_err(|e| format!("清理目录指针失败：{e}"))?;
         }
         Ok(())
     })();
-    if let Err(err) = commit_result {
-        for (path, is_dir) in created_entries.into_iter().rev() {
-            if is_dir {
-                let _ = std::fs::remove_dir_all(&path);
-            } else {
-                let _ = std::fs::remove_file(&path);
-            }
-        }
-        if !target_existed {
-            let _ = std::fs::remove_dir_all(&target);
-        }
+
+    if let Err(err) = copy_and_commit {
+        txn.rollback();
         return Err(err);
     }
-    // 切换目录后立即撤回旧目录 MCP 授权并清理快照，避免旧客户端配置继续访问旧目录。
-    crate::mcp::revoke_dir(active_root);
 
-    Ok(DataRootStatus {
-        active_root: active_root.to_path_buf(),
-        configured_root: target,
-        default_root: default_root.to_path_buf(),
-        is_custom,
-        restart_required: true,
+    // 切换目录后立即撤回旧目录 MCP 授权并清理快照，避免旧客户端配置继续访问旧目录。
+    crate::mcp::revoke_dir(&canon_active);
+    let is_custom = !path_eq(&canon_target, &canon_default);
+    commit_active_root(canon_target.clone());
+
+    Ok(MigrationOutcome {
+        status: DataRootStatus {
+            active_root: canon_target.clone(),
+            configured_root: canon_target,
+            default_root: canon_default,
+            is_custom,
+            restart_required: false,
+            fallback_notice: None,
+        },
+        backup_dir: txn.backup_root,
     })
 }
 
+pub(crate) fn migrate_test_data_root(
+    default_root: &Path,
+    active_root: &Path,
+    picked: &Path,
+    cancel: &crate::cancellation::CancellationFlag,
+    on_progress: impl FnMut(usize, usize),
+) -> Result<MigrationOutcome, String> {
+    migrate_test_data_root_impl(
+        default_root,
+        active_root,
+        picked,
+        cancel,
+        #[cfg(test)]
+        MigrationFaults::default(),
+        on_progress,
+    )
+}
+
 fn clean_whitelisted_entries(root: &Path, include_default_extras: bool) -> Result<(), String> {
-    if !root.exists() || touches_production_dir(root) {
+    if !root.exists() || touches_production_dir(root) || has_production_artifacts(root) {
         return Ok(());
     }
     for name in MIGRATABLE_FILES {
@@ -639,29 +1244,71 @@ fn clean_whitelisted_entries(root: &Path, include_default_extras: bool) -> Resul
     Ok(())
 }
 
-/// 严格只清理测试版默认目录与当前激活目录中白名单内的数据条目，绝不触碰 `credentials/` 与正式版目录。
+/// 严格校验测试版归属后仅清理默认目录与当前激活目录中白名单内的数据条目，
+/// 绝不清理未通过归属校验的目录，也绝不触碰 `credentials/` 与正式版目录。
 pub(crate) fn reset_isolated_test_data(
     default_root: &Path,
     active_root: &Path,
 ) -> Result<(), String> {
     let _guard = MigrateLock::acquire()?;
-    crate::mcp::revoke_dir(active_root);
-    crate::mcp::revoke_dir(default_root);
-    if !path_eq(active_root, default_root) {
-        clean_whitelisted_entries(active_root, false)?;
+    let canon_default = verify_beta_owned_root(default_root, default_root, true)?;
+    let canon_active = if path_eq(active_root, &canon_default) {
+        canon_default.clone()
+    } else {
+        // 自定义目录必须具备有效的原生测试版归属标记且无正式版特征文件，否则拒绝清理任何数据。
+        verify_beta_owned_root(active_root, &canon_default, false)?
+    };
+    // 在清理任何磁盘数据前先探测默认目录及 storage.json 的真实可写性，避免“磁盘已删但偏好写回失败”的撕裂状态。
+    probe_dir_writable(&canon_default)?;
+    crate::mcp::revoke_dir(&canon_active);
+    crate::mcp::revoke_dir(&canon_default);
+    if !path_eq(&canon_active, &canon_default) {
+        clean_whitelisted_entries(&canon_active, false)?;
     }
-    clean_whitelisted_entries(default_root, true)?;
-    let pointer = default_root.join(POINTER_FILE);
+    clean_whitelisted_entries(&canon_default, true)?;
+    let pointer = canon_default.join(POINTER_FILE);
     if let Ok(meta) = std::fs::symlink_metadata(&pointer)
         && !meta.file_type().is_symlink()
         && meta.is_file()
     {
         std::fs::remove_file(&pointer).map_err(|e| format!("清理目录指针失败：{e}"))?;
     }
+    crate::mcp::ensure_beta_root_marker(&canon_default)?;
+    commit_active_root(canon_default);
     Ok(())
 }
 
+fn migration_blocker(s: Studio) -> Option<&'static str> {
+    let ime_busy = {
+        #[cfg(windows)]
+        {
+            s.ime.busy.get_untracked()
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    };
+    if s.busy.get_untracked().is_some()
+        || s.downloads.progress.get_untracked().is_some()
+        || s.plugins.busy.get_untracked()
+        || s.broadcast.busy.get_untracked()
+        || s.update_check
+            .with_untracked(|u| u.downloading || u.installing)
+        || s.resetting.get_untracked()
+        || s.migrating_data_root.get_untracked()
+        || is_data_root_op_active()
+        || s.lexicon.busy.get_untracked()
+        || ime_busy
+    {
+        Some("请先结束当前录音、转写、模型下载、字幕输出、热词同步、输入法、插件、更新或数据目录任务后再试")
+    } else {
+        None
+    }
+}
+
 pub(crate) fn clear_diagnostic_logs(root: &Path) -> Result<usize, String> {
+    let _write_guard = try_enter_data_write()?;
     let dir = root.join(LOGS_DIR);
     if !dir.is_dir() {
         return Ok(0);
@@ -725,9 +1372,15 @@ pub(crate) fn record_diag(s: Studio, tag: &str, meta: &str, content: Option<&str
     } else {
         None
     };
-    if let Some(root) = effective_data_dir() {
+    if effective_data_dir().is_some() {
         spawn(async move {
             let _ = nsh_core::element::blocking(move || {
+                let Ok(_write_guard) = try_enter_data_write() else {
+                    return;
+                };
+                let Some(root) = cached_effective_data_dir() else {
+                    return;
+                };
                 append_log_line(&root, RUNTIME_LOG_FILE, &entry);
                 if let Some(body) = content_line {
                     append_log_line(&root, CONTENT_LOG_FILE, &body);
@@ -1455,6 +2108,11 @@ pub fn data_dir_dialog(
     let initial = status.with_untracked(|st| st.configured_root.to_string_lossy().into_owned());
     let draft = signal(initial);
     let error = signal(String::new());
+    let cancel_slot: std::sync::Arc<
+        std::sync::Mutex<Option<std::sync::Arc<crate::cancellation::CancellationFlag>>>,
+    > = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let cancel_for_btn = cancel_slot.clone();
+    let cancel_for_run = cancel_slot.clone();
     let sample_root = if cfg!(target_os = "macos") {
         "/Volumes/SSD"
     } else {
@@ -1571,15 +2229,31 @@ pub fn data_dir_dialog(
                 .flex_row()
                 .justify_end()
                 .gap(px(8.))
-                .child(secondary("取消", move || {
-                    if !busy.get_untracked() {
-                        close();
+                .child(dynamic(move || {
+                    if busy.get() {
+                        let cancel_btn = cancel_for_btn.clone();
+                        secondary("取消迁移", move || {
+                            if let Ok(guard) = cancel_btn.lock()
+                                && let Some(flag) = guard.as_ref()
+                            {
+                                flag.store(true, Ordering::Release);
+                            }
+                        })
+                    } else {
+                        secondary("取消", move || {
+                            if !busy.get_untracked() {
+                                close();
+                            }
+                        })
                     }
-                })
-                .disabled(move || busy.get()))
+                }))
                 .child(
                     button("确认更改", true, move || {
                         if busy.get_untracked() {
+                            return;
+                        }
+                        if let Some(reason) = migration_blocker(s) {
+                            error.set(reason.into());
                             return;
                         }
                         let raw = draft.get_untracked().trim().to_owned();
@@ -1593,10 +2267,19 @@ pub fn data_dir_dialog(
                         }
                         let st = status.get_untracked();
                         let preview = preview_target_root(&raw, &st.default_root);
-                        if path_eq(Path::new(&preview), &st.configured_root) {
+                        if st.fallback_notice.is_none()
+                            && path_eq(Path::new(&preview), &st.configured_root)
+                        {
                             close();
                             return;
                         }
+                        let cancel =
+                            std::sync::Arc::new(crate::cancellation::CancellationFlag::new(false));
+                        if let Ok(mut guard) = cancel_for_run.lock() {
+                            *guard = Some(cancel.clone());
+                        }
+                        let cancel_clear = cancel_for_run.clone();
+                        s.migrating_data_root.try_set(true);
                         busy.set(true);
                         error.set(String::new());
                         let target = normalize_user_input_path(&raw);
@@ -1604,26 +2287,55 @@ pub fn data_dir_dialog(
                         let active_root = st.active_root;
                         spawn(async move {
                             s.pause_and_drain_mcp().await;
+                            #[cfg(windows)]
+                            let had_ime = s.ime.is_running();
+                            #[cfg(windows)]
+                            s.ime.stop_and_wait().await;
+                            let cancel_run = cancel.clone();
                             let res = nsh_core::element::blocking(move || {
-                                migrate_test_data_root(&default_root, &active_root, &target, |_, _| {})
+                                migrate_test_data_root(
+                                    &default_root,
+                                    &active_root,
+                                    &target,
+                                    &cancel_run,
+                                    |_, _| {},
+                                )
                             })
                             .await
                             .map_err(|e| e.to_string())
                             .and_then(|r| r);
-                            s.resume_mcp(false);
+                            if let Ok(mut guard) = cancel_clear.lock() {
+                                *guard = None;
+                            }
+                            let switched = res.is_ok();
+                            s.resume_mcp(switched);
+                            s.migrating_data_root.try_set(false);
                             busy.try_set(false);
+                            #[cfg(windows)]
+                            if had_ime && !s.exiting.get() {
+                                s.ime.start_daemon(s, None);
+                            }
                             match res {
-                                Ok(next) => {
-                                    status.try_set(next);
+                                Ok(outcome) => {
+                                    status.try_set(outcome.status);
+                                    if let Some(v) = s.data_root_rev.try_get() {
+                                        let _ = s.data_root_rev.try_set(v.wrapping_add(1));
+                                    }
                                     close();
                                 }
                                 Err(err) => {
                                     error.try_set(err);
                                 }
                             }
+                            s.finish_exit();
                         });
                     })
-                    .disabled(move || busy.get() || draft.with(|v| v.trim().is_empty())),
+                    .disabled(move || {
+                        busy.get()
+                            || s.migrating_data_root.get()
+                            || s.resetting.get()
+                            || draft.with(|v| v.trim().is_empty())
+                    }),
                 ),
         )
 }
@@ -1639,6 +2351,7 @@ pub fn data_root_section(s: Studio) -> View {
             default_root: PathBuf::from(r"C:\Users\example\AppData\Local\com.henjicc.sayit.nshbeta"),
             is_custom: false,
             restart_required: false,
+            fallback_notice: None,
         }
     } else if let (Some(default_root), Some(active_root)) =
         (nsh_core::element::data_dir(), effective_data_dir())
@@ -1652,7 +2365,23 @@ pub fn data_root_section(s: Studio) -> View {
     let progress = signal((0usize, 0usize));
     let message = signal(String::new());
     let is_error = signal(false);
+    let cancel_slot: std::sync::Arc<
+        std::sync::Mutex<Option<std::sync::Arc<crate::cancellation::CancellationFlag>>>,
+    > = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let cancel_for_btn = cancel_slot.clone();
 
+    if !s.preview {
+        effect(move || {
+            let _ = s.data_root_rev.get();
+            if let (Some(default_root), Some(active_root)) =
+                (nsh_core::element::data_dir(), effective_data_dir())
+            {
+                status.set(load_data_root_status(&default_root, &active_root));
+            }
+        });
+    }
+
+    let run_migrate_slot = cancel_slot.clone();
     let run_migrate = move |target: PathBuf| {
         if s.preview {
             return;
@@ -1660,12 +2389,23 @@ pub fn data_root_section(s: Studio) -> View {
         let Some(false) = migrating.try_get() else {
             return;
         };
+        if let Some(reason) = migration_blocker(s) {
+            is_error.try_set(true);
+            message.try_set(reason.into());
+            return;
+        }
         let Some(st) = status.try_get() else {
             return;
         };
         if st.restart_required {
             return;
         }
+        let cancel = std::sync::Arc::new(crate::cancellation::CancellationFlag::new(false));
+        if let Ok(mut guard) = run_migrate_slot.lock() {
+            *guard = Some(cancel.clone());
+        }
+        let cancel_clear = run_migrate_slot.clone();
+        s.migrating_data_root.try_set(true);
         migrating.try_set(true);
         progress.try_set((0, 0));
         message.try_set(String::new());
@@ -1674,11 +2414,22 @@ pub fn data_root_section(s: Studio) -> View {
         let active_root = st.active_root.clone();
         spawn(async move {
             s.pause_and_drain_mcp().await;
+            #[cfg(windows)]
+            let had_ime = s.ime.is_running();
+            #[cfg(windows)]
+            s.ime.stop_and_wait().await;
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let cancel_run = cancel.clone();
             let work = nsh_core::element::blocking(move || {
-                migrate_test_data_root(&default_root, &active_root, &target, |c, tot| {
-                    let _ = tx.send((c, tot));
-                })
+                migrate_test_data_root(
+                    &default_root,
+                    &active_root,
+                    &target,
+                    &cancel_run,
+                    |c, tot| {
+                        let _ = tx.send((c, tot));
+                    },
+                )
             });
             tokio::pin!(work);
             let res = loop {
@@ -1690,21 +2441,43 @@ pub fn data_root_section(s: Studio) -> View {
             while let Ok(p) = rx.try_recv() {
                 progress.try_set(p);
             }
-            s.resume_mcp(false);
+            if let Ok(mut guard) = cancel_clear.lock() {
+                *guard = None;
+            }
+            let switched = res.is_ok();
+            s.resume_mcp(switched);
+            s.migrating_data_root.try_set(false);
             migrating.try_set(false);
+            #[cfg(windows)]
+            if had_ime && !s.exiting.get() {
+                s.ime.start_daemon(s, None);
+            }
             match res {
-                Ok(next) => {
-                    status.try_set(next);
+                Ok(outcome) => {
+                    status.try_set(outcome.status);
+                    if let Some(v) = s.data_root_rev.try_get() {
+                        let _ = s.data_root_rev.try_set(v.wrapping_add(1));
+                    }
                     is_error.try_set(false);
-                    message.try_set("测试版数据目录迁移完成，重启测试版后生效。".into());
+                    if let Some(backup) = outcome.backup_dir {
+                        message.try_set(format!(
+                            "测试版数据目录已切换并立即生效；默认目录中原有的同名旧文件已安全备份至 {}",
+                            backup.file_name().unwrap_or_default().to_string_lossy()
+                        ));
+                    } else {
+                        message.try_set("测试版数据目录已切换并立即生效。".into());
+                    }
                 }
                 Err(err) => {
                     is_error.try_set(true);
                     message.try_set(format!("迁移失败：{err}"));
                 }
             }
+            s.finish_exit();
         });
     };
+    let run_migrate_pick = run_migrate.clone();
+    let run_migrate_restore = run_migrate;
 
     view()
         .child(group("数据目录").pt(px(22.)).pb(px(6.)))
@@ -1722,27 +2495,36 @@ pub fn data_root_section(s: Studio) -> View {
                                     if s.preview || migrating.get_untracked() {
                                         return;
                                     }
+                                    let run_pick = run_migrate_pick.clone();
                                     spawn(async move {
                                         if let Ok(Some(paths)) =
                                             pick_paths(OpenDialog::folders()).await
                                             && let Some(picked) = paths.into_iter().next()
                                         {
-                                            run_migrate(picked);
+                                            run_pick(picked);
                                         }
                                     });
                                 })
                                 .disabled(move || {
-                                    migrating.get() || status.with(|st| st.restart_required)
+                                    migrating.get()
+                                        || s.migrating_data_root.get()
+                                        || s.resetting.get()
+                                        || status.with(|st| st.restart_required)
                                 }),
                             )
                             .child(when(
                                 move || status.with(|st| st.is_custom && !st.restart_required),
                                 move || {
+                                    let run_restore = run_migrate_restore.clone();
                                     secondary("恢复默认位置", move || {
                                         let def = status.with_untracked(|st| st.default_root.clone());
-                                        run_migrate(def);
+                                        run_restore(def);
                                     })
-                                    .disabled(move || migrating.get())
+                                    .disabled(move || {
+                                        migrating.get()
+                                            || s.migrating_data_root.get()
+                                            || s.resetting.get()
+                                    })
                                 },
                             )),
                     )
@@ -1759,6 +2541,7 @@ pub fn data_root_section(s: Studio) -> View {
                     let err = is_error.get();
                     let busy = migrating.get();
                     let (copied, total) = progress.get();
+                    let cancel_btn = cancel_for_btn.clone();
                     view()
                         .gap(px(4.))
                         .when(!s.preview && !path_text.is_empty(), |v| {
@@ -1767,6 +2550,12 @@ pub fn data_root_section(s: Studio) -> View {
                                     .font_family("Consolas, monospace")
                                     .text_size(px(11.5))
                                     .text_color(rgb(t.subtle)),
+                            )
+                        })
+                        .when_some(st.fallback_notice.clone(), |v, notice| {
+                            v.child(
+                                line(notice, 12., 0xd97706)
+                                    .line_height(nsh_core::LineHeight::Multiple(1.5)),
                             )
                         })
                         .when(st.restart_required, |v| {
@@ -1808,7 +2597,14 @@ pub fn data_root_section(s: Studio) -> View {
                                         },
                                         12.,
                                         t.subtle,
-                                    )),
+                                    ))
+                                    .child(secondary("取消迁移", move || {
+                                        if let Ok(guard) = cancel_btn.lock()
+                                            && let Some(flag) = guard.as_ref()
+                                        {
+                                            flag.store(true, Ordering::Release);
+                                        }
+                                    })),
                             )
                         })
                         .when(!msg.is_empty(), |v| {
@@ -1895,6 +2691,7 @@ pub fn mcp_section(s: Studio) -> View {
     if !s.preview {
         effect(move || {
             let _ = s.mcp_ui_rev.get();
+            let _ = s.data_root_rev.get();
             if let Some(dir) = crate::mcp::data_dir() {
                 status.set(crate::mcp::build_status(&dir));
                 let locked = nsh_core::element::data_dir()
@@ -1913,7 +2710,12 @@ pub fn mcp_section(s: Studio) -> View {
                     "启用本地 MCP 服务",
                     move || status.with(|st| st.enabled),
                     move || {
-                        if toggling.get_untracked() || root_restart_locked.get_untracked() {
+                        if toggling.get_untracked()
+                            || root_restart_locked.get_untracked()
+                            || s.migrating_data_root.get_untracked()
+                            || s.resetting.get_untracked()
+                            || is_data_root_op_active()
+                        {
                             return;
                         }
                         let next = !status.with_untracked(|st| st.enabled);
@@ -1921,10 +2723,10 @@ pub fn mcp_section(s: Studio) -> View {
                             status.update(|st| st.enabled = next);
                             return;
                         }
-                        let Some(dir) = crate::mcp::data_dir() else {
+                        if effective_data_dir().is_none() {
                             s.message.set("无法定位测试版数据目录".into());
                             return;
-                        };
+                        }
                         toggling.set(true);
                         let snapshot_args = next.then(|| {
                             let records = s.history.snapshot_for_mcp();
@@ -1940,6 +2742,9 @@ pub fn mcp_section(s: Studio) -> View {
                         });
                         spawn(async move {
                             let res = nsh_core::element::blocking(move || {
+                                let _write_guard = try_enter_data_write()?;
+                                let dir = cached_effective_data_dir()
+                                    .ok_or_else(|| "无法定位测试版数据目录".to_owned())?;
                                 let updated = crate::mcp::set_enabled(&dir, next)?;
                                 if let Some((records, history_enabled, save_history, persona)) =
                                     snapshot_args
@@ -1977,7 +2782,12 @@ pub fn mcp_section(s: Studio) -> View {
                         });
                     },
                 )
-                .disabled(move || toggling.get() || root_restart_locked.get()),
+                .disabled(move || {
+                    toggling.get()
+                        || root_restart_locked.get()
+                        || s.migrating_data_root.get()
+                        || s.resetting.get()
+                }),
             )
             .tooltip(line(
                 "在测试版隔离数据目录中写入 MCP 开关配置与客户端连接片段，供外部 AI 通过本地 stdio 提交「个性设定」提案，不访问正式版数据。",
@@ -2721,15 +3531,22 @@ pub fn diagnostics_panel(s: Studio) -> View {
                         if s.preview {
                             return;
                         }
-                        let Some(root) = effective_data_dir() else {
-                            s.message.set("无法定位测试版日志目录".into());
-                            return;
+                        let dir = {
+                            let Ok(_write_guard) = try_enter_data_write() else {
+                                s.message.set("正在迁移或重置数据目录，请等待完成后再试".into());
+                                return;
+                            };
+                            let Some(root) = effective_data_dir() else {
+                                s.message.set("无法定位测试版日志目录".into());
+                                return;
+                            };
+                            let dir = root.join(LOGS_DIR);
+                            if let Err(e) = std::fs::create_dir_all(&dir) {
+                                s.message.set(format!("无法创建日志目录：{e}"));
+                                return;
+                            }
+                            dir
                         };
-                        let dir = root.join(LOGS_DIR);
-                        if let Err(e) = std::fs::create_dir_all(&dir) {
-                            s.message.set(format!("无法创建日志目录：{e}"));
-                            return;
-                        }
                         spawn(async move {
                             if let Err(e) = nsh_core::element::open_path(dir).await {
                                 s.message.set(format!("无法打开日志目录：{e}"));
@@ -3001,24 +3818,8 @@ pub fn reset_data_dialog(s: Studio) -> View {
                             close();
                             return;
                         }
-                        let ime_busy = {
-                            #[cfg(windows)]
-                            {
-                                s.ime.busy.get_untracked()
-                            }
-                            #[cfg(not(windows))]
-                            {
-                                false
-                            }
-                        };
-                        if s.busy.get_untracked().is_some()
-                            || s.downloads.progress.get_untracked().is_some()
-                            || s.plugins.busy.get_untracked()
-                            || s.update_check
-                                .with_untracked(|u| u.downloading || u.installing)
-                            || ime_busy
-                        {
-                            err_msg.set("请先结束当前录音、转写、输入法、插件或更新下载任务后再重置".into());
+                        if let Some(reason) = migration_blocker(s) {
+                            err_msg.set(reason.into());
                             return;
                         }
                         let (Some(default_root), Some(active_root)) =
@@ -3045,10 +3846,12 @@ pub fn reset_data_dialog(s: Studio) -> View {
                             .and_then(|r| r);
                             match res {
                                 Ok(()) => {
-                                    let _ = nsh_core::storage::Storage::remove_item("preferences");
-                                    s.history.reset_all();
                                     let fresh = crate::settings::fresh_install_preferences(true);
+                                    nsh_core::storage::Storage::remove_item("preferences");
+                                    s.history.reset_all();
+                                    let save_res = crate::settings::save(&fresh);
                                     let models = engine::Models::detect(&fresh);
+                                    // 无论偏好落盘是否成功，都必须先刷新内存态再恢复 MCP，避免旧内存偏好/过滤规则回写已清空目录。
                                     s.prefs.set(fresh);
                                     crate::lexicon_panel::invalidate_binding(s, true);
                                     s.available.set(models);
@@ -3058,17 +3861,25 @@ pub fn reset_data_dialog(s: Studio) -> View {
                                     s.update_check.set(UpdateSnapshot::default());
                                     s.lexicon.proposal.set(None);
                                     s.resetting.set(false);
+                                    if let Some(v) = s.data_root_rev.try_get() {
+                                        let _ = s.data_root_rev.try_set(v.wrapping_add(1));
+                                    }
                                     s.resume_mcp(true);
-                                    s.modal.set(None);
-                                    s.message.set(
-                                        "测试版本地数据已重置；若曾更改数据目录，重启测试版后完全生效"
-                                            .into(),
-                                    );
+                                    s.finish_exit();
+                                    if let Err(storage_err) = save_res {
+                                        err_msg.try_set(format!(
+                                            "磁盘数据已清理，但重置偏好写入失败：{storage_err}"
+                                        ));
+                                    } else {
+                                        s.modal.set(None);
+                                        s.message.set("测试版本地数据已重置".into());
+                                    }
                                 }
                                 Err(err) => {
                                     s.resetting.set(false);
                                     s.resume_mcp(false);
-                                    err_msg.set(format!("重置失败：{err}"));
+                                    s.finish_exit();
+                                    err_msg.try_set(format!("重置失败：{err}"));
                                 }
                             }
                         });
@@ -3078,6 +3889,12 @@ pub fn reset_data_dialog(s: Studio) -> View {
                 )
                 .child(button("取消", true, close).disabled(move || s.resetting.get())),
         )
+}
+
+#[cfg(test)]
+pub(crate) fn test_data_root_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 #[cfg(test)]
@@ -3134,6 +3951,7 @@ mod tests {
 
     #[test]
     fn zip_diagnostic_bundle_is_valid_pkzip_filters_content_logs_and_never_includes_credentials() {
+        let _serial = test_data_root_lock();
         let root = temp_dir("diagzip");
         std::fs::create_dir_all(root.join("logs")).unwrap();
         std::fs::create_dir_all(root.join("credentials")).unwrap();
@@ -3162,8 +3980,27 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    struct RootSlotRestore(Option<PathBuf>);
+    impl RootSlotRestore {
+        fn capture() -> Self {
+            Self(
+                root_slot()
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take(),
+            )
+        }
+    }
+    impl Drop for RootSlotRestore {
+        fn drop(&mut self) {
+            *root_slot().write().unwrap_or_else(|e| e.into_inner()) = self.0.take();
+        }
+    }
+
     #[test]
     fn isolated_migration_and_reset_reject_prod_nonempty_nested_and_unlock_after_restart() {
+        let _serial = test_data_root_lock();
+        let _restore_slot = RootSlotRestore::capture();
         let default_root = temp_dir("dataroot-src");
         let target_parent = temp_dir("dataroot-dst");
         let prod_dir = temp_dir("dataroot-prod").join("SayItData");
@@ -3191,28 +4028,42 @@ mod tests {
         std::fs::write(nonempty_sub.join("other.txt"), b"existing").unwrap();
         assert!(resolve_target_root(&nonempty_parent, &default_root, &default_root).is_err());
 
-        // 正常迁移创建独立的 SayItBetaData 子目录，且 credentials 留在默认私有目录。
+        // 正常迁移创建独立的 SayItBetaData 子目录，写入归属标记，且实时切换无须重启；credentials 留在默认私有目录。
+        let cancel = crate::cancellation::CancellationFlag::new(false);
         let mut last_progress = (0, 0);
-        let st = migrate_test_data_root(&default_root, &default_root, &target_parent, |c, t| {
-            last_progress = (c, t);
-        })
+        let outcome = migrate_test_data_root(
+            &default_root,
+            &default_root,
+            &target_parent,
+            &cancel,
+            |c, t| {
+                last_progress = (c, t);
+            },
+        )
         .unwrap();
+        let st = outcome.status;
         assert!(st.is_custom);
-        assert!(st.restart_required);
+        assert!(!st.restart_required);
+        assert!(outcome.backup_dir.is_none());
         assert_eq!(last_progress, (3, 3));
         let expected_dst = canonical_or_lexical(&target_parent).join(CUSTOM_ROOT_SUBDIR);
         assert!(expected_dst.join("mcp-config.json").is_file());
         assert!(expected_dst.join("logs/app.log").is_file());
         assert!(expected_dst.join("model-packs/m.bin").is_file());
+        assert!(crate::mcp::verify_beta_root_marker(&expected_dst).is_ok());
         assert!(!expected_dst.join("credentials").exists());
         assert!(default_root.join("credentials/vault.enc").is_file());
+        // 旧目录 MCP 授权已立即撤回
+        assert!(!crate::mcp::read_enabled(&default_root));
+        // 自定义目录不得再嵌套迁移回 default_root 子目录
+        assert!(resolve_target_root(&nested, &default_root, &expected_dst).is_err());
 
-        // 模拟重启后 active_root == configured_root，应自动解除锁定并允许恢复默认位置。
         let restarted = load_data_root_status(&default_root, &expected_dst);
         assert!(restarted.is_custom);
         assert!(!restarted.restart_required);
+        assert!(restarted.fallback_notice.is_none());
 
-        // 重置清理默认与自定义两处目录的白名单数据（含 model-packs 和 connectors），绝不触碰 credentials。
+        // 重置清理默认与自定义两处已验证归属目录的白名单数据（含 model-packs 和 connectors），绝不触碰 credentials。
         reset_isolated_test_data(&default_root, &expected_dst).unwrap();
         assert!(!expected_dst.join("model-packs").exists());
         assert!(!default_root.join("mcp-config.json").exists());
@@ -3230,6 +4081,249 @@ mod tests {
         let _ = std::fs::remove_dir_all(&target_parent);
         let _ = std::fs::remove_dir_all(&nonempty_parent);
         let _ = std::fs::remove_dir_all(prod_dir.parent().unwrap());
+    }
+
+    #[test]
+    fn migration_enforces_ownership_disk_space_cancel_rollback_non_destructive_restore_and_honest_reset() {
+        let _serial = test_data_root_lock();
+        let _restore_slot = RootSlotRestore::capture();
+        let default_root = temp_dir("dataroot-policy-default");
+        let custom_parent = temp_dir("dataroot-policy-custom-parent");
+        let unowned_dir = temp_dir("dataroot-policy-unowned");
+        let disguised_prod = temp_dir("dataroot-policy-disguised-prod");
+
+        // 1. 业务写入守卫活跃时拒绝并发迁移（释放守卫后恢复正常）
+        {
+            let _writer = try_enter_data_write().expect("acquire write guard");
+            let lock_attempt = MigrateLock::acquire_with_timeout(Duration::from_millis(40));
+            assert!(lock_attempt.is_err(), "active writer must block migration");
+        }
+
+        // 2. 不依赖目录名黑名单：包含正式版特征文件的普通目录必须被归属校验与目标校验拒绝
+        std::fs::write(disguised_prod.join("say-it-state.json"), b"{}").unwrap();
+        assert!(verify_beta_owned_root(&disguised_prod, &default_root, false).is_err());
+        assert!(resolve_target_root(&disguised_prod, &default_root, &default_root).is_err());
+
+        // 3. 来源不明（缺归属标记）的自定义目录在重置时绝不允许被清理任何文件
+        std::fs::create_dir_all(unowned_dir.join("logs")).unwrap();
+        std::fs::write(unowned_dir.join("logs/keep.log"), b"do-not-delete").unwrap();
+        assert!(reset_isolated_test_data(&default_root, &unowned_dir).is_err());
+        assert_eq!(
+            std::fs::read(unowned_dir.join("logs/keep.log")).unwrap(),
+            b"do-not-delete"
+        );
+
+        // 4. 磁盘空间不足在复制前即失败，源目录与目标目录均保持原样
+        std::fs::create_dir_all(default_root.join("logs")).unwrap();
+        std::fs::create_dir_all(default_root.join("meetings")).unwrap();
+        std::fs::write(default_root.join("logs/runtime.log"), b"log-v1").unwrap();
+        std::fs::write(default_root.join("meetings/m1.wav"), b"audio-v1").unwrap();
+        std::fs::write(default_root.join("subtitle-filter.json"), b"{\"enabled\":true}").unwrap();
+        let cancel = crate::cancellation::CancellationFlag::new(false);
+        let low_space = migrate_test_data_root_impl(
+            &default_root,
+            &default_root,
+            &custom_parent,
+            &cancel,
+            MigrationFaults {
+                free_bytes: Some(1024),
+                fail_after_files: None,
+            },
+            |_, _| {},
+        );
+        assert!(low_space.is_err());
+        assert!(!custom_parent.join(CUSTOM_ROOT_SUBDIR).exists());
+        assert!(!default_root.join(POINTER_FILE).exists());
+
+        // 5. 复制中途失败回滚：清理新建文件与目录，保留源数据且指针未改
+        let mid_fail = migrate_test_data_root_impl(
+            &default_root,
+            &default_root,
+            &custom_parent,
+            &cancel,
+            MigrationFaults {
+                free_bytes: None,
+                fail_after_files: Some(1),
+            },
+            |_, _| {},
+        );
+        assert!(mid_fail.is_err());
+        assert!(!custom_parent.join(CUSTOM_ROOT_SUBDIR).exists());
+        assert!(!default_root.join(POINTER_FILE).exists());
+        assert_eq!(
+            std::fs::read(default_root.join("logs/runtime.log")).unwrap(),
+            b"log-v1"
+        );
+
+        // 6. 复制进行中（已复制第 1 个文件后）用户取消迁移：立即中止并完整回滚已复制产物
+        let mid_cancel = crate::cancellation::CancellationFlag::new(false);
+        let mut saw_first_file = false;
+        let cancelled_res = migrate_test_data_root(
+            &default_root,
+            &default_root,
+            &custom_parent,
+            &mid_cancel,
+            |copied, _| {
+                if copied >= 1 {
+                    saw_first_file = true;
+                    mid_cancel.store(true, Ordering::Release);
+                }
+            },
+        );
+        assert!(saw_first_file, "should have copied at least one file before cancel");
+        assert!(cancelled_res.is_err());
+        assert!(!custom_parent.join(CUSTOM_ROOT_SUBDIR).exists());
+        assert!(!default_root.join(POINTER_FILE).exists());
+
+        // 7. 正常迁移至自定义目录并产生新数据，同时在默认目录留下旧数据 -> 恢复默认目录时先测试中断回滚，再测试无损备份恢复
+        let migrated = migrate_test_data_root(
+            &default_root,
+            &default_root,
+            &custom_parent,
+            &cancel,
+            |_, _| {},
+        )
+        .unwrap();
+        let custom_dir = migrated.status.configured_root.clone();
+        std::fs::write(custom_dir.join("logs/runtime.log"), b"log-v2-from-custom").unwrap();
+        std::fs::write(default_root.join("logs/runtime.log"), b"old-default-precious").unwrap();
+
+        // 7a. 恢复默认目录中途失败 -> 必须把 default_root 原有文件完好恢复到原位
+        let restore_fail = migrate_test_data_root_impl(
+            &default_root,
+            &custom_dir,
+            &default_root,
+            &cancel,
+            MigrationFaults {
+                free_bytes: None,
+                fail_after_files: Some(2),
+            },
+            |_, _| {},
+        );
+        assert!(restore_fail.is_err());
+        assert_eq!(
+            std::fs::read(default_root.join("logs/runtime.log")).unwrap(),
+            b"old-default-precious",
+            "failed restore-to-default must restore original default file"
+        );
+        assert!(default_root.join(POINTER_FILE).is_file());
+
+        // 7b. 恢复默认目录成功 -> 新数据成为生效文件，原默认目录同名旧文件无损备份在 migrated-backups/，绝不静默覆盖
+        let restored = migrate_test_data_root(
+            &default_root,
+            &custom_dir,
+            &default_root,
+            &cancel,
+            |_, _| {},
+        )
+        .unwrap();
+        assert!(!restored.status.is_custom);
+        assert!(!default_root.join(POINTER_FILE).exists());
+        assert_eq!(
+            std::fs::read(default_root.join("logs/runtime.log")).unwrap(),
+            b"log-v2-from-custom"
+        );
+        let backup_dir = restored
+            .backup_dir
+            .expect("restore-to-default must preserve pre-existing files in backup dir");
+        assert_eq!(
+            std::fs::read(backup_dir.join("logs/runtime.log")).unwrap(),
+            b"old-default-precious"
+        );
+
+        // 7c. 外置自定义目录失效后启动自动回退默认目录：UI 不得被永久锁定，且可直接恢复默认清理失效指针
+        let missing_dir = custom_parent.join("unplugged-drive").join(CUSTOM_ROOT_SUBDIR);
+        let stale_ptr = serde_json::to_vec_pretty(&PointerFile {
+            root: missing_dir.to_string_lossy().into_owned(),
+        })
+        .unwrap();
+        std::fs::write(default_root.join(POINTER_FILE), stale_ptr).unwrap();
+        let fallback_status = load_data_root_status(&default_root, &default_root);
+        assert!(fallback_status.is_custom);
+        assert!(!fallback_status.restart_required, "fallback to default must not lock UI");
+        assert!(fallback_status.fallback_notice.is_some());
+        let cleaned = migrate_test_data_root(
+            &default_root,
+            &default_root,
+            &default_root,
+            &cancel,
+            |_, _| {},
+        )
+        .unwrap();
+        assert!(!cleaned.status.is_custom);
+        assert!(cleaned.status.fallback_notice.is_none());
+        assert!(!default_root.join(POINTER_FILE).exists());
+
+        // 8. Windows NTFS 目录联接点（junction）自身及作为祖先路径时必须被拒绝
+        #[cfg(windows)]
+        {
+            let junc_real = temp_dir("dataroot-policy-junc-real");
+            let junc_host = temp_dir("dataroot-policy-junc-host");
+            let junc_link = junc_host.join("junc");
+            let status = std::process::Command::new("cmd")
+                .args([
+                    "/C",
+                    "mklink",
+                    "/J",
+                    junc_link.to_string_lossy().as_ref(),
+                    junc_real.to_string_lossy().as_ref(),
+                ])
+                .status();
+            if status.is_ok_and(|s| s.success()) {
+                assert!(resolve_target_root(&junc_link, &default_root, &default_root).is_err());
+                let child_in_junc = junc_link.join("child");
+                std::fs::create_dir_all(&child_in_junc).unwrap();
+                assert!(resolve_target_root(&child_in_junc, &default_root, &default_root).is_err());
+                let _ = std::fs::remove_dir(&junc_link);
+            }
+            let _ = std::fs::remove_dir_all(&junc_real);
+            let _ = std::fs::remove_dir_all(&junc_host);
+        }
+
+        // 9. 实时切换验证：进程内 cached_effective_data_dir 立即指向新目录，无重启分裂窗口
+        let live_parent = temp_dir("dataroot-policy-live-parent");
+        commit_active_root(canonical_or_lexical(&default_root));
+        let live_out = migrate_test_data_root(
+            &default_root,
+            &default_root,
+            &live_parent,
+            &cancel,
+            |_, _| {},
+        )
+        .unwrap();
+        assert!(!live_out.status.restart_required);
+        assert_eq!(live_out.status.active_root, live_out.status.configured_root);
+        assert_eq!(
+            cached_effective_data_dir().as_deref(),
+            Some(live_out.status.configured_root.as_path())
+        );
+
+        // 10. 重置前探测 storage.json 可写性：若 storage.json 只读，必须在删除任何磁盘文件前失败
+        let storage_path = default_root.join("storage.json");
+        std::fs::write(&storage_path, b"{}").unwrap();
+        let mut perms = std::fs::metadata(&storage_path).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&storage_path, perms).unwrap();
+        assert!(reset_isolated_test_data(&default_root, &live_out.status.configured_root).is_err());
+        assert!(
+            live_out.status.configured_root.join("logs/runtime.log").is_file(),
+            "read-only storage.json must abort reset before deleting files"
+        );
+        let mut perms = std::fs::metadata(&storage_path).unwrap().permissions();
+        perms.set_readonly(false);
+        std::fs::set_permissions(&storage_path, perms).unwrap();
+
+        reset_isolated_test_data(&default_root, &live_out.status.configured_root).unwrap();
+        assert_eq!(
+            cached_effective_data_dir().as_deref(),
+            Some(canonical_or_lexical(&default_root).as_path())
+        );
+        let _ = std::fs::remove_dir_all(&live_parent);
+
+        let _ = std::fs::remove_dir_all(&default_root);
+        let _ = std::fs::remove_dir_all(&custom_parent);
+        let _ = std::fs::remove_dir_all(&unowned_dir);
+        let _ = std::fs::remove_dir_all(&disguised_prod);
     }
 
     #[test]

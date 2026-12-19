@@ -105,6 +105,13 @@ impl Job {
         if !active() {
             return result;
         }
+        let _write_guard = match crate::settings_ext::try_enter_data_write() {
+            Ok(guard) => guard,
+            Err(_) => return result,
+        };
+        let trace_dir = crate::settings_ext::cached_effective_data_dir()
+            .map(|d| d.join("dev-traces"))
+            .unwrap_or_else(|| trace.directory.clone());
         let time = chrono::Local::now().timestamp_millis();
         let id = format!("{}-{}", time, uuid::Uuid::new_v4());
         let mut errors = Vec::new();
@@ -116,7 +123,7 @@ impl Job {
             && !raw.is_empty()
             && let Ok(text) = &result
         {
-            let path = trace.directory.join("samples");
+            let path = trace_dir.join("samples");
             let sample = json!({
                 "time":time,"traceId":id,"rawText":raw,"outputText":text,
                 "asrModel":self.settings.speech_model(Recognition::Dictation),
@@ -140,7 +147,7 @@ impl Job {
         }
         if let Some(audio) = record
             && active()
-            && let Err(e) = audio.save(&trace.directory, &id, active)
+            && let Err(e) = audio.save(&trace_dir, &id, active)
         {
             errors.push(format!("录音保存失败：{e}"));
         }

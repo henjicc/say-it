@@ -238,6 +238,14 @@ impl ImeRuntime {
         self.neural_error.try_set(String::new());
     }
 
+    pub fn is_running(self) -> bool {
+        self.daemon
+            .get()
+            .lock()
+            .ok()
+            .is_some_and(|guard| guard.is_some())
+    }
+
     pub async fn stop_and_wait(self) {
         self.daemon_gen.with(|g| *g = g.wrapping_add(1));
         let slot = self.daemon.get();
@@ -332,7 +340,7 @@ impl ImeRuntime {
         });
     }
 
-    fn start_daemon(self, s: Studio, on_ready_msg: Option<&'static str>) {
+    pub(crate) fn start_daemon(self, s: Studio, on_ready_msg: Option<&'static str>) {
         if let Some(reason) = ime_isolation_block_reason()
             && let ImeActionPlan::Blocked(msg) =
                 plan_ime_action(ImeLifecycleAction::StartupAutoRestore, reason)
@@ -342,7 +350,7 @@ impl ImeRuntime {
             self.error.try_set(msg);
             return;
         }
-        if s.preview || self.busy.get_untracked() {
+        if s.preview || self.busy.get_untracked() || crate::settings_ext::is_data_root_op_active() {
             return;
         }
         let Some(data_root) = crate::settings_ext::effective_data_dir() else {
@@ -447,7 +455,7 @@ impl ImeRuntime {
             s.prefs.update(|p| p.ime.enabled = true);
             return;
         }
-        if self.busy.get_untracked() {
+        if self.busy.get_untracked() || crate::settings_ext::is_data_root_op_active() {
             return;
         }
         let Some(data_root) = crate::settings_ext::effective_data_dir() else {
@@ -591,7 +599,7 @@ impl ImeRuntime {
             s.prefs.update(|p| p.ime.enabled = false);
             return;
         }
-        if self.busy.get_untracked() {
+        if self.busy.get_untracked() || crate::settings_ext::is_data_root_op_active() {
             return;
         }
         self.busy.try_set(true);

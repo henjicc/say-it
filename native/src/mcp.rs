@@ -169,20 +169,7 @@ pub fn ensure_beta_root_marker(dir: &Path) -> Result<(), String> {
     if !dir.is_absolute() || touches_production_dir(dir) {
         return Err("数据目录非法或指向正式版目录，拒绝写入原生测试版归属标记".into());
     }
-    // 校验已存在的最近祖先非链接且非正式版目录，避免 `create_dir_all` 穿越符号链接。
-    for ancestor in dir.ancestors() {
-        if let Ok(meta) = std::fs::symlink_metadata(ancestor) {
-            if is_link_or_junction(&meta) || !meta.is_dir() {
-                return Err("数据目录或其祖先路径包含符号链接或非目录，已拒绝".into());
-            }
-            if let Ok(canon) = std::fs::canonicalize(ancestor).map(strip_verbatim)
-                && touches_production_dir(&canon)
-            {
-                return Err("数据目录真实路径指向正式版目录，已拒绝".into());
-            }
-            break;
-        }
-    }
+    crate::settings_ext::verify_no_link_in_ancestors(dir)?;
     std::fs::create_dir_all(dir).map_err(|e| format!("创建数据目录失败：{e}"))?;
     let canon = validate_existing_beta_dir(dir)?;
     let marker_path = canon.join(BETA_ROOT_MARKER_FILE);
@@ -287,6 +274,7 @@ pub fn read_proposal(dir: &Path) -> Option<PersonaProposal> {
 }
 
 pub fn dismiss_proposal(dir: &Path) -> Result<(), String> {
+    let _write_guard = crate::settings_ext::try_enter_data_write()?;
     let canon = validate_existing_beta_dir(dir)?;
     let path = canon.join(PROPOSAL_FILE);
     if let Ok(meta) = std::fs::symlink_metadata(&path)
@@ -380,6 +368,7 @@ fn remove_file_if_regular(path: &Path) {
 }
 
 pub fn set_enabled(dir: &Path, enabled: bool) -> Result<McpStatus, String> {
+    let _write_guard = crate::settings_ext::try_enter_data_write()?;
     let canon = if enabled {
         ensure_beta_root_marker(dir)?;
         validate_existing_beta_dir(dir)?
@@ -479,6 +468,7 @@ pub fn sync_history_snapshot(
     history_enabled: bool,
     save_history: bool,
 ) -> Result<(), String> {
+    let _write_guard = crate::settings_ext::try_enter_data_write()?;
     let canon = validate_existing_beta_dir(dir)?;
     if !read_enabled(&canon) {
         remove_file_if_regular(&canon.join(NSH_MCP_HISTORY_FILE));
@@ -527,6 +517,7 @@ pub fn sync_history_snapshot(
 }
 
 pub fn sync_persona_snapshot(dir: &Path, data: &PersonaSnapshotData) -> Result<(), String> {
+    let _write_guard = crate::settings_ext::try_enter_data_write()?;
     let canon = validate_existing_beta_dir(dir)?;
     if !read_enabled(&canon) {
         remove_file_if_regular(&canon.join(NSH_MCP_PERSONA_FILE));
@@ -574,6 +565,7 @@ pub fn save_subtitle_filter_file(
     dir: &Path,
     config: &SubtitleFilterConfig,
 ) -> Result<(SubtitleFilterConfig, FileStamp), String> {
+    let _write_guard = crate::settings_ext::try_enter_data_write()?;
     ensure_beta_root_marker(dir)?;
     let canon = validate_existing_beta_dir(dir)?;
     let sanitized = sanitize_subtitle_filter_config(config.clone());
@@ -826,6 +818,7 @@ mod tests {
 
     #[test]
     fn mcp_config_toggles_atomically_emits_strict_args_and_cleans_snapshots_on_disable() {
+        let _serial = crate::settings_ext::test_data_root_lock();
         let dir = std::env::temp_dir().join(format!("sayit-nsh-mcpcfg-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         assert!(!read_enabled(&dir));
@@ -863,6 +856,7 @@ mod tests {
 
     #[test]
     fn subtitle_filter_bridge_prevents_aba_split_and_stale_poll_overwrite() {
+        let _serial = crate::settings_ext::test_data_root_lock();
         let dir = std::env::temp_dir().join(format!("sayit-nsh-mcpsf-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         ensure_beta_root_marker(&dir).unwrap();
@@ -945,6 +939,7 @@ mod tests {
 
     #[test]
     fn native_mcp_real_stdio_e2e_roundtrip_and_revocation() {
+        let _serial = crate::settings_ext::test_data_root_lock();
         let (bin, ready) = resolve_mcp_binary();
         let require_bin = std::env::var_os("SAYIT_MCP_REQUIRE_BIN").is_some();
         if !ready {

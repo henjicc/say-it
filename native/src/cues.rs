@@ -182,8 +182,12 @@ async fn custom(slot: usize) -> Result<bool, String> {
     let Some(file) = pick_paths(dialog).await?.and_then(|v| v.into_iter().next()) else {
         return Ok(false);
     };
-    let dir = directory().ok_or("无法打开提示音目录")?;
+    let _ = directory().ok_or("无法打开提示音目录")?;
     nsh_core::element::blocking(move || {
+        let _write_guard = crate::settings_ext::try_enter_data_write()?;
+        let dir = crate::settings_ext::cached_effective_data_dir()
+            .map(|d| d.join("cues"))
+            .ok_or("无法打开提示音目录")?;
         let data = engine::import_sound(&file)?;
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         services::write_private_file_atomically(&dir.join(FILES[slot]), &data)

@@ -101,6 +101,11 @@ fn samples(time: Duration) -> usize {
 
 impl Job {
     pub fn record_meeting(&self, dir: &Path) -> Result<(PathBuf, String), String> {
+        let _write_guard = crate::settings_ext::try_enter_data_write()?;
+        let live_dir = crate::settings_ext::cached_effective_data_dir()
+            .map(|r| r.join("meetings"))
+            .unwrap_or_else(|| dir.to_path_buf());
+        let dir = live_dir.as_path();
         let stopped = || self.stop.requested();
         if stopped() {
             return Err("已取消录音".into());
