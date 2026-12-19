@@ -153,6 +153,10 @@ const NON_INPUT_CONTROL_TYPES: [UIA_CONTROLTYPE_ID; 19] = [
     UIA_TreeItemControlTypeId,
 ];
 
+pub(super) fn is_non_input_control_type(control_type: UIA_CONTROLTYPE_ID) -> bool {
+    NON_INPUT_CONTROL_TYPES.contains(&control_type)
+}
+
 /// 连击命中时额外排除的窗口框架与纯装饰控件，避免在标题栏、状态栏、菜单栏或分隔线上误触发。
 const RAPID_CLICK_CHROME_CONTROL_TYPES: [UIA_CONTROLTYPE_ID; 6] = [
     UIA_HeaderControlTypeId,

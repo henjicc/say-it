@@ -28,8 +28,13 @@ pub(crate) enum DynamicKind {
     },
     /// 用户手动选中的文字。
     Selection { text: String },
-    /// 鼠标停留或绕圈处的文字。`exact` 为真表示按坐标直接读到的原文或控件名称，为假是截图识别的。
-    Pointer { text: String, exact: bool },
+    /// 鼠标停留或绕圈处的文字。`exact` 为真表示按坐标直接读到的原文或控件名称，为假是截图识别的；
+    /// `intentional` 为真表示用户主动绕圈指示，普通移动停顿为假（只作上下文参考，不往正文插括号）。
+    Pointer {
+        text: String,
+        exact: bool,
+        intentional: bool,
+    },
 }
 
 /// 整段动态上下文的字数上限。选中和指着的文字排在前面，超出时先丢最早的窗口文字。
@@ -167,6 +172,13 @@ const CIRCLE_PATH_RATIO: f64 = 3.0;
 const CIRCLE_MAX_DIAGONAL: f64 = 240.0;
 const CIRCLE_MIN_PATH: f64 = 300.0;
 
+/// 认出一次鼠标指向的动作方式：普通停顿只写入上下文供模型参考，主动绕圈才视为明确指示。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PointerGesture {
+    Dwell,
+    Circle,
+}
+
 /// 从光标轨迹里认出「指着某处」：移到新位置后停住，或绕着一处画圈。
 pub(crate) struct PointerTracker {
     anchor: (i32, i32),
@@ -180,8 +192,8 @@ impl PointerTracker {
         Self { anchor: start, dwell: None, dwell_reported: false, trail: VecDeque::new() }
     }
 
-    /// 喂入一个采样点，认出指向时返回指着的屏幕坐标。
-    pub(crate) fn push(&mut self, at_ms: u64, x: i32, y: i32) -> Option<(i32, i32)> {
+    /// 喂入一个采样点，认出指向时返回指着的屏幕坐标及动作方式。
+    pub(crate) fn push(&mut self, at_ms: u64, x: i32, y: i32) -> Option<((i32, i32), PointerGesture)> {
         self.trail.push_back((at_ms, x, y));
         while self.trail.front().is_some_and(|(t, _, _)| at_ms - t > CIRCLE_WINDOW_MS) {
             self.trail.pop_front();
@@ -191,7 +203,7 @@ impl PointerTracker {
             self.anchor = center;
             self.dwell = None;
             self.dwell_reported = true;
-            return Some(center);
+            return Some((center, PointerGesture::Circle));
         }
         match self.dwell {
             Some((_, dx, dy)) if distance((dx, dy), (x, y)) <= DWELL_RADIUS as f64 => {}
@@ -209,7 +221,7 @@ impl PointerTracker {
         }
         self.dwell_reported = true;
         self.anchor = (dx, dy);
-        Some((dx, dy))
+        Some(((dx, dy), PointerGesture::Dwell))
     }
 
     fn circle(&self) -> Option<(i32, i32)> {
@@ -368,7 +380,7 @@ mod tests {
                 window(1200, true, &["标题", "新段落"]),
                 window(2500, false, &["新段落"]),
                 DynamicEntry { at_ms: 3000, kind: DynamicKind::Selection { text: " 选中的字 ".into() } },
-                DynamicEntry { at_ms: 4100, kind: DynamicKind::Pointer { text: "导出设置".into(), exact: true } },
+                DynamicEntry { at_ms: 4100, kind: DynamicKind::Pointer { text: "导出设置".into(), exact: true, intentional: false } },
             ],
             &["标题".into()],
         );
@@ -401,7 +413,7 @@ mod tests {
         assert!((0..30).all(|step| tracker.push(step * 33, 100, 100).is_none()));
         assert!(tracker.push(1_000, 400, 300).is_none());
         let pointed = (0..20).find_map(|step| tracker.push(1_033 + step * 33, 402, 301));
-        assert_eq!(pointed, Some((400, 300)));
+        assert_eq!(pointed, Some(((400, 300), PointerGesture::Dwell)));
         // 同一处继续停着不再重复报告。
         assert!((0..20).all(|step| tracker.push(1_700 + step * 33, 401, 300).is_none()));
     }
@@ -413,7 +425,8 @@ mod tests {
             let angle = step as f64 * 0.5;
             tracker.push(step * 33, 500 + (60.0 * angle.cos()) as i32, 300 + (40.0 * angle.sin()) as i32)
         });
-        let (x, y) = pointed.expect("绕圈应当被认出");
+        let ((x, y), gesture) = pointed.expect("绕圈应当被认出");
+        assert_eq!(gesture, PointerGesture::Circle);
         assert!((x - 500).abs() <= 10 && (y - 300).abs() <= 10);
     }
 
@@ -473,7 +486,7 @@ mod tests {
 
     #[test]
     fn nearly_identical_pointings_merge_into_one_line_with_every_time() {
-        let pointer = |at_ms: u64, text: &str| DynamicEntry { at_ms, kind: DynamicKind::Pointer { text: text.into(), exact: false } };
+        let pointer = |at_ms: u64, text: &str| DynamicEntry { at_ms, kind: DynamicKind::Pointer { text: text.into(), exact: false, intentional: false } };
         let text = format_entries(
             &[
                 pointer(3_600, "费，segment-edit 每张 $0.02；我接下来写这"),

@@ -1,8 +1,9 @@
-//! 给“这个”“这里”补上所指的内容：口述里的指代词说出那一刻前后，用户正好选中了文字或用鼠标
-//! 指着某处时，在整理结果里同一个指代词后面加上「（所指的文字）」。原话一字不删，只补注。
+//! 给“这个”“这里”补上所指的内容：口述里的指代词说出那一刻前后，用户主动选中文字或用鼠标
+//! 绕圈指着某处时，在整理结果里同一个指代词后面加上「（所指的文字）」。原话一字不删，只补注。
 //! 对面看不到用户的屏幕时（对 AI 说话、语音问答）才有用，是否启用由调用方决定。
-//! 补错了会改坏用户要发出的话，所以宁可少补：只用读得准的指向（按坐标读到的原文、控件名称、选中的
-//! 文字，不用截图识别的），时间要贴得很近，指代词也只认明确当代词用的。
+//! 补错了会改坏用户要发出的话，所以宁可少补：只用高意图且读得准的操作（选中的文字，或主动绕圈
+//! 且按坐标读到的原文/控件名称；普通移动停顿与截图识别都不补注），时间要贴得很近，指代词也只认
+//! 明确当代词用的。
 use super::dynamic::{DynamicEntry, DynamicKind};
 
 /// 指代词，长的排前面：先认「这一段」再认「这」开头的短词。
@@ -97,8 +98,8 @@ fn spoken_at(spoken: &[(u64, usize)], index: usize) -> Option<i64> {
         .map(|(at, _)| *at as i64 - RECOGNITION_LAG_MS)
 }
 
-/// 给说出时间为 `at` 的指代词挑一条记录：选中的文字优先，其次时间合适的鼠标指向（只用读得准的）；
-/// 每条记录只用一次，`used` 记下已经用掉的。返回记录的位置。
+/// 给说出时间为 `at` 的指代词挑一条记录：选中的文字优先，其次时间合适的绕圈指向（只用读得准的）；
+/// 普通鼠标停顿不参与正文补注。每条记录只用一次，`used` 记下已经用掉的。返回记录的位置。
 fn pick_entry(entries: &[DynamicEntry], used: &[bool], at: i64) -> Option<usize> {
     entries
         .iter()
@@ -109,7 +110,9 @@ fn pick_entry(entries: &[DynamicEntry], used: &[bool], at: i64) -> Option<usize>
             let score = if gap > 0 { gap * AFTER_PENALTY } else { -gap };
             match &entry.kind {
                 DynamicKind::Selection { .. } => Some(((0, score), index)),
-                DynamicKind::Pointer { exact: true, .. } if (-POINT_BEFORE_MS..=POINT_AFTER_MS).contains(&gap) => {
+                DynamicKind::Pointer { exact: true, intentional: true, .. }
+                    if (-POINT_BEFORE_MS..=POINT_AFTER_MS).contains(&gap) =>
+                {
                     Some(((1, score), index))
                 }
                 _ => None,
@@ -185,7 +188,17 @@ mod tests {
     use super::*;
 
     fn pointer(at_ms: u64, text: &str) -> DynamicEntry {
-        DynamicEntry { at_ms, kind: DynamicKind::Pointer { text: text.into(), exact: true } }
+        DynamicEntry {
+            at_ms,
+            kind: DynamicKind::Pointer { text: text.into(), exact: true, intentional: true },
+        }
+    }
+
+    fn dwell(at_ms: u64, text: &str) -> DynamicEntry {
+        DynamicEntry {
+            at_ms,
+            kind: DynamicKind::Pointer { text: text.into(), exact: true, intentional: false },
+        }
     }
 
     #[test]
@@ -223,7 +236,10 @@ mod tests {
     #[test]
     fn does_not_note_from_ocr_or_non_pointing_phrases() {
         let spoken = [(1_000, 4), (2_000, 40)];
-        let ocr = DynamicEntry { at_ms: 1_000, kind: DynamicKind::Pointer { text: "ane.".into(), exact: false } };
+        let ocr = DynamicEntry {
+            at_ms: 1_000,
+            kind: DynamicKind::Pointer { text: "ane.".into(), exact: false, intentional: true },
+        };
         let near = |text: &str| [pointer(1_000, text)];
         assert_eq!(
             annotate_references("箭头所指的这个位置", "箭头所指的这个位置", &[ocr], &spoken),
@@ -272,6 +288,17 @@ mod tests {
         assert_eq!(
             annotate_references("这个，就是 data dir 的配置", "这个，就是 data-dir 的配置", &sel_flag, &spoken),
             "这个，就是 data-dir 的配置"
+        );
+        // 普通鼠标停顿只供上下文参考，即使落在指代词同一时刻且读得准也不改写正文。
+        let dwell_entries = [dwell(1_500, "Message input"), dwell(1_600, "导出设置")];
+        assert_eq!(
+            annotate_references(
+                "我的意思是下载按钮旁边那个按钮就不要加了",
+                "我的意思是下载按钮旁边那个按钮就不要加了",
+                &dwell_entries,
+                &spoken
+            ),
+            "我的意思是下载按钮旁边那个按钮就不要加了"
         );
         // 太长的所指截断。
         let long = "字".repeat(40);

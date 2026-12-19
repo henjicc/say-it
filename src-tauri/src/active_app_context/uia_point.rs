@@ -12,9 +12,11 @@ use windows::Win32::System::Ole::{
     SafeArrayUnaccessData,
 };
 use windows::Win32::UI::Accessibility::{
-    IUIAutomation, IUIAutomationElement, IUIAutomationTextPattern,
-    IUIAutomationTextRange, TextPatternRangeEndpoint_End, TextPatternRangeEndpoint_Start,
-    TextUnit_Line, UIA_TextPatternId,
+    IUIAutomation, IUIAutomationElement, IUIAutomationTextEditPattern, IUIAutomationTextPattern,
+    IUIAutomationTextRange, IUIAutomationValuePattern, TextPatternRangeEndpoint_End,
+    TextPatternRangeEndpoint_Start, TextUnit_Line, UIA_ComboBoxControlTypeId,
+    UIA_EditControlTypeId, UIA_TextEditPatternId, UIA_TextPatternId, UIA_ValuePatternId,
+    UIA_WindowControlTypeId,
 };
 
 /// 往上找能按坐标取文字（文本模式）的元素，最多找这么多层。
@@ -23,6 +25,10 @@ const LINE_CHARS: i32 = 2_000;
 const NAME_CHARS: usize = 400;
 /// 不超过这么高的控件（两行字左右）才直接用它的名称：更高的多半是面板、文档或整个窗口。
 const CONTROL_MAX_HEIGHT: i32 = 80;
+/// 光标落在高度不超过此值的当前聚焦可编辑输入框内时，视为用户正在打字/准备发送的输入区本身，
+/// 跳过本次指向也不回退 OCR（大型文档/代码编辑器高度远超此值，仍可正常指向其中文字）。
+const FOCUSED_INPUT_MAX_HEIGHT: i32 = 240;
+const FOCUSED_INPUT_ANCESTOR_DEPTH: usize = 4;
 /// 取到的那一行的边框要在光标这么多像素以内，才算光标真的指着这一行。
 const LINE_TOLERANCE: f64 = 4.0;
 
@@ -140,9 +146,18 @@ pub(crate) fn element_chain(automation: &IUIAutomation, x: i32, y: i32, depth: u
 /// 光标所在的整行原文和光标在行里的位置：从光标下的元素往上找第一个支持文本模式的元素，
 /// 按坐标取文字范围。取到的那一行的边框没有罩住光标时（有的软件会返回别处的文字）作废。
 pub(crate) fn line_at(automation: &IUIAutomation, x: i32, y: i32) -> Result<LineAt, String> {
+    let element = element_at(automation, x, y)?;
+    line_at_element(automation, element, x, y)
+}
+
+fn line_at_element(
+    automation: &IUIAutomation,
+    mut element: IUIAutomationElement,
+    x: i32,
+    y: i32,
+) -> Result<LineAt, String> {
     unsafe {
         let walker = automation.ControlViewWalker().map_err(|error| format!("取控件树失败：{error}"))?;
-        let mut element = element_at(automation, x, y)?;
         for _ in 0..TEXT_PATTERN_DEPTH {
             if let Ok(pattern) = element.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId) {
                 let at = pattern
@@ -234,26 +249,169 @@ unsafe fn safe_array_f64(array: *mut SAFEARRAY) -> Result<Vec<f64>, String> {
     Ok(std::slice::from_raw_parts(data.cast::<f64>(), count).to_vec())
 }
 
-/// 前两级：按坐标取整行再截光标所在的一小段；不行就用光标下小控件的名称。都不行时返回 `None`，
-/// 同时给出光标下的元素，调用方截图 OCR 时用它限制截取范围。
-pub(crate) fn pointed_by_uia(x: i32, y: i32) -> (Option<(String, PointSource)>, Option<ElementInfo>) {
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum UiaPointResult {
+    /// 按坐标取到原文或非输入小控件的名称。
+    Found(String, PointSource),
+    /// 光标位于当前聚焦的紧凑输入框内（如聊天输入框或其占位符），跳过本次指向且不回退 OCR。
+    FocusedInput,
+    /// 未取到文字，交由调用方按需截图 OCR；附带光标下元素用于限制截图范围。
+    Fallback(Option<ElementInfo>),
+}
+
+fn is_compact_rect_height(rect: [i32; 4], max_height: i32) -> bool {
+    let height = rect[3] - rect[1];
+    height > 0 && height <= max_height
+}
+
+/// 文本输入控件的无障碍名通常是 `Message input`、`Search` 等输入框标签，不作为鼠标指着的控件名。
+unsafe fn is_text_input_control(element: &IUIAutomationElement) -> bool {
+    let control_type = element.CurrentControlType().ok();
+    if control_type == Some(UIA_EditControlTypeId)
+        || control_type == Some(UIA_ComboBoxControlTypeId)
+    {
+        return true;
+    }
+    element
+        .GetCurrentPatternAs::<IUIAutomationTextEditPattern>(UIA_TextEditPatternId)
+        .is_ok()
+}
+
+unsafe fn is_editable_input_element(element: &IUIAutomationElement) -> bool {
+    if is_text_input_control(element) {
+        return true;
+    }
+    if element
+        .CurrentControlType()
+        .ok()
+        .is_some_and(super::windows::is_non_input_control_type)
+    {
+        return false;
+    }
+    element
+        .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+        .ok()
+        .and_then(|pattern| pattern.CurrentIsReadOnly().ok())
+        .is_some_and(|read_only| !read_only.as_bool())
+}
+
+unsafe fn is_compact_focused_input(
+    automation: &IUIAutomation,
+    leaf: &IUIAutomationElement,
+) -> bool {
+    let walker = automation.ControlViewWalker().ok();
+    let root = automation.GetRootElement().ok();
+    let mut current = leaf.clone();
+    for depth in 0..=FOCUSED_INPUT_ANCESTOR_DEPTH {
+        if current.CurrentControlType().ok() == Some(UIA_WindowControlTypeId) {
+            break;
+        }
+        if current.CurrentHasKeyboardFocus().is_ok_and(|focused| focused.as_bool())
+            && is_editable_input_element(&current)
+            && current.CurrentBoundingRectangle().is_ok_and(|rect| {
+                is_compact_rect_height(
+                    [rect.left, rect.top, rect.right, rect.bottom],
+                    FOCUSED_INPUT_MAX_HEIGHT,
+                )
+            })
+        {
+            return true;
+        }
+        if depth == FOCUSED_INPUT_ANCESTOR_DEPTH {
+            break;
+        }
+        let Some(walker) = &walker else { break };
+        let Ok(parent) = walker.GetParentElement(&current) else { break };
+        if let Some(root) = &root {
+            if automation.CompareElements(&parent, root).is_ok_and(|same| same.as_bool()) {
+                break;
+            }
+        }
+        current = parent;
+    }
+    false
+}
+
+fn control_label_candidate(
+    leaf: &ElementInfo,
+    x: i32,
+    y: i32,
+    is_text_input: bool,
+) -> Option<String> {
+    if is_text_input
+        || !leaf.contains(x, y)
+        || !is_compact_rect_height(leaf.rect, CONTROL_MAX_HEIGHT)
+        || leaf.name.trim().is_empty()
+    {
+        return None;
+    }
+    let width = (leaf.rect[2] - leaf.rect[0]).max(1) as f32;
+    let ratio = (x - leaf.rect[0]) as f32 / width;
+    super::dynamic::phrase_at(leaf.name.trim(), ratio)
+}
+
+/// 前两级：按坐标取整行再截光标所在的一小段；不行就用光标下非输入小控件的名称。
+/// 光标落在当前聚焦的紧凑输入框内时直接跳过，避免把输入框标签或占位符当作指向内容或再跑 OCR。
+pub(crate) fn pointed_by_uia(x: i32, y: i32) -> UiaPointResult {
     let _com = ComScope::enter();
-    let Ok(automation) = automation() else { return (None, None) };
-    let leaf = element_at(&automation, x, y).ok().and_then(|element| info(&element).ok());
-    if let Ok(line) = line_at(&automation, x, y) {
+    let Ok(automation) = automation() else {
+        return UiaPointResult::Fallback(None);
+    };
+    let Ok(leaf_element) = element_at(&automation, x, y) else {
+        return UiaPointResult::Fallback(None);
+    };
+    if unsafe { is_compact_focused_input(&automation, &leaf_element) } {
+        return UiaPointResult::FocusedInput;
+    }
+    let leaf = info(&leaf_element).ok();
+    if let Ok(line) = line_at_element(&automation, leaf_element.clone(), x, y) {
         if let Some(phrase) = super::dynamic::phrase_around(&line.line, line.offset) {
-            return (Some((phrase, PointSource::Text)), leaf);
+            return UiaPointResult::Found(phrase, PointSource::Text);
         }
     }
-    let control = leaf.as_ref().filter(|leaf| {
-        leaf.contains(x, y) && leaf.rect[3] - leaf.rect[1] <= CONTROL_MAX_HEIGHT && !leaf.name.trim().is_empty()
-    });
-    if let Some(leaf) = control {
-        let width = (leaf.rect[2] - leaf.rect[0]).max(1) as f32;
-        let ratio = (x - leaf.rect[0]) as f32 / width;
-        if let Some(phrase) = super::dynamic::phrase_at(leaf.name.trim(), ratio) {
-            return (Some((phrase, PointSource::Control)), Some(leaf.clone()));
+    let is_text_input = unsafe { is_text_input_control(&leaf_element) };
+    if let Some(phrase) = leaf
+        .as_ref()
+        .and_then(|leaf| control_label_candidate(leaf, x, y, is_text_input))
+    {
+        return UiaPointResult::Found(phrase, PointSource::Control);
+    }
+    UiaPointResult::Fallback(leaf)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn elem(name: &str, rect: [i32; 4]) -> ElementInfo {
+        ElementInfo {
+            control_type: String::new(),
+            name: name.into(),
+            class_name: String::new(),
+            rect,
         }
     }
-    (None, leaf)
+
+    #[test]
+    fn control_label_skips_text_inputs_and_keeps_regular_buttons() {
+        let input = elem("Message input", [100, 500, 600, 544]);
+        assert_eq!(control_label_candidate(&input, 200, 520, true), None);
+
+        let button = elem("导出设置", [100, 200, 220, 232]);
+        assert_eq!(
+            control_label_candidate(&button, 150, 216, false).as_deref(),
+            Some("导出设置")
+        );
+
+        let panel = elem("侧边栏", [0, 0, 300, 400]);
+        assert_eq!(control_label_candidate(&panel, 100, 100, false), None);
+    }
+
+    #[test]
+    fn compact_height_covers_chat_boxes_but_not_full_editors() {
+        assert!(is_compact_rect_height([0, 0, 500, 44], FOCUSED_INPUT_MAX_HEIGHT));
+        assert!(is_compact_rect_height([0, 0, 500, 240], FOCUSED_INPUT_MAX_HEIGHT));
+        assert!(!is_compact_rect_height([0, 0, 500, 600], FOCUSED_INPUT_MAX_HEIGHT));
+        assert!(!is_compact_rect_height([0, 100, 500, 100], FOCUSED_INPUT_MAX_HEIGHT));
+    }
 }

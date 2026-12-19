@@ -99,7 +99,7 @@ pub(crate) fn run(duration: Duration, cancelled: &AtomicBool) -> Result<ProbeRep
             };
             report.samples.push(Sample { t_ms, x, y, uia_ms: sampled.elapsed().as_millis() as u64, chain, error });
         }
-        let Some((px, py)) = tracker.push(t_ms, x, y) else { continue };
+        let Some(((px, py), _gesture)) = tracker.push(t_ms, x, y) else { continue };
         let result_started = Instant::now();
         let found = super::dynamic_monitor::pointed_text((px, py), &[], &closed);
         let result_ms = result_started.elapsed().as_millis() as u64;

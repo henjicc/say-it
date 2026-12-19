@@ -14,12 +14,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use super::dynamic::{
-    pointed_block, thumbnail_changed, DynamicEntry, DynamicKind, PointerTracker, POINTER_REGION,
+    pointed_block, thumbnail_changed, DynamicEntry, DynamicKind, PointerGesture, PointerTracker,
+    POINTER_REGION,
 };
 use super::model::{
     ActivationTarget, ActiveAppContextExtractionMethod, CaptureOptions, CaptureStatus,
 };
-use super::uia_point::PointSource;
+use super::uia_point::{PointSource, UiaPointResult};
 use super::windows::WindowsActiveAppContextProvider;
 use super::{ocr, screen_capture, ActiveAppContextProvider};
 use crate::providers::capabilities::OcrProvider;
@@ -255,9 +256,9 @@ fn watch_input(shared: Arc<Shared>, initial: ActivationTarget) {
         let position = cursor();
 
         if let Some((x, y)) = position {
-            if let Some(point) = tracker.push(at_ms, x, y) {
+            if let Some((point, gesture)) = tracker.push(at_ms, x, y) {
                 shared.spawn_limited(&shared.pointer_slot, &shared.pointers, MAX_POINTERS, move |shared| {
-                    read_pointer(shared, at_ms, point)
+                    read_pointer(shared, at_ms, point, gesture)
                 });
             }
         }
@@ -427,16 +428,31 @@ fn read_selection(shared: &Shared, target: ActivationTarget) {
     }
 }
 
-fn read_pointer(shared: &Shared, at_ms: u64, point: (i32, i32)) {
+fn read_pointer(shared: &Shared, at_ms: u64, point: (i32, i32), gesture: PointerGesture) {
     if let Some((text, source)) = pointed_text(point, &shared.blocked_apps, &shared.closed) {
         let redacted = super::redact::redact_sensitive_text(&text);
-        crate::development_debug_log("dynamic-context", format_args!("鼠标指向（{source:?}）：{redacted}"));
-        shared.record_new(at_ms, DynamicKind::Pointer { text, exact: source != PointSource::Ocr });
+        let action = match gesture {
+            PointerGesture::Dwell => "停留",
+            PointerGesture::Circle => "绕圈",
+        };
+        crate::development_debug_log(
+            "dynamic-context",
+            format_args!("鼠标指向（{source:?}/{action}）：{redacted}"),
+        );
+        shared.record_new(
+            at_ms,
+            DynamicKind::Pointer {
+                text,
+                exact: source != PointSource::Ocr,
+                intentional: gesture == PointerGesture::Circle,
+            },
+        );
     }
 }
 
-/// 光标指着的那一小段文字，依次试：按坐标取整行原文、光标下小控件的名称、截图识别（见
-/// `uia_point::pointed_by_uia`）。光标所在的窗口在黑名单里、或焦点在密码框时什么都不取。
+/// 光标指着的那一小段文字，依次试：按坐标取整行原文、光标下非输入小控件的名称、截图识别（见
+/// `uia_point::pointed_by_uia`）。光标所在的窗口在黑名单里、焦点在密码框或光标落在当前聚焦的
+/// 紧凑输入框内时什么都不取。
 pub(crate) fn pointed_text(
     (x, y): (i32, i32),
     blocked_apps: &[String],
@@ -449,10 +465,11 @@ pub(crate) fn pointed_text(
     {
         return None;
     }
-    let (found, leaf) = super::uia_point::pointed_by_uia(x, y);
-    if found.is_some() {
-        return found;
-    }
+    let leaf = match super::uia_point::pointed_by_uia(x, y) {
+        UiaPointResult::Found(text, source) => return Some((text, source)),
+        UiaPointResult::FocusedInput => return None,
+        UiaPointResult::Fallback(leaf) => leaf,
+    };
     ocr_pointed_text(target, (x, y), leaf.map(|leaf| leaf.rect), closed).map(|text| (text, PointSource::Ocr))
 }
 
