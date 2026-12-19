@@ -360,12 +360,11 @@ fn ai(s: Studio, pro: bool) -> View {
         )
 }
 
-fn execution_mode(s: Studio) -> View {
+pub(crate) fn execution_segments(s: Studio) -> View {
     use ExecutionMode::*;
     let mode = computed(move || s.prefs.with(|p| p.execution));
-    let t = theme();
     let blocked = move || s.mode_locked();
-    let options = segments(
+    segments(
         &["自定义", "纯本地", "纯云端"],
         move || mode.get() as usize,
         move |i| {
@@ -375,7 +374,15 @@ fn execution_mode(s: Studio) -> View {
             }
             s.switch_execution(next);
         },
-    );
+    )
+}
+
+fn execution_mode(s: Studio) -> View {
+    use ExecutionMode::*;
+    let mode = computed(move || s.prefs.with(|p| p.execution));
+    let t = theme();
+    let blocked = move || s.mode_locked();
+    let options = execution_segments(s);
     view()
         .child(
             row(
@@ -2273,6 +2280,53 @@ pub(crate) fn slider(
     units: i32,
     format: fn(i32) -> String,
 ) -> View {
+    let (track, value) = slider_parts(name, (min, max, step), reset, read, write, units, format);
+    row(
+        name,
+        view()
+            .flex_row()
+            .items_center()
+            .w(px(256.))
+            .max_w(relative(0.74))
+            .gap(px(8.))
+            .child(track)
+            .child(value),
+    )
+}
+
+pub(crate) fn orb_slider(
+    name: &'static str,
+    bounds: (i32, i32, i32),
+    reset: i32,
+    read: impl Fn() -> i32 + 'static,
+    write: impl Fn(i32) + Copy + 'static,
+) -> View {
+    let (track, value) = slider_parts(name, bounds, reset, read, write, 1, |n| format!("{n}%"));
+    view()
+        .h(px(44.))
+        .flex_none()
+        .justify_between()
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .h(px(20.))
+                .child(line(name, 13., theme().fg))
+                .child(value),
+        )
+        .child(view().flex_row().items_center().h(px(20.)).child(track))
+}
+
+fn slider_parts(
+    name: &'static str,
+    (min, max, step): (i32, i32, i32),
+    reset: i32,
+    read: impl Fn() -> i32 + 'static,
+    write: impl Fn(i32) + Copy + 'static,
+    units: i32,
+    format: fn(i32) -> String,
+) -> (View, AnyElement) {
     let t = theme();
     let current = computed(read);
     let ratio = move || (current.get() - min) as f32 / (max - min) as f32;
@@ -2303,126 +2357,117 @@ pub(crate) fn slider(
                 .round() as i32)
                 * step)
     };
-    row(
-        name,
-        view()
-            .flex_row()
-            .items_center()
-            .w(px(256.))
-            .max_w(relative(0.74))
-            .gap(px(8.))
-            .child(
+    let track = view()
+        .flex_1()
+        .min_w(px(0.))
+        .relative()
+        .h(px(20.))
+        .px(px(7.))
+        .tooltip(line("双击恢复默认值", 12., t.fg))
+        .on_mouse_enter(move |_: &MouseEvent| hover.set(true))
+        .on_mouse_leave(move |_: &MouseEvent| hover.set(false))
+        .justify_center()
+        .focusable(true)
+        .label(crate::i18n::t(name).into_owned())
+        .cursor_pointer()
+        .pointer_events(nsh_core::PointerEvents::BoxOnly)
+        .focus_visible(move |v| v.outline(px(1.)).outline_color(rgb(t.accent)))
+        .on_layout(move |b: &Bounds<Points>| width.set(b.size.width.0))
+        .claim_touches(TouchClaim::on_move())
+        .on_responder_move(move |e: &ResponderEvent| seek(e.location.x.0))
+        .on_press(move |e: &PressEvent| {
+            if e.clicks == 2 {
+                set(reset)
+            } else if e.clicks == 1 {
+                seek(e.position.x.0)
+            }
+        })
+        .on_key_down(move |e: &KeyEvent| match e.key.as_ref() {
+            "Home" => set(min),
+            "End" => set(max),
+            "ArrowLeft" | "ArrowDown" => set(current.get_untracked() - step),
+            "ArrowRight" | "ArrowUp" => set(current.get_untracked() + step),
+            _ => {}
+        })
+        .child(
+            view().rounded_full().h(px(4.)).bg(rgb(t.strong)).child(
                 view()
-                    .flex_1()
-                    .min_w(px(0.))
-                    .relative()
-                    .h(px(20.))
-                    .px(px(7.))
-                    .tooltip(line("双击恢复默认值", 12., t.fg))
-                    .on_mouse_enter(move |_: &MouseEvent| hover.set(true))
-                    .on_mouse_leave(move |_: &MouseEvent| hover.set(false))
-                    .justify_center()
-                    .focusable(true)
-                    .label(crate::i18n::t(name).into_owned())
-                    .cursor_pointer()
-                    .pointer_events(nsh_core::PointerEvents::BoxOnly)
-                    .focus_visible(move |v| v.outline(px(1.)).outline_color(rgb(t.accent)))
-                    .on_layout(move |b: &Bounds<Points>| width.set(b.size.width.0))
-                    .claim_touches(TouchClaim::on_move())
-                    .on_responder_move(move |e: &ResponderEvent| seek(e.location.x.0))
-                    .on_press(move |e: &PressEvent| {
-                        if e.clicks == 2 {
-                            set(reset)
-                        } else if e.clicks == 1 {
-                            seek(e.position.x.0)
-                        }
-                    })
-                    .on_key_down(move |e: &KeyEvent| match e.key.as_ref() {
-                        "Home" => set(min),
-                        "End" => set(max),
-                        "ArrowLeft" | "ArrowDown" => set(current.get_untracked() - step),
-                        "ArrowRight" | "ArrowUp" => set(current.get_untracked() + step),
-                        _ => {}
-                    })
-                    .child(
-                        view().rounded_full().h(px(4.)).bg(rgb(t.strong)).child(
-                            view()
-                                .h_full()
-                                .rounded_full()
-                                .bg(rgb(accent()))
-                                .w(move || Length::from(relative(ratio()))),
-                        ),
-                    )
-                    .child(
-                        view()
-                            .absolute()
-                            .left(move || Length::from(px(ratio() * (width.get() - 14.))))
-                            .w(px(14.))
-                            .h(px(14.))
-                            .transition_transform()
-                            .duration(duration(FAST))
-                            .ease_out()
-                            .scale(move || if hover.get() { 1.12_f32 } else { 1. })
-                            .rounded_full()
-                            .border_1()
-                            .border_color(rgba(0x0f172a24))
-                            .shadow(vec![layer(1., 4., 0., 0x0000003d)])
-                            .bg(rgb(0xffffff)),
-                    ),
+                    .h_full()
+                    .rounded_full()
+                    .bg(rgb(accent()))
+                    .w(move || Length::from(relative(ratio()))),
+            ),
+        )
+        .child(
+            view()
+                .absolute()
+                .left(move || Length::from(px(ratio() * (width.get() - 14.))))
+                .w(px(14.))
+                .h(px(14.))
+                .transition_transform()
+                .duration(duration(FAST))
+                .ease_out()
+                .scale(move || if hover.get() { 1.12_f32 } else { 1. })
+                .rounded_full()
+                .border_1()
+                .border_color(rgba(0x0f172a24))
+                .shadow(vec![layer(1., 4., 0., 0x0000003d)])
+                .bg(rgb(0xffffff)),
+        );
+    let value = dynamic(move || {
+        if editing.get() {
+            let input = element_ref();
+            let select = input.clone();
+            on_key_with(
+                "escape",
+                KeyOptions {
+                    when: nsh_core::keymap::When::Always,
+                    for_focus: true,
+                    ..Default::default()
+                },
+                move |_| editing.set(false),
+            );
+            return editor(
+                name,
+                "",
+                22.,
+                move || draft.get(),
+                move |v| draft.set(v.to_owned()),
             )
-            .child(dynamic(move || {
-                if editing.get() {
-                    let input = element_ref();
-                    let select = input.clone();
-                    on_key_with(
-                        "escape",
-                        KeyOptions {
-                            when: nsh_core::keymap::When::Always,
-                            for_focus: true,
-                            ..Default::default()
-                        },
-                        move |_| editing.set(false),
-                    );
-                    return editor(
-                        name,
-                        "",
-                        22.,
-                        move || draft.get(),
-                        move |v| draft.set(v.to_owned()),
-                    )
-                    .element_ref(&input)
-                    .auto_focus(true)
-                    .on_focus(move || select.select_all())
-                    .on_blur(commit)
-                    .on_submit(move |_: &str| commit())
-                    .w(px(56.))
-                    .flex_none()
-                    .rounded(px(4.))
-                    .px(px(4.))
-                    .py(px(0.))
-                    .text_right()
+            .element_ref(&input)
+            .auto_focus(true)
+            .on_focus(move || select.select_all())
+            .on_blur(commit)
+            .on_submit(move |_: &str| commit())
+            .w(px(56.))
+            .flex_none()
+            .rounded(px(4.))
+            .px(px(4.))
+            .py(px(0.))
+            .text_right()
+            .text_size(px(12.))
+            .border_color(rgb(t.accent))
+            .into_element();
+        }
+        action(name, begin)
+            .min_w(px(52.))
+            .flex_none()
+            .h(px(22.))
+            .px(px(4.))
+            .rounded(px(4.))
+            .justify_end()
+            .tooltip(line("点击输入数值", 12., t.fg))
+            .child(
+                text(move || format(current.get()))
+                    .font_family(FONT)
                     .text_size(px(12.))
-                    .border_color(rgb(t.accent))
-                    .into_element();
-                }
-                action(name, begin)
-                    .min_w(px(52.))
-                    .flex_none()
-                    .h(px(22.))
-                    .px(px(4.))
-                    .rounded(px(4.))
-                    .justify_end()
-                    .tooltip(line("点击输入数值", 12., t.fg))
-                    .child(
-                        text(move || format(current.get()))
-                            .font_family(FONT)
-                            .text_size(px(12.))
-                            .text_color(rgb(t.muted))
-                            .text_right(),
-                    )
-                    .into_element()
-            })),
-    )
+                    .text_color(rgb(t.muted))
+                    .text_right(),
+            )
+            .into_element()
+    })
+    .into_element();
+    (track, value)
 }
 
 // 按显示单位输入，按存储刻度取整；先限幅，避免超长粘贴值在转整数后溢出。

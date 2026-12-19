@@ -417,11 +417,7 @@ fn desktop_app() -> AnyElement {
 }
 
 #[cfg(any(windows, target_os = "macos"))]
-fn open_orb_settings(s: Studio) {
-    s.go(Page::Dictation);
-    s.tab.set(2);
-    studio_window(s);
-}
+mod orb_menu;
 
 #[cfg(any(windows, target_os = "macos"))]
 fn orb_button(s: Studio, side: f32, active: bool, start: impl Fn() + 'static) -> View {
@@ -460,7 +456,7 @@ fn orb_button(s: Studio, side: f32, active: bool, start: impl Fn() + 'static) ->
                     s.cancel_active();
                 }
             } else {
-                open_orb_settings(s);
+                orb_menu::open(s);
             }
         })
         .child(icon(

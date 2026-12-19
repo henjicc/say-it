@@ -297,7 +297,10 @@ fn handle(s: Studio, event: Trigger, attrs: &WindowAttributes, pending: Signal<u
             let timer_window = window.clone();
             spawn(async move {
                 timer(Duration::from_secs(5)).await;
-                if !active.get_untracked() {
+                while s.orb_menu.try_get() == Some(true) {
+                    timer(Duration::from_millis(250)).await;
+                }
+                if active.try_get() == Some(false) {
                     timer_window.close()
                 }
             });

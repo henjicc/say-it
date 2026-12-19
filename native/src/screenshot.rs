@@ -998,6 +998,15 @@ fn Preview() -> impl IntoElement {
             .child(delivery::capsule(s))
             .into_element();
     }
+    if scenario_tag.as_deref() == Some("orbmenu") {
+        return view()
+            .flex_1()
+            .bg(rgb(theme().stage))
+            .items_center()
+            .justify_center()
+            .child(crate::orb_menu::body(s, || {}, || {}))
+            .into_element();
+    }
     workspace::workspace(s).into_element()
 }
 
