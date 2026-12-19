@@ -258,6 +258,11 @@ pub fn list(s: Studio, pro: bool) -> View {
     };
     #[cfg(not(windows))]
     let initial = 0;
+    let initial = s
+        .downloads
+        .progress
+        .get_untracked()
+        .map_or(initial, |p| describe(p.pack).0);
     let kind = signal(initial);
     let filter = signal(0usize);
     view()

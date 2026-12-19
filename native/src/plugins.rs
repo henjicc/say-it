@@ -65,6 +65,7 @@ fn request(
 
 #[derive(Clone)]
 enum Pending {
+    Model(crate::packs::Pack),
     Install(PathBuf, Inspection),
     Remove(Connector),
     Action {
@@ -593,6 +594,20 @@ impl Manager {
                 }
                 self.installed.set(list);
                 self.errors.set(errors);
+            }
+            Ok(PackageResult::ModelPack { id, version, files }) => {
+                if file.is_some() && s.modal.get_untracked().is_none() && self.on_page(s) {
+                    match crate::packs::Pack::from_official_manifest(&id, &version, &files) {
+                        Ok(pack)
+                            if pack.status(s.available.get_untracked())
+                                == engine::Model::Current =>
+                        {
+                            s.message.set(format!("{} 已安装", pack.manifest().name))
+                        }
+                        Ok(pack) => self.open(s, Pending::Model(pack)),
+                        Err(e) => self.errors.set(vec![e]),
+                    }
+                }
             }
             Ok(PackageResult::Preview(info)) => {
                 if let Some(file) = file
@@ -1150,6 +1165,9 @@ pub fn sample(s: Studio, mode: &str) {
     let m = s.plugins;
     m.installed.set(vec![installed.clone()]);
     m.apply_catalog(Ok(PackageResult::Catalog(vec![entry.clone()])));
+    if mode == "modelimport" {
+        m.open(s, Pending::Model(crate::packs::Pack::Punctuation));
+    }
     if mode == "pluginremove" {
         m.open(s, Pending::Remove(installed));
     }
@@ -1169,6 +1187,12 @@ pub fn sample(s: Studio, mode: &str) {
             ),
         );
     }
+}
+
+pub fn importing_model(s: Studio) -> bool {
+    s.plugins
+        .pending
+        .with(|p| matches!(p, Some(Pending::Model(_))))
 }
 
 pub fn removing(s: Studio) -> bool {
@@ -1193,6 +1217,7 @@ pub fn dialog(s: Studio) -> View {
         return body;
     };
     enum SubmitAction {
+        Model(crate::packs::Pack),
         Ready(Packages),
         DeferredAction(cloud::wire::Extension, String),
     }
@@ -1211,6 +1236,27 @@ pub fn dialog(s: Studio) -> View {
                 danger,
                 false,
             )
+        }
+        Pending::Model(pack) => {
+            let m = pack.manifest();
+            body = body
+                .child(line(
+                    format!("{}  {}", m.name, version_label(&m.version)),
+                    14.,
+                    t.fg,
+                ))
+                .child(
+                    line(
+                        format!(
+                            "此包仅含模型清单，还需下载 {} 的权重文件。",
+                            crate::model_list::bytes(pack.size())
+                        ),
+                        13.,
+                        t.muted,
+                    )
+                    .line_height(nsh_core::LineHeight::Multiple(1.625)),
+                );
+            ("下载并安装", SubmitAction::Model(pack), false, false, false)
         }
         Pending::Remove(plugin) => {
             body = body.child(line(format!("确认卸载“{}”吗？插件代码和插件数据会被删除，非敏感配置和本地加密凭据会保留，重新安装后可继续使用。",plugin.name), 14., t.muted).line_height(nsh_core::LineHeight::Multiple(1.625)));
@@ -1300,12 +1346,17 @@ pub fn dialog(s: Studio) -> View {
             )
         }
     };
+    let model = matches!(action_to_run, SubmitAction::Model(_));
     let op = stored(Some(action_to_run));
     let submit = move || {
         if let Some(pending_op) = op.replace(None) {
             close();
             if !s.preview {
                 match pending_op {
+                    SubmitAction::Model(pack) => {
+                        s.downloads.download(&[pack]);
+                        s.tab.set(1);
+                    }
                     SubmitAction::Ready(pkg) => manager.dispatch(pkg),
                     SubmitAction::DeferredAction(ext, act) if act == "clearSession" => {
                         manager.clear_session(s, ext);
@@ -1319,7 +1370,9 @@ pub fn dialog(s: Studio) -> View {
         }
     };
     let disabled =
-        move || (consent && !accepted.get()) || s.busy.get().is_some() || manager.busy.get();
+        move || (consent && !accepted.get()) || s.busy.get().is_some() || manager.busy.get()
+            || s.resetting.get() || s.migrating_data_root.get()
+            || (model && s.downloads.progress.get().is_some());
     let footer = view()
         .flex_row()
         .justify_end()

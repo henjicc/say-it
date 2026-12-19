@@ -33,6 +33,7 @@ struct Document {
 }
 #[derive(Deserialize)]
 pub struct Manifest {
+    pub id: String,
     pub name: String,
     pub version: String,
     models: Vec<Capability>,
@@ -147,6 +148,28 @@ impl Pack {
             })
         });
         &CATALOG[Self::ALL.iter().position(|p| *p == self).unwrap()]
+    }
+    pub fn from_official_manifest(
+        id: &str,
+        version: &str,
+        files: &std::collections::BTreeMap<String, (u64, String)>,
+    ) -> Result<Self, String> {
+        Self::ALL
+            .into_iter()
+            .find(|pack| {
+                let trusted = pack.manifest();
+                trusted.id == id
+                    && trusted.version == version
+                    && files.len() == trusted.data.files.len()
+                    && trusted.data.files.iter().all(|f| {
+                        files.get(&f.path).is_some_and(|(bytes, hash)| {
+                            *bytes == f.size_bytes && hash.eq_ignore_ascii_case(&f.sha256)
+                        })
+                    })
+            })
+            .ok_or_else(|| {
+                "模型版本或权重与内置目录不一致，请在「本地模型」中选择支持的版本".into()
+            })
     }
     pub fn size(self) -> u64 {
         self.manifest()
@@ -466,6 +489,24 @@ mod tests {
             assert!(tail.is_empty());
         }
     }
+    #[test]
+    fn official_manifest_requires_catalog_identity_and_exact_weights() {
+        let pack = Pack::Punctuation;
+        let m = pack.manifest();
+        let mut files = m
+            .data
+            .files
+            .iter()
+            .map(|f| (f.path.clone(), (f.size_bytes, f.sha256.clone())))
+            .collect::<std::collections::BTreeMap<_, _>>();
+        assert_eq!(
+            Pack::from_official_manifest(&m.id, &m.version, &files).unwrap(),
+            pack
+        );
+        files.values_mut().next().unwrap().1.clear();
+        assert!(Pack::from_official_manifest(&m.id, &m.version, &files).is_err());
+    }
+
     #[test]
     fn chunks_are_bounded_and_must_match_the_manifest_before_install() {
         let entry = Entry {

@@ -164,6 +164,11 @@ pub(crate) enum PackageResult {
     Catalog(Vec<Connector>),
     Installed(Vec<Connector>, Vec<String>),
     Preview(Inspection),
+    ModelPack {
+        id: String,
+        version: String,
+        files: std::collections::BTreeMap<String, (u64, String)>,
+    },
     Action(serde_json::Value),
 }
 

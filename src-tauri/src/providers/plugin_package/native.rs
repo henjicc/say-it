@@ -241,7 +241,7 @@ fn execute(root: &Path, op: Packages) -> Result<PackageResult, String> {
         Packages::Catalog => unreachable!("目录查询不获取插件写锁"),
         Packages::Inspect(file) => {
             return prepare(root, &read_local(&file)?, Approval::Preview)
-                .and_then(|v| v.map(PackageResult::Preview).ok_or("无法预览插件".into()));
+                .and_then(|v| v.ok_or("无法预览插件".into()));
         }
         Packages::Install {
             file,
@@ -538,7 +538,7 @@ fn prepare(
     root: &Path,
     bytes: &[u8],
     approval: Approval<'_>,
-) -> Result<Option<Inspection>, String> {
+) -> Result<Option<PackageResult>, String> {
     let stage = root.join("plugin-staging").join(Uuid::new_v4().to_string());
     fs::create_dir(&stage).map_err(|e| e.to_string())?;
     let result =
@@ -559,22 +559,35 @@ fn prepare(
             let declaration = read_package_declaration(&dir)?;
             let manifest = validate_plugin_dir(&dir)?;
             validate_declared_package_kind(&declaration, &manifest)?;
-            if manifest.runtime.kind != "javascript" {
-                let missing_bytes =
-                    missing_model_pack_weight_bytes(&extracted.file_entries, &manifest, None);
-                if missing_bytes > 0 {
-                    let size_label = if missing_bytes >= 1024 * 1024 * 1024 {
-                        format!("{:.1} GB", missing_bytes as f64 / (1024.0 * 1024.0 * 1024.0))
-                    } else if missing_bytes >= 1024 * 1024 {
-                        format!("{:.1} MB", missing_bytes as f64 / (1024.0 * 1024.0))
-                    } else {
-                        format!("{} KB", (missing_bytes / 1024).max(1))
-                    };
-                    return Err(format!(
-                        "此文件为模型清单包，缺少约 {size_label} 权重文件；请前往「本地模型」页下载或管理模型包"
-                    ));
+            if manifest.runtime.kind == "model-pack" {
+                if !matches!(approval, Approval::Preview) {
+                    return Err("模型包不能作为连接器安装".into());
                 }
-                return Err("请在本地模型页管理模型包".into());
+                let trust = verify_installation(&dir, &manifest, &official_signing_keys())?;
+                if !is_official_signed(&manifest, &trust) {
+                    return Err("仅支持导入官方签名的模型清单，请在「本地模型」中选择下载".into());
+                }
+                let pack = manifest.model_pack.as_ref().ok_or("模型包缺少文件清单")?;
+                if pack
+                    .files
+                    .iter()
+                    .any(|f| extracted.file_entries.contains(&f.path))
+                {
+                    return Err(
+                        "仅支持导入不含权重的官方清单包，完整模型请在「本地模型」中管理".into(),
+                    );
+                }
+                // 工作进程只传递签名覆盖的身份与文件校验值，下载地址由主进程内置目录提供。
+                let files = pack
+                    .files
+                    .iter()
+                    .map(|f| (f.path.clone(), (f.size_bytes, f.sha256.clone())))
+                    .collect::<std::collections::BTreeMap<_, _>>();
+                return Ok(Some(PackageResult::ModelPack {
+                    id: manifest.id,
+                    version: manifest.version,
+                    files,
+                }));
             }
             let keys = read_trusted_keys(&root.join(TRUST_FILE))?;
             let trust = verify_installation(&dir, &manifest, &keys)?;
@@ -593,7 +606,7 @@ fn prepare(
                     let signer = manifest.signature.as_ref().map(|s| {
                         format!("{} · {}", s.key_id, public_key_fingerprint(&s.public_key))
                     });
-                    return Ok(Some(Inspection {
+                    return Ok(Some(PackageResult::Preview(Inspection {
                         previous,
                         signer,
                         digest: format!("{:x}", Sha256::digest(bytes)),
@@ -611,7 +624,7 @@ fn prepare(
                             enabled: false,
                             extension: None,
                         },
-                    }));
+                    })));
                 }
                 Approval::Official(id, version)
                     if !official || manifest.id != id || manifest.version != version =>

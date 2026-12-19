@@ -1865,6 +1865,7 @@ pub fn dialog(s: Studio) -> AnyElement {
             guide && s.preview && std::env::args().nth(11).as_deref() == Some("interpreten"),
         ));
         let remove_plugin = (page, tab) == (Models, 3) && crate::plugins::removing(s);
+        let model_import = (page, tab) == (Models, 3) && crate::plugins::importing_model(s);
         let confirm_plugin_action =
             (page, tab) == (Models, 3) && crate::plugins::confirming_action(s);
         let custom_provider_modal = (page, tab) == crate::provider::CUSTOM_DIALOG;
@@ -1904,6 +1905,7 @@ pub fn dialog(s: Studio) -> AnyElement {
             (Lexicon, 3) => "快捷短语",
             (Models, 1) => "模型目录",
             (Models, 2) => "添加供应商",
+            (Models, 3) if model_import => "安装本地模型",
             (Models, 3) if remove_plugin => "确认卸载插件",
             (Models, 3) if confirm_plugin_action => "确认执行插件操作",
             (Models, 3) => "安装 .sayit 包",
@@ -2001,7 +2003,7 @@ pub fn dialog(s: Studio) -> AnyElement {
                     .w_full()
                     .when(scenes, |v|v.w(relative(0.8)))
                     .when(templates,|v|v.w(relative(0.86)))
-                    .max_w(px(if matches!((page,tab),(Lexicon,1)|(Lexicon,3)|(Captions,4)){672.}else if persona{540.}else if page==Assistant && tab>=7{if tab==9{480.}else{460.}}else if intent{512.}else if notice || vision_notice{472.}else if acp_bypass{448.}else if rename_speaker{384.}else if templates{980.}else if scenes{820.}else if remove_plugin || confirm_plugin_action || remove_provider_modal || content_diag_modal || clear_logs_modal || reset_data_modal || delete_profile_modal{430.}else if update_modal{520.}else if guide{660.}else if position{448.}else if script {
+                    .max_w(px(if matches!((page,tab),(Lexicon,1)|(Lexicon,3)|(Captions,4)){672.}else if persona{540.}else if page==Assistant && tab>=7{if tab==9{480.}else{460.}}else if intent{512.}else if notice || vision_notice{472.}else if acp_bypass{448.}else if rename_speaker{384.}else if templates{980.}else if scenes{820.}else if model_import || remove_plugin || confirm_plugin_action || remove_provider_modal || content_diag_modal || clear_logs_modal || reset_data_modal || delete_profile_modal{430.}else if update_modal{520.}else if guide{660.}else if position{448.}else if script {
                         600.
                     } else if about {
                         380.
@@ -2037,7 +2039,7 @@ pub fn dialog(s: Studio) -> AnyElement {
                         } else if delete_profile_modal {
                             195.
                         } else if page == Models {
-                            if remove_plugin || confirm_plugin_action || remove_provider_modal { 210. } else if llm_picker_modal { 580. } else if custom_provider_modal { 600. } else if tab==3 { 400. } else if tab == 1 { 246. } else if tab>=crate::provider::FIRST {600.} else if tab == 0 { 476. } else { 458. }
+                            if model_import { 254. } else if remove_plugin || confirm_plugin_action || remove_provider_modal { 210. } else if llm_picker_modal { 580. } else if custom_provider_modal { 600. } else if tab==3 { 400. } else if tab == 1 { 246. } else if tab>=crate::provider::FIRST {600.} else if tab == 0 { 476. } else { 458. }
                         } else {
                             720.
                         }))

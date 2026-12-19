@@ -153,6 +153,12 @@ fn is_number_token(s: &str) -> bool {
 
 fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
     let sub = |inner: &str| t_for(locale, inner).into_owned();
+    if let Some(size) = strip_surround(s, "此包仅含模型清单，还需下载 ", " 的权重文件。") {
+        return Some(pick(locale, format!("此套件僅含模型清單，還需下載 {size} 的權重檔案。"), format!("This package contains only the manifest. Download {size} of model weights to install it.")));
+    }
+    if let Some(name) = s.strip_suffix(" 已安装") {
+        return Some(pick(locale, format!("{name} 已安裝"), format!("{name} is already installed")));
+    }
 
     // 常见计数与单位短语（仅匹配纯数字前缀，避免劫持以单位结尾的整句）
     if let Some(n) = s.strip_suffix(" 个") && is_number_token(n) {

@@ -404,7 +404,7 @@ fn Preview() -> impl IntoElement {
         }
         Some("filter") => s.modal.set(Some((Page::Captions, 4))),
         Some(
-            mode @ ("plugins" | "plugininstall" | "pluginremove" | "pluginpicker" | "pluginkey"
+            mode @ ("plugins" | "modelimport" | "plugininstall" | "pluginremove" | "pluginpicker" | "pluginkey"
             | "pluginactions"),
         ) => crate::plugins::sample(s, mode),
         Some(
