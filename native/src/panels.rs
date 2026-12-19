@@ -1556,6 +1556,8 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
                                         move || s.assistant.has_previous(),
                                         move || {
                                             button("切换草稿", false, move || {
+                                                #[cfg(windows)]
+                                                s.clear_pending_ask_targets();
                                                 s.assistant.swap();
                                                 s.edited_assistant()
                                             })

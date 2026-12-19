@@ -70,7 +70,9 @@ pub(crate) fn sensitive(app: &str) -> bool {
 }
 
 #[cfg(windows)]
-fn resolve_window_pid_and_name(hwnd: windows::Win32::Foundation::HWND) -> (u32, String) {
+pub(crate) fn resolve_window_pid_and_name(
+    hwnd: windows::Win32::Foundation::HWND,
+) -> (u32, String) {
     use windows::Win32::{
         Foundation::{BOOL, HWND, LPARAM},
         UI::WindowsAndMessaging::{EnumChildWindows, GetClassNameW, GetWindowThreadProcessId},
@@ -123,13 +125,26 @@ fn resolve_window_pid_and_name(hwnd: windows::Win32::Foundation::HWND) -> (u32, 
 }
 
 #[cfg(windows)]
-pub(crate) fn is_sensitive_hwnd(window_handle: isize) -> bool {
-    use windows::Win32::Foundation::HWND;
-    if window_handle == 0 {
+fn is_ignored_shell_window(hwnd: windows::Win32::Foundation::HWND, name: &str) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::GetClassNameW;
+    if name.eq_ignore_ascii_case("ShellExperienceHost.exe")
+        || name.eq_ignore_ascii_case("SearchHost.exe")
+        || name.eq_ignore_ascii_case("StartMenuExperienceHost.exe")
+    {
         return true;
     }
-    let (_, name) = resolve_window_pid_and_name(HWND(window_handle as *mut _));
-    sensitive(&name)
+    if name.eq_ignore_ascii_case("explorer.exe") {
+        let mut class = [0u16; 64];
+        let len = unsafe { GetClassNameW(hwnd, &mut class) };
+        let cls = String::from_utf16_lossy(&class[..len.max(0) as usize]);
+        if matches!(
+            cls.as_str(),
+            "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+        ) {
+            return true;
+        }
+    }
+    false
 }
 
 #[cfg(windows)]
@@ -138,8 +153,8 @@ pub(crate) fn top_external_window() -> Option<(isize, Option<String>)> {
         Foundation::{BOOL, HWND, LPARAM},
         Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute},
         UI::WindowsAndMessaging::{
-            EnumWindows, GWL_EXSTYLE, GetClassNameW, GetWindowLongPtrW, GetWindowRect,
-            GetWindowThreadProcessId, IsIconic, IsWindowVisible, WS_EX_TOOLWINDOW,
+            EnumWindows, GWL_EXSTYLE, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId,
+            IsIconic, IsWindowVisible, WS_EX_TOOLWINDOW,
         },
     };
     struct State {
@@ -180,22 +195,8 @@ pub(crate) fn top_external_window() -> Option<(isize, Option<String>)> {
             return BOOL(1);
         }
         let (_, name) = resolve_window_pid_and_name(hwnd);
-        if name.eq_ignore_ascii_case("ShellExperienceHost.exe")
-            || name.eq_ignore_ascii_case("SearchHost.exe")
-            || name.eq_ignore_ascii_case("StartMenuExperienceHost.exe")
-        {
+        if is_ignored_shell_window(hwnd, &name) {
             return BOOL(1);
-        }
-        if name.eq_ignore_ascii_case("explorer.exe") {
-            let mut class = [0u16; 64];
-            let len = unsafe { GetClassNameW(hwnd, &mut class) };
-            let cls = String::from_utf16_lossy(&class[..len.max(0) as usize]);
-            if matches!(
-                cls.as_str(),
-                "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
-            ) {
-                return BOOL(1);
-            }
         }
         state.found = Some((hwnd.0 as isize, (!name.is_empty()).then_some(name)));
         BOOL(0)
@@ -210,39 +211,170 @@ pub(crate) fn top_external_window() -> Option<(isize, Option<String>)> {
     state.found
 }
 
-/// 检查目标窗口当前是否处于密码输入框；COM/UIA/UIPI 不可核验时按 fail-closed 返回 `true`（拦截截图）。
 #[cfg(windows)]
-fn target_is_password_or_unverifiable(
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ScreenCaptureTarget {
+    pub hwnd: isize,
+    pub pid: u32,
+    pub app_name: String,
+    pub cursor: Option<(i32, i32)>,
+}
+
+/// 按 HWND 构造看屏目标的单一入口：统一执行 UWP CoreWindow 真实 PID/进程名解析、系统壳窗口过滤与敏感应用过滤。
+#[cfg(windows)]
+pub(crate) fn screen_target_from_hwnd(
+    hwnd_raw: isize,
+    cursor: Option<(i32, i32)>,
+) -> Option<ScreenCaptureTarget> {
+    use windows::Win32::{
+        Foundation::HWND,
+        UI::WindowsAndMessaging::{GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible},
+    };
+    if hwnd_raw == 0 {
+        return None;
+    }
+    let hwnd = HWND(hwnd_raw as *mut _);
+    if !unsafe { IsWindow(hwnd).as_bool() && IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() }
+    {
+        return None;
+    }
+    let mut host_pid = 0u32;
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut host_pid)) };
+    if host_pid == 0 || host_pid == std::process::id() {
+        return None;
+    }
+    let (pid, app_name) = resolve_window_pid_and_name(hwnd);
+    if pid == 0
+        || pid == std::process::id()
+        || is_ignored_shell_window(hwnd, &app_name)
+        || sensitive(&app_name)
+    {
+        return None;
+    }
+    Some(ScreenCaptureTarget {
+        hwnd: hwnd_raw,
+        pid,
+        app_name,
+        cursor,
+    })
+}
+
+#[cfg(windows)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ScreenSafetyProbe {
+    window_alive: bool,
+    visible: bool,
+    minimized: bool,
+    live_pid: u32,
+    live_app_name: String,
+    foreground_is_target: bool,
+    foreground_is_own: bool,
+    top_external_matches_target: bool,
+    uia_verified_non_password: bool,
+}
+
+#[cfg(windows)]
+fn evaluate_screen_capture_safety(
+    expected: &ScreenCaptureTarget,
+    live: &ScreenSafetyProbe,
+) -> Result<(), &'static str> {
+    if expected.hwnd == 0 || expected.pid == 0 {
+        return Err("原目标窗口无效");
+    }
+    if !live.window_alive || !live.visible || live.minimized {
+        return Err("原目标窗口已关闭、隐藏或最小化");
+    }
+    if live.live_pid == 0
+        || live.live_pid != expected.pid
+        || live.live_app_name.trim().is_empty()
+        || !live.live_app_name.eq_ignore_ascii_case(&expected.app_name)
+    {
+        return Err("目标窗口进程或身份已变化");
+    }
+    if sensitive(&live.live_app_name) {
+        return Err("目标窗口属于受保护或敏感应用");
+    }
+    // 允许目标窗口本身在前台，或仅被本进程浮窗遮挡且它仍是紧邻本进程之后的最顶层外部窗口；
+    // 若用户已切去其他外部窗口 B 再回到说吧回答窗，绝不静默截取已退到后台的旧窗口 A。
+    if !(live.foreground_is_target || (live.foreground_is_own && live.top_external_matches_target))
+    {
+        return Err("当前已切换到其他窗口");
+    }
+    if !live.uia_verified_non_password {
+        return Err("检测到密码输入框或无法安全核验窗口控件");
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+pub(crate) fn capture_screen_target() -> Option<ScreenCaptureTarget> {
+    use windows::Win32::{
+        Foundation::POINT,
+        UI::WindowsAndMessaging::{GetCursorPos, GetForegroundWindow},
+    };
+    let mut pt = POINT::default();
+    let cursor = unsafe { GetCursorPos(&mut pt) }.ok().map(|()| (pt.x, pt.y));
+    let fg = unsafe { GetForegroundWindow() };
+    if !fg.0.is_null()
+        && let Some(target) = screen_target_from_hwnd(fg.0 as isize, cursor)
+    {
+        return Some(target);
+    }
+    top_external_window().and_then(|(hwnd, _)| screen_target_from_hwnd(hwnd, cursor))
+}
+
+/// 核验目标窗口是否无可见密码输入框；COM/UIA/UIPI 不可核验、用户切至其他外部窗口、
+/// 或失焦窗口中存在可见密码控件时一律按 fail-closed 返回 `false`（拦截截图）。
+/// 绝不把失焦顶层窗口外壳的 `CurrentIsPassword() == false` 当作内部输入框的安全证明。
+#[cfg(windows)]
+fn verify_target_non_password(
     hwnd: windows::Win32::Foundation::HWND,
     target_pid: u32,
+    foreground_is_target: bool,
+    foreground_is_own_and_top: bool,
 ) -> bool {
+    use windows::Win32::Foundation::HWND;
     use windows::Win32::System::Com::{
         CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
         CoUninitialize,
     };
-    use windows::Win32::UI::Accessibility::{CUIAutomation8, IUIAutomation2};
-    use windows::Win32::UI::WindowsAndMessaging::{
-        GUITHREADINFO, GetForegroundWindow, GetGUIThreadInfo, GetWindowThreadProcessId,
+    use windows::Win32::UI::Accessibility::{
+        CUIAutomation8, IUIAutomation2, TreeScope_Descendants, UIA_IsOffscreenPropertyId,
+        UIA_IsPasswordPropertyId,
     };
-    if target_pid == 0 {
-        return true;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GUITHREADINFO, GetGUIThreadInfo, GetWindowThreadProcessId, IsChild,
+    };
+    if target_pid == 0 || (!foreground_is_target && !foreground_is_own_and_top) {
+        return false;
     }
     let init_ok = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
-    let result = (|| -> Option<bool> {
+    let verified_safe = (|| -> Option<bool> {
         let client = unsafe {
             CoCreateInstance::<_, IUIAutomation2>(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)
                 .ok()?
         };
-        let _ = unsafe { client.SetTransactionTimeout(300) };
-        let _ = unsafe { client.SetConnectionTimeout(300) };
-        let fg = unsafe { GetForegroundWindow() };
-        if fg == hwnd {
+        let _ = unsafe { client.SetTransactionTimeout(450) };
+        let _ = unsafe { client.SetConnectionTimeout(450) };
+        if foreground_is_target {
             let field = unsafe { client.GetFocusedElement().ok()? };
-            if unsafe { field.CurrentProcessId().ok()? } as u32 == target_pid {
-                return Some(unsafe { field.CurrentIsPassword().ok()?.as_bool() });
+            let focused_pid = unsafe { field.CurrentProcessId().ok()? } as u32;
+            let belongs_to_target = focused_pid == target_pid
+                || unsafe { field.CurrentNativeWindowHandle() }
+                    .ok()
+                    .filter(|h| !h.0.is_null())
+                    .is_some_and(|h| h == hwnd || unsafe { IsChild(hwnd, h).as_bool() });
+            if !belongs_to_target {
+                return Some(false);
             }
+            if unsafe { field.CurrentIsPassword().ok()?.as_bool() } {
+                return Some(false);
+            }
+            return Some(true);
         }
-        // 目标窗口已失焦（例如焦点已切到说吧回答窗）时，直接查询目标线程焦点句柄并用 UIA 核验。
+        // 目标窗口已失焦（当前前台为说吧自家浮窗且它仍是紧邻的最顶层外部窗口）：
+        // 先检查其线程独立子焦点控件，再用短路 `FindFirst(IsPassword=true && IsOffscreen=false)`
+        // 核验窗口内不存在可见密码框；命中任意可见密码框或 UIA 报错/超时一律 fail-closed。
         let thread = unsafe { GetWindowThreadProcessId(hwnd, None) };
         if thread == 0 {
             return None;
@@ -251,17 +383,49 @@ fn target_is_password_or_unverifiable(
             cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
             ..Default::default()
         };
-        if unsafe { GetGUIThreadInfo(thread, &mut info) }.is_ok() && !info.hwndFocus.is_invalid() {
-            let elem = unsafe { client.ElementFromHandle(info.hwndFocus).ok()? };
-            return Some(unsafe { elem.CurrentIsPassword().ok()?.as_bool() });
+        if unsafe { GetGUIThreadInfo(thread, &mut info) }.is_ok()
+            && !info.hwndFocus.is_invalid()
+            && info.hwndFocus != hwnd
+        {
+            let focus_hwnd = HWND(info.hwndFocus.0);
+            let child_belongs = unsafe { IsChild(hwnd, focus_hwnd).as_bool() };
+            let elem = unsafe { client.ElementFromHandle(focus_hwnd).ok()? };
+            let child_pid = unsafe { elem.CurrentProcessId().ok()? } as u32;
+            if !child_belongs && child_pid != target_pid {
+                return Some(false);
+            }
+            if unsafe { elem.CurrentIsPassword().ok()?.as_bool() } {
+                return Some(false);
+            }
         }
-        let elem = unsafe { client.ElementFromHandle(hwnd).ok()? };
-        Some(unsafe { elem.CurrentIsPassword().ok()?.as_bool() })
+        let root = unsafe { client.ElementFromHandle(hwnd).ok()? };
+        let is_password = unsafe {
+            client
+                .CreatePropertyCondition(
+                    UIA_IsPasswordPropertyId,
+                    &windows::core::VARIANT::from(true),
+                )
+                .ok()?
+        };
+        let not_offscreen = unsafe {
+            client
+                .CreatePropertyCondition(
+                    UIA_IsOffscreenPropertyId,
+                    &windows::core::VARIANT::from(false),
+                )
+                .ok()?
+        };
+        let cond = unsafe { client.CreateAndCondition(&is_password, &not_offscreen).ok()? };
+        match unsafe { root.FindFirst(TreeScope_Descendants, &cond) } {
+            Ok(_password_elem) => Some(false),
+            Err(err) if err.code().0 == 0 => Some(true),
+            Err(_) => None,
+        }
     })();
     if init_ok {
         unsafe { CoUninitialize() };
     }
-    result.unwrap_or(true)
+    verified_safe.unwrap_or(false)
 }
 
 #[cfg(windows)]
@@ -276,41 +440,76 @@ fn own_foreground_hwnd() -> Option<isize> {
     (pid == std::process::id()).then_some(fg.0 as isize)
 }
 
-/// 捕获目标窗口截图并编码为 `data:image/png;base64,...`，供多模态视觉看屏使用。
-/// 每次都按句柄实时解析进程名（含 UWP CoreWindow）并执行黑名单与 fail-closed 密码框校验；
+/// 捕获已绑定目标窗口截图并编码为 `data:image/png;base64,...`，供多模态视觉看屏使用。
+/// 每次都按句柄实时核验窗口身份（HWND + PID + 进程名）、敏感应用黑名单、前台/顶层归属与 fail-closed 密码框校验；
 /// 截图瞬间自动临时隐藏遮挡在前的本进程窗口（如说吧回答窗），避免自家浮窗被截入画面。
 #[cfg(windows)]
 pub(crate) fn capture_screen_data_url(
-    window_handle: isize,
-    fallback_cursor: Option<(i32, i32)>,
+    target: &ScreenCaptureTarget,
 ) -> Result<Option<String>, String> {
     use windows::Win32::Foundation::{HWND, POINT};
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetCursorPos, GetWindowThreadProcessId, IsWindow, WindowFromPoint,
+        GA_ROOT, GetAncestor, GetCursorPos, GetForegroundWindow, IsIconic, IsWindow,
+        IsWindowVisible, WindowFromPoint,
     };
-    if window_handle == 0 {
+    if target.hwnd == 0 {
         return Ok(None);
     }
-    let hwnd = HWND(window_handle as *mut _);
-    if !unsafe { IsWindow(hwnd).as_bool() } {
+    let hwnd = HWND(target.hwnd as *mut _);
+    let window_alive = unsafe { IsWindow(hwnd).as_bool() };
+    let visible = window_alive && unsafe { IsWindowVisible(hwnd).as_bool() };
+    let minimized = window_alive && unsafe { IsIconic(hwnd).as_bool() };
+    let (live_pid, live_app_name) = if window_alive {
+        resolve_window_pid_and_name(hwnd)
+    } else {
+        (0, String::new())
+    };
+    let fg = unsafe { GetForegroundWindow() };
+    let foreground_is_target = fg == hwnd;
+    let occluding = own_foreground_hwnd().filter(|&own| own != target.hwnd);
+    let foreground_is_own = occluding.is_some();
+    let top_external_matches_target = foreground_is_target
+        || (foreground_is_own
+            && top_external_window().is_some_and(|(top_hwnd, _)| top_hwnd == target.hwnd));
+    let uia_verified_non_password = if window_alive
+        && visible
+        && !minimized
+        && live_pid == target.pid
+        && live_app_name.eq_ignore_ascii_case(&target.app_name)
+        && !sensitive(&live_app_name)
+        && (foreground_is_target || (foreground_is_own && top_external_matches_target))
+    {
+        verify_target_non_password(
+            hwnd,
+            live_pid,
+            foreground_is_target,
+            foreground_is_own && top_external_matches_target,
+        )
+    } else {
+        false
+    };
+    let probe = ScreenSafetyProbe {
+        window_alive,
+        visible,
+        minimized,
+        live_pid,
+        live_app_name,
+        foreground_is_target,
+        foreground_is_own,
+        top_external_matches_target,
+        uia_verified_non_password,
+    };
+    if evaluate_screen_capture_safety(target, &probe).is_err() {
         return Ok(None);
     }
-    let (pid, resolved_name) = resolve_window_pid_and_name(hwnd);
-    if sensitive(&resolved_name) || target_is_password_or_unverifiable(hwnd, pid) {
-        return Ok(None);
-    }
+    let fallback_cursor = target.cursor;
     let cursor = {
         let mut pt = POINT::default();
         if unsafe { GetCursorPos(&mut pt) }.is_ok() {
             let under = unsafe { WindowFromPoint(pt) };
-            let over_own = if !under.0.is_null() {
-                let mut under_pid = 0u32;
-                unsafe { GetWindowThreadProcessId(under, Some(&mut under_pid)) };
-                under_pid == std::process::id()
-            } else {
-                false
-            };
-            if !over_own {
+            let over_target = !under.0.is_null()
+                && (under == hwnd || unsafe { GetAncestor(under, GA_ROOT) } == hwnd);
+            if over_target {
                 Some(((pt.x, pt.y), true))
             } else {
                 fallback_cursor.map(|p| (p, false))
@@ -319,8 +518,7 @@ pub(crate) fn capture_screen_data_url(
             fallback_cursor.map(|p| (p, false))
         }
     };
-    let occluding = own_foreground_hwnd().filter(|&own| own != window_handle);
-    let captured = screen_capture::capture_window(window_handle, occluding, Some(1280))?;
+    let captured = screen_capture::capture_window(target.hwnd, occluding, Some(1280))?;
     let mut rgba = captured.image.into_rgba8();
     if let Some(((cx, cy), is_live)) = cursor {
         let bounds_w = (captured.bounds.right - captured.bounds.left) as f64;
@@ -434,5 +632,160 @@ mod tests {
         p.polish_templates.active = 0;
         p.change_models(|p| p.services[0].endpoint = "https://changed.invalid".into());
         assert!(!p.context_enabled() && !render(&p).contains("窗口示例"));
+    }
+
+    #[test]
+    fn screen_vision_auth_is_scoped_and_capture_safety_fails_closed() {
+        use crate::application::CustomProvider;
+        let ds_flash = Service {
+            id: "provider:llm-deepseek:deepseek-flash".into(),
+            provider_id: Some("llm-deepseek".into()),
+            model: "deepseek-flash".into(),
+            endpoint: "https://api.deepseek.com/v1/chat/completions".into(),
+            ..Default::default()
+        };
+        let bailian_vl = Service {
+            id: "provider:bailian:qwen4-max".into(),
+            provider_id: Some("bailian".into()),
+            model: "qwen4-max".into(),
+            endpoint: "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions".into(),
+            ..Default::default()
+        };
+        let mut p = Preferences {
+            execution: ExecutionMode::Cloud,
+            services: vec![ds_flash.clone(), bailian_vl.clone()],
+            ..Default::default()
+        };
+        p.selection
+            .routes
+            .insert(crate::engine::Task::Ask.usage().into(), ds_flash.id.clone());
+
+        // 1. 默认关闭；即便历史配置带 screen_vision_enabled=true 与旧全局 dismissed=true，未经当前指纹授权不得放行。
+        assert!(!p.assistant.screen_vision_enabled);
+        p.assistant.screen_vision_enabled = true;
+        p.assistant.screen_vision_notice_dismissed = true;
+        assert!(!p.screen_vision_authorized(&ds_flash));
+
+        // 2. 授予当前服务作用域授权后放行；通过 change_models 确认切换新模型（仅会话授权）时保留新授予的会话授权；
+        // 未授权切换新模型则收敛 screen_vision_enabled 为 false，防止切回旧记住模型时静默开启。
+        p.grant_vision_consent(&ds_flash, true);
+        assert!(p.screen_vision_authorized(&ds_flash));
+        p.change_models(|p| {
+            p.selection
+                .routes
+                .insert(crate::engine::Task::Ask.usage().into(), bailian_vl.id.clone());
+            p.grant_vision_consent(&bailian_vl, false);
+            p.assistant.screen_vision_enabled = true;
+        });
+        assert!(p.screen_vision_authorized(&bailian_vl));
+
+        // 切回 ds_flash 而不重新授权：会话授权被清除，但 ds_flash 仍在持久化作用域中；切到无权限新状态再收敛。
+        p.revoke_vision_consent_for_account(&bailian_vl.account());
+        assert!(!p.screen_vision_authorized(&bailian_vl));
+        assert!(!p.assistant.screen_vision_enabled, "撤销后须收敛 screen_vision_enabled 避免双源漂移");
+        p.change_models(|p| {
+            p.selection
+                .routes
+                .insert(crate::engine::Task::Ask.usage().into(), ds_flash.id.clone());
+        });
+        assert!(!p.screen_vision_authorized(&ds_flash), "切回曾记住的模型不得在关闭状态下静默开启看屏");
+
+        // 3. 授权百炼并勾选“仅此模型不再提醒”后，变更业务空间或更换账号凭据，旧授权立即失效。
+        p.change_models(|p| {
+            p.selection
+                .routes
+                .insert(crate::engine::Task::Ask.usage().into(), bailian_vl.id.clone());
+            p.grant_vision_consent(&bailian_vl, true);
+            p.assistant.screen_vision_enabled = true;
+        });
+        assert!(p.screen_vision_authorized(&bailian_vl));
+        p.provider_config
+            .entry("bailian".into())
+            .or_default()
+            .insert("workspaceId".into(), serde_json::json!("ws-2"));
+        assert!(!p.screen_vision_authorized(&bailian_vl));
+        p.grant_vision_consent(&bailian_vl, true);
+        assert!(p.screen_vision_authorized(&bailian_vl));
+        p.revoke_vision_consent_for_account(&bailian_vl.account());
+        assert!(!p.screen_vision_authorized(&bailian_vl));
+
+        // 4. 用户显式关闭看屏开关后，即使仍有已记住作用域也不得授权。
+        p.grant_vision_consent(&bailian_vl, true);
+        p.assistant.screen_vision_enabled = false;
+        assert!(!p.screen_vision_authorized(&bailian_vl));
+
+        // 5. ACP Agent 未声明 supports_image 时不可授权；命令变更后旧授权失效。
+        let acp_svc = Service {
+            id: "provider:acp-codex:gpt-5".into(),
+            provider_id: Some("acp-codex".into()),
+            model: "gpt-5".into(),
+            endpoint: "acp:codex".into(),
+            ..Default::default()
+        };
+        p.custom_providers.push(CustomProvider {
+            id: "acp-codex".into(),
+            kind: "acp:codex".into(),
+            display_name: "Codex".into(),
+            endpoint: String::new(),
+            keep_loaded: false,
+            command: "codex-a".into(),
+            args: vec![],
+            acp: Some(crate::application::AcpSnapshot {
+                ready: true,
+                supports_image: false,
+                ..Default::default()
+            }),
+        });
+        p.services.push(acp_svc.clone());
+        p.selection
+            .routes
+            .insert(crate::engine::Task::Ask.usage().into(), acp_svc.id.clone());
+        p.assistant.screen_vision_enabled = true;
+        p.grant_vision_consent(&acp_svc, true);
+        assert!(!p.screen_vision_authorized(&acp_svc));
+        p.custom_providers[0].acp.as_mut().unwrap().supports_image = true;
+        assert!(p.screen_vision_authorized(&acp_svc));
+        p.custom_providers[0].command = "codex-b".into();
+        assert!(!p.screen_vision_authorized(&acp_svc));
+
+        // 6. 窗口捕获安全判定：身份变化、切换到其他窗口 B 再回回答窗、敏感应用、UIA 无法核验/密码框一律 fail-closed。
+        let target = ScreenCaptureTarget {
+            hwnd: 1001,
+            pid: 4242,
+            app_name: "Code.exe".into(),
+            cursor: Some((10, 20)),
+        };
+        let safe_live = ScreenSafetyProbe {
+            window_alive: true,
+            visible: true,
+            minimized: false,
+            live_pid: 4242,
+            live_app_name: "Code.exe".into(),
+            foreground_is_target: false,
+            foreground_is_own: true,
+            top_external_matches_target: true,
+            uia_verified_non_password: true,
+        };
+        assert!(evaluate_screen_capture_safety(&target, &safe_live).is_ok());
+
+        let mut drifted_behind_window_b = safe_live.clone();
+        drifted_behind_window_b.top_external_matches_target = false;
+        assert!(evaluate_screen_capture_safety(&target, &drifted_behind_window_b).is_err());
+
+        let mut switched_other_app = safe_live.clone();
+        switched_other_app.foreground_is_own = false;
+        assert!(evaluate_screen_capture_safety(&target, &switched_other_app).is_err());
+
+        let mut reused_hwnd = safe_live.clone();
+        reused_hwnd.live_pid = 9999;
+        assert!(evaluate_screen_capture_safety(&target, &reused_hwnd).is_err());
+
+        let mut sensitive_app = safe_live.clone();
+        sensitive_app.live_app_name = "1Password.exe".into();
+        assert!(evaluate_screen_capture_safety(&target, &sensitive_app).is_err());
+
+        let mut password_or_unverifiable = safe_live.clone();
+        password_or_unverifiable.uia_verified_non_password = false;
+        assert!(evaluate_screen_capture_safety(&target, &password_or_unverifiable).is_err());
     }
 }

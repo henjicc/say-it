@@ -268,6 +268,21 @@ impl AcpPermissionMode {
     }
 }
 
+/// 单一问答目标的看屏视觉授权指纹：绑定服务商、适配器、请求端点、模型、业务空间、ACP 命令与凭据账号。
+/// 任一维度变更后，旧授权立即失效，不得跨服务商/账号/模型/端点意外继承。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct VisionConsentScope {
+    pub provider_id: String,
+    pub adapter: String,
+    pub endpoint: String,
+    pub model: String,
+    pub workspace_id: String,
+    pub account_key: String,
+    pub is_acp: bool,
+    pub acp_command: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Assistant {
@@ -277,7 +292,9 @@ pub struct Assistant {
     pub auto_fold: bool,
     pub web_search_enabled: bool,
     pub screen_vision_enabled: bool,
+    /// 旧版本全局免提醒字段，仅保留反序列化兼容，不再作为跨服务/跨模型的看屏授权依据。
     pub screen_vision_notice_dismissed: bool,
+    pub vision_consented_scopes: Vec<VisionConsentScope>,
     #[cfg(windows)]
     pub auto_speak: Option<String>,
     pub reasoning: crate::services::Thinking,
@@ -295,8 +312,9 @@ impl Default for Assistant {
             languages: Languages::default(),
             auto_fold: true,
             web_search_enabled: true,
-            screen_vision_enabled: true,
+            screen_vision_enabled: false,
             screen_vision_notice_dismissed: false,
+            vision_consented_scopes: Vec::new(),
             #[cfg(windows)]
             auto_speak: None,
             reasoning: crate::services::Thinking::Low,
@@ -316,6 +334,16 @@ impl Assistant {
                 c.active = 0
             }
         }
+        let mut deduped = Vec::new();
+        for scope in std::mem::take(&mut self.vision_consented_scopes) {
+            if scope.endpoint.trim().is_empty() || scope.model.trim().is_empty() {
+                continue;
+            }
+            if !deduped.contains(&scope) && deduped.len() < 32 {
+                deduped.push(scope);
+            }
+        }
+        self.vision_consented_scopes = deduped;
         let trimmed = self.acp_workspace_dir.trim();
         if trimmed.len() != self.acp_workspace_dir.len() || trimmed.chars().count() > 1024 {
             self.acp_workspace_dir = trimmed.chars().take(1024).collect();
@@ -371,8 +399,9 @@ mod tests {
         assert_eq!(a.languages.local_languages().unwrap(), ("auto", "zh"));
         assert_eq!(p.caption_languages.target, "zh");
         assert!(a.web_search_enabled);
-        assert!(a.screen_vision_enabled);
+        assert!(!a.screen_vision_enabled);
         assert!(!a.screen_vision_notice_dismissed);
+        assert!(a.vision_consented_scopes.is_empty());
         assert_eq!(a.acp_permission_mode, AcpPermissionMode::Auto);
         assert!(a.system_with_web(Task::Ask, "", true).contains("联网检索"));
         assert!(!a.system_with_web(Task::Ask, "", false).contains("联网检索"));

@@ -365,6 +365,11 @@ pub enum Event {
     Delivered(Option<crate::delivery::Previous>),
     #[cfg(windows)]
     Assistant(intent::AssistantOutput),
+    #[cfg(windows)]
+    AskTargets {
+        screen: Option<crate::context::ScreenCaptureTarget>,
+        insert: Option<crate::delivery::VerifiedInputTarget>,
+    },
     Interpret(interpreting::Turn, bool),
     Interpreted(Arc<interpreting::Record>),
     NextReplay,
@@ -437,7 +442,7 @@ pub struct AcpResumeInfo {
 pub struct AskRuntime {
     pub capture_screen: bool,
     #[cfg(windows)]
-    pub screen_target: Option<(isize, Option<(i32, i32)>)>,
+    pub screen_target: Option<crate::context::ScreenCaptureTarget>,
     pub acp_resume: Option<AcpResumeInfo>,
     pub acp_user_prompt: Option<String>,
     pub acp_history_prefix: String,
@@ -1246,55 +1251,60 @@ impl Job {
         text: &str,
     ) -> Result<Output, String> {
         let p = &self.settings;
-        let caps = p
-            .ask_capabilities()
-            .unwrap_or_else(|| crate::services::service_ask_capabilities(service, false));
+        let caps = p.ask_capabilities_for(service);
         let web_search =
             p.assistant.web_search_enabled && crate::services::supports_native_web_search(service);
         let mut system = p.assistant.system_with_web(Task::Ask, &self.command, web_search);
         let mut images = Vec::new();
 
         #[cfg(windows)]
-        if self.ask.capture_screen && caps.vision && !self.cancel.load(Ordering::Acquire) {
-            let _ = self.tx.send(Event::AnswerStep {
-                id: "screen".into(),
-                title: "正在截取当前窗口画面".into(),
-                active: true,
-            });
-            let target = self
-                .ask
-                .screen_target
-                .or_else(|| crate::context::top_external_window().map(|(h, _)| (h, None)));
-            let captured = match target {
-                Some((hwnd, cursor)) => crate::context::capture_screen_data_url(hwnd, cursor),
-                None => Ok(None),
-            };
-            match captured {
-                Ok(Some(url)) => {
-                    images.push(url);
-                    system.push_str(
-                        "\n用户已附上当前窗口截图，图中黄色高亮圆圈标记为鼠标光标位置，请结合画面回答。",
-                    );
-                    let _ = self.tx.send(Event::AnswerStep {
-                        id: "screen".into(),
-                        title: "已读取当前窗口画面".into(),
-                        active: false,
-                    });
+        if self.ask.capture_screen && !self.cancel.load(Ordering::Acquire) {
+            if !p.screen_vision_authorized(service) {
+                let _ = self.tx.send(Event::AnswerStep {
+                    id: "screen".into(),
+                    title: "当前模型未获看屏授权，已按纯文本回答".into(),
+                    active: false,
+                });
+            } else if let Some(target) = self.ask.screen_target.as_ref() {
+                let _ = self.tx.send(Event::AnswerStep {
+                    id: "screen".into(),
+                    title: "正在截取当前窗口画面".into(),
+                    active: true,
+                });
+                match crate::context::capture_screen_data_url(target) {
+                    Ok(Some(url)) => {
+                        images.push(url);
+                        system.push_str(
+                            "\n用户已附上当前窗口截图，图中黄色高亮圆圈标记为鼠标光标位置，请结合画面回答。",
+                        );
+                        let _ = self.tx.send(Event::AnswerStep {
+                            id: "screen".into(),
+                            title: "已读取当前窗口画面".into(),
+                            active: false,
+                        });
+                    }
+                    Ok(None) => {
+                        let _ = self.tx.send(Event::AnswerStep {
+                            id: "screen".into(),
+                            title: "已跳过敏感、失焦切换或不可核验窗口画面".into(),
+                            active: false,
+                        });
+                    }
+                    Err(_) => {
+                        let _ = self.tx.send(Event::AnswerStep {
+                            id: "screen".into(),
+                            title: "未获取到窗口画面，按文本回答".into(),
+                            active: false,
+                        });
+                    }
                 }
-                Ok(None) => {
-                    let _ = self.tx.send(Event::AnswerStep {
-                        id: "screen".into(),
-                        title: "已跳过敏感或不可用窗口画面".into(),
-                        active: false,
-                    });
-                }
-                Err(_) => {
-                    let _ = self.tx.send(Event::AnswerStep {
-                        id: "screen".into(),
-                        title: "未获取到窗口画面，按文本回答".into(),
-                        active: false,
-                    });
-                }
+            } else {
+                // 严禁在原目标窗口丢失时偷偷改截其他窗口。
+                let _ = self.tx.send(Event::AnswerStep {
+                    id: "screen".into(),
+                    title: "未绑定原目标窗口，已按纯文本回答".into(),
+                    active: false,
+                });
             }
         }
 

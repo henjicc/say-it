@@ -57,6 +57,7 @@ fn decode(value: &str) -> serde_json::Result<Preferences> {
         prefs.snippets = crate::snippets::normalize_snippets(std::mem::take(&mut prefs.snippets));
         crate::rules::upgrade(&mut prefs);
         prefs.sync_provider_services();
+        prefs.sync_vision_enabled_state();
         Ok(prefs)
     }
     #[cfg(not(any(windows, target_os = "macos")))]

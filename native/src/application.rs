@@ -70,6 +70,9 @@ pub struct Preferences {
     #[cfg(any(windows, target_os = "macos"))]
     #[serde(skip)]
     pub allow_unredacted: bool,
+    #[cfg(any(windows, target_os = "macos"))]
+    #[serde(skip)]
+    pub session_vision_consent: Option<crate::templates::VisionConsentScope>,
     pub pro: bool,
     pub silent_start: bool,
     pub split_width: Option<u32>,

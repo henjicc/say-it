@@ -598,7 +598,14 @@ fn Preview() -> impl IntoElement {
                     .routes
                     .insert(engine::Task::Ask.usage().into(), "preview".into());
                 p.assistant.web_search_enabled = true;
-                p.assistant.screen_vision_enabled = op != "askvisionnotice";
+                if op != "askvisionnotice" {
+                    if let Some(svc) = p.service(engine::Task::Ask).cloned() {
+                        p.grant_vision_consent(&svc, false);
+                    }
+                    p.assistant.screen_vision_enabled = true;
+                } else {
+                    p.assistant.screen_vision_enabled = false;
+                }
                 p.assistant.acp_workspace_dir = "D:\\Workspace\\Demo".into();
             });
             if op == "askvisionnotice" {

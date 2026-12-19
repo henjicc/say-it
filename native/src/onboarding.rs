@@ -1998,6 +1998,9 @@ impl Guide {
                     }
                 }
                 p.assistant_keys[2] = draft.assistant_keys[2].clone();
+                // 首次引导切换或新建问答模型后不自动继承看屏授权，须在助手中对当前模型显式确认。
+                p.session_vision_consent = None;
+                p.sync_vision_enabled_state();
             }
             p.needs_setup = false;
             if !s.preview

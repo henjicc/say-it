@@ -287,6 +287,20 @@ pub fn assistant(
     let (text, command) = task.input(source.text.clone(), spoken);
     // 云端任务必须回到助手检查实际文本和费用提示，再由用户手动提交。
     if task == Task::Ask || job.settings.uses_service(task) {
+        if Target::foreground() != Some(target)
+            || !editable(client, target).is_some_and(|now| {
+                unsafe { client.CompareElements(field, &now) }.is_ok_and(|v| v.as_bool())
+                    && initial.unchanged(&now)
+            })
+        {
+            return Err("输入焦点或选区已改变，已取消助手操作".into());
+        }
+        if task == Task::Ask {
+            let screen =
+                crate::context::screen_target_from_hwnd(target.window as isize, current_cursor_pos());
+            let insert = capture_verified_from_field(target, field, Some(&initial));
+            let _ = job.tx.send(Event::AskTargets { screen, insert });
+        }
         return Ok(Event::Assistant(engine::intent::AssistantOutput::Review {
             tab,
             text,
@@ -507,6 +521,19 @@ pub fn run(
             {
                 return Err("输入焦点或选区已改变，已取消助手操作".into());
             }
+            if matches!(
+                result,
+                engine::intent::AssistantOutput::Review { tab: 2, .. }
+            ) {
+                let screen = crate::context::screen_target_from_hwnd(
+                    target.window as isize,
+                    current_cursor_pos(),
+                );
+                let insert = matched().and_then(|field| {
+                    capture_verified_from_field(target, &field, selection.as_ref())
+                });
+                let _ = job.tx.send(Event::AskTargets { screen, insert });
+            }
             return Ok(Event::Assistant(result));
         }
     };
@@ -556,11 +583,259 @@ use windows_nsh::Win32::UI::{
     },
 };
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Target {
     process: u32,
     window: usize,
     focus: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifiedInputTarget {
+    pub target: Target,
+    pub field_runtime_id: Vec<i32>,
+    pub app_name: String,
+    pub selection_digest: Option<[u8; 32]>,
+    pub caret_offset: Option<i32>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LiveTargetProbe {
+    window_alive: bool,
+    minimized: bool,
+    foreground_target: Option<Target>,
+    app_name: String,
+    editable: bool,
+    is_password: bool,
+    is_readonly: bool,
+    has_focus: bool,
+    is_enabled: bool,
+    field_runtime_id: Option<Vec<i32>>,
+    selection_digest: Option<[u8; 32]>,
+    caret_offset: Option<i32>,
+}
+
+fn sha256_text(text: &str) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(text.as_bytes()).into()
+}
+
+fn current_cursor_pos() -> Option<(i32, i32)> {
+    let mut pt = windows::Win32::Foundation::POINT::default();
+    unsafe { windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt) }
+        .ok()
+        .map(|()| (pt.x, pt.y))
+}
+
+fn capture_verified_from_field(
+    target: Target,
+    field: &IUIAutomationElement,
+    selection: Option<&Selection>,
+) -> Option<VerifiedInputTarget> {
+    let app_name = target.app_name()?;
+    if crate::context::sensitive(&app_name) {
+        return None;
+    }
+    let field_runtime_id = runtime_id(field)?;
+    let selection_digest = selection.map(|s| sha256_text(&s.text));
+    let caret_offset = selection
+        .and_then(|s| Anchor::read(field, target, &s.range))
+        .map(|a| a.offset);
+    Some(VerifiedInputTarget {
+        target,
+        field_runtime_id,
+        app_name,
+        selection_digest,
+        caret_offset,
+    })
+}
+
+/// 复用听写上屏同一套 UIA 控件核验逻辑，在独立 MTA 线程记录当前前台外部可写非密码输入框的完整身份，
+/// 避免在 STA 线程上触发 `RPC_E_CHANGED_MODE`。
+pub fn capture_verified_input_target() -> Option<VerifiedInputTarget> {
+    std::thread::Builder::new()
+        .name("sayit-uia-probe".into())
+        .spawn(|| {
+            let target = Target::foreground()?;
+            let (_client, field, _apt) = inspect(target)?;
+            if Target::foreground() != Some(target) {
+                return None;
+            }
+            let selection = Selection::read(&field).ok();
+            capture_verified_from_field(target, &field, selection.as_ref())
+        })
+        .ok()?
+        .join()
+        .ok()
+        .flatten()
+}
+
+fn modifiers_pressed() -> bool {
+    [VK_CONTROL, VK_MENU, VK_SHIFT, VK_LWIN, VK_RWIN]
+        .iter()
+        .any(|key| unsafe { GetAsyncKeyState(i32::from(key.0)) } < 0)
+}
+
+fn verify_live_target(
+    expected: &VerifiedInputTarget,
+    live: &LiveTargetProbe,
+    cancelled: bool,
+    modifiers_down: bool,
+) -> Result<(), String> {
+    if cancelled {
+        return Err("插入已取消，回答已保留，可手动复制".into());
+    }
+    if !live.window_alive || live.minimized {
+        return Err("原输入窗口已关闭或最小化，回答已保留，请手动复制".into());
+    }
+    if crate::context::sensitive(&live.app_name)
+        || !live.app_name.eq_ignore_ascii_case(&expected.app_name)
+    {
+        return Err("原输入窗口身份已变化或属于受保护应用，已取消自动插入，请手动复制".into());
+    }
+    if modifiers_down {
+        return Err("组合键尚未松开，已取消自动插入，请稍后重试或手动复制".into());
+    }
+    if live.foreground_target != Some(expected.target) {
+        return Err("输入焦点已改变，已取消自动插入，回答已保留，可手动复制".into());
+    }
+    if !live.editable
+        || live.is_password
+        || live.is_readonly
+        || !live.has_focus
+        || !live.is_enabled
+    {
+        return Err("当前输入控件不可写、为密码框或已失焦，已取消自动插入，请手动复制".into());
+    }
+    if live.field_runtime_id.as_deref() != Some(expected.field_runtime_id.as_slice()) {
+        return Err(
+            "目标输入框已变化（可能切换了标签页、文档或控件），已取消自动插入，请手动复制".into(),
+        );
+    }
+    if expected.selection_digest.is_some() && live.selection_digest != expected.selection_digest {
+        return Err("原输入框选区内容已变化，已取消自动插入，回答已保留，可手动复制".into());
+    }
+    if expected.caret_offset.is_some() && live.caret_offset != expected.caret_offset {
+        return Err("原输入框光标位置已变化，已取消自动插入，回答已保留，可手动复制".into());
+    }
+    Ok(())
+}
+
+fn probe_live_target(expected: &VerifiedInputTarget) -> LiveTargetProbe {
+    use windows::Win32::{
+        Foundation::HWND,
+        UI::WindowsAndMessaging::{IsIconic, IsWindow},
+    };
+    let hwnd = HWND(expected.target.window as *mut _);
+    let window_alive = !hwnd.0.is_null() && unsafe { IsWindow(hwnd).as_bool() };
+    let minimized = window_alive && unsafe { IsIconic(hwnd).as_bool() };
+    let foreground_target = Target::foreground();
+    let app_name = foreground_target
+        .and_then(Target::app_name)
+        .or_else(|| expected.target.app_name())
+        .unwrap_or_default();
+    let mut probe = LiveTargetProbe {
+        window_alive,
+        minimized,
+        foreground_target,
+        app_name,
+        editable: false,
+        is_password: false,
+        is_readonly: false,
+        has_focus: false,
+        is_enabled: false,
+        field_runtime_id: None,
+        selection_digest: None,
+        caret_offset: None,
+    };
+    if !window_alive || minimized || foreground_target != Some(expected.target) {
+        return probe;
+    }
+    // `inspect()` 已通过 `editable()` 严格校验进程、UIA_EditControlTypeId、!IsPassword、!IsReadOnly、
+    // HasKeyboardFocus 与 IsEnabled；这里不再重复发起 4 次冗余跨进程 COM 查询，缩小 TOCTOU 窗口。
+    if let Some((_client, field, _apt)) = inspect(expected.target) {
+        probe.editable = true;
+        probe.is_password = false;
+        probe.is_readonly = false;
+        probe.has_focus = true;
+        probe.is_enabled = true;
+        probe.field_runtime_id = runtime_id(&field);
+        if let Ok(sel) = Selection::read(&field) {
+            probe.selection_digest = Some(sha256_text(&sel.text));
+            probe.caret_offset = Anchor::read(&field, expected.target, &sel.range).map(|a| a.offset);
+        }
+    }
+    probe
+}
+
+/// 智能助手回答插回原输入框：在独立 MTA 线程复用全局听写上屏同一套剪贴板备份/延迟渲染保护与 UIA 控件身份复核。
+/// 无法确认仍是原窗口、原进程、原控件（含同 HWND 下的标签页/输入框/选区）时取消插入，不破坏剪贴板。
+pub fn reactivate_and_insert_verified(
+    expected: VerifiedInputTarget,
+    text: String,
+    still_valid: impl Fn() -> Result<(), String> + Send + 'static,
+) -> Result<(), String> {
+    // 独立 MTA 线程执行，避免复用到曾执行文件选择器（STA）的 blocking 池线程触发 RPC_E_CHANGED_MODE。
+    std::thread::Builder::new()
+        .name("sayit-answer-insert".into())
+        .spawn(move || reactivate_and_insert_verified_mta(&expected, &text, still_valid))
+        .map_err(|e| format!("无法创建插入校验线程：{e}"))?
+        .join()
+        .map_err(|_| "插入校验线程异常退出，回答已保留，请手动复制".to_owned())?
+}
+
+fn reactivate_and_insert_verified_mta(
+    expected: &VerifiedInputTarget,
+    text: &str,
+    still_valid: impl Fn() -> Result<(), String>,
+) -> Result<(), String> {
+    use windows::Win32::{
+        Foundation::HWND,
+        UI::WindowsAndMessaging::{
+            GetForegroundWindow, GetWindowThreadProcessId, IsIconic, IsWindow, SetForegroundWindow,
+        },
+    };
+    if text.trim().is_empty() {
+        return Err("没有可插入的回答".into());
+    }
+    let value = paste_value(text)?;
+    still_valid()?;
+    let hwnd = HWND(expected.target.window as *mut _);
+    if hwnd.0.is_null()
+        || !unsafe { IsWindow(hwnd).as_bool() }
+        || unsafe { IsIconic(hwnd).as_bool() }
+    {
+        return Err("原输入窗口已关闭或最小化，回答已保留，请手动复制".into());
+    }
+    // 切回前台前按实时 HWND 重新查询 PID 与真实应用名，防止原 HWND 已被其他进程复用。
+    let mut live_host_pid = 0u32;
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut live_host_pid)) };
+    if live_host_pid == 0 || live_host_pid != expected.target.process {
+        return Err("原输入窗口进程已变化，已取消自动插入，请手动复制".into());
+    }
+    let (_, live_app) = crate::context::resolve_window_pid_and_name(hwnd);
+    if crate::context::sensitive(&live_app) || !live_app.eq_ignore_ascii_case(&expected.app_name) {
+        return Err("原输入窗口身份已变化或属于受保护应用，已取消自动插入，请手动复制".into());
+    }
+    if unsafe { GetForegroundWindow() } != hwnd && !unsafe { SetForegroundWindow(hwnd).as_bool() } {
+        return Err("无法切回原输入窗口，回答已保留，请手动复制".into());
+    }
+    // 等待窗口切回前台且 UIA 焦点控件同步就绪（兼容 Chromium/Electron 单 HWND 激活延迟）。
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(240);
+    while std::time::Instant::now() < deadline {
+        still_valid()?;
+        let probe = probe_live_target(expected);
+        if verify_live_target(expected, &probe, false, false).is_ok() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(15));
+    }
+    let verify = || -> Result<(), String> {
+        still_valid()?;
+        let probe = probe_live_target(expected);
+        verify_live_target(expected, &probe, false, modifiers_pressed())
+    };
+    crate::windows_native::paste_text_checked(&value, Some(&verify))
 }
 impl Target {
     pub fn foreground() -> Option<Self> {
@@ -936,5 +1211,78 @@ mod tests {
         for text in ["第一行\n第二行", "文\u{2028}字", "文\u{2029}字"] {
             assert!(unicode_events(text).is_err())
         }
+    }
+
+    #[test]
+    fn verified_answer_insert_rejects_tab_switch_password_cancel_and_focus_drift() {
+        let target = Target {
+            process: 100,
+            window: 0x1234,
+            focus: 0x5678,
+        };
+        let expected = VerifiedInputTarget {
+            target,
+            field_runtime_id: vec![42, 7, 9],
+            app_name: "chrome.exe".into(),
+            selection_digest: Some(sha256_text("原选区")),
+            caret_offset: Some(12),
+        };
+        let valid_probe = LiveTargetProbe {
+            window_alive: true,
+            minimized: false,
+            foreground_target: Some(target),
+            app_name: "chrome.exe".into(),
+            editable: true,
+            is_password: false,
+            is_readonly: false,
+            has_focus: true,
+            is_enabled: true,
+            field_runtime_id: Some(vec![42, 7, 9]),
+            selection_digest: Some(sha256_text("原选区")),
+            caret_offset: Some(12),
+        };
+        assert!(verify_live_target(&expected, &valid_probe, false, false).is_ok());
+
+        // 1. 同一 HWND 内切换浏览器标签页或输入框：runtime_id 变化必须拒绝。
+        let mut switched_tab = valid_probe.clone();
+        switched_tab.field_runtime_id = Some(vec![42, 7, 10]);
+        assert!(verify_live_target(&expected, &switched_tab, false, false).is_err());
+
+        // 2. 控件销毁、只读、密码框或失焦必须拒绝。
+        let mut pw = valid_probe.clone();
+        pw.is_password = true;
+        assert!(verify_live_target(&expected, &pw, false, false).is_err());
+
+        let mut ro = valid_probe.clone();
+        ro.is_readonly = true;
+        assert!(verify_live_target(&expected, &ro, false, false).is_err());
+
+        let mut closed = valid_probe.clone();
+        closed.window_alive = false;
+        assert!(verify_live_target(&expected, &closed, false, false).is_err());
+
+        // 3. 选区或光标位置变化、切换到其他窗口、受保护应用、修饰键未松开、取消任务一律拒绝。
+        let mut sel_changed = valid_probe.clone();
+        sel_changed.selection_digest = Some(sha256_text("其他文本"));
+        assert!(verify_live_target(&expected, &sel_changed, false, false).is_err());
+
+        let mut caret_moved = valid_probe.clone();
+        caret_moved.caret_offset = Some(15);
+        assert!(verify_live_target(&expected, &caret_moved, false, false).is_err());
+
+        let mut other_win = valid_probe.clone();
+        other_win.foreground_target = Some(Target {
+            process: 200,
+            window: 0x9999,
+            focus: 0x9999,
+        });
+        assert!(verify_live_target(&expected, &other_win, false, false).is_err());
+
+        let mut sensitive_app = valid_probe.clone();
+        sensitive_app.app_name = "1Password.exe".into();
+        assert!(verify_live_target(&expected, &sensitive_app, false, false).is_err());
+
+        assert!(verify_live_target(&expected, &valid_probe, true, false).is_err());
+        assert!(verify_live_target(&expected, &valid_probe, false, true).is_err());
     }
 }

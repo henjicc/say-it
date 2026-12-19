@@ -383,7 +383,7 @@ fn capabilities(s: Studio) -> View {
             (
                 p.assistant.reasoning,
                 p.assistant.web_search_enabled,
-                p.assistant.screen_vision_enabled,
+                p.active_ask_vision_authorized(),
             )
         });
         let row_hint = if caps.is_deepseek {
@@ -421,9 +421,9 @@ fn capabilities(s: Studio) -> View {
                 MONITOR,
                 vision_on,
                 if vision_on {
-                    "视觉看屏：已自动启用"
+                    "视觉看屏：已为当前模型授权启用"
                 } else {
-                    "视觉看屏：已手动关闭"
+                    "视觉看屏：未开启或待授权"
                 }
                 .into(),
             ));
@@ -700,9 +700,9 @@ pub fn vision_notice_dialog(s: Studio) -> View {
         )
     };
     let sub = if is_switch {
-        "本机已自动跳过密码框与黑名单软件；如不希望发送截图，可选择下方「切换并关闭截图」。"
+        "本机已自动跳过密码框、失焦切换窗口与黑名单软件；如不希望发送截图，可选择下方「切换并关闭截图」。勾选「仅此模型不再提醒」仅对当前服务、模型、端点与账号生效。"
     } else {
-        "本机已自动跳过密码框与黑名单软件，可随时关闭。"
+        "本机已自动跳过密码框、失焦切换窗口与黑名单软件，可随时关闭。勾选「仅此模型不再提醒」仅对当前服务、模型、端点与账号生效。"
     };
     let close = move || {
         s.pending_vision_switch.set(None);
@@ -731,7 +731,7 @@ pub fn vision_notice_dialog(s: Studio) -> View {
                         .gap(px(6.))
                         .child(
                             checkbox(
-                                "不再提醒",
+                                "仅此模型不再提醒",
                                 move || dont_remind.get(),
                                 move || dont_remind.update(|v| *v = !*v),
                             )
@@ -741,7 +741,7 @@ pub fn vision_notice_dialog(s: Studio) -> View {
                             view()
                                 .cursor_pointer()
                                 .on_press(move || dont_remind.update(|v| *v = !*v))
-                                .child(line("不再提醒", 12., t.muted)),
+                                .child(line("仅此模型不再提醒", 12., t.muted)),
                         ),
                 )
                 .child(
@@ -752,15 +752,12 @@ pub fn vision_notice_dialog(s: Studio) -> View {
                         .child(secondary("取消", close))
                         .when_some(pending_disable, |v, (key, route_val, _)| {
                             v.child(secondary("切换并关闭截图", move || {
-                                let dismiss = dont_remind.get_untracked();
                                 let key = key.clone();
                                 let route_val = route_val.clone();
                                 s.update_models(|p| {
                                     p.selection.routes.insert(key, route_val);
                                     p.assistant.screen_vision_enabled = false;
-                                    if dismiss {
-                                        p.assistant.screen_vision_notice_dismissed = true;
-                                    }
+                                    p.session_vision_consent = None;
                                 });
                                 close();
                             }))
@@ -769,19 +766,20 @@ pub fn vision_notice_dialog(s: Studio) -> View {
                             if is_switch { "确认切换" } else { "确认开启" },
                             true,
                             move || {
-                                let dismiss = dont_remind.get_untracked();
+                                let remember = dont_remind.get_untracked();
                                 if let Some((key, route_val, _)) = pending_confirm.clone() {
                                     s.update_models(|p| {
                                         p.selection.routes.insert(key, route_val);
-                                        if dismiss {
-                                            p.assistant.screen_vision_notice_dismissed = true;
+                                        if let Some(svc) = p.service(Task::Ask).cloned() {
+                                            p.grant_vision_consent(&svc, remember);
+                                            p.assistant.screen_vision_enabled = true;
                                         }
                                     });
                                 } else {
                                     s.prefs.update(|p| {
-                                        p.assistant.screen_vision_enabled = true;
-                                        if dismiss {
-                                            p.assistant.screen_vision_notice_dismissed = true;
+                                        if let Some(svc) = p.service(Task::Ask).cloned() {
+                                            p.grant_vision_consent(&svc, remember);
+                                            p.assistant.screen_vision_enabled = true;
                                         }
                                     });
                                 }
@@ -875,23 +873,26 @@ pub fn controls(s: Studio, tab: usize, pro: bool) -> View {
                 move || {
                     let row_view = toggle(
                         "提问时允许看屏截图",
-                        move || s.prefs.with(|p| p.assistant.screen_vision_enabled),
+                        move || s.prefs.with(|p| p.active_ask_vision_authorized()),
                         move || {
-                            let (currently_on, dismissed, needs_notice) =
+                            let (authorized, consented, supports_vision) =
                                 s.prefs.with_untracked(|p| {
+                                    let svc = p.service(Task::Ask);
                                     (
-                                        p.assistant.screen_vision_enabled,
-                                        p.assistant.screen_vision_notice_dismissed,
-                                        p.ask_capabilities().is_some_and(|c| c.vision),
+                                        p.active_ask_vision_authorized(),
+                                        svc.is_some_and(|svc| p.has_vision_consent_for(svc)),
+                                        svc.is_some_and(|svc| p.ask_capabilities_for(svc).vision),
                                     )
                                 });
-                            if currently_on {
-                                s.prefs
-                                    .update(|p| p.assistant.screen_vision_enabled = false);
-                            } else if !dismissed && needs_notice {
+                            if authorized {
+                                s.prefs.update(|p| {
+                                    p.assistant.screen_vision_enabled = false;
+                                    p.session_vision_consent = None;
+                                });
+                            } else if supports_vision && !consented {
                                 s.pending_vision_switch.set(None);
                                 s.modal.set(Some(VISION_NOTICE));
-                            } else {
+                            } else if supports_vision {
                                 s.prefs
                                     .update(|p| p.assistant.screen_vision_enabled = true);
                             }

@@ -32,6 +32,7 @@ pub(crate) fn save_credential(
     secret: &str,
 ) -> Result<(), String> {
     let touches_bailian = key == engine::cloud::account("bailian");
+    next.revoke_vision_consent_for_account(key);
     if touches_bailian {
         next.clear_bailian_vocab_binding();
         // 先取消并作废旧绑定下的在途热词同步，再持锁写入新凭据，避免旧任务读到新账号 Key。
@@ -322,30 +323,7 @@ pub(crate) fn acp_wire_profile(
     p: &Preferences,
     service: &Service,
 ) -> Result<engine::cloud::wire::AcpWireProfile, String> {
-    if let Some(pid) = service.provider_id.as_deref()
-        && let Some(cp) = p
-            .custom_providers
-            .iter()
-            .find(|c| c.id == pid && c.is_acp())
-    {
-        return Ok(engine::cloud::wire::AcpWireProfile {
-            id: cp.id.clone(),
-            kind: cp.kind.clone(),
-            display_name: cp.display_name.clone(),
-            keep_loaded: cp.keep_loaded,
-            command: cp.command.clone(),
-            args: cp.args.clone(),
-        });
-    }
-    let suffix = service
-        .endpoint
-        .strip_prefix("acp:")
-        .unwrap_or_default()
-        .trim();
-    if let Some(cp) = p.custom_providers.iter().find(|c| {
-        c.is_acp()
-            && (c.display_name == suffix || c.adapter().eq_ignore_ascii_case(suffix))
-    }) {
+    if let Some(cp) = p.find_acp_provider(service) {
         return Ok(engine::cloud::wire::AcpWireProfile {
             id: cp.id.clone(),
             kind: cp.kind.clone(),
@@ -414,24 +392,158 @@ pub const DICTATION_POLISH: &str = "语音输入整理";
 pub const DEFAULT_MODEL: &str = "默认大模型";
 pub const FOLLOW: &str = "跟随默认大模型";
 impl Preferences {
-    pub(crate) fn ask_capabilities(&self) -> Option<AskCapabilities> {
-        let service = self.service(Task::Ask)?;
+    pub(crate) fn find_acp_provider(
+        &self,
+        service: &Service,
+    ) -> Option<&application::CustomProvider> {
+        service
+            .provider_id
+            .as_deref()
+            .and_then(|pid| self.custom_providers.iter().find(|c| c.id == pid && c.is_acp()))
+            .or_else(|| {
+                let suffix = service
+                    .endpoint
+                    .strip_prefix("acp:")
+                    .unwrap_or_default()
+                    .trim();
+                self.custom_providers.iter().find(|c| {
+                    c.is_acp()
+                        && (c.display_name == suffix
+                            || c.adapter().eq_ignore_ascii_case(suffix))
+                })
+            })
+    }
+    pub(crate) fn ask_capabilities_for(&self, service: &Service) -> AskCapabilities {
         #[cfg(windows)]
-        let tts = self.voice().is_some();
+        let tts = self.service(Task::Ask) == Some(service) && self.voice().is_some();
         #[cfg(not(windows))]
         let tts = false;
         let mut caps = service_ask_capabilities(service, tts);
         if caps.is_acp
-            && let Some(pid) = service.provider_id.as_deref()
-            && let Some(acp) = self
-                .custom_providers
-                .iter()
-                .find(|c| c.id == pid && c.is_acp())
-                .and_then(|c| c.acp.as_ref())
+            && let Some(cp) = self.find_acp_provider(service)
         {
-            caps.vision = acp.supports_image;
+            caps.vision = cp.acp.as_ref().is_some_and(|acp| acp.supports_image);
         }
-        Some(caps)
+        caps
+    }
+    pub(crate) fn ask_capabilities(&self) -> Option<AskCapabilities> {
+        let service = self.service(Task::Ask)?;
+        Some(self.ask_capabilities_for(service))
+    }
+    pub(crate) fn vision_consent_scope(
+        &self,
+        service: &Service,
+    ) -> crate::templates::VisionConsentScope {
+        let adapter = service_adapter(service);
+        let is_acp = adapter == "acp";
+        let matched_acp = is_acp.then(|| self.find_acp_provider(service)).flatten();
+        let provider_id = matched_acp
+            .map(|c| c.id.clone())
+            .or_else(|| service.provider_id.clone())
+            .unwrap_or_else(|| service.id.clone());
+        let workspace_id = if adapter == "bailian" {
+            self.bailian_workspace_id().unwrap_or_default().to_owned()
+        } else {
+            String::new()
+        };
+        let acp_command = matched_acp
+            .map(|c| format!("{}|{}", c.command.trim(), c.args.join("\u{1f}")))
+            .unwrap_or_default();
+        crate::templates::VisionConsentScope {
+            provider_id,
+            adapter: adapter.to_owned(),
+            endpoint: service.endpoint.trim().to_owned(),
+            model: service.model.trim().to_owned(),
+            workspace_id,
+            account_key: service.account(),
+            is_acp,
+            acp_command,
+        }
+    }
+    pub(crate) fn has_vision_consent_for(&self, service: &Service) -> bool {
+        let scope = self.vision_consent_scope(service);
+        self.session_vision_consent.as_ref() == Some(&scope)
+            || self.assistant.vision_consented_scopes.contains(&scope)
+    }
+    /// 集中校验在线看屏视觉授权：须同时满足用户开启看屏、非纯本地模式、当前活动问答服务匹配、
+    /// 目标模型确具视觉能力且该精确指纹（服务商/端点/模型/业务空间/账号/ACP命令）已获显式授权。
+    pub(crate) fn screen_vision_authorized(&self, service: &Service) -> bool {
+        self.assistant.screen_vision_enabled
+            && self.execution != ExecutionMode::Local
+            && self
+                .service(Task::Ask)
+                .is_some_and(|active| active.same_target(service))
+            && self.ask_capabilities_for(service).vision
+            && self.has_vision_consent_for(service)
+    }
+    pub(crate) fn active_ask_vision_authorized(&self) -> bool {
+        self.service(Task::Ask)
+            .is_some_and(|svc| self.screen_vision_authorized(svc))
+    }
+    /// 收敛持久化的 `screen_vision_enabled` 与当前真实授权状态，避免“界面显示关闭但底层仍为 true”的双源漂移。
+    pub(crate) fn sync_vision_enabled_state(&mut self) {
+        if self.assistant.screen_vision_enabled && !self.active_ask_vision_authorized() {
+            self.assistant.screen_vision_enabled = false;
+        }
+    }
+    pub(crate) fn grant_vision_consent(&mut self, service: &Service, remember_for_scope: bool) {
+        let scope = self.vision_consent_scope(service);
+        self.session_vision_consent = Some(scope.clone());
+        if remember_for_scope && !self.assistant.vision_consented_scopes.contains(&scope) {
+            if self.assistant.vision_consented_scopes.len() >= 32 {
+                self.assistant.vision_consented_scopes.remove(0);
+            }
+            self.assistant.vision_consented_scopes.push(scope);
+        }
+    }
+    pub(crate) fn revoke_vision_consent_for_account(&mut self, account_key: &str) {
+        if self
+            .session_vision_consent
+            .as_ref()
+            .is_some_and(|s| s.account_key == account_key)
+        {
+            self.session_vision_consent = None;
+        }
+        self.assistant
+            .vision_consented_scopes
+            .retain(|s| s.account_key != account_key);
+        self.sync_vision_enabled_state();
+    }
+    pub(crate) fn revoke_vision_consent_for_provider(&mut self, provider_id: &str) {
+        if self
+            .session_vision_consent
+            .as_ref()
+            .is_some_and(|s| s.provider_id == provider_id)
+        {
+            self.session_vision_consent = None;
+        }
+        self.assistant
+            .vision_consented_scopes
+            .retain(|s| s.provider_id != provider_id);
+        self.sync_vision_enabled_state();
+    }
+    pub(crate) fn revoke_vision_consent_for_bailian_workspace(&mut self) {
+        if self
+            .session_vision_consent
+            .as_ref()
+            .is_some_and(|s| s.adapter == "bailian")
+        {
+            self.session_vision_consent = None;
+        }
+        self.assistant
+            .vision_consented_scopes
+            .retain(|s| s.adapter != "bailian");
+        self.sync_vision_enabled_state();
+    }
+    pub(crate) fn revoke_vision_consent_for_service(&mut self, service: &Service) {
+        let scope = self.vision_consent_scope(service);
+        if self.session_vision_consent.as_ref() == Some(&scope) {
+            self.session_vision_consent = None;
+        }
+        self.assistant
+            .vision_consented_scopes
+            .retain(|s| s != &scope);
+        self.sync_vision_enabled_state();
     }
     #[cfg(windows)]
     pub(crate) fn voice(&self) -> Option<(engine::cloud::wire::VoiceProvider, String)> {
@@ -475,7 +587,22 @@ impl Preferences {
     pub(crate) fn change_models(&mut self, change: impl FnOnce(&mut Self)) -> bool {
         let before = self.caption_service_id().map(str::to_owned);
         let dictation = self.dictation_service().cloned();
+        let before_ask_scope = self
+            .service(Task::Ask)
+            .map(|s| self.vision_consent_scope(s));
         change(self);
+        let after_ask_scope = self
+            .service(Task::Ask)
+            .map(|s| self.vision_consent_scope(s));
+        // 若回调内已针对切换后的新问答目标显式授予本次会话授权（如确认切换弹窗），必须保留，
+        // 仅当会话授权不再匹配新目标或已切入纯本地模式时清空，并同步收敛 screen_vision_enabled 避免双源漂移。
+        if self.execution == ExecutionMode::Local
+            || (before_ask_scope != after_ask_scope
+                && self.session_vision_consent.as_ref() != after_ask_scope.as_ref())
+        {
+            self.session_vision_consent = None;
+        }
+        self.sync_vision_enabled_state();
         let same_dictation = match (self.dictation_service(), dictation.as_ref()) {
             (Some(a), Some(b)) => a.same_target(b),
             (None, None) => true,
@@ -657,6 +784,9 @@ impl Preferences {
         self.services.iter().find(|v| v.id == id)
     }
     pub(crate) fn remove_service(&mut self, id: &str) {
+        if let Some(removed) = self.services.iter().find(|v| v.id == id).cloned() {
+            self.revoke_vision_consent_for_service(&removed);
+        }
         #[cfg(windows)]
         if self.assistant.auto_speak.as_deref() == Some(id) {
             self.assistant.auto_speak = None;

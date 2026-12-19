@@ -621,9 +621,7 @@ impl Picker {
                 if matches!(self, Self::DefaultModel | Self::Usage(engine::Task::Ask)) {
                     let key = self.title();
                     let pending = s.prefs.with_untracked(|p| {
-                        if !p.assistant.screen_vision_enabled
-                            || p.assistant.screen_vision_notice_dismissed
-                        {
+                        if !p.active_ask_vision_authorized() {
                             return None;
                         }
                         let route_val = if let Some(service) = p
@@ -643,9 +641,9 @@ impl Picker {
                         if p.service(engine::Task::Ask) == Some(target) {
                             return None;
                         }
-                        crate::services::service_ask_capabilities(target, false)
-                            .vision
-                            .then(|| (key.to_owned(), route_val, target.title()))
+                        (candidate.ask_capabilities_for(target).vision
+                            && !candidate.has_vision_consent_for(target))
+                        .then(|| (key.to_owned(), route_val, target.title()))
                     });
                     if let Some(item) = pending {
                         s.pending_vision_switch.set(Some(item));

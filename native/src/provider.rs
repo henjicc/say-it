@@ -338,6 +338,7 @@ pub(crate) fn config_field(
                 }
                 if is_bailian_ws {
                     p.clear_bailian_vocab_binding();
+                    p.revoke_vision_consent_for_bailian_workspace();
                 }
             });
             if is_bailian_ws {
@@ -368,6 +369,7 @@ pub(crate) fn config_field(
                     .insert(fk.get(), serde_json::Value::String(trimmed));
                 if is_bailian_ws {
                     p.clear_bailian_vocab_binding();
+                    p.revoke_vision_consent_for_bailian_workspace();
                 }
             });
             if is_bailian_ws {
@@ -1396,11 +1398,16 @@ fn acp_connection_group(s: Studio, cp_id: String, simple: bool) -> View {
         let next_cmd = cmd_draft.get_untracked().trim().to_owned();
         let next_args = application::parse_cli_args(&args_draft.get_untracked());
         s.prefs.update(|p| {
+            let mut changed = false;
             if let Some(cp) = p.custom_providers.iter_mut().find(|c| c.id == pid.get()) {
                 if cp.command != next_cmd || cp.args != next_args {
                     cp.command = next_cmd;
                     cp.args = next_args;
+                    changed = true;
                 }
+            }
+            if changed {
+                p.revoke_vision_consent_for_provider(&pid.get());
             }
         });
     };
@@ -1771,8 +1778,9 @@ pub fn custom_panel(s: Studio, simple: bool) -> View {
                                 target.display_name = host.clone();
                             }
                             if changed {
-                                // 更改自定义接口地址后必须清除旧密钥并重新保存，防止旧地址凭据重定向。
+                                // 更改自定义接口地址后必须清除旧密钥并撤销该供应商视觉授权，防止凭据或授权跨端点继承。
                                 p.asr_keys.remove(&target_id);
+                                p.revoke_vision_consent_for_provider(&target_id);
                             }
                             p.sync_provider_services();
                         },
@@ -2174,6 +2182,7 @@ pub fn remove_provider_dialog(s: Studio) -> View {
                                     p.provider_models.remove(&cid_confirm);
                                     p.provider_config.remove(&cid_confirm);
                                     p.asr_keys.remove(&cid_confirm);
+                                    p.revoke_vision_consent_for_provider(&cid_confirm);
                                     let prefix = format!("llm:{cid_confirm}:");
                                     p.asr_visibility.retain(|k, _| !k.starts_with(&prefix));
                                     p.llm_thinking.retain(|k, _| !k.starts_with(&prefix));

@@ -167,7 +167,8 @@ struct Parked {
     view: AnswerView,
     service: Option<Service>,
     acp_session: Option<crate::engine::AcpResumeInfo>,
-    screen_target: Option<(isize, Option<(i32, i32)>)>,
+    screen_target: Option<crate::context::ScreenCaptureTarget>,
+    insert_target: Option<crate::delivery::VerifiedInputTarget>,
 }
 #[derive(Default)]
 pub struct Session {
@@ -178,7 +179,11 @@ pub struct Session {
     view: AnswerView,
     service: Option<Service>,
     acp_session: Option<crate::engine::AcpResumeInfo>,
-    screen_target: Option<(isize, Option<(i32, i32)>)>,
+    screen_target: Option<crate::context::ScreenCaptureTarget>,
+    insert_target: Option<crate::delivery::VerifiedInputTarget>,
+    insert_gen: u64,
+    insert_cancel: Option<std::sync::Arc<crate::cancellation::CancellationFlag>>,
+    inserting: bool,
     step_ids: Vec<Option<String>>,
     queued_permissions: std::collections::VecDeque<PermissionPrompt>,
     acp_permission_tx:
@@ -219,6 +224,19 @@ impl Session {
             m.scale,
         )
     }
+    pub(crate) fn cancel_pending_insert(&mut self) {
+        self.insert_gen = self.insert_gen.wrapping_add(1);
+        if let Some(flag) = self.insert_cancel.take() {
+            flag.store(true, std::sync::atomic::Ordering::Release);
+        }
+        self.inserting = false;
+    }
+    fn compute_can_insert(&self) -> bool {
+        self.insert_target.is_some()
+            && !self.inserting
+            && !self.view.streaming
+            && !self.view.text.trim().is_empty()
+    }
     fn park(&mut self) -> Result<(), String> {
         if self.mode == Mode::Closed {
             return Ok(());
@@ -226,6 +244,7 @@ impl Session {
         if self.parked.len() >= MAX_BUBBLES - 1 {
             return Err("请先关闭一个挂起的对话。".into());
         }
+        self.cancel_pending_insert();
         self.stop_speech();
         self.view.pending_permission = None;
         self.queued_permissions.clear();
@@ -235,6 +254,7 @@ impl Session {
             service: self.service.take(),
             acp_session: self.acp_session.take(),
             screen_target: self.screen_target.take(),
+            insert_target: self.insert_target.take(),
         });
         Ok(())
     }
@@ -261,24 +281,24 @@ impl Session {
                 return;
             }
         };
-        let (tts, vision_supported, web_supported) = s.prefs.with_untracked(|p| {
+        let (tts, vision_supported, vision_authorized, web_supported) = s.prefs.with_untracked(|p| {
             (
                 self.supports_speech(p),
                 self.supports_vision(p),
+                self.vision_authorized(p),
                 self.supports_web(p),
             )
         });
         self.view.tts_supported = tts;
         self.view.vision_supported = vision_supported;
-        if !vision_supported {
+        if !vision_authorized {
             self.view.has_screen = false;
         }
         self.view.web_supported = web_supported;
         if !web_supported {
             self.view.has_web = false;
         }
-        self.view.can_insert =
-            self.screen_target.is_some() && !self.view.streaming && !self.view.text.trim().is_empty();
+        self.view.can_insert = self.compute_can_insert();
         self.monitor = Some(m);
         let mut pointer = m.pointer;
         let mut motion = MotionKind::Appear;
@@ -364,7 +384,7 @@ impl Session {
         }
     }
     fn fold(&mut self) {
-        if self.mode != Mode::Open || self.pending == Pending::Voice {
+        if self.mode != Mode::Open || self.pending == Pending::Voice || self.inserting {
             return;
         }
         if let Some(m) = self.monitor {
@@ -376,6 +396,7 @@ impl Session {
         }
     }
     fn close(&mut self, s: Studio) {
+        self.cancel_pending_insert();
         self.stop_speech();
         if self.pending != Pending::None {
             self.pending = Pending::Discard;
@@ -390,6 +411,7 @@ impl Session {
         }
         self.acp_session = None;
         self.screen_target = None;
+        self.insert_target = None;
         self.previous = None;
         self.mode = Mode::Closed;
         self.view = AnswerView::default();
@@ -408,19 +430,32 @@ impl Session {
     }
 
     fn blank(&mut self, s: Studio) {
+        // 仅在主窗或已聚焦回答窗内打开空白会话时调用：前台已是本进程，不触发跨进程 UIA 探测。
+        self.blank_with_targets(s, crate::context::capture_screen_target(), None);
+    }
+
+    fn blank_with_targets(
+        &mut self,
+        s: Studio,
+        screen_target: Option<crate::context::ScreenCaptureTarget>,
+        insert_target: Option<crate::delivery::VerifiedInputTarget>,
+    ) {
+        self.cancel_pending_insert();
         self.service = s.prefs.with_untracked(|p| p.service(Task::Ask).cloned());
         self.acp_session = None;
         self.step_ids.clear();
         self.queued_permissions.clear();
-        self.screen_target = capture_cursor_and_external_window();
+        self.screen_target = screen_target;
+        self.insert_target = insert_target;
         self.view = fresh("智能助手");
         self.view.is_blank = true;
         self.view.can_follow_up = self.service.is_some();
         s.prefs.with_untracked(|p| {
             let vision = self.supports_vision(p);
+            let vision_ok = self.vision_authorized(p);
             let web = self.supports_web(p);
             self.view.vision_supported = vision;
-            self.view.has_screen = vision && p.assistant.screen_vision_enabled;
+            self.view.has_screen = vision_ok && self.screen_target.is_some();
             self.view.web_supported = web;
             self.view.has_web = web && p.assistant.web_search_enabled;
         });
@@ -447,7 +482,10 @@ impl Session {
     pub fn web_enabled(&self) -> bool {
         self.view.has_web
     }
-    pub fn build_ask_runtime(&self) -> crate::engine::AskRuntime {
+    pub fn build_ask_runtime(
+        &self,
+        p: &crate::application::Preferences,
+    ) -> crate::engine::AskRuntime {
         let mut user_q = self.view.question.clone().unwrap_or_default();
         if !self.steers.is_empty() {
             user_q.push_str("\n\n用户中途补充要求（请直接融入本次回答）：");
@@ -481,8 +519,10 @@ impl Session {
             }
         };
         crate::engine::AskRuntime {
-            capture_screen: self.view.has_screen && self.view.vision_supported,
-            screen_target: self.screen_target,
+            capture_screen: self.view.has_screen
+                && self.vision_authorized(p)
+                && self.screen_target.is_some(),
+            screen_target: self.screen_target.clone(),
             acp_resume: self.acp_session.clone(),
             acp_user_prompt: (!user_q.trim().is_empty()).then_some(user_q),
             acp_history_prefix: history_prefix,
@@ -555,7 +595,11 @@ impl Session {
             s.message.set(e);
             return;
         }
-        self.blank(s);
+        if let Some((screen, insert)) = s.take_pending_ask_targets() {
+            self.blank_with_targets(s, screen, insert);
+        } else {
+            self.blank_with_targets(s, crate::context::capture_screen_target(), None);
+        }
         self.view.is_blank = false;
         self.view.question = Some(text.into());
         self.view.streaming = true;
@@ -582,8 +626,13 @@ impl Session {
     }
     fn supports_vision(&self, p: &crate::application::Preferences) -> bool {
         self.service.as_ref().is_some_and(|s| {
-            p.service(Task::Ask) == Some(s) && p.ask_capabilities().is_some_and(|c| c.vision)
+            p.service(Task::Ask) == Some(s) && p.ask_capabilities_for(s).vision
         })
+    }
+    fn vision_authorized(&self, p: &crate::application::Preferences) -> bool {
+        self.service
+            .as_ref()
+            .is_some_and(|s| p.screen_vision_authorized(s))
     }
     fn supports_web(&self, p: &crate::application::Preferences) -> bool {
         self.service
@@ -680,6 +729,7 @@ impl Session {
             view.question = Some(question);
         }
         let prompt = conversation(&view)?;
+        self.cancel_pending_insert();
         self.stop_speech();
         self.step_ids.clear();
         self.queued_permissions.clear();
@@ -788,8 +838,7 @@ impl Session {
                     self.merge_steers();
                     self.view.text = text.clone();
                     self.view.citations = extract_citations(&self.view.text);
-                    self.view.can_insert =
-                        self.screen_target.is_some() && !self.view.text.trim().is_empty();
+                    self.view.can_insert = self.compute_can_insert();
                     self.view.error = None;
                     if pending == Pending::Question {
                         s.responses[2].replace(text.clone());
@@ -828,13 +877,17 @@ impl Session {
         if matches!(self.mode, Mode::Closed | Mode::Folded) {
             return Ok(None);
         }
-        let busy = self.active() || s.busy.get_untracked().is_some();
+        let busy = self.active() || self.inserting || s.busy.get_untracked().is_some();
         match action {
             Close => self.close(s),
             Focused(focus) => {
                 let lost = self.focused && !focus;
                 self.focused = focus;
-                if lost && !self.view.pinned && s.prefs.with_untracked(|p| p.assistant.auto_fold) {
+                if lost
+                    && !self.inserting
+                    && !self.view.pinned
+                    && s.prefs.with_untracked(|p| p.assistant.auto_fold)
+                {
                     self.fold();
                 }
             }
@@ -996,29 +1049,79 @@ impl Session {
                 if !self.view.vision_supported {
                     return Err("当前模型不支持看屏视觉理解。".into());
                 }
-                self.view.has_screen = !self.view.has_screen;
-                if self.view.has_screen && self.screen_target.is_none() {
-                    self.screen_target = capture_cursor_and_external_window();
+                if !self.view.has_screen {
+                    if !s.prefs.with_untracked(|p| self.vision_authorized(p)) {
+                        return Err(
+                            "当前问答模型尚未完成看屏授权，请先在「智能助手」设置中开启并确认看屏权限。"
+                                .into(),
+                        );
+                    }
+                    if self.screen_target.is_none() {
+                        return Err("未绑定原目标窗口，已跳过截图（不会改截其他窗口）。".into());
+                    }
+                    self.view.has_screen = true;
+                } else {
+                    self.view.has_screen = false;
                 }
                 self.update();
             }
             Insert => {
+                if self.inserting {
+                    return Err("正在插入回答，请稍候".into());
+                }
                 if self.view.streaming || self.view.text.trim().is_empty() {
                     return Err("没有可插入的回答".into());
                 }
-                let Some((hwnd, _)) = self.screen_target else {
-                    return Err("原输入窗口已丢失，请复制回答后手动粘贴".into());
+                let Some(expected) = self.insert_target.clone() else {
+                    return Err("原输入框未通过身份校验或已丢失，回答已保留，请手动复制".into());
                 };
+                self.cancel_pending_insert();
+                let cancel = std::sync::Arc::new(crate::cancellation::CancellationFlag::new(false));
+                self.insert_cancel = Some(cancel.clone());
+                self.inserting = true;
+                self.view.can_insert = false;
+                self.view.error = None;
+                let insert_seq = self.insert_gen;
+                let session_id = self.view.session_id.clone();
                 let text = self.view.text.clone();
-                self.close(s);
+                self.update();
                 spawn(async move {
-                    let result = nsh_core::element::blocking(move || activate_and_paste(hwnd, &text))
-                        .await
-                        .map_err(|_| "插入回答线程退出".to_owned())
-                        .and_then(|v| v);
-                    if let Err(e) = result {
-                        s.message.set(e);
+                    let worker_cancel = cancel.clone();
+                    let result = nsh_core::element::blocking(move || {
+                        crate::delivery::reactivate_and_insert_verified(expected, text, move || {
+                            if worker_cancel.load(std::sync::atomic::Ordering::Acquire) {
+                                Err("插入已取消，回答已保留，可手动复制".into())
+                            } else {
+                                Ok(())
+                            }
+                        })
+                    })
+                    .await
+                    .map_err(|_| "插入回答线程退出，回答已保留，请手动复制".to_owned())
+                    .and_then(|v| v);
+                    if s.exiting.get() {
+                        return;
                     }
+                    s.answer.with(|c| {
+                        if c.insert_gen != insert_seq || c.view.session_id != session_id {
+                            return;
+                        }
+                        c.inserting = false;
+                        c.insert_cancel = None;
+                        match result {
+                            Ok(()) => c.close(s),
+                            Err(e) => {
+                                // 无法确认原控件身份或插入失败时保留回答窗，若已被折叠则重新展开展示错误与保留回答。
+                                c.view.can_insert = c.compute_can_insert();
+                                c.view.error = Some(e);
+                                if matches!(c.mode, Mode::Folded | Mode::Folding) {
+                                    c.show(s, false, None);
+                                } else {
+                                    c.update();
+                                }
+                            }
+                        }
+                    });
                 });
             }
             RespondPermission { request_id, allow } => {
@@ -1062,7 +1165,7 @@ impl Session {
                     self.show(s, false, Some(self.target(m)))
                 }
             }
-            DockAction::ToggleSession(id) if !self.active() => {
+            DockAction::ToggleSession(id) if !self.active() && !self.inserting => {
                 let Some(i) = self.parked.iter().position(|v| v.view.session_id == id) else {
                     return;
                 };
@@ -1076,6 +1179,7 @@ impl Session {
                 self.service = item.service;
                 self.acp_session = item.acp_session;
                 self.screen_target = item.screen_target;
+                self.insert_target = item.insert_target;
                 self.show(s, false, Some(rect));
             }
             DockAction::CloseSession(id)
@@ -1089,53 +1193,37 @@ impl Session {
                 self.sync_dock();
             }
             DockAction::NewSession { add_rect, .. }
-                if !self.active() && s.busy.get_untracked().is_none() =>
+                if !self.active() && !self.inserting && s.busy.get_untracked().is_none() =>
             {
-                if let Err(e) = self.park() {
-                    s.message.set(e);
-                    return;
-                }
-                self.blank(s);
-                self.show(s, false, Some(add_rect));
+                // 停靠栏无焦点：切到后台 MTA 线程捕获外部前台控件身份与窗口目标，不阻塞主 UI 线程也避免 STA COM 冲突。
+                spawn(async move {
+                    let targets = nsh_core::element::blocking(|| {
+                        (
+                            crate::context::capture_screen_target(),
+                            crate::delivery::capture_verified_input_target(),
+                        )
+                    })
+                    .await
+                    .unwrap_or((None, None));
+                    if s.exiting.get() {
+                        return;
+                    }
+                    s.answer.with(|c| {
+                        if c.active() || c.inserting || s.busy.get_untracked().is_some() {
+                            return;
+                        }
+                        if let Err(e) = c.park() {
+                            s.message.set(e);
+                            return;
+                        }
+                        c.blank_with_targets(s, targets.0, targets.1);
+                        c.show(s, false, Some(add_rect));
+                    });
+                });
             }
             _ => s.message.set("请先结束当前任务。".into()),
         }
     }
-}
-
-fn capture_cursor_and_external_window() -> Option<(isize, Option<(i32, i32)>)> {
-    let mut pt = POINT::default();
-    let cursor = unsafe { GetCursorPos(&mut pt) }.ok().map(|()| (pt.x, pt.y));
-    crate::context::top_external_window().map(|(hwnd, _)| (hwnd, cursor))
-}
-
-fn activate_and_paste(hwnd: isize, text: &str) -> Result<(), String> {
-    use windows::Win32::{
-        Foundation::HWND,
-        UI::WindowsAndMessaging::{GetForegroundWindow, IsIconic, IsWindow, SetForegroundWindow},
-    };
-    let target = HWND(hwnd as *mut _);
-    if target.0.is_null()
-        || !unsafe { IsWindow(target).as_bool() }
-        || unsafe { IsIconic(target).as_bool() }
-    {
-        return Err("原输入窗口已关闭或最小化，请复制回答后手动粘贴".into());
-    }
-    if crate::context::is_sensitive_hwnd(hwnd) {
-        return Err("目标窗口为受保护应用，已跳过自动粘贴，请手动复制".into());
-    }
-    if !unsafe { SetForegroundWindow(target).as_bool() } {
-        return Err("无法切回原输入窗口，请复制回答后手动粘贴".into());
-    }
-    std::thread::sleep(std::time::Duration::from_millis(120));
-    let verify = || -> Result<(), String> {
-        if unsafe { GetForegroundWindow() } != target || unsafe { IsIconic(target).as_bool() } {
-            return Err("原输入窗口未保持前台焦点，已取消粘贴".into());
-        }
-        Ok(())
-    };
-    verify()?;
-    crate::windows_native::paste_text_checked(text, Some(&verify))
 }
 
 fn extract_citations(markdown: &str) -> Vec<Citation> {
@@ -1258,6 +1346,7 @@ pub fn attach(s: Studio) {
             s.answer.with(|c| {
                 let supported = c.supports_speech(p);
                 let vision_supported = c.supports_vision(p);
+                let vision_authorized = c.vision_authorized(p);
                 let web_supported = c.supports_web(p);
                 let stopping = c.view.tts_playing && !supported;
                 if stopping {
@@ -1267,9 +1356,10 @@ pub fn attach(s: Studio) {
                 c.view.tts_supported = supported;
                 if c.view.vision_supported != vision_supported {
                     c.view.vision_supported = vision_supported;
-                    if !vision_supported {
-                        c.view.has_screen = false;
-                    }
+                    changed = true;
+                }
+                if !vision_authorized && c.view.has_screen {
+                    c.view.has_screen = false;
                     changed = true;
                 }
                 if c.view.web_supported != web_supported {
@@ -1709,5 +1799,61 @@ mod tests {
                 .iter()
                 .any(|s| s.label.starts_with("已融入补充："))
         );
+    }
+
+    #[test]
+    fn answer_insert_cancel_and_vision_runtime_respect_authorization_and_session_switch() {
+        use crate::application::{ExecutionMode, Preferences, Service};
+        let ds_flash = Service {
+            id: "provider:llm-deepseek:deepseek-flash".into(),
+            provider_id: Some("llm-deepseek".into()),
+            model: "deepseek-flash".into(),
+            endpoint: "https://api.deepseek.com/v1/chat/completions".into(),
+            ..Default::default()
+        };
+        let mut p = Preferences {
+            execution: ExecutionMode::Cloud,
+            services: vec![ds_flash.clone()],
+            ..Default::default()
+        };
+        p.selection
+            .routes
+            .insert(Task::Ask.usage().into(), ds_flash.id.clone());
+
+        let cancel = std::sync::Arc::new(crate::cancellation::CancellationFlag::new(false));
+        let mut session = Session {
+            mode: Mode::Open,
+            service: Some(ds_flash.clone()),
+            screen_target: Some(crate::context::ScreenCaptureTarget {
+                hwnd: 1001,
+                pid: 42,
+                app_name: "Code.exe".into(),
+                cursor: Some((1, 2)),
+            }),
+            insert_cancel: Some(cancel.clone()),
+            inserting: true,
+            ..Default::default()
+        };
+        session.view = fresh("助手");
+        session.view.text = "保留回答".into();
+        session.view.has_screen = true;
+
+        // 未授权时 build_ask_runtime 绝不发出 capture_screen=true。
+        assert!(!session.build_ask_runtime(&p).capture_screen);
+        p.assistant.screen_vision_enabled = true;
+        assert!(!session.build_ask_runtime(&p).capture_screen);
+        p.grant_vision_consent(&ds_flash, false);
+        assert!(session.build_ask_runtime(&p).capture_screen);
+
+        // 没有绑定 screen_target 时也绝不发出 capture_screen=true。
+        session.screen_target = None;
+        assert!(!session.build_ask_runtime(&p).capture_screen);
+
+        // 挂起/切换会话时立即取消在途插入任务并递增 insert_gen。
+        let old_gen = session.insert_gen;
+        session.park().unwrap();
+        assert!(cancel.load(std::sync::atomic::Ordering::Acquire));
+        assert!(session.insert_gen != old_gen);
+        assert!(!session.inserting);
     }
 }

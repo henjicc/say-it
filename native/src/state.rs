@@ -383,6 +383,13 @@ pub struct Studio {
     pub answer: Stored<crate::answer::Session>,
     #[cfg(windows)]
     restart_answer: Stored<bool>,
+    #[cfg(windows)]
+    pending_ask_targets: Stored<
+        Option<(
+            Option<crate::context::ScreenCaptureTarget>,
+            Option<crate::delivery::VerifiedInputTarget>,
+        )>,
+    >,
     pub(crate) interpreting: crate::interpret::Session,
     pub(crate) responses: [Document; 6],
     job_tab: Stored<usize>,
@@ -559,6 +566,21 @@ fn visit(
         .unwrap_or_else(|| usize::from(to == (Page::Captions, true)))
 }
 impl Studio {
+    #[cfg(windows)]
+    pub(crate) fn clear_pending_ask_targets(self) {
+        self.pending_ask_targets.replace(None);
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn take_pending_ask_targets(
+        self,
+    ) -> Option<(
+        Option<crate::context::ScreenCaptureTarget>,
+        Option<crate::delivery::VerifiedInputTarget>,
+    )> {
+        self.pending_ask_targets.with(Option::take)
+    }
+
     pub fn cloud_only(self) -> bool {
         self.prefs
             .with(|p| p.execution == crate::application::ExecutionMode::Cloud)
@@ -662,6 +684,8 @@ impl Studio {
             answer: stored(Default::default()),
             #[cfg(windows)]
             restart_answer: stored(false),
+            #[cfg(windows)]
+            pending_ask_targets: stored(None),
             interpreting: crate::interpret::Session::new(),
             responses: std::array::from_fn(|_| Document::new()),
             job_tab: stored(0),
@@ -927,10 +951,16 @@ impl Studio {
         self.command.set(text);
     }
     pub fn edited_assistant(self) {
-        self.pending_input
-            .replace(self.assistant.text.with_untracked(|v| !v.trim().is_empty()));
+        let has_text = self.assistant.text.with_untracked(|v| !v.trim().is_empty());
+        self.pending_input.replace(has_text);
+        #[cfg(windows)]
+        if !has_text {
+            self.pending_ask_targets.replace(None);
+        }
     }
     fn assistant_draft(self, text: String) {
+        #[cfg(windows)]
+        self.pending_ask_targets.replace(None);
         self.assistant.replace(text);
         self.edited_assistant();
     }
@@ -1112,6 +1142,8 @@ impl Studio {
                 #[cfg(windows)]
                 if let Source::Text(Task::Ask, question) = &source {
                     self.answer.with(|chat| chat.manual(self, question));
+                } else {
+                    self.pending_ask_targets.replace(None);
                 }
                 self.pending_input.replace(false);
                 if tab == 1 {
@@ -1179,7 +1211,7 @@ impl Studio {
                     && matches!(source, Source::Text(Task::Ask, _))
                     && self.answer.with(|c| c.active())
                 {
-                    self.answer.with(|c| c.build_ask_runtime())
+                    self.answer.with(|c| c.build_ask_runtime(&job_settings))
                 } else {
                     crate::engine::AskRuntime::default()
                 }
@@ -1282,7 +1314,11 @@ impl Studio {
         self.exiting.replace(true);
         #[cfg(windows)]
         {
-            self.answer.with(|c| c.stop_speech());
+            self.pending_ask_targets.replace(None);
+            self.answer.with(|c| {
+                c.cancel_pending_insert();
+                c.stop_speech();
+            });
             self.ime.stop_nonblocking();
         }
         self.plugins.cancel_refresh();
@@ -1447,6 +1483,12 @@ impl Studio {
                 }
             }
             #[cfg(windows)]
+            Update::AskTargets { screen, insert } => {
+                if !self.exiting.get() && !self.cancel.get().load(Ordering::Acquire) {
+                    self.pending_ask_targets.replace(Some((screen, insert)));
+                }
+            }
+            #[cfg(windows)]
             Update::Assistant(reply) => {
                 use crate::engine::intent::AssistantOutput;
                 self.cues.with(Vec::clear);
@@ -1460,14 +1502,17 @@ impl Studio {
                 self.partial.set(String::new());
                 self.status.set(String::new());
                 if self.exiting.get() {
+                    self.pending_ask_targets.replace(None);
                     self.finish_exit();
                     return;
                 }
                 if self.cancel.get().load(Ordering::Acquire) {
+                    self.pending_ask_targets.replace(None);
                     return;
                 }
                 match reply {
                     AssistantOutput::Definition(answer) => {
+                        self.pending_ask_targets.replace(None);
                         self.responses[2].replace(answer.clone());
                         if self.answer.with(|chat| chat.definition(self, answer)) {
                             return;
@@ -1479,12 +1524,19 @@ impl Studio {
                     }
                     AssistantOutput::Review { tab, text, command } => {
                         if self.pending_input.get() || (tab == 1 && self.pending_command.get()) {
+                            self.pending_ask_targets.replace(None);
                             self.message
                                 .set("助手中已有未提交的内容，已保留原草稿并取消本次操作。".into());
                             crate::studio_window(self);
                             return;
                         }
+                        let ask_targets = (tab == 2)
+                            .then(|| self.pending_ask_targets.with(Option::take))
+                            .flatten();
                         self.assistant_draft(text);
+                        if let Some(targets) = ask_targets {
+                            self.pending_ask_targets.replace(Some(targets));
+                        }
                         self.composing.set(true);
                         if tab == 1 {
                             self.edit_command(command);
