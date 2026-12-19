@@ -1433,9 +1433,9 @@ pub fn form(s: Studio) -> View {
             if let Some(engine::cloud::wire::AcpReply::Presets(list)) = detected
                 && !list.is_empty()
             {
-                acp_presets.set(list);
+                acp_presets.try_set(list);
             }
-            acp_loaded.set(true);
+            acp_loaded.try_set(true);
         });
     }
 
@@ -1805,7 +1805,7 @@ pub fn form(s: Studio) -> View {
                                             action(&label, move || {
                                                 spawn(async move {
                                                     if !nsh_core::element::open_url(link).await {
-                                                        error.set("打开密钥页面失败".into());
+                                                        error.try_set("打开密钥页面失败".into());
                                                     }
                                                 });
                                             })

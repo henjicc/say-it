@@ -155,6 +155,27 @@ fn Preview() -> impl IntoElement {
         crate::i18n::set_active(crate::i18n::resolve(code));
     }
     if std::env::args_os().nth(3).is_some_and(|arg| arg == "phone") {
+        if scenario_tag.as_deref() == Some("mobilesnippets") {
+            let sample = vec![
+                application::Snippet {
+                    id: "snip-1".into(),
+                    enabled: true,
+                    trigger: "公司地址".into(),
+                    aliases: vec!["办公地址".into(), "邮寄地址".into()],
+                    shortcut_code: "gsdz".into(),
+                    content: "上海市浦东新区示例路 88 号\nA 座 12 层".into(),
+                },
+                application::Snippet {
+                    id: "snip-2".into(),
+                    enabled: false,
+                    trigger: "日报模板".into(),
+                    aliases: vec![],
+                    shortcut_code: "rb".into(),
+                    content: "日期：{{date}} {{weekday}}\n今日进展：".into(),
+                },
+            ];
+            return mobile::home_with(false, true, 1, sample);
+        }
         return mobile::home(false, expanded());
     }
     let s = Studio::new(false);

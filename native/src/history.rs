@@ -628,8 +628,11 @@ pub fn page(s: Studio) -> View {
         }
         spawn(async move {
             timer(std::time::Duration::from_millis(200)).await;
-            if search.with_untracked(|v| v.trim().to_lowercase() == value) {
-                query.set(value)
+            if search
+                .try_get()
+                .is_some_and(|v| v.trim().to_lowercase() == value)
+            {
+                query.try_set(value);
             }
         });
     });

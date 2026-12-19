@@ -147,17 +147,21 @@ fn pick(locale: Locale, hant: String, en: String) -> String {
     }
 }
 
+fn is_number_token(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+}
+
 fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
     let sub = |inner: &str| t_for(locale, inner).into_owned();
 
-    // 常见计数与单位短语
-    if let Some(n) = s.strip_suffix(" 个") {
+    // 常见计数与单位短语（仅匹配纯数字前缀，避免劫持以单位结尾的整句）
+    if let Some(n) = s.strip_suffix(" 个") && is_number_token(n) {
         return Some(pick(locale, format!("{n} 個"), n.to_owned()));
     }
-    if let Some(n) = s.strip_suffix(" 个软件") {
+    if let Some(n) = s.strip_suffix(" 个软件") && is_number_token(n) {
         return Some(pick(locale, format!("{n} 個軟體"), format!("{n} apps")));
     }
-    if let Some(n) = s.strip_suffix(" 条") {
+    if let Some(n) = s.strip_suffix(" 条") && is_number_token(n) {
         return Some(pick(
             locale,
             format!("{n} 條"),
@@ -168,13 +172,19 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
             },
         ));
     }
-    if let Some(n) = s.strip_suffix(" 字") {
+    if let Some(n) = s.strip_suffix(" 字") && is_number_token(n) {
         return Some(pick(locale, format!("{n} 字"), format!("{n} chars")));
     }
-    if let Some(n) = s.strip_suffix(" 秒") {
+    if let Some(n) = s.strip_suffix(" 秒") && is_number_token(n) {
         return Some(pick(locale, format!("{n} 秒"), format!("{n}s")));
     }
-    if let Some(n) = s.strip_suffix(" 行") {
+    if let Some(n) = s.strip_suffix(" 分钟") && is_number_token(n) {
+        return Some(pick(locale, format!("{n} 分鐘"), format!("{n} min")));
+    }
+    if let Some(n) = s.strip_suffix(" 小时") && is_number_token(n) {
+        return Some(pick(locale, format!("{n} 小時"), format!("{n}h")));
+    }
+    if let Some(n) = s.strip_suffix(" 行") && is_number_token(n) {
         return Some(pick(
             locale,
             format!("{n} 行"),
@@ -185,7 +195,7 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
             },
         ));
     }
-    if let Some(n) = s.strip_suffix(" 项需要处理") {
+    if let Some(n) = s.strip_suffix(" 项需要处理") && is_number_token(n) {
         return Some(pick(
             locale,
             format!("{n} 項需要處理"),
@@ -1335,6 +1345,10 @@ mod tests {
         assert_eq!(
             t_for(Locale::En, "同步失败：网络超时"),
             "Sync failed: 网络超时"
+        );
+        assert_eq!(
+            t_for(Locale::En, "成功 1 次 · 输出 9 字 · 口述 0 分钟 · 估算节省 0 分钟"),
+            "1 sessions · 9 chars · Spoken 0 min · Est. saved 0 min"
         );
         // 未知用户内容原样保留
         assert_eq!(

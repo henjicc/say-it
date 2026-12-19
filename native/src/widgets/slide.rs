@@ -92,8 +92,11 @@ pub fn cross_slide<K: Copy + PartialEq + 'static>(
             active.set(vec![last, new]);
             spawn(async move {
                 timer(std::time::Duration::from_millis(motion.spec().enter as u64)).await;
-                if active.with_untracked(|v| v.last().is_some_and(|v| v.id == id)) {
-                    active.set(vec![new]);
+                if active
+                    .try_get()
+                    .is_some_and(|v| v.last().is_some_and(|v| v.id == id))
+                {
+                    active.try_set(vec![new]);
                 }
             });
         } else {

@@ -129,11 +129,17 @@ pub fn summarize_content(content: &str) -> String {
         .map(str::trim)
         .filter(|line| !line.is_empty());
     let Some(first) = lines.next() else {
-        return "（空内容）".into();
+        return crate::i18n::tr3("（空内容）", "（空內容）", "(Empty)").into();
     };
     let extra = lines.count();
     if extra > 0 {
-        format!("{first}  (+{extra} 行)")
+        match crate::i18n::current() {
+            crate::i18n::Locale::En => {
+                let unit = if extra == 1 { "line" } else { "lines" };
+                format!("{first}  (+{extra} {unit})")
+            }
+            _ => format!("{first}  (+{extra} 行)"),
+        }
     } else {
         first.to_owned()
     }

@@ -12,7 +12,7 @@ pub fn about(s: Studio) -> View {
     let open = move |url: &'static str| {
         spawn(async move {
             if !nsh_core::element::open_url(url).await {
-                info.set("无法打开链接，请检查默认浏览器".into());
+                info.try_set("无法打开链接，请检查默认浏览器".into());
             }
         });
     };

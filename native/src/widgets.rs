@@ -405,11 +405,15 @@ fn copy_action(
         }
         spawn(async move {
             match set_clipboard_text(value).await {
-                ClipboardWrite::Failed => message.set("无法复制到系统剪贴板".into()),
+                ClipboardWrite::Failed => {
+                    message.try_set("无法复制到系统剪贴板".into());
+                }
                 ClipboardWrite::Written | ClipboardWrite::Requested => {
-                    copied.set(true);
+                    if !copied.try_set(true) {
+                        return;
+                    }
                     timer(std::time::Duration::from_millis(1300)).await;
-                    copied.set(false);
+                    copied.try_set(false);
                 }
             }
         });

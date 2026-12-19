@@ -587,7 +587,7 @@ fn acp_controls(s: Studio, pro: bool) -> View {
                                             .take(1024)
                                             .collect();
                                         if !chosen.is_empty() {
-                                            draft.set(chosen.clone());
+                                            draft.try_set(chosen.clone());
                                             s.prefs.update(|p| {
                                                 p.assistant.acp_workspace_dir = chosen
                                             });

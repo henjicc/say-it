@@ -1830,8 +1830,8 @@ pub fn dialog(s: Studio) -> AnyElement {
             let ms = duration(140.);
             spawn(async move {
                 timer(std::time::Duration::from_millis(ms as u64)).await;
-                if s.modal.get_untracked().is_none() {
-                    shown.set(None)
+                if s.modal.try_get().flatten().is_none() {
+                    shown.try_set(None);
                 }
             });
         }

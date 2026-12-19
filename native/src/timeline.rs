@@ -41,7 +41,7 @@ pub fn menu(s:Studio, shown:Signal<bool>, trigger:View, above:bool, width:f32, b
             spawn(async move {
                 timer(std::time::Duration::from_millis(duration(125.) as u64)).await;
                 if shown.try_get() == Some(false) {
-                    mounted.set(false)
+                    mounted.try_set(false);
                 }
             });
         }

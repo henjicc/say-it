@@ -2037,9 +2037,13 @@ pub fn silence_section(s: Studio) -> View {
             spawn(async move {
                 while rx.changed().await.is_ok() {
                     match rx.borrow_and_update().clone() {
-                        Ok(v) => level.set((v * 0.1).clamp(0.0, 1.0)),
+                        Ok(v) => {
+                            if !level.try_set((v * 0.1).clamp(0.0, 1.0)) {
+                                break;
+                            }
+                        }
                         Err(_) => {
-                            level.set(0.0);
+                            level.try_set(0.0);
                             break;
                         }
                     }
@@ -2188,8 +2192,10 @@ pub fn diagnostics_panel(s: Studio) -> View {
             }
             spawn(async move {
                 timer(Duration::from_secs(15)).await;
-                if s.content_diag_until.get_untracked().is_some() {
-                    tick.update(|n| *n += 1);
+                if s.content_diag_until.try_get().flatten().is_some()
+                    && let Some(n) = tick.try_get()
+                {
+                    tick.try_set(n.wrapping_add(1));
                 }
             });
         });

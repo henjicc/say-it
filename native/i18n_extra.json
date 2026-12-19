@@ -988,5 +988,13 @@
   "下午三点开会，记得带周报": ["下午三點開會，記得帶週報", "Meeting at 3 PM, bring the report"],
   "下午三点开会，记得带…": ["下午三點開會，記得帶…", "Meeting at 3 PM, bring…"],
   "下午三点开会，记得带周报。": ["下午三點開會，記得帶週報。", "Meeting at 3 PM, bring the report."],
-  "说吧 AI 自动重排需要已加载的本地 GPU 模型。": ["說吧 AI 自動重排需要已載入的本機 GPU 模型。", "SayIt AI reranking requires a loaded local GPU model."]
+  "说吧 AI 自动重排需要已加载的本地 GPU 模型。": ["說吧 AI 自動重排需要已載入的本機 GPU 模型。", "SayIt AI reranking requires a loaded local GPU model."],
+  "请填写触发词": ["請填寫觸發詞", "Please enter a trigger phrase"],
+  "触发词需包含有效文字或字母数字": ["觸發詞需包含有效文字或英數字", "Trigger must contain at least one letter or digit"],
+  "请填写展开内容": ["請填寫展開內容", "Please enter expansion content"],
+  "触发词或别名与已有短语冲突": ["觸發詞或別名與已有短語衝突", "Trigger or alias conflicts with an existing snippet"],
+  "编辑短语": ["編輯短語", "Edit Snippet"],
+  "例如：公司地址": ["例如：公司地址", "e.g. Company address"],
+  "触发词": ["觸發詞", "Trigger"],
+  "拼音同音模糊匹配": ["拼音同音模糊符合", "Pinyin Homophone Matching"]
 }

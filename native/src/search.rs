@@ -652,8 +652,8 @@ pub fn field(s: Studio, target: Target) -> View {
         } else if shown.get_untracked() {
             spawn(async move {
                 timer(std::time::Duration::from_millis(duration(125.) as u64)).await;
-                if !open.get_untracked() {
-                    shown.set(false)
+                if open.try_get() == Some(false) {
+                    shown.try_set(false);
                 }
             });
         }

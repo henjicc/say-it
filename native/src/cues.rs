@@ -163,11 +163,13 @@ fn preview(id: String, slot: usize, error: Signal<String>) {
         {
             Ok(Some(started)) => {
                 if started.await.is_err() {
-                    error.set("无法打开音频输出设备".into());
+                    error.try_set("无法打开音频输出设备".into());
                 }
             }
             Ok(None) => {}
-            Err(e) => error.set(e),
+            Err(e) => {
+                error.try_set(e);
+            }
         }
     });
 }
@@ -234,15 +236,17 @@ pub fn meter(s: Studio) -> View {
                             if v > 0.08 {
                                 last = Some(Instant::now())
                             }
-                            level.set(v);
-                            speaking.set(
+                            if !level.try_set(v) {
+                                break;
+                            }
+                            speaking.try_set(
                                 last.is_some_and(|at| at.elapsed() < Duration::from_millis(800)),
                             );
                         }
                         Err(e) => {
-                            error.set(format!("无法使用麦克风：{e}"));
-                            level.set(0.);
-                            speaking.set(false);
+                            error.try_set(format!("无法使用麦克风：{e}"));
+                            level.try_set(0.);
+                            speaking.try_set(false);
                             break;
                         }
                     }
