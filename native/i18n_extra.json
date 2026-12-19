@@ -512,7 +512,6 @@
   "听写文字": ["聽寫文字", "dictation text"],
   "请先选择在线润色模型。": ["請先選擇線上潤飾模型。", "Please select a cloud polish model first."],
   "翻译输入和字幕共用此模型。翻译时会发送文本，可能收费。": ["翻譯輸入和字幕共用此模型。翻譯時會傳送文字，可能收費。", "Shared by Translate Speech and Subtitles. Sends text during translation; fees may apply."],
-  "音频将发往云端，可能收费。暂不支持云端词表。": ["音訊將發往雲端，可能收費。暫不支援雲端詞表。", "Audio is sent to the cloud (fees may apply). Cloud vocabulary is not yet supported."],
   "音频将发往云端，可能收费。": ["音訊將發往雲端，可能收費。", "Audio is sent to the cloud; usage fees may apply."],
   "搜索语言": ["搜尋語言", "Search languages"],
   "搜索字体": ["搜尋字體", "Search fonts"],

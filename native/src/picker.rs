@@ -1472,15 +1472,9 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                     return view();
                 };
                 match s.prefs.with(|p| p.online_asr(usage)) {
-                    Ok(Some(m)) => {
-                        let note =
-                            if matches!(m.id.as_str(), "fun-asr" | "fun-asr-realtime-2026-02-28") {
-                                "音频将发往云端，可能收费。暂不支持云端词表。"
-                            } else {
-                                "音频将发往云端，可能收费。"
-                            };
-                        view().pb(px(4.)).child(line(note, 12., t.muted))
-                    }
+                    Ok(Some(_)) => view()
+                        .pb(px(4.))
+                        .child(line("音频将发往云端，可能收费。", 12., t.muted)),
                     Err(e)
                         if s.prefs
                             .with(|p| p.selection.online_asr.contains_key(&usage)) =>
