@@ -68,7 +68,6 @@ pub(crate) struct AudioLabSnapshot {
 }
 
 impl AudioLabRuntime {
-    #[cfg(windows)]
     pub(crate) fn is_idle_for_reclaim(&self) -> bool {
         self.processing_gate.try_lock().is_ok()
             && self.operation.try_lock().is_ok()
