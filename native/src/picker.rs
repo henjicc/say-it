@@ -61,7 +61,12 @@ fn matches(kind: Picker, entries: &[String], query: &str) -> Vec<usize> {
                 Picker::Interpret(Field::Target) => engine::interpreting::TARGETS[i].0,
                 _ => "",
             };
-            (label(v).to_lowercase().contains(&needle) || alias.contains(&needle)).then_some(i)
+            let raw = label(v);
+            let translated = crate::i18n::t(raw);
+            (raw.to_lowercase().contains(&needle)
+                || translated.to_lowercase().contains(&needle)
+                || alias.contains(&needle))
+                .then_some(i)
         })
         .collect()
 }
@@ -602,12 +607,6 @@ impl Picker {
             Self::UiLocale => {
                 let code = crate::settings_ext::UI_LOCALES[index].0;
                 s.prefs.update(|p| p.ui_locale = code.into());
-                if matches!(code, "zh-Hant" | "en") {
-                    s.message.set(
-                        "已保存界面语言偏好；原生测试版当前文案以简体中文为主，完整多语言资源将随后续版本同步"
-                            .into(),
-                    );
-                }
             }
             Self::Reasoning => s
                 .prefs
@@ -1322,15 +1321,16 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
             v.child(
                 text(move || {
                     selected.with(|v| {
-                        if loading.get() {
-                            "加载中…".into()
+                        let raw = if loading.get() {
+                            "加载中…"
                         } else if kind.paused(s) {
-                            "当前模式已暂停".into()
+                            "当前模式已暂停"
                         } else if model && v.is_empty() {
-                            "请选择模型".into()
+                            "请选择模型"
                         } else {
-                            label(v).to_owned()
-                        }
+                            label(v)
+                        };
+                        crate::i18n::t(raw).into_owned()
                     })
                 })
                 .font_family(FONT)
@@ -1374,13 +1374,14 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                     .child(glyph(icon_path(Page::Assistant), t.muted, 14.))
                     .child(
                         text(move || {
-                            s.prefs.with(|p| {
+                            let label = s.prefs.with(|p| {
                                 if p.uses_service(task) {
                                     "AI 优化（云端）"
                                 } else {
                                     "AI 优化"
                                 }
-                            })
+                            });
+                            crate::i18n::t(label).into_owned()
                         })
                         .font_family(FONT)
                         .text_size(px(12.5))
@@ -1631,7 +1632,7 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                 .flex_col()
                 .when(!model && pos.up, |v| v.flex_col_reverse())
                 .role(AccessibilityRole::Listbox)
-                .label(name)
+                .label(crate::i18n::t(name).into_owned())
                 .w_full()
                 .h_full()
                 .rounded(px(8.))
@@ -1667,22 +1668,28 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                             .when(!pos.up, |v| v.border_b_1())
                             .child(
                                 input()
-                                    .label(if kind == Picker::Interpret(Field::Target) {
-                                        "搜索语言"
-                                    } else if matches!(kind, Picker::Ignored(..)) {
-                                        "搜索软件"
-                                    } else if kind == Picker::Font {
-                                        "搜索字体"
-                                    } else {
-                                        "搜索设备"
-                                    })
-                                    .placeholder(match kind {
-                                        Picker::Ignored(..) => "搜索软件…",
-                                        Picker::Interpret(Field::Target) => "搜索语言…",
-                                        Picker::Font => "搜索字体…",
-                                        Picker::CaptionSource => "搜索设备…",
-                                        _ => "搜索麦克风…",
-                                    })
+                                    .label(
+                                        crate::i18n::t(if kind == Picker::Interpret(Field::Target) {
+                                            "搜索语言"
+                                        } else if matches!(kind, Picker::Ignored(..)) {
+                                            "搜索软件"
+                                        } else if kind == Picker::Font {
+                                            "搜索字体"
+                                        } else {
+                                            "搜索设备"
+                                        })
+                                        .into_owned(),
+                                    )
+                                    .placeholder(
+                                        crate::i18n::t(match kind {
+                                            Picker::Ignored(..) => "搜索软件…",
+                                            Picker::Interpret(Field::Target) => "搜索语言…",
+                                            Picker::Font => "搜索字体…",
+                                            Picker::CaptionSource => "搜索设备…",
+                                            _ => "搜索麦克风…",
+                                        })
+                                        .into_owned(),
+                                    )
                                     .auto_focus(!s.preview)
                                     .value(move || query.get())
                                     .on_change(move |v: &str| {
@@ -1776,12 +1783,15 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                                     .justify_center()
                                     .child(
                                         input()
-                                            .label("搜索模型")
-                                            .placeholder(if compact {
-                                                "搜索模型…"
-                                            } else {
-                                                "搜索模型名称或供应商…"
-                                            })
+                                            .label(crate::i18n::t("搜索模型").into_owned())
+                                            .placeholder(
+                                                crate::i18n::t(if compact {
+                                                    "搜索模型…"
+                                                } else {
+                                                    "搜索模型名称或供应商…"
+                                                })
+                                                .into_owned(),
+                                            )
                                             .auto_focus(!s.preview)
                                             .value(move || query.get())
                                             .on_change(move |v: &str| {

@@ -174,7 +174,7 @@ fn result(s: Studio, model: SpeechModel) -> View {
                             .bg(move || rgb(status.get().1)),
                     )
                     .child(
-                        text(move || status.get().0.to_owned())
+                        text(move || crate::i18n::t(status.get().0).into_owned())
                             .font_family(FONT)
                             .text_size(px(12.))
                             .text_color(rgb(t.subtle)),
@@ -330,7 +330,7 @@ pub fn panel(s: Studio) -> View {
                                 text(move || {
                                     format!(
                                         "{}  {}",
-                                        s.status.get(),
+                                        crate::i18n::t(&s.status.get()),
                                         crate::application::short_clock(s.elapsed.get())
                                     )
                                 })

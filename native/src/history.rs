@@ -406,7 +406,7 @@ fn learning(s: Studio) -> View {
             .children(rules.into_iter().map(move|(id,mode,pairs)|{
                 let active=mode==Learning::Active;
                 view().flex_row().items_center().gap(px(8.))
-                    .child(line(pairs,13.,t.fg).min_w(px(0.)).flex_1())
+                    .child(raw_line(pairs,13.,t.fg).min_w(px(0.)).flex_1())
                     .child(button(if active{"停用"}else{"启用"},false,move||{s.history.update(id,s.message,|entry|entry.learning=if active{Learning::Disabled}else{Learning::Active});}))
                     .child(button("移除规则",false,move||{s.history.update(id,s.message,|e|e.learning=Learning::Pending);}))
             }))
@@ -448,7 +448,7 @@ fn disclosure(s: Studio, label: &'static str, value: String) -> View {
             view()
                 .flex_row()
                 .gap(px(8.))
-                .child(line(value.clone(), 13., t.fg).flex_1().min_w(px(0.)))
+                .child(raw_line(value.clone(), 13., t.fg).flex_1().min_w(px(0.)))
                 .child(copy_button(move || copy.clone(), s.message))
         }))
 }
@@ -487,7 +487,15 @@ fn article(s: Studio, record: Record, draft: Draft) -> View {
                 .flex_wrap()
                 .items_center()
                 .justify_between()
-                .child(line(format!("{kind}   ·   {status}"), 12., t.subtle))
+                .child(raw_line(
+                    format!(
+                        "{}   ·   {}",
+                        crate::i18n::t(&kind),
+                        crate::i18n::t(&status)
+                    ),
+                    12.,
+                    t.subtle,
+                ))
                 .child(line(timestamp, 12., t.subtle)),
         )
         .child(dynamic(move || {
@@ -639,7 +647,11 @@ pub fn page(s: Studio) -> View {
                 })
             },
             move || {
-                text(move || s.history.items.with(|v| usage(v)))
+                text(move || {
+                    s.history
+                        .items
+                        .with(|v| crate::i18n::t(&usage(v)).into_owned())
+                })
                     .font_family(FONT)
                     .text_size(px(12.))
                     .text_color(rgb(t.subtle))

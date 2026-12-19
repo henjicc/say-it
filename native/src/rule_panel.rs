@@ -84,7 +84,7 @@ impl Item {
         view().flex_1().min_w(px(0.)).child(
             editor(name,name.to_owned(),28.,move||draft.get().unwrap_or_else(||self.read(read)),move|v|{error.set(String::new());draft.set(Some(v.into()))})
             .text_size(px(12.)).py(px(3.)).px(px(9.)).rounded(px(6.)).on_blur(commit).on_submit(move|_:&str|commit()))
-        .child(when(move||!error.with(String::is_empty),move||text(move||error.get()).text_size(px(12.)).text_color(rgb(RED))))
+        .child(when(move||!error.with(String::is_empty),move||text(move||crate::i18n::t(&error.get()).into_owned()).text_size(px(12.)).text_color(rgb(RED))))
     }
     fn flag(self,flag:char,title:&'static str)->View{
         let flip=move||self.change(|r|{
@@ -144,7 +144,7 @@ impl Item {
         }else{
             let note=untracked(||self.read(|r|r.note.clone()));
             main.child(action("编辑正则规则",expand).flex_1().min_w(px(0.)).justify_start().px(px(0.)).h(px(42.)).gap(px(10.))
-                .child(text(move||self.read(|r|if r.name.is_empty(){"（未命名规则）".into()}else{r.name.clone()}))
+                .child(text(move||self.read(|r|if r.name.is_empty(){crate::i18n::t("（未命名规则）").into_owned()}else{crate::i18n::t(&r.name).into_owned()}))
                     .font_family(FONT).text_size(px(13.)).text_color(move||rgb(if self.read(|r|r.enabled){t.fg}else{t.subtle})).min_w(px(0.)).truncate())
                 .when(builtin,|v|v.child(view().flex_none().rounded(px(5.)).px(px(6.)).py(px(2.)).bg(rgb(t.strong)).child(line("内置",10.,t.subtle))))
                 .child(when(move||self.read(|r|validate_local_rule(r).is_err()),move||line("正则无效",11.,RED).flex_none()))
@@ -156,8 +156,8 @@ impl Item {
             .when(find,|v|v.child(when(move||!open()&&self.read(|r|!r.aliases.is_empty()||!r.blacklist.is_empty()),move||
                 text(move||self.read(|r|{
                     let mut summary=vec![];
-                    if !r.aliases.is_empty(){summary.push(format!("别名：{}",r.aliases.join("、")))}
-                    if !r.blacklist.is_empty(){summary.push(format!("黑名单：{}",r.blacklist.join("、")))}
+                    if !r.aliases.is_empty(){summary.push(crate::i18n::t(&format!("别名：{}",r.aliases.join("、"))).into_owned())}
+                    if !r.blacklist.is_empty(){summary.push(crate::i18n::t(&format!("黑名单：{}",r.blacklist.join("、"))).into_owned())}
                     summary.join("　")
                 })).ml(px(28.)).text_size(px(11.)).text_color(rgb(t.subtle)).truncate())))
             .child(when(move||self.list.confirm.with(|c|matches!(c,Some(Confirm::Delete(id)) if self.id.with(|cur|cur==id))),move||self.list.confirmation(Confirm::Delete(self.id.get()))))
@@ -322,9 +322,9 @@ impl List{
                     view().min_h(px(0.)).gap(px(10.)).child(line(hint,12.,t.subtle))
                         .child(editor("批量文本编辑",placeholder.to_owned(),242.,move||drafts[i].get(),move|v|{reset();drafts[i].set(v.into())}).text_size(px(12.)))
                 }))
-                .child(when(move||!error.with(String::is_empty),move||text(move||error.get()).text_size(px(12.)).text_color(rgb(RED)))))
+                .child(when(move||!error.with(String::is_empty),move||text(move||crate::i18n::t(&error.get()).into_owned()).text_size(px(12.)).text_color(rgb(RED)))))
             .child(view().flex_row().items_center().gap(px(8.)).px(px(20.)).h(px(54.)).border_t_1().border_color(rgb(t.line))
-                .child(text(move||format!("{}：{} 条",if tab.get()==0{"有效词条"}else{"自定义正则"},drafts[tab.get()].with(|v|rules::count_bulk_entries_with(v,tab.get()==0,allow_bare)))).text_size(px(12.)).text_color(rgb(t.subtle)).flex_1())
+                .child(text(move||crate::i18n::t(&format!("{}：{} 条",if tab.get()==0{"有效词条"}else{"自定义正则"},drafts[tab.get()].with(|v|rules::count_bulk_entries_with(v,tab.get()==0,allow_bare)))).into_owned()).text_size(px(12.)).text_color(rgb(t.subtle)).flex_1())
                 .child(secondary("取消",close))
                 .child(dynamic(move||button(if confirmed.get(){"确认保存"}else{"应用保存"},true,apply).h(px(28.))))))
         .into_element()
@@ -483,7 +483,7 @@ fn trial(s:Studio, target:Target)->View{
         .child(editor("试运行输入",String::new(),90.,move||sample.get(),move|v|sample.set(v.into())))
         .child(line("输出",12.,t.subtle))
         .child(editor("试运行输出",String::new(),90.,move||output.get(),|_|{}).readonly(true).bg(rgb(t.bg)))
-        .child(when(move||!error.with(String::is_empty),move||text(move||error.get()).text_size(px(12.)).text_color(rgb(RED))))
+        .child(when(move||!error.with(String::is_empty),move||text(move||crate::i18n::t(&error.get()).into_owned()).text_size(px(12.)).text_color(rgb(RED))))
 }
 fn legacy(s:Studio)->View{
     let t=theme();
@@ -492,7 +492,7 @@ fn legacy(s:Studio)->View{
     view().gap(px(8.)).child(group("查找替换"))
         .child(line("旧版替换表存在格式错误，请修正后保存转换为新版规则表。",12.,t.muted))
         .child(editor("本地规则","查找 → 替换\n正则:表达式 → 替换".to_string(),180.,move||raw.get(),move|v|{issue.set(String::new());raw.set(v.into())}))
-        .child(when(move||!issue.with(String::is_empty),move||text(move||issue.get()).text_color(rgb(RED)).text_size(px(12.))))
+        .child(when(move||!issue.with(String::is_empty),move||text(move||crate::i18n::t(&issue.get()).into_owned()).text_color(rgb(RED)).text_size(px(12.))))
         .child(view().flex_row().gap(px(8.)).child(button("保存并转换",true,move||{
             let mut draft=s.prefs.get_untracked();
             draft.substitutions=raw.get_untracked();
@@ -709,7 +709,7 @@ pub fn optimize(s:Studio, doc:crate::state::Document)->View{
     view().flex_row().items_center()
         .child(action("本地优化",main).pr(px(6.)).h(px(28.)).disabled(disabled)
             .tooltip(text(move||{
-                if doc.track.with(Vec::is_empty) { "当前没有可优化的字幕".into() }
+                let raw = if doc.track.with(Vec::is_empty) { "当前没有可优化的字幕".into() }
                 else {
                     s.prefs.with(|p|{
                         if !p.substitutions.trim().is_empty() {
@@ -724,7 +724,8 @@ pub fn optimize(s:Studio, doc:crate::state::Document)->View{
                             else { "尚未启用本地规则，点击右侧箭头选择快捷预设".into() }
                         }
                     })
-                }
+                };
+                crate::i18n::t(&raw).into_owned()
             }).font_family(FONT).text_size(px(12.)).text_color(rgb(t.fg)))
             .child(glyph("M3 18l14-14 3 3L6 21zM12 9l3 3M6 2v6M3 5h6M18 14v6M15 17h6",t.muted,14.))
             .child(line("本地优化",12.,t.fg)))

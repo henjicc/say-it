@@ -42,6 +42,7 @@ pub fn workspace(s: Studio) -> View {
         }
     });
     let palette = computed(move || s.prefs.with(|p| p.colors));
+    let locale = computed(move || crate::i18n::resolve(&s.prefs.with(|p| p.ui_locale.clone())));
     let split = signal(
         s.prefs
             .with_untracked(|p| p.split_width.unwrap_or(420) as f32),
@@ -54,6 +55,7 @@ pub fn workspace(s: Studio) -> View {
         .font_family(FONT)
         .on_layout(move |b: &Bounds<Points>| s.width.set(b.size.width.0))
         .child(dynamic(move || {
+            crate::i18n::set_active(locale.get());
             nsh_core::element::provide_context(Theme::resolve(palette.get(), dark()));
             let t = theme();
             view()
@@ -305,16 +307,20 @@ fn workspace_body(s: Studio, page: Page, mode: Layout, split: Signal<f32>) -> Vi
                                                         .cloned()
                                                 })
                                             });
-                                            let (icon_key, name) = match current {
-                                                Some(cp) => (cp.kind, cp.display_name),
-                                                None => ("llm-custom".into(), "模型来源".into()),
+                                            let (icon_key, title_el) = match current {
+                                                Some(cp) => (
+                                                    cp.kind,
+                                                    raw_line(cp.display_name, 18., theme().fg)
+                                                        .font_weight(FontWeight::SEMIBOLD),
+                                                ),
+                                                None => ("llm-custom".into(), heading("模型来源")),
                                             };
                                             view()
                                                 .flex_row()
                                                 .items_center()
                                                 .gap(px(12.))
                                                 .child(crate::provider::brand(&icon_key, 18.))
-                                                .child(heading(&name))
+                                                .child(title_el)
                                         }))
                                     } else {
                                         view()
@@ -656,7 +662,7 @@ fn divider(s: Studio, split: Signal<f32>) -> View {
         .items_center()
         .cursor(Cursor::ColResize)
         .focusable(true)
-        .label("调整左右栏宽度")
+        .label(crate::i18n::t("调整左右栏宽度").into_owned())
         .tooltip(line("拖动调宽，双击恢复默认", 12., t.fg))
         .claim_touches(TouchClaim::on_move())
         .on_responder_grant(move |_: &ResponderEvent| {
@@ -770,7 +776,7 @@ fn notice(s: Studio) -> AnyElement {
                                 .child(icon(page, t.accent, 16.)),
                         )
                         .child(
-                            text(move || s.status.get())
+                            text(move || crate::i18n::t(&s.status.get()).into_owned())
                                 .font_family(FONT)
                                 .min_w(px(0.))
                                 .flex_1()
@@ -821,14 +827,19 @@ fn tab_icons(page: Page) -> Vec<&'static str> {
 
 fn nav(s: Studio, p: Page, label: &str, active: bool, vertical: bool, small: bool) -> View {
     let t = theme();
+    let en = crate::i18n::current() == crate::i18n::Locale::En;
     let color = if active { t.accent } else { t.muted };
     action(p.name(), move || s.go(p))
         .hover(move |v| v.bg(rgb(if active { t.soft } else { t.well })))
         .border_1()
-        .px(px(if small || vertical { 5. } else { 12. }))
+        .px(px(if vertical { 2. } else if small { 5. } else { 12. }))
         .gap(px(if vertical { 2. } else { 6. }))
         .h(px(28.))
-        .when(vertical, |v| v.flex_col().w(px(48.)).h(px(46.)))
+        .when(vertical, |v| {
+            v.flex_col()
+                .w(px(if en { 56. } else { 48. }))
+                .h(px(46.))
+        })
         .bg(rgb(if active { t.soft } else { t.bg }))
         .border_color(rgb(if active { t.soft_border } else { t.bg }))
         .when(!small, |v| {
@@ -843,7 +854,17 @@ fn nav(s: Studio, p: Page, label: &str, active: bool, vertical: bool, small: boo
             ))
         })
         .child(
-            line(label, if vertical { 11. } else { 12.5 }, color).when(active, |v| {
+            line(
+                label,
+                if vertical {
+                    if en { 10. } else { 11. }
+                } else {
+                    12.5
+                },
+                color,
+            )
+            .when(vertical, |v| v.max_w(relative(1.)).truncate())
+            .when(active, |v| {
                 v.font_weight(if vertical {
                     FontWeight::SEMIBOLD
                 } else {
@@ -937,11 +958,12 @@ fn toolbar(s: Studio, page: Page, mode: Layout, short: bool) -> View {
 
 fn rail(s: Studio, page: Page) -> View {
     let t = theme();
+    let en = crate::i18n::current() == crate::i18n::Locale::En;
     let item = |(p, label)| nav(s, p, label, p == page, true, false);
     view()
         .flex_col()
         .flex_none()
-        .w(px(60.))
+        .w(px(if en { 66. } else { 60. }))
         .border_r_1()
         .border_color(rgb(t.line))
         .py(px(10.))
@@ -986,7 +1008,7 @@ fn node(label: &str, active: bool, graphic: impl IntoElement, go: impl Fn() + 's
     let t = theme();
     action(label, go)
         .justify_start()
-        .gap(px(10.))
+        .gap(px(8.))
         .h(px(34.))
         .mb(px(2.))
         .border_1()
@@ -994,12 +1016,17 @@ fn node(label: &str, active: bool, graphic: impl IntoElement, go: impl Fn() + 's
         .bg(rgb(if active { t.soft } else { t.bg }))
         .hover(move |v| v.bg(rgb(if active { t.soft } else { t.well })))
         .child(graphic)
-        .child(line(label, 13., if active { t.accent } else { t.fg }))
+        .child(
+            line(label, 13., if active { t.accent } else { t.fg })
+                .min_w(px(0.))
+                .truncate(),
+        )
 }
 fn catalog(title: &str) -> View {
     let t = theme();
+    let en = crate::i18n::current() == crate::i18n::Locale::En;
     view()
-        .w(px(216.))
+        .w(px(if en { 232. } else { 216. }))
         .flex_none()
         .flex_col()
         .border_r_1()
@@ -1212,11 +1239,9 @@ fn nodes(s: Studio, page: Page, target: search::Target) -> View {
                                                 }
                                             }),
                                             |v, badge| {
-                                                v.child(view().flex_1()).child(line(
-                                                    badge,
-                                                    11.,
-                                                    t.faint,
-                                                ))
+                                                v.child(view().flex_1()).child(
+                                                    line(badge, 11., t.faint).flex_none(),
+                                                )
                                             },
                                         ),
                                     )
@@ -1569,7 +1594,7 @@ fn stage(s: Studio, page: Page, inline: bool, tab: usize) -> View {
         }
         if page == Captions && s.busy.get() == Some((Captions, Activity::Processing)) {
             return view().flex_1().items_center().justify_center().child(
-                text(move || s.status.get())
+                text(move || crate::i18n::t(&s.status.get()).into_owned())
                     .text_size(px(13.))
                     .text_color(rgb(theme().muted)),
             );
@@ -1649,7 +1674,7 @@ fn document_editor(s: Studio, page: Page, inline: bool) -> View {
                                 },
                             )))
                             .child(if matches!(s.busy.get(), Some((_, Activity::Processing))) {
-                                text(move || s.status.get())
+                                text(move || crate::i18n::t(&s.status.get()).into_owned())
                                     .font_family(FONT)
                                     .text_size(px(12.))
                                     .text_color(rgb(t.muted))
@@ -2082,7 +2107,7 @@ pub fn dialog(s: Studio) -> AnyElement {
                                         _ => 20.,
                                     }))
                                     .child(if notice{crate::context_panel::dialog(s,(page,tab)==crate::context_panel::REDACTION)}else if position{
-                                        view().gap(px(22.)).child(text("当前字幕输出目标为 OBS，因此“位置”和“位置偏移”由 OBS 画布控制。请在 OBS 中选中字幕源后，通过拖动、缩放或变换设置调整位置。").font_family(FONT).text_size(px(14.)).text_color(rgb(t.muted)).line_height(nsh_core::LineHeight::Multiple(1.7)))
+                                        view().gap(px(22.)).child(line("当前字幕输出目标为 OBS，因此“位置”和“位置偏移”由 OBS 画布控制。请在 OBS 中选中字幕源后，通过拖动、缩放或变换设置调整位置。", 14., t.muted).line_height(nsh_core::LineHeight::Multiple(1.7)))
                                         .child(view().flex_row().justify_end().child(button("关闭",true,close)))
                                     }else if page == Settings && tab == 2 {
                                         crate::cues::picker(s)
@@ -2138,14 +2163,14 @@ pub fn dialog(s: Studio) -> AnyElement {
                             v.child(view().flex_row().items_center().justify_end().gap(px(8.)).px(px(20.)).py(px(12.)).border_t_1().border_color(rgb(t.line))
                                 .when(show_toggle,|v|v.child(view().flex_row().items_center().gap(px(8.)).flex_1()
                                     .child(switch("启用本地规则",move||s.prefs.with(|p|p.rules),move||s.prefs.update(|p|p.rules=!p.rules)))
-                                    .child(text(move||if s.prefs.with(|p|p.rules){"已开启"}else{"已关闭"}).font_family(FONT).text_size(px(12.)).text_color(rgb(t.muted)))))
+                                    .child(text(move||crate::i18n::t(if s.prefs.with(|p|p.rules){"已开启"}else{"已关闭"}).into_owned()).font_family(FONT).text_size(px(12.)).text_color(rgb(t.muted)))))
                                 .child(button("完成",true,close)))
                         })
                         .when((page,tab)==(Lexicon,3),|v|{
                             v.child(view().flex_row().items_center().justify_end().gap(px(8.)).px(px(20.)).py(px(12.)).border_t_1().border_color(rgb(t.line))
                                 .child(view().flex_row().items_center().gap(px(8.)).flex_1()
                                     .child(switch("启用快捷短语",move||s.prefs.with(|p|p.snippets_enabled),move||s.prefs.update(|p|p.snippets_enabled=!p.snippets_enabled)))
-                                    .child(text(move||if s.prefs.with(|p|p.snippets_enabled){"已开启"}else{"已关闭"}).font_family(FONT).text_size(px(12.)).text_color(rgb(t.muted))))
+                                    .child(text(move||crate::i18n::t(if s.prefs.with(|p|p.snippets_enabled){"已开启"}else{"已关闭"}).into_owned()).font_family(FONT).text_size(px(12.)).text_color(rgb(t.muted))))
                                 .child(button("完成",true,close)))
                         })
                         .when((page,tab)==(Captions,4) || persona,|v|{

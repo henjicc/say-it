@@ -748,7 +748,10 @@ fn profile_item(
                                                 .px(px(6.))
                                                 .py(px(1.))
                                                 .child(
-                                                    text(format!("{key_lbl} · {mode_lbl}"))
+                                                    text(format!(
+                                                        "{key_lbl} · {}",
+                                                        crate::i18n::t(mode_lbl)
+                                                    ))
                                                         .font_family("Consolas, monospace")
                                                         .text_size(px(11.))
                                                         .text_color(rgb(t.accent)),
@@ -1058,7 +1061,7 @@ fn profile_item(
                                                             .pl(px(8.))
                                                             .pr(px(4.))
                                                             .py(px(2.))
-                                                            .child(line(m, 12., t.muted))
+                                                            .child(raw_line(m, 12., t.muted))
                                                             .child(
                                                                 tool("移除软件", CLOSE, move || {
                                                                     update_profile(
@@ -1841,11 +1844,8 @@ pub fn delete_dialog(s: Studio) -> View {
     view()
         .gap(px(16.))
         .child(
-            text(format!("确定删除听写方案“{name}”吗？此操作不可撤销。"))
-                .font_family(FONT)
-                .text_size(px(14.))
-                .line_height(nsh_core::LineHeight::Multiple(1.6))
-                .text_color(rgb(t.muted)),
+            line(format!("确定删除听写方案“{name}”吗？此操作不可撤销。"), 14., t.muted)
+                .line_height(nsh_core::LineHeight::Multiple(1.6)),
         )
         .child(
             view()

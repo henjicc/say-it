@@ -1114,9 +1114,9 @@ pub fn data_dir_dialog(
     view()
         .gap(px(14.))
         .child(
-            text(format!(
+            text(crate::i18n::t(&format!(
                 "支持直接选择或输入路径（如 {sample_root}），将自动在该目录下创建独立的 {CUSTOM_ROOT_SUBDIR} 文件夹，与正式版数据完全隔离。"
-            ))
+            )).into_owned())
             .font_family(FONT)
             .text_size(px(12.5))
             .line_height(nsh_core::LineHeight::Multiple(1.55))
@@ -1210,7 +1210,7 @@ pub fn data_dir_dialog(
         .child(when(
             move || !error.with(String::is_empty),
             move || {
-                text(move || error.get())
+                text(move || crate::i18n::t(&error.get()).into_owned())
                     .font_family(FONT)
                     .text_size(px(12.))
                     .text_color(rgb(RED))
@@ -1417,10 +1417,7 @@ pub fn data_root_section(s: Studio) -> View {
                         })
                         .when(st.restart_required, |v| {
                             v.child(
-                                text("上一次更改尚未生效，重启测试版后才会切换到该目录；在此之前无法再次更改位置。")
-                                    .font_family(FONT)
-                                    .text_size(px(12.))
-                                    .text_color(rgb(0xd97706)),
+                                line("上一次更改尚未生效，重启测试版后才会切换到该目录；在此之前无法再次更改位置。", 12., 0xd97706),
                             )
                         })
                         .when(busy, |v| {
@@ -1584,11 +1581,8 @@ pub fn mcp_section(s: Studio) -> View {
         .child(dynamic(move || {
             let st = status.get();
             if st.enabled && !st.binary_ready {
-                text("尚未检测到 sayit-mcp 可执行文件，开发环境下运行 cargo build --bin sayit-mcp 后即可使用。")
-                    .font_family(FONT)
-                    .text_size(px(12.))
+                line("尚未检测到 sayit-mcp 可执行文件，开发环境下运行 cargo build --bin sayit-mcp 后即可使用。", 12., 0xd97706)
                     .line_height(nsh_core::LineHeight::Multiple(1.5))
-                    .text_color(rgb(0xd97706))
                     .into_element()
             } else if st.pending_proposal.is_some() {
                 line(
@@ -1836,7 +1830,7 @@ pub fn update_dialog(s: Studio) -> View {
                 )
                 .child(
                     text(if rel.body.is_empty() {
-                        "暂无文字更新说明，可前往发布页查看完整变更。".to_owned()
+                        crate::i18n::t("暂无文字更新说明，可前往发布页查看完整变更。").into_owned()
                     } else {
                         rel.body
                     })
@@ -1888,11 +1882,8 @@ pub fn update_dialog(s: Studio) -> View {
                 ));
             } else if !snap.error.is_empty() {
                 body = body.child(
-                    text(snap.error.clone())
-                        .font_family(FONT)
-                        .text_size(px(12.))
-                        .line_height(nsh_core::LineHeight::Multiple(1.5))
-                        .text_color(rgb(RED)),
+                    line(snap.error.clone(), 12., RED)
+                        .line_height(nsh_core::LineHeight::Multiple(1.5)),
                 );
             }
 
@@ -2471,11 +2462,8 @@ pub fn diagnostics_panel(s: Studio) -> View {
                     }),
                 ))
                 .child(
-                    text("清空测试版设置、历史记录、已安装插件和本地模型等全部本地数据，恢复到刚安装时的状态；已保存的 API 密钥/凭据与正式版数据不受影响。不可撤销，请谨慎操作。")
-                        .font_family(FONT)
-                        .text_size(px(12.))
-                        .line_height(nsh_core::LineHeight::Multiple(1.5))
-                        .text_color(rgb(t.subtle)),
+                    line("清空测试版设置、历史记录、已安装插件和本地模型等全部本地数据，恢复到刚安装时的状态；已保存的 API 密钥/凭据与正式版数据不受影响。不可撤销，请谨慎操作。", 12., t.subtle)
+                        .line_height(nsh_core::LineHeight::Multiple(1.5)),
                 ),
         )
 }
@@ -2486,11 +2474,8 @@ pub fn content_diag_dialog(s: Studio) -> View {
     view()
         .gap(px(16.))
         .child(
-            text("临时正文日志会记录输入文本，可能包含隐私内容。确定开启 30 分钟吗？")
-                .font_family(FONT)
-                .text_size(px(14.))
-                .line_height(nsh_core::LineHeight::Multiple(1.6))
-                .text_color(rgb(t.muted)),
+            line("临时正文日志会记录输入文本，可能包含隐私内容。确定开启 30 分钟吗？", 14., t.muted)
+                .line_height(nsh_core::LineHeight::Multiple(1.6)),
         )
         .child(
             view()
@@ -2512,11 +2497,8 @@ pub fn clear_logs_dialog(s: Studio) -> View {
     view()
         .gap(px(16.))
         .child(
-            text("将清空测试版全部诊断日志，包括正文日志。此操作不可撤销。")
-                .font_family(FONT)
-                .text_size(px(14.))
-                .line_height(nsh_core::LineHeight::Multiple(1.6))
-                .text_color(rgb(t.muted)),
+            line("将清空测试版全部诊断日志，包括正文日志。此操作不可撤销。", 14., t.muted)
+                .line_height(nsh_core::LineHeight::Multiple(1.6)),
         )
         .child(
             view()
@@ -2561,16 +2543,13 @@ pub fn reset_data_dialog(s: Studio) -> View {
     view()
         .gap(px(16.))
         .child(
-            text("将清空测试版设置、历史记录、已安装插件和本地模型等全部本地数据，恢复到刚安装时的状态；已保存的 API 密钥/凭据与正式版数据不受影响。此操作不可撤销。")
-                .font_family(FONT)
-                .text_size(px(14.))
-                .line_height(nsh_core::LineHeight::Multiple(1.6))
-                .text_color(rgb(t.muted)),
+            line("将清空测试版设置、历史记录、已安装插件和本地模型等全部本地数据，恢复到刚安装时的状态；已保存的 API 密钥/凭据与正式版数据不受影响。此操作不可撤销。", 14., t.muted)
+                .line_height(nsh_core::LineHeight::Multiple(1.6)),
         )
         .child(when(
             move || !err_msg.with(String::is_empty),
             move || {
-                text(move || err_msg.get())
+                text(move || crate::i18n::t(&err_msg.get()).into_owned())
                     .font_family(FONT)
                     .text_size(px(13.))
                     .text_color(rgb(RED))

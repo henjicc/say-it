@@ -96,11 +96,12 @@ pub fn panel(s: Studio, embedded: bool) -> View {
         .child(
             text(move || {
                 let n = s.prefs.with(|p| p.snippets.len());
-                if n > 0 {
+                let raw = if n > 0 {
                     format!("短语列表（{n}）")
                 } else {
                     "短语列表".into()
-                }
+                };
+                crate::i18n::t(&raw).into_owned()
             })
             .font_family(FONT)
             .text_size(px(12.))
@@ -135,11 +136,8 @@ pub fn panel(s: Studio, embedded: bool) -> View {
                     )
                     .child(glyph(PLUS, t.control.fg, 13.5))
                     .child(
-                        text("新建短语")
-                            .font_family(FONT)
-                            .text_size(px(12.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(t.control.fg)),
+                        line("新建短语", 12., t.control.fg)
+                            .font_weight(FontWeight::MEDIUM),
                     ),
                 ),
         );
@@ -170,10 +168,7 @@ pub fn panel(s: Studio, embedded: bool) -> View {
                 .px(px(4.))
                 .py(px(14.))
                 .child(
-                    text("暂无快捷短语。按住快捷键整句说出触发词（如「我的邮箱」），会跳过润色直接展开整段多行内容。")
-                        .font_family(FONT)
-                        .text_size(px(13.))
-                        .text_color(rgb(t.subtle))
+                    line("暂无快捷短语。按住快捷键整句说出触发词（如「我的邮箱」），会跳过润色直接展开整段多行内容。", 13., t.subtle)
                         .line_height(LineHeight::Multiple(1.55)),
                 )
                 .into_element();
@@ -246,7 +241,13 @@ pub fn panel(s: Studio, embedded: bool) -> View {
                                         });
                                     },
                                 )
-                                .label(format!("启用快捷短语 {}", untracked(label_name))),
+                                .label(
+                                    crate::i18n::t(&format!(
+                                        "启用快捷短语 {}",
+                                        untracked(label_name)
+                                    ))
+                                    .into_owned(),
+                                ),
                             )
                             .child(dynamic(move || {
                                 let Some(item) = snapshot() else {
@@ -269,7 +270,7 @@ pub fn panel(s: Studio, embedded: bool) -> View {
                                             .items_center()
                                             .gap(px(6.))
                                             .child(
-                                                line(trigger_label, 13.5, t.fg)
+                                                raw_line(trigger_label, 13.5, t.fg)
                                                     .font_weight(FontWeight::MEDIUM)
                                                     .truncate(),
                                             )
@@ -300,7 +301,7 @@ pub fn panel(s: Studio, embedded: bool) -> View {
                                                         .border_1()
                                                         .border_color(rgb(t.line))
                                                         .bg(rgb(t.surface))
-                                                        .child(line(alias, 11., t.muted))
+                                                        .child(raw_line(alias, 11., t.muted))
                                                 },
                                             ))
                                             .when(extra_aliases > 0, |v| {
@@ -311,7 +312,7 @@ pub fn panel(s: Studio, embedded: bool) -> View {
                                                 ))
                                             }),
                                     )
-                                    .child(line(summary, 12., t.subtle).mt(px(2.)).truncate())
+                                    .child(raw_line(summary, 12., t.subtle).mt(px(2.)).truncate())
                                     .into_element()
                             }))
                             .child(
@@ -326,14 +327,26 @@ pub fn panel(s: Studio, embedded: bool) -> View {
                                             confirm_delete.set(None);
                                             editor_mode.set(Some(EditorMode::Edit(id_store.get())));
                                         })
-                                        .label(format!("编辑 {}", untracked(label_name))),
+                                        .label(
+                                            crate::i18n::t(&format!(
+                                                "编辑 {}",
+                                                untracked(label_name)
+                                            ))
+                                            .into_owned(),
+                                        ),
                                     )
                                     .child(
                                         action("删除", move || {
                                             save_error.set(String::new());
                                             confirm_delete.set(Some(id_store.get()));
                                         })
-                                        .label(format!("删除 {}", untracked(label_name)))
+                                        .label(
+                                            crate::i18n::t(&format!(
+                                                "删除 {}",
+                                                untracked(label_name)
+                                            ))
+                                            .into_owned(),
+                                        )
                                         .tooltip(line("删除", 12., t.fg))
                                         .px(px(0.))
                                         .w(px(30.))
@@ -476,7 +489,7 @@ pub fn panel(s: Studio, embedded: bool) -> View {
                 .child(when(
                     move || !save_error.with(String::is_empty),
                     move || {
-                        text(move || save_error.get())
+                        text(move || crate::i18n::t(&save_error.get()).into_owned())
                             .font_family(FONT)
                             .text_size(px(12.))
                             .text_color(rgb(RED))
@@ -792,7 +805,7 @@ fn editor_modal(s: Studio, mode: EditorMode, open: Signal<Option<EditorMode>>) -
                         .child(when(
                             move || !error.with(String::is_empty),
                             move || {
-                                text(move || error.get())
+                                text(move || crate::i18n::t(&error.get()).into_owned())
                                     .font_family(FONT)
                                     .text_size(px(12.))
                                     .text_color(rgb(RED))

@@ -1201,11 +1201,8 @@ pub fn dialog(s: Studio) -> View {
             let act_name = action_label(&action).unwrap_or(&action);
             let danger = action == "clearSession";
             body = body.child(
-                text(format!("插件将执行“{act_name}”。是否继续？"))
-                    .font_family(FONT)
-                    .text_size(px(14.))
-                    .line_height(nsh_core::LineHeight::Multiple(1.625))
-                    .text_color(rgb(t.muted)),
+                line(format!("插件将执行“{act_name}”。是否继续？"), 14., t.muted)
+                    .line_height(nsh_core::LineHeight::Multiple(1.625)),
             );
             (
                 "继续",
@@ -1216,7 +1213,7 @@ pub fn dialog(s: Studio) -> View {
             )
         }
         Pending::Remove(plugin) => {
-            body = body.child(text(format!("确认卸载“{}”吗？插件代码和插件数据会被删除，非敏感配置和本地加密凭据会保留，重新安装后可继续使用。",plugin.name)).font_family(FONT).text_size(px(14.)).line_height(nsh_core::LineHeight::Multiple(1.625)).text_color(rgb(t.muted)));
+            body = body.child(line(format!("确认卸载“{}”吗？插件代码和插件数据会被删除，非敏感配置和本地加密凭据会保留，重新安装后可继续使用。",plugin.name), 14., t.muted).line_height(nsh_core::LineHeight::Multiple(1.625)));
             (
                 "卸载",
                 SubmitAction::Ready(Packages::Remove {

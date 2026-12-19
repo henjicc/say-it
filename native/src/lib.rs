@@ -43,6 +43,7 @@ mod demo;
 mod developer;
 #[cfg(any(windows, target_os = "macos"))]
 mod history;
+pub mod i18n;
 #[cfg(windows)]
 mod ime_panel;
 #[cfg(any(windows, target_os = "macos"))]
@@ -159,7 +160,7 @@ fn studio_window(s: Studio) {
     let attrs = studio_attributes();
     let window = desk::window()
         .id("studio")
-        .title("说吧！测试版")
+        .title(i18n::t("说吧！测试版").into_owned())
         .default_size(size(px(1060.), px(720.)))
         .restore_bounds(true)
         .attributes(attrs)
@@ -220,6 +221,9 @@ pub fn SayIt() -> impl IntoElement {
 #[cfg(any(windows, target_os = "macos"))]
 fn desktop_app() -> AnyElement {
     let s = Studio::new(true);
+    i18n::set_active(i18n::resolve(
+        &s.prefs.with_untracked(|p| p.ui_locale.clone()),
+    ));
     #[cfg(windows)]
     answer::attach(s);
     #[cfg(windows)]
@@ -237,17 +241,25 @@ fn desktop_app() -> AnyElement {
     });
     shortcuts::bind(s, true);
     desk::set_quit_mode(QuitMode::Explicit);
-    desk::set_tray(
-        desk::tray()
-            .tooltip("说吧！测试版")
-            .on_click(move |_| studio_window(s))
-            .menu([
-                desk::MenuItem::new("打开测试版").on_select(move || studio_window(s)),
-                desk::MenuItem::new("开始或结束听写").on_select(move || toggle_dictation(s)),
-                desk::MenuItem::separator(),
-                desk::MenuItem::new("退出测试版").on_select(move || s.quit()),
-            ]),
-    );
+    let tray_locale = computed(move || i18n::resolve(&s.prefs.with(|p| p.ui_locale.clone())));
+    effect(move || {
+        let loc = tray_locale.get();
+        i18n::set_active(loc);
+        desk::set_tray(
+            desk::tray()
+                .tooltip(i18n::t_for(loc, "说吧！测试版").into_owned())
+                .on_click(move |_| studio_window(s))
+                .menu([
+                    desk::MenuItem::new(i18n::t_for(loc, "打开测试版").into_owned())
+                        .on_select(move || studio_window(s)),
+                    desk::MenuItem::new(i18n::t_for(loc, "开始或结束听写").into_owned())
+                        .on_select(move || toggle_dictation(s)),
+                    desk::MenuItem::separator(),
+                    desk::MenuItem::new(i18n::t_for(loc, "退出测试版").into_owned())
+                        .on_select(move || s.quit()),
+                ]),
+        );
+    });
     desk::on_reopen(move || studio_window(s));
     spawn(async move {
         loop {
@@ -269,7 +281,7 @@ fn desktop_app() -> AnyElement {
     let desktop_caption = broadcast::route(s);
     let caption = desk::window()
         .id("captions")
-        .title("实时字幕 · 测试版")
+        .title(i18n::t("实时字幕 · 测试版").into_owned())
         .kind(WindowKind::Panel)
         .attributes(panel.clone())
         .default_size(size(px(720.), px(118.)))
@@ -296,7 +308,7 @@ fn desktop_app() -> AnyElement {
     recorder_panel.max_size = recorder_panel.min_size;
     let recorder = desk::window()
         .id("meeting-recorder")
-        .title("会议录制 · 测试版")
+        .title(i18n::t("会议录制 · 测试版").into_owned())
         .kind(WindowKind::Panel)
         .attributes(recorder_panel)
         .default_size(size(px(208.), px(36.)))
@@ -331,7 +343,7 @@ fn desktop_app() -> AnyElement {
             .unwrap_or(nsh_core::desktop::WindowPosition::Center);
         desk::window()
             .id("dictation-indicator")
-            .title("听写 · 测试版")
+            .title(i18n::t("听写 · 测试版").into_owned())
             .kind(WindowKind::Panel)
             .attributes(attrs)
             .default_size(size(px(96.), px(32.)))
@@ -348,7 +360,7 @@ fn desktop_app() -> AnyElement {
     gestures::bind(s, panel.clone());
     let orb = desk::window()
         .id("orb")
-        .title("说吧！悬浮球 · 测试版")
+        .title(i18n::t("说吧！悬浮球 · 测试版").into_owned())
         .kind(WindowKind::Panel)
         .attributes(panel)
         .default_size(size(px(56.), px(56.)))

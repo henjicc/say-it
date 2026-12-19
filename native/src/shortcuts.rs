@@ -772,7 +772,7 @@ pub fn guide(s: Studio) -> View {
                             })
                             .hover(move |v| v.border_color(rgb(t.accent)))
                             .child(
-                                text(caption)
+                                text(crate::i18n::t(&caption).into_owned())
                                     .font_family(FONT)
                                     .text_size(px(12.))
                                     .text_color(move || {
@@ -940,7 +940,7 @@ fn recorder(s: Studio, i: usize, guide: bool) -> View {
             })
             .child(
                 text(move || {
-                    if active.get() {
+                    let raw = if active.get() {
                         let v = preview.get();
                         if v.is_empty() {
                             "请按下按键…".into()
@@ -968,7 +968,8 @@ fn recorder(s: Studio, i: usize, guide: bool) -> View {
                                 .get(i)
                                 .map_or(String::new(), |b| label(&b.key))
                         })
-                    }
+                    };
+                    crate::i18n::t(&raw).into_owned()
                 })
                 .font_family(FONT)
                 .text_size(px(13.))

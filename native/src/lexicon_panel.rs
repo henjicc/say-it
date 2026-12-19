@@ -572,7 +572,7 @@ fn proposal_banner(s: Studio) -> View {
                                     ),
                             )
                             .when(!proposal.summary.is_empty(), |v| {
-                                v.child(line(proposal.summary.clone(), 12., t.fg))
+                                v.child(raw_line(proposal.summary.clone(), 12., t.fg))
                             }),
                     )
                     .child(
@@ -623,11 +623,8 @@ fn proposal_banner(s: Studio) -> View {
                                 .disabled(move || s.lexicon.locking.get())
                                 .child(glyph(CHECK, on_accent(), 13.))
                                 .child(
-                                    text("应用建议")
-                                        .font_family(FONT)
-                                        .text_size(px(12.))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(rgb(on_accent())),
+                                    line("应用建议", 12., on_accent())
+                                        .font_weight(FontWeight::MEDIUM),
                                 ),
                             ),
                     ),
@@ -1272,10 +1269,11 @@ pub fn context_tab(s: Studio) -> View {
                         )
                         .child(
                             text(move || {
-                                format!(
+                                crate::i18n::t(&format!(
                                     "{} / {MAX_CONTEXT_CHARS} 字符",
                                     preview.with(|v| v.chars().count())
-                                )
+                                ))
+                                .into_owned()
                             })
                             .font_family(FONT)
                             .text_size(px(12.))
@@ -1287,7 +1285,7 @@ pub fn context_tab(s: Studio) -> View {
                     if rendered.is_empty() {
                         line("（未填写，识别时不使用背景文字）", 12.5, t.subtle)
                     } else {
-                        line(rendered, 13., t.muted)
+                        raw_line(rendered, 13., t.muted)
                     }
                 }))),
         )
@@ -1359,7 +1357,7 @@ pub fn persona_modal(s: Studio) -> View {
                                         .pl(px(10.))
                                         .pr(px(4.))
                                         .py(px(4.))
-                                        .child(line(term, 12., t.fg))
+                                        .child(raw_line(term, 12., t.fg))
                                         .child(
                                             action(&del_label, move || remove_hotword_at(s, i))
                                                 .w(px(18.))
@@ -1469,7 +1467,7 @@ pub fn compact_view(s: Studio) -> View {
                         .pl(px(10.))
                         .pr(px(4.))
                         .py(px(4.))
-                        .child(line(term, 12., t.fg))
+                        .child(raw_line(term, 12., t.fg))
                         .child(
                             action(&del_label, move || remove_hotword_at(s, i))
                                 .w(px(18.))
@@ -1503,10 +1501,11 @@ pub fn compact_view(s: Studio) -> View {
                 .child(line("发送内容预览上限", 12., t.subtle))
                 .child(
                     text(move || {
-                        format!(
+                        crate::i18n::t(&format!(
                             "{} / {MAX_CONTEXT_CHARS} 字符",
                             preview.with(|v| v.chars().count())
-                        )
+                        ))
+                        .into_owned()
                     })
                     .font_family(FONT)
                     .text_size(px(12.))

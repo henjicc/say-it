@@ -26,7 +26,14 @@ pub fn home(persist: bool, expanded: bool) -> AnyElement {
         }
     }));
     let bulk_error = signal(String::new());
-    let t = theme();
+    let locale = computed(move || {
+        let pref = prefs.with(|p| p.ui_locale.clone());
+        if !persist && pref == "system" {
+            crate::i18n::current()
+        } else {
+            crate::i18n::resolve(&pref)
+        }
+    });
 
     let commit_bulk = move || {
         if !prefs.with_untracked(|p| p.rules) {
@@ -66,7 +73,10 @@ pub fn home(persist: bool, expanded: bool) -> AnyElement {
         }
     };
 
-    view()
+    dynamic(move || {
+        crate::i18n::set_active(locale.get());
+        let t = theme();
+        view()
         .flex_col()
         .flex_1()
         .bg(rgb(t.bg))
@@ -191,7 +201,10 @@ pub fn home(persist: bool, expanded: bool) -> AnyElement {
                                             .child(when(
                                                 move || !bulk_error.with(String::is_empty),
                                                 move || {
-                                                    text(move || bulk_error.get())
+                                                    text(move || {
+                                                        crate::i18n::t(&bulk_error.get())
+                                                            .into_owned()
+                                                    })
                                                         .font_family(FONT)
                                                         .text_size(px(12.5))
                                                         .text_color(rgb(RED))
@@ -235,7 +248,7 @@ pub fn home(persist: bool, expanded: bool) -> AnyElement {
                     .child(when(
                         move || !message.get().is_empty(),
                         move || {
-                            text(move || message.get())
+                            text(move || crate::i18n::t(&message.get()).into_owned())
                                 .font_family(FONT)
                                 .text_size(px(14.))
                                 .text_color(rgb(RED))
@@ -257,7 +270,8 @@ pub fn home(persist: bool, expanded: bool) -> AnyElement {
                     )),
             ),
         )
-        .into_element()
+    })
+    .into_element()
 }
 
 #[cfg(test)]

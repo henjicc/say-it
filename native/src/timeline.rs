@@ -157,7 +157,11 @@ impl Timeline {
                 .tooltip(line(hint, 12., t.fg))
                 .child(
                     nsh_core::prelude::text(move || {
-                        format!("{} {:.0}%", text, 100. * ZOOM[index.get()])
+                        format!(
+                            "{} {:.0}%",
+                            crate::i18n::t(text),
+                            100. * ZOOM[index.get()]
+                        )
                     })
                     .text_size(px(11.))
                     .text_color(rgb(t.subtle)),
@@ -314,7 +318,7 @@ impl Timeline {
                     .h(px(22.))
                     .items_center()
                     .justify_center()
-                    .label("播放进度")
+                    .label(crate::i18n::t("播放进度").into_owned())
                     .cursor_pointer()
                     .pointer_events(PointerEvents::BoxOnly)
                     .on_layout(move |b: &Bounds<Points>| width.set(b.size.width.0))
@@ -609,7 +613,7 @@ impl Timeline {
                     bounds.set((start, end))
                 }
             })
-            .child(line(c.text.replace('\u{2028}', " "), 11., t.muted).truncate())
+            .child(raw_line(c.text.replace('\u{2028}', " "), 11., t.muted).truncate())
     }
 
     fn time_control(self, i: usize, start: bool, value: u64) -> View {
@@ -889,7 +893,7 @@ impl Timeline {
                         .px(px(6.))
                         .justify_start()
                         .child(
-                            line(c.text.replace('\u{2028}', " "), 14., t.fg)
+                            raw_line(c.text.replace('\u{2028}', " "), 14., t.fg)
                                 .flex_1()
                                 .truncate(),
                         ),
@@ -1267,7 +1271,7 @@ pub fn workbench(s: Studio, doc: Document, tab: usize, inline: bool) -> View {
                 .items_center()
                 .gap(px(8.))
                 .child(
-                    line(name, 12., t.muted)
+                    raw_line(name, 12., t.muted)
                         .font_weight(FontWeight::MEDIUM)
                         .truncate()
                         .min_w(px(0.)),
@@ -1280,7 +1284,10 @@ pub fn workbench(s: Studio, doc: Document, tab: usize, inline: bool) -> View {
                         .px(px(6.))
                         .py(px(2.))
                         .child(
-                            text(move || doc.track.with(|v| format!("{} 条", v.len())))
+                            text(move || {
+                                doc.track
+                                    .with(|v| crate::i18n::t(&format!("{} 条", v.len())).into_owned())
+                            })
                                 .text_size(px(11.))
                                 .text_color(rgb(t.muted)),
                         ),
@@ -1414,7 +1421,11 @@ pub fn workbench(s: Studio, doc: Document, tab: usize, inline: bool) -> View {
                     .border_t_1()
                     .border_color(rgb(t.line))
                     .child(
-                        text(move || doc.track.with(|track| format!("共 {} 条字幕", track.len())))
+                        text(move || {
+                            doc.track.with(|track| {
+                                crate::i18n::t(&format!("共 {} 条字幕", track.len())).into_owned()
+                            })
+                        })
                             .text_size(px(12.))
                             .text_color(rgb(t.subtle)),
                     )

@@ -403,7 +403,7 @@ fn demo_field(s: Studio, tab: usize, live: bool) -> View {
             !live && s.page.get() != Page::Assistant && s.layout.get() != Layout::Pro,
             |v| {
                 v.cursor_pointer()
-                    .label("现场试说")
+                    .label(crate::i18n::t("现场试说").into_owned())
                     .on_press(move || s.trying.set(true))
                     .hover(move |v| {
                         v.border_color(rgb(t.accent))
@@ -525,6 +525,7 @@ fn spoken(
     let ball = tab == 2 && !direct;
     let end = if ball { 54. } else { 66. };
     let delivered = clock.interpolate(&[0., end - 0.1, end, 100.], &[0., 0., 1., 1.]);
+    let phrase = crate::i18n::t(PHRASE);
     view()
         .w_full()
         .h_full()
@@ -533,14 +534,14 @@ fn spoken(
                 .child(output_text(
                     clock,
                     delivered.clone(),
-                    PHRASE,
+                    &phrase,
                     if ball { 20. } else { 12.5 },
                 ))
                 .child(send(delivered)),
         )
         .when(!ball, |v| {
             v.when(!direct, |v| v.child(shortcut(s, clock, false)))
-                .child(speech_overlay(clock, PHRASE))
+                .child(speech_overlay(clock, &phrase))
         })
         .when(ball, |v| {
             v.child(
@@ -745,8 +746,8 @@ fn live_scene(s: Studio, tab: usize, clock: AnimatedValue, shake: bool, direct: 
                         .font_family(FONT)
                         .text_size(px(13.))
                         .text_color(rgb(t.fg))
-                        .label("现场试说")
-                        .placeholder(hint)
+                        .label(crate::i18n::t("现场试说").into_owned())
+                        .placeholder(crate::i18n::t(&hint).into_owned())
                         .auto_focus(!s.preview && !external)
                         .value(move || text.get())
                         .on_change(move |value: &str| text.set(value.into()))
@@ -959,7 +960,7 @@ pub fn trigger_guide(s: Studio) -> View {
                             })
                             .duration(duration(110.))
                             .child(
-                                text(cap)
+                                text(move || crate::i18n::t(&cap()).into_owned())
                                     .font_family(FONT)
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_size(px(13.))
@@ -1272,7 +1273,7 @@ fn activity(s: Studio, kind: Activity) -> View {
         .child(
             text(move || {
                 if s.partial.with(String::is_empty) {
-                    s.status.get()
+                    crate::i18n::t(&s.status.get()).into_owned()
                 } else {
                     s.partial.get()
                 }
@@ -1956,7 +1957,11 @@ pub fn overview(s: Studio, page: Page) -> AnyElement {
                 .child(
                     text(move || {
                         doc.with(|v| {
-                            format!("{} 字", v.chars().filter(|c| !c.is_whitespace()).count())
+                            crate::i18n::t(&format!(
+                                "{} 字",
+                                v.chars().filter(|c| !c.is_whitespace()).count()
+                            ))
+                            .into_owned()
                         })
                     })
                     .font_family(FONT)

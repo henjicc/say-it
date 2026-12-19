@@ -702,17 +702,29 @@ fn ranking_status_note(
     let mut parts = Vec::new();
     if neural {
         if let Some(tier) = neural_tier {
-            parts.push(format!("水杉第二代 ONNX（{tier}）已就绪，使用本机 CPU。"));
+            parts.push(
+                crate::i18n::t(&format!("水杉第二代 ONNX（{tier}）已就绪，使用本机 CPU。"))
+                    .into_owned(),
+            );
         } else if !neural_error.is_empty() {
-            parts.push(format!("水杉神经重排模型未就绪：{neural_error}"));
+            parts.push(
+                crate::i18n::t(&format!("水杉神经重排模型未就绪：{neural_error}")).into_owned(),
+            );
         } else if ready {
-            parts.push("水杉第二代 ONNX 模型正在后台准备与校准，使用本机 CPU。".into());
+            parts.push(
+                crate::i18n::t("水杉第二代 ONNX 模型正在后台准备与校准，使用本机 CPU。")
+                    .into_owned(),
+            );
         } else {
-            parts.push("水杉神经重排模型将在输入法启动后由本机 CPU 加载。".into());
+            parts.push(
+                crate::i18n::t("水杉神经重排模型将在输入法启动后由本机 CPU 加载。").into_owned(),
+            );
         }
     }
     if semantic {
-        parts.push("说吧 AI 自动重排需要已加载的本地 GPU 模型。".into());
+        parts.push(
+            crate::i18n::t("说吧 AI 自动重排需要已加载的本地 GPU 模型。").into_owned(),
+        );
     }
     (!parts.is_empty()).then(|| parts.join(" "))
 }
@@ -830,21 +842,15 @@ pub fn panel(s: Studio) -> View {
                         })
                         .when(!err.is_empty(), |v| {
                             v.child(
-                                text(err.clone())
-                                    .font_family(FONT)
-                                    .text_size(px(12.))
+                                line(err.clone(), 12., RED)
                                     .line_height(nsh_core::LineHeight::Multiple(1.5))
-                                    .text_color(rgb(RED))
                                     .pt(px(2.)),
                             )
                         })
                         .when(err.is_empty() && enabled && phase == "ready", |v| {
                             v.child(
-                                text("水杉引擎已就绪，按 Win + 空格切换到「说吧输入法」")
-                                    .font_family(FONT)
-                                    .text_size(px(12.))
+                                line("水杉引擎已就绪，按 Win + 空格切换到「说吧输入法」", 12., t.subtle)
                                     .line_height(nsh_core::LineHeight::Multiple(1.5))
-                                    .text_color(rgb(t.subtle))
                                     .pt(px(2.)),
                             )
                         })
@@ -852,11 +858,8 @@ pub fn panel(s: Studio) -> View {
                             err.is_empty() && enabled && !reg && phase == "idle",
                             |v| {
                                 v.child(
-                                    text("系统输入法尚未注册，请点击下方「重新部署」完成系统注册。")
-                                        .font_family(FONT)
-                                        .text_size(px(12.))
+                                    line("系统输入法尚未注册，请点击下方「重新部署」完成系统注册。", 12., 0xd97706)
                                         .line_height(nsh_core::LineHeight::Multiple(1.5))
-                                        .text_color(rgb(0xd97706))
                                         .pt(px(2.)),
                                 )
                             },
@@ -988,11 +991,8 @@ pub fn panel(s: Studio) -> View {
                                                 )
                                             });
                                             match note {
-                                                Some(msg) => text(msg)
-                                                    .font_family(FONT)
-                                                    .text_size(px(12.))
+                                                Some(msg) => line(msg, 12., t.subtle)
                                                     .line_height(nsh_core::LineHeight::Multiple(1.5))
-                                                    .text_color(rgb(t.subtle))
                                                     .pb(px(4.))
                                                     .into_element(),
                                                 None => view().into_element(),
@@ -1043,11 +1043,8 @@ pub fn panel(s: Studio) -> View {
                                     )),
                                 )
                                 .child(
-                                    text("Beta 阶段提示：部分强内核反作弊游戏可能拦截第三方未签名输入法模块，游玩时切换回系统默认输入法即可；若说吧主程序退出，输入法会自动静默直通英文。")
-                                        .font_family(FONT)
-                                        .text_size(px(12.))
+                                    line("Beta 阶段提示：部分强内核反作弊游戏可能拦截第三方未签名输入法模块，游玩时切换回系统默认输入法即可；若说吧主程序退出，输入法会自动静默直通英文。", 12., t.subtle)
                                         .line_height(nsh_core::LineHeight::Multiple(1.5))
-                                        .text_color(rgb(t.subtle))
                                         .pt(px(2.)),
                                 ),
                         ),

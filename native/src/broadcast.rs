@@ -960,6 +960,7 @@ fn browser(s: Studio, audio: bool) -> View {
                 [o.service_error.get(), o.error.get()]
                     .into_iter()
                     .filter(|v| !v.is_empty())
+                    .map(|v| crate::i18n::t(&v).into_owned())
                     .collect::<Vec<_>>()
                     .join("\n")
             })

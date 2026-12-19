@@ -255,12 +255,17 @@ pub fn slide(v: View, offset: f32, vertical: bool, ms: f32) -> View {
     }
 }
 
-pub fn line(label: impl Into<String>, font: f32, color: u32) -> Text {
+pub fn raw_line(label: impl Into<String>, font: f32, color: u32) -> Text {
     text(label.into())
         .font_family(FONT)
         .text_size(px(font))
         .line_height(LineHeight::Multiple(1.45))
         .text_color(rgb(color))
+}
+pub fn line(label: impl Into<String>, font: f32, color: u32) -> Text {
+    let raw = label.into();
+    let translated = crate::i18n::t(&raw).into_owned();
+    raw_line(translated, font, color)
 }
 pub fn heading(label: &str) -> Text {
     line(label, 18., theme().fg).font_weight(FontWeight::SEMIBOLD)
@@ -285,7 +290,7 @@ pub fn action(label: &str, f: impl Fn() + 'static) -> View {
         .window_drag(false)
         .focusable(true)
         .role(AccessibilityRole::Button)
-        .label(label.to_owned())
+        .label(crate::i18n::t(label).into_owned())
         .cursor_pointer()
         .transition()
         .duration(duration(FAST))
@@ -352,7 +357,7 @@ pub fn button(label: &str, primary: bool, f: impl Fn() + 'static) -> View {
         .h(px(if primary { 30. } else { 26. }))
         .when(primary, primary_face)
         .child(if primary {
-            text(label.to_owned())
+            text(crate::i18n::t(label).into_owned())
                 .font_family(FONT)
                 .text_size(px(13.))
                 .line_height(LineHeight::Multiple(1.45))
@@ -833,8 +838,14 @@ pub fn editor(
     write: impl Fn(&str) + 'static,
 ) -> Input {
     let t = theme();
+    let placeholder = match placeholder.into_reactive() {
+        Reactive::Static(s) => Reactive::Static(crate::i18n::t(&s).into_owned()),
+        Reactive::Bound(f) => {
+            Reactive::Bound(std::rc::Rc::new(move || crate::i18n::t(&f()).into_owned()))
+        }
+    };
     input()
-        .label(label.to_owned())
+        .label(crate::i18n::t(label).into_owned())
         .value(read)
         .on_change(move |value: &str| write(value))
         .multiline(height > 40.)
@@ -1056,7 +1067,7 @@ pub fn scroll_fade_at(
                         nsh_core::PointerEvents::None
                     }
                 })
-                .label("向下滚动")
+                .label(crate::i18n::t("向下滚动").into_owned())
                 .cursor_pointer()
                 .on_press(more)
                 .on_mouse_enter(move |_: &MouseEvent| hover.set(true))

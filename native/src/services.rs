@@ -1959,11 +1959,8 @@ pub fn form(s: Studio) -> View {
                         selected.compliance_warning && !selected.compliance_note.is_empty(),
                         |v| {
                             v.child(
-                                text(selected.compliance_note.clone())
-                                    .font_family(FONT)
-                                    .text_size(px(12.))
-                                    .line_height(nsh_core::LineHeight::Multiple(1.5))
-                                    .text_color(rgb(0xd97706)),
+                                line(selected.compliance_note.clone(), 12., 0xd97706)
+                                    .line_height(nsh_core::LineHeight::Multiple(1.5)),
                             )
                         },
                     )
@@ -2020,7 +2017,7 @@ pub fn form(s: Studio) -> View {
         .child(when(
             move || !error.with(String::is_empty),
             move || {
-                text(move || error.get())
+                text(move || crate::i18n::t(&error.get()).into_owned())
                     .font_family(FONT)
                     .text_size(px(12.))
                     .text_color(rgb(RED))
@@ -2054,11 +2051,12 @@ pub fn form(s: Studio) -> View {
                     .opacity(move || if can_submit() { 1.0_f32 } else { 0.45 })
                     .child(
                         text(move || {
-                            if tab.get() == 1 {
-                                "添加并连接".to_owned()
+                            crate::i18n::t(if tab.get() == 1 {
+                                "添加并连接"
                             } else {
-                                "添加".to_owned()
-                            }
+                                "添加"
+                            })
+                            .into_owned()
                         })
                         .font_family(FONT)
                         .text_size(px(13.))
@@ -2154,11 +2152,12 @@ pub fn list(s: Studio) -> View {
                             .child(
                                 action("移除服务", remove).child(
                                     text(move || {
-                                        if confirming.get() {
+                                        crate::i18n::t(if confirming.get() {
                                             "确认移除密钥"
                                         } else {
                                             "移除"
-                                        }
+                                        })
+                                        .into_owned()
                                     })
                                     .font_family(FONT)
                                     .text_color(rgb(RED))

@@ -506,11 +506,15 @@ fn matches(query: &str) -> Vec<Hit> {
         .copied()
         .filter(|item| {
             let all = format!(
-                "{} {} {} {} {}",
+                "{} {} {} {} {} {} {} {} {}",
                 item.label,
+                crate::i18n::t(item.label),
                 item.section,
+                crate::i18n::t(item.section),
                 item.page.name(),
+                crate::i18n::t(item.page.name()),
                 panels::title(item.page, item.tab, true),
+                crate::i18n::t(panels::title(item.page, item.tab, true)),
                 item.words
             )
             .to_lowercase();
@@ -519,11 +523,12 @@ fn matches(query: &str) -> Vec<Hit> {
         .collect::<Vec<_>>();
     rows.sort_by_key(|item| {
         let label = item.label.to_lowercase();
-        if label == needle {
+        let translated = crate::i18n::t(item.label).to_lowercase();
+        if label == needle || translated == needle {
             0
-        } else if label.starts_with(&needle) {
+        } else if label.starts_with(&needle) || translated.starts_with(&needle) {
             1
-        } else if label.contains(&needle) {
+        } else if label.contains(&needle) || translated.contains(&needle) {
             2
         } else {
             3
@@ -636,7 +641,7 @@ pub fn field(s: Studio, target: Target) -> View {
     });
     let choose = move |hit: Hit| {
         open.set(false);
-        query.set(hit.label.to_owned());
+        query.set(crate::i18n::t(hit.label).into_owned());
         index.set(0);
         target.select(s, hit);
     };
@@ -753,7 +758,7 @@ pub fn field(s: Studio, target: Target) -> View {
                 .rounded(px(8.))
                 .p(px(6.))
                 .role(AccessibilityRole::Listbox)
-                .label("搜索结果")
+                .label(crate::i18n::t("搜索结果").into_owned())
                 .bind_opacity(&phase)
                 .bind_scale(&phase.mul(0.02).add(0.98))
                 .bind_translate_y(&phase.mul(4.).add(-4.))

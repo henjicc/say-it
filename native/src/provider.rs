@@ -596,7 +596,7 @@ fn thinking_picker(
             .justify_between()
             .gap(px(4.))
             .child(
-                text(current)
+                text(move || crate::i18n::t(&current()).into_owned())
                     .font_family(FONT)
                     .text_size(px(12.))
                     .text_color(rgb(t.fg)),
@@ -704,11 +704,12 @@ fn llm_group(
                             .child(
                                 text(move || {
                                     let n = hidden_count();
-                                    if n == 0 {
+                                    let raw = if n == 0 {
                                         "＋ 添加模型".into()
                                     } else {
                                         format!("＋ 添加模型 · {n}")
-                                    }
+                                    };
+                                    crate::i18n::t(&raw).into_owned()
                                 })
                                 .font_family(FONT)
                                 .text_color(rgb(t.muted))
@@ -1159,11 +1160,12 @@ pub fn panel(s: Studio, tab: usize, all: bool) -> View {
                                             })
                                             .child(
                                                 text(move || {
-                                                    if count() == 0 {
+                                                    let raw = if count() == 0 {
                                                         "＋ 添加模型".into()
                                                     } else {
                                                         format!("＋ 添加模型 · {}", count())
-                                                    }
+                                                    };
+                                                    crate::i18n::t(&raw).into_owned()
                                                 })
                                                 .font_family(FONT)
                                                 .text_color(rgb(t.muted))
@@ -1534,11 +1536,12 @@ fn acp_connection_group(s: Studio, cp_id: String, simple: bool) -> View {
                                     ))
                                     .child(
                                         text(move || {
-                                            if is_probing() {
+                                            crate::i18n::t(if is_probing() {
                                                 "正在检测…"
                                             } else {
                                                 "检测连接"
-                                            }
+                                            })
+                                            .into_owned()
                                         })
                                         .font_family(FONT)
                                         .text_size(px(12.5))
@@ -1673,11 +1676,8 @@ fn acp_connection_group(s: Studio, cp_id: String, simple: bool) -> View {
                 })
                 .when(is_claude, |v| {
                     v.child(
-                        text("提示：通过 Claude Code 接入时请遵守 Anthropic 相关订阅与使用政策；「说吧！」仅调用官方未修改适配器，不存储任何账号凭据。")
-                            .font_family(FONT)
-                            .text_size(px(12.))
+                        line("提示：通过 Claude Code 接入时请遵守 Anthropic 相关订阅与使用政策；「说吧！」仅调用官方未修改适配器，不存储任何账号凭据。", 12., 0xd97706)
                             .line_height(nsh_core::LineHeight::Multiple(1.5))
-                            .text_color(rgb(0xd97706))
                             .pt(px(8.)),
                     )
                 })
@@ -2122,11 +2122,8 @@ pub fn remove_provider_dialog(s: Studio) -> View {
         view()
             .gap(px(18.))
             .child(
-                text(format!("确定删除“{name}”吗？已保存的配置会一并移除。"))
-                    .font_family(FONT)
-                    .text_size(px(14.))
-                    .line_height(nsh_core::LineHeight::Multiple(1.6))
-                    .text_color(rgb(t.muted)),
+                line(format!("确定删除“{name}”吗？已保存的配置会一并移除。"), 14., t.muted)
+                    .line_height(nsh_core::LineHeight::Multiple(1.6)),
             )
             .child(
                 view()

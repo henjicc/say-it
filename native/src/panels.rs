@@ -246,10 +246,11 @@ fn ai(s: Studio, pro: bool) -> View {
                     slide(
                         row("最少文本长度", control).tooltip(
                             text(move || {
-                                format!(
+                                crate::i18n::t(&format!(
                                     "少于 {} 个字符时只做本地处理。自动识别选区指令或在非输入区域提问时不受此限制。",
                                     minimum()
-                                )
+                                ))
+                                .into_owned()
                             })
                             .font_family(FONT)
                             .text_size(px(12.))
@@ -1574,10 +1575,11 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
                                         s.prefs.with(|p| {
                                             p.online_label(task)
                                                 .map(|service| {
-                                                    format!(
+                                                    crate::i18n::t(&format!(
                                                         "提交后会将文本和指令发送给 {}，可能收费。",
                                                         service
-                                                    )
+                                                    ))
+                                                    .into_owned()
                                                 })
                                                 .unwrap_or_default()
                                         })
@@ -1900,7 +1902,7 @@ pub fn primary(s: Studio, page: Page, tab: usize) -> AnyElement {
                 },
             )
             .child(
-                text(label.to_owned())
+                text(crate::i18n::t(label).into_owned())
                     .font_family(FONT)
                     .text_size(px(13.5))
                     .font_weight(FontWeight::MEDIUM),
@@ -2081,7 +2083,7 @@ fn style(s: Studio) -> View {
                         .inset(px(0.))
                         .focusable(true)
                         .role(AccessibilityRole::Button)
-                        .label("请在 OBS 中调整字幕位置")
+                        .label(crate::i18n::t("请在 OBS 中调整字幕位置").into_owned())
                         .tooltip(line(
                             "当前输出到 OBS，请在 OBS 画布中调整字幕的位置。",
                             12.,
@@ -2313,7 +2315,7 @@ pub(crate) fn slider(
                     .on_mouse_leave(move |_: &MouseEvent| hover.set(false))
                     .justify_center()
                     .focusable(true)
-                    .label(name)
+                    .label(crate::i18n::t(name).into_owned())
                     .cursor_pointer()
                     .pointer_events(nsh_core::PointerEvents::BoxOnly)
                     .focus_visible(move |v| v.outline(px(1.)).outline_color(rgb(t.accent)))

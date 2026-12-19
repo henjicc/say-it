@@ -328,7 +328,7 @@ impl Transport {
                 .h(px(34.))
                 .items_center()
                 .focusable(true)
-                .label("播放进度")
+                .label(crate::i18n::t("播放进度").into_owned())
                 .cursor_pointer()
                 .pointer_events(nsh_core::PointerEvents::BoxOnly)
                 .focus_visible(move |v| v.outline(px(1.)).outline_color(rgb(t.accent)))
@@ -661,7 +661,7 @@ fn summary_panel(s: Studio) -> View {
                             .text_center(),
                         )
                     } else {
-                        view().child(line(summary, 14., t.fg))
+                        view().child(raw_line(summary, 14., t.fg))
                     }
                 }))
         }))
@@ -892,7 +892,7 @@ fn dialogue_rows(s: Studio, query: Signal<String>, player: Option<Transport>) ->
                             view()
                                 .when(player.is_some(), |v| v.cursor_pointer().on_press(play))
                                 .child(
-                                    line(cue.text, 13.5, t.fg)
+                                    raw_line(cue.text, 13.5, t.fg)
                                         .line_height(nsh_core::LineHeight::Multiple(1.7)),
                                 ),
                         )

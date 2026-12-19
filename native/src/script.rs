@@ -274,7 +274,7 @@ pub fn form(s: Studio, modal: bool) -> View {
                         .border_color(rgb(t.line))
                 })
                 .child(
-                    text(move || error.get())
+                    text(move || crate::i18n::t(&error.get()).into_owned())
                         .text_color(rgb(RED))
                         .text_size(px(12.))
                         .flex_1()

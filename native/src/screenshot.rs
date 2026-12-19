@@ -92,7 +92,7 @@ pub fn popup(s: Studio, kind: picker::Picker) -> bool {
         Usage(engine::Task::Summary) if s.page.get_untracked() == Page::Transcript => "",
         Asr(_) | Polish | SubtitleModel | Usage(_) => "model",
     };
-    std::env::args_os().nth(11).is_some_and(|v| {
+    preview_locale_and_tag().1.is_some_and(|v| {
         v == key
             || (v == "unsupported" && key == "language")
             || (v == "mtpicker" && matches!(kind, SubtitleModel | Usage(engine::Task::Translate)))
@@ -125,8 +125,35 @@ fn PreviewFrame() -> impl IntoElement {
     view()
 }
 
+fn preview_locale_and_tag() -> (Option<&'static str>, Option<String>) {
+    let env_loc = match std::env::var("SAYIT_PREVIEW_LOCALE").ok().as_deref() {
+        Some("en") => Some("en"),
+        Some("zh-Hant" | "hant") => Some("zh-Hant"),
+        Some("zh-Hans" | "zh") => Some("zh-Hans"),
+        _ => None,
+    };
+    let Some(raw) = std::env::args().nth(11) else {
+        return (env_loc, None);
+    };
+    if raw == "en" {
+        (Some("en"), None)
+    } else if raw == "hant" {
+        (Some("zh-Hant"), None)
+    } else if let Some(rest) = raw.strip_prefix("en:") {
+        (Some("en"), (!rest.is_empty()).then(|| rest.to_owned()))
+    } else if let Some(rest) = raw.strip_prefix("hant:") {
+        (Some("zh-Hant"), (!rest.is_empty()).then(|| rest.to_owned()))
+    } else {
+        (env_loc, Some(raw))
+    }
+}
+
 #[component]
 fn Preview() -> impl IntoElement {
+    let (preview_locale, scenario_tag) = preview_locale_and_tag();
+    if let Some(code) = preview_locale {
+        crate::i18n::set_active(crate::i18n::resolve(code));
+    }
     if std::env::args_os().nth(3).is_some_and(|arg| arg == "phone") {
         return mobile::home(false, expanded());
     }
@@ -185,7 +212,7 @@ fn Preview() -> impl IntoElement {
     s.tab.set(tab);
     if page == Page::Models
         && matches!(
-            std::env::args().nth(11).as_deref(),
+            scenario_tag.as_deref(),
             Some("download" | "catalog")
         )
     {
@@ -193,16 +220,18 @@ fn Preview() -> impl IntoElement {
     }
     let expanded = expanded();
     s.prefs.update(|p| {
+        if let Some(code) = preview_locale {
+            p.ui_locale = code.into();
+        }
         p.polish = expanded;
         if expanded
-            && (page == Page::Dictation || std::env::args().nth(11).as_deref() == Some("guide4"))
+            && (page == Page::Dictation || scenario_tag.as_deref() == Some("guide4"))
         {
             p.read_context = crate::context::Permission::Local;
         }
-        let popup_arg = std::env::args().nth(11);
-        p.subtitle_filter.enabled = expanded || matches!(popup_arg.as_deref(), Some("filter" | "filtercustom" | "filterbulk"));
-        if page == Page::Captions && (tab == 4 || matches!(popup_arg.as_deref(), Some("filter" | "filtercustom" | "filterbulk"))) {
-            if popup_arg.as_deref() == Some("filtercustom") {
+        p.subtitle_filter.enabled = expanded || matches!(scenario_tag.as_deref(), Some("filter" | "filtercustom" | "filterbulk"));
+        if page == Page::Captions && (tab == 4 || matches!(scenario_tag.as_deref(), Some("filter" | "filtercustom" | "filterbulk"))) {
+            if scenario_tag.as_deref() == Some("filtercustom") {
                 p.subtitle_filter.mask_mode = "custom".into();
             }
             if p.subtitle_filter.enabled {
@@ -215,7 +244,7 @@ fn Preview() -> impl IntoElement {
             }
         }
         p.rules = expanded;
-        if popup_arg.as_deref()==Some("rulefind"){
+        if scenario_tag.as_deref()==Some("rulefind"){
             p.rule_table.extend(crate::rules::parse("示列, 事例 = 示例 ! 事例分析",true).expect("示例规则"));
         }
         p.pro = pro;
@@ -249,7 +278,7 @@ fn Preview() -> impl IntoElement {
     if page == Page::Dictation && tab == 2 && expanded {
         s.orb.set(true)
     }
-    match std::env::args().nth(11).as_deref() {
+    match scenario_tag.as_deref() {
         Some(mode @ ("clicks" | "gesture" | "direct" | "shake")) if page == Page::Dictation => {
             s.gestures.update(|v| {
                 v.rapid = true;
@@ -771,7 +800,7 @@ fn Preview() -> impl IntoElement {
         }
         Some("script" | "aligned") => {
             s.script.set("第一段测试字幕\n第二段测试字幕".into());
-            if std::env::args().nth(11).as_deref() == Some("script") {
+            if scenario_tag.as_deref() == Some("script") {
                 s.modal.set(Some((Page::Captions, 7)));
             } else {
                 let cues = application::parse_subtitles("1\n00:00:01,250 --> 00:00:03,600\n第一段测试字幕\n\n2\n00:00:04,000 --> 00:00:06,500\n第二段测试字幕").expect("时间轴");
