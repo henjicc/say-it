@@ -57,7 +57,7 @@ pub enum WindowEvent {
     DpiChanged { dpi: u32, suggested: PxRect },
     /// 系统拖拽结束，bounds 为最终布局矩形。
     SystemDragEnded { bounds: PxRect },
-    /// 放置参考区（Cx.area）变化：显示器插拔、Dock 变化。Windows 宿主不发送。
+    /// 放置参考区（Cx.area）变化：显示器插拔、任务栏或 Dock 变化。
     AreaChanged,
     /// 键盘焦点得失；只有 `OverlaySpec::FOCUSABLE` 的窗口会收到。
     Focus(bool),
@@ -145,7 +145,7 @@ pub enum CursorShape {
 pub struct Cx<'a, T> {
     pub now: Instant,
     pub dpi: u32,
-    /// 放置参考区（DesktopPx）。Windows：胶囊 = 主屏工作区，字幕 = 主屏全屏（现状）；
+    /// 放置参考区（DesktopPx）。Windows：胶囊 = 输入屏工作区，字幕 = 主屏全屏；
     /// macOS：两者都 = NSScreen.mainScreen.visibleFrame。悬浮球不用。
     pub area: PxRect,
     pub text: &'a T,

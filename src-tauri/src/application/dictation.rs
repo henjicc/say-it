@@ -583,6 +583,7 @@ struct Session {
     trigger: DictationTrigger,
     /// 听写启动时的目标窗口。悬浮窗恢复操作会先重新激活它，再注入未处理原文。
     activation_target: Option<crate::active_app_context::ActivationTarget>,
+    indicator_display: crate::desktop::native_common::FocusDisplay,
     app_identity: Option<crate::active_app_context::AppIdentity>,
     started_at: Option<Instant>,
     assistant_request: Option<crate::application::assistant::AssistantRequest>,
@@ -682,6 +683,13 @@ impl Default for DictationRuntime {
 }
 
 impl DictationRuntime {
+    pub(crate) fn indicator_display(&self) -> crate::desktop::native_common::FocusDisplay {
+        self.session
+            .lock()
+            .map(|session| session.indicator_display)
+            .unwrap_or_default()
+    }
+
     pub(crate) fn current_dsp_params(&self) -> DspParams {
         self.session
             .lock()
@@ -1244,23 +1252,27 @@ async fn start_session(
         .then(crate::active_app_context::activation_target)
         .flatten();
     let activation_target = select_activation_target(trigger, activation_target, current_target);
+    let indicator_display = crate::desktop::native_common::FocusDisplay::capture(activation_target);
     let history_allowed = activation_target
         .and_then(|target| crate::active_app_context::target_is_sensitive(target).ok())
         .is_some_and(|sensitive| !sensitive);
     let state = app.state::<RuntimeState>();
     let operation = state.dictation_runtime.operation.clone();
     let _guard = operation.lock().await;
-    let phase = state
-        .dictation_runtime
-        .session
-        .lock()
-        .map_err(|_| "听写状态锁失败")?
-        .phase;
-    if !matches!(phase, DictationPhase::Idle | DictationPhase::Failed) {
-        if inline_follow_up {
-            return Err("当前有其他语音识别任务正在进行".into());
+    {
+        let mut session = state
+            .dictation_runtime
+            .session
+            .lock()
+            .map_err(|_| "听写状态锁失败")?;
+        if !matches!(session.phase, DictationPhase::Idle | DictationPhase::Failed) {
+            if inline_follow_up {
+                return Err("当前有其他语音识别任务正在进行".into());
+            }
+            return Ok(());
         }
-        return Ok(());
+        // Startup failures can show a notice before the microphone lease creates the session.
+        session.indicator_display = indicator_display;
     }
     crate::application::final_draft::cancel_current(&app, "newDictationStarted");
     let prefs_value = state
@@ -1551,6 +1563,7 @@ async fn start_session(
             inject_method,
             trigger,
             activation_target,
+            indicator_display,
             app_identity,
             started_at: Some(Instant::now()),
             last_activity_at: Some(Instant::now()),
@@ -1628,17 +1641,6 @@ async fn start_session(
                 emit_main_waveform(&app, 0.0, vec![]);
             }
         } else {
-            // 原生指示器几何固定，layout 只对 WebView（字幕）有意义；
-            // 跳过可避免这次调用连带创建 WebView 指示窗。
-            if !crate::desktop::native_dictation_indicator_enabled() {
-                let _ = crate::desktop::set_indicator_layout(
-                    app.clone(),
-                    Some(460.0),
-                    Some(188.0),
-                    Some("bottom".into()),
-                    Some(crate::desktop::DICTATION_INDICATOR_OFFSET_Y),
-                );
-            }
             if mode == DictationMode::File {
                 // 非实时模型从录音态第一帧就显示静态波形；首批 PCM 到达后再更新实际幅度，
                 // 避免快捷键刚触发时短暂误显示成纯文字处理态。

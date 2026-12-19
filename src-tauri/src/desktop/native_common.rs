@@ -4,6 +4,24 @@
 
 use sayit_overlay_core::spec::OverlaySpec;
 
+/// Windows pins the input monitor, while macOS resolves the focus screen in AppKit.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct FocusDisplay {
+    #[cfg(windows)]
+    pub(crate) monitor: super::native_win::monitor::Monitor,
+}
+
+impl FocusDisplay {
+    pub(crate) fn capture(target: Option<crate::active_app_context::ActivationTarget>) -> Self {
+        #[cfg(not(windows))]
+        let _ = target;
+        Self {
+            #[cfg(windows)]
+            monitor: super::native_win::monitor::Monitor::for_input(target),
+        }
+    }
+}
+
 const PLATFORM_DEFAULT: bool = cfg!(any(windows, target_os = "macos"));
 
 /// SAYIT_NATIVE_<NAME>："0" 关闭，其它已设置值开启，未设置取平台默认。
@@ -21,8 +39,15 @@ fn parse_switch(value: Option<&str>, platform_default: bool) -> bool {
 
 /// 可在任意线程调用；第一条命令创建窗口。
 pub(crate) fn post<S: OverlaySpec>(command: S::Command) {
+    post_on_display::<S>(command, None);
+}
+
+/// A display change travels with its command, so queued frames keep their own placement.
+pub(crate) fn post_on_display<S: OverlaySpec>(command: S::Command, display: Option<FocusDisplay>) {
     #[cfg(windows)]
-    super::native_win::host::post::<S>(command);
+    super::native_win::host::post::<S>(command, display.map(|d| d.monitor));
+    #[cfg(not(windows))]
+    let _ = display;
     #[cfg(target_os = "macos")]
     sayit_overlay_macos::post::<S>(command);
     #[cfg(not(any(windows, target_os = "macos")))]
