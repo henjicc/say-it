@@ -34,11 +34,29 @@ impl CredentialStore for ScopedKeys {
 }
 
 fn send(value: Reply) -> Result<(), String> {
+    let payload = Zeroizing::new(serde_json::to_vec(&value).map_err(|_| "发送结果失败")?);
     let mut out = io::stdout().lock();
-    serde_json::to_writer(&mut out, &value).map_err(|_| "发送结果失败")?;
-    out.write_all(b"\n")
+    out.write_all(&payload)
+        .and_then(|_| out.write_all(b"\n"))
         .and_then(|_| out.flush())
         .map_err(|_| "发送结果失败".into())
+}
+
+fn zeroize_json_strings(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::String(s) => zeroize::Zeroize::zeroize(s),
+        serde_json::Value::Array(items) => {
+            for item in items {
+                zeroize_json_strings(item);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for v in map.values_mut() {
+                zeroize_json_strings(v);
+            }
+        }
+        _ => {}
+    }
 }
 
 pub(crate) fn run() {
@@ -888,6 +906,510 @@ fn merge_non_sensitive_config(
     }
 }
 
+#[cfg(any(windows, test))]
+fn wire_to_ime_settings(w: crate::nsh_wire::ImeWireSettings) -> crate::state::ImeSettings {
+    use crate::state::ImeRankingMode;
+    let ranking_mode = match w.ranking_mode.trim() {
+        "basic" => ImeRankingMode::Basic,
+        "sayit" => ImeRankingMode::Sayit,
+        "hybrid" => ImeRankingMode::Hybrid,
+        _ => ImeRankingMode::Msime,
+    };
+    crate::state::ImeSettings {
+        enabled: w.enabled,
+        schema_id: crate::state::DEFAULT_IME_SCHEMA_ID.to_string(),
+        shuangpin_scheme: w.shuangpin_schema,
+        learning_enabled: w.learning_enabled,
+        autocorrect_enabled: w.autocorrect_enabled,
+        fuzzy_pinyin: w.fuzzy_pinyin,
+        shift_toggle_en: w.shift_toggle_en,
+        page_size: w.page_size,
+        screen_hotwords_enabled: w.screen_hotwords_enabled,
+        ranking_mode,
+        ai_completion_enabled: false,
+        ai_correction_enabled: w.ai_correction_enabled,
+        grammar_model_enabled: false,
+    }
+    .normalized()
+}
+
+#[cfg(any(windows, test))]
+fn wire_to_ime_snippets(
+    items: Vec<crate::nsh_wire::ImeWireSnippet>,
+) -> Vec<crate::ime::session::ImeSnippetEntry> {
+    let pinyin = crate::application::snippets::shared_pinyin_table();
+    let guard = pinyin.read().ok();
+    items
+        .into_iter()
+        .filter(|s| !s.content.is_empty())
+        .map(|s| {
+            let shortcut_code =
+                crate::application::snippets::normalize_shortcut_code(&s.shortcut_code);
+            let mut trigger_pinyins = Vec::new();
+            let mut trigger_initials = Vec::new();
+            if let Some(table) = guard.as_deref() {
+                for raw in
+                    std::iter::once(s.trigger.as_str()).chain(s.aliases.iter().map(String::as_str))
+                {
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    if let Some(py) = table.encode_term(trimmed) {
+                        if !trigger_pinyins.contains(&py) {
+                            trigger_pinyins.push(py);
+                        }
+                    }
+                    if let Some(init) = table.encode_initials(trimmed) {
+                        if init.len() >= 2 && !trigger_initials.contains(&init) {
+                            trigger_initials.push(init);
+                        }
+                    }
+                }
+            }
+            crate::ime::session::ImeSnippetEntry {
+                trigger: s.trigger.trim().to_string(),
+                shortcut_code,
+                trigger_pinyins,
+                trigger_initials,
+                content: s.content,
+            }
+        })
+        .collect()
+}
+
+#[cfg(any(windows, test))]
+fn make_overlay_look(dark: bool, accent: u32, bg: u32) -> sayit_overlay_core::look::Look {
+    use sayit_overlay_core::look::{Look, Tone};
+    let mut look = Look::WINDOWS_LEGACY;
+    let rgb = |v: u32| [(v >> 16) as u8, (v >> 8) as u8, v as u8];
+    look.theme.tone = if dark { Tone::Dark } else { Tone::Light };
+    look.theme.accent = rgb(accent);
+    look.theme.custom_background = Some(rgb(bg));
+    look
+}
+
+#[cfg(windows)]
+fn ime_op(op: crate::nsh_wire::ImeRequest) -> Result<(), String> {
+    use crate::ime::{
+        dictionary, installer_windows, ipc_windows, msime::MsimeEngine,
+        session::{CandidateUiUpdate, SessionManager},
+    };
+    use crate::nsh_wire::{ImeControl, ImeEvent, ImeRequest};
+
+    match op {
+        ImeRequest::Register { data_root } => {
+            if !data_root.is_absolute() {
+                return Err("输入法数据目录必须为绝对路径".into());
+            }
+            let _ = send(Reply::Ime(ImeEvent::Progress {
+                phase: "downloading".into(),
+                filename: "sayit-tsf".into(),
+                downloaded: 0,
+                total: 0,
+            }));
+            let cache_dir = tauri::async_runtime::block_on(
+                installer_windows::ensure_tsf_dlls_cached_in(&data_root, |p| {
+                    let _ = send(Reply::Ime(ImeEvent::Progress {
+                        phase: "downloading".into(),
+                        filename: p.filename,
+                        downloaded: p.downloaded_bytes,
+                        total: p.total_bytes,
+                    }));
+                }),
+            )?;
+            tauri::async_runtime::block_on(dictionary::ensure_dictionary_ready_in(
+                &data_root,
+                |p| {
+                    let _ = send(Reply::Ime(ImeEvent::Progress {
+                        phase: "downloading".into(),
+                        filename: p.filename,
+                        downloaded: p.downloaded_bytes,
+                        total: p.total_bytes,
+                    }));
+                },
+            ))?;
+            let _ = send(Reply::Ime(ImeEvent::Progress {
+                phase: "registering".into(),
+                filename: String::new(),
+                downloaded: 0,
+                total: 0,
+            }));
+            installer_windows::invoke_elevated_register(&cache_dir)?;
+            send(Reply::Ime(ImeEvent::Done {
+                registered: installer_windows::is_tsf_registered(),
+            }))
+        }
+        ImeRequest::Unregister => {
+            if installer_windows::is_tsf_registered() {
+                let _ = send(Reply::Ime(ImeEvent::Progress {
+                    phase: "unregistering".into(),
+                    filename: String::new(),
+                    downloaded: 0,
+                    total: 0,
+                }));
+                installer_windows::invoke_elevated_unregister()?;
+            }
+            send(Reply::Ime(ImeEvent::Done {
+                registered: installer_windows::is_tsf_registered(),
+            }))
+        }
+        ImeRequest::Serve {
+            data_root,
+            settings,
+            snippets,
+            dark,
+            accent,
+            bg,
+        } => {
+            if !data_root.is_absolute() {
+                return Err("输入法数据目录必须为绝对路径".into());
+            }
+            if !installer_windows::is_tsf_registered() {
+                return Err("系统输入法尚未注册，请先开启以完成注册".into());
+            }
+            let manifest = dictionary::load_ime_pack_manifest()?;
+            let dirs = dictionary::default_ime_dirs(&data_root)?;
+            if !dictionary::dictionary_ready(&dirs, &manifest.components.dictionary) {
+                tauri::async_runtime::block_on(dictionary::ensure_dictionary_ready_in(
+                    &data_root,
+                    |p| {
+                        let _ = send(Reply::Ime(ImeEvent::Progress {
+                            phase: "downloading".into(),
+                            filename: p.filename,
+                            downloaded: p.downloaded_bytes,
+                            total: p.total_bytes,
+                        }));
+                    },
+                ))?;
+            }
+            if let Ok(readings) =
+                crate::ime::hotword_extractor::PinyinTable::load_from_resources(&dirs.resources)
+            {
+                crate::application::snippets::refresh_shared_pinyin(readings);
+            }
+            let ime_settings = wire_to_ime_settings(settings);
+            let engine = Arc::new(MsimeEngine::open(dirs, ime_settings.clone(), |app_name| {
+                crate::active_app_context::is_blocked_app_name(app_name, &[])
+            })?);
+            let sessions = Arc::new(SessionManager::default());
+            sessions.set_settings(ime_settings.clone());
+            sessions.set_snippets(wire_to_ime_snippets(snippets));
+            sessions.set_engine(engine.clone());
+
+            let neural_io = Arc::new(tokio::sync::Mutex::new(()));
+            let mut neural_cancel: Option<tokio_util::sync::CancellationToken> = None;
+            let trigger_neural = |settings: &crate::state::ImeSettings,
+                                  cancel_slot: &mut Option<tokio_util::sync::CancellationToken>| {
+                if let Some(prev) = cancel_slot.take() {
+                    prev.cancel();
+                }
+                if !settings.enabled || !settings.ranking_mode.uses_msime() {
+                    let _ = send(Reply::Ime(ImeEvent::NeuralStatus {
+                        tier: None,
+                        error: None,
+                    }));
+                    return;
+                }
+                if let Some(Ok(tier)) = engine.model_status() {
+                    let _ = send(Reply::Ime(ImeEvent::NeuralStatus {
+                        tier: Some(tier.to_string()),
+                        error: None,
+                    }));
+                    return;
+                }
+                let token = tokio_util::sync::CancellationToken::new();
+                *cancel_slot = Some(token.clone());
+                let root_clone = data_root.clone();
+                let engine_clone = engine.clone();
+                let io_lock = neural_io.clone();
+                tauri::async_runtime::spawn(async move {
+                    let _guard = io_lock.lock().await;
+                    if token.is_cancelled() {
+                        return;
+                    }
+                    let result = crate::ime::neural::Model::prepare_in(&root_clone, &token).await;
+                    if token.is_cancelled() {
+                        return;
+                    }
+                    let (tier, error) = match &result {
+                        Ok(model) => (Some(model.tier.to_string()), None),
+                        Err(err) => (None, Some(err.clone())),
+                    };
+                    engine_clone.set_model(result);
+                    let _ = send(Reply::Ime(ImeEvent::NeuralStatus { tier, error }));
+                });
+            };
+
+            crate::desktop::native_common::native_overlay_set_look(make_overlay_look(
+                dark, accent, bg,
+            ));
+            let sessions_for_action = sessions.clone();
+            crate::desktop::native_candidate::set_action_handler(Some(Arc::new(move |action| {
+                sessions_for_action.handle_candidate_bar_action(action);
+            })));
+            sessions.set_candidate_observer(Some(Arc::new(move |update| match update {
+                CandidateUiUpdate::Sync {
+                    response,
+                    caret,
+                    ai_hint,
+                } => crate::desktop::native_candidate::sync_candidate_bar(
+                    &response, caret, ai_hint,
+                ),
+                CandidateUiUpdate::MoveCaret(rect) => {
+                    crate::desktop::native_candidate::move_candidate_bar_caret(rect);
+                }
+                CandidateUiUpdate::Hide => {
+                    crate::desktop::native_candidate::hide_candidate_bar();
+                }
+            })));
+            sessions.set_enabled(true);
+            let server = ipc_windows::IpcServerHandle::start(sessions.clone())?;
+            let pipe_name = server.pipe_name().to_string();
+            send(Reply::Ime(ImeEvent::Ready { pipe_name }))?;
+            trigger_neural(&ime_settings, &mut neural_cancel);
+
+            // 主循环持续接收父进程发来的配置/短语/主题热更新帧，直到父进程关闭 stdin（停用或退出）。
+            let mut reader = io::stdin().lock();
+            loop {
+                let mut len = [0u8; 4];
+                if reader.read_exact(&mut len).is_err() {
+                    break;
+                }
+                let n = u32::from_le_bytes(len) as usize;
+                if n == 0 || n > 1024 * 1024 {
+                    break;
+                }
+                let mut buf = vec![0u8; n];
+                if reader.read_exact(&mut buf).is_err() {
+                    break;
+                }
+                if let Ok(ctrl) = serde_json::from_slice::<ImeControl>(&buf) {
+                    match ctrl {
+                        ImeControl::UpdateSettings(next) => {
+                            let normalized = wire_to_ime_settings(next);
+                            sessions.set_settings(normalized.clone());
+                            let _ = engine.reconfigure(normalized.clone());
+                            trigger_neural(&normalized, &mut neural_cancel);
+                        }
+                        ImeControl::UpdateSnippets(items) => {
+                            sessions.set_snippets(wire_to_ime_snippets(items));
+                        }
+                        ImeControl::SetLook { dark, accent, bg } => {
+                            crate::desktop::native_common::native_overlay_set_look(
+                                make_overlay_look(dark, accent, bg),
+                            );
+                        }
+                    }
+                }
+            }
+
+            if let Some(prev) = neural_cancel.take() {
+                prev.cancel();
+            }
+            sessions.set_enabled(false);
+            server.stop_sync();
+            sessions.set_candidate_observer(None);
+            crate::desktop::native_candidate::set_action_handler(None);
+            crate::desktop::native_candidate::hide_candidate_bar();
+            engine.release();
+            Ok(())
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn ime_op(_: crate::nsh_wire::ImeRequest) -> Result<(), String> {
+    Err("当前平台暂不支持 Windows TSF 输入法运行时".into())
+}
+
+fn updater_op(op: crate::nsh_wire::UpdaterRequest) -> Result<(), String> {
+    use crate::application::updater::{
+        self, AvailableUpdate, StandaloneCheckOutcome,
+    };
+    use crate::nsh_wire::{UpdaterReply, UpdaterRequest, WireAvailableUpdate};
+
+    let to_wire = |a: AvailableUpdate| WireAvailableUpdate {
+        version: a.version,
+        tag: a.tag,
+        pub_date: a.pub_date,
+        prerelease: a.prerelease,
+        notes: a.notes,
+        release_url: a.release_url,
+        filename: a.filename,
+        size_bytes: a.size_bytes,
+        sha256: a.sha256,
+        urls: a.urls,
+    };
+    let from_wire = |w: WireAvailableUpdate| AvailableUpdate {
+        version: w.version,
+        tag: w.tag,
+        pub_date: w.pub_date,
+        prerelease: w.prerelease,
+        notes: w.notes,
+        release_url: w.release_url,
+        filename: w.filename,
+        size_bytes: w.size_bytes,
+        sha256: w.sha256,
+        urls: w.urls,
+    };
+
+    match op {
+        UpdaterRequest::Check {
+            current_version,
+            channel,
+            updates_dir,
+        } => {
+            if !updates_dir.is_absolute() {
+                return Err("更新缓存目录必须为绝对路径".into());
+            }
+            let outcome = tauri::async_runtime::block_on(updater::check_for_updates_standalone(
+                &current_version,
+                channel.as_deref(),
+                &updates_dir,
+            ))?;
+            match outcome {
+                StandaloneCheckOutcome::UpToDate { source } => {
+                    send(Reply::Updater(UpdaterReply::UpToDate { source }))
+                }
+                StandaloneCheckOutcome::Available {
+                    source,
+                    available,
+                    ready_path,
+                } => send(Reply::Updater(UpdaterReply::Available {
+                    source,
+                    available: to_wire(available),
+                    ready_path,
+                })),
+            }
+        }
+        UpdaterRequest::Download {
+            available,
+            updates_dir,
+        } => {
+            if !updates_dir.is_absolute() {
+                return Err("更新缓存目录必须为绝对路径".into());
+            }
+            let cancel = Arc::new(crate::cancellation::CancellationFlag::new(false));
+            let cancel_reader = cancel.clone();
+            std::thread::Builder::new()
+                .name("nsh-updater-cancel".into())
+                .spawn(move || {
+                    let _ = io::stdin().read(&mut [0u8; 1]);
+                    cancel_reader.store(true, std::sync::atomic::Ordering::Release);
+                })
+                .map_err(|_| "无法监听下载取消通道")?;
+            let avail = from_wire(available);
+            let path = tauri::async_runtime::block_on(updater::download_update_standalone(
+                &avail,
+                &updates_dir,
+                &cancel,
+                |downloaded, total| {
+                    let _ = send(Reply::Updater(UpdaterReply::Progress { downloaded, total }));
+                },
+            ))?;
+            send(Reply::Updater(UpdaterReply::Ready { path }))
+        }
+        UpdaterRequest::Install {
+            updates_dir,
+            filename,
+            size_bytes,
+            sha256,
+        } => {
+            if !updates_dir.is_absolute() {
+                return Err("更新缓存目录必须为绝对路径".into());
+            }
+            updater::verify_and_launch_installer(&updates_dir, &filename, size_bytes, &sha256)?;
+            send(Reply::Updater(UpdaterReply::Launched))
+        }
+    }
+}
+
+fn browser_login_op(req: crate::nsh_wire::BrowserLoginRequest) -> Result<(), String> {
+    use tauri::Manager;
+    let (_spec, browser, webview_dir) =
+        providers::plugin_package::native::open_browser_login(&req.id, &req.digest, &req.provider)?;
+    let browser_for_setup = browser.clone();
+    let app = tauri::Builder::default()
+        .setup(move |app| {
+            let window = crate::application::plugin_management::build_login_window_in(
+                app.handle(),
+                "plugin-login",
+                webview_dir,
+                &browser_for_setup,
+                true,
+            )
+            .map_err(std::io::Error::other)?;
+            let _ = send(Reply::Ready);
+            let app_handle = app.handle().clone();
+            let browser_sync = browser_for_setup.clone();
+            std::thread::Builder::new()
+                .name("nsh-plugin-login-stdin".into())
+                .spawn(move || {
+                    let mut reader = io::stdin().lock();
+                    loop {
+                        let mut len = [0u8; 4];
+                        if reader.read_exact(&mut len).is_err() {
+                            break;
+                        }
+                        let n = u32::from_le_bytes(len) as usize;
+                        if n == 0 || n > 65536 {
+                            break;
+                        }
+                        let mut buf = vec![0u8; n];
+                        if reader.read_exact(&mut buf).is_err() {
+                            break;
+                        }
+                        if buf.as_slice() == b"sync" {
+                            let Some(win) = app_handle.get_webview_window("plugin-login") else {
+                                let _ = send(Reply::Error("登录窗口已关闭，请重新打开登录窗口".into()));
+                                break;
+                            };
+                            match tauri::async_runtime::block_on(
+                                crate::application::plugin_management::capture_browser_session_cookies(
+                                    &win,
+                                    &browser_sync,
+                                ),
+                            ) {
+                                Ok((cookie_count, mut session_val)) => {
+                                    let session_json =
+                                        crate::nsh_wire::SecretString::new(session_val.to_string());
+                                    zeroize_json_strings(&mut session_val);
+                                    let _ = send(Reply::BrowserSession {
+                                        cookie_count,
+                                        session_json,
+                                    });
+                                }
+                                Err(err) => {
+                                    let _ = send(Reply::Error(err));
+                                }
+                            }
+                        } else if buf.as_slice() == b"focus" {
+                            if let Some(win) = app_handle.get_webview_window("plugin-login") {
+                                let _ = win.show();
+                                let _ = win.set_focus();
+                            }
+                        }
+                    }
+                    app_handle.exit(0);
+                })
+                .map_err(std::io::Error::other)?;
+
+            let exit_handle = app.handle().clone();
+            window.on_window_event(move |event| {
+                if matches!(event, tauri::WindowEvent::Destroyed) {
+                    let _ = send(Reply::Done);
+                    exit_handle.exit(0);
+                }
+            });
+            Ok(())
+        })
+        .build(tauri::generate_context!())
+        .map_err(|e| format!("初始化插件登录窗口失败：{e}"))?;
+    app.run(|_, _| {});
+    Ok(())
+}
+
 fn dispatch() -> Result<(), String> {
     let mut header = Zeroizing::new(Vec::new());
     io::stdin()
@@ -898,7 +1420,10 @@ fn dispatch() -> Result<(), String> {
     #[derive(serde::Deserialize)]
     #[serde(untagged)]
     enum Command {
+        BrowserLogin(crate::nsh_wire::BrowserLoginRequest),
         SdkLlm(crate::nsh_wire::SdkLlmRequest),
+        Ime(crate::nsh_wire::ImeRequest),
+        Updater(crate::nsh_wire::UpdaterRequest),
         Speech(Request),
         ReadAloud(crate::nsh_wire::ReadAloud),
         Customization(crate::nsh_wire::CustomizationRequest),
@@ -906,9 +1431,21 @@ fn dispatch() -> Result<(), String> {
         Packages(crate::nsh_wire::Packages),
     }
     let mut request = match serde_json::from_slice(&header).map_err(|_| "无效的工作任务")? {
+        Command::BrowserLogin(req) => {
+            drop(header);
+            return browser_login_op(req);
+        }
         Command::SdkLlm(task) => {
             drop(header);
             return sdk_llm_op(task);
+        }
+        Command::Ime(op) => {
+            drop(header);
+            return ime_op(op);
+        }
+        Command::Updater(op) => {
+            drop(header);
+            return updater_op(op);
         }
         Command::Speech(task) => task,
         Command::ReadAloud(task) => {
@@ -929,12 +1466,14 @@ fn dispatch() -> Result<(), String> {
         }
     };
     drop(header);
-    let key = Zeroizing::new(std::mem::take(&mut request.key));
+    let key = std::mem::take(&mut request.key).into_zeroizing();
     let extra_secrets: std::collections::BTreeMap<String, Zeroizing<String>> =
         std::mem::take(&mut request.extra_secrets)
             .into_iter()
-            .map(|(k, v)| (k, Zeroizing::new(v)))
+            .map(|(k, v)| (k, v.into_zeroizing()))
             .collect();
+    let browser_session =
+        std::mem::take(&mut request.browser_session).map(crate::nsh_wire::SecretString::into_zeroizing);
     let provider_config = std::mem::take(&mut request.provider_config);
     let active = request
         .extension
@@ -1012,6 +1551,10 @@ fn dispatch() -> Result<(), String> {
             if !scoped.iter().any(|(existing, _)| existing == &ck) {
                 scoped.push((ck, secret));
             }
+        }
+        if let Some(session_json) = browser_session.filter(|s| !s.trim().is_empty()) {
+            let ck = CredentialKey::plugin_session(&spec.plugin_id)?;
+            scoped.push((ck, session_json));
         }
         let keys = CredentialStoreHandle::from_store(Arc::new(ScopedKeys(scoped)));
         (keys.clone(), Some(spec.bind_credentials(keys)))
@@ -1484,8 +2027,9 @@ mod tests {
             translation: None,
             model: registry::default_realtime_model().into(),
             provider: "bailian".into(),
-            key: String::new(),
+            key: Default::default(),
             extra_secrets: Default::default(),
+            browser_session: None,
             provider_config: Default::default(),
             audio: None,
             weighted_terms: vec![],
@@ -1610,5 +2154,53 @@ mod tests {
         assert!(sdk_llm_profile("anthropic").is_err());
         assert!(sdk_llm_profile("custom").is_err());
         assert!(sdk_llm_profile("unknown").is_err());
+    }
+
+    #[test]
+    fn ime_updater_and_browser_login_wire_mappings_work() {
+        let settings = wire_to_ime_settings(crate::nsh_wire::ImeWireSettings {
+            enabled: true,
+            shuangpin_schema: Some("double_pinyin_flypy".into()),
+            page_size: 99,
+            fuzzy_pinyin: true,
+            shift_toggle_en: false,
+            learning_enabled: true,
+            autocorrect_enabled: false,
+            screen_hotwords_enabled: true,
+            ranking_mode: "hybrid".into(),
+            ai_correction_enabled: true,
+        });
+        assert!(settings.enabled);
+        assert_eq!(settings.page_size, 9);
+        assert_eq!(
+            settings.ranking_mode,
+            crate::state::ImeRankingMode::Hybrid
+        );
+        assert_eq!(
+            settings.shuangpin_scheme.as_deref(),
+            Some("double_pinyin_flypy")
+        );
+
+        let snippets = wire_to_ime_snippets(vec![
+            crate::nsh_wire::ImeWireSnippet {
+                trigger: "公司地址".into(),
+                aliases: vec!["地址".into()],
+                shortcut_code: "GS_DZ!".into(),
+                content: "北京市示例路 1 号".into(),
+            },
+            crate::nsh_wire::ImeWireSnippet {
+                trigger: "空内容".into(),
+                aliases: vec![],
+                shortcut_code: String::new(),
+                content: String::new(),
+            },
+        ]);
+        assert_eq!(snippets.len(), 1);
+        assert_eq!(snippets[0].shortcut_code, "gsdz");
+        assert!(!snippets[0].trigger_pinyins.is_empty());
+
+        let look = make_overlay_look(true, 0x2563eb, 0x111114);
+        assert_eq!(look.theme.accent, [0x25, 0x63, 0xeb]);
+        assert_eq!(look.theme.custom_background, Some([0x11, 0x11, 0x14]));
     }
 }

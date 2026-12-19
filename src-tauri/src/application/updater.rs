@@ -165,7 +165,7 @@ pub(crate) fn effective_channel(current_version: &str, channel_preference: Optio
     }
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct AvailableUpdate {
     pub(crate) version: String,
@@ -915,14 +915,27 @@ async fn run_check_for_updates(app: &AppHandle, manual: bool) -> Result<UpdaterS
     build_snapshot(app, &state)
 }
 
-async fn download_from_url(
-    app: &AppHandle,
-    task_id: u64,
+fn content_range_matches_offset(resp: &reqwest::Response, expected_start: u64) -> bool {
+    resp.headers()
+        .get(reqwest::header::CONTENT_RANGE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .is_some_and(|raw| {
+            let prefix = format!("bytes {expected_start}-");
+            raw.starts_with(&prefix)
+        })
+}
+
+async fn download_from_url_core<F>(
     url: &str,
     part_path: &Path,
     expected_size: u64,
     cancel_flag: &CancellationFlag,
-) -> Result<(), String> {
+    mut on_progress: F,
+) -> Result<(), String>
+where
+    F: FnMut(u64),
+{
     let connect_t = Duration::from_secs(8);
     let read_t = Duration::from_secs(30);
     let client = build_http_client(connect_t, read_t)?;
@@ -951,13 +964,24 @@ async fn download_from_url(
                 (existing > 0).then_some(existing),
             ) => res.map_err(|e| format!("连接失败：{}", e.format_chain()))?,
         };
-        if resp.status() == reqwest::StatusCode::RANGE_NOT_SATISFIABLE && existing > 0 && attempt == 0 {
+        if resp.status() == reqwest::StatusCode::RANGE_NOT_SATISFIABLE
+            && existing > 0
+            && attempt == 0
+        {
             let _ = tokio::fs::remove_file(part_path).await;
             existing = 0;
             continue;
         }
         let status = resp.status();
         let append = status == reqwest::StatusCode::PARTIAL_CONTENT && existing > 0;
+        if append && !content_range_matches_offset(&resp, existing) {
+            let _ = tokio::fs::remove_file(part_path).await;
+            existing = 0;
+            if attempt == 0 {
+                continue;
+            }
+            return Err("断点续传响应范围与本地偏移不一致".into());
+        }
         if !append && status != reqwest::StatusCode::OK {
             return Err(format!("服务器返回 HTTP {}", status.as_u16()));
         }
@@ -977,8 +1001,9 @@ async fn download_from_url(
         };
 
         let mut downloaded = existing;
-        let mut last_emit = Instant::now() - PROGRESS_EMIT_INTERVAL;
-        let state = app.state::<RuntimeState>();
+        let mut last_emit = Instant::now()
+            .checked_sub(PROGRESS_EMIT_INTERVAL)
+            .unwrap_or_else(Instant::now);
         let mut stream = resp.bytes_stream();
 
         loop {
@@ -993,8 +1018,12 @@ async fn download_from_url(
             let Some(chunk_res) = chunk_opt else {
                 break;
             };
-            let chunk = chunk_res
-                .map_err(|e| format!("下载中断：{}", crate::providers::shared_http::format_error_chain(&e)))?;
+            let chunk = chunk_res.map_err(|e| {
+                format!(
+                    "下载中断：{}",
+                    crate::providers::shared_http::format_error_chain(&e)
+                )
+            })?;
             file.write_all(&chunk)
                 .await
                 .map_err(|e| format!("写入安装包失败：{e}"))?;
@@ -1005,22 +1034,7 @@ async fn download_from_url(
                 return Err("下载文件体积超出清单声明".into());
             }
             if last_emit.elapsed() >= PROGRESS_EMIT_INTERVAL {
-                let updated = state
-                    .updater_runtime
-                    .inner
-                    .lock()
-                    .map(|mut guard| {
-                        if guard.active_download_id == Some(task_id) {
-                            guard.downloaded_bytes = downloaded;
-                            true
-                        } else {
-                            false
-                        }
-                    })
-                    .unwrap_or(false);
-                if updated {
-                    let _ = emit_snapshot(app, &state);
-                }
+                on_progress(downloaded);
                 last_emit = Instant::now();
             }
         }
@@ -1028,15 +1042,40 @@ async fn download_from_url(
             .await
             .map_err(|e| format!("保存安装包失败：{e}"))?;
         drop(file);
-        if let Ok(mut guard) = state.updater_runtime.inner.lock() {
-            if guard.active_download_id == Some(task_id) {
-                guard.downloaded_bytes = downloaded;
-            }
-        }
-        let _ = emit_snapshot(app, &state);
+        on_progress(downloaded);
         return Ok(());
     }
     Err("断点续传失败".into())
+}
+
+async fn download_from_url(
+    app: &AppHandle,
+    task_id: u64,
+    url: &str,
+    part_path: &Path,
+    expected_size: u64,
+    cancel_flag: &CancellationFlag,
+) -> Result<(), String> {
+    let state = app.state::<RuntimeState>();
+    download_from_url_core(url, part_path, expected_size, cancel_flag, |downloaded| {
+        let updated = state
+            .updater_runtime
+            .inner
+            .lock()
+            .map(|mut guard| {
+                if guard.active_download_id == Some(task_id) {
+                    guard.downloaded_bytes = downloaded;
+                    true
+                } else {
+                    false
+                }
+            })
+            .unwrap_or(false);
+        if updated {
+            let _ = emit_snapshot(app, &state);
+        }
+    })
+    .await
 }
 
 fn source_label_from_url(url: &str) -> &'static str {
@@ -1379,35 +1418,18 @@ pub(crate) async fn install_app_update(app: AppHandle) -> Result<(), String> {
     if path != expected_path || !path.is_file() {
         return Err("安装包文件已丢失，请重新下载".into());
     }
-
-    let check_path = path.clone();
-    let (size, sha) = tokio::task::spawn_blocking(move || compute_sha256_blocking(check_path))
-        .await
-        .map_err(|e| format!("安装前校验失败：{e}"))??;
-    if size != available.size_bytes || sha != available.sha256 {
-        return Err("安装包完整性校验未通过，请重新下载".into());
-    }
-
+    let dir_check = dir.clone();
+    let filename = available.filename.clone();
+    let expected_size = available.size_bytes;
+    let expected_sha = available.sha256.clone();
+    tokio::task::spawn_blocking(move || {
+        verify_and_launch_installer(&dir_check, &filename, expected_size, &expected_sha)
+    })
+    .await
+    .map_err(|e| format!("安装前校验失败：{e}"))??;
     #[cfg(windows)]
-    {
-        std::process::Command::new(&path)
-            .spawn()
-            .map_err(|e| format!("启动安装程序失败：{e}"))?;
-        app.exit(0);
-        return Ok(());
-    }
-    #[cfg(target_os = "macos")]
-    {
-        std::process::Command::new("open")
-            .arg(&path)
-            .spawn()
-            .map_err(|e| format!("打开安装包失败：{e}"))?;
-        return Ok(());
-    }
-    #[cfg(not(any(windows, target_os = "macos")))]
-    {
-        Err("当前平台暂不支持自动唤起安装".into())
-    }
+    app.exit(0);
+    Ok(())
 }
 
 #[tauri::command]
@@ -1516,7 +1538,218 @@ pub(crate) fn tray_update_summary(state: &RuntimeState) -> Option<String> {
     }
 }
 
-/// 启动后延迟执行一次静默更新检查，并在长驻期间每 24 小时后台复查软件、已安装本地模型与官方插件。
+pub(crate) enum StandaloneCheckOutcome {
+    UpToDate {
+        source: Option<String>,
+    },
+    Available {
+        source: String,
+        available: AvailableUpdate,
+        ready_path: Option<PathBuf>,
+    },
+}
+
+pub(crate) async fn check_for_updates_standalone(
+    current_version: &str,
+    channel_pref: Option<&str>,
+    updates_dir: &Path,
+) -> Result<StandaloneCheckOutcome, String> {
+    let channel = effective_channel(current_version, channel_pref);
+    let (source, manifest) = match fetch_verified_manifest().await? {
+        ManifestFetchOutcome::Found { source, manifest } => (source, manifest),
+        ManifestFetchOutcome::NotPublishedYet => {
+            return Ok(StandaloneCheckOutcome::UpToDate { source: None });
+        }
+    };
+    let Some(release) = select_channel_release(&manifest, channel)? else {
+        return Ok(StandaloneCheckOutcome::UpToDate {
+            source: Some(source.into()),
+        });
+    };
+    if compare_semver(&release.version, current_version)? != std::cmp::Ordering::Greater {
+        return Ok(StandaloneCheckOutcome::UpToDate {
+            source: Some(source.into()),
+        });
+    }
+    let Some((platform_key, expected_ext)) = current_platform_spec() else {
+        return Err("当前系统暂不支持应用内下载安装包".into());
+    };
+    let available = validate_and_build_available(release, platform_key, expected_ext)?;
+    let mut ready_path = None;
+    let candidate = updates_dir.join(&available.filename);
+    if candidate.is_file() {
+        let expected_size = available.size_bytes;
+        let expected_sha = available.sha256.clone();
+        let check_path = candidate.clone();
+        if let Ok(Ok((size, sha))) =
+            tokio::task::spawn_blocking(move || compute_sha256_blocking(check_path)).await
+        {
+            if size == expected_size && sha == expected_sha {
+                ready_path = Some(candidate);
+            }
+        }
+    }
+    Ok(StandaloneCheckOutcome::Available {
+        source: source.into(),
+        available,
+        ready_path,
+    })
+}
+
+pub(crate) async fn download_update_standalone(
+    available: &AvailableUpdate,
+    updates_dir: &Path,
+    cancel_flag: &CancellationFlag,
+    mut on_progress: impl FnMut(u64, u64),
+) -> Result<PathBuf, String> {
+    let Some((_, expected_ext)) = current_platform_spec() else {
+        return Err("当前系统暂不支持应用内下载安装包".into());
+    };
+    validate_safe_installer_filename(&available.filename, expected_ext)?;
+    if available.size_bytes == 0 || available.size_bytes > MAX_INSTALLER_BYTES {
+        return Err("安装包大小超出允许范围".into());
+    }
+    let expected_sha = available.sha256.trim().to_ascii_lowercase();
+    if expected_sha.len() != 64 || !expected_sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("安装包校验哈希格式无效".into());
+    }
+    if available.urls.is_empty() {
+        return Err("更新清单未提供安装包下载地址".into());
+    }
+    for url in &available.urls {
+        validate_https_allowed_url(url)?;
+    }
+
+    tokio::fs::create_dir_all(updates_dir)
+        .await
+        .map_err(|e| format!("创建更新缓存目录失败：{e}"))?;
+    let final_path = updates_dir.join(&available.filename);
+    let part_path = updates_dir.join(format!("{}.part", available.filename));
+
+    if final_path.is_file() {
+        let check = final_path.clone();
+        if let Ok(Ok((size, sha))) =
+            tokio::task::spawn_blocking(move || compute_sha256_blocking(check)).await
+        {
+            if size == available.size_bytes && sha == expected_sha {
+                on_progress(available.size_bytes, available.size_bytes);
+                return Ok(final_path);
+            }
+        }
+    }
+
+    let mut last_errors = Vec::new();
+    for url in &available.urls {
+        let src = source_label_from_url(url);
+        for fresh_retry in 0..2 {
+            if cancel_flag.load(Ordering::Acquire) {
+                return Err("CANCELLED".into());
+            }
+            let had_partial = tokio::fs::metadata(&part_path)
+                .await
+                .map(|m| m.len() > 0)
+                .unwrap_or(false);
+            if let Err(err) = download_from_url_core(
+                url,
+                &part_path,
+                available.size_bytes,
+                cancel_flag,
+                |downloaded| on_progress(downloaded, available.size_bytes),
+            )
+            .await
+            {
+                if err == "CANCELLED" || cancel_flag.load(Ordering::Acquire) {
+                    return Err("CANCELLED".into());
+                }
+                last_errors.push(format!("{src}: {err}"));
+                break;
+            }
+            let check = part_path.clone();
+            match tokio::task::spawn_blocking(move || compute_sha256_blocking(check))
+                .await
+                .map_err(|e| format!("校验任务异常：{e}"))
+                .and_then(|res| res)
+            {
+                Ok((size, hash)) if size == available.size_bytes && hash == expected_sha => {
+                    #[cfg(windows)]
+                    if final_path.exists() {
+                        let _ = tokio::fs::remove_file(&final_path).await;
+                    }
+                    tokio::fs::rename(&part_path, &final_path)
+                        .await
+                        .map_err(|e| format!("保存安装包失败：{e}"))?;
+                    prune_other_installers(updates_dir, &available.filename);
+                    return Ok(final_path);
+                }
+                Ok((size, _)) => {
+                    let _ = tokio::fs::remove_file(&part_path).await;
+                    if had_partial && fresh_retry == 0 {
+                        // 上一镜像残留的 .part 可能已损坏，清零后在本镜像重下一次。
+                        continue;
+                    }
+                    last_errors.push(format!(
+                        "{src}: 校验失败（大小或 SHA-256 不匹配，收到 {size} 字节）"
+                    ));
+                    break;
+                }
+                Err(e) => {
+                    let _ = tokio::fs::remove_file(&part_path).await;
+                    last_errors.push(format!("{src}: {e}"));
+                    break;
+                }
+            }
+        }
+    }
+    Err(format!("下载安装包失败（{}）", last_errors.join("；")))
+}
+
+pub(crate) fn verify_and_launch_installer(
+    updates_dir: &Path,
+    filename: &str,
+    expected_size: u64,
+    expected_sha256: &str,
+) -> Result<(), String> {
+    let Some((_, expected_ext)) = current_platform_spec() else {
+        return Err("当前平台暂不支持自动唤起安装".into());
+    };
+    validate_safe_installer_filename(filename, expected_ext)?;
+    let path = updates_dir.join(filename);
+    if !path.is_file() {
+        return Err("安装包文件已丢失，请重新下载".into());
+    }
+    let expected_sha = expected_sha256.trim().to_ascii_lowercase();
+    let (size, sha) = compute_sha256_blocking(path.clone())?;
+    if size != expected_size || sha != expected_sha {
+        return Err("安装包完整性校验未通过，请重新下载".into());
+    }
+    #[cfg(windows)]
+    {
+        std::process::Command::new(&path)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map_err(|e| format!("启动安装程序失败：{e}"))?;
+        return Ok(());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(&path)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map_err(|e| format!("打开安装包失败：{e}"))?;
+        return Ok(());
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        Err("当前平台暂不支持自动唤起安装".into())
+    }
+}
+
+/// 供测试和启动延迟检查使用。
 pub(crate) fn schedule_startup_check(app: AppHandle) {
     #[cfg(feature = "performance-acceptance")]
     {

@@ -91,6 +91,8 @@ pub(crate) enum Packages {
         config: serde_json::Map<String, serde_json::Value>,
         #[serde(default)]
         secrets: std::collections::BTreeMap<String, String>,
+        #[serde(default)]
+        browser_session: Option<String>,
     },
 }
 
@@ -306,6 +308,165 @@ pub(crate) struct CustomizationResult {
     pub message: String,
 }
 
+#[derive(Clone, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ImeWireSettings {
+    pub enabled: bool,
+    pub shuangpin_schema: Option<String>,
+    pub page_size: u8,
+    pub fuzzy_pinyin: bool,
+    pub shift_toggle_en: bool,
+    pub learning_enabled: bool,
+    pub autocorrect_enabled: bool,
+    pub screen_hotwords_enabled: bool,
+    pub ranking_mode: String,
+    pub ai_correction_enabled: bool,
+}
+
+#[derive(Clone, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ImeWireSnippet {
+    pub trigger: String,
+    pub aliases: Vec<String>,
+    pub shortcut_code: String,
+    pub content: String,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) enum ImeRequest {
+    Register {
+        data_root: std::path::PathBuf,
+    },
+    Unregister,
+    Serve {
+        data_root: std::path::PathBuf,
+        settings: ImeWireSettings,
+        #[serde(default)]
+        snippets: Vec<ImeWireSnippet>,
+        dark: bool,
+        accent: u32,
+        bg: u32,
+    },
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) enum ImeControl {
+    UpdateSettings(ImeWireSettings),
+    UpdateSnippets(Vec<ImeWireSnippet>),
+    SetLook { dark: bool, accent: u32, bg: u32 },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum ImeEvent {
+    Progress {
+        phase: String,
+        filename: String,
+        downloaded: u64,
+        total: u64,
+    },
+    Ready {
+        pipe_name: String,
+    },
+    NeuralStatus {
+        tier: Option<String>,
+        error: Option<String>,
+    },
+    Done {
+        registered: bool,
+    },
+}
+
+#[derive(Clone, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct WireAvailableUpdate {
+    pub version: String,
+    pub tag: String,
+    pub pub_date: String,
+    pub prerelease: bool,
+    pub notes: String,
+    pub release_url: String,
+    pub filename: String,
+    pub size_bytes: u64,
+    pub sha256: String,
+    pub urls: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) enum UpdaterRequest {
+    Check {
+        current_version: String,
+        channel: Option<String>,
+        updates_dir: std::path::PathBuf,
+    },
+    Download {
+        available: WireAvailableUpdate,
+        updates_dir: std::path::PathBuf,
+    },
+    Install {
+        updates_dir: std::path::PathBuf,
+        filename: String,
+        size_bytes: u64,
+        sha256: String,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum UpdaterReply {
+    UpToDate {
+        source: Option<String>,
+    },
+    Available {
+        source: String,
+        available: WireAvailableUpdate,
+        ready_path: Option<std::path::PathBuf>,
+    },
+    Progress {
+        downloaded: u64,
+        total: u64,
+    },
+    Ready {
+        path: std::path::PathBuf,
+    },
+    Launched,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct BrowserLoginRequest {
+    pub browser_login: bool,
+    pub id: String,
+    pub digest: String,
+    pub provider: String,
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct SecretString(pub zeroize::Zeroizing<String>);
+impl SecretString {
+    pub(crate) fn new(s: String) -> Self {
+        Self(zeroize::Zeroizing::new(s))
+    }
+    pub(crate) fn into_zeroizing(self) -> zeroize::Zeroizing<String> {
+        self.0
+    }
+}
+impl From<String> for SecretString {
+    fn from(s: String) -> Self {
+        Self::new(s)
+    }
+}
+impl std::ops::Deref for SecretString {
+    type Target = str;
+    fn deref(&self) -> &str {
+        self.0.as_str()
+    }
+}
+impl Serialize for SecretString {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(self.0.as_str())
+    }
+}
+impl<'de> Deserialize<'de> for SecretString {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        String::deserialize(d).map(Self::new)
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Request {
     #[serde(default)]
@@ -316,9 +477,11 @@ pub(crate) struct Request {
     pub translation: Option<Translation>,
     pub model: String,
     pub provider: String,
-    pub key: String,
+    pub key: SecretString,
     #[serde(default)]
-    pub extra_secrets: std::collections::BTreeMap<String, String>,
+    pub extra_secrets: std::collections::BTreeMap<String, SecretString>,
+    #[serde(default)]
+    pub browser_session: Option<SecretString>,
     #[serde(default)]
     pub provider_config: serde_json::Map<String, serde_json::Value>,
     pub audio: Option<std::path::PathBuf>,
@@ -341,6 +504,12 @@ pub(crate) enum Reply {
     Packages(PackageResult),
     Customization(CustomizationResult),
     Acp(AcpReply),
+    Ime(ImeEvent),
+    Updater(UpdaterReply),
+    BrowserSession {
+        cookie_count: usize,
+        session_json: SecretString,
+    },
     LlmDelta {
         #[serde(default)]
         text: String,

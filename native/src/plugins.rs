@@ -20,9 +20,17 @@ fn request(
     cancel: Option<Arc<crate::cancellation::CancellationFlag>>,
 ) -> Result<PackageResult, String> {
     let input = zeroize::Zeroizing::new(serde_json::to_vec(&op).map_err(|e| e.to_string())?);
-    if let Packages::RunAction { secrets, .. } = &mut op {
+    if let Packages::RunAction {
+        secrets,
+        browser_session,
+        ..
+    } = &mut op
+    {
         for v in secrets.values_mut() {
             zeroize::Zeroize::zeroize(v);
+        }
+        if let Some(session) = browser_session.as_mut() {
+            zeroize::Zeroize::zeroize(session);
         }
     }
     let response = crate::engine::local_runtime()?.block_on(async {
@@ -97,6 +105,7 @@ fn build_action_op(
         }
     });
     let mut secrets = std::collections::BTreeMap::new();
+    let mut browser_session = None;
     if !s.preview {
         for field in ext.secret_field_keys() {
             let acc = ext.account_for(&field);
@@ -106,6 +115,11 @@ fn build_action_op(
                 secrets.insert(field, val);
             }
         }
+        if ext.browser_session {
+            browser_session =
+                crate::services::credential(crate::services::directory(), &ext.session_account())?
+                    .filter(|v| !v.trim().is_empty());
+        }
     }
     Ok(Packages::RunAction {
         id: ext.id.clone(),
@@ -114,6 +128,7 @@ fn build_action_op(
         action,
         config,
         secrets,
+        browser_session,
     })
 }
 
@@ -126,6 +141,9 @@ pub struct Manager {
     refreshing: Signal<bool>,
     cancel: Stored<Arc<crate::cancellation::CancellationFlag>>,
     pending: Stored<Option<Pending>>,
+    login_session: Stored<Arc<std::sync::Mutex<Option<Arc<cloud::BrowserLoginHandle>>>>>,
+    login_gen: Stored<u64>,
+    login_open_for: Signal<Option<String>>,
     pub busy: Signal<bool>,
     status: Signal<&'static str>,
     active: Signal<String>,
@@ -144,11 +162,297 @@ impl Manager {
             refreshing: signal(false),
             cancel: stored(Arc::default()),
             pending: stored(None),
+            login_session: stored(Arc::new(std::sync::Mutex::new(None))),
+            login_gen: stored(0),
+            login_open_for: signal(None),
             busy: signal(false),
             status: signal(""),
             active: signal(String::new()),
             tx: stored(tx),
             rx: stored(Some(rx)),
+        }
+    }
+
+    fn take_matching_login(
+        slot: &Arc<std::sync::Mutex<Option<Arc<cloud::BrowserLoginHandle>>>>,
+        only_for: Option<&str>,
+    ) -> Option<Arc<cloud::BrowserLoginHandle>> {
+        let mut guard = slot.lock().ok()?;
+        let matches = match (guard.as_ref(), only_for) {
+            (Some(handle), Some(id)) => handle.plugin_id == id,
+            (Some(_), None) => true,
+            (None, _) => false,
+        };
+        if matches { guard.take() } else { None }
+    }
+
+    pub fn close_login_window_nonblocking(self, only_for: Option<&str>) {
+        let slot = self.login_session.get();
+        if let Some(handle) = Self::take_matching_login(&slot, only_for) {
+            self.login_gen.with(|g| *g = g.wrapping_add(1));
+            self.login_open_for.try_set(None);
+            handle.request_close();
+            let _ = std::thread::Builder::new()
+                .name("plugin-login-close-bg".into())
+                .spawn(move || handle.close_and_wait());
+        } else if only_for.is_none() {
+            self.login_open_for.try_set(None);
+        }
+    }
+
+    pub async fn close_login_and_wait(self, only_for: Option<&str>) {
+        let slot = self.login_session.get();
+        if let Some(handle) = Self::take_matching_login(&slot, only_for) {
+            self.login_gen.with(|g| *g = g.wrapping_add(1));
+            self.login_open_for.try_set(None);
+            let _ = nsh_core::element::blocking(move || handle.close_and_wait()).await;
+        } else if only_for.is_none() {
+            self.login_open_for.try_set(None);
+        }
+    }
+
+    fn open_login(self, s: Studio, ext: cloud::wire::Extension) {
+        if s.preview {
+            s.message.set("预览模式不打开真实插件登录窗口".into());
+            return;
+        }
+        if self.busy.get_untracked() || s.busy.get_untracked().is_some() {
+            return;
+        }
+        let slot = self.login_session.get();
+        let existing = slot.lock().ok().and_then(|g| g.clone());
+        if let Some(handle) = existing
+            && handle.plugin_id == ext.id
+            && handle.digest == ext.digest
+            && handle.is_alive()
+        {
+            spawn(async move {
+                let res = nsh_core::element::blocking(move || handle.focus())
+                    .await
+                    .map_err(|e| e.to_string())
+                    .and_then(|r| r);
+                match res {
+                    Ok(()) => {
+                        s.message.try_set(
+                            "已唤起插件登录窗口，完成登录后点击「获取并保护登录会话」".into(),
+                        );
+                    }
+                    Err(err) => {
+                        s.message.try_set(err);
+                    }
+                }
+            });
+            return;
+        }
+
+        let epoch = self.login_gen.with(|g| {
+            *g = g.wrapping_add(1);
+            *g
+        });
+        self.busy.set(true);
+        self.active.set(ext.id.clone());
+        self.status.set("正在打开插件登录窗口…");
+        let plugin_id = ext.id.clone();
+        let digest = ext.digest.clone();
+        let provider = ext.provider.clone();
+        let (closed_tx, mut closed_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+        spawn(async move {
+            if closed_rx.recv().await.is_some() && self.login_gen.get() == epoch {
+                let _ = Self::take_matching_login(&self.login_session.get(), Some(&plugin_id));
+                self.login_open_for.try_set(None);
+            }
+        });
+        let pid_state = ext.id.clone();
+        spawn(async move {
+            let pid_run = pid_state.clone();
+            let slot_run = slot.clone();
+            let res = nsh_core::element::blocking(move || {
+                // 先在锁外关闭旧登录窗口，再在锁外启动新窗口，绝不持锁等待 30s IPC。
+                let old = slot_run.lock().ok().and_then(|mut g| g.take());
+                if let Some(old_handle) = old {
+                    old_handle.close_and_wait();
+                }
+                let handle = Arc::new(cloud::BrowserLoginHandle::open(
+                    pid_run,
+                    digest,
+                    provider,
+                    move || {
+                        let _ = closed_tx.send(());
+                    },
+                )?);
+                Ok::<Arc<cloud::BrowserLoginHandle>, String>(handle)
+            })
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|r| r);
+            self.busy.try_set(false);
+            self.active.try_set(String::new());
+            self.status.try_set("");
+            match res {
+                Ok(handle) => {
+                    if s.exiting.get() || self.login_gen.get() != epoch {
+                        handle.request_close();
+                        let _ = std::thread::Builder::new()
+                            .name("plugin-login-stale-reap".into())
+                            .spawn(move || handle.close_and_wait());
+                    } else {
+                        if let Ok(mut guard) = slot.lock() {
+                            *guard = Some(handle);
+                        }
+                        self.login_open_for.try_set(Some(pid_state));
+                        s.message.try_set(
+                            "已打开插件登录窗口，完成登录后点击「获取并保护登录会话」".into(),
+                        );
+                    }
+                }
+                Err(err) => {
+                    self.login_open_for.try_set(None);
+                    s.message.try_set(err);
+                }
+            }
+            s.finish_exit();
+        });
+    }
+
+    fn sync_session(self, s: Studio, ext: cloud::wire::Extension) {
+        if s.preview {
+            s.message.set("预览模式不读取真实浏览器 Cookie".into());
+            return;
+        }
+        if self.busy.get_untracked() || s.busy.get_untracked().is_some() {
+            return;
+        }
+        let slot = self.login_session.get();
+        let handle = slot.lock().ok().and_then(|g| g.clone());
+        let Some(handle) = handle else {
+            s.message
+                .set("请先点击「打开登录窗口」并完成登录".into());
+            return;
+        };
+        if handle.plugin_id != ext.id || handle.digest != ext.digest || !handle.is_alive() {
+            self.close_login_window_nonblocking(None);
+            s.message
+                .set("登录窗口已过期或关闭，请重新点击「打开登录窗口」".into());
+            return;
+        }
+        self.busy.set(true);
+        self.active.set(ext.id.clone());
+        self.status.set("正在获取并保护登录会话…");
+        spawn(async move {
+            let handle_run = handle.clone();
+            let res = nsh_core::element::blocking(move || handle_run.sync())
+                .await
+                .map_err(|e| e.to_string())
+                .and_then(|r| r);
+            self.busy.try_set(false);
+            self.active.try_set(String::new());
+            self.status.try_set("");
+            match res {
+                Ok((cookie_count, session_json)) => {
+                    let mut next = s.prefs.get_untracked();
+                    next.asr_keys.insert(ext.session_credential_id());
+                    next.sync_provider_services();
+                    match crate::services::save_credential(
+                        s,
+                        next,
+                        &ext.session_account(),
+                        session_json.as_str(),
+                    ) {
+                        Ok(()) => {
+                            // 仅在加密凭据落盘成功后才关闭登录窗口，保存失败时保留窗口避免重复登录。
+                            self.close_login_window_nonblocking(Some(&ext.id));
+                            s.message.try_set(format!(
+                                "已保护 {cookie_count} 个 Cookie，登录会话已保存。"
+                            ));
+                        }
+                        Err(err) => {
+                            s.message.try_set(err);
+                        }
+                    }
+                }
+                Err(err) => {
+                    if !handle.is_alive() {
+                        self.close_login_window_nonblocking(Some(&ext.id));
+                    }
+                    s.message.try_set(err);
+                }
+            }
+            s.finish_exit();
+        });
+    }
+
+    fn clear_session(self, s: Studio, ext: cloud::wire::Extension) {
+        if self.busy.get_untracked() || s.busy.get_untracked().is_some() {
+            return;
+        }
+        self.busy.set(true);
+        self.active.set(ext.id.clone());
+        self.status.set("正在清除登录会话…");
+        spawn(async move {
+            // 必须先等待 WebView2 进程完全退出再清理 plugin-webviews 目录，避免 Windows 文件锁冲突。
+            self.close_login_and_wait(Some(&ext.id)).await;
+            let op = build_action_op(s, &ext, "clearSession".into());
+            let action_res = match op {
+                Ok(pkg) => nsh_core::element::blocking(move || request(pkg, None))
+                    .await
+                    .map_err(|e| e.to_string())
+                    .and_then(|r| r),
+                Err(err) => Err(err),
+            };
+            let mut next = s.prefs.get_untracked();
+            next.asr_keys.remove(&ext.session_credential_id());
+            next.sync_provider_services();
+            let cred_res =
+                crate::services::save_credential(s, next, &ext.session_account(), "");
+            self.busy.try_set(false);
+            self.active.try_set(String::new());
+            self.status.try_set("");
+            match (action_res, cred_res) {
+                (Ok(PackageResult::Action(val)), Ok(())) => {
+                    let msg = val
+                        .get("message")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty())
+                        .unwrap_or("已清除插件登录会话");
+                    s.message.try_set(msg.to_owned());
+                }
+                (Err(e), _) | (_, Err(e)) => {
+                    s.message.try_set(e);
+                }
+                _ => {
+                    s.message.try_set("已清除插件登录会话".into());
+                }
+            }
+            s.finish_exit();
+        });
+    }
+
+    fn prune_removed_session_credentials(s: Studio, plugin_id: &str) {
+        let prefix = format!("plugin-session:{plugin_id}:");
+        let stale_ids: Vec<String> = s.prefs.with_untracked(|p| {
+            p.asr_keys
+                .iter()
+                .filter(|k| k.starts_with(&prefix))
+                .cloned()
+                .collect()
+        });
+        if stale_ids.is_empty() {
+            return;
+        }
+        let mut next = s.prefs.get_untracked();
+        for id in &stale_ids {
+            next.asr_keys.remove(id);
+        }
+        next.sync_provider_services();
+        if let Some((last, rest)) = stale_ids.split_last() {
+            let rest_accounts: Vec<String> = rest
+                .iter()
+                .map(|id| format!("credential:v1:{id}:browserSession"))
+                .collect();
+            crate::services::delete_credential_keys(&rest_accounts);
+            let last_account = format!("credential:v1:{last}:browserSession");
+            let _ = crate::services::save_credential(s, next, &last_account, "");
         }
     }
 
@@ -228,20 +532,32 @@ impl Manager {
 
     async fn handle(self, s: Studio, op: Packages) {
         let mut id = String::new();
+        let mut removed_id: Option<String> = None;
         let label = match &op {
             Packages::Scan => "正在扫描…",
             Packages::Inspect(_) => "正在校验插件包…",
-            Packages::Install { .. } => "正在安装…",
+            Packages::Install { .. } => {
+                self.close_login_and_wait(None).await;
+                "正在安装…"
+            }
             Packages::Official { id: key, .. } => {
+                self.close_login_and_wait(Some(key)).await;
                 id = key.clone();
                 "正在下载并校验官方插件包…"
             }
             Packages::Catalog => unreachable!("官方目录独立刷新"),
-            Packages::Enable { id: key, .. } => {
+            Packages::Enable {
+                id: key, enabled, ..
+            } => {
+                if !enabled {
+                    self.close_login_and_wait(Some(key)).await;
+                }
                 id = key.clone();
                 "正在更新插件状态…"
             }
             Packages::Remove { id: key, .. } => {
+                self.close_login_and_wait(Some(key)).await;
+                removed_id = Some(key.clone());
                 id = key.clone();
                 "正在卸载…"
             }
@@ -264,6 +580,9 @@ impl Manager {
         match result {
             Ok(PackageResult::Catalog(_)) => self.errors.set(vec!["插件管理响应格式不正确".into()]),
             Ok(PackageResult::Installed(list, errors)) => {
+                if let Some(pid) = removed_id.as_deref() {
+                    Self::prune_removed_session_credentials(s, pid);
+                }
                 let extensions: Vec<_> = list
                     .iter()
                     .filter(|p| p.enabled)
@@ -579,6 +898,27 @@ fn item(s: Studio, plugin: Connector, installed: bool, update: Option<Connector>
                     ));
                 }
             }
+            if ext.browser_session {
+                let cred_id = stored(ext.session_credential_id());
+                let plugin_id = stored(ext.id.clone());
+                section = section.child(dynamic(move || {
+                    let saved = s.prefs.with(|p| p.asr_keys.contains(&cred_id.get()));
+                    let open = manager
+                        .login_open_for
+                        .with(|cur| cur.as_deref() == Some(plugin_id.get().as_str()));
+                    let (msg, color) = if saved {
+                        (
+                            "已保存受保护的浏览器登录会话",
+                            if dark() { t.success } else { 0x047857 },
+                        )
+                    } else if open {
+                        ("登录窗口已打开，完成登录后请点击「获取并保护登录会话」", t.accent)
+                    } else {
+                        ("需要浏览器登录会话，请先打开登录窗口完成登录", t.muted)
+                    };
+                    line(msg, 12., color)
+                }));
+            }
             let declared_actions: Vec<(String, &'static str)> = ext
                 .actions
                 .iter()
@@ -594,13 +934,10 @@ fn item(s: Studio, plugin: Connector, installed: bool, update: Option<Connector>
                         .pt(px(6.))
                         .children(declared_actions.into_iter().map(move |(code, lbl)| {
                             let e_clone = ext_for_actions.clone();
-                            secondary(lbl, move || {
-                                if matches!(code.as_str(), "openLogin" | "syncSession") {
-                                    s.message.set(
-                                        "原生测试版暂未内置插件浏览器登录窗口，请使用 API Key 方式或在正式版中完成浏览器登录"
-                                            .into(),
-                                    );
-                                } else if code == "clearSession" {
+                            secondary(lbl, move || match code.as_str() {
+                                "openLogin" => manager.open_login(s, e_clone.clone()),
+                                "syncSession" => manager.sync_session(s, e_clone.clone()),
+                                "clearSession" => {
                                     manager.open(
                                         s,
                                         Pending::Action {
@@ -608,17 +945,14 @@ fn item(s: Studio, plugin: Connector, installed: bool, update: Option<Connector>
                                             action: code.clone(),
                                         },
                                     );
-                                } else if e_clone.browser_session {
-                                    s.message.set(
-                                        "该插件依赖浏览器登录会话，原生测试版暂不支持运行此操作，请在正式版中使用"
-                                            .into(),
-                                    );
-                                } else if !s.preview {
+                                }
+                                _ if !s.preview => {
                                     match build_action_op(s, &e_clone, code.clone()) {
                                         Ok(op) => manager.dispatch(op),
                                         Err(err) => s.message.set(err),
                                     }
                                 }
+                                _ => {}
                             })
                             .disabled(disabled)
                         })),
@@ -775,6 +1109,7 @@ pub fn sample(s: Studio, mode: &str) {
                     secret: false,
                 },
             ];
+            ext.browser_session = true;
             ext.actions = vec![
                 "openLogin".into(),
                 "syncSession".into(),
@@ -975,6 +1310,9 @@ pub fn dialog(s: Studio) -> View {
             if !s.preview {
                 match pending_op {
                     SubmitAction::Ready(pkg) => manager.dispatch(pkg),
+                    SubmitAction::DeferredAction(ext, act) if act == "clearSession" => {
+                        manager.clear_session(s, ext);
+                    }
                     SubmitAction::DeferredAction(ext, act) => match build_action_op(s, &ext, act) {
                         Ok(pkg) => manager.dispatch(pkg),
                         Err(err) => s.message.set(err),

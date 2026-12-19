@@ -397,6 +397,11 @@ pub struct Studio {
     pub content_diag_until: Signal<Option<std::time::Instant>>,
     pub diag_log: Signal<Vec<String>>,
     pub update_check: Signal<crate::settings_ext::UpdateSnapshot>,
+    pub update_gen: Stored<u64>,
+    pub update_cancel:
+        Stored<Arc<std::sync::Mutex<Option<Arc<crate::cancellation::CancellationFlag>>>>>,
+    #[cfg(windows)]
+    pub ime: crate::ime_panel::ImeRuntime,
     pub resetting: Signal<bool>,
     pub active_profile_id: Stored<Option<String>>,
     pub editing_profile: Signal<Option<String>>,
@@ -665,6 +670,10 @@ impl Studio {
             content_diag_until: signal(None),
             diag_log: signal(Vec::new()),
             update_check: signal(crate::settings_ext::UpdateSnapshot::default()),
+            update_gen: stored(0),
+            update_cancel: stored(Arc::new(std::sync::Mutex::new(None))),
+            #[cfg(windows)]
+            ime: crate::ime_panel::ImeRuntime::new(!persist),
             resetting: signal(false),
             active_profile_id: stored(None),
             editing_profile: signal(None),
@@ -832,7 +841,9 @@ impl Studio {
         });
         cleanup(move || {
             s.stop.get().request();
-            s.cancel.get().store(true, Ordering::Release)
+            s.cancel.get().store(true, Ordering::Release);
+            crate::settings_ext::cancel_update_download(s);
+            s.plugins.close_login_window_nonblocking(None);
         });
         s
     }
@@ -1264,8 +1275,13 @@ impl Studio {
     pub fn quit(self) {
         self.exiting.replace(true);
         #[cfg(windows)]
-        self.answer.with(|c| c.stop_speech());
+        {
+            self.answer.with(|c| c.stop_speech());
+            self.ime.stop_nonblocking();
+        }
         self.plugins.cancel_refresh();
+        self.plugins.close_login_window_nonblocking(None);
+        crate::settings_ext::cancel_update_download(self);
         if self.downloads.progress.get_untracked().is_some() {
             self.downloads.command(crate::packs::Command::Cancel);
         }
@@ -1280,6 +1296,7 @@ impl Studio {
             && !self.broadcast.busy.get_untracked()
             && !self.plugins.busy.get_untracked()
             && !self.plugins.refreshing()
+            && !self.update_check.with_untracked(|u| u.downloading)
             && self.busy.get_untracked().is_none()
             && self.downloads.progress.get_untracked().is_none()
         {

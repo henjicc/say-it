@@ -13,6 +13,15 @@ use zeroize::Zeroizing;
 pub(crate) fn credential(dir: Option<PathBuf>, key: &str) -> Result<Option<String>, String> {
     LocalCredentialVault::open(dir.ok_or("无法定位测试版凭据目录")?)?.get(key)
 }
+pub(crate) fn delete_credential_keys(keys: &[String]) {
+    if let Some(dir) = directory()
+        && let Ok(vault) = LocalCredentialVault::open(dir)
+    {
+        for key in keys {
+            let _ = vault.delete(key);
+        }
+    }
+}
 pub(crate) fn save_credential(
     s: Studio,
     next: Preferences,

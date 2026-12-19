@@ -287,7 +287,12 @@ fn execute(root: &Path, op: Packages) -> Result<PackageResult, String> {
             clear_disabled(root, &id)?;
             let data = root.join("plugin-data").join(&id);
             if data.exists() {
-                fs::remove_dir_all(data).map_err(|e| format!("未能清理插件数据：{e}"))?;
+                remove_dir_with_retry(&data).map_err(|e| format!("未能清理插件数据：{e}"))?;
+            }
+            let webview = root.join("plugin-webviews").join(&id);
+            if webview.exists() {
+                remove_dir_with_retry(&webview)
+                    .map_err(|e| format!("未能清理插件浏览器数据：{e}"))?;
             }
         }
         Packages::RunAction {
@@ -297,9 +302,19 @@ fn execute(root: &Path, op: Packages) -> Result<PackageResult, String> {
             action,
             config,
             secrets,
+            browser_session,
         } => {
-            return run_action(root, &id, &digest, &provider, &action, config, secrets)
-                .map(PackageResult::Action);
+            return run_action(
+                root,
+                &id,
+                &digest,
+                &provider,
+                &action,
+                config,
+                secrets,
+                browser_session,
+            )
+            .map(PackageResult::Action);
         }
         Packages::Scan => {}
     }
@@ -336,6 +351,60 @@ fn clear_disabled(root: &Path, id: &str) -> Result<(), String> {
     }
 }
 
+fn remove_dir_with_retry(path: &Path) -> std::io::Result<()> {
+    let mut last_err = None;
+    for attempt in 0..8 {
+        match fs::remove_dir_all(path) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => {
+                last_err = Some(e);
+                if attempt < 7 {
+                    std::thread::sleep(std::time::Duration::from_millis(150));
+                }
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| std::io::Error::other("删除目录失败")))
+}
+
+pub(crate) fn open_browser_login(
+    id: &str,
+    digest: &str,
+    provider: &str,
+) -> Result<(plugin::PluginRuntimeSpec, plugin::PluginBrowserSessionManifest, PathBuf), String> {
+    let root = home()?;
+    fs::create_dir_all(&root).map_err(|e| e.to_string())?;
+    let lock = lock_file(&root)?;
+    fs2::FileExt::try_lock_shared(&lock).map_err(|_| "插件正在使用或更新，请稍后重试")?;
+    plugin::validate_id("插件", id)?;
+    if root
+        .join(format!("disabled-{id}"))
+        .try_exists()
+        .map_err(|e| e.to_string())?
+    {
+        return Err("所选插件已停用".into());
+    }
+    let keys = read_trusted_keys(&root.join(TRUST_FILE))?;
+    let registry = plugin::load_registry_from_with_trust(&root.join("plugins"), &keys)?;
+    let (actual, mut spec) =
+        connector_spec(&registry, id)?.ok_or("插件不可用，请重新扫描后重试")?;
+    if actual != provider || fingerprint(&spec.root)? != digest {
+        return Err("插件已变化，请重新扫描后重试".into());
+    }
+    if spec.trust == "signed-untrusted" {
+        return Err("插件签名密钥尚未受信任，请先确认发布者".into());
+    }
+    let browser = spec
+        .browser_session
+        .clone()
+        .ok_or("该插件没有声明 browserSession")?;
+    spec.data_dir = root.join("plugin-data").join(id);
+    let webview_dir = root.join("plugin-webviews").join(id);
+    fs::create_dir_all(&webview_dir).map_err(|e| format!("创建插件登录目录失败：{e}"))?;
+    Ok((spec, browser, webview_dir))
+}
+
 fn run_action(
     root: &Path,
     id: &str,
@@ -344,12 +413,14 @@ fn run_action(
     action: &str,
     config: serde_json::Map<String, Value>,
     secrets: std::collections::BTreeMap<String, String>,
+    browser_session: Option<String>,
 ) -> Result<Value, String> {
     // 入口立即将全部密钥纳入 Zeroizing 托管，任何提前返回分支都会自动清零。
     let secrets: Vec<(String, Zeroizing<String>)> = secrets
         .into_iter()
         .map(|(k, v)| (k, Zeroizing::new(v)))
         .collect();
+    let browser_session = browser_session.map(Zeroizing::new);
     plugin::validate_id("插件", id)?;
     if root
         .join(format!("disabled-{id}"))
@@ -397,6 +468,10 @@ fn run_action(
         };
         scoped.push((key, raw));
     }
+    if let Some(session_json) = browser_session.filter(|s| !s.trim().is_empty()) {
+        let session_key = CredentialKey::plugin_session(&spec.plugin_id)?;
+        scoped.push((session_key, session_json));
+    }
     let creds = CredentialStoreHandle::from_store(Arc::new(PluginScopedCredentials(scoped)));
     spec = spec.bind_credentials(creds);
     spec.data_dir = root.join("plugin-data").join(id);
@@ -406,7 +481,7 @@ fn run_action(
             // 仅清理浏览器会话目录与会话缓存文件，不删除插件其余持久化数据。
             let webview_dir = root.join("plugin-webviews").join(id);
             if webview_dir.exists() {
-                fs::remove_dir_all(&webview_dir)
+                remove_dir_with_retry(&webview_dir)
                     .map_err(|e| format!("清理插件浏览器数据失败：{e}"))?;
             }
             for name in ["session.json", "cookies.json", "browser-session.json"] {
@@ -418,15 +493,9 @@ fn run_action(
             Ok(serde_json::json!({ "status": "cleared", "message": "已清除插件会话数据" }))
         }
         "openLogin" | "syncSession" => {
-            if spec.browser_session.is_none() {
-                return Err("该插件没有声明 browserSession".into());
-            }
-            Err("原生测试版暂未内置插件浏览器登录窗口，请使用 API Key 方式或在正式版中完成浏览器登录".into())
+            Err("请通过插件登录窗口通道执行此操作".into())
         }
         other => {
-            if spec.browser_session.is_some() {
-                return Err("原生测试版暂不支持浏览器会话插件的在线操作，请在正式版中使用".into());
-            }
             tauri::async_runtime::block_on(crate::providers::plugin_runtime::invoke(
                 &spec,
                 &profile,

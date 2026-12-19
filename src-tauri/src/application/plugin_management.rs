@@ -813,67 +813,7 @@ async fn refresh_and_save_browser_session(
         browser.required_cookie_names.join(","),
         browser.allowed_urls.len()
     ));
-    if let Some(script) = browser.initialization_script.as_deref() {
-        trace("eval initialization script");
-        window.eval(script).map_err(|error| error.to_string())?;
-        let timeout_ms = if requires_capture(browser) {
-            CAPTURE_SYNC_TIMEOUT_MS
-        } else {
-            BROWSER_SYNC_TIMEOUT_MS
-        };
-        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
-        loop {
-            let cookies = read_browser_cookies(window, browser)?;
-            let missing = missing_required_cookies(&cookies, browser);
-            let capture_result = capture_status(&cookies).err().unwrap_or_default();
-            trace(&format!(
-                "poll cookies={} names=[{}] missing=[{}]{}",
-                cookies.len(),
-                browser_cookie_names(&cookies).join(","),
-                missing.join(","),
-                if capture_result.is_empty() {
-                    String::new()
-                } else {
-                    format!(" capture={capture_result}")
-                }
-            ));
-            if !cookies.is_empty() && missing.is_empty() && capture_status(&cookies).is_ok() {
-                break;
-            }
-            if std::time::Instant::now() >= deadline {
-                trace("poll timeout");
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-        }
-    }
-    let cookies = read_browser_cookies(window, browser)?;
-    trace(&format!(
-        "final cookies={} names=[{}]",
-        cookies.len(),
-        browser_cookie_names(&cookies).join(",")
-    ));
-    if cookies.is_empty() {
-        trace("failed: no cookies");
-        return Err("未读取到允许域名的 Cookie，请确认已完成登录".into());
-    }
-    let missing = missing_required_cookies(&cookies, browser);
-    if !missing.is_empty() {
-        trace(&format!(
-            "failed: missing required cookies [{}]",
-            missing.join(",")
-        ));
-        return Err(format!(
-            "登录会话未完整，缺少必要 Cookie：{}。请在登录窗口中确认账号已登录、等待页面加载完成后再次获取登录会话",
-            missing.join("、")
-        ));
-    }
-    if let Err(reason) = capture_status(&cookies) {
-        trace(&format!("failed: invalid captured URL cookie [{reason}]"));
-        return Err(format!(
-            "浏览器临时会话凭据尚未刷新完成：{reason}。请等待页面完全加载后重试"
-        ));
-    }
+    let cookies = capture_browser_session_cookie_list(window, browser, trace).await?;
     let cookie_count = cookies.len();
     let result = save_protected_browser_session(spec, cookies)?;
     trace(&format!("saved cookieCount={cookie_count}"));
@@ -962,6 +902,91 @@ fn open_login_window(
     ensure_login_window(app, provider_id, plugin_id, browser, true).map(|_| ())
 }
 
+async fn capture_browser_session_cookie_list<F>(
+    window: &WebviewWindow,
+    browser: &PluginBrowserSessionManifest,
+    mut trace: F,
+) -> Result<Vec<Value>, String>
+where
+    F: FnMut(&str),
+{
+    let sync_started_ms = now_epoch_ms();
+    let capture_status = |cookies: &[Value]| -> Result<(), String> {
+        validate_capture_for_sync(browser, cookies, sync_started_ms, now_epoch_ms())
+    };
+    if let Some(script) = browser.initialization_script.as_deref() {
+        trace("eval initialization script");
+        window.eval(script).map_err(|error| error.to_string())?;
+        let timeout_ms = if requires_capture(browser) {
+            CAPTURE_SYNC_TIMEOUT_MS
+        } else {
+            BROWSER_SYNC_TIMEOUT_MS
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+        loop {
+            let cookies = read_browser_cookies(window, browser)?;
+            let missing = missing_required_cookies(&cookies, browser);
+            let capture_result = capture_status(&cookies).err().unwrap_or_default();
+            trace(&format!(
+                "poll cookies={} names=[{}] missing=[{}]{}",
+                cookies.len(),
+                browser_cookie_names(&cookies).join(","),
+                missing.join(","),
+                if capture_result.is_empty() {
+                    String::new()
+                } else {
+                    format!(" capture={capture_result}")
+                }
+            ));
+            if !cookies.is_empty() && missing.is_empty() && capture_status(&cookies).is_ok() {
+                break;
+            }
+            if std::time::Instant::now() >= deadline {
+                trace("poll timeout");
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+    }
+    let cookies = read_browser_cookies(window, browser)?;
+    trace(&format!(
+        "final cookies={} names=[{}]",
+        cookies.len(),
+        browser_cookie_names(&cookies).join(",")
+    ));
+    if cookies.is_empty() {
+        trace("failed: no cookies");
+        return Err("未读取到允许域名的 Cookie，请确认已完成登录".into());
+    }
+    let missing = missing_required_cookies(&cookies, browser);
+    if !missing.is_empty() {
+        trace(&format!(
+            "failed: missing required cookies [{}]",
+            missing.join(",")
+        ));
+        return Err(format!(
+            "登录会话未完整，缺少必要 Cookie：{}。请在登录窗口中确认账号已登录、等待页面加载完成后再次获取登录会话",
+            missing.join("、")
+        ));
+    }
+    if let Err(reason) = capture_status(&cookies) {
+        trace(&format!("failed: invalid captured URL cookie [{reason}]"));
+        return Err(format!(
+            "浏览器临时会话凭据尚未刷新完成：{reason}。请等待页面完全加载后重试"
+        ));
+    }
+    Ok(cookies)
+}
+
+pub(crate) async fn capture_browser_session_cookies(
+    window: &WebviewWindow,
+    browser: &PluginBrowserSessionManifest,
+) -> Result<(usize, Value), String> {
+    let cookies = capture_browser_session_cookie_list(window, browser, |_| {}).await?;
+    let count = cookies.len();
+    Ok((count, json!({ "cookies": cookies, "capturedAtMs": now_epoch_ms() })))
+}
+
 fn ensure_login_window(
     app: &tauri::AppHandle,
     provider_id: &str,
@@ -977,6 +1002,20 @@ fn ensure_login_window(
         }
         return Ok(window);
     }
+    crate::providers::plugin::validate_id("插件", plugin_id)?;
+    let data_dir = crate::application::data_root::data_root(app)?
+        .join("plugin-webviews")
+        .join(plugin_id);
+    build_login_window_in(app, &label, data_dir, browser, visible)
+}
+
+pub(crate) fn build_login_window_in(
+    app: &tauri::AppHandle,
+    label: &str,
+    data_dir: std::path::PathBuf,
+    browser: &PluginBrowserSessionManifest,
+    visible: bool,
+) -> Result<WebviewWindow, String> {
     fn registrable_domain(host: &str) -> Option<String> {
         const MULTI_PART_PUBLIC_SUFFIXES: &[&str] = &[
             "com.cn", "net.cn", "org.cn", "gov.cn", "edu.cn", "ac.cn", "co.uk", "org.uk",
@@ -1017,11 +1056,7 @@ fn ensure_login_window(
             allowed_hosts.push(host);
         }
     }
-    crate::providers::plugin::validate_id("插件", plugin_id)?;
-    let data_dir = crate::application::data_root::data_root(app)?
-        .join("plugin-webviews")
-        .join(plugin_id);
-    let mut builder = WebviewWindowBuilder::new(app, &label, WebviewUrl::External(url))
+    let mut builder = WebviewWindowBuilder::new(app, label, WebviewUrl::External(url))
         .title(browser.window_title.as_deref().unwrap_or(crate::i18n::tr3("供应商登录", "服務商登入", "Provider Sign In")))
         .inner_size(1200.0, 860.0)
         .resizable(true)

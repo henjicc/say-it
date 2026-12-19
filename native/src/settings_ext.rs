@@ -20,10 +20,6 @@ pub const CLEAR_LOGS_DIALOG: (Page, usize) = (Page::Settings, 12);
 pub const RESET_DATA_DIALOG: (Page, usize) = (Page::Settings, 13);
 
 const RELEASES_PAGE: &str = "https://github.com/henjicc/say-it/releases";
-const RELEASES_LATEST_API: &str = "https://api.github.com/repos/henjicc/say-it/releases/latest";
-const RELEASES_LIST_API: &str =
-    "https://api.github.com/repos/henjicc/say-it/releases?per_page=20";
-const MAX_RELEASE_BODY_BYTES: usize = 2 * 1024 * 1024;
 const CUSTOM_ROOT_SUBDIR: &str = "SayItBetaData";
 const FORBIDDEN_PROD_NAMES: &[&str] = &["SayItData", "com.henjicc.sayit"];
 const POINTER_FILE: &str = "data-root.json";
@@ -38,7 +34,7 @@ const MAX_BUNDLE_TOTAL_BYTES: usize = 32 * 1024 * 1024;
 
 /// 可随 `effective_data_dir()` 迁移且重启后实际生效的条目白名单（绝不包含 `credentials/` 与 `data-root.json`）。
 const MIGRATABLE_FILES: &[&str] = &["mcp-config.json", "persona-proposal.json"];
-const MIGRATABLE_DIRS: &[&str] = &["model-packs", "cues", "logs", "meetings", "dev-traces"];
+const MIGRATABLE_DIRS: &[&str] = &["model-packs", "cues", "logs", "meetings", "dev-traces", "ime"];
 /// 仅在执行测试版完整重置时额外清理的默认私有目录子项（`sayit-sdk` 固定读取默认私有目录下的插件）。
 const RESETTABLE_DEFAULT_DIRS: &[&str] = &["connectors"];
 
@@ -84,7 +80,14 @@ pub struct ReleaseInfo {
 pub struct UpdateSnapshot {
     pub checking: bool,
     pub checked: bool,
+    pub source: Option<String>,
     pub available: Option<ReleaseInfo>,
+    pub(crate) wire_available: Option<crate::engine::cloud::wire::WireAvailableUpdate>,
+    pub downloading: bool,
+    pub downloaded_bytes: u64,
+    pub total_bytes: u64,
+    pub ready_path: Option<PathBuf>,
+    pub installing: bool,
     pub error: String,
 }
 
@@ -749,190 +752,283 @@ pub(crate) fn build_diagnostic_bundle(
     write_zip_store(&refs)
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct SemVer {
-    core: Vec<u64>,
-    pre: Option<Vec<String>>,
+fn updates_dir() -> Result<PathBuf, String> {
+    effective_data_dir()
+        .map(|root| root.join("updates"))
+        .ok_or_else(|| "无法定位更新缓存目录".to_owned())
 }
 
-fn parse_semver(raw: &str) -> Option<SemVer> {
-    let trimmed = raw.trim().trim_start_matches(['v', 'V']);
-    let without_build = trimmed.split('+').next()?.trim();
-    if without_build.is_empty() {
-        return None;
-    }
-    let (core_str, pre_str) = match without_build.split_once('-') {
-        Some((c, p)) => (c, Some(p)),
-        None => (without_build, None),
+fn wire_to_release_info(w: &crate::engine::cloud::wire::WireAvailableUpdate) -> ReleaseInfo {
+    let published_at = w
+        .pub_date
+        .split('T')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+    let html_url = if w.release_url.starts_with("https://") {
+        w.release_url.clone()
+    } else {
+        RELEASES_PAGE.to_owned()
     };
-    let core: Option<Vec<u64>> = core_str.split('.').map(|s| s.parse::<u64>().ok()).collect();
-    let core = core?;
-    if core.is_empty() {
-        return None;
+    ReleaseInfo {
+        version: w.version.clone(),
+        prerelease: w.prerelease,
+        published_at,
+        body: w.notes.trim().to_owned(),
+        html_url,
     }
-    let pre = pre_str.map(|p| {
-        p.split('.')
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .collect::<Vec<_>>()
-    });
-    Some(SemVer { core, pre })
 }
 
-fn cmp_semver(a: &SemVer, b: &SemVer) -> std::cmp::Ordering {
-    let max_len = a.core.len().max(b.core.len());
-    for i in 0..max_len {
-        let av = a.core.get(i).copied().unwrap_or(0);
-        let bv = b.core.get(i).copied().unwrap_or(0);
-        match av.cmp(&bv) {
-            std::cmp::Ordering::Equal => {}
-            ord => return ord,
-        }
+pub fn cancel_update_download(s: Studio) {
+    let slot = s.update_cancel.get();
+    if let Ok(mut guard) = slot.lock()
+        && let Some(flag) = guard.take()
+    {
+        flag.store(true, Ordering::Release);
     }
-    match (&a.pre, &b.pre) {
-        (None, None) => std::cmp::Ordering::Equal,
-        (None, Some(_)) => std::cmp::Ordering::Greater,
-        (Some(_), None) => std::cmp::Ordering::Less,
-        (Some(ap), Some(bp)) => {
-            for (ai, bi) in ap.iter().zip(bp.iter()) {
-                let ord = match (ai.parse::<u64>(), bi.parse::<u64>()) {
-                    (Ok(an), Ok(bn)) => an.cmp(&bn),
-                    (Ok(_), Err(_)) => std::cmp::Ordering::Less,
-                    (Err(_), Ok(_)) => std::cmp::Ordering::Greater,
-                    (Err(_), Err(_)) => ai.cmp(bi),
-                };
-                if ord != std::cmp::Ordering::Equal {
-                    return ord;
+}
+
+pub fn check_updates_now(s: Studio, manual: bool) {
+    if s.preview {
+        return;
+    }
+    let busy = s
+        .update_check
+        .with_untracked(|u| u.checking || u.downloading || u.installing);
+    if busy {
+        return;
+    }
+    let Ok(dir) = updates_dir() else {
+        if manual {
+            s.update_check
+                .update(|u| u.error = "无法定位更新缓存目录".into());
+        }
+        return;
+    };
+    let channel = s.prefs.with_untracked(|p| p.updater.channel.clone());
+    let version = app_version().to_owned();
+    let my_gen = s.update_gen.with(|g| {
+        *g = g.wrapping_add(1);
+        *g
+    });
+    s.update_check.update(|u| {
+        u.checking = true;
+        if manual {
+            u.error.clear();
+        }
+    });
+    spawn(async move {
+        let res = nsh_core::element::blocking(move || {
+            engine::cloud::updater_check(version, Some(channel), dir)
+        })
+        .await
+        .map_err(|e| e.to_string())
+        .and_then(|r| r);
+
+        if s.update_gen.get() != my_gen {
+            return;
+        }
+        s.update_check.update(|u| {
+            if u.downloading || u.installing {
+                u.checking = false;
+                return;
+            }
+            u.checking = false;
+            match res {
+                Ok(engine::cloud::wire::UpdaterReply::UpToDate { source }) => {
+                    u.checked = true;
+                    u.source = source;
+                    u.available = None;
+                    u.wire_available = None;
+                    u.ready_path = None;
+                    u.downloaded_bytes = 0;
+                    u.total_bytes = 0;
+                    u.error.clear();
+                }
+                Ok(engine::cloud::wire::UpdaterReply::Available {
+                    source,
+                    available,
+                    ready_path,
+                }) => {
+                    u.checked = true;
+                    u.source = Some(source);
+                    u.available = Some(wire_to_release_info(&available));
+                    u.total_bytes = available.size_bytes;
+                    u.downloaded_bytes = if ready_path.is_some() {
+                        available.size_bytes
+                    } else {
+                        0
+                    };
+                    u.ready_path = ready_path;
+                    u.wire_available = Some(available);
+                    u.error.clear();
+                }
+                Ok(_) => {
+                    if manual {
+                        u.error = "无效的更新检查响应".into();
+                    }
+                }
+                Err(err) => {
+                    if manual {
+                        u.error = err;
+                    }
                 }
             }
-            ap.len().cmp(&bp.len())
-        }
-    }
-}
-
-pub(crate) fn is_newer_semver(candidate: &str, current: &str) -> bool {
-    let (Some(cand), Some(curr)) = (parse_semver(candidate), parse_semver(current)) else {
-        return false;
-    };
-    cmp_semver(&cand, &curr) == std::cmp::Ordering::Greater
-}
-
-pub(crate) fn parse_latest_release(
-    releases: &[serde_json::Value],
-    channel: &str,
-    current_version: &str,
-) -> Option<ReleaseInfo> {
-    let allow_pre = channel == "beta";
-    let mut best: Option<(SemVer, ReleaseInfo)> = None;
-    for item in releases {
-        if item["draft"].as_bool().unwrap_or(false) {
-            continue;
-        }
-        let pre = item["prerelease"].as_bool().unwrap_or(false);
-        if pre && !allow_pre {
-            continue;
-        }
-        let tag = item["tag_name"].as_str().unwrap_or("").trim();
-        let ver = tag.trim_start_matches(['v', 'V']);
-        if !is_newer_semver(ver, current_version) {
-            continue;
-        }
-        let Some(parsed) = parse_semver(ver) else {
-            continue;
-        };
-        if best
-            .as_ref()
-            .is_some_and(|(cur, _)| cmp_semver(&parsed, cur) != std::cmp::Ordering::Greater)
-        {
-            continue;
-        }
-        let html_url = item["html_url"]
-            .as_str()
-            .filter(|u| u.starts_with("https://"))
-            .unwrap_or(RELEASES_PAGE)
-            .to_owned();
-        let published_at = item["published_at"]
-            .as_str()
-            .unwrap_or("")
-            .split('T')
-            .next()
-            .unwrap_or("")
-            .to_owned();
-        let body = item["body"].as_str().unwrap_or("").trim().to_owned();
-        best = Some((
-            parsed,
-            ReleaseInfo {
-                version: ver.to_owned(),
-                prerelease: pre,
-                published_at,
-                body,
-                html_url,
-            },
-        ));
-    }
-    best.map(|(_, info)| info)
-}
-
-async fn fetch_latest_release(channel: String) -> Result<Option<ReleaseInfo>, String> {
-    let version = app_version();
-    let policy = reqwest::redirect::Policy::custom(|attempt| {
-        if attempt.previous().len() >= 5 {
-            return attempt.error("重定向次数过多");
-        }
-        if attempt.url().scheme() != "https" {
-            return attempt.error("已拒绝非 HTTPS 重定向");
-        }
-        attempt.follow()
+        });
     });
-    let client = reqwest::Client::builder()
-        .redirect(policy)
-        .timeout(Duration::from_secs(10))
-        .user_agent(format!("SayIt-NSH/{version}"))
-        .build()
-        .map_err(|_| "无法初始化更新检查客户端")?;
-    let url = if channel == "beta" {
-        RELEASES_LIST_API
-    } else {
-        RELEASES_LATEST_API
-    };
-    let mut resp = client
-        .get(url)
-        .header("Accept", "application/vnd.github+json")
-        .send()
-        .await
-        .map_err(|e| {
-            if e.is_timeout() {
-                "检查更新超时，请稍后重试".to_owned()
-            } else {
-                "无法连接更新服务器，请检查网络".to_owned()
-            }
-        })?;
-    if !resp.status().is_success() {
-        return Err(format!("检查更新失败（HTTP {}）", resp.status().as_u16()));
-    }
-    if resp
-        .content_length()
-        .is_some_and(|n| n > MAX_RELEASE_BODY_BYTES as u64)
-    {
-        return Err("更新响应体积超出限制".into());
-    }
-    let mut buf = Vec::new();
-    while let Some(chunk) = resp.chunk().await.map_err(|_| "读取更新响应失败")? {
-        if buf.len().saturating_add(chunk.len()) > MAX_RELEASE_BODY_BYTES {
-            return Err("更新响应体积超出限制".into());
-        }
-        buf.extend_from_slice(&chunk);
-    }
-    let val: serde_json::Value = serde_json::from_slice(&buf).map_err(|_| "更新信息格式不正确")?;
-    let list = match val {
-        serde_json::Value::Array(arr) => arr,
-        obj @ serde_json::Value::Object(_) => vec![obj],
-        _ => return Err("更新信息格式不正确".into()),
-    };
-    Ok(parse_latest_release(&list, &channel, version))
 }
 
-/// 启动后若开启「自动检查更新」，静默执行一次版本查询（网络失败不弹窗打扰）。
+fn start_update_download(s: Studio) {
+    if s.preview {
+        return;
+    }
+    let Some(wire) = s.update_check.with_untracked(|u| {
+        (!u.downloading && !u.installing)
+            .then(|| u.wire_available.clone())
+            .flatten()
+    }) else {
+        return;
+    };
+    let dir = match updates_dir() {
+        Ok(d) => d,
+        Err(e) => {
+            s.update_check.update(|u| u.error = e);
+            return;
+        }
+    };
+    let cancel = std::sync::Arc::new(crate::cancellation::CancellationFlag::new(false));
+    if let Ok(mut guard) = s.update_cancel.get().lock() {
+        if let Some(prev) = guard.replace(cancel.clone()) {
+            prev.store(true, Ordering::Release);
+        }
+    }
+    s.update_check.update(|u| {
+        u.downloading = true;
+        u.downloaded_bytes = 0;
+        u.total_bytes = wire.size_bytes;
+        u.ready_path = None;
+        u.error.clear();
+    });
+    spawn(async move {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let cancel_run = cancel.clone();
+        let work = nsh_core::element::blocking(move || {
+            engine::cloud::updater_download(wire, dir, &cancel_run, |downloaded, total| {
+                let _ = tx.send((downloaded, total));
+            })
+        });
+        tokio::pin!(work);
+        let res = loop {
+            tokio::select! {
+                Some((downloaded, total)) = rx.recv() => {
+                    s.update_check.update(|u| {
+                        u.downloaded_bytes = downloaded;
+                        if total > 0 {
+                            u.total_bytes = total;
+                        }
+                    });
+                }
+                done = &mut work => break done.map_err(|e| e.to_string()).and_then(|r| r),
+            }
+        };
+        if let Ok(mut guard) = s.update_cancel.get().lock()
+            && guard
+                .as_ref()
+                .is_some_and(|cur| std::sync::Arc::ptr_eq(cur, &cancel))
+        {
+            guard.take();
+        }
+        let cancelled = cancel.load(Ordering::Acquire);
+        s.update_check.update(|u| {
+            u.downloading = false;
+            match res {
+                Ok(path) => {
+                    u.ready_path = Some(path);
+                    u.downloaded_bytes = u.total_bytes;
+                    u.error.clear();
+                }
+                Err(_) if cancelled => {
+                    u.downloaded_bytes = 0;
+                    u.error.clear();
+                }
+                Err(err) => {
+                    u.error = err;
+                }
+            }
+        });
+        s.finish_exit();
+    });
+}
+
+fn install_downloaded_update(s: Studio) {
+    if s.preview {
+        return;
+    }
+    #[cfg(windows)]
+    if s.busy.get_untracked().is_some()
+        || s.downloads.progress.get_untracked().is_some()
+        || s.plugins.busy.get_untracked()
+        || s.broadcast.busy.get_untracked()
+    {
+        s.update_check.update(|u| {
+            u.error = "请先结束当前录音、转写、字幕输出或下载任务后再安装更新".into();
+        });
+        return;
+    }
+    let Some(wire) = s.update_check.with_untracked(|u| {
+        (!u.downloading && !u.installing && u.ready_path.is_some())
+            .then(|| u.wire_available.clone())
+            .flatten()
+    }) else {
+        return;
+    };
+    let dir = match updates_dir() {
+        Ok(d) => d,
+        Err(e) => {
+            s.update_check.update(|u| u.error = e);
+            return;
+        }
+    };
+    s.update_check.update(|u| {
+        u.installing = true;
+        u.error.clear();
+    });
+    spawn(async move {
+        let filename = wire.filename.clone();
+        let size_bytes = wire.size_bytes;
+        let sha256 = wire.sha256.clone();
+        let res = nsh_core::element::blocking(move || {
+            engine::cloud::updater_install(dir, filename, size_bytes, sha256)
+        })
+        .await
+        .map_err(|e| e.to_string())
+        .and_then(|r| r);
+        match res {
+            Ok(()) => {
+                #[cfg(windows)]
+                {
+                    s.message.set("安装程序已启动，即将退出以完成更新…".into());
+                    s.quit();
+                }
+                #[cfg(not(windows))]
+                {
+                    s.update_check.update(|u| u.installing = false);
+                    s.message
+                        .set("已打开安装包映像，请将应用拖入「应用程序」文件夹完成更新".into());
+                }
+            }
+            Err(err) => {
+                s.update_check.update(|u| {
+                    u.installing = false;
+                    u.error = err;
+                });
+            }
+        }
+    });
+}
+
+/// 启动后若开启「自动检查更新」，静默执行一次已签名清单校验（网络失败不弹窗打扰）。
 pub fn watch_updates(s: Studio) {
     if s.preview {
         return;
@@ -945,17 +1041,7 @@ pub fn watch_updates(s: Studio) {
         if s.update_check.with_untracked(|u| u.checking || u.checked) {
             return;
         }
-        let channel = s.prefs.with_untracked(|p| p.updater.channel.clone());
-        s.update_check.update(|u| u.checking = true);
-        let res = fetch_latest_release(channel).await;
-        s.update_check.update(|u| {
-            u.checking = false;
-            if let Ok(avail) = res {
-                u.checked = true;
-                u.available = avail;
-                u.error.clear();
-            }
-        });
+        check_updates_now(s, false);
     });
 }
 
@@ -1594,30 +1680,7 @@ pub fn mcp_section(s: Studio) -> View {
 pub fn update_section(s: Studio) -> View {
     let t = theme();
     let version = app_version();
-    let check_now = move || {
-        if s.preview || s.update_check.with_untracked(|u| u.checking) {
-            return;
-        }
-        let channel = s.prefs.with_untracked(|p| p.updater.channel.clone());
-        s.update_check.update(|u| {
-            u.checking = true;
-            u.error.clear();
-        });
-        spawn(async move {
-            let res = fetch_latest_release(channel).await;
-            s.update_check.update(|u| {
-                u.checking = false;
-                u.checked = true;
-                match res {
-                    Ok(avail) => {
-                        u.available = avail;
-                        u.error.clear();
-                    }
-                    Err(e) => u.error = e,
-                }
-            });
-        });
-    };
+    let check_now = move || check_updates_now(s, true);
 
     view()
         .child(group("软件更新").pt(px(22.)).pb(px(6.)))
@@ -1631,18 +1694,15 @@ pub fn update_section(s: Studio) -> View {
                         .items_center()
                         .gap(px(8.))
                         .child(line(format!("v{version}"), 13., t.muted))
-                        .child(
-                            view()
-                                .rounded(px(4.))
-                                .border_1()
-                                .border_color(rgb(t.line))
-                                .bg(rgb(t.surface))
-                                .px(px(6.))
-                                .py(px(1.))
-                                .child(line("测试版", 11., t.muted)),
-                        )
                         .child(if let Some(rel) = snap.available.clone() {
-                            button(&format!("查看 v{}", rel.version), true, move || {
+                            let label = if snap.ready_path.is_some() {
+                                format!("安装 v{}", rel.version)
+                            } else if snap.downloading {
+                                "下载中…".into()
+                            } else {
+                                format!("更新 v{}", rel.version)
+                            };
+                            button(&label, true, move || {
                                 s.modal.set(Some(UPDATE_DIALOG));
                             })
                         } else {
@@ -1667,11 +1727,15 @@ pub fn update_section(s: Studio) -> View {
                 .when_some(
                     snap.error.is_empty().then_some(snap.available).flatten(),
                     |v, rel| {
-                        v.child(line(
-                            format!("发现新版本 v{}，点击查看更新说明", rel.version),
-                            12.,
-                            t.accent,
-                        ))
+                        let hint = if snap.ready_path.is_some() {
+                            format!("新版本 v{} 安装包已校验就绪，点击立即安装", rel.version)
+                        } else if snap.downloading && snap.total_bytes > 0 {
+                            let pct = (snap.downloaded_bytes * 100 / snap.total_bytes).min(100);
+                            format!("正在下载 v{}（{pct}%）", rel.version)
+                        } else {
+                            format!("发现新版本 v{}，点击查看更新说明并下载", rel.version)
+                        };
+                        v.child(line(hint, 12., t.accent))
                     },
                 )
         }))
@@ -1682,10 +1746,17 @@ pub fn update_section(s: Studio) -> View {
                     &["正式版", "测试版"],
                     move || usize::from(s.prefs.with(|p| p.updater.channel == "beta")),
                     move |i| {
+                        if s.update_check
+                            .with_untracked(|u| u.downloading || u.installing)
+                        {
+                            s.message.set("正在下载或安装更新，暂无法切换通道".into());
+                            return;
+                        }
                         let next = if i == 1 { "beta" } else { "stable" };
                         let changed = s.prefs.with_untracked(|p| p.updater.channel != next);
                         s.prefs.update(|p| p.updater.channel = next.into());
                         if changed {
+                            s.update_gen.with(|g| *g = g.wrapping_add(1));
                             s.update_check.set(UpdateSnapshot::default());
                         }
                     },
@@ -1705,7 +1776,7 @@ pub fn update_section(s: Studio) -> View {
                 move || s.prefs.update(|p| p.updater.auto_check = !p.updater.auto_check),
             )
             .tooltip(line(
-                "默认开启。启动后静默检查新版本并提示，不会在后台强制替换测试版或正式版程序。",
+                "默认开启。启动后自动验证已签名更新清单并提示新版本，不会在未经确认时强制安装。",
                 12.,
                 t.fg,
             )),
@@ -1715,79 +1786,179 @@ pub fn update_section(s: Studio) -> View {
 pub fn update_dialog(s: Studio) -> View {
     let t = theme();
     let version = app_version();
-    let snap = s.update_check.get();
     let close = move || s.modal.set(None);
-    let mut body = view().gap(px(14.));
-    if let Some(rel) = snap.available {
-        let url = rel.html_url.clone();
-        body = body
-            .child(
-                view()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(8.))
-                    .child(
-                        line(format!("当前 v{version} → v{}", rel.version), 13.5, t.fg)
-                            .font_weight(FontWeight::MEDIUM),
-                    )
-                    .when(rel.prerelease, |v| {
-                        v.child(
-                            view()
-                                .rounded(px(4.))
-                                .border_1()
-                                .border_color(rgb(t.line))
-                                .bg(rgb(t.surface))
-                                .px(px(6.))
-                                .py(px(1.))
-                                .child(line("测试版", 11., t.muted)),
+    view().child(dynamic(move || {
+        let snap = s.update_check.get();
+        let mut body = view().gap(px(14.));
+        if let Some(rel) = snap.available.clone() {
+            let url = rel.html_url.clone();
+            let has_package = snap.wire_available.is_some();
+            let size_text = snap
+                .wire_available
+                .as_ref()
+                .filter(|w| w.size_bytes > 0)
+                .map(|w| crate::model_list::bytes(w.size_bytes));
+            let source_label = snap.source.as_deref().map(|src| match src {
+                "cnb" => "CNB 镜像",
+                "github" => "GitHub",
+                other => other,
+            });
+            body = body
+                .child(
+                    view()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(
+                            line(format!("当前 v{version} → v{}", rel.version), 13.5, t.fg)
+                                .font_weight(FontWeight::MEDIUM),
                         )
+                        .when(rel.prerelease, |v| {
+                            v.child(
+                                view()
+                                    .rounded(px(4.))
+                                    .border_1()
+                                    .border_color(rgb(t.line))
+                                    .bg(rgb(t.surface))
+                                    .px(px(6.))
+                                    .py(px(1.))
+                                    .child(line("测试版", 11., t.muted)),
+                            )
+                        })
+                        .when(!rel.published_at.is_empty(), |v| {
+                            v.child(line(format!("发布于 {}", rel.published_at), 12., t.subtle))
+                        })
+                        .when_some(size_text, |v, sz| v.child(line(sz, 12., t.subtle)))
+                        .when_some(source_label, |v, src| {
+                            v.child(line(format!("源：{src}"), 12., t.faint))
+                        }),
+                )
+                .child(
+                    text(if rel.body.is_empty() {
+                        "暂无文字更新说明，可前往发布页查看完整变更。".to_owned()
+                    } else {
+                        rel.body
                     })
-                    .when(!rel.published_at.is_empty(), |v| {
-                        v.child(line(format!("发布于 {}", rel.published_at), 12., t.subtle))
-                    }),
-            )
-            .child(
-                text(if rel.body.is_empty() {
-                    "暂无文字更新说明，可前往发布页查看完整变更。".to_owned()
+                    .font_family(FONT)
+                    .text_size(px(13.))
+                    .line_height(nsh_core::LineHeight::Multiple(1.6))
+                    .text_color(rgb(t.muted)),
+                );
+
+            if snap.downloading {
+                let ratio = if snap.total_bytes > 0 {
+                    (snap.downloaded_bytes as f32 / snap.total_bytes as f32).clamp(0.03, 1.0)
                 } else {
-                    rel.body
-                })
-                .font_family(FONT)
-                .text_size(px(13.))
-                .line_height(nsh_core::LineHeight::Multiple(1.6))
-                .text_color(rgb(t.muted)),
-            )
-            .child(line(
-                "原生测试版不执行自动覆盖安装，以避免影响正在运行的正式版。",
-                12.,
-                t.subtle,
-            ))
-            .child(
-                view()
-                    .flex_row()
-                    .justify_end()
-                    .gap(px(8.))
+                    0.12
+                };
+                let status_text = if snap.total_bytes > 0 {
+                    let pct = (snap.downloaded_bytes * 100 / snap.total_bytes).min(100);
+                    format!(
+                        "正在下载并校验安装包… {} / {}（{pct}%）",
+                        crate::model_list::bytes(snap.downloaded_bytes),
+                        crate::model_list::bytes(snap.total_bytes)
+                    )
+                } else {
+                    "正在连接下载镜像…".into()
+                };
+                body = body.child(
+                    view()
+                        .gap(px(6.))
+                        .child(line(status_text, 12., t.muted))
+                        .child(
+                            view()
+                                .h(px(6.))
+                                .rounded_full()
+                                .bg(rgb(t.strong))
+                                .child(
+                                    view()
+                                        .h_full()
+                                        .w(relative(ratio))
+                                        .rounded_full()
+                                        .bg(rgb(t.accent)),
+                                ),
+                        ),
+                );
+            } else if snap.ready_path.is_some() {
+                body = body.child(line(
+                    "安装包已完成 SHA-256 完整性校验，点击「立即安装」启动安装程序。",
+                    12.,
+                    if dark() { t.success } else { 0x047857 },
+                ));
+            } else if !snap.error.is_empty() {
+                body = body.child(
+                    text(snap.error.clone())
+                        .font_family(FONT)
+                        .text_size(px(12.))
+                        .line_height(nsh_core::LineHeight::Multiple(1.5))
+                        .text_color(rgb(RED)),
+                );
+            }
+
+            let mut footer = view()
+                .flex_row()
+                .justify_end()
+                .items_center()
+                .gap(px(8.));
+
+            if snap.downloading {
+                footer = footer
+                    .child(secondary("后台继续", close))
+                    .child(secondary("取消下载", move || cancel_update_download(s)));
+            } else if let Some(ready) = snap.ready_path.clone() {
+                let dir = ready.parent().map(Path::to_path_buf);
+                footer = footer
+                    .child(secondary("稍后", close))
+                    .when_some(dir, |v, folder| {
+                        v.child(secondary("打开目录", move || {
+                            let target = folder.clone();
+                            spawn(async move {
+                                let _ = nsh_core::element::open_path(target).await;
+                            });
+                        }))
+                    })
+                    .child(
+                        button(
+                            if snap.installing {
+                                "正在启动…"
+                            } else {
+                                "立即安装"
+                            },
+                            true,
+                            move || install_downloaded_update(s),
+                        )
+                        .disabled(snap.installing),
+                    );
+            } else {
+                let web_url = url.clone();
+                footer = footer
                     .child(secondary("关闭", close))
-                    .child(button("网页下载", true, move || {
-                        let link = url.clone();
+                    .child(secondary("网页下载", move || {
+                        let link = web_url.clone();
                         spawn(async move {
                             if !nsh_core::element::open_url(&link).await {
                                 s.message.set("无法打开发布页面".into());
                             }
                         });
-                    })),
-            );
-    } else {
-        body = body
-            .child(line("全部已是最新版本", 14., t.fg))
-            .child(
-                view()
-                    .flex_row()
-                    .justify_end()
-                    .child(button("关闭", true, close)),
-            );
-    }
-    body
+                    }))
+                    .when(has_package, |v| {
+                        v.child(button("下载更新", true, move || start_update_download(s)))
+                    });
+            }
+            body = body.child(footer);
+        } else {
+            body = body
+                .child(line("全部已是最新版本", 14., t.fg))
+                .child(
+                    view()
+                        .flex_row()
+                        .justify_end()
+                        .child(button("关闭", true, close)),
+                );
+        }
+        body
+    }))
 }
 
 fn level_bar_row(level: Signal<f32>, threshold: impl Fn() -> f32 + Copy + 'static) -> View {
@@ -2419,10 +2590,24 @@ pub fn reset_data_dialog(s: Studio) -> View {
                             close();
                             return;
                         }
+                        let ime_busy = {
+                            #[cfg(windows)]
+                            {
+                                s.ime.busy.get_untracked()
+                            }
+                            #[cfg(not(windows))]
+                            {
+                                false
+                            }
+                        };
                         if s.busy.get_untracked().is_some()
                             || s.downloads.progress.get_untracked().is_some()
+                            || s.plugins.busy.get_untracked()
+                            || s.update_check
+                                .with_untracked(|u| u.downloading || u.installing)
+                            || ime_busy
                         {
-                            err_msg.set("请先结束当前录音、转写或模型下载任务后再重置".into());
+                            err_msg.set("请先结束当前录音、转写、输入法、插件或更新下载任务后再重置".into());
                             return;
                         }
                         let (Some(default_root), Some(active_root)) =
@@ -2434,6 +2619,10 @@ pub fn reset_data_dialog(s: Studio) -> View {
                         s.resetting.set(true);
                         err_msg.set(String::new());
                         spawn(async move {
+                            // 重置前必须关闭插件登录窗口与输入法服务，释放 connectors/plugin-webviews 与 ime/ 文件句柄。
+                            s.plugins.close_login_and_wait(None).await;
+                            #[cfg(windows)]
+                            s.ime.stop_and_wait().await;
                             let res = nsh_core::element::blocking(move || {
                                 reset_isolated_test_data(&default_root, &active_root)
                             })
@@ -2626,46 +2815,27 @@ mod tests {
     }
 
     #[test]
-    fn semver_and_parse_latest_release_never_suggest_downgrade() {
-        assert!(is_newer_semver("2.2.6", "2.2.5"));
-        assert!(is_newer_semver("2.3.0-beta.1", "2.2.5"));
-        assert!(is_newer_semver("2.3.0", "2.3.0-beta.1"));
-        assert!(is_newer_semver("2.3.0-beta.10", "2.3.0-beta.2"));
-        assert!(!is_newer_semver("2.2.6", "2.3.0-beta.1"));
-        assert!(!is_newer_semver("2.2.5", "2.2.5"));
+    fn wire_release_info_sanitizes_date_and_non_https_release_url() {
+        let valid = crate::engine::cloud::wire::WireAvailableUpdate {
+            version: "2.3.0-beta.1".into(),
+            tag: "v2.3.0-beta.1".into(),
+            pub_date: "2026-12-18T10:00:00Z".into(),
+            prerelease: true,
+            notes: "  更新内容  ".into(),
+            release_url: "https://github.com/henjicc/say-it/releases/tag/v2.3.0-beta.1".into(),
+            filename: "SayIt_2.3.0-beta.1_x64-setup.exe".into(),
+            size_bytes: 1024,
+            sha256: "0".repeat(64),
+            urls: vec![],
+        };
+        let info = wire_to_release_info(&valid);
+        assert_eq!(info.version, "2.3.0-beta.1");
+        assert_eq!(info.published_at, "2026-12-18");
+        assert_eq!(info.body, "更新内容");
+        assert_eq!(info.html_url, valid.release_url);
 
-        let releases = vec![
-            serde_json::json!({
-                "tag_name": "v2.4.0-draft",
-                "draft": true,
-                "prerelease": false,
-                "body": "draft"
-            }),
-            serde_json::json!({
-                "tag_name": "v2.3.0-beta.1",
-                "draft": false,
-                "prerelease": true,
-                "published_at": "2026-12-01T10:00:00Z",
-                "html_url": "https://github.com/henjicc/say-it/releases/tag/v2.3.0-beta.1",
-                "body": "beta notes"
-            }),
-            serde_json::json!({
-                "tag_name": "v2.2.6",
-                "draft": false,
-                "prerelease": false,
-                "published_at": "2026-11-20T10:00:00Z",
-                "html_url": "https://github.com/henjicc/say-it/releases/tag/v2.2.6",
-                "body": "stable notes"
-            }),
-        ];
-        let stable = parse_latest_release(&releases, "stable", "2.2.5").unwrap();
-        assert_eq!(stable.version, "2.2.6");
-        assert!(!stable.prerelease);
-        let beta = parse_latest_release(&releases, "beta", "2.2.5").unwrap();
-        assert_eq!(beta.version, "2.3.0-beta.1");
-        assert!(beta.prerelease);
-        // beta 用户切回 stable 通道时，不会误提示降级到 2.2.6。
-        assert!(parse_latest_release(&releases, "stable", "2.3.0-beta.1").is_none());
-        assert!(parse_latest_release(&releases, "stable", "2.2.6").is_none());
+        let mut bad_url = valid;
+        bad_url.release_url = "http://insecure.invalid/release".into();
+        assert_eq!(wire_to_release_info(&bad_url).html_url, RELEASES_PAGE);
     }
 }

@@ -367,13 +367,23 @@ where
 {
     crate::application::data_root::ensure_writable(app)?;
     let data_root = crate::application::data_root::data_root(app)?;
+    ensure_dictionary_ready_in(&data_root, on_progress).await
+}
 
+#[cfg(windows)]
+pub(crate) async fn ensure_dictionary_ready_in<F>(
+    data_root: &Path,
+    on_progress: F,
+) -> Result<ImeDirs, String>
+where
+    F: FnMut(ImeDownloadProgress),
+{
     let manifest = load_ime_pack_manifest()?;
     let dict = &manifest.components.dictionary;
     if dict.status != "ready" || dict.files.is_empty() {
         return Err("水杉词库清单尚未就绪".into());
     }
-    let dirs = default_ime_dirs(&data_root)?;
+    let dirs = default_ime_dirs(data_root)?;
     ensure_component_files(&dirs.resources, &dict.files, on_progress).await?;
     Ok(dirs)
 }

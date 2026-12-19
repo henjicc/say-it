@@ -740,17 +740,32 @@ fn Preview() -> impl IntoElement {
             s.modal.set(Some(crate::settings_ext::RESET_DATA_DIALOG));
         }
         Some("updatemodal") => {
+            let wire = engine::cloud::wire::WireAvailableUpdate {
+                version: "2.3.0-beta.1".into(),
+                tag: "v2.3.0-beta.1".into(),
+                pub_date: "2026-12-18".into(),
+                prerelease: true,
+                notes: "- 原生 NSH 主界面设置页与诊断工具完善\n- 接通 Windows TSF 输入法、签名更新安装与插件登录窗口\n- 优化云端多密钥与 ACP Agent 管理".into(),
+                release_url: "https://github.com/henjicc/say-it/releases".into(),
+                filename: "SayIt_2.3.0-beta.1_x64-setup.exe".into(),
+                size_bytes: 48 * 1024 * 1024,
+                sha256: "0".repeat(64),
+                urls: vec!["https://github.com/henjicc/say-it/releases".into()],
+            };
             s.update_check.set(crate::settings_ext::UpdateSnapshot {
                 checking: false,
                 checked: true,
+                source: Some("cnb".into()),
                 available: Some(crate::settings_ext::ReleaseInfo {
-                    version: "2.3.0-beta.1".into(),
-                    prerelease: true,
-                    published_at: "2026-12-18".into(),
-                    body: "- 原生 NSH 主界面设置页与诊断工具完善\n- 新增 Windows TSF 输入法（Beta）隔离配置面板\n- 优化云端多密钥与 ACP Agent 管理".into(),
-                    html_url: "https://github.com/henjicc/say-it/releases".into(),
+                    version: wire.version.clone(),
+                    prerelease: wire.prerelease,
+                    published_at: wire.pub_date.clone(),
+                    body: wire.notes.clone(),
+                    html_url: wire.release_url.clone(),
                 }),
-                error: String::new(),
+                wire_available: Some(wire),
+                total_bytes: 48 * 1024 * 1024,
+                ..Default::default()
             });
             s.modal.set(Some(crate::settings_ext::UPDATE_DIALOG));
         }

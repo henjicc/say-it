@@ -556,7 +556,7 @@ impl MsimeEngine {
     }
 
     #[cfg(windows)]
-    pub(super) fn set_model(&self, model: Result<neural::Model, String>) {
+    pub(crate) fn set_model(&self, model: Result<neural::Model, String>) {
         if let Some(inner) = self
             .inner
             .lock()
@@ -576,7 +576,7 @@ impl MsimeEngine {
     }
 
     #[cfg(windows)]
-    pub(super) fn model_status(&self) -> Option<Result<&'static str, String>> {
+    pub(crate) fn model_status(&self) -> Option<Result<&'static str, String>> {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let inner = guard.as_ref()?;
         if !inner.mode.uses_msime() {

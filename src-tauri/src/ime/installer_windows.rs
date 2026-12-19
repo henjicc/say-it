@@ -248,13 +248,23 @@ fn expected_tsf_sha256(manifest: &WindowsImeManifest, filename: &str) -> Result<
 
 pub(crate) async fn ensure_tsf_dlls_cached<F>(
     app: &tauri::AppHandle,
-    mut on_progress: F,
+    on_progress: F,
 ) -> Result<PathBuf, String>
 where
     F: FnMut(ImeDownloadProgress),
 {
     crate::application::data_root::ensure_writable(app)?;
+    let root = crate::application::data_root::data_root(app)?;
+    ensure_tsf_dlls_cached_in(&root, on_progress).await
+}
 
+pub(crate) async fn ensure_tsf_dlls_cached_in<F>(
+    data_root: &Path,
+    mut on_progress: F,
+) -> Result<PathBuf, String>
+where
+    F: FnMut(ImeDownloadProgress),
+{
     let manifest = load_windows_ime_manifest()?;
     let tsf = manifest.components.tsf_shell;
     if tsf.status != "ready" || tsf.files.len() < 2 {
@@ -266,10 +276,7 @@ where
         .filter(|v| !v.is_empty())
         .ok_or_else(|| "Windows TSF 外壳清单缺少版本号".to_string())?;
 
-    let cache_dir = crate::application::data_root::data_root(app)?
-        .join("ime")
-        .join("tsf")
-        .join(version);
+    let cache_dir = data_root.join("ime").join("tsf").join(version);
     fs::create_dir_all(&cache_dir).map_err(|e| format!("创建输入法外壳缓存目录失败：{e}"))?;
 
     let total_bytes: u64 = tsf.files.iter().map(|f| f.size).sum();

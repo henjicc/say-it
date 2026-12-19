@@ -226,6 +226,8 @@ fn desktop_app() -> AnyElement {
     cleanup(system_mute::restore_system_mute_if_active);
     cues::configure(s);
     settings_ext::watch_updates(s);
+    #[cfg(windows)]
+    ime_panel::watch(s);
     let microphone = computed(move || s.prefs.with(|p| (p.mic.clone(), p.mic_hold)));
     effect(move || {
         let (name, hold) = microphone.get();

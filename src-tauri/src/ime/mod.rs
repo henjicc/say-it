@@ -9,7 +9,7 @@ pub(crate) mod dictionary;
 pub(crate) mod hotword_extractor;
 pub(crate) mod msime;
 #[cfg(windows)]
-mod neural;
+pub(crate) mod neural;
 pub(crate) mod pinyin_table;
 pub(crate) mod protocol;
 pub(crate) mod screen_context;

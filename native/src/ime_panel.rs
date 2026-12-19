@@ -1,6 +1,11 @@
 use super::*;
 use application::ImeSettings;
+use engine::cloud::{
+    self,
+    wire::{ImeControl, ImeWireSettings, ImeWireSnippet},
+};
 use picker::{Picker, dropdown};
+use std::sync::{Arc, Mutex};
 
 pub const TAB: usize = 7;
 pub const ICON: &str = "M2 5h20v14H2zM6 9h1m2 0h1m2 0h1m2 0h1m-9 5h10";
@@ -79,7 +84,6 @@ pub(crate) fn ranking_label(ime: &ImeSettings) -> &'static str {
         .map_or("水杉神经重排", |(_, l)| *l)
 }
 
-/// 仅以只读 `KEY_READ` 探测宿主机 Windows TSF 注册状态，绝不写入注册表、不启动 IPC、不触碰正式版文件。
 pub(crate) fn probe_host_tsf_registered() -> bool {
     use winreg::RegKey;
     use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_READ};
@@ -89,6 +93,544 @@ pub(crate) fn probe_host_tsf_registered() -> bool {
     let tip_key = format!(r"SOFTWARE\Microsoft\CTF\TIP\{CLSID}");
     hklm.open_subkey_with_flags(&clsid_key, KEY_READ).is_ok()
         && hklm.open_subkey_with_flags(&tip_key, KEY_READ).is_ok()
+}
+
+fn build_wire_settings(ime: &ImeSettings) -> ImeWireSettings {
+    ImeWireSettings {
+        enabled: ime.enabled,
+        shuangpin_schema: ime.shuangpin_scheme.clone(),
+        page_size: ime.page_size,
+        fuzzy_pinyin: ime.fuzzy_pinyin,
+        shift_toggle_en: ime.shift_toggle_en,
+        learning_enabled: ime.learning_enabled,
+        autocorrect_enabled: ime.autocorrect_enabled,
+        screen_hotwords_enabled: ime.screen_hotwords_enabled,
+        ranking_mode: ime.ranking_mode.clone(),
+        ai_correction_enabled: ime.ai_correction_enabled,
+    }
+}
+
+fn build_wire_snippets(p: &application::Preferences) -> Vec<ImeWireSnippet> {
+    if !p.snippets_enabled {
+        return Vec::new();
+    }
+    p.snippets
+        .iter()
+        .filter(|item| item.enabled && !item.content.trim().is_empty())
+        .map(|item| ImeWireSnippet {
+            trigger: item.trigger.clone(),
+            aliases: item.aliases.clone(),
+            shortcut_code: item.shortcut_code.clone(),
+            content: item.content.clone(),
+        })
+        .collect()
+}
+
+fn current_look(p: &application::Preferences) -> (bool, u32, u32) {
+    let is_dark = dark();
+    let bg = p
+        .colors
+        .background
+        .unwrap_or(if is_dark { 0x111114 } else { 0xffffff });
+    (is_dark, p.colors.accent, bg)
+}
+
+#[derive(Clone, Copy)]
+pub struct ImeRuntime {
+    daemon: Stored<Arc<Mutex<Option<cloud::ImeDaemon>>>>,
+    daemon_gen: Stored<u64>,
+    pub phase: Signal<String>,
+    pub progress: Signal<Option<(String, u64, u64)>>,
+    pub error: Signal<String>,
+    pub registered: Signal<bool>,
+    pub busy: Signal<bool>,
+    pub neural_tier: Signal<Option<String>>,
+    pub neural_error: Signal<String>,
+}
+
+impl ImeRuntime {
+    pub fn new(preview: bool) -> Self {
+        Self {
+            daemon: stored(Arc::new(Mutex::new(None))),
+            daemon_gen: stored(0),
+            phase: signal(if preview { "ready".into() } else { "idle".into() }),
+            progress: signal(None),
+            error: signal(String::new()),
+            registered: signal(preview),
+            busy: signal(false),
+            neural_tier: signal(preview.then(|| "6x256".into())),
+            neural_error: signal(String::new()),
+        }
+    }
+
+    pub fn stop_nonblocking(self) {
+        self.daemon_gen.with(|g| *g = g.wrapping_add(1));
+        let slot = self.daemon.get();
+        if let Ok(mut guard) = slot.try_lock()
+            && let Some(daemon) = guard.take()
+        {
+            daemon.stop_in_background();
+        } else {
+            let _ = std::thread::Builder::new()
+                .name("ime-stop-bg".into())
+                .spawn(move || {
+                    if let Ok(mut guard) = slot.lock()
+                        && let Some(daemon) = guard.take()
+                    {
+                        daemon.request_stop();
+                        drop(daemon);
+                    }
+                });
+        }
+        self.phase.try_set("idle".into());
+        self.progress.try_set(None);
+        self.neural_tier.try_set(None);
+        self.neural_error.try_set(String::new());
+    }
+
+    pub async fn stop_and_wait(self) {
+        self.daemon_gen.with(|g| *g = g.wrapping_add(1));
+        let slot = self.daemon.get();
+        let _ = nsh_core::element::blocking(move || {
+            if let Ok(mut guard) = slot.lock()
+                && let Some(daemon) = guard.take()
+            {
+                daemon.request_stop();
+                drop(daemon);
+            }
+        })
+        .await;
+        self.phase.try_set("idle".into());
+        self.progress.try_set(None);
+        self.neural_tier.try_set(None);
+        self.neural_error.try_set(String::new());
+    }
+
+    fn send_control(self, ctrl: ImeControl) {
+        let slot = self.daemon.get();
+        spawn(async move {
+            let dead = nsh_core::element::blocking(move || {
+                if let Ok(mut guard) = slot.lock()
+                    && let Some(daemon) = guard.as_ref()
+                {
+                    if !daemon.is_alive() {
+                        guard.take();
+                        return true;
+                    }
+                    let _ = daemon.send_control(&ctrl);
+                }
+                false
+            })
+            .await
+            .unwrap_or(false);
+            if dead && !self.busy.get_untracked() && self.phase.get_untracked() == "ready" {
+                self.phase.try_set("error".into());
+                self.error
+                    .try_set("输入法后台服务已退出，请点击「重新部署」恢复".into());
+                self.neural_tier.try_set(None);
+            }
+        });
+    }
+
+    fn sync_latest_controls(self, s: Studio) {
+        let snap = s.prefs.get_untracked();
+        let (is_dark, accent, bg) = current_look(&snap);
+        self.send_control(ImeControl::UpdateSettings(build_wire_settings(&snap.ime)));
+        self.send_control(ImeControl::UpdateSnippets(build_wire_snippets(&snap)));
+        self.send_control(ImeControl::SetLook {
+            dark: is_dark,
+            accent,
+            bg,
+        });
+    }
+
+    fn attach_event_listener(
+        self,
+        s: Studio,
+        epoch: u64,
+        mut ev_rx: tokio::sync::mpsc::UnboundedReceiver<cloud::ImeDaemonEvent>,
+    ) {
+        spawn(async move {
+            while let Some(ev) = ev_rx.recv().await {
+                if self.daemon_gen.get() != epoch {
+                    break;
+                }
+                match ev {
+                    cloud::ImeDaemonEvent::NeuralStatus { tier, error } => {
+                        self.neural_tier.try_set(tier);
+                        self.neural_error.try_set(error.unwrap_or_default());
+                    }
+                    cloud::ImeDaemonEvent::Exited => {
+                        if self.daemon_gen.get() == epoch
+                            && !self.busy.get_untracked()
+                            && self.phase.get_untracked() == "ready"
+                        {
+                            self.neural_tier.try_set(None);
+                            if s.prefs.with_untracked(|p| p.ime.enabled) {
+                                self.phase.try_set("error".into());
+                                self.error.try_set(
+                                    "输入法后台服务已意外退出，请点击「重新部署」恢复".into(),
+                                );
+                            } else {
+                                self.phase.try_set("idle".into());
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+        });
+    }
+
+    fn start_daemon(self, s: Studio, on_ready_msg: Option<&'static str>) {
+        if s.preview || self.busy.get_untracked() {
+            return;
+        }
+        let Some(data_root) = crate::settings_ext::effective_data_dir() else {
+            self.error.try_set("无法定位输入法数据目录".into());
+            self.phase.try_set("error".into());
+            return;
+        };
+        let epoch = self.daemon_gen.with(|g| {
+            *g = g.wrapping_add(1);
+            *g
+        });
+        self.busy.try_set(true);
+        self.error.try_set(String::new());
+        self.neural_tier.try_set(None);
+        self.neural_error.try_set(String::new());
+        self.phase.try_set("starting".into());
+        self.progress.try_set(None);
+        let prefs_snap = s.prefs.get_untracked();
+        let wire_settings = build_wire_settings(&prefs_snap.ime);
+        let wire_snippets = build_wire_snippets(&prefs_snap);
+        let (is_dark, accent, bg) = current_look(&prefs_snap);
+        let slot = self.daemon.get();
+        let (ev_tx, ev_rx) = tokio::sync::mpsc::unbounded_channel();
+        self.attach_event_listener(s, epoch, ev_rx);
+        spawn(async move {
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let slot_run = slot.clone();
+            let work = nsh_core::element::blocking(move || {
+                if let Ok(mut guard) = slot_run.lock()
+                    && let Some(prev) = guard.take()
+                {
+                    prev.request_stop();
+                    drop(prev);
+                }
+                let daemon = cloud::ImeDaemon::start(
+                    data_root,
+                    wire_settings,
+                    wire_snippets,
+                    is_dark,
+                    accent,
+                    bg,
+                    |phase, filename, downloaded, total| {
+                        let _ = tx.send((phase, filename, downloaded, total));
+                    },
+                    move |ev| {
+                        let _ = ev_tx.send(ev);
+                    },
+                )?;
+                if let Ok(mut guard) = slot_run.lock() {
+                    *guard = Some(daemon);
+                }
+                Ok::<(), String>(())
+            });
+            tokio::pin!(work);
+            let res = loop {
+                tokio::select! {
+                    Some((phase, filename, downloaded, total)) = rx.recv() => {
+                        self.phase.try_set(phase);
+                        self.progress.try_set(Some((filename, downloaded, total)));
+                    }
+                    done = &mut work => break done.map_err(|e| e.to_string()).and_then(|r| r),
+                }
+            };
+            self.progress.try_set(None);
+            self.busy.try_set(false);
+            match res {
+                Ok(()) => {
+                    self.registered.try_set(true);
+                    self.phase.try_set("ready".into());
+                    self.error.try_set(String::new());
+                    // 补发启动期间用户可能修改过的配置、短语与主题。
+                    self.sync_latest_controls(s);
+                    if let Some(msg) = on_ready_msg {
+                        s.message.try_set(msg.into());
+                    }
+                }
+                Err(err) => {
+                    self.phase.try_set("error".into());
+                    self.error.try_set(err);
+                    self.registered.try_set(probe_host_tsf_registered());
+                }
+            }
+        });
+    }
+
+    fn deploy_and_start(self, s: Studio, is_redeploy: bool) {
+        if s.preview {
+            s.prefs.update(|p| p.ime.enabled = true);
+            return;
+        }
+        if self.busy.get_untracked() {
+            return;
+        }
+        let Some(data_root) = crate::settings_ext::effective_data_dir() else {
+            self.error.try_set("无法定位输入法数据目录".into());
+            self.phase.try_set("error".into());
+            return;
+        };
+        let epoch = self.daemon_gen.with(|g| {
+            *g = g.wrapping_add(1);
+            *g
+        });
+        self.busy.try_set(true);
+        self.error.try_set(String::new());
+        self.neural_tier.try_set(None);
+        self.neural_error.try_set(String::new());
+        self.phase.try_set("downloading".into());
+        self.progress.try_set(None);
+        let prefs_snap = s.prefs.get_untracked();
+        let mut wire_settings = build_wire_settings(&prefs_snap.ime);
+        wire_settings.enabled = true;
+        let wire_snippets = build_wire_snippets(&prefs_snap);
+        let (is_dark, accent, bg) = current_look(&prefs_snap);
+        let slot = self.daemon.get();
+        let (ev_tx, ev_rx) = tokio::sync::mpsc::unbounded_channel();
+        self.attach_event_listener(s, epoch, ev_rx);
+        spawn(async move {
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let slot_run = slot.clone();
+            let work = nsh_core::element::blocking(move || {
+                // 先执行下载与提权注册，失败时不破坏原有运行态；确认成功后替换服务进程。
+                let registered = cloud::ime_register(
+                    data_root.clone(),
+                    |phase, filename, downloaded, total| {
+                        let _ = tx.send((phase, filename, downloaded, total));
+                    },
+                )?;
+                if !registered {
+                    return Err("系统输入法注册未完成，请重试".into());
+                }
+                let _ = tx.send(("starting".into(), String::new(), 0, 0));
+                if let Ok(mut guard) = slot_run.lock()
+                    && let Some(prev) = guard.take()
+                {
+                    prev.request_stop();
+                    drop(prev);
+                }
+                let daemon = cloud::ImeDaemon::start(
+                    data_root,
+                    wire_settings,
+                    wire_snippets,
+                    is_dark,
+                    accent,
+                    bg,
+                    |phase, filename, downloaded, total| {
+                        let _ = tx.send((phase, filename, downloaded, total));
+                    },
+                    move |ev| {
+                        let _ = ev_tx.send(ev);
+                    },
+                )?;
+                if let Ok(mut guard) = slot_run.lock() {
+                    *guard = Some(daemon);
+                }
+                Ok::<(), String>(())
+            });
+            tokio::pin!(work);
+            let res = loop {
+                tokio::select! {
+                    Some((phase, filename, downloaded, total)) = rx.recv() => {
+                        self.phase.try_set(phase);
+                        self.progress.try_set(Some((filename, downloaded, total)));
+                    }
+                    done = &mut work => break done.map_err(|e| e.to_string()).and_then(|r| r),
+                }
+            };
+            self.progress.try_set(None);
+            self.busy.try_set(false);
+            match res {
+                Ok(()) => {
+                    self.registered.try_set(true);
+                    self.phase.try_set("ready".into());
+                    self.error.try_set(String::new());
+                    s.prefs.update(|p| p.ime.enabled = true);
+                    self.sync_latest_controls(s);
+                    s.message.try_set(
+                        if is_redeploy {
+                            "说吧输入法已重新部署并就绪"
+                        } else {
+                            "说吧输入法已启用，按 Win + 空格切换使用"
+                        }
+                        .into(),
+                    );
+                }
+                Err(err) => {
+                    let still_reg = probe_host_tsf_registered();
+                    self.registered.try_set(still_reg);
+                    let daemon_still_alive = slot
+                        .lock()
+                        .ok()
+                        .and_then(|g| g.as_ref().map(|d| d.is_alive()))
+                        .unwrap_or(false);
+                    if is_redeploy {
+                        // 重新部署失败（例如取消 UAC）不误关原本已启用的偏好。
+                        self.phase.try_set(if daemon_still_alive {
+                            "ready".into()
+                        } else {
+                            "error".into()
+                        });
+                        self.error.try_set(err);
+                    } else {
+                        self.phase.try_set("error".into());
+                        self.error.try_set(err);
+                        s.prefs.update(|p| p.ime.enabled = false);
+                    }
+                }
+            }
+        });
+    }
+
+    fn enable(self, s: Studio) {
+        self.deploy_and_start(s, false);
+    }
+
+    fn disable(self, s: Studio) {
+        if s.preview {
+            s.prefs.update(|p| p.ime.enabled = false);
+            return;
+        }
+        if self.busy.get_untracked() {
+            return;
+        }
+        self.busy.try_set(true);
+        self.error.try_set(String::new());
+        self.phase.try_set("unregistering".into());
+        self.progress.try_set(None);
+        let slot = self.daemon.get();
+        spawn(async move {
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let slot_run = slot.clone();
+            let work = nsh_core::element::blocking(move || {
+                // 先提权卸载，用户取消 UAC 或卸载失败时不提前杀死正在工作的输入法服务。
+                let still_registered = cloud::ime_unregister(|phase, filename, downloaded, total| {
+                    let _ = tx.send((phase, filename, downloaded, total));
+                })?;
+                if !still_registered
+                    && let Ok(mut guard) = slot_run.lock()
+                    && let Some(prev) = guard.take()
+                {
+                    prev.request_stop();
+                    drop(prev);
+                }
+                Ok::<bool, String>(still_registered)
+            });
+            tokio::pin!(work);
+            let res = loop {
+                tokio::select! {
+                    Some((phase, filename, downloaded, total)) = rx.recv() => {
+                        self.phase.try_set(phase);
+                        self.progress.try_set(Some((filename, downloaded, total)));
+                    }
+                    done = &mut work => break done.map_err(|e| e.to_string()).and_then(|r| r),
+                }
+            };
+            self.progress.try_set(None);
+            self.busy.try_set(false);
+            let daemon_alive = slot
+                .lock()
+                .ok()
+                .and_then(|g| g.as_ref().map(|d| d.is_alive()))
+                .unwrap_or(false);
+            match res {
+                Ok(false) => {
+                    self.daemon_gen.with(|g| *g = g.wrapping_add(1));
+                    self.registered.try_set(false);
+                    self.phase.try_set("idle".into());
+                    self.error.try_set(String::new());
+                    self.neural_tier.try_set(None);
+                    self.neural_error.try_set(String::new());
+                    s.prefs.update(|p| p.ime.enabled = false);
+                    s.message.try_set("已停用并移除说吧输入法".into());
+                }
+                Ok(true) => {
+                    self.registered.try_set(true);
+                    self.phase.try_set(if daemon_alive {
+                        "ready".into()
+                    } else {
+                        "error".into()
+                    });
+                    self.error.try_set("系统输入法条目尚未移除，请重试".into());
+                }
+                Err(err) => {
+                    self.registered.try_set(probe_host_tsf_registered());
+                    self.phase.try_set(if daemon_alive {
+                        "ready".into()
+                    } else {
+                        "error".into()
+                    });
+                    self.error.try_set(err);
+                }
+            }
+        });
+    }
+
+    fn redeploy(self, s: Studio) {
+        self.deploy_and_start(s, true);
+    }
+}
+
+pub fn watch(s: Studio) {
+    if s.preview {
+        return;
+    }
+    let reg = probe_host_tsf_registered();
+    s.ime.registered.set(reg);
+    if s.prefs.with_untracked(|p| p.ime.enabled) && reg {
+        s.ime.start_daemon(s, None);
+    }
+
+    let ime_settings = computed(move || s.prefs.with(|p| p.ime.clone()));
+    effect(move || {
+        let next = ime_settings.get();
+        if !next.enabled {
+            if !s.ime.busy.get_untracked() && s.ime.phase.get_untracked() == "ready" {
+                s.ime.stop_nonblocking();
+            }
+            return;
+        }
+        if s.ime.phase.get_untracked() == "ready" {
+            s.ime
+                .send_control(ImeControl::UpdateSettings(build_wire_settings(&next)));
+        }
+    });
+
+    let snippets_sig = computed(move || s.prefs.with(|p| (p.snippets_enabled, p.snippets.clone())));
+    effect(move || {
+        let _ = snippets_sig.get();
+        if s.ime.phase.get_untracked() == "ready" {
+            let items = s.prefs.with_untracked(build_wire_snippets);
+            s.ime.send_control(ImeControl::UpdateSnippets(items));
+        }
+    });
+
+    let look_sig = computed(move || (dark(), s.prefs.with(|p| p.colors)));
+    effect(move || {
+        let _ = look_sig.get();
+        if s.ime.phase.get_untracked() == "ready" {
+            let (is_dark, accent, bg) = s.prefs.with_untracked(current_look);
+            s.ime.send_control(ImeControl::SetLook {
+                dark: is_dark,
+                accent,
+                bg,
+            });
+        }
+    });
+
+    cleanup(move || s.ime.stop_nonblocking());
 }
 
 pub(crate) fn beta_pill() -> View {
@@ -104,14 +646,39 @@ pub(crate) fn beta_pill() -> View {
         .child(line("Beta", 10.5, t.muted).font_weight(FontWeight::MEDIUM))
 }
 
-fn status_pill(enabled: bool) -> View {
+fn status_pill(phase: &str, enabled: bool) -> View {
     let t = theme();
-    let (label, bg_color, border_color, fg_color) = if enabled {
-        let tint = blend(t.bg, t.success, 14);
-        let fg = if dark() { t.success } else { 0x047857 };
-        ("已启用", tint, tint, fg)
-    } else {
-        ("未启用", t.surface, t.line, t.muted)
+    let (label, bg_color, border_color, fg_color) = match phase {
+        "downloading" => {
+            let tint = blend(t.bg, t.accent, 14);
+            ("下载中…", tint, tint, t.accent)
+        }
+        "registering" => {
+            let tint = blend(t.bg, t.accent, 14);
+            ("注册中…", tint, tint, t.accent)
+        }
+        "unregistering" => {
+            let tint = blend(t.bg, t.accent, 14);
+            ("移除中…", tint, tint, t.accent)
+        }
+        "starting" => {
+            let tint = blend(t.bg, t.accent, 14);
+            ("启动中…", tint, tint, t.accent)
+        }
+        "ready" if enabled => {
+            let tint = blend(t.bg, t.success, 14);
+            let fg = if dark() { t.success } else { 0x047857 };
+            ("已就绪", tint, tint, fg)
+        }
+        "error" => {
+            let tint = blend(t.bg, RED, 14);
+            ("异常", tint, tint, RED)
+        }
+        _ if enabled => {
+            let tint = blend(t.bg, 0xd97706, 14);
+            ("待部署", tint, tint, 0xd97706)
+        }
+        _ => ("未启用", t.surface, t.line, t.muted),
     };
     view()
         .flex_none()
@@ -124,30 +691,34 @@ fn status_pill(enabled: bool) -> View {
         .child(line(label, 11.5, fg_color).font_weight(FontWeight::MEDIUM))
 }
 
-fn ranking_status_note(ime: &ImeSettings, preview: bool) -> Option<String> {
+fn ranking_status_note(
+    ime: &ImeSettings,
+    ready: bool,
+    neural_tier: Option<&str>,
+    neural_error: &str,
+) -> Option<String> {
     let neural = matches!(ime.ranking_mode.as_str(), "msime" | "hybrid");
     let semantic = matches!(ime.ranking_mode.as_str(), "sayit" | "hybrid");
     let mut parts = Vec::new();
     if neural {
-        if preview {
-            parts.push("水杉第二代 ONNX（128×4）已就绪，使用本机 CPU。");
+        if let Some(tier) = neural_tier {
+            parts.push(format!("水杉第二代 ONNX（{tier}）已就绪，使用本机 CPU。"));
+        } else if !neural_error.is_empty() {
+            parts.push(format!("水杉神经重排模型未就绪：{neural_error}"));
+        } else if ready {
+            parts.push("水杉第二代 ONNX 模型正在后台准备与校准，使用本机 CPU。".into());
         } else {
-            parts.push("水杉神经重排由正式版 TSF 输入法运行时在本地 CPU 加载，测试版仅保存排序偏好。");
+            parts.push("水杉神经重排模型将在输入法启动后由本机 CPU 加载。".into());
         }
     }
     if semantic {
-        parts.push("说吧 AI 自动重排需要已加载的本地 GPU 模型。");
+        parts.push("说吧 AI 自动重排需要已加载的本地 GPU 模型。".into());
     }
     (!parts.is_empty()).then(|| parts.join(" "))
 }
 
 pub fn panel(s: Studio) -> View {
     let t = theme();
-    let host_registered = stored(if s.preview {
-        false
-    } else {
-        probe_host_tsf_registered()
-    });
 
     view()
         .gap(px(20.))
@@ -161,7 +732,11 @@ pub fn panel(s: Studio) -> View {
                         .pt(px(4.))
                         .pb(px(6.))
                         .child(group("说吧输入法（可选 · Beta）").pt(px(0.)).pb(px(0.)))
-                        .child(dynamic(move || status_pill(s.prefs.with(|p| p.ime.enabled)))),
+                        .child(dynamic(move || {
+                            let phase = s.ime.phase.get();
+                            let enabled = s.prefs.with(|p| p.ime.enabled);
+                            status_pill(&phase, enabled)
+                        })),
                 )
                 .child(
                     row(
@@ -170,16 +745,18 @@ pub fn panel(s: Studio) -> View {
                             "启用说吧输入法",
                             move || s.prefs.with(|p| p.ime.enabled),
                             move || {
-                                let next = !s.prefs.with_untracked(|p| p.ime.enabled);
-                                s.prefs.update(|p| p.ime.enabled = next);
-                                if next {
-                                    s.message.set(
-                                        "已开启测试版输入法偏好；为避免影响正式版，原生测试版不修改 Windows 系统 TSF 输入法注册"
-                                            .into(),
-                                    );
+                                if s.ime.busy.get_untracked() {
+                                    return;
+                                }
+                                let enabled = s.prefs.with_untracked(|p| p.ime.enabled);
+                                if enabled {
+                                    s.ime.disable(s);
+                                } else {
+                                    s.ime.enable(s);
                                 }
                             },
-                        ),
+                        )
+                        .disabled(move || s.ime.busy.get()),
                     )
                     .tooltip(line(
                         "默认关闭的可选功能。开启后将下载拼音词库并请求一次 Windows 管理员授权，无需重启即可在语言栏切换；关闭后自动移除语言栏条目。",
@@ -189,30 +766,101 @@ pub fn panel(s: Studio) -> View {
                 )
                 .child(dynamic(move || {
                     let enabled = s.prefs.with(|p| p.ime.enabled);
-                    let registered = host_registered.get();
-                    let note: Option<&'static str> = if enabled {
-                        if s.preview {
-                            Some("水杉引擎已就绪，按 Win + 空格切换到「说吧输入法」")
-                        } else if registered {
-                            Some("检测到本机已注册说吧系统输入法；原生测试版保持隔离，仅保存测试版独立偏好，不会改动系统输入法注册或正式版词库。")
-                        } else {
-                            Some("原生测试版不执行 Windows 系统 TSF 输入法注册（需正式版管理员授权安装），以下偏好将保存在测试版独立配置中。")
-                        }
-                    } else if registered && !s.preview {
-                        Some("检测到本机正式版已注册说吧系统输入法；原生测试版保持完全隔离，不会读写正式版状态。")
-                    } else {
-                        None
-                    };
-                    match note {
-                        Some(msg) => text(msg)
-                            .font_family(FONT)
-                            .text_size(px(12.))
-                            .line_height(nsh_core::LineHeight::Multiple(1.5))
-                            .text_color(rgb(t.subtle))
-                            .pt(px(2.))
-                            .into_element(),
-                        None => view().into_element(),
-                    }
+                    let phase = s.ime.phase.get();
+                    let progress = s.ime.progress.get();
+                    let err = s.ime.error.get();
+                    let reg = s.ime.registered.get();
+                    view()
+                        .gap(px(6.))
+                        .when_some(
+                            (phase == "downloading").then_some(progress).flatten(),
+                            |v, (filename, downloaded, total)| {
+                                let ratio = if total > 0 {
+                                    (downloaded as f32 / total as f32).clamp(0.04, 1.0)
+                                } else {
+                                    0.12
+                                };
+                                let pct = if total > 0 {
+                                    format!("{}%", (downloaded * 100 / total).min(100))
+                                } else {
+                                    "准备中…".into()
+                                };
+                                let label = if filename.is_empty() {
+                                    format!("正在下载输入法资源（{pct}）")
+                                } else {
+                                    format!("正在下载 {filename}（{pct}）")
+                                };
+                                v.child(
+                                    view()
+                                        .gap(px(4.))
+                                        .pt(px(2.))
+                                        .child(line(label, 12., t.muted))
+                                        .child(
+                                            view()
+                                                .h(px(6.))
+                                                .rounded_full()
+                                                .bg(rgb(t.strong))
+                                                .child(
+                                                    view()
+                                                        .h_full()
+                                                        .w(relative(ratio))
+                                                        .rounded_full()
+                                                        .bg(rgb(t.accent)),
+                                                ),
+                                        ),
+                                )
+                            },
+                        )
+                        .when(phase == "registering", |v| {
+                            v.child(line(
+                                "正在请求 Windows 管理员授权并注册系统输入法…",
+                                12.,
+                                t.subtle,
+                            ))
+                        })
+                        .when(phase == "unregistering", |v| {
+                            v.child(line(
+                                "正在请求 Windows 管理员授权并移除系统输入法…",
+                                12.,
+                                t.subtle,
+                            ))
+                        })
+                        .when(phase == "starting", |v| {
+                            v.child(line("正在启动水杉拼音引擎与候选服务…", 12., t.subtle))
+                        })
+                        .when(!err.is_empty(), |v| {
+                            v.child(
+                                text(err.clone())
+                                    .font_family(FONT)
+                                    .text_size(px(12.))
+                                    .line_height(nsh_core::LineHeight::Multiple(1.5))
+                                    .text_color(rgb(RED))
+                                    .pt(px(2.)),
+                            )
+                        })
+                        .when(err.is_empty() && enabled && phase == "ready", |v| {
+                            v.child(
+                                text("水杉引擎已就绪，按 Win + 空格切换到「说吧输入法」")
+                                    .font_family(FONT)
+                                    .text_size(px(12.))
+                                    .line_height(nsh_core::LineHeight::Multiple(1.5))
+                                    .text_color(rgb(t.subtle))
+                                    .pt(px(2.)),
+                            )
+                        })
+                        .when(
+                            err.is_empty() && enabled && !reg && phase == "idle",
+                            |v| {
+                                v.child(
+                                    text("系统输入法尚未注册，请点击下方「重新部署」完成系统注册。")
+                                        .font_family(FONT)
+                                        .text_size(px(12.))
+                                        .line_height(nsh_core::LineHeight::Multiple(1.5))
+                                        .text_color(rgb(0xd97706))
+                                        .pt(px(2.)),
+                                )
+                            },
+                        )
                 })),
         )
         .child(when(
@@ -327,8 +975,17 @@ pub fn panel(s: Studio) -> View {
                                             t.fg,
                                         )))
                                         .child(dynamic(move || {
+                                            let ready = s.preview
+                                                || s.ime.phase.get() == "ready";
+                                            let tier = s.ime.neural_tier.get();
+                                            let nerr = s.ime.neural_error.get();
                                             let note = s.prefs.with(|p| {
-                                                ranking_status_note(&p.ime, s.preview)
+                                                ranking_status_note(
+                                                    &p.ime,
+                                                    ready,
+                                                    tier.as_deref(),
+                                                    &nerr,
+                                                )
                                             });
                                             match note {
                                                 Some(msg) => text(msg)
@@ -367,13 +1024,11 @@ pub fn panel(s: Studio) -> View {
                                     row(
                                         "重新部署与修复注册",
                                         action("重新部署", move || {
-                                            s.message.set(
-                                                "原生测试版已与系统输入法隔离，不修改 Windows TSF 注册与正式版词库；如需重新部署请使用正式版。"
-                                                    .into(),
-                                            );
+                                            s.ime.redeploy(s);
                                         })
                                         .gap(px(5.))
                                         .px(px(8.))
+                                        .disabled(move || s.ime.busy.get())
                                         .child(glyph(
                                             "M21 12a9 9 0 1 1-2.64-6.36M21 3v6h-6",
                                             t.muted,

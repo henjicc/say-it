@@ -262,16 +262,16 @@ fn exit_with_dev_launcher() {
 }
 
 fn main() {
+    #[cfg(windows)]
+    if let Some(code) = ime::installer_windows::handle_cli_subcommand_if_present() {
+        std::process::exit(code);
+    }
     let worker = std::env::current_exe().ok().is_some_and(|path| {
         path.file_stem().is_some_and(|name| name.eq_ignore_ascii_case("sayit-sdk"))
     });
     let sdk_arg = std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(nsh_wire::ARG));
     if worker != sdk_arg {
         std::process::exit(2);
-    }
-    #[cfg(windows)]
-    if let Some(code) = ime::installer_windows::handle_cli_subcommand_if_present() {
-        std::process::exit(code);
     }
     #[cfg(target_os = "macos")]
     exit_with_dev_launcher();

@@ -11,8 +11,8 @@ use msime_onnx_rerank::{OnnxScorer, SharedOnnxScorer};
 
 use super::dictionary;
 
-pub(super) struct Model {
-    pub tier: &'static str,
+pub(crate) struct Model {
+    pub(crate) tier: &'static str,
     scorer: Arc<Mutex<OnnxScorer>>,
 }
 
@@ -23,8 +23,15 @@ impl Model {
     ) -> Result<Self, String> {
         crate::application::data_root::ensure_writable(app)?;
         let root = crate::application::data_root::data_root(app)?;
+        Self::prepare_in(&root, cancel).await
+    }
+
+    pub(crate) async fn prepare_in(
+        root: &Path,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> Result<Self, String> {
         let pack = dictionary::load_ime_pack_manifest()?.components.rerank;
-        let dir = dictionary::default_ime_dirs(&root)?
+        let dir = dictionary::default_ime_dirs(root)?
             .models_dir
             .join(pack.version.ok_or("水杉模型缺少版本")?);
         let mut errors = Vec::new();

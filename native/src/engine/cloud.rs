@@ -80,9 +80,17 @@ impl wire::Extension {
         let field = self.secret_field_keys().into_iter().next()?;
         Some(self.account_for(&field))
     }
+    pub(crate) fn session_credential_id(&self) -> String {
+        format!("plugin-session:{}:{}", self.id, self.digest)
+    }
+    pub(crate) fn session_account(&self) -> String {
+        format!(
+            "credential:v1:plugin-session:{}:{}:browserSession",
+            self.id, self.digest
+        )
+    }
     pub(crate) fn all_keys_saved(&self, asr_keys: &std::collections::BTreeSet<String>) -> bool {
-        // 原生测试版暂不支持浏览器会话续期，带 browserSession 的插件不进入在线执行候选。
-        if self.browser_session {
+        if self.browser_session && !asr_keys.contains(&self.session_credential_id()) {
             return false;
         }
         let fields = self.secret_field_keys();
@@ -103,6 +111,7 @@ pub(crate) struct Choice {
     credential_provider: Option<String>,
     account: Option<String>,
     extra_accounts: Vec<(String, String)>,
+    browser_session_account: Option<String>,
 }
 impl Choice {
     fn builtin(id: &str, label: &str, provider: &str, category: &str, alignment: bool) -> Self {
@@ -117,25 +126,39 @@ impl Choice {
             credential_provider: None,
             account: Some(account(provider)),
             extra_accounts: Vec::new(),
+            browser_session_account: None,
         }
     }
-    fn key(&self, job: &Job) -> Result<String, String> {
+    fn key(&self, job: &Job) -> Result<wire::SecretString, String> {
         let Some(id) = &self.account else {
-            return Ok(String::new());
+            return Ok(wire::SecretString::default());
         };
         crate::services::credential(job.credentials.clone(), id)?
             .filter(|s| !s.trim().is_empty())
+            .map(wire::SecretString::new)
             .ok_or_else(|| "无法读取该供应商的 API Key".into())
     }
-    fn extra_secrets(&self, job: &Job) -> Result<std::collections::BTreeMap<String, String>, String> {
+    fn extra_secrets(
+        &self,
+        job: &Job,
+    ) -> Result<std::collections::BTreeMap<String, wire::SecretString>, String> {
         let mut map = std::collections::BTreeMap::new();
         for (field, acc) in &self.extra_accounts {
             let value = crate::services::credential(job.credentials.clone(), acc)?
                 .filter(|s| !s.trim().is_empty())
                 .ok_or_else(|| format!("无法读取插件密钥字段：{field}"))?;
-            map.insert(field.clone(), value);
+            map.insert(field.clone(), wire::SecretString::new(value));
         }
         Ok(map)
+    }
+    fn browser_session(&self, job: &Job) -> Result<Option<wire::SecretString>, String> {
+        let Some(acc) = &self.browser_session_account else {
+            return Ok(None);
+        };
+        let value = crate::services::credential(job.credentials.clone(), acc)?
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| "插件登录会话未配置或已清除，请在插件页重新获取登录会话".to_owned())?;
+        Ok(Some(wire::SecretString::new(value)))
     }
     fn provider_config(&self, job: &Job) -> serde_json::Map<String, serde_json::Value> {
         let mut merged = serde_json::Map::new();
@@ -211,6 +234,9 @@ impl Preferences {
                         credential_provider: ext.credential_provider.clone(),
                         account: ext.account(),
                         extra_accounts: extra_accounts.clone(),
+                        browser_session_account: ext
+                            .browser_session
+                            .then(|| ext.session_account()),
                     })
             })
     }
@@ -312,7 +338,7 @@ impl Process {
             .map(Zeroizing::new)
             .map_err(|_| "无法编码服务参数".into())
     }
-    fn start(mut request: Request) -> Result<Self, String> {
+    fn start(request: Request) -> Result<Self, String> {
         let task = if request.interpret.is_some() {
             "同传"
         } else if request.translation.is_some() {
@@ -320,11 +346,9 @@ impl Process {
         } else {
             "识别"
         };
+        // Request::drop 会在作用域结束时清零 key、extra_secrets 与 browser_session。
         let header = Self::encode(&request);
-        zeroize::Zeroize::zeroize(&mut request.key);
-        for v in request.extra_secrets.values_mut() {
-            zeroize::Zeroize::zeroize(v);
-        }
+        drop(request);
         Self::launch(task, header?)
     }
 
@@ -377,11 +401,15 @@ impl Process {
         std::thread::Builder::new()
             .name("sdk-read".into())
             .spawn(move || {
-                for line in BufReader::new(reader).lines() {
-                    let Ok(reply) = line
-                        .map_err(|_| ())
-                        .and_then(|line| serde_json::from_str::<Reply>(&line).map_err(|_| ()))
-                    else {
+                let mut buf_reader = BufReader::new(reader);
+                let mut line = Zeroizing::new(String::new());
+                loop {
+                    zeroize::Zeroize::zeroize(&mut *line);
+                    match buf_reader.read_line(&mut line) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {}
+                    }
+                    let Ok(reply) = serde_json::from_str::<Reply>(line.trim_end()) else {
                         break;
                     };
                     if tx.send(reply).is_err() {
@@ -623,6 +651,344 @@ pub(crate) fn send_acp_permission(
     tx.try_send(bytes).map_err(|_| "ACP 权限通道已关闭".into())
 }
 
+pub(crate) fn updater_check(
+    current_version: String,
+    channel: Option<String>,
+    updates_dir: PathBuf,
+) -> Result<wire::UpdaterReply, String> {
+    let header = Process::encode(&wire::UpdaterRequest::Check {
+        current_version,
+        channel,
+        updates_dir,
+    })?;
+    let process = Process::launch_with_grace("更新检查", header, true)?;
+    let never = crate::cancellation::CancellationFlag::new(false);
+    match process.next(&never, Instant::now() + Duration::from_secs(40))? {
+        Reply::Updater(
+            reply @ (wire::UpdaterReply::UpToDate { .. } | wire::UpdaterReply::Available { .. }),
+        ) => Ok(reply),
+        _ => Err("无效的更新检查响应".into()),
+    }
+}
+
+pub(crate) fn updater_download(
+    available: wire::WireAvailableUpdate,
+    updates_dir: PathBuf,
+    cancel: &crate::cancellation::CancellationFlag,
+    mut on_progress: impl FnMut(u64, u64),
+) -> Result<PathBuf, String> {
+    let header = Process::encode(&wire::UpdaterRequest::Download {
+        available,
+        updates_dir,
+    })?;
+    let process = Process::launch_with_grace("更新下载", header, true)?;
+    let until = Instant::now() + Duration::from_secs(3600);
+    loop {
+        match process.next(cancel, until)? {
+            Reply::Updater(wire::UpdaterReply::Progress { downloaded, total }) => {
+                on_progress(downloaded, total);
+            }
+            Reply::Updater(wire::UpdaterReply::Ready { path }) => return Ok(path),
+            _ => return Err("无效的更新下载响应".into()),
+        }
+    }
+}
+
+pub(crate) fn updater_install(
+    updates_dir: PathBuf,
+    filename: String,
+    size_bytes: u64,
+    sha256: String,
+) -> Result<(), String> {
+    let header = Process::encode(&wire::UpdaterRequest::Install {
+        updates_dir,
+        filename,
+        size_bytes,
+        sha256,
+    })?;
+    let process = Process::launch_with_grace("更新安装", header, true)?;
+    let never = crate::cancellation::CancellationFlag::new(false);
+    match process.next(&never, Instant::now() + Duration::from_secs(90))? {
+        Reply::Updater(wire::UpdaterReply::Launched) => Ok(()),
+        _ => Err("无效的更新安装响应".into()),
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn ime_register(
+    data_root: PathBuf,
+    mut on_progress: impl FnMut(String, String, u64, u64),
+) -> Result<bool, String> {
+    let header = Process::encode(&wire::ImeRequest::Register { data_root })?;
+    let process = Process::launch_with_grace("输入法注册", header, true)?;
+    let never = crate::cancellation::CancellationFlag::new(false);
+    let until = Instant::now() + Duration::from_secs(600);
+    loop {
+        match process.next(&never, until)? {
+            Reply::Ime(wire::ImeEvent::Progress {
+                phase,
+                filename,
+                downloaded,
+                total,
+            }) => on_progress(phase, filename, downloaded, total),
+            Reply::Ime(wire::ImeEvent::Done { registered }) => return Ok(registered),
+            _ => return Err("无效的输入法注册响应".into()),
+        }
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn ime_unregister(
+    mut on_progress: impl FnMut(String, String, u64, u64),
+) -> Result<bool, String> {
+    let header = Process::encode(&wire::ImeRequest::Unregister)?;
+    let process = Process::launch_with_grace("输入法卸载", header, true)?;
+    let never = crate::cancellation::CancellationFlag::new(false);
+    let until = Instant::now() + Duration::from_secs(180);
+    loop {
+        match process.next(&never, until)? {
+            Reply::Ime(wire::ImeEvent::Progress {
+                phase,
+                filename,
+                downloaded,
+                total,
+            }) => on_progress(phase, filename, downloaded, total),
+            Reply::Ime(wire::ImeEvent::Done { registered }) => return Ok(registered),
+            _ => return Err("无效的输入法卸载响应".into()),
+        }
+    }
+}
+
+#[cfg(windows)]
+pub(crate) enum ImeDaemonEvent {
+    NeuralStatus {
+        tier: Option<String>,
+        error: Option<String>,
+    },
+    Exited,
+}
+
+#[cfg(windows)]
+pub(crate) struct ImeDaemon {
+    input: mpsc::SyncSender<Vec<u8>>,
+    alive: Arc<std::sync::atomic::AtomicBool>,
+    process: Process,
+    pub(crate) pipe_name: String,
+}
+
+#[cfg(windows)]
+impl ImeDaemon {
+    pub(crate) fn start(
+        data_root: PathBuf,
+        settings: wire::ImeWireSettings,
+        snippets: Vec<wire::ImeWireSnippet>,
+        dark: bool,
+        accent: u32,
+        bg: u32,
+        mut on_progress: impl FnMut(String, String, u64, u64),
+        on_event: impl Fn(ImeDaemonEvent) + Send + 'static,
+    ) -> Result<Self, String> {
+        let header = Process::encode(&wire::ImeRequest::Serve {
+            data_root,
+            settings,
+            snippets,
+            dark,
+            accent,
+            bg,
+        })?;
+        let mut process = Process::launch_with_grace("输入法服务", header, true)?;
+        let never = crate::cancellation::CancellationFlag::new(false);
+        let until = Instant::now() + Duration::from_secs(600);
+        let pipe_name = loop {
+            match process.next(&never, until)? {
+                Reply::Ime(wire::ImeEvent::Progress {
+                    phase,
+                    filename,
+                    downloaded,
+                    total,
+                }) => on_progress(phase, filename, downloaded, total),
+                Reply::Ime(wire::ImeEvent::Ready { pipe_name }) => break pipe_name,
+                _ => return Err("无效的输入法服务响应".into()),
+            }
+        };
+        let input = process
+            .input
+            .clone()
+            .ok_or("输入法控制通道未初始化")?;
+        let (_dead_tx, dummy_rx) = mpsc::sync_channel(1);
+        let replies = std::mem::replace(&mut process.replies, dummy_rx);
+        let alive = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let alive_watch = alive.clone();
+        std::thread::Builder::new()
+            .name("ime-watch".into())
+            .spawn(move || {
+                while let Ok(reply) = replies.recv() {
+                    if let Reply::Ime(wire::ImeEvent::NeuralStatus { tier, error }) = reply {
+                        on_event(ImeDaemonEvent::NeuralStatus { tier, error });
+                    }
+                }
+                alive_watch.store(false, Ordering::Release);
+                on_event(ImeDaemonEvent::Exited);
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(Self {
+            input,
+            alive,
+            process,
+            pipe_name,
+        })
+    }
+
+    pub(crate) fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn send_control(&self, ctrl: &wire::ImeControl) -> Result<(), String> {
+        let bytes = serde_json::to_vec(ctrl).map_err(|_| "无法编码输入法配置更新")?;
+        self.input
+            .try_send(bytes)
+            .map_err(|_| "输入法服务控制通道已断开".into())
+    }
+
+    pub(crate) fn request_stop(&self) {
+        let _ = self.input.try_send(Vec::new());
+    }
+
+    pub(crate) fn stop_in_background(self) {
+        self.request_stop();
+        let _ = std::thread::Builder::new()
+            .name("ime-reap".into())
+            .spawn(move || drop(self.process));
+    }
+}
+
+pub(crate) struct BrowserLoginHandle {
+    pub(crate) plugin_id: String,
+    pub(crate) digest: String,
+    input: mpsc::SyncSender<Vec<u8>>,
+    sync_rx: Arc<Mutex<mpsc::Receiver<Result<(usize, Zeroizing<String>), String>>>>,
+    alive: Arc<std::sync::atomic::AtomicBool>,
+    process: Arc<Mutex<Option<Process>>>,
+}
+
+impl BrowserLoginHandle {
+    pub(crate) fn open(
+        id: String,
+        digest: String,
+        provider: String,
+        on_closed: impl FnOnce() + Send + 'static,
+    ) -> Result<Self, String> {
+        let header = Process::encode(&wire::BrowserLoginRequest {
+            browser_login: true,
+            id: id.clone(),
+            digest: digest.clone(),
+            provider,
+        })?;
+        let mut process = Process::launch_with_grace("插件登录", header, true)?;
+        let never = crate::cancellation::CancellationFlag::new(false);
+        match process.next(&never, Instant::now() + Duration::from_secs(30))? {
+            Reply::Ready => {}
+            Reply::Done => return Err("插件登录窗口已提前关闭".into()),
+            _ => return Err("插件登录窗口初始化失败".into()),
+        }
+        let input = process
+            .input
+            .clone()
+            .ok_or("插件登录窗口控制通道未初始化")?;
+        let (_dead_tx, dummy_rx) = mpsc::sync_channel(1);
+        let replies = std::mem::replace(&mut process.replies, dummy_rx);
+        let (sync_tx, sync_rx) = mpsc::sync_channel(8);
+        let alive = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let alive_watch = alive.clone();
+        std::thread::Builder::new()
+            .name("plugin-login-watch".into())
+            .spawn(move || {
+                while let Ok(reply) = replies.recv() {
+                    match reply {
+                        Reply::BrowserSession {
+                            cookie_count,
+                            session_json,
+                        } => {
+                            let _ = sync_tx.send(Ok((cookie_count, session_json.into_zeroizing())));
+                        }
+                        Reply::Error(msg) => {
+                            let _ = sync_tx.send(Err(msg));
+                        }
+                        Reply::Done => break,
+                        _ => {}
+                    }
+                }
+                alive_watch.store(false, Ordering::Release);
+                drop(sync_tx);
+                on_closed();
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(Self {
+            plugin_id: id,
+            digest,
+            input,
+            sync_rx: Arc::new(Mutex::new(sync_rx)),
+            alive,
+            process: Arc::new(Mutex::new(Some(process))),
+        })
+    }
+
+    pub(crate) fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn focus(&self) -> Result<(), String> {
+        if !self.is_alive() {
+            return Err("插件登录窗口已关闭".into());
+        }
+        self.input
+            .try_send(b"focus".to_vec())
+            .map_err(|_| "无法唤起插件登录窗口".into())
+    }
+
+    pub(crate) fn sync(&self) -> Result<(usize, Zeroizing<String>), String> {
+        if !self.is_alive() {
+            return Err("登录窗口已关闭，请重新打开登录窗口".into());
+        }
+        let rx = self
+            .sync_rx
+            .lock()
+            .map_err(|_| "登录窗口同步锁失败".to_owned())?;
+        while rx.try_recv().is_ok() {}
+        self.input
+            .try_send(b"sync".to_vec())
+            .map_err(|_| "登录窗口连接已断开，请重新打开登录窗口")?;
+        let until = Instant::now() + Duration::from_secs(30);
+        loop {
+            if Instant::now() >= until {
+                return Err("获取登录会话超时，请稍后重试".into());
+            }
+            match rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(res) => return res,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err("登录窗口已关闭，请重新打开登录窗口".into());
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if !self.is_alive() {
+                        return Err("登录窗口已关闭，请重新打开登录窗口".into());
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn request_close(&self) {
+        let _ = self.input.try_send(Vec::new());
+    }
+
+    pub(crate) fn close_and_wait(&self) {
+        self.request_close();
+        if let Ok(mut guard) = self.process.lock() {
+            guard.take();
+        }
+    }
+}
+
 enum Input {
     Live(Process),
     Wave(
@@ -694,6 +1060,7 @@ impl Process {
         let worker = Self::start(Request {
             key: m.key(job)?,
             extra_secrets: m.extra_secrets(job)?,
+            browser_session: m.browser_session(job)?,
             provider_config: m.provider_config(job),
             model: m.model,
             provider: m.provider,
@@ -753,6 +1120,7 @@ impl Session {
             provider: m.provider.clone(),
             key: m.key(job)?,
             extra_secrets: m.extra_secrets(job)?,
+            browser_session: m.browser_session(job)?,
             provider_config: m.provider_config(job),
             audio: None,
             weighted_terms: p.asr_hotwords_weighted(),
@@ -1069,6 +1437,7 @@ impl<'a> Translator<'a> {
             };
             let key = model.key(job)?;
             let extra_secrets = model.extra_secrets(job)?;
+            let browser_session = model.browser_session(job)?;
             let provider_config = model.provider_config(job);
             let worker = Process::start(Request {
                 extension: model.extension,
@@ -1078,6 +1447,7 @@ impl<'a> Translator<'a> {
                 provider: model.provider,
                 key,
                 extra_secrets,
+                browser_session,
                 provider_config,
                 audio: None,
                 weighted_terms: vec![],
@@ -1319,5 +1689,39 @@ mod tests {
         assert!(gate.should_send(&loud));
         assert!(!gate.paused);
         assert_eq!(gate.silent_ms, 0);
+    }
+
+    #[test]
+    fn browser_session_plugin_gates_on_saved_session_credential() {
+        let mut p = Preferences::default();
+        let ext = wire::Extension {
+            id: "demo-web".into(),
+            provider: "demo-web".into(),
+            digest: "abc123".into(),
+            browser_session: true,
+            models: vec![wire::ExtensionModel {
+                id: "web-asr".into(),
+                label: "Web ASR".into(),
+                category: "file".into(),
+                scenes: vec!["dictationFile".into()],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert_eq!(
+            ext.session_account(),
+            "credential:v1:plugin-session:demo-web:abc123:browserSession"
+        );
+        p.extensions.push(ext.clone());
+        assert!(p.plugin_choices(Some(Recognition::Dictation)).next().is_none());
+        p.asr_keys.insert(ext.session_credential_id());
+        let chosen = p.plugin_choices(Some(Recognition::Dictation)).next().unwrap();
+        assert_eq!(
+            chosen.browser_session_account.as_deref(),
+            Some("credential:v1:plugin-session:demo-web:abc123:browserSession")
+        );
+        // 重新安装同名但 digest 不同的包不得沿用旧会话凭据。
+        p.extensions[0].digest = "newdigest".into();
+        assert!(p.plugin_choices(Some(Recognition::Dictation)).next().is_none());
     }
 }
