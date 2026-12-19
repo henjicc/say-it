@@ -30,6 +30,9 @@ html[data-tone="light"] {
 
   --si-ok: #059669;
   --si-rec: #ef4444;
+  --si-star: #d97706;
+  --si-star-soft: rgba(217, 119, 6, 0.10);
+  --si-star-border: rgba(217, 119, 6, 0.30);
   --si-chassis-top: #334155;
   --si-chassis-bot: #1e293b;
   --si-chassis-slot: #64748b;
@@ -69,6 +72,9 @@ html[data-tone="dark"] {
 
   --si-ok: #34d399;
   --si-rec: #f87171;
+  --si-star: #fbbf24;
+  --si-star-soft: rgba(251, 191, 36, 0.13);
+  --si-star-border: rgba(251, 191, 36, 0.34);
   --si-chassis-top: #3f3f46;
   --si-chassis-bot: #27272a;
   --si-chassis-slot: #141416;
@@ -134,9 +140,26 @@ body,
   background: var(--si-surface-2);
 }
 
+.si-star-pill {
+  background: var(--si-surface);
+  color: var(--si-fg);
+  border: 1px solid var(--si-line-strong);
+  border-radius: 999px;
+  transition: background-color 150ms var(--ease-out), border-color 150ms var(--ease-out), transform 150ms var(--ease-out);
+}
+.si-star-pill:hover {
+  background: var(--si-star-soft);
+  border-color: var(--si-star-border);
+  transform: translateY(-1px);
+}
+.si-star-pill:active {
+  transform: translateY(0);
+}
+
 .si-btn:focus-visible,
 .si-ghost:focus-visible,
 .si-home-link:focus-visible,
+.si-star-pill:focus-visible,
 .chapter-tab:focus-visible {
   outline: 2px solid var(--si-accent-text);
   outline-offset: 2px;

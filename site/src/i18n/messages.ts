@@ -20,7 +20,9 @@ export interface SiteMessages {
   backHome: string;
   backHomeShort: string;
   backHomeLabel: string;
-  navDownload: string;
+  bilibiliLabel: string;
+  heroBadgeLabel: string;
+  heroBadgeCta: string;
   toggleToneLabel: string;
   toggleLangLabel: string;
   heroCtaWin: string;
@@ -110,12 +112,14 @@ export interface SiteMessages {
 export const MESSAGES: Record<Locale, SiteMessages> = {
   zh: {
     brand: "说吧!",
-    tagline: "开源免费的全能 AI 语音工具",
-    docTitle: "说吧! — 开源免费的全能 AI 语音工具",
+    tagline: "不止语音输入，更是全能 AI 语音工具",
+    docTitle: "说吧! — 不止语音输入，更是全能 AI 语音工具",
     backHome: "返回主页",
     backHomeShort: "返回主页",
     backHomeLabel: "返回痕继痕迹主页",
-    navDownload: "免费下载",
+    bilibiliLabel: "哔哩哔哩主页",
+    heroBadgeLabel: "开源免费",
+    heroBadgeCta: "点个 Star",
     toggleToneLabel: "切换明暗色调",
     toggleLangLabel: "Switch to English",
     heroCtaWin: "下载 Windows 版",
@@ -124,7 +128,7 @@ export const MESSAGES: Record<Locale, SiteMessages> = {
     slides: [
       {
         title: "说了，就写好了",
-        subtitle: "开口即成文，听写润色、智能助手与字幕校对一站搞定，断网也能秒出字",
+        subtitle: "不止语音输入，更是全能 AI 语音工具，听写润色、智能助手、字幕生成，超多功能一站搞定",
       },
       {
         title: "本地识别，独家微调润色",
@@ -263,12 +267,14 @@ export const MESSAGES: Record<Locale, SiteMessages> = {
   },
   en: {
     brand: "SayIt",
-    tagline: "Free Open-Source All-in-One AI Voice Tool",
-    docTitle: "SayIt — Free Open-Source All-in-One AI Voice Tool",
+    tagline: "More Than Voice Typing — All-in-One AI Voice Tool",
+    docTitle: "SayIt — More Than Voice Typing, All-in-One AI Voice Tool",
     backHome: "Back to Home",
     backHomeShort: "Home",
     backHomeLabel: "Back to henjihenji.com",
-    navDownload: "Download",
+    bilibiliLabel: "Bilibili Profile",
+    heroBadgeLabel: "Open Source & Free",
+    heroBadgeCta: "Star on GitHub",
     toggleToneLabel: "Toggle light or dark mode",
     toggleLangLabel: "切换到中文",
     heroCtaWin: "Download for Windows",
@@ -277,7 +283,7 @@ export const MESSAGES: Record<Locale, SiteMessages> = {
     slides: [
       {
         title: "Speak, and it's written",
-        subtitle: "Dictate, polish, rewrite, ask aloud, and proofread subtitles in one app—even offline",
+        subtitle: "More than voice typing — an all-in-one AI voice tool for dictation, polishing, AI assistant, subtitles & more",
       },
       {
         title: "Local ASR & Custom Polish",
