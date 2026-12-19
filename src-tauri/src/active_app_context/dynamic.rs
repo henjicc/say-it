@@ -30,8 +30,13 @@ pub(crate) enum DynamicKind {
     },
     /// 用户手动选中的文字。
     Selection { text: String },
-    /// 鼠标停留或绕圈处的文字。`exact` 为真表示按坐标直接读到的原文或控件名称，为假是截图识别的。
-    Pointer { text: String, exact: bool },
+    /// 鼠标停留或绕圈处的文字。`exact` 为真表示按坐标直接读到的原文或控件名称，为假是截图识别的；
+    /// `intentional` 为真表示用户主动绕圈指示，普通移动停顿为假（只作上下文参考，不往正文插括号）。
+    Pointer {
+        text: String,
+        exact: bool,
+        intentional: bool,
+    },
 }
 
 /// 整段动态上下文的字数上限。选中和指着的文字排在前面，超出时先丢最早的窗口文字。
@@ -191,7 +196,7 @@ mod tests {
                 window(1200, true, &["标题", "新段落"]),
                 window(2500, false, &["新段落"]),
                 DynamicEntry { at_ms: 3000, kind: DynamicKind::Selection { text: " 选中的字 ".into() } },
-                DynamicEntry { at_ms: 4100, kind: DynamicKind::Pointer { text: "导出设置".into(), exact: true } },
+                DynamicEntry { at_ms: 4100, kind: DynamicKind::Pointer { text: "导出设置".into(), exact: true, intentional: false } },
             ],
             &["标题".into()],
         );
@@ -220,7 +225,7 @@ mod tests {
 
     #[test]
     fn nearly_identical_pointings_merge_into_one_line_with_every_time() {
-        let pointer = |at_ms: u64, text: &str| DynamicEntry { at_ms, kind: DynamicKind::Pointer { text: text.into(), exact: false } };
+        let pointer = |at_ms: u64, text: &str| DynamicEntry { at_ms, kind: DynamicKind::Pointer { text: text.into(), exact: false, intentional: false } };
         let text = format_entries(
             &[
                 pointer(3_600, "费，segment-edit 每张 $0.02；我接下来写这"),

@@ -9,8 +9,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use super::dynamic::{
-    phrase_around, phrase_at, pointed_block, DynamicEntry, DynamicKind, PointerTracker,
-    POINTER_REGION,
+    phrase_around, phrase_at, pointed_block, DynamicEntry, DynamicKind, PointerGesture,
+    PointerTracker, POINTER_REGION,
 };
 use super::macos::MacActiveAppContextProvider;
 use super::model::{
@@ -267,12 +267,12 @@ fn watch_input(shared: Arc<Shared>, initial: ActivationTarget) {
             let point = (state.x.round() as i32, state.y.round() as i32);
             let double_click = Duration::from_millis(state.double_click_ms.clamp(150.0, 2000.0) as u64);
 
-            if let Some(pointed) = tracker.push(at_ms, point.0, point.1) {
+            if let Some((pointed, gesture)) = tracker.push(at_ms, point.0, point.1) {
                 shared.spawn_limited(
                     &shared.pointer_slot,
                     &shared.pointers,
                     MAX_POINTERS,
-                    move |shared| read_pointer(shared, at_ms, pointed),
+                    move |shared| read_pointer(shared, at_ms, pointed, gesture),
                 );
             }
 
@@ -381,21 +381,30 @@ fn read_selection(shared: &Shared, target: ActivationTarget) {
     }
 }
 
-fn read_pointer(shared: &Shared, at_ms: u64, point: (i32, i32)) {
+fn read_pointer(shared: &Shared, at_ms: u64, point: (i32, i32), gesture: PointerGesture) {
     if let Some((text, source)) = pointed_text(point, &shared.blocked_apps, &shared.closed) {
         let redacted = super::redact::redact_sensitive_text(&text);
+        let action = match gesture {
+            PointerGesture::Dwell => "停留",
+            PointerGesture::Circle => "绕圈",
+        };
         crate::development_debug_log(
             "dynamic-context",
-            format_args!("macOS 鼠标指向（{source:?}）：{redacted}"),
+            format_args!("macOS 鼠标指向（{source:?}/{action}）：{redacted}"),
         );
         shared.record_new(
             at_ms,
             DynamicKind::Pointer {
                 text,
                 exact: source != PointSource::Ocr,
+                intentional: gesture == PointerGesture::Circle,
             },
         );
     }
+}
+
+fn should_skip_pointer_element(element: &MacPointerElement) -> bool {
+    element.secure || element.source == "focusedInput"
 }
 
 fn pointed_text(
@@ -420,7 +429,7 @@ fn pointed_text(
 
     let mut leaf_rect: Option<MacAccessibilityBounds> = None;
     if let Ok(element) = macos_native::pointer_element(x as f64, y as f64, window.process_id) {
-        if element.secure {
+        if should_skip_pointer_element(&element) {
             return None;
         }
         leaf_rect = element.rect.clone();
@@ -585,6 +594,17 @@ mod tests {
         let (phrase, source) = resolve_pointer_element(&ctrl_el, 120.0).unwrap();
         assert_eq!(source, PointSource::Control);
         assert_eq!(phrase, "导出设置");
+
+        let focused_input = MacPointerElement {
+            secure: false,
+            source: "focusedInput".into(),
+            line: None,
+            offset: None,
+            text: None,
+            rect: None,
+        };
+        assert!(should_skip_pointer_element(&focused_input));
+        assert!(!should_skip_pointer_element(&ctrl_el));
     }
 
     #[test]

@@ -12,9 +12,11 @@ use windows::Win32::System::Ole::{
     SafeArrayUnaccessData,
 };
 use windows::Win32::UI::Accessibility::{
-    IUIAutomation, IUIAutomationElement, IUIAutomationTextPattern,
-    IUIAutomationTextRange, TextPatternRangeEndpoint_End, TextPatternRangeEndpoint_Start,
-    TextUnit_Line, UIA_TextPatternId,
+    IUIAutomation, IUIAutomationElement, IUIAutomationTextEditPattern, IUIAutomationTextPattern,
+    IUIAutomationTextRange, IUIAutomationValuePattern, TextPatternRangeEndpoint_End,
+    TextPatternRangeEndpoint_Start, TextUnit_Line, UIA_ComboBoxControlTypeId,
+    UIA_EditControlTypeId, UIA_TextEditPatternId, UIA_TextPatternId, UIA_ValuePatternId,
+    UIA_WindowControlTypeId,
 };
 
 /// 往上找能按坐标取文字（文本模式）的元素，最多找这么多层。
@@ -23,6 +25,10 @@ const LINE_CHARS: i32 = 2_000;
 const NAME_CHARS: usize = 400;
 /// 不超过这么高的控件（两行字左右）才直接用它的名称：更高的多半是面板、文档或整个窗口。
 const CONTROL_MAX_HEIGHT: i32 = 80;
+/// 光标落在高度不超过此值的当前聚焦可编辑输入框内时，视为用户正在打字/准备发送的输入区本身，
+/// 跳过本次指向也不回退 OCR（大型文档/代码编辑器高度远超此值，仍可正常指向其中文字）。
+const FOCUSED_INPUT_MAX_HEIGHT: i32 = 240;
+const FOCUSED_INPUT_ANCESTOR_DEPTH: usize = 4;
 /// 取到的那一行的边框要在光标这么多像素以内，才算光标真的指着这一行。
 const LINE_TOLERANCE: f64 = 4.0;
 
@@ -149,9 +155,18 @@ pub(crate) fn element_chain(automation: &IUIAutomation, x: i32, y: i32, depth: u
 /// 光标所在的整行原文和光标在行里的位置：从光标下的元素往上找第一个支持文本模式的元素，
 /// 按坐标取文字范围。取到的那一行的边框没有罩住光标时（有的软件会返回别处的文字）作废。
 pub(crate) fn line_at(automation: &IUIAutomation, x: i32, y: i32) -> Result<LineAt, String> {
+    let element = element_at(automation, x, y)?;
+    line_at_element(automation, element, x, y)
+}
+
+fn line_at_element(
+    automation: &IUIAutomation,
+    mut element: IUIAutomationElement,
+    x: i32,
+    y: i32,
+) -> Result<LineAt, String> {
     unsafe {
         let walker = automation.ControlViewWalker().map_err(|error| format!("取控件树失败：{error}"))?;
-        let mut element = element_at(automation, x, y)?;
         for _ in 0..TEXT_PATTERN_DEPTH {
             ensure_readable(&element)?;
             if let Ok(pattern) = element.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId) {

@@ -2721,6 +2721,64 @@ static bool SayItAXLineAtPoint(
     return found;
 }
 
+static bool SayItAXRoleIsTextInput(NSString *role) {
+    return [role isEqualToString:@"AXTextField"]
+        || [role isEqualToString:@"AXTextArea"]
+        || [role isEqualToString:@"AXComboBox"]
+        || [role isEqualToString:@"AXSearchField"];
+}
+
+static bool SayItAXElementIsFocused(AXUIElementRef element) {
+    CFTypeRef focusedValue = NULL;
+    AXError err = AXUIElementCopyAttributeValue(element, kAXFocusedAttribute, &focusedValue);
+    bool focused = (err == kAXErrorSuccess
+        && focusedValue != NULL
+        && CFGetTypeID(focusedValue) == CFBooleanGetTypeID()
+        && CFBooleanGetValue((CFBooleanRef)focusedValue));
+    if (focusedValue != NULL) CFRelease(focusedValue);
+    return focused;
+}
+
+/// 光标落在高度不超过 240pt 的当前聚焦可编辑输入框内时跳过指向（含其占位符子节点），
+/// 避免把聊天输入框标签或占位符当作鼠标指着的内容，也不妨碍在大型编辑器内指文字。
+static bool SayItAXElementOrAncestorIsCompactFocusedInput(AXUIElementRef element, NSUInteger maxAncestors) {
+    if (element == NULL) return false;
+    AXUIElementRef current = (AXUIElementRef)CFRetain(element);
+    bool matched = false;
+    for (NSUInteger depth = 0; current != NULL && depth <= maxAncestors; depth += 1) {
+        NSString *role = SayItAXStringAttribute(current, kAXRoleAttribute);
+        if ([role isEqualToString:@"AXWindow"]) break;
+        if (SayItAXElementIsFocused(current)) {
+            bool editable = SayItAXRoleIsTextInput(role)
+                || [SayItAXSelectionEditable(current) boolValue];
+            if (editable) {
+                CGRect rect = CGRectZero;
+                if (SayItAXElementRect(current, &rect)
+                    && rect.size.height > 0.0
+                    && rect.size.height <= 240.0) {
+                    matched = true;
+                    break;
+                }
+            }
+        }
+        if (depth == maxAncestors) break;
+        CFTypeRef parentValue = NULL;
+        AXError parentError = AXUIElementCopyAttributeValue(current, kAXParentAttribute, &parentValue);
+        CFRelease(current);
+        current = NULL;
+        if (parentError != kAXErrorSuccess
+            || parentValue == NULL
+            || CFGetTypeID(parentValue) != AXUIElementGetTypeID()) {
+            if (parentValue != NULL) CFRelease(parentValue);
+            break;
+        }
+        current = (AXUIElementRef)parentValue;
+        AXUIElementSetMessagingTimeout(current, 0.06f);
+    }
+    if (current != NULL) CFRelease(current);
+    return matched;
+}
+
 char *sayit_macos_pointer_element_json(double x, double y, uint32_t processId, char **error) {
     @autoreleasepool {
         if (!AXIsProcessTrusted()) {
@@ -2758,6 +2816,10 @@ char *sayit_macos_pointer_element_json(double x, double y, uint32_t processId, c
             CFRelease(element);
             return SayItCopyJSON(@{ @"secure": @YES }, error);
         }
+        if (SayItAXElementOrAncestorIsCompactFocusedInput(element, 4)) {
+            CFRelease(element);
+            return SayItCopyJSON(@{ @"source": @"focusedInput" }, error);
+        }
 
         CGRect leafRect = CGRectZero;
         bool hasLeafRect = SayItAXElementRect(element, &leafRect)
@@ -2779,28 +2841,28 @@ char *sayit_macos_pointer_element_json(double x, double y, uint32_t processId, c
             return SayItCopyJSON(payload, error);
         }
 
-        // 第二级：光标下小控件（高度不超过 80pt）的标签文字。
+        // 第二级：光标下非输入小控件（高度不超过 80pt）的标签文字；输入控件的描述多为
+        // "Message input" 等无障碍标签，不作为鼠标指向对象。
         if (hasLeafRect
             && leafRect.size.height <= 80.0
             && CGRectContainsPoint(CGRectInset(leafRect, -4.0, -4.0), CGPointMake(x, y))) {
             NSString *role = SayItAXStringAttribute(element, kAXRoleAttribute);
-            NSString *text = nil;
-            if ([role isEqualToString:@"AXStaticText"]
-                || [role isEqualToString:@"AXTextField"]
-                || [role isEqualToString:@"AXTextArea"]
-                || [role isEqualToString:@"AXComboBox"]) {
-                text = SayItAXStringAttribute(element, kAXValueAttribute);
-            }
-            if (text.length == 0) text = SayItAXStringAttribute(element, kAXTitleAttribute);
-            if (text.length == 0) text = SayItAXStringAttribute(element, kAXDescriptionAttribute);
-            NSString *trimmed = [text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-            if (trimmed.length > 0 && !SayItStringLooksLikeUrl(trimmed)) {
-                CFRelease(element);
-                return SayItCopyJSON(@{
-                    @"source": @"control",
-                    @"text": SayItTruncateAccessibilityText(trimmed, 400),
-                    @"rect": rectDict,
-                }, error);
+            if (!SayItAXRoleIsTextInput(role)) {
+                NSString *text = nil;
+                if ([role isEqualToString:@"AXStaticText"]) {
+                    text = SayItAXStringAttribute(element, kAXValueAttribute);
+                }
+                if (text.length == 0) text = SayItAXStringAttribute(element, kAXTitleAttribute);
+                if (text.length == 0) text = SayItAXStringAttribute(element, kAXDescriptionAttribute);
+                NSString *trimmed = [text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+                if (trimmed.length > 0 && !SayItStringLooksLikeUrl(trimmed)) {
+                    CFRelease(element);
+                    return SayItCopyJSON(@{
+                        @"source": @"control",
+                        @"text": SayItTruncateAccessibilityText(trimmed, 400),
+                        @"rect": rectDict,
+                    }, error);
+                }
             }
         }
 
