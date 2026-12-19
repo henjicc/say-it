@@ -94,11 +94,11 @@ pub(crate) fn llm_price(adapter: &str, model_id: &str) -> Option<&'static str> {
         .map(String::as_str)
 }
 
-/// 更新供应商密钥后的偏好联动：写入 `asr_keys`，百炼换 Key 时清理旧词表 ID，并同步大模型路由。
+/// 更新供应商密钥后的偏好联动：写入 `asr_keys`，百炼换 Key 时清理旧词表 ID 与空间绑定，并同步大模型路由。
 pub(crate) fn apply_secret_saved(next: &mut application::Preferences, owner: &str) {
     next.asr_keys.insert(owner.to_owned());
     if owner == "bailian" {
-        next.bailian_vocab_ids.clear();
+        next.clear_bailian_vocab_binding();
     }
     next.sync_provider_services();
 }
@@ -330,12 +330,19 @@ pub(crate) fn config_field(
         if trimmed == saved_val.get_untracked() {
             return;
         }
+        let is_bailian_ws = pk.get() == "bailian" && fk.get() == "workspaceId";
         if trimmed.is_empty() {
             s.prefs.update(|p| {
                 if let Some(map) = p.provider_config.get_mut(&pk.get()) {
                     map.remove(&fk.get());
                 }
+                if is_bailian_ws {
+                    p.clear_bailian_vocab_binding();
+                }
             });
+            if is_bailian_ws {
+                crate::lexicon_panel::invalidate_binding(s, false);
+            }
             return;
         }
         if is_number {
@@ -359,7 +366,13 @@ pub(crate) fn config_field(
                     .entry(pk.get())
                     .or_default()
                     .insert(fk.get(), serde_json::Value::String(trimmed));
+                if is_bailian_ws {
+                    p.clear_bailian_vocab_binding();
+                }
             });
+            if is_bailian_ws {
+                crate::lexicon_panel::invalidate_binding(s, false);
+            }
         }
     };
     let label_for_editor = label.clone();

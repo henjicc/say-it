@@ -512,22 +512,34 @@ pub(crate) fn customization_sync(
     dir: Option<PathBuf>,
     provider: &str,
     op: wire::CustomizationOp,
+    cancel: &crate::cancellation::CancellationFlag,
 ) -> Result<wire::CustomizationResult, String> {
-    let key = crate::services::credential(dir, &account(provider))?
-        .filter(|s| !s.trim().is_empty())
-        .ok_or_else(|| "请先在模型设置中配置该供应商的 API Key".to_owned())?;
+    let key = {
+        let _guard = crate::services::BAILIAN_CRED_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if cancel.load(std::sync::atomic::Ordering::Acquire) {
+            return Err("已取消热词同步".into());
+        }
+        crate::services::credential(dir, &account(provider))?
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| "请先在模型设置中配置该供应商的 API Key".to_owned())?
+    };
     let mut request = wire::CustomizationRequest {
+        product_id: NSH_PRODUCT_ID.into(),
         provider: provider.to_owned(),
         key,
         op,
     };
     let header = Process::encode(&request);
     zeroize::Zeroize::zeroize(&mut request.key);
+    if cancel.load(std::sync::atomic::Ordering::Acquire) {
+        return Err("已取消热词同步".into());
+    }
     let process = Process::launch("热词同步", header?)?;
-    let never = crate::cancellation::CancellationFlag::new(false);
-    // 串行同步两个目标模型，最坏路径（update→list→create ×2，每次 30s HTTP 超时）可达 180s；
-    // 留足 200s 避免父进程提前强杀造成云端孤儿词表。
-    match process.next(&never, Instant::now() + Duration::from_secs(200))? {
+    // 串行同步两个目标模型，最坏路径（list→update/create ×2）可达 180s；
+    // 绑定可取消标记，在换 Key/切纯本地/重置时立即终止子进程。
+    match process.next(cancel, Instant::now() + Duration::from_secs(200))? {
         Reply::Customization(res) => Ok(res),
         _ => Err("无效的云端词表同步响应".into()),
     }
@@ -1141,7 +1153,7 @@ impl Process {
             context: job.settings.render_context_preview(),
             weighted_terms: job.settings.asr_hotwords_weighted(),
             bailian: Default::default(),
-            bailian_vocab_ids: job.settings.bailian_vocab_ids.clone(),
+            bailian_vocab_ids: job.settings.effective_bailian_vocab_ids(),
             language_hints: None,
             diarization_enabled: false,
             speaker_count: None,
@@ -1196,7 +1208,7 @@ impl Session {
             weighted_terms: p.asr_hotwords_weighted(),
             context: p.render_context_preview(),
             bailian: p.bailian.clone(),
-            bailian_vocab_ids: p.bailian_vocab_ids.clone(),
+            bailian_vocab_ids: p.effective_bailian_vocab_ids(),
             language_hints: (job.page == Page::Transcript)
                 .then(|| p.transcription_language_hints.clone()),
             diarization_enabled: job.page == Page::Transcript && p.diarization_enabled,

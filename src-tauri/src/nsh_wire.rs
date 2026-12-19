@@ -11,6 +11,35 @@ pub(crate) const NSH_UPDATER_DISABLED_REASON: &str =
 pub(crate) const NSH_UPDATER_ASSET_PREFIXES: &[&str] =
     &["SayIt-NSH-Beta_", "SayItNshBeta_", "sayit-nsh-beta_"];
 pub(crate) const NSH_IME_ISOLATION_BLOCK_REASON: &str = "当前 Windows TSF 输入法组件（sayit-tsf v0.1.9）硬编码了正式版 CLSID、ProgramData\\SayItIME 与通信管道，尚不具备独立测试版隔离身份。为避免覆盖或卸载正式版输入法及抢占管道，原生测试版已禁用系统注册与后台输入法服务，仅保留本地偏好配置。";
+
+/// 原生测试版专属阿里云百炼云端热词前缀（与正式版 deskhwrl / deskhwfa 严格隔离，≤10 位小写字母/数字）。
+pub(crate) const NSH_BETA_VOCABULARY_TARGETS: &[(&str, &str)] = &[
+    ("fun-asr-realtime-2026-02-28", "nshbhwrl"),
+    ("fun-asr", "nshbhwfa"),
+];
+
+pub(crate) fn is_nsh_beta_vocab_id_for(model: &str, vocabulary_id: &str) -> bool {
+    let id = vocabulary_id.trim();
+    if id.is_empty() {
+        return false;
+    }
+    let Some((_, prefix)) = NSH_BETA_VOCABULARY_TARGETS
+        .iter()
+        .find(|(m, _)| *m == model)
+    else {
+        return false;
+    };
+    id.starts_with(&format!("vocab-{prefix}-")) || id.starts_with(&format!("{prefix}-"))
+}
+
+pub(crate) fn filter_nsh_beta_vocab_ids(
+    ids: &std::collections::BTreeMap<String, String>,
+) -> std::collections::BTreeMap<String, String> {
+    ids.iter()
+        .filter(|(model, id)| is_nsh_beta_vocab_id_for(model, id))
+        .map(|(model, id)| (model.clone(), id.trim().to_owned()))
+        .collect()
+}
 #[derive(Clone, Default, PartialEq, Debug, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Bailian {
@@ -305,6 +334,8 @@ pub(crate) enum CustomizationOp {
 }
 #[derive(Serialize, Deserialize)]
 pub(crate) struct CustomizationRequest {
+    #[serde(default)]
+    pub product_id: String,
     pub provider: String,
     pub key: String,
     pub op: CustomizationOp,

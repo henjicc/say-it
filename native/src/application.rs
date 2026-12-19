@@ -94,6 +94,8 @@ pub struct Preferences {
     pub hotwords: Vec<Hotword>,
     #[serde(default)]
     pub bailian_vocab_ids: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    pub bailian_vocab_workspace: String,
     pub context: String,
     pub level: usize,
     pub app_levels: Option<[usize; 2]>,
@@ -1201,6 +1203,26 @@ impl Preferences {
         }
         self.bailian_vocab_ids
             .retain(|k, v| !k.trim().is_empty() && !v.trim().is_empty());
+        self.bailian_vocab_workspace = self.bailian_vocab_workspace.trim().to_owned();
+    }
+    pub fn bailian_workspace_id(&self) -> Option<&str> {
+        self.provider_config
+            .get("bailian")
+            .and_then(|m| m.get("workspaceId"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_graphic()))
+    }
+    pub fn clear_bailian_vocab_binding(&mut self) {
+        self.bailian_vocab_ids.clear();
+        self.bailian_vocab_workspace = self.bailian_workspace_id().unwrap_or_default().to_owned();
+    }
+    #[cfg(any(windows, target_os = "macos"))]
+    pub fn effective_bailian_vocab_ids(&self) -> std::collections::BTreeMap<String, String> {
+        if self.bailian_vocab_workspace != self.bailian_workspace_id().unwrap_or_default() {
+            return std::collections::BTreeMap::new();
+        }
+        crate::engine::cloud::wire::filter_nsh_beta_vocab_ids(&self.bailian_vocab_ids)
     }
     pub fn normalize_transcription(&mut self) {
         let mut seen = std::collections::HashSet::new();

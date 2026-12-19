@@ -2945,6 +2945,8 @@ pub fn reset_data_dialog(s: Studio) -> View {
                             err_msg.set("无法定位测试版数据目录".into());
                             return;
                         };
+                        // 重置开始前立即作废并取消在途云端热词同步及防抖定时器，避免异步重置窗口内写回旧配置。
+                        crate::lexicon_panel::invalidate_binding(s, true);
                         s.resetting.set(true);
                         err_msg.set(String::new());
                         spawn(async move {
@@ -2965,6 +2967,7 @@ pub fn reset_data_dialog(s: Studio) -> View {
                                     let fresh = crate::settings::fresh_install_preferences(true);
                                     let models = engine::Models::detect(&fresh);
                                     s.prefs.set(fresh);
+                                    crate::lexicon_panel::invalidate_binding(s, true);
                                     s.available.set(models);
                                     s.developer.set(false);
                                     s.diag_log.set(Vec::new());

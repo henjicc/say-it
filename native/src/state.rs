@@ -571,7 +571,13 @@ impl Studio {
             self.message.set("请先结束当前任务".into());
             return;
         }
-        self.update_models(|p| p.switch_execution(mode, self.available.get_untracked()))
+        let prev = self.prefs.with_untracked(|p| p.execution);
+        self.update_models(|p| p.switch_execution(mode, self.available.get_untracked()));
+        if (prev == crate::application::ExecutionMode::Local)
+            != (mode == crate::application::ExecutionMode::Local)
+        {
+            crate::lexicon_panel::invalidate_binding(self, false);
+        }
     }
     pub(crate) fn update_models(self, change: impl FnOnce(&mut Preferences)) {
         let was_enabled = self.prefs.with_untracked(|p| p.polish);

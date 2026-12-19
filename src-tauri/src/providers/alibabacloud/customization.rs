@@ -166,6 +166,56 @@ pub async fn list_vocabulary(api_key: &str, prefix: &str) -> Result<Vec<String>,
         .collect())
 }
 
+/// 按前缀分页枚举该账号下全部匹配词表 ID（按修改时间倒序）。
+/// `only_ok == false` 时包含 `DEPLOYING`/`UNDEPLOYED` 等非 `OK` 状态，避免同步或清理漏检产生孤儿词表。
+pub async fn list_vocabulary_all_pages(
+    api_key: &str,
+    prefix: &str,
+    only_ok: bool,
+) -> Result<Vec<String>, String> {
+    const PAGE_SIZE: usize = 50;
+    const MAX_PAGES: usize = 20;
+    let mut summaries = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for page_index in 0..MAX_PAGES {
+        let body = json!({
+            "model": "speech-biasing",
+            "input": {
+                "action": "list_vocabulary",
+                "prefix": prefix,
+                "page_index": page_index,
+                "page_size": PAGE_SIZE,
+            }
+        });
+        let value = post_customization(api_key, body).await?;
+        let list = value
+            .pointer("/output/vocabulary_list")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let page_len = list.len();
+        for item in list {
+            let Ok(summary) = serde_json::from_value::<VocabularySummary>(item) else {
+                continue;
+            };
+            if only_ok && summary.status != "OK" {
+                continue;
+            }
+            if seen.insert(summary.vocabulary_id.clone()) {
+                summaries.push(summary);
+            }
+        }
+        if page_len < PAGE_SIZE {
+            break;
+        }
+    }
+    summaries.sort_by(|a, b| b.gmt_modified.cmp(&a.gmt_modified));
+    Ok(summaries
+        .into_iter()
+        .map(|item| item.vocabulary_id)
+        .collect())
+}
+
 /// 查询指定热词列表的完整内容。
 pub async fn query_vocabulary(
     api_key: &str,

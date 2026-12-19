@@ -195,55 +195,132 @@ fn read_aloud(task: crate::nsh_wire::ReadAloud) -> Result<(), String> {
     send(Reply::Done)
 }
 
-struct BailianVocabApi<'a>(&'a str);
+trait NshVocabularyApi {
+    fn create(
+        &self,
+        model: &str,
+        prefix: &str,
+        words: &[HotwordEntry],
+    ) -> impl std::future::Future<Output = Result<String, String>>;
+    fn update(
+        &self,
+        id: &str,
+        words: &[HotwordEntry],
+    ) -> impl std::future::Future<Output = Result<(), String>>;
+    fn delete(&self, id: &str) -> impl std::future::Future<Output = Result<(), String>>;
+    fn list(
+        &self,
+        prefix: &str,
+        only_ok: bool,
+    ) -> impl std::future::Future<Output = Result<Vec<String>, String>>;
+    fn query(
+        &self,
+        id: &str,
+    ) -> impl std::future::Future<Output = Result<Vec<HotwordEntry>, String>>;
+}
 
-impl crate::commands::customization::VocabularyApi for BailianVocabApi<'_> {
-    fn targets(&self) -> &'static [(&'static str, &'static str)] {
-        providers::alibabacloud::VOCABULARY_TARGETS
-    }
+struct BailianNshVocabApi<'a> {
+    key: &'a str,
+}
+
+impl NshVocabularyApi for BailianNshVocabApi<'_> {
     async fn create(
         &self,
         model: &str,
         prefix: &str,
         words: &[HotwordEntry],
     ) -> Result<String, String> {
-        providers::alibabacloud::create_vocabulary(self.0, model, prefix, words).await
+        providers::alibabacloud::create_vocabulary(self.key, model, prefix, words).await
     }
     async fn update(&self, id: &str, words: &[HotwordEntry]) -> Result<(), String> {
-        providers::alibabacloud::update_vocabulary(self.0, id, words).await
+        providers::alibabacloud::update_vocabulary(self.key, id, words).await
     }
-    async fn list(&self, prefix: &str) -> Result<Vec<String>, String> {
-        providers::alibabacloud::list_vocabulary(self.0, prefix).await
+    async fn delete(&self, id: &str) -> Result<(), String> {
+        providers::alibabacloud::delete_vocabulary(self.key, id).await
+    }
+    async fn list(&self, prefix: &str, only_ok: bool) -> Result<Vec<String>, String> {
+        providers::alibabacloud::list_vocabulary_all_pages(self.key, prefix, only_ok).await
+    }
+    async fn query(&self, id: &str) -> Result<Vec<HotwordEntry>, String> {
+        providers::alibabacloud::query_vocabulary(self.key, id).await
     }
 }
 
-async fn clear_bailian_vocabularies(
-    key: &str,
+/// 严格按原生测试版独立前缀命名空间清理云端词表：
+/// 1. 仅删除通过 `list(nshbhw*)` 确认归属当前账号与业务空间的测试版词表；
+/// 2. 旧测试版遗留的正式版前缀或来源不明词表 ID 仅在本地安全解绑，绝不调用云端删除接口。
+async fn clear_bailian_vocabularies<A: NshVocabularyApi>(
+    api: &A,
     existing_ids: std::collections::BTreeMap<String, String>,
     ok_message: &str,
     err_prefix: &str,
 ) -> crate::nsh_wire::CustomizationResult {
-    let mut remaining = existing_ids.clone();
+    use crate::nsh_wire::{is_nsh_beta_vocab_id_for, NSH_BETA_VOCABULARY_TARGETS};
+
+    let mut remaining = std::collections::BTreeMap::new();
     let mut failures = Vec::new();
-    for (model, id) in existing_ids {
-        let trimmed = id.trim();
-        if trimmed.is_empty() {
-            remaining.remove(&model);
-            continue;
-        }
-        match providers::alibabacloud::delete_vocabulary(key, trimmed).await {
-            Ok(()) => {
-                remaining.remove(&model);
-            }
-            Err(err) => failures.push(format!("{model}：{err}")),
+    let mut detached_legacy = 0usize;
+    let mut deleted_cloud = 0usize;
+
+    for (model, raw_id) in &existing_ids {
+        let trimmed = raw_id.trim();
+        if !trimmed.is_empty() && !is_nsh_beta_vocab_id_for(model, trimmed) {
+            detached_legacy += 1;
         }
     }
+
+    for &(target_model, prefix) in NSH_BETA_VOCABULARY_TARGETS {
+        let local_beta_id = existing_ids
+            .get(target_model)
+            .map(|v| v.trim().to_owned())
+            .filter(|v| is_nsh_beta_vocab_id_for(target_model, v));
+
+        let cloud_ids = match api.list(prefix, false).await {
+            Ok(ids) => ids
+                .into_iter()
+                .filter(|id| is_nsh_beta_vocab_id_for(target_model, id))
+                .collect::<Vec<_>>(),
+            Err(err) => {
+                if let Some(id) = local_beta_id {
+                    remaining.insert(target_model.to_owned(), id);
+                }
+                failures.push(format!("{target_model}：核验测试版云端词表失败（{err}）"));
+                continue;
+            }
+        };
+
+        let mut model_failed = None;
+        for id in cloud_ids {
+            match api.delete(&id).await {
+                Ok(()) => {
+                    deleted_cloud += 1;
+                }
+                Err(err) => {
+                    if model_failed.is_none() {
+                        model_failed = Some(id.clone());
+                    }
+                    failures.push(format!("{target_model}：{err}"));
+                }
+            }
+        }
+        if let Some(failed_id) = model_failed {
+            remaining.insert(target_model.to_owned(), failed_id);
+        }
+    }
+
     if failures.is_empty() {
+        let message = if detached_legacy > 0 && deleted_cloud == 0 {
+            "已解绑旧共享词表（未删除正式版云端资源）".into()
+        } else if detached_legacy > 0 {
+            format!("{ok_message}（已安全跳过 {detached_legacy} 条非测试版共享词表）")
+        } else {
+            ok_message.into()
+        };
         crate::nsh_wire::CustomizationResult {
             ok: true,
             vocabulary_ids: remaining,
             hotwords: None,
-            message: ok_message.into(),
+            message,
         }
     } else {
         crate::nsh_wire::CustomizationResult {
@@ -255,12 +332,14 @@ async fn clear_bailian_vocabularies(
     }
 }
 
-async fn execute_customization(
-    key: &str,
+async fn execute_customization<A: NshVocabularyApi>(
+    api: &A,
     op: crate::nsh_wire::CustomizationOp,
 ) -> Result<crate::nsh_wire::CustomizationResult, String> {
-    use crate::nsh_wire::{CustomizationOp, CustomizationResult};
-    use crate::providers::alibabacloud as api;
+    use crate::nsh_wire::{
+        is_nsh_beta_vocab_id_for, CustomizationOp, CustomizationResult,
+        NSH_BETA_VOCABULARY_TARGETS,
+    };
 
     match op {
         CustomizationOp::Push {
@@ -276,28 +355,73 @@ async fn execute_customization(
             });
             if prefs.hotwords.is_empty() {
                 return Ok(clear_bailian_vocabularies(
-                    key,
+                    api,
                     existing_ids,
                     "热词已清空，云端词表同步清除",
                     "部分云端词表清除失败",
                 )
                 .await);
             }
-            let existing_map: std::collections::HashMap<String, String> = existing_ids
-                .into_iter()
-                .filter_map(|(k, v)| {
-                    let trimmed = v.trim().to_owned();
-                    (!trimmed.is_empty()).then_some((k, trimmed))
-                })
-                .collect();
-            let (updated, failures) = crate::commands::customization::push_vocabularies(
-                &BailianVocabApi(key),
-                &existing_map,
-                &prefs.hotwords,
-            )
-            .await;
-            let vocabulary_ids: std::collections::BTreeMap<String, String> =
-                updated.into_iter().collect();
+
+            let mut vocabulary_ids = std::collections::BTreeMap::new();
+            let mut failures = Vec::new();
+            for &(target_model, prefix) in NSH_BETA_VOCABULARY_TARGETS {
+                // 任何非测试版命名空间（含旧测试版保存的正式版 deskhw* ID）一律本地解绑，绝不修改正式版云端词表。
+                let local_beta_id = existing_ids
+                    .get(target_model)
+                    .map(|v| v.trim().to_owned())
+                    .filter(|v| is_nsh_beta_vocab_id_for(target_model, v));
+
+                let cloud_ids = match api.list(prefix, false).await {
+                    Ok(ids) => ids
+                        .into_iter()
+                        .filter(|id| is_nsh_beta_vocab_id_for(target_model, id))
+                        .collect::<Vec<_>>(),
+                    Err(err) => {
+                        if let Some(id) = local_beta_id {
+                            vocabulary_ids.insert(target_model.to_owned(), id);
+                        }
+                        failures.push(format!("{target_model}：核验测试版云端词表失败（{err}）"));
+                        continue;
+                    }
+                };
+
+                // 优先更新已确认归属当前账号/空间的本地测试版 ID；其次复用云端已有测试版 ID 防重试产生孤儿词表；最后才新建。
+                let chosen_existing = local_beta_id
+                    .as_deref()
+                    .filter(|id| cloud_ids.iter().any(|c| c == id))
+                    .map(str::to_owned)
+                    .or_else(|| cloud_ids.first().cloned());
+
+                let result = if let Some(target_id) = chosen_existing {
+                    match api.update(&target_id, &prefs.hotwords).await {
+                        Ok(()) => Ok(target_id),
+                        Err(err) => {
+                            // 词表确在云端，保留有效绑定以供下次重试，绝不盲目新建孤儿词表。
+                            vocabulary_ids.insert(target_model.to_owned(), target_id);
+                            Err(err)
+                        }
+                    }
+                } else {
+                    match api.create(target_model, prefix, &prefs.hotwords).await {
+                        Ok(created_id) if is_nsh_beta_vocab_id_for(target_model, &created_id) => {
+                            Ok(created_id)
+                        }
+                        Ok(created_id) => Err(format!(
+                            "服务端返回的词表 ID「{created_id}」不符合测试版命名空间（{prefix}），已拒绝绑定"
+                        )),
+                        Err(err) => Err(err),
+                    }
+                };
+
+                match result {
+                    Ok(id) => {
+                        vocabulary_ids.insert(target_model.to_owned(), id);
+                    }
+                    Err(err) => failures.push(format!("{target_model}：{err}")),
+                }
+            }
+
             Ok(if failures.is_empty() {
                 CustomizationResult {
                     ok: true,
@@ -324,11 +448,13 @@ async fn execute_customization(
             let mut list_err: Option<String> = None;
             let mut list_ok = false;
             let mut found_any_id = false;
-            for (target_model, prefix) in api::VOCABULARY_TARGETS {
-                let ids = match api::list_vocabulary(key, prefix).await {
+            for &(target_model, prefix) in NSH_BETA_VOCABULARY_TARGETS {
+                let ids = match api.list(prefix, true).await {
                     Ok(ids) => {
                         list_ok = true;
-                        ids
+                        ids.into_iter()
+                            .filter(|id| is_nsh_beta_vocab_id_for(target_model, id))
+                            .collect::<Vec<_>>()
                     }
                     Err(err) => {
                         if list_err.is_none() {
@@ -342,12 +468,12 @@ async fn execute_customization(
                 };
                 found_any_id = true;
                 if hotwords.is_none() {
-                    match api::query_vocabulary(key, &vocab_id).await {
+                    match api.query(&vocab_id).await {
                         Ok(content) => hotwords = Some(content),
                         Err(err) => query_err = Some(err),
                     }
                 }
-                vocabulary_ids.insert((*target_model).to_owned(), vocab_id);
+                vocabulary_ids.insert(target_model.to_owned(), vocab_id);
             }
             let entries = match hotwords {
                 Some(content) => content,
@@ -357,7 +483,7 @@ async fn execute_customization(
                 None if !list_ok => {
                     return Err(list_err.unwrap_or_else(|| "查询云端热词列表失败".into()));
                 }
-                None => return Err("云端未找到该账号下的热词列表".into()),
+                None => return Err("云端未找到测试版独立命名空间下的热词列表".into()),
             };
             let normalized = customization::normalize(&CustomizationPrefs {
                 hotwords: entries,
@@ -376,7 +502,7 @@ async fn execute_customization(
             })
         }
         CustomizationOp::Clear { existing_ids } => Ok(clear_bailian_vocabularies(
-            key,
+            api,
             existing_ids,
             "云端词表已清除",
             "清除云端词表失败",
@@ -386,6 +512,9 @@ async fn execute_customization(
 }
 
 fn customization_op(task: crate::nsh_wire::CustomizationRequest) -> Result<(), String> {
+    if task.product_id.trim() != crate::nsh_wire::NSH_PRODUCT_ID {
+        return Err("云端热词同步请求缺少有效的原生测试版产品身份，已拒绝操作".into());
+    }
     let key = Zeroizing::new(task.key);
     if task.provider != providers::BAILIAN_PROVIDER_ID {
         return Err("暂不支持该供应商的云端词表同步".into());
@@ -393,7 +522,8 @@ fn customization_op(task: crate::nsh_wire::CustomizationRequest) -> Result<(), S
     if key.trim().is_empty() {
         return Err("请先配置阿里云百炼 API Key".into());
     }
-    let result = tauri::async_runtime::block_on(execute_customization(&key, task.op))?;
+    let api = BailianNshVocabApi { key: &key };
+    let result = tauri::async_runtime::block_on(execute_customization(&api, task.op))?;
     send(Reply::Customization(result))
 }
 
@@ -1635,16 +1765,19 @@ fn dispatch() -> Result<(), String> {
             .retain(|v| matches!(v.as_str(), "zh" | "en" | "ja"));
         language_hints = options.language_hints.clone();
         let mut cfg = serde_json::to_value(options).map_err(|_| "识别配置无效")?;
-        if !request.bailian_vocab_ids.is_empty() {
-            if let Some(obj) = cfg.as_object_mut() {
+        merge_non_sensitive_config(&mut cfg, provider_config);
+        let beta_vocab_ids =
+            crate::nsh_wire::filter_nsh_beta_vocab_ids(&request.bailian_vocab_ids);
+        if let Some(obj) = cfg.as_object_mut() {
+            obj.remove("vocabularyIds");
+            if !beta_vocab_ids.is_empty() {
                 obj.insert(
                     "vocabularyIds".into(),
-                    serde_json::to_value(&request.bailian_vocab_ids)
+                    serde_json::to_value(&beta_vocab_ids)
                         .map_err(|_| "热词词表配置无效")?,
                 );
             }
         }
-        merge_non_sensitive_config(&mut cfg, provider_config);
         profile.config = cfg;
     }
     let Request {
@@ -2363,5 +2496,236 @@ mod tests {
         .is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn nsh_customization_isolates_beta_namespace_and_never_mutates_production_vocabs() {
+        use crate::nsh_wire::{CustomizationOp, NSH_BETA_VOCABULARY_TARGETS};
+        use std::cell::RefCell;
+
+        struct FakeNshVocab {
+            // (id, status, words)
+            cloud: RefCell<Vec<(String, String, Vec<HotwordEntry>)>>,
+            updated: RefCell<Vec<String>>,
+            deleted: RefCell<Vec<String>>,
+            created: RefCell<Vec<String>>,
+            fail_update_id: RefCell<Option<String>>,
+        }
+
+        impl FakeNshVocab {
+            fn new(seed: &[(&str, &str, &str)]) -> Self {
+                let cloud = seed
+                    .iter()
+                    .map(|(id, status, word)| {
+                        (
+                            (*id).to_owned(),
+                            (*status).to_owned(),
+                            vec![HotwordEntry {
+                                text: (*word).to_owned(),
+                                weight: 4,
+                            }],
+                        )
+                    })
+                    .collect();
+                Self {
+                    cloud: RefCell::new(cloud),
+                    updated: RefCell::new(Vec::new()),
+                    deleted: RefCell::new(Vec::new()),
+                    created: RefCell::new(Vec::new()),
+                    fail_update_id: RefCell::new(None),
+                }
+            }
+        }
+
+        impl NshVocabularyApi for FakeNshVocab {
+            async fn create(
+                &self,
+                _model: &str,
+                prefix: &str,
+                words: &[HotwordEntry],
+            ) -> Result<String, String> {
+                let n = self.created.borrow().len() + 1;
+                let id = format!("vocab-{prefix}-{n}");
+                self.created.borrow_mut().push(id.clone());
+                self.cloud
+                    .borrow_mut()
+                    .push((id.clone(), "OK".into(), words.to_vec()));
+                Ok(id)
+            }
+            async fn update(&self, id: &str, words: &[HotwordEntry]) -> Result<(), String> {
+                if self.fail_update_id.borrow().as_deref() == Some(id) {
+                    return Err("429 限流".into());
+                }
+                self.updated.borrow_mut().push(id.to_owned());
+                if let Some(entry) = self.cloud.borrow_mut().iter_mut().find(|(cid, _, _)| cid == id)
+                {
+                    entry.2 = words.to_vec();
+                    Ok(())
+                } else {
+                    Err("404 词表不存在".into())
+                }
+            }
+            async fn delete(&self, id: &str) -> Result<(), String> {
+                self.deleted.borrow_mut().push(id.to_owned());
+                self.cloud.borrow_mut().retain(|(cid, _, _)| cid != id);
+                Ok(())
+            }
+            async fn list(&self, prefix: &str, only_ok: bool) -> Result<Vec<String>, String> {
+                let want = format!("vocab-{prefix}-");
+                Ok(self
+                    .cloud
+                    .borrow()
+                    .iter()
+                    .filter(|(id, status, _)| {
+                        id.starts_with(&want) && (!only_ok || status == "OK")
+                    })
+                    .map(|(id, _, _)| id.clone())
+                    .collect())
+            }
+            async fn query(&self, id: &str) -> Result<Vec<HotwordEntry>, String> {
+                self.cloud
+                    .borrow()
+                    .iter()
+                    .find(|(cid, _, _)| cid == id)
+                    .map(|(_, _, w)| w.clone())
+                    .ok_or_else(|| "404 词表不存在".into())
+            }
+        }
+
+        // 1. 测试版前缀必须与正式版 deskhwrl / deskhwfa 严格隔离且 <=10 位小写字母/数字。
+        for (model, beta_prefix) in NSH_BETA_VOCABULARY_TARGETS {
+            assert!(beta_prefix.len() <= 10);
+            assert!(beta_prefix
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()));
+            for (prod_model, prod_prefix) in providers::alibabacloud::VOCABULARY_TARGETS {
+                if model == prod_model {
+                    assert_ne!(beta_prefix, prod_prefix);
+                }
+            }
+        }
+
+        // 2. 账号下只有正式版词表（vocab-deskhwrl / vocab-deskhwfa）时，Pull 不得认领正式版词表。
+        let api = FakeNshVocab::new(&[
+            ("vocab-deskhwrl-prod1", "OK", "正式版热词"),
+            ("vocab-deskhwfa-prod2", "OK", "正式版热词"),
+        ]);
+        assert!(execute_customization(&api, CustomizationOp::Pull).await.is_err());
+
+        // 3. 旧测试版保存了正式版共享前缀 ID：Push 必须忽略旧 ID、新建测试版词表，绝不修改正式版词表。
+        let mut legacy_ids = std::collections::BTreeMap::new();
+        legacy_ids.insert(
+            "fun-asr-realtime-2026-02-28".into(),
+            "vocab-deskhwrl-prod1".into(),
+        );
+        legacy_ids.insert("fun-asr".into(), "vocab-deskhwfa-prod2".into());
+        let pushed = execute_customization(
+            &api,
+            CustomizationOp::Push {
+                hotwords: vec![("测试版词".into(), 4)],
+                existing_ids: legacy_ids.clone(),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(pushed.ok);
+        assert!(api.updated.borrow().is_empty());
+        assert_eq!(api.created.borrow().len(), 2);
+        assert!(pushed.vocabulary_ids["fun-asr-realtime-2026-02-28"].starts_with("vocab-nshbhwrl-"));
+        assert!(pushed.vocabulary_ids["fun-asr"].starts_with("vocab-nshbhwfa-"));
+
+        // 4. 词表处于 DEPLOYING 状态时再次 Push，必须识别并复用（绝不因非 OK 状态重复创建孤儿词表）。
+        for entry in api.cloud.borrow_mut().iter_mut() {
+            if entry.0.starts_with("vocab-nshbhw") {
+                entry.1 = "DEPLOYING".into();
+            }
+        }
+        let retry_deploying = execute_customization(
+            &api,
+            CustomizationOp::Push {
+                hotwords: vec![("测试版词二".into(), 5)],
+                existing_ids: std::collections::BTreeMap::new(),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(retry_deploying.ok);
+        assert_eq!(api.created.borrow().len(), 2, "DEPLOYING 期间不得创建重复孤儿词表");
+        assert_eq!(retry_deploying.vocabulary_ids, pushed.vocabulary_ids);
+        // Pull 只拉 OK 状态词表：DEPLOYING 时不认领正式版。
+        assert!(execute_customization(&api, CustomizationOp::Pull).await.is_err());
+        // 恢复为 OK 后 Pull 仅读取测试版热词。
+        for entry in api.cloud.borrow_mut().iter_mut() {
+            if entry.0.starts_with("vocab-nshbhw") {
+                entry.1 = "OK".into();
+            }
+        }
+        let pulled = execute_customization(&api, CustomizationOp::Pull)
+            .await
+            .unwrap();
+        assert!(pulled.ok);
+        assert_eq!(pulled.hotwords.unwrap()[0].0, "测试版词二");
+
+        // 5. 瞬时更新失败保留原测试版绑定、不新建孤儿词表。
+        *api.fail_update_id.borrow_mut() =
+            Some(pushed.vocabulary_ids["fun-asr-realtime-2026-02-28"].clone());
+        let failed = execute_customization(
+            &api,
+            CustomizationOp::Push {
+                hotwords: vec![("新词".into(), 4)],
+                existing_ids: pushed.vocabulary_ids.clone(),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!failed.ok);
+        assert_eq!(api.created.borrow().len(), 2);
+        assert_eq!(
+            failed.vocabulary_ids["fun-asr-realtime-2026-02-28"],
+            pushed.vocabulary_ids["fun-asr-realtime-2026-02-28"]
+        );
+        *api.fail_update_id.borrow_mut() = None;
+
+        // 6. Clear 传入旧测试版保存的正式版 ID + 处于 UNDEPLOYED 状态的测试版词表：清除全部测试版词表且绝不删正式版！
+        for entry in api.cloud.borrow_mut().iter_mut() {
+            if entry.0.starts_with("vocab-nshbhw") {
+                entry.1 = "UNDEPLOYED".into();
+            }
+        }
+        let cleared = execute_customization(
+            &api,
+            CustomizationOp::Clear {
+                existing_ids: legacy_ids,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(cleared.ok);
+        assert!(cleared.vocabulary_ids.is_empty());
+        assert_eq!(api.deleted.borrow().len(), 2);
+        assert!(
+            api.deleted
+                .borrow()
+                .iter()
+                .all(|id| id.starts_with("vocab-nshbhw")),
+            "绝不得删除任何正式版词表：{:?}",
+            api.deleted.borrow()
+        );
+        assert!(
+            api.cloud
+                .borrow()
+                .iter()
+                .any(|(id, _, _)| id == "vocab-deskhwrl-prod1"),
+            "正式版云端词表必须完好无损"
+        );
+
+        // 7. 拒绝缺少或冒用正式版 product_id 的 customization_op 请求。
+        assert!(customization_op(crate::nsh_wire::CustomizationRequest {
+            product_id: crate::nsh_wire::PRODUCT_ID_PRODUCTION.into(),
+            provider: providers::BAILIAN_PROVIDER_ID.into(),
+            key: "sk-test".into(),
+            op: CustomizationOp::Pull,
+        })
+        .is_err());
     }
 }

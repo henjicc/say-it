@@ -39,6 +39,72 @@ pub struct SyncLine {
     pub message: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SyncContextToken {
+    workspace_id: String,
+    binding_epoch: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SyncOpKind {
+    Push,
+    Pull,
+    Clear,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SyncReconcileDecision {
+    discard_stale: bool,
+    apply_vocab_ids: bool,
+    apply_pulled_hotwords: bool,
+    schedule_followup_push: bool,
+}
+
+/// 异步云端热词请求返回时的归属与并发协调判定：
+/// 1. 业务空间/密钥/重置版本任一变化或已不是最新请求时，直接丢弃过期结果，绝不写回新配置或篡改新任务状态；
+/// 2. 同一绑定下，若同步/拉取/清除期间用户又编辑了本地热词，保留用户最新热词并补发下一轮同步，不丢失最后一次修改。
+fn reconcile_sync_completion(
+    op: SyncOpKind,
+    req_token: &SyncContextToken,
+    cur_token: &SyncContextToken,
+    req_seq: u64,
+    cur_seq: u64,
+    req_hotwords_rev: u64,
+    cur_hotwords_rev: u64,
+    sync_still_available: bool,
+    has_result: bool,
+) -> SyncReconcileDecision {
+    if !sync_still_available || req_token != cur_token || req_seq != cur_seq {
+        return SyncReconcileDecision {
+            discard_stale: true,
+            apply_vocab_ids: false,
+            apply_pulled_hotwords: false,
+            schedule_followup_push: false,
+        };
+    }
+    let edited_during_flight = cur_hotwords_rev != req_hotwords_rev;
+    match op {
+        SyncOpKind::Push => SyncReconcileDecision {
+            discard_stale: false,
+            apply_vocab_ids: has_result,
+            apply_pulled_hotwords: false,
+            schedule_followup_push: edited_during_flight,
+        },
+        SyncOpKind::Pull => SyncReconcileDecision {
+            discard_stale: false,
+            apply_vocab_ids: has_result,
+            apply_pulled_hotwords: has_result && !edited_during_flight,
+            schedule_followup_push: edited_during_flight,
+        },
+        SyncOpKind::Clear => SyncReconcileDecision {
+            discard_stale: false,
+            apply_vocab_ids: has_result,
+            apply_pulled_hotwords: false,
+            schedule_followup_push: edited_during_flight,
+        },
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct LexiconState {
     pub phase: Signal<SyncPhase>,
@@ -49,6 +115,10 @@ pub struct LexiconState {
     pub proposal: Signal<Option<PersonaProposal>>,
     pub list_rev: Signal<u64>,
     generation: Signal<u64>,
+    binding_epoch: Signal<u64>,
+    hotwords_rev: Signal<u64>,
+    request_seq: Signal<u64>,
+    cancel: Stored<Option<std::sync::Arc<crate::cancellation::CancellationFlag>>>,
 }
 
 impl LexiconState {
@@ -67,6 +137,10 @@ impl LexiconState {
             proposal: signal(initial_proposal),
             list_rev: signal(0),
             generation: signal(0),
+            binding_epoch: signal(0),
+            hotwords_rev: signal(0),
+            request_seq: signal(0),
+            cancel: stored(None),
         }
     }
 
@@ -81,6 +155,67 @@ impl LexiconState {
     pub fn bump_list(self) {
         self.list_rev.update(|v| *v = v.wrapping_add(1));
     }
+}
+
+fn current_sync_token(s: Studio) -> SyncContextToken {
+    let workspace_id = s
+        .prefs
+        .with_untracked(|p| p.bailian_workspace_id().unwrap_or_default().to_owned());
+    SyncContextToken {
+        workspace_id,
+        binding_epoch: s.lexicon.binding_epoch.get_untracked(),
+    }
+}
+
+fn try_sync_snapshot(s: Studio) -> Option<(SyncContextToken, u64, u64, bool)> {
+    let prefs = s.prefs.try_get()?;
+    let tok = SyncContextToken {
+        workspace_id: prefs.bailian_workspace_id().unwrap_or_default().to_owned(),
+        binding_epoch: s.lexicon.binding_epoch.try_get()?,
+    };
+    let seq = s.lexicon.request_seq.try_get()?;
+    let hw_rev = s.lexicon.hotwords_rev.try_get()?;
+    let resetting = s.resetting.try_get().unwrap_or(true);
+    let available = !resetting
+        && prefs.execution != ExecutionMode::Local
+        && prefs.asr_keys.contains("bailian");
+    Some((tok, seq, hw_rev, available))
+}
+
+fn next_request_seq(s: Studio) -> u64 {
+    let next = s.lexicon.request_seq.get_untracked().wrapping_add(1);
+    s.lexicon.request_seq.set(next);
+    next
+}
+
+fn cancel_inflight(s: Studio) {
+    if let Some(flag) = s.lexicon.cancel.with(Option::take) {
+        flag.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
+fn begin_inflight_cancel(s: Studio) -> std::sync::Arc<crate::cancellation::CancellationFlag> {
+    cancel_inflight(s);
+    let flag = std::sync::Arc::new(crate::cancellation::CancellationFlag::new(false));
+    s.lexicon.cancel.replace(Some(flag.clone()));
+    flag
+}
+
+/// 更换密钥、修改业务空间、切换离线/在线模式或重置数据后立即取消并作废全部在途云端热词请求与防抖定时器。
+pub fn invalidate_binding(s: Studio, is_reset: bool) {
+    cancel_inflight(s);
+    s.lexicon.binding_epoch.update(|v| *v = v.wrapping_add(1));
+    if is_reset {
+        s.lexicon.hotwords_rev.update(|v| *v = v.wrapping_add(1));
+        s.lexicon.bump_list();
+    }
+    s.lexicon.generation.update(|v| *v = v.wrapping_add(1));
+    s.lexicon.request_seq.update(|v| *v = v.wrapping_add(1));
+    s.lexicon.busy.try_set(false);
+    s.lexicon.locking.try_set(false);
+    s.lexicon.phase.try_set(SyncPhase::Idle);
+    s.lexicon.message.try_set(String::new());
+    s.lexicon.results.try_set(Vec::new());
 }
 
 fn has_bailian_sync(s: Studio) -> bool {
@@ -104,8 +239,11 @@ fn reset_sync_status(s: Studio) {
     s.lexicon.message.set(String::new());
 }
 
-fn schedule_push(s: Studio) {
-    if s.preview {
+fn schedule_push_internal(s: Studio, edited: bool) {
+    if edited {
+        s.lexicon.hotwords_rev.update(|v| *v = v.wrapping_add(1));
+    }
+    if s.preview || s.resetting.get_untracked() {
         return;
     }
     if !has_bailian_sync_untracked(s) {
@@ -113,25 +251,43 @@ fn schedule_push(s: Studio) {
         return;
     }
     let token = bump_generation(s);
-    s.lexicon.phase.set(SyncPhase::Pending);
-    s.lexicon.message.set("待同步".into());
+    let expected_binding = current_sync_token(s);
+    if !s.lexicon.busy.get_untracked() {
+        s.lexicon.phase.set(SyncPhase::Pending);
+        s.lexicon.message.set("待同步".into());
+    }
     spawn(async move {
         timer(std::time::Duration::from_millis(1200)).await;
-        if s.lexicon.generation.get_untracked() != token || s.lexicon.busy.get_untracked() {
+        let Some((cur_binding, _, _, sync_avail)) = try_sync_snapshot(s) else {
+            return;
+        };
+        if s.lexicon.generation.try_get() != Some(token)
+            || !sync_avail
+            || cur_binding != expected_binding
+            || s.lexicon.busy.try_get().unwrap_or(true)
+        {
             return;
         }
-        push_now(s, token);
+        push_now(s);
     });
 }
 
-fn push_now(s: Studio, token: u64) {
-    if s.preview {
+fn schedule_push(s: Studio) {
+    schedule_push_internal(s, true);
+}
+
+fn push_now(s: Studio) {
+    if s.preview || s.resetting.get_untracked() {
         return;
     }
     if !has_bailian_sync_untracked(s) {
         reset_sync_status(s);
         return;
     }
+    let req_token = current_sync_token(s);
+    let req_seq = next_request_seq(s);
+    let req_hw_rev = s.lexicon.hotwords_rev.get_untracked();
+    let cancel = begin_inflight_cancel(s);
     s.lexicon.busy.set(true);
     s.lexicon.phase.set(SyncPhase::Syncing);
     s.lexicon.message.set("正在同步到供应商…".into());
@@ -141,7 +297,7 @@ fn push_now(s: Studio, token: u64) {
                 .iter()
                 .map(|h| (h.text.clone(), h.weight))
                 .collect::<Vec<_>>(),
-            p.bailian_vocab_ids.clone(),
+            p.effective_bailian_vocab_ids(),
         )
     });
     let empty = hotwords.is_empty();
@@ -155,26 +311,52 @@ fn push_now(s: Studio, token: u64) {
                     hotwords,
                     existing_ids,
                 },
+                &cancel,
             )
         })
         .await
         .map_err(|e| e.to_string())
         .and_then(|v| v);
 
-        s.lexicon.busy.set(false);
+        let Some((cur_token, cur_seq, cur_hw_rev, sync_avail)) = try_sync_snapshot(s) else {
+            return;
+        };
+        let decision = reconcile_sync_completion(
+            SyncOpKind::Push,
+            &req_token,
+            &cur_token,
+            req_seq,
+            cur_seq,
+            req_hw_rev,
+            cur_hw_rev,
+            sync_avail,
+            outcome.is_ok(),
+        );
+        if decision.discard_stale {
+            return;
+        }
+
+        s.lexicon.busy.try_set(false);
         match outcome {
             Ok(res) => {
-                s.prefs
-                    .update(|p| p.bailian_vocab_ids = res.vocabulary_ids.clone());
-                s.lexicon.results.set(vec![SyncLine {
+                if decision.apply_vocab_ids {
+                    let filtered =
+                        crate::engine::cloud::wire::filter_nsh_beta_vocab_ids(&res.vocabulary_ids);
+                    let bound_ws = req_token.workspace_id.clone();
+                    s.prefs.update(|p| {
+                        p.bailian_vocab_ids = filtered;
+                        p.bailian_vocab_workspace = bound_ws;
+                    });
+                }
+                s.lexicon.results.try_set(vec![SyncLine {
                     provider_id: "bailian".into(),
                     display_name: "阿里云百炼".into(),
                     ok: res.ok,
                     message: res.message,
                 }]);
                 if res.ok {
-                    s.lexicon.phase.set(SyncPhase::Done);
-                    s.lexicon.message.set(
+                    s.lexicon.phase.try_set(SyncPhase::Done);
+                    s.lexicon.message.try_set(
                         if empty {
                             "已清除供应商词表"
                         } else {
@@ -183,14 +365,14 @@ fn push_now(s: Studio, token: u64) {
                         .into(),
                     );
                 } else {
-                    s.lexicon.phase.set(SyncPhase::Error);
-                    s.lexicon.message.set("部分供应商同步失败".into());
+                    s.lexicon.phase.try_set(SyncPhase::Error);
+                    s.lexicon.message.try_set("部分供应商同步失败".into());
                 }
             }
             Err(err) => {
-                s.lexicon.phase.set(SyncPhase::Error);
-                s.lexicon.message.set(format!("同步失败：{err}"));
-                s.lexicon.results.set(vec![SyncLine {
+                s.lexicon.phase.try_set(SyncPhase::Error);
+                s.lexicon.message.try_set(format!("同步失败：{err}"));
+                s.lexicon.results.try_set(vec![SyncLine {
                     provider_id: "bailian".into(),
                     display_name: "阿里云百炼".into(),
                     ok: false,
@@ -198,10 +380,8 @@ fn push_now(s: Studio, token: u64) {
                 }]);
             }
         }
-        // 同步期间若又有新编辑，继续安排一轮同步以防丢失最后更改。
-        let latest = s.lexicon.generation.get_untracked();
-        if latest != token {
-            schedule_push(s);
+        if decision.schedule_followup_push {
+            schedule_push_internal(s, false);
         }
     });
 }
@@ -209,6 +389,9 @@ fn push_now(s: Studio, token: u64) {
 fn pull_now(s: Studio) {
     if s.preview {
         s.message.set("预览模式下不连接云端词表".into());
+        return;
+    }
+    if s.resetting.get_untracked() {
         return;
     }
     if !has_bailian_sync_untracked(s) {
@@ -220,7 +403,11 @@ fn pull_now(s: Studio) {
         return;
     }
     // 立即作废未触发的自动推送定时器，避免拉取完成后把云端词表多余回推。
-    let _op_gen = bump_generation(s);
+    bump_generation(s);
+    let req_token = current_sync_token(s);
+    let req_seq = next_request_seq(s);
+    let req_hw_rev = s.lexicon.hotwords_rev.get_untracked();
+    let cancel = begin_inflight_cancel(s);
     s.lexicon.busy.set(true);
     s.lexicon.locking.set(true);
     s.lexicon.phase.set(SyncPhase::Syncing);
@@ -228,17 +415,45 @@ fn pull_now(s: Studio) {
     let dir = crate::services::directory();
     spawn(async move {
         let outcome = nsh_core::element::blocking(move || {
-            crate::engine::cloud::customization_sync(dir, "bailian", CustomizationOp::Pull)
+            crate::engine::cloud::customization_sync(
+                dir,
+                "bailian",
+                CustomizationOp::Pull,
+                &cancel,
+            )
         })
         .await
         .map_err(|e| e.to_string())
         .and_then(|v| v);
 
-        s.lexicon.busy.set(false);
-        s.lexicon.locking.set(false);
+        let Some((cur_token, cur_seq, cur_hw_rev, sync_avail)) = try_sync_snapshot(s) else {
+            return;
+        };
+        let decision = reconcile_sync_completion(
+            SyncOpKind::Pull,
+            &req_token,
+            &cur_token,
+            req_seq,
+            cur_seq,
+            req_hw_rev,
+            cur_hw_rev,
+            sync_avail,
+            outcome.is_ok(),
+        );
+        if decision.discard_stale {
+            return;
+        }
+
+        s.lexicon.busy.try_set(false);
+        s.lexicon.locking.try_set(false);
         match outcome {
             Ok(res) => {
-                if let Some(words) = res.hotwords {
+                let filtered =
+                    crate::engine::cloud::wire::filter_nsh_beta_vocab_ids(&res.vocabulary_ids);
+                let bound_ws = req_token.workspace_id.clone();
+                if decision.apply_pulled_hotwords
+                    && let Some(words) = res.hotwords
+                {
                     let list = normalize_hotwords(
                         words
                             .into_iter()
@@ -248,34 +463,47 @@ fn pull_now(s: Studio) {
                     let count = list.len();
                     s.prefs.update(|p| {
                         p.hotwords = list;
-                        p.bailian_vocab_ids = res.vocabulary_ids.clone();
+                        p.bailian_vocab_ids = filtered.clone();
+                        p.bailian_vocab_workspace = bound_ws.clone();
                     });
                     s.lexicon.bump_list();
-                    s.lexicon.results.set(vec![SyncLine {
+                    s.lexicon.results.try_set(vec![SyncLine {
                         provider_id: "bailian".into(),
                         display_name: "阿里云百炼".into(),
                         ok: true,
                         message: format!("已获取 {count} 条热词"),
                     }]);
-                } else {
-                    s.prefs
-                        .update(|p| p.bailian_vocab_ids = res.vocabulary_ids.clone());
+                    s.lexicon.phase.try_set(SyncPhase::Done);
+                    s.lexicon.message.try_set("已从供应商获取".into());
+                    s.message.try_set("获取热词完成".into());
+                } else if decision.apply_vocab_ids {
+                    s.prefs.update(|p| {
+                        p.bailian_vocab_ids = filtered;
+                        p.bailian_vocab_workspace = bound_ws;
+                    });
+                    if decision.schedule_followup_push {
+                        s.message.try_set("拉取期间本地热词有新修改，已保留最新编辑并安排同步".into());
+                    } else {
+                        s.lexicon.phase.try_set(SyncPhase::Done);
+                        s.lexicon.message.try_set("已从供应商获取".into());
+                        s.message.try_set("获取热词完成".into());
+                    }
                 }
-                s.lexicon.phase.set(SyncPhase::Done);
-                s.lexicon.message.set("已从供应商获取".into());
-                s.message.set("获取热词完成".into());
             }
             Err(err) => {
-                s.lexicon.phase.set(SyncPhase::Error);
-                s.lexicon.message.set(format!("获取失败：{err}"));
-                s.lexicon.results.set(vec![SyncLine {
+                s.lexicon.phase.try_set(SyncPhase::Error);
+                s.lexicon.message.try_set(format!("获取失败：{err}"));
+                s.lexicon.results.try_set(vec![SyncLine {
                     provider_id: "bailian".into(),
                     display_name: "阿里云百炼".into(),
                     ok: false,
                     message: err.clone(),
                 }]);
-                s.message.set(format!("获取热词失败：{err}"));
+                s.message.try_set(format!("获取热词失败：{err}"));
             }
+        }
+        if decision.schedule_followup_push {
+            schedule_push_internal(s, false);
         }
     });
 }
@@ -283,6 +511,9 @@ fn pull_now(s: Studio) {
 fn clear_now(s: Studio, on_done: impl Fn() + 'static) {
     if s.preview {
         on_done();
+        return;
+    }
+    if s.resetting.get_untracked() {
         return;
     }
     if !has_bailian_sync_untracked(s) {
@@ -295,11 +526,16 @@ fn clear_now(s: Studio, on_done: impl Fn() + 'static) {
         return;
     }
     // 立即作废此前编辑排出的防抖推送，避免刚清除完云端词表又被旧定时器自动重建。
-    let op_gen = bump_generation(s);
+    bump_generation(s);
+    let req_token = current_sync_token(s);
+    let req_seq = next_request_seq(s);
+    let req_hw_rev = s.lexicon.hotwords_rev.get_untracked();
+    let cancel = begin_inflight_cancel(s);
     s.lexicon.busy.set(true);
     s.lexicon.locking.set(true);
     s.lexicon.phase.set(SyncPhase::Syncing);
     s.lexicon.message.set("正在清除供应商词表…".into());
+    // 传入原始保存的词表 ID，让工作进程安全识别并仅在本地解绑旧共享前缀 ID（绝不删正式版资源）。
     let existing_ids = s.prefs.with_untracked(|p| p.bailian_vocab_ids.clone());
     let dir = crate::services::directory();
     spawn(async move {
@@ -308,49 +544,75 @@ fn clear_now(s: Studio, on_done: impl Fn() + 'static) {
                 dir,
                 "bailian",
                 CustomizationOp::Clear { existing_ids },
+                &cancel,
             )
         })
         .await
         .map_err(|e| e.to_string())
         .and_then(|v| v);
 
-        s.lexicon.busy.set(false);
-        s.lexicon.locking.set(false);
+        let Some((cur_token, cur_seq, cur_hw_rev, sync_avail)) = try_sync_snapshot(s) else {
+            return;
+        };
+        let decision = reconcile_sync_completion(
+            SyncOpKind::Clear,
+            &req_token,
+            &cur_token,
+            req_seq,
+            cur_seq,
+            req_hw_rev,
+            cur_hw_rev,
+            sync_avail,
+            outcome.is_ok(),
+        );
+        if decision.discard_stale {
+            return;
+        }
+
+        s.lexicon.busy.try_set(false);
+        s.lexicon.locking.try_set(false);
         match outcome {
             Ok(res) => {
-                s.prefs
-                    .update(|p| p.bailian_vocab_ids = res.vocabulary_ids.clone());
-                s.lexicon.results.set(vec![SyncLine {
+                if decision.apply_vocab_ids {
+                    let filtered =
+                        crate::engine::cloud::wire::filter_nsh_beta_vocab_ids(&res.vocabulary_ids);
+                    let bound_ws = req_token.workspace_id.clone();
+                    s.prefs.update(|p| {
+                        p.bailian_vocab_ids = filtered;
+                        p.bailian_vocab_workspace = bound_ws;
+                    });
+                }
+                s.lexicon.results.try_set(vec![SyncLine {
                     provider_id: "bailian".into(),
                     display_name: "阿里云百炼".into(),
                     ok: res.ok,
                     message: res.message.clone(),
                 }]);
                 if res.ok {
-                    s.lexicon.phase.set(SyncPhase::Done);
-                    s.lexicon.message.set("已清除供应商词表".into());
-                    s.message.set("清除云端词表完成".into());
+                    s.lexicon.phase.try_set(SyncPhase::Done);
+                    s.lexicon.message.try_set("已清除供应商词表".into());
+                    s.message.try_set("清除云端词表完成".into());
                 } else {
-                    s.lexicon.phase.set(SyncPhase::Error);
-                    s.lexicon.message.set("部分供应商同步失败".into());
-                    s.message.set(format!("清除云端词表失败：{}", res.message));
+                    s.lexicon.phase.try_set(SyncPhase::Error);
+                    s.lexicon.message.try_set("部分供应商同步失败".into());
+                    s.message.try_set(format!("清除云端词表失败：{}", res.message));
                 }
             }
             Err(err) => {
-                s.lexicon.phase.set(SyncPhase::Error);
-                s.lexicon.message.set(format!("同步失败：{err}"));
-                s.lexicon.results.set(vec![SyncLine {
+                s.lexicon.phase.try_set(SyncPhase::Error);
+                s.lexicon.message.try_set(format!("同步失败：{err}"));
+                s.lexicon.results.try_set(vec![SyncLine {
                     provider_id: "bailian".into(),
                     display_name: "阿里云百炼".into(),
                     ok: false,
                     message: err.clone(),
                 }]);
-                s.message.set(format!("清除云端词表失败：{err}"));
+                s.message.try_set(format!("清除云端词表失败：{err}"));
             }
         }
         on_done();
-        if s.lexicon.generation.get_untracked() != op_gen {
-            schedule_push(s);
+        if decision.schedule_followup_push {
+            schedule_push_internal(s, false);
         }
     });
 }
@@ -1036,7 +1298,9 @@ fn clear_confirm_modal(s: Studio, open: Signal<bool>) -> View {
                             )
                             .child(
                                 action("清除词表", move || {
-                                    clear_now(s, move || open.set(false));
+                                    clear_now(s, move || {
+                                        open.try_set(false);
+                                    });
                                 })
                                 .h(px(28.))
                                 .bg(rgb(RED))
@@ -1067,6 +1331,12 @@ pub fn hotwords_tab(s: Studio) -> View {
     let clear_open = signal(
         s.preview && std::env::args().nth(11).as_deref() == Some("hotwordsclear"),
     );
+    let initial_epoch = s.lexicon.binding_epoch.get_untracked();
+    effect(move || {
+        if s.lexicon.binding_epoch.get() != initial_epoch {
+            clear_open.try_set(false);
+        }
+    });
 
     view()
         .gap(px(12.))
@@ -1565,5 +1835,97 @@ mod tests {
         assert_eq!(prefs.rule_table.len(), 2);
         assert_eq!(prefs.rule_table[1].find, "千问");
         assert_eq!(prefs.rule_table[1].replacement, "Qwen");
+    }
+
+    #[test]
+    fn hotword_sync_discards_stale_responses_and_preserves_inflight_edits() {
+        let tok_a = SyncContextToken {
+            workspace_id: "ws-1".into(),
+            binding_epoch: 1,
+        };
+
+        // 1. 同步途中换 Key / 重置数据（binding_epoch 递增）：晚到的旧 Push / Pull / Clear 一律丢弃，绝不写回新配置。
+        let tok_new_key = SyncContextToken {
+            binding_epoch: 2,
+            ..tok_a.clone()
+        };
+        for op in [SyncOpKind::Push, SyncOpKind::Pull, SyncOpKind::Clear] {
+            let d = reconcile_sync_completion(op, &tok_a, &tok_new_key, 1, 1, 10, 10, true, true);
+            assert!(d.discard_stale);
+            assert!(!d.apply_vocab_ids);
+            assert!(!d.apply_pulled_hotwords);
+            assert!(!d.schedule_followup_push);
+        }
+
+        // 2. 同步途中修改 workspaceId 或切到本地模式/正在重置：晚到结果必须丢弃。
+        let tok_new_ws = SyncContextToken {
+            workspace_id: "ws-2".into(),
+            ..tok_a.clone()
+        };
+        assert!(
+            reconcile_sync_completion(
+                SyncOpKind::Push,
+                &tok_a,
+                &tok_new_ws,
+                1,
+                1,
+                10,
+                10,
+                true,
+                true
+            )
+            .discard_stale
+        );
+        assert!(
+            reconcile_sync_completion(SyncOpKind::Push, &tok_a, &tok_a, 1, 1, 10, 10, false, true)
+                .discard_stale
+        );
+
+        // 3. 并发重叠：旧请求 seq=1 在新请求 seq=2 发起后才返回，必须按 seq 丢弃。
+        assert!(
+            reconcile_sync_completion(SyncOpKind::Push, &tok_a, &tok_a, 1, 2, 10, 10, true, true)
+                .discard_stale
+        );
+
+        // 4. 同一绑定下，Push 期间用户再次修改热词（hotwords_rev 10 -> 11）：保存有效 ID 且触发补发同步，不丢最后一次编辑。
+        let d_push =
+            reconcile_sync_completion(SyncOpKind::Push, &tok_a, &tok_a, 3, 3, 10, 11, true, true);
+        assert!(!d_push.discard_stale);
+        assert!(d_push.apply_vocab_ids);
+        assert!(d_push.schedule_followup_push);
+
+        // 5. Pull 期间本地热词被修改：绝不用旧云端热词覆盖用户最新编辑，同时安排补推。
+        let d_pull =
+            reconcile_sync_completion(SyncOpKind::Pull, &tok_a, &tok_a, 4, 4, 10, 11, true, true);
+        assert!(!d_pull.discard_stale);
+        assert!(d_pull.apply_vocab_ids);
+        assert!(!d_pull.apply_pulled_hotwords);
+        assert!(d_pull.schedule_followup_push);
+
+        // 6. 正式版共享前缀 ID 与不同业务空间的旧词表 ID 不得被测试版 ASR/Push 沿用；非 ASCII 业务空间被拒绝。
+        let mut p = Preferences::default();
+        p.bailian_vocab_ids.insert(
+            "fun-asr-realtime-2026-02-28".into(),
+            "vocab-deskhwrl-prod".into(),
+        );
+        p.bailian_vocab_ids
+            .insert("fun-asr".into(), "vocab-nshbhwfa-beta1".into());
+        let eff = p.effective_bailian_vocab_ids();
+        assert!(!eff.contains_key("fun-asr-realtime-2026-02-28"));
+        assert_eq!(eff.get("fun-asr").map(String::as_str), Some("vocab-nshbhwfa-beta1"));
+
+        p.provider_config
+            .entry("bailian".into())
+            .or_default()
+            .insert("workspaceId".into(), serde_json::json!("默认空间"));
+        assert_eq!(p.bailian_workspace_id(), None);
+
+        // 切换为合法 workspaceId 后旧空间的测试版词表绑定自动失效。
+        p.provider_config
+            .entry("bailian".into())
+            .or_default()
+            .insert("workspaceId".into(), serde_json::json!("ws-new"));
+        assert_eq!(p.bailian_workspace_id(), Some("ws-new"));
+        assert!(p.effective_bailian_vocab_ids().is_empty());
     }
 }

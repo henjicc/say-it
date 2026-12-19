@@ -22,19 +22,34 @@ pub(crate) fn delete_credential_keys(keys: &[String]) {
         }
     }
 }
+/// 串行化百炼密钥写入与后台云端热词同步的凭据读取，防止换 Key 瞬间旧同步任务读到新账号凭据。
+pub(crate) static BAILIAN_CRED_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 pub(crate) fn save_credential(
     s: Studio,
-    next: Preferences,
+    mut next: Preferences,
     key: &str,
     secret: &str,
 ) -> Result<(), String> {
+    let touches_bailian = key == engine::cloud::account("bailian");
+    if touches_bailian {
+        next.clear_bailian_vocab_binding();
+        // 先取消并作废旧绑定下的在途热词同步，再持锁写入新凭据，避免旧任务读到新账号 Key。
+        crate::lexicon_panel::invalidate_binding(s, false);
+    }
+    let _guard = touches_bailian.then(|| {
+        BAILIAN_CRED_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    });
     change_service(s, next, |vault| {
         if secret.is_empty() {
             vault.delete(key)
         } else {
             vault.write_verified(key, secret)
         }
-    })
+    })?;
+    Ok(())
 }
 
 // 先检查普通偏好的存储容量，密钥操作失败时恢复原有服务清单。
@@ -939,12 +954,7 @@ pub(crate) fn update_models_and_delete_credential(
 }
 
 pub(crate) fn bailian_workspace(p: &Preferences) -> Option<&str> {
-    p.provider_config
-        .get("bailian")
-        .and_then(|m| m.get("workspaceId"))
-        .and_then(serde_json::Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && !s.bytes().any(|b| b < 0x20 || b == 0x7f))
+    p.bailian_workspace_id()
 }
 
 fn is_anthropic_messages(url: &Url) -> bool {
