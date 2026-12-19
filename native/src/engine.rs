@@ -303,6 +303,25 @@ pub enum Event {
         delta: String,
         notes: String,
     },
+    #[cfg(windows)]
+    AnswerStep {
+        id: String,
+        title: String,
+        active: bool,
+    },
+    #[cfg(windows)]
+    AnswerPermission {
+        request_id: String,
+        title: String,
+        detail: String,
+    },
+    #[cfg(windows)]
+    AnswerAcpSession {
+        session_id: String,
+        cwd: String,
+        permission_mode: String,
+        allow_web: bool,
+    },
     Sentence(Cue, Vec<Cue>),
     Translation(u64, String),
     TranslationError(String),
@@ -317,7 +336,7 @@ pub enum Event {
 #[derive(Default)]
 pub(crate) struct Stop {
     capture: AtomicBool,
-    translation: crate::cancellation::CancellationFlag,
+    translation: Arc<crate::cancellation::CancellationFlag>,
 }
 impl Stop {
     // 识别需要收完最后一段音频，翻译不能继续提交队列里的文本。
@@ -330,6 +349,25 @@ impl Stop {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AcpResumeInfo {
+    pub session_id: String,
+    pub cwd: String,
+    pub permission_mode: String,
+    pub allow_web: bool,
+}
+
+#[derive(Default)]
+pub struct AskRuntime {
+    pub capture_screen: bool,
+    #[cfg(windows)]
+    pub screen_target: Option<(isize, Option<(i32, i32)>)>,
+    pub acp_resume: Option<AcpResumeInfo>,
+    pub acp_user_prompt: Option<String>,
+    pub acp_history_prefix: String,
+    pub acp_permission_tx: Option<Arc<Mutex<Option<mpsc::SyncSender<Vec<u8>>>>>>,
+}
+
 pub struct Job {
     pub(crate) corrections: Vec<(String, String)>,
     pub page: Page,
@@ -339,6 +377,7 @@ pub struct Job {
     pub credentials: Option<PathBuf>,
     pub source: Source,
     pub settings: Preferences,
+    pub ask: AskRuntime,
     pub(crate) stop: Arc<Stop>,
     pub(crate) cancel: Arc<crate::cancellation::CancellationFlag>,
     pub tx: UnboundedSender<Event>,
@@ -1060,39 +1099,46 @@ impl Job {
                 self.send(Event::Processing(Stage::Process))?;
             }
             self.send(Event::Status("正在请求模型"))?;
-            let runtime = local_runtime()?;
-            let response=runtime.block_on(async {
-                tokio::select! {
-                    biased;
-                    _ = self.cancel.cancelled() => Err("已取消处理".into()),
-                    response = async {
-                        if self.page==Page::Dictation {
-                            let prompt=p.render_dictation(text,service,screen)?;
-                            let (system,prompt)=route.online_prompt(prompt,p.dictation_scene.unwrap_or("通用"));
-                            let raw=crate::services::complete_with_workspace(
-                                service,
-                                self.credentials.clone(),
-                                &system,
-                                &prompt,
-                                crate::services::bailian_workspace(p),
-                            ).await?;
-                            route.online(raw,text)
-                        }else if task==Task::Ask && p.assistant.reasoning!=crate::services::Thinking::Model{
-                            let web_search = p.assistant.web_search_enabled
-                                && crate::services::supports_native_web_search(service);
-                            let system=p.assistant.system_with_web(task,&self.command,web_search);
-                            let reply=bench::cloud_with_options(service,self.credentials.clone(),&system,text,p.assistant.reasoning,web_search,crate::services::bailian_workspace(p),|_,delta,notes|{
-                                if !delta.is_empty() || !notes.is_empty(){
-                                    let _=self.tx.send(Event::AnswerDelta{delta:delta.into(),notes:notes.into()});
-                                }
-                            }).await?;
-                            Ok(Output::Text(reply.output.trim().to_owned()))
-                        }else{
-                            crate::services::request(service, self.credentials.clone(), task, text, &self.command,p).await.map(Output::Text)
-                        }
-                    } => response
-                }
-            });
+            let response = if task == Task::Ask && self.page == Page::Assistant {
+                self.ask_online(service, text)
+            } else {
+                let runtime = local_runtime()?;
+                runtime.block_on(async {
+                    tokio::select! {
+                        biased;
+                        _ = self.cancel.cancelled() => Err("已取消处理".into()),
+                        response = async {
+                            if self.page == Page::Dictation {
+                                let prompt = p.render_dictation(text, service, screen)?;
+                                let (system, prompt) =
+                                    route.online_prompt(prompt, p.dictation_scene.unwrap_or("通用"));
+                                let raw = crate::services::complete_for_dictation(
+                                    service,
+                                    self.credentials.clone(),
+                                    &system,
+                                    &prompt,
+                                    p,
+                                    &self.cancel,
+                                )
+                                .await?;
+                                route.online(raw, text)
+                            } else {
+                                crate::services::request_with_cancel(
+                                    service,
+                                    self.credentials.clone(),
+                                    task,
+                                    text,
+                                    &self.command,
+                                    p,
+                                    &self.cancel,
+                                )
+                                .await
+                                .map(Output::Text)
+                            }
+                        } => response
+                    }
+                })
+            };
             match response {
                 Err(e)
                     if self.page == Page::Dictation
@@ -1116,6 +1162,230 @@ impl Job {
         } else {
             Ok(Output::Text(output))
         }
+    }
+
+    fn ask_online(
+        &self,
+        service: &crate::application::Service,
+        text: &str,
+    ) -> Result<Output, String> {
+        let p = &self.settings;
+        let caps = p
+            .ask_capabilities()
+            .unwrap_or_else(|| crate::services::service_ask_capabilities(service, false));
+        let web_search =
+            p.assistant.web_search_enabled && crate::services::supports_native_web_search(service);
+        let mut system = p.assistant.system_with_web(Task::Ask, &self.command, web_search);
+        let mut images = Vec::new();
+
+        #[cfg(windows)]
+        if self.ask.capture_screen && caps.vision && !self.cancel.load(Ordering::Acquire) {
+            let _ = self.tx.send(Event::AnswerStep {
+                id: "screen".into(),
+                title: "正在截取当前窗口画面".into(),
+                active: true,
+            });
+            let target = self
+                .ask
+                .screen_target
+                .or_else(|| crate::context::top_external_window().map(|(h, _)| (h, None)));
+            let captured = match target {
+                Some((hwnd, cursor)) => crate::context::capture_screen_data_url(hwnd, cursor),
+                None => Ok(None),
+            };
+            match captured {
+                Ok(Some(url)) => {
+                    images.push(url);
+                    system.push_str(
+                        "\n用户已附上当前窗口截图，图中黄色高亮圆圈标记为鼠标光标位置，请结合画面回答。",
+                    );
+                    let _ = self.tx.send(Event::AnswerStep {
+                        id: "screen".into(),
+                        title: "已读取当前窗口画面".into(),
+                        active: false,
+                    });
+                }
+                Ok(None) => {
+                    let _ = self.tx.send(Event::AnswerStep {
+                        id: "screen".into(),
+                        title: "已跳过敏感或不可用窗口画面".into(),
+                        active: false,
+                    });
+                }
+                Err(_) => {
+                    let _ = self.tx.send(Event::AnswerStep {
+                        id: "screen".into(),
+                        title: "未获取到窗口画面，按文本回答".into(),
+                        active: false,
+                    });
+                }
+            }
+        }
+
+        #[cfg(windows)]
+        if web_search && !caps.is_acp {
+            let _ = self.tx.send(Event::AnswerStep {
+                id: "web".into(),
+                title: "已开启联网检索".into(),
+                active: false,
+            });
+        }
+
+        if self.cancel.load(Ordering::Acquire) {
+            return Err("已取消处理".into());
+        }
+
+        if caps.is_acp {
+            let profile = crate::services::acp_wire_profile(p, service)?;
+            let (user_prompt, history_prefix) = match self.ask.acp_user_prompt.as_deref() {
+                Some(q) if !q.trim().is_empty() => (q.to_owned(), self.ask.acp_history_prefix.clone()),
+                _ => (text.to_owned(), String::new()),
+            };
+            // 无交互审批通道的场景（macOS、模板试运行等）强制锁定 NoTools 且不开放工作目录，
+            // 防止触发工具审批死锁或在试运行中误执行本地工具。
+            let interactive_acp = self.ask.acp_permission_tx.is_some();
+            let effective_perm = if interactive_acp {
+                p.assistant.acp_permission_mode.as_str().to_owned()
+            } else {
+                "noTools".to_owned()
+            };
+            let (resume_session_id, resume_cwd, resume_permission_mode, resume_allow_web) =
+                match self.ask.acp_resume.as_ref().filter(|_| interactive_acp) {
+                    Some(info) => (
+                        Some(info.session_id.clone()),
+                        Some(info.cwd.clone()),
+                        Some(info.permission_mode.clone()),
+                        Some(info.allow_web),
+                    ),
+                    None => (None, None, None, None),
+                };
+            let workspace_dir = (interactive_acp && !p.assistant.acp_workspace_dir.trim().is_empty())
+                .then(|| p.assistant.acp_workspace_dir.trim().to_owned());
+            let req = cloud::wire::AcpPromptRequest {
+                profile,
+                system_prompt: system,
+                user_prompt,
+                images,
+                history_prefix,
+                model: service.model.clone(),
+                reasoning_effort: p.assistant.reasoning.sdk_effort(service.thinking.as_deref()),
+                permission_mode: effective_perm.clone(),
+                allow_web: web_search,
+                workspace_dir,
+                resume_session_id,
+                resume_cwd,
+                resume_permission_mode,
+                resume_allow_web,
+            };
+            let res = cloud::acp_prompt_stream(
+                req,
+                &self.cancel,
+                self.ask.acp_permission_tx.as_ref(),
+                |ev| match ev {
+                    cloud::AskEvent::Delta { text, reasoning } => {
+                        let _ = self.tx.send(Event::AnswerDelta {
+                            delta: text,
+                            notes: reasoning,
+                        });
+                    }
+                    cloud::AskEvent::ToolStep { id, title, status } => {
+                        #[cfg(windows)]
+                        let _ = self.tx.send(Event::AnswerStep {
+                            id,
+                            title,
+                            active: !matches!(
+                                status.as_str(),
+                                "completed" | "failed" | "done" | "cancelled" | "canceled"
+                            ),
+                        });
+                        #[cfg(not(windows))]
+                        let _ = (id, title, status);
+                    }
+                    cloud::AskEvent::Permission {
+                        request_id,
+                        title,
+                        detail,
+                    } => {
+                        #[cfg(windows)]
+                        let _ = self.tx.send(Event::AnswerPermission {
+                            request_id,
+                            title,
+                            detail,
+                        });
+                        #[cfg(not(windows))]
+                        let _ = (request_id, title, detail);
+                    }
+                },
+            )?;
+            #[cfg(windows)]
+            if interactive_acp
+                && let (Some(session_id), Some(cwd)) = (res.acp_session_id, res.acp_cwd)
+            {
+                let _ = self.tx.send(Event::AnswerAcpSession {
+                    session_id,
+                    cwd,
+                    permission_mode: effective_perm,
+                    allow_web: web_search,
+                });
+            }
+            return Ok(Output::Text(res.output.trim().to_owned()));
+        }
+
+        // 百炼用户配置了业务空间 ID（workspaceId）时走直连 HTTP（支持 X-DashScope-WorkSpace + enable_search + 多模态）；
+        // 其余官方服务商统一走 BuiltinSdkRuntime 获得全服务商原生联网与多模态协议支持。
+        let bailian_has_workspace = crate::services::service_adapter(service) == "bailian"
+            && crate::services::bailian_workspace(p).is_some();
+        if crate::services::supports_sdk_llm(service) && !bailian_has_workspace {
+            let key = crate::services::credential(self.credentials.clone(), &service.account())?
+                .filter(|s| !s.trim().is_empty())
+                .ok_or("请重新填写 API Key")?;
+            let req = cloud::wire::SdkLlmRequest {
+                sdk_llm: true,
+                adapter: crate::services::service_adapter(service).to_owned(),
+                model: service.model.clone(),
+                key,
+                system,
+                user: text.to_owned(),
+                images,
+                reasoning: p.assistant.reasoning.sdk_effort(service.thinking.as_deref()),
+                web_search,
+            };
+            let res = cloud::sdk_llm_stream(req, &self.cancel, |ev| {
+                if let cloud::AskEvent::Delta { text, reasoning } = ev {
+                    let _ = self.tx.send(Event::AnswerDelta {
+                        delta: text,
+                        notes: reasoning,
+                    });
+                }
+            })?;
+            return Ok(Output::Text(res.output.trim().to_owned()));
+        }
+
+        let runtime = local_runtime()?;
+        runtime.block_on(async {
+            tokio::select! {
+                biased;
+                _ = self.cancel.cancelled() => Err("已取消处理".into()),
+                response = bench::cloud_with_options(
+                    service,
+                    self.credentials.clone(),
+                    &system,
+                    text,
+                    &images,
+                    p.assistant.reasoning,
+                    web_search,
+                    crate::services::bailian_workspace(p),
+                    |_, delta, notes| {
+                        if !delta.is_empty() || !notes.is_empty() {
+                            let _ = self.tx.send(Event::AnswerDelta {
+                                delta: delta.into(),
+                                notes: notes.into(),
+                            });
+                        }
+                    },
+                ) => response.map(|reply| Output::Text(reply.output.trim().to_owned())),
+            }
+        })
     }
 
     fn local_text(
@@ -1479,6 +1749,7 @@ mod tests {
             page: Page::Dictation,
             source: Source::Live,
             settings,
+            ask: Default::default(),
             command: String::new(),
             cue_dir: None,
             mic: Default::default(),
@@ -1589,6 +1860,7 @@ mod tests {
             credentials: None,
             source: Source::Live,
             settings,
+            ask: Default::default(),
             stop: Arc::default(),
             cancel: Arc::default(),
             tx,
@@ -1620,6 +1892,7 @@ mod tests {
             credentials: None,
             source: Source::File(path.clone(), Recognition::File),
             settings: Preferences::default(),
+            ask: Default::default(),
             stop: Arc::default(),
             cancel: Arc::default(),
             tx,

@@ -168,6 +168,7 @@ mod tests {
             credentials: None,
             source: Source::File(path.clone(), Recognition::File),
             settings,
+            ask: Default::default(),
             stop: Arc::default(),
             cancel: Arc::default(),
             tx,

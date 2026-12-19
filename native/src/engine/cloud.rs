@@ -279,11 +279,25 @@ pub(crate) fn command() -> Result<Command, String> {
 pub(super) struct Process {
     task: &'static str,
     child: Child,
-    pub(super) input: mpsc::SyncSender<Vec<u8>>,
+    pub(super) input: Option<mpsc::SyncSender<Vec<u8>>>,
     pub(super) replies: mpsc::Receiver<Reply>,
+    graceful_shutdown: bool,
 }
 impl Drop for Process {
     fn drop(&mut self) {
+        // 先关闭 stdin 写端触发子进程 EOF 取消与整棵孙进程树同步回收（尤其是 ACP npx/Agent），
+        // 超出宽限后再强杀，避免直接 TerminateProcess 泄漏孤儿孙进程。
+        self.input.take();
+        if self.graceful_shutdown {
+            let deadline = Instant::now() + Duration::from_secs(4);
+            while Instant::now() < deadline {
+                match self.child.try_wait() {
+                    Ok(Some(_)) => return,
+                    Ok(None) => std::thread::sleep(Duration::from_millis(25)),
+                    Err(_) => break,
+                }
+            }
+        }
         if let Err(e) = self.child.kill() {
             eprintln!("停止服务进程失败：{e}")
         }
@@ -315,6 +329,14 @@ impl Process {
     }
 
     fn launch(task: &'static str, header: Zeroizing<Vec<u8>>) -> Result<Self, String> {
+        Self::launch_with_grace(task, header, false)
+    }
+
+    fn launch_with_grace(
+        task: &'static str,
+        header: Zeroizing<Vec<u8>>,
+        graceful_shutdown: bool,
+    ) -> Result<Self, String> {
         if header.len() as u64 + 1 >= wire::MAX_HEADER {
             return Err(format!("{task}内容过长"));
         }
@@ -326,8 +348,9 @@ impl Process {
         let mut process = Self {
             task,
             child,
-            input,
+            input: Some(input),
             replies,
+            graceful_shutdown,
         };
         let mut writer = process.child.stdin.take().ok_or("无法打开服务输入")?;
         let reader = process.child.stdout.take().ok_or("无法打开服务输出")?;
@@ -452,14 +475,152 @@ pub(crate) fn acp_request(op: wire::AcpRequest) -> Result<wire::AcpReply, String
         wire::AcpRequest::DetectPresets => Duration::from_secs(15),
         wire::AcpRequest::Probe(_) => Duration::from_secs(60),
         wire::AcpRequest::LaunchLogin(_) => Duration::from_secs(15),
+        wire::AcpRequest::Prompt(_) => return Err("ACP 对话需通过流式会话执行".into()),
     };
     let header = Process::encode(&op)?;
-    let process = Process::launch("ACP Agent", header)?;
+    let process = Process::launch_with_grace("ACP Agent", header, true)?;
     let never = crate::cancellation::CancellationFlag::new(false);
     match process.next(&never, Instant::now() + timeout)? {
         Reply::Acp(reply) => Ok(reply),
         _ => Err("无效的 ACP 响应".into()),
     }
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct AskStreamResult {
+    pub output: String,
+    pub acp_session_id: Option<String>,
+    pub acp_cwd: Option<String>,
+}
+
+pub(crate) enum AskEvent {
+    Delta {
+        text: String,
+        reasoning: String,
+    },
+    ToolStep {
+        id: String,
+        title: String,
+        status: String,
+    },
+    Permission {
+        request_id: String,
+        title: String,
+        detail: String,
+    },
+}
+
+pub(crate) fn sdk_llm_stream(
+    mut request: wire::SdkLlmRequest,
+    cancel: &crate::cancellation::CancellationFlag,
+    mut on_event: impl FnMut(AskEvent),
+) -> Result<AskStreamResult, String> {
+    let header = Process::encode(&request);
+    zeroize::Zeroize::zeroize(&mut request.key);
+    let process = Process::launch_with_grace("大模型", header?, true)?;
+    let until = Instant::now() + Duration::from_secs(195);
+    loop {
+        match process.next(cancel, until)? {
+            Reply::LlmDelta { text, reasoning } => {
+                if !text.is_empty() || !reasoning.is_empty() {
+                    on_event(AskEvent::Delta { text, reasoning });
+                }
+            }
+            Reply::LlmDone {
+                output,
+                session_id,
+                cwd,
+                ..
+            } => {
+                return Ok(AskStreamResult {
+                    output,
+                    acp_session_id: session_id,
+                    acp_cwd: cwd,
+                });
+            }
+            _ => return Err("无效的大模型流式响应".into()),
+        }
+    }
+}
+
+pub(crate) fn acp_prompt_stream(
+    request: wire::AcpPromptRequest,
+    cancel: &crate::cancellation::CancellationFlag,
+    permission_slot: Option<&Arc<Mutex<Option<mpsc::SyncSender<Vec<u8>>>>>>,
+    mut on_event: impl FnMut(AskEvent),
+) -> Result<AskStreamResult, String> {
+    let header = Process::encode(&wire::AcpRequest::Prompt(request))?;
+    let process = Process::launch_with_grace("ACP Agent", header, true)?;
+    // 先于 `process` 声明释放槽的守卫放后面，确保退出时先清空槽中克隆的 `SyncSender`，
+    // 再 drop `process` 关闭管道写端触发子进程 EOF 回收整棵孙进程树。
+    if let Some(slot) = permission_slot
+        && let Ok(mut guard) = slot.lock()
+    {
+        *guard = process.input.clone();
+    }
+    struct ClearSlot<'a>(Option<&'a Arc<Mutex<Option<mpsc::SyncSender<Vec<u8>>>>>>);
+    impl Drop for ClearSlot<'_> {
+        fn drop(&mut self) {
+            if let Some(slot) = self.0
+                && let Ok(mut guard) = slot.lock()
+            {
+                *guard = None;
+            }
+        }
+    }
+    let _clear = ClearSlot(permission_slot);
+    let until = Instant::now() + Duration::from_secs(210);
+    loop {
+        match process.next(cancel, until)? {
+            Reply::LlmDelta { text, reasoning } => {
+                if !text.is_empty() || !reasoning.is_empty() {
+                    on_event(AskEvent::Delta { text, reasoning });
+                }
+            }
+            Reply::AcpToolStep { id, title, status } => {
+                on_event(AskEvent::ToolStep { id, title, status });
+            }
+            Reply::AcpPermissionRequest {
+                request_id,
+                title,
+                detail,
+            } => {
+                on_event(AskEvent::Permission {
+                    request_id,
+                    title,
+                    detail,
+                });
+            }
+            Reply::LlmDone {
+                output,
+                session_id,
+                cwd,
+                ..
+            } => {
+                return Ok(AskStreamResult {
+                    output,
+                    acp_session_id: session_id,
+                    acp_cwd: cwd,
+                });
+            }
+            _ => return Err("无效的 ACP 对话响应".into()),
+        }
+    }
+}
+
+pub(crate) fn send_acp_permission(
+    slot: &Arc<Mutex<Option<mpsc::SyncSender<Vec<u8>>>>>,
+    request_id: String,
+    allow: bool,
+) -> Result<(), String> {
+    let tx = slot
+        .lock()
+        .map_err(|_| "权限通道锁失败")?
+        .clone()
+        .ok_or("当前没有等待审批的 ACP 会话")?;
+    let bytes = serde_json::to_vec(&wire::AcpPermissionDecision { request_id, allow })
+        .map_err(|_| "无法编码权限回复")?;
+    tx.try_send(bytes).map_err(|_| "ACP 权限通道已关闭".into())
 }
 
 enum Input {
@@ -561,15 +722,18 @@ impl Process {
     }
 
     pub(super) fn audio(&self, pcm: &[f32]) -> Result<(), String> {
+        let tx = self
+            .input
+            .as_ref()
+            .ok_or_else(|| format!("云端{}连接已关闭", self.task))?;
         for frame in pcm.chunks(32000) {
-            self.input
-                .try_send(
-                    frame
-                        .iter()
-                        .flat_map(|&s| sample(s).to_le_bytes())
-                        .collect(),
-                )
-                .map_err(|_| format!("云端{}连接中断或处理过慢", self.task))?;
+            tx.try_send(
+                frame
+                    .iter()
+                    .flat_map(|&s| sample(s).to_le_bytes())
+                    .collect(),
+            )
+            .map_err(|_| format!("云端{}连接中断或处理过慢", self.task))?;
         }
         Ok(())
     }
@@ -677,6 +841,8 @@ impl Session {
             }
             Input::Live(proc) => {
                 proc.input
+                    .as_ref()
+                    .ok_or("云端识别连接已关闭")?
                     .try_send(vec![])
                     .map_err(|_| "云端识别连接中断或处理过慢")?;
                 (proc, None, 20)
@@ -878,6 +1044,7 @@ pub(super) enum Translator<'a> {
     Sdk(Process),
     Service(
         &'a crate::application::Service,
+        &'a Preferences,
         Option<PathBuf>,
         tokio::runtime::Runtime,
         &'a crate::templates::Languages,
@@ -932,6 +1099,7 @@ impl<'a> Translator<'a> {
         let service = p.service(Task::Translate).ok_or("请先选择翻译服务")?;
         Ok(Self::Service(
             service,
+            p,
             job.credentials.clone(),
             local_runtime()?,
             languages,
@@ -940,7 +1108,7 @@ impl<'a> Translator<'a> {
     pub(super) fn translate(
         &self,
         text: &str,
-        cancel: &crate::cancellation::CancellationFlag,
+        cancel: &Arc<crate::cancellation::CancellationFlag>,
     ) -> Result<String, String> {
         if cancel.load(Ordering::Acquire) {
             return Err("已取消翻译".into());
@@ -955,6 +1123,8 @@ impl<'a> Translator<'a> {
                 }
                 worker
                     .input
+                    .as_ref()
+                    .ok_or("翻译工作进程已关闭")?
                     .try_send(text.as_bytes().to_vec())
                     .map_err(|_| "翻译工作进程已退出")?;
                 let Reply::Translated(value) =
@@ -964,7 +1134,7 @@ impl<'a> Translator<'a> {
                 };
                 value
             }
-            Self::Service(service, dir, runtime, languages) => {
+            Self::Service(service, prefs, dir, runtime, languages) => {
                 let payload =
                     json!({"text":text,"source":languages.source,"target":languages.target})
                         .to_string();
@@ -973,7 +1143,14 @@ impl<'a> Translator<'a> {
                     tokio::select! {
                         biased;
                         _ = cancel.cancelled() => Err("已取消翻译".to_owned()),
-                        res = crate::services::complete(service, dir.clone(), instruction, &payload) => res,
+                        res = crate::services::complete_for_dictation(
+                            service,
+                            dir.clone(),
+                            instruction,
+                            &payload,
+                            prefs,
+                            cancel,
+                        ) => res,
                     }
                 })?
             }

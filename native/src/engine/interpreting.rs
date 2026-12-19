@@ -399,6 +399,8 @@ impl Job {
             process.audio(&pending)?;
             process
                 .input
+                .as_ref()
+                .ok_or("同传服务已关闭")?
                 .try_send(Vec::new())
                 .map_err(|_| "同传服务中断")?;
             let until = Instant::now() + Duration::from_secs(18);

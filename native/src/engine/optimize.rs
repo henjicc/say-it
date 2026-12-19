@@ -26,22 +26,51 @@ impl Job {
             let terms = terms.join("、");
             for chunk in chunks {
                 let user = subtitle::build_user_prompt(&chunk, &terms);
-                let response = bench::cloud_with_options(
-                    service,
-                    self.credentials.clone(),
-                    &system,
-                    &user,
-                    services::Thinking::Off,
-                    false,
-                    services::bailian_workspace(p),
-                    |_, _, _| {},
-                );
-                let result = tokio::select! {
-                    biased;
-                    _ = self.cancel.cancelled() => return Err("已取消字幕优化".into()),
-                    sample = response => sample?,
+                let out = if service.endpoint.starts_with("acp:") {
+                    let profile = services::acp_wire_profile(p, service)?;
+                    let req = cloud::wire::AcpPromptRequest {
+                        profile,
+                        system_prompt: system.clone(),
+                        user_prompt: user,
+                        images: Vec::new(),
+                        history_prefix: String::new(),
+                        model: service.model.clone(),
+                        reasoning_effort: "zero".into(),
+                        permission_mode: "noTools".into(),
+                        allow_web: false,
+                        workspace_dir: None,
+                        resume_session_id: None,
+                        resume_cwd: None,
+                        resume_permission_mode: None,
+                        resume_allow_web: None,
+                    };
+                    let cancel = self.cancel.clone();
+                    tokio::task::spawn_blocking(move || {
+                        cloud::acp_prompt_stream(req, &cancel, None, |_| {})
+                    })
+                    .await
+                    .map_err(|_| "字幕优化线程退出".to_owned())??
+                    .output
+                } else {
+                    let response = bench::cloud_with_options(
+                        service,
+                        self.credentials.clone(),
+                        &system,
+                        &user,
+                        &[],
+                        services::Thinking::Off,
+                        false,
+                        services::bailian_workspace(p),
+                        |_, _, _| {},
+                    );
+                    let result = tokio::select! {
+                        biased;
+                        _ = self.cancel.cancelled() => return Err("已取消字幕优化".into()),
+                        sample = response => sample?,
+                    };
+                    result.output
                 };
-                append(&mut lines, &result.output)?;
+                append(&mut lines, &out)?;
             }
         } else {
             let (model, kind) = llm_model(p, p.local_model(Some(Task::Optimize)))?;

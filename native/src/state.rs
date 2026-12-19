@@ -1155,6 +1155,23 @@ impl Studio {
         self.stop.replace(stop.clone());
         let cancel = Arc::new(crate::cancellation::CancellationFlag::new(false));
         self.cancel.replace(cancel.clone());
+        let ask_runtime = {
+            #[cfg(windows)]
+            {
+                if page == Page::Assistant
+                    && matches!(source, Source::Text(Task::Ask, _))
+                    && self.answer.with(|c| c.active())
+                {
+                    self.answer.with(|c| c.build_ask_runtime())
+                } else {
+                    crate::engine::AskRuntime::default()
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                crate::engine::AskRuntime::default()
+            }
+        };
         let job = Job {
             corrections: if page == Page::Dictation && self.prefs.with_untracked(|p| p.history) {
                 self.history.active()
@@ -1182,6 +1199,7 @@ impl Studio {
                 }
                 job_settings
             },
+            ask: ask_runtime,
             source,
             stop,
             tx: self.tx.get(),
@@ -1552,6 +1570,41 @@ impl Studio {
                     #[cfg(not(windows))]
                     let _ = notes;
                     self.partial.update(|s| s.push_str(&delta));
+                }
+            }
+            #[cfg(windows)]
+            Update::AnswerStep { id, title, active } => {
+                if !self.cancel.get().load(Ordering::Acquire) {
+                    self.answer.with(|c| c.step(id, title, active));
+                }
+            }
+            #[cfg(windows)]
+            Update::AnswerPermission {
+                request_id,
+                title,
+                detail,
+            } => {
+                if !self.cancel.get().load(Ordering::Acquire) {
+                    self.answer
+                        .with(|c| c.permission(self, request_id, title, detail));
+                }
+            }
+            #[cfg(windows)]
+            Update::AnswerAcpSession {
+                session_id,
+                cwd,
+                permission_mode,
+                allow_web,
+            } => {
+                if !self.cancel.get().load(Ordering::Acquire) {
+                    self.answer.with(|c| {
+                        c.set_acp_session(crate::engine::AcpResumeInfo {
+                            session_id,
+                            cwd,
+                            permission_mode,
+                            allow_web,
+                        })
+                    });
                 }
             }
             Update::Partial(text) => {

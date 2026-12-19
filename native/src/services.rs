@@ -213,7 +213,7 @@ fn host_matches(host: &str, domain: &str) -> bool {
             .is_some_and(|prefix| prefix.ends_with('.'))
 }
 
-fn service_adapter(service: &Service) -> &'static str {
+pub(crate) fn service_adapter(service: &Service) -> &'static str {
     if service.endpoint.starts_with("acp:") {
         return "acp";
     }
@@ -227,6 +227,10 @@ fn service_adapter(service: &Service) -> &'static str {
         "bailian"
     } else if host_matches(&host, "volces.com") {
         "volcengine"
+    } else if host_matches(&host, "siliconflow.cn") {
+        "siliconflow"
+    } else if host_matches(&host, "groq.com") {
+        "groq"
     } else if host_matches(&host, "openai.com") {
         "openai"
     } else if host_matches(&host, "anthropic.com") {
@@ -244,18 +248,90 @@ fn service_adapter(service: &Service) -> &'static str {
         || host_matches(&host, "minimax.cn")
     {
         "minimax"
+    } else if host_matches(&host, "ppio.com") {
+        "ppio"
+    } else if host_matches(&host, "openrouter.ai") {
+        "open_router"
     } else {
         "custom"
     }
 }
 
-/// 仅当原生 HTTP 协议实际支持并下发联网参数时返回 true（阿里云百炼 Chat 模式仅 qwen*/deepseek* 支持 enable_search）。
+/// 官方内置适配器通过 `sayit-sdk`（BuiltinSdkRuntime）执行，与原版完全一致支持原生联网搜索、Responses API 与多模态视觉。
+/// Anthropic 走直连 `/v1/messages`（当前 SDK 轻量聊天入口不支持 `anthropic-messages`）。
+pub(crate) fn supports_sdk_llm(service: &Service) -> bool {
+    let adapter = service_adapter(service);
+    !matches!(adapter, "acp" | "custom" | "anthropic")
+        && official_llm_endpoint(adapter)
+            .is_some_and(|ep| service.endpoint.trim().eq_ignore_ascii_case(ep))
+}
+
+fn adapter_supports_web_search(adapter: &str, lower_model: &str) -> bool {
+    match adapter {
+        "minimax" => matches!(lower_model, "minimax-m3" | "minimax-m4"),
+        "deepseek"
+        | "openai"
+        | "gemini"
+        | "bailian"
+        | "volcengine"
+        | "kimi"
+        | "bigmodel"
+        | "mimo" => true,
+        _ => false,
+    }
+}
+
+/// 联网检索单一事实源：与实际执行通道严格一致（ACP 或走官方 SDK 端点的支持联网适配器）。
 pub(crate) fn supports_native_web_search(service: &Service) -> bool {
-    if service_adapter(service) != "bailian" {
+    let adapter = service_adapter(service);
+    if adapter == "acp" {
+        return true;
+    }
+    if !supports_sdk_llm(service) {
         return false;
     }
-    let lower = service.model.trim().to_ascii_lowercase();
-    lower.starts_with("qwen") || lower.starts_with("deepseek")
+    let lower_model = service.model.trim().to_ascii_lowercase();
+    adapter_supports_web_search(adapter, &lower_model)
+}
+
+pub(crate) fn acp_wire_profile(
+    p: &Preferences,
+    service: &Service,
+) -> Result<engine::cloud::wire::AcpWireProfile, String> {
+    if let Some(pid) = service.provider_id.as_deref()
+        && let Some(cp) = p
+            .custom_providers
+            .iter()
+            .find(|c| c.id == pid && c.is_acp())
+    {
+        return Ok(engine::cloud::wire::AcpWireProfile {
+            id: cp.id.clone(),
+            kind: cp.kind.clone(),
+            display_name: cp.display_name.clone(),
+            keep_loaded: cp.keep_loaded,
+            command: cp.command.clone(),
+            args: cp.args.clone(),
+        });
+    }
+    let suffix = service
+        .endpoint
+        .strip_prefix("acp:")
+        .unwrap_or_default()
+        .trim();
+    if let Some(cp) = p.custom_providers.iter().find(|c| {
+        c.is_acp()
+            && (c.display_name == suffix || c.adapter().eq_ignore_ascii_case(suffix))
+    }) {
+        return Ok(engine::cloud::wire::AcpWireProfile {
+            id: cp.id.clone(),
+            kind: cp.kind.clone(),
+            display_name: cp.display_name.clone(),
+            keep_loaded: cp.keep_loaded,
+            command: cp.command.clone(),
+            args: cp.args.clone(),
+        });
+    }
+    Err("找不到对应的 ACP Agent 配置，请在「模型与服务」重新检测连接".into())
 }
 
 pub(crate) fn service_ask_capabilities(service: &Service, tts: bool) -> AskCapabilities {
@@ -277,22 +353,7 @@ pub(crate) fn service_ask_capabilities(service: &Service, tts: bool) -> AskCapab
                 | "mimo"
                 | "minimax"
         );
-    let web_search = if is_acp {
-        true
-    } else {
-        match adapter {
-            "minimax" => matches!(lower_model.as_str(), "minimax-m3" | "minimax-m4"),
-            "deepseek"
-            | "openai"
-            | "gemini"
-            | "bailian"
-            | "volcengine"
-            | "kimi"
-            | "bigmodel"
-            | "mimo" => true,
-            _ => false,
-        }
-    };
+    let web_search = supports_native_web_search(service);
     let vision = if is_acp {
         true
     } else if is_deepseek {
@@ -335,7 +396,18 @@ impl Preferences {
         let tts = self.voice().is_some();
         #[cfg(not(windows))]
         let tts = false;
-        Some(service_ask_capabilities(service, tts))
+        let mut caps = service_ask_capabilities(service, tts);
+        if caps.is_acp
+            && let Some(pid) = service.provider_id.as_deref()
+            && let Some(acp) = self
+                .custom_providers
+                .iter()
+                .find(|c| c.id == pid && c.is_acp())
+                .and_then(|c| c.acp.as_ref())
+        {
+            caps.vision = acp.supports_image;
+        }
+        Some(caps)
     }
     #[cfg(windows)]
     pub(crate) fn voice(&self) -> Option<(engine::cloud::wire::VoiceProvider, String)> {
@@ -762,7 +834,7 @@ impl Thinking {
             Self::Max => "最大",
         }
     }
-    fn effort(self) -> Option<&'static str> {
+    pub(crate) fn effort(self) -> Option<&'static str> {
         match self {
             Self::Model => None,
             Self::Off => Some("none"),
@@ -771,6 +843,37 @@ impl Thinking {
             Self::High => Some("high"),
             Self::XHigh => Some("xhigh"),
             Self::Max => Some("max"),
+        }
+    }
+    pub(crate) fn sdk_effort(self, model_thinking: Option<&str>) -> String {
+        match self {
+            Self::Off => "zero".into(),
+            Self::Low => "low".into(),
+            Self::Medium => "medium".into(),
+            Self::High => "high".into(),
+            Self::XHigh => "xhigh".into(),
+            Self::Max => "max".into(),
+            Self::Model => model_thinking
+                .map(str::trim)
+                .filter(|s| {
+                    matches!(
+                        *s,
+                        "zero"
+                            | "none"
+                            | "minimal"
+                            | "low"
+                            | "medium"
+                            | "med"
+                            | "high"
+                            | "xhigh"
+                            | "extra"
+                            | "extra_high"
+                            | "extra-high"
+                            | "max"
+                    )
+                })
+                .unwrap_or("")
+                .to_owned(),
         }
     }
 }
@@ -820,13 +923,14 @@ fn is_anthropic_messages(url: &Url) -> bool {
         && url.path().ends_with("/v1/messages")
 }
 
-pub async fn request(
+pub async fn request_with_cancel(
     service: &Service,
     dir: Option<PathBuf>,
     task: Task,
     text: &str,
     command: &str,
     p: &Preferences,
+    cancel: &std::sync::Arc<crate::cancellation::CancellationFlag>,
 ) -> Result<String, String> {
     let web_search =
         task == Task::Ask && p.assistant.web_search_enabled && supports_native_web_search(service);
@@ -840,7 +944,75 @@ pub async fn request(
         Task::Polish => polish_prompt(p),
         Task::Optimize => return Err("请从字幕编辑器启动 AI 优化".into()),
     };
+    if service.endpoint.starts_with("acp:") {
+        let profile = acp_wire_profile(p, service)?;
+        let reasoning_effort = if task == Task::Ask {
+            p.assistant.reasoning.sdk_effort(service.thinking.as_deref())
+        } else {
+            service.thinking.clone().unwrap_or_default()
+        };
+        let req = engine::cloud::wire::AcpPromptRequest {
+            profile,
+            system_prompt: system,
+            user_prompt: text.to_owned(),
+            images: Vec::new(),
+            history_prefix: String::new(),
+            model: service.model.clone(),
+            reasoning_effort,
+            permission_mode: "noTools".into(),
+            allow_web: web_search,
+            workspace_dir: None,
+            resume_session_id: None,
+            resume_cwd: None,
+            resume_permission_mode: None,
+            resume_allow_web: None,
+        };
+        let cancel = cancel.clone();
+        return tokio::task::spawn_blocking(move || {
+            engine::cloud::acp_prompt_stream(req, &cancel, None, |_| {})
+        })
+        .await
+        .map_err(|_| "ACP 对话线程异常退出".to_owned())?
+        .map(|res| res.output.trim().to_owned());
+    }
     complete_with_options(service, dir, &system, text, web_search, bailian_workspace(p)).await
+}
+
+pub(crate) async fn complete_for_dictation(
+    service: &Service,
+    dir: Option<PathBuf>,
+    system: &str,
+    text: &str,
+    p: &Preferences,
+    cancel: &std::sync::Arc<crate::cancellation::CancellationFlag>,
+) -> Result<String, String> {
+    if service.endpoint.starts_with("acp:") {
+        let profile = acp_wire_profile(p, service)?;
+        let req = engine::cloud::wire::AcpPromptRequest {
+            profile,
+            system_prompt: system.to_owned(),
+            user_prompt: text.to_owned(),
+            images: Vec::new(),
+            history_prefix: String::new(),
+            model: service.model.clone(),
+            reasoning_effort: service.thinking.clone().unwrap_or_default(),
+            permission_mode: "noTools".into(),
+            allow_web: false,
+            workspace_dir: None,
+            resume_session_id: None,
+            resume_cwd: None,
+            resume_permission_mode: None,
+            resume_allow_web: None,
+        };
+        let cancel = cancel.clone();
+        return tokio::task::spawn_blocking(move || {
+            engine::cloud::acp_prompt_stream(req, &cancel, None, |_| {})
+        })
+        .await
+        .map_err(|_| "ACP 对话线程异常退出".to_owned())?
+        .map(|res| res.output.trim().to_owned());
+    }
+    complete_with_workspace(service, dir, system, text, bailian_workspace(p)).await
 }
 
 pub async fn complete(
@@ -871,9 +1043,64 @@ async fn complete_with_options(
     workspace_id: Option<&str>,
 ) -> Result<String, String> {
     let mut response =
-        chat_with_full_options(service, dir, system, text, None, web_search, workspace_id).await?;
+        chat_with_full_options(service, dir, system, text, &[], None, web_search, workspace_id)
+            .await?;
     let value = read_response(&mut response).await?;
     response_text(&value)
+}
+
+fn parse_data_image_url(url: &str) -> Option<(&str, &str)> {
+    let rest = url.strip_prefix("data:")?;
+    let (meta, payload) = rest.split_once(',')?;
+    let mime = meta.strip_suffix(";base64")?.trim();
+    if !mime.starts_with("image/") || payload.trim().is_empty() {
+        return None;
+    }
+    Some((mime, payload.trim()))
+}
+
+fn build_user_content_openai(text: &str, images: &[String]) -> serde_json::Value {
+    let inline: Vec<&str> = images
+        .iter()
+        .map(String::as_str)
+        .filter(|u| parse_data_image_url(u).is_some())
+        .collect();
+    if inline.is_empty() {
+        serde_json::json!(text)
+    } else {
+        let mut parts = vec![serde_json::json!({"type": "text", "text": text})];
+        for url in inline {
+            parts.push(serde_json::json!({
+                "type": "image_url",
+                "image_url": { "url": url, "detail": "auto" }
+            }));
+        }
+        serde_json::Value::Array(parts)
+    }
+}
+
+fn build_user_content_anthropic(text: &str, images: &[String]) -> serde_json::Value {
+    let inline: Vec<(&str, &str)> = images
+        .iter()
+        .filter_map(|u| parse_data_image_url(u))
+        .collect();
+    if inline.is_empty() {
+        serde_json::json!(text)
+    } else {
+        let mut parts = Vec::with_capacity(inline.len() + 1);
+        for (mime, data) in inline {
+            parts.push(serde_json::json!({
+                "type": "image",
+                "source": {
+                    "type": "base64",
+                    "media_type": mime,
+                    "data": data
+                }
+            }));
+        }
+        parts.push(serde_json::json!({"type": "text", "text": text}));
+        serde_json::Value::Array(parts)
+    }
 }
 
 fn openai_model_effort(thinking: Option<&str>) -> Option<&'static str> {
@@ -893,12 +1120,13 @@ pub(crate) async fn chat_with_full_options(
     dir: Option<PathBuf>,
     system: &str,
     text: &str,
+    images: &[String],
     stream: Option<Thinking>,
     web_search: bool,
     workspace_id: Option<&str>,
 ) -> Result<reqwest::Response, String> {
     if service.endpoint.starts_with("acp:") {
-        return Err("ACP 本地 Agent 实时对话需要正式版 ACP 会话引擎，请切换云端模型或在正式版中使用".into());
+        return Err("ACP Agent 需通过流式会话通道执行".into());
     }
     let url = endpoint(&service.endpoint)?;
     let vault = LocalCredentialVault::open(dir.ok_or("无法定位测试版凭据目录")?)?;
@@ -910,11 +1138,12 @@ pub(crate) async fn chat_with_full_options(
         .build()
         .map_err(|_| "无法初始化模型服务")?;
     let req_builder = if is_anthropic_messages(&url) {
+        let user_content = build_user_content_anthropic(text, images);
         let mut request = serde_json::json!({
             "model": service.model,
             "max_tokens": 4096,
             "system": system,
-            "messages": [{"role": "user", "content": text}]
+            "messages": [{"role": "user", "content": user_content}]
         });
         if stream.is_some() {
             request["stream"] = true.into();
@@ -925,11 +1154,12 @@ pub(crate) async fn chat_with_full_options(
             .header("anthropic-version", "2023-06-01")
             .json(&request)
     } else {
+        let user_content = build_user_content_openai(text, images);
         let mut request = serde_json::json!({
             "model": service.model,
-            "messages": [{"role": "system", "content": system}, {"role": "user", "content": text}]
+            "messages": [{"role": "system", "content": system}, {"role": "user", "content": user_content}]
         });
-        if web_search && supports_native_web_search(service) {
+        if web_search && service_adapter(service) == "bailian" {
             request["enable_search"] = true.into();
         }
         let model_effort = openai_model_effort(service.thinking.as_deref());
@@ -2187,6 +2417,7 @@ pub(crate) mod tests {
                 },
             ),
             settings,
+            ask: Default::default(),
             command: String::new(),
             cue_dir: None,
             mic: Default::default(),
@@ -2272,6 +2503,7 @@ pub(crate) mod tests {
             page: Page::Assistant,
             source: engine::Source::Text(Task::Polish, "测试输入".into()),
             settings,
+            ask: Default::default(),
             command: String::new(),
             cue_dir: None,
             mic: Default::default(),
@@ -2419,5 +2651,69 @@ pub(crate) mod tests {
         assert!(!p.polish);
         assert!(p.polish_consent.is_none());
         assert!(!p.context_enabled());
+    }
+
+    #[test]
+    fn multimodal_payloads_reject_non_data_urls_and_format_openai_and_anthropic() {
+        let images = vec![
+            "data:image/png;base64,iVBORw0KGgo=".into(),
+            "https://evil.example/ssrf.png".into(),
+            "data:text/plain;base64,AAAA".into(),
+        ];
+        let oai = build_user_content_openai("看图说话", &images);
+        let parts = oai.as_array().unwrap();
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0]["text"], "看图说话");
+        assert_eq!(parts[1]["type"], "image_url");
+        assert_eq!(parts[1]["image_url"]["url"], "data:image/png;base64,iVBORw0KGgo=");
+
+        let ant = build_user_content_anthropic("看图说话", &images);
+        let aparts = ant.as_array().unwrap();
+        assert_eq!(aparts.len(), 2);
+        assert_eq!(aparts[0]["type"], "image");
+        assert_eq!(aparts[0]["source"]["media_type"], "image/png");
+        assert_eq!(aparts[0]["source"]["data"], "iVBORw0KGgo=");
+        assert_eq!(aparts[1]["text"], "看图说话");
+
+        assert_eq!(
+            build_user_content_openai("纯文本", &["https://evil.example/a.png".into()]),
+            serde_json::json!("纯文本")
+        );
+    }
+
+    #[test]
+    fn sdk_llm_and_web_search_routing_match_official_endpoints_only() {
+        let official_ds = Service {
+            id: "ds".into(),
+            endpoint: official_llm_endpoint("deepseek").unwrap().into(),
+            model: "deepseek-v4-pro".into(),
+            ..Default::default()
+        };
+        assert!(supports_sdk_llm(&official_ds));
+        assert!(supports_native_web_search(&official_ds));
+
+        let custom_proxy = Service {
+            id: "proxy".into(),
+            endpoint: "https://proxy.example.org/v1/chat/completions".into(),
+            model: "deepseek-v4-pro".into(),
+            ..Default::default()
+        };
+        assert!(!supports_sdk_llm(&custom_proxy));
+        assert!(!supports_native_web_search(&custom_proxy));
+
+        let official_ant = Service {
+            id: "ant".into(),
+            endpoint: official_llm_endpoint("anthropic").unwrap().into(),
+            model: "claude-haiku-5-5".into(),
+            ..Default::default()
+        };
+        // Anthropic 走直连 /v1/messages（绕过不支持 anthropic-messages 的 SDK 轻量入口）。
+        assert!(!supports_sdk_llm(&official_ant));
+        assert!(!supports_native_web_search(&official_ant));
+
+        assert_eq!(Thinking::Off.sdk_effort(Some("high")), "zero");
+        assert_eq!(Thinking::Model.sdk_effort(Some("high")), "high");
+        assert_eq!(Thinking::Model.sdk_effort(Some("minimal")), "minimal");
+        assert_eq!(Thinking::Model.sdk_effort(None), "");
     }
 }

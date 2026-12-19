@@ -86,6 +86,7 @@ impl Profile {
             return;
         }
         let dir = services::directory();
+        let prefs = s.prefs.get_untracked();
         let sender = self.sender.get();
         self.running.set(true);
         let worker = std::thread::Builder::new()
@@ -93,12 +94,17 @@ impl Profile {
             .spawn(move || {
                 let result = (|| {
                     let prompt = evidence.prompt()?;
-                    let output = engine::local_runtime()?.block_on(services::complete(
-                        &service,
-                        dir,
-                        SUMMARY_INSTRUCTION,
-                        &prompt,
-                    ))?;
+                    let never = std::sync::Arc::new(crate::cancellation::CancellationFlag::new(false));
+                    let output = engine::local_runtime()?.block_on(
+                        services::complete_for_dictation(
+                            &service,
+                            dir,
+                            SUMMARY_INSTRUCTION,
+                            &prompt,
+                            &prefs,
+                            &never,
+                        ),
+                    )?;
                     validate_preference_profile(&extract_json(&output)?, evidence.pairs.len())
                 })();
                 let _ = sender.send((evidence, result));

@@ -1,7 +1,7 @@
 //! 独立原生窗口和无界面识别进程之间的单次请求协议。密钥仅在匿名管道内传递。
 use serde::{Deserialize, Serialize};
 pub(crate) const ARG: &str = "--nsh-sdk-stdio-v2";
-pub(crate) const MAX_HEADER: u64 = 1024 * 1024;
+pub(crate) const MAX_HEADER: u64 = 16 * 1024 * 1024;
 #[derive(Clone, Default, PartialEq, Debug, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Bailian {
@@ -183,11 +183,62 @@ pub(crate) struct AcpProbeInfo {
     pub models: Vec<AcpModelInfo>,
 }
 
+#[derive(Clone, Default, Debug, Serialize, Deserialize)]
+pub(crate) struct AcpPromptRequest {
+    pub profile: AcpWireProfile,
+    pub system_prompt: String,
+    pub user_prompt: String,
+    #[serde(default)]
+    pub images: Vec<String>,
+    #[serde(default)]
+    pub history_prefix: String,
+    pub model: String,
+    #[serde(default)]
+    pub reasoning_effort: String,
+    #[serde(default)]
+    pub permission_mode: String,
+    #[serde(default)]
+    pub allow_web: bool,
+    #[serde(default)]
+    pub workspace_dir: Option<String>,
+    #[serde(default)]
+    pub resume_session_id: Option<String>,
+    #[serde(default)]
+    pub resume_cwd: Option<String>,
+    #[serde(default)]
+    pub resume_permission_mode: Option<String>,
+    #[serde(default)]
+    pub resume_allow_web: Option<bool>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct AcpPermissionDecision {
+    pub request_id: String,
+    pub allow: bool,
+}
+
 #[derive(Serialize, Deserialize)]
 pub(crate) enum AcpRequest {
     DetectPresets,
     Probe(AcpWireProfile),
     LaunchLogin(AcpWireProfile),
+    Prompt(AcpPromptRequest),
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct SdkLlmRequest {
+    pub sdk_llm: bool,
+    pub adapter: String,
+    pub model: String,
+    pub key: String,
+    pub system: String,
+    pub user: String,
+    #[serde(default)]
+    pub images: Vec<String>,
+    #[serde(default)]
+    pub reasoning: String,
+    #[serde(default)]
+    pub web_search: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -290,6 +341,31 @@ pub(crate) enum Reply {
     Packages(PackageResult),
     Customization(CustomizationResult),
     Acp(AcpReply),
+    LlmDelta {
+        #[serde(default)]
+        text: String,
+        #[serde(default)]
+        reasoning: String,
+    },
+    LlmDone {
+        output: String,
+        #[serde(default)]
+        reasoning: String,
+        #[serde(default)]
+        session_id: Option<String>,
+        #[serde(default)]
+        cwd: Option<String>,
+    },
+    AcpToolStep {
+        id: String,
+        title: String,
+        status: String,
+    },
+    AcpPermissionRequest {
+        request_id: String,
+        title: String,
+        detail: String,
+    },
     Ready,
     Interpreted(Interpreted),
     Partial(String),

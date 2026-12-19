@@ -7,8 +7,8 @@ use crate::{
 use nsh_core::prelude::*;
 use sayit_overlay_core::{
     answer::{
-        Answer, AnswerAction, AnswerStep, AnswerView, Command, HistoryItem, MotionKind, StepState,
-        Turn,
+        Answer, AnswerAction, AnswerStep, AnswerView, Citation, Command, HistoryItem, MotionKind,
+        PermissionPrompt, StepState, Turn,
     },
     assistant_dock::{
         AssistantDock, DockAction, DockBubble, DockCommand, DockEdge, DockStatus, MAX_BUBBLES,
@@ -166,6 +166,8 @@ enum Pending {
 struct Parked {
     view: AnswerView,
     service: Option<Service>,
+    acp_session: Option<crate::engine::AcpResumeInfo>,
+    screen_target: Option<(isize, Option<(i32, i32)>)>,
 }
 #[derive(Default)]
 pub struct Session {
@@ -175,6 +177,12 @@ pub struct Session {
     steers: Vec<String>,
     view: AnswerView,
     service: Option<Service>,
+    acp_session: Option<crate::engine::AcpResumeInfo>,
+    screen_target: Option<(isize, Option<(i32, i32)>)>,
+    step_ids: Vec<Option<String>>,
+    queued_permissions: std::collections::VecDeque<PermissionPrompt>,
+    acp_permission_tx:
+        std::sync::Arc<std::sync::Mutex<Option<std::sync::mpsc::SyncSender<Vec<u8>>>>>,
     mode: Mode,
     pending: Pending,
     monitor: Option<Monitor>,
@@ -219,9 +227,14 @@ impl Session {
             return Err("请先关闭一个挂起的对话。".into());
         }
         self.stop_speech();
+        self.view.pending_permission = None;
+        self.queued_permissions.clear();
+        self.step_ids.clear();
         self.parked.push(Parked {
             view: std::mem::take(&mut self.view),
             service: self.service.take(),
+            acp_session: self.acp_session.take(),
+            screen_target: self.screen_target.take(),
         });
         Ok(())
     }
@@ -248,16 +261,24 @@ impl Session {
                 return;
             }
         };
-        let (tts, web_supported) = s.prefs.with_untracked(|p| {
-            (self.supports_speech(p), self.supports_web(p))
+        let (tts, vision_supported, web_supported) = s.prefs.with_untracked(|p| {
+            (
+                self.supports_speech(p),
+                self.supports_vision(p),
+                self.supports_web(p),
+            )
         });
         self.view.tts_supported = tts;
-        self.view.vision_supported = false;
-        self.view.has_screen = false;
+        self.view.vision_supported = vision_supported;
+        if !vision_supported {
+            self.view.has_screen = false;
+        }
         self.view.web_supported = web_supported;
         if !web_supported {
             self.view.has_web = false;
         }
+        self.view.can_insert =
+            self.screen_target.is_some() && !self.view.streaming && !self.view.text.trim().is_empty();
         self.monitor = Some(m);
         let mut pointer = m.pointer;
         let mut motion = MotionKind::Appear;
@@ -362,6 +383,13 @@ impl Session {
         }
         self.drafts.remove(&self.view.session_id);
         self.steers.clear();
+        self.step_ids.clear();
+        self.queued_permissions.clear();
+        if let Ok(mut guard) = self.acp_permission_tx.lock() {
+            *guard = None;
+        }
+        self.acp_session = None;
+        self.screen_target = None;
         self.previous = None;
         self.mode = Mode::Closed;
         self.view = AnswerView::default();
@@ -381,13 +409,18 @@ impl Session {
 
     fn blank(&mut self, s: Studio) {
         self.service = s.prefs.with_untracked(|p| p.service(Task::Ask).cloned());
+        self.acp_session = None;
+        self.step_ids.clear();
+        self.queued_permissions.clear();
+        self.screen_target = capture_cursor_and_external_window();
         self.view = fresh("智能助手");
         self.view.is_blank = true;
         self.view.can_follow_up = self.service.is_some();
         s.prefs.with_untracked(|p| {
+            let vision = self.supports_vision(p);
             let web = self.supports_web(p);
-            self.view.vision_supported = false;
-            self.view.has_screen = false;
+            self.view.vision_supported = vision;
+            self.view.has_screen = vision && p.assistant.screen_vision_enabled;
             self.view.web_supported = web;
             self.view.has_web = web && p.assistant.web_search_enabled;
         });
@@ -413,6 +446,109 @@ impl Session {
     }
     pub fn web_enabled(&self) -> bool {
         self.view.has_web
+    }
+    pub fn build_ask_runtime(&self) -> crate::engine::AskRuntime {
+        let mut user_q = self.view.question.clone().unwrap_or_default();
+        if !self.steers.is_empty() {
+            user_q.push_str("\n\n用户中途补充要求（请直接融入本次回答）：");
+            for item in &self.steers {
+                user_q.push_str("\n- ");
+                user_q.push_str(item);
+            }
+        }
+        let history_prefix = if self.view.earlier.is_empty() {
+            String::new()
+        } else {
+            let mut left = 32_000usize.saturating_sub(user_q.len());
+            let mut chunks = Vec::new();
+            for turn in self.view.earlier.iter().rev() {
+                let entry = format!("用户：{}\n助手：{}\n", turn.question, turn.answer);
+                if entry.len() > left {
+                    break;
+                }
+                left -= entry.len();
+                chunks.push(entry);
+            }
+            if chunks.is_empty() {
+                String::new()
+            } else {
+                chunks.reverse();
+                let mut buf = String::from("以下是之前的多轮对话上下文：\n");
+                for entry in chunks {
+                    buf.push_str(&entry);
+                }
+                buf
+            }
+        };
+        crate::engine::AskRuntime {
+            capture_screen: self.view.has_screen && self.view.vision_supported,
+            screen_target: self.screen_target,
+            acp_resume: self.acp_session.clone(),
+            acp_user_prompt: (!user_q.trim().is_empty()).then_some(user_q),
+            acp_history_prefix: history_prefix,
+            acp_permission_tx: Some(self.acp_permission_tx.clone()),
+        }
+    }
+    pub fn set_acp_session(&mut self, info: crate::engine::AcpResumeInfo) {
+        if matches!(self.pending, Pending::Question | Pending::FollowUp) {
+            self.acp_session = Some(info);
+        }
+    }
+    pub fn step(&mut self, id: String, title: String, active: bool) {
+        if !matches!(self.pending, Pending::Question | Pending::FollowUp) {
+            return;
+        }
+        let state = if active {
+            StepState::Active
+        } else {
+            StepState::Done
+        };
+        let key = (!id.trim().is_empty()).then_some(id);
+        if let Some(k) = key.as_deref()
+            && let Some(pos) = self
+                .step_ids
+                .iter()
+                .position(|existing| existing.as_deref() == Some(k))
+            && pos < self.view.steps.len()
+        {
+            if !title.trim().is_empty() {
+                self.view.steps[pos].label = title;
+            }
+            self.view.steps[pos].state = state;
+        } else {
+            let label = if title.trim().is_empty() {
+                "正在执行工具".into()
+            } else {
+                title
+            };
+            self.step_ids.push(key);
+            self.view.steps.push(AnswerStep { label, state });
+        }
+        if self.mode == Mode::Open || self.mode == Mode::Expanding {
+            self.update();
+        }
+    }
+    pub fn permission(&mut self, s: Studio, request_id: String, title: String, detail: String) {
+        if !matches!(self.pending, Pending::Question | Pending::FollowUp) {
+            return;
+        }
+        let prompt = PermissionPrompt {
+            request_id,
+            title,
+            detail,
+        };
+        if self.view.pending_permission.is_none() {
+            self.view.pending_permission = Some(prompt);
+        } else {
+            self.queued_permissions.push_back(prompt);
+        }
+        // 自动折叠为停靠气泡后收到敏感工具审批请求时，必须自动展开聚焦以便用户及时确认。
+        if self.mode == Mode::Folded {
+            let origin = self.monitor.map(|m| self.target(m));
+            self.show(s, false, origin);
+        } else {
+            self.update();
+        }
     }
     pub fn manual(&mut self, s: Studio, text: &str) {
         if let Err(e) = self.park() {
@@ -443,6 +579,11 @@ impl Session {
         self.service.is_some()
             && p.service(Task::Ask) == self.service.as_ref()
             && p.voice().is_some()
+    }
+    fn supports_vision(&self, p: &crate::application::Preferences) -> bool {
+        self.service.as_ref().is_some_and(|s| {
+            p.service(Task::Ask) == Some(s) && p.ask_capabilities().is_some_and(|c| c.vision)
+        })
     }
     fn supports_web(&self, p: &crate::application::Preferences) -> bool {
         self.service
@@ -540,10 +681,19 @@ impl Session {
         }
         let prompt = conversation(&view)?;
         self.stop_speech();
+        self.step_ids.clear();
+        self.queued_permissions.clear();
+        if regenerate {
+            // 重新生成必须放弃含当前待重做轮次的旧 ACP 会话，改由历史上下文重建。
+            self.acp_session = None;
+        }
         view.tts_playing = false;
         view.text.clear();
         view.reasoning.clear();
         view.steps.clear();
+        view.citations.clear();
+        view.pending_permission = None;
+        view.can_insert = false;
         view.error = None;
         view.is_blank = false;
         view.streaming = true;
@@ -558,6 +708,9 @@ impl Session {
         if matches!(self.pending, Pending::Question | Pending::FollowUp) {
             self.view.text.push_str(delta);
             self.view.reasoning.push_str(notes);
+            if delta.contains("http") || delta.contains("](") || delta.contains(')') {
+                self.view.citations = extract_citations(&self.view.text);
+            }
             if self.mode == Mode::Open || self.mode == Mode::Expanding {
                 self.update()
             }
@@ -624,6 +777,9 @@ impl Session {
             }
             Pending::Question | Pending::FollowUp => {
                 self.view.streaming = false;
+                self.view.pending_permission = None;
+                self.queued_permissions.clear();
+                self.step_ids.clear();
                 self.view.steps.retain(|step| step.state == StepState::Done);
                 if let Ok(text) = result
                     && !cancelled
@@ -631,6 +787,9 @@ impl Session {
                     self.previous = None;
                     self.merge_steers();
                     self.view.text = text.clone();
+                    self.view.citations = extract_citations(&self.view.text);
+                    self.view.can_insert =
+                        self.screen_target.is_some() && !self.view.text.trim().is_empty();
                     self.view.error = None;
                     if pending == Pending::Question {
                         s.responses[2].replace(text.clone());
@@ -717,7 +876,11 @@ impl Session {
             Send(text) if matches!(self.pending, Pending::Question | Pending::FollowUp) => {
                 self.check_service(s)?;
                 s.interrupt_answer()?;
-                supplement(&mut self.view, &text);
+                self.view.pending_permission = None;
+                self.queued_permissions.clear();
+                self.view.citations.clear();
+                self.acp_session = None;
+                supplement(&mut self.view, &mut self.step_ids, &text);
                 self.steers.push(text);
                 self.update();
             }
@@ -823,13 +986,58 @@ impl Session {
             ToggleWeb => {
                 self.check_service(s)?;
                 if !self.view.web_supported {
-                    return Err("当前模型不支持此操作。".into());
+                    return Err("当前模型不支持联网检索。".into());
                 }
                 self.view.has_web = !self.view.has_web;
                 self.update();
             }
-            ToggleScreen | Insert | RespondPermission { .. } => {
-                return Err("当前模型不支持此操作。".into());
+            ToggleScreen => {
+                self.check_service(s)?;
+                if !self.view.vision_supported {
+                    return Err("当前模型不支持看屏视觉理解。".into());
+                }
+                self.view.has_screen = !self.view.has_screen;
+                if self.view.has_screen && self.screen_target.is_none() {
+                    self.screen_target = capture_cursor_and_external_window();
+                }
+                self.update();
+            }
+            Insert => {
+                if self.view.streaming || self.view.text.trim().is_empty() {
+                    return Err("没有可插入的回答".into());
+                }
+                let Some((hwnd, _)) = self.screen_target else {
+                    return Err("原输入窗口已丢失，请复制回答后手动粘贴".into());
+                };
+                let text = self.view.text.clone();
+                self.close(s);
+                spawn(async move {
+                    let result = nsh_core::element::blocking(move || activate_and_paste(hwnd, &text))
+                        .await
+                        .map_err(|_| "插入回答线程退出".to_owned())
+                        .and_then(|v| v);
+                    if let Err(e) = result {
+                        s.message.set(e);
+                    }
+                });
+            }
+            RespondPermission { request_id, allow } => {
+                if self
+                    .view
+                    .pending_permission
+                    .as_ref()
+                    .is_some_and(|p| p.request_id == request_id)
+                {
+                    self.view.pending_permission = self.queued_permissions.pop_front();
+                    self.update();
+                } else {
+                    self.queued_permissions.retain(|p| p.request_id != request_id);
+                }
+                crate::engine::cloud::send_acp_permission(
+                    &self.acp_permission_tx,
+                    request_id,
+                    allow,
+                )?;
             }
         }
         Ok(None)
@@ -866,6 +1074,8 @@ impl Session {
                 self.park().expect("已取出待恢复的会话");
                 self.view = item.view;
                 self.service = item.service;
+                self.acp_session = item.acp_session;
+                self.screen_target = item.screen_target;
                 self.show(s, false, Some(rect));
             }
             DockAction::CloseSession(id)
@@ -893,20 +1103,117 @@ impl Session {
     }
 }
 
-fn supplement(view: &mut AnswerView, text: &str) {
+fn capture_cursor_and_external_window() -> Option<(isize, Option<(i32, i32)>)> {
+    let mut pt = POINT::default();
+    let cursor = unsafe { GetCursorPos(&mut pt) }.ok().map(|()| (pt.x, pt.y));
+    crate::context::top_external_window().map(|(hwnd, _)| (hwnd, cursor))
+}
+
+fn activate_and_paste(hwnd: isize, text: &str) -> Result<(), String> {
+    use windows::Win32::{
+        Foundation::HWND,
+        UI::WindowsAndMessaging::{GetForegroundWindow, IsIconic, IsWindow, SetForegroundWindow},
+    };
+    let target = HWND(hwnd as *mut _);
+    if target.0.is_null()
+        || !unsafe { IsWindow(target).as_bool() }
+        || unsafe { IsIconic(target).as_bool() }
+    {
+        return Err("原输入窗口已关闭或最小化，请复制回答后手动粘贴".into());
+    }
+    if crate::context::is_sensitive_hwnd(hwnd) {
+        return Err("目标窗口为受保护应用，已跳过自动粘贴，请手动复制".into());
+    }
+    if !unsafe { SetForegroundWindow(target).as_bool() } {
+        return Err("无法切回原输入窗口，请复制回答后手动粘贴".into());
+    }
+    std::thread::sleep(std::time::Duration::from_millis(120));
+    let verify = || -> Result<(), String> {
+        if unsafe { GetForegroundWindow() } != target || unsafe { IsIconic(target).as_bool() } {
+            return Err("原输入窗口未保持前台焦点，已取消粘贴".into());
+        }
+        Ok(())
+    };
+    verify()?;
+    crate::windows_native::paste_text_checked(text, Some(&verify))
+}
+
+fn extract_citations(markdown: &str) -> Vec<Citation> {
+    let mut citations = Vec::new();
+    let mut seen_urls = std::collections::HashSet::new();
+    let mut rest = markdown;
+    while let Some(mid) = rest.find("](") {
+        let before = &rest[..mid];
+        let after = &rest[mid + 2..];
+        let Some(close_paren) = after.find(')') else {
+            break;
+        };
+        let raw_url = after[..close_paren].trim();
+        rest = &after[close_paren + 1..];
+        let Some(open_bracket) = before.rfind('[') else {
+            continue;
+        };
+        // 标题跨换行说明并非同一个 Markdown 链接。
+        let title_raw = &before[open_bracket + 1..];
+        if title_raw.contains('\n') {
+            continue;
+        }
+        let title = title_raw.trim();
+        if !(raw_url.starts_with("https://") || raw_url.starts_with("http://")) {
+            continue;
+        }
+        if !seen_urls.insert(raw_url.to_string()) {
+            continue;
+        }
+        let Ok(parsed) = reqwest::Url::parse(raw_url) else {
+            continue;
+        };
+        let host = parsed
+            .host_str()
+            .unwrap_or_default()
+            .trim_start_matches("www.")
+            .to_string();
+        citations.push(Citation {
+            title: if title.is_empty() {
+                host.clone()
+            } else {
+                title.to_string()
+            },
+            host,
+            url: raw_url.to_string(),
+        });
+        if citations.len() >= 6 {
+            break;
+        }
+    }
+    citations
+}
+
+fn supplement(view: &mut AnswerView, step_ids: &mut Vec<Option<String>>, text: &str) {
     view.text.clear();
     view.reasoning.clear();
     view.error = None;
-    view.steps.retain(|step| step.state == StepState::Done);
+    let mut kept_steps = Vec::new();
+    let mut kept_ids = Vec::new();
+    for (idx, step) in std::mem::take(&mut view.steps).into_iter().enumerate() {
+        if step.state == StepState::Done {
+            kept_steps.push(step);
+            kept_ids.push(step_ids.get(idx).cloned().flatten());
+        }
+    }
+    view.steps = kept_steps;
+    *step_ids = kept_ids;
     let preview = text.chars().take(16).collect::<String>();
     view.steps.push(AnswerStep {
         label: format!("已融入补充：{preview}"),
         state: StepState::Done,
     });
+    step_ids.push(None);
     view.steps.push(AnswerStep {
         label: "复用上下文重新生成".into(),
         state: StepState::Active,
     });
+    step_ids.push(None);
 }
 
 // 只带入完整问答，排除尚未完成的回答、思考内容和本地界面状态。
@@ -950,6 +1257,7 @@ pub fn attach(s: Studio) {
         s.prefs.with(|p| {
             s.answer.with(|c| {
                 let supported = c.supports_speech(p);
+                let vision_supported = c.supports_vision(p);
                 let web_supported = c.supports_web(p);
                 let stopping = c.view.tts_playing && !supported;
                 if stopping {
@@ -957,6 +1265,13 @@ pub fn attach(s: Studio) {
                 }
                 let mut changed = stopping || c.view.tts_supported != supported;
                 c.view.tts_supported = supported;
+                if c.view.vision_supported != vision_supported {
+                    c.view.vision_supported = vision_supported;
+                    if !vision_supported {
+                        c.view.has_screen = false;
+                    }
+                    changed = true;
+                }
                 if c.view.web_supported != web_supported {
                     c.view.web_supported = web_supported;
                     if !web_supported {
@@ -1147,7 +1462,8 @@ pub fn snapshot(
     view.tts_supported = matches!(popup, Some("tts" | "speaking"));
     view.tts_playing = popup == Some("speaking");
     if popup == Some("supplement") {
-        supplement(&mut view, "用三句话概括");
+        let mut ids = Vec::new();
+        supplement(&mut view, &mut ids, "用三句话概括");
     }
     if popup == Some("reasoning") {
         view.reasoning = "整理纪要的结构与示例。".into();
@@ -1235,7 +1551,7 @@ mod tests {
             ..Default::default()
         };
         for text in ["简化", "分条"] {
-            supplement(&mut session.view, text);
+            supplement(&mut session.view, &mut session.step_ids, text);
             session.steers.push(text.into());
         }
         let prompt = session.steered_prompt().unwrap();
@@ -1350,5 +1666,48 @@ mod tests {
         let prompt = conversation(&v).unwrap();
         assert!(prompt.find('一') < prompt.find('三'));
         assert!(prompt.ends_with("本轮提问：继续"));
+    }
+
+    #[test]
+    fn extract_citations_deduplicates_and_strips_www_and_ignores_non_http() {
+        let md = "数组 arr[0] 与 [注] 后参考 [官方](https://www.example.com/a) 和 [重复](https://www.example.com/a) \
+                  与 [](http://docs.rust-lang.org/std) 以及 [本地](file:///C:/a.txt)";
+        let cites = extract_citations(md);
+        assert_eq!(cites.len(), 2);
+        assert_eq!(cites[0].title, "官方");
+        assert_eq!(cites[0].host, "example.com");
+        assert_eq!(cites[1].title, "docs.rust-lang.org");
+        assert_eq!(cites[1].host, "docs.rust-lang.org");
+    }
+
+    #[test]
+    fn answer_steps_update_in_place_preserve_title_and_stay_aligned_after_supplement() {
+        let mut session = Session {
+            pending: Pending::Question,
+            ..Default::default()
+        };
+        session.step("screen".into(), "正在截图".into(), true);
+        session.step("screen".into(), String::new(), false);
+        assert_eq!(session.view.steps.len(), 1);
+        assert_eq!(session.view.steps[0].label, "正在截图");
+        assert_eq!(session.view.steps[0].state, StepState::Done);
+
+        // 空 ID 步骤不得互相覆盖。
+        session.step(String::new(), "步骤一".into(), true);
+        session.step(String::new(), "步骤二".into(), false);
+        assert_eq!(session.view.steps.len(), 3);
+
+        // supplement 后步骤与 step_ids 仍一一对应，新轮次再收到 "screen" 不错位覆盖「已融入补充」。
+        supplement(&mut session.view, &mut session.step_ids, "更精简");
+        assert_eq!(session.view.steps.len(), session.step_ids.len());
+        session.step("screen".into(), "已重新截图".into(), false);
+        assert_eq!(session.view.steps[0].label, "已重新截图");
+        assert!(
+            session
+                .view
+                .steps
+                .iter()
+                .any(|s| s.label.starts_with("已融入补充："))
+        );
     }
 }

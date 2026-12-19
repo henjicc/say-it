@@ -30,7 +30,7 @@ const MAX_ZORDER_WALK: usize = 64;
 const OCCLUSION_MIN_OVERLAP_PX: i32 = 24;
 
 #[link(name = "user32")]
-extern "system" {
+unsafe extern "system" {
     fn PrintWindow(hwnd: HWND, hdc_blt: HDC, n_flags: u32) -> BOOL;
 }
 

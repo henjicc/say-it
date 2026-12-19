@@ -495,7 +495,378 @@ fn acp_op(op: crate::nsh_wire::AcpRequest) -> Result<(), String> {
             let message = providers::acp::launch_acp_login(&profile)?;
             send(Reply::Acp(AcpReply::Login(message)))
         }
+        AcpRequest::Prompt(req) => acp_prompt_op(req),
     }
+}
+
+fn acp_prompt_op(req: crate::nsh_wire::AcpPromptRequest) -> Result<(), String> {
+    use crate::nsh_wire::AcpPermissionDecision;
+    use providers::acp::{
+        AcpImageInput, AcpPermissionMode, AcpPromptInput, AcpResumeSession, AcpRuntime,
+        AcpStreamEvent,
+    };
+    let profile = acp_wire_to_profile(req.profile)?;
+    if req.model.trim().is_empty() {
+        return Err("请先选择 ACP Agent 模型".into());
+    }
+    let permission_mode = AcpPermissionMode::from_str_lossy(&req.permission_mode);
+    let images: Vec<AcpImageInput> = req
+        .images
+        .iter()
+        .filter_map(|url| AcpImageInput::from_data_url(url))
+        .collect();
+    let workspace_dir = req
+        .workspace_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(std::path::PathBuf::from);
+    let resume_session = match (
+        req.resume_session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+        req.resume_cwd
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+        req.resume_permission_mode.as_deref(),
+        req.resume_allow_web,
+    ) {
+        (Some(sid), Some(cwd), Some(saved_mode), Some(saved_web)) => Some(AcpResumeSession {
+            session_id: sid.to_owned(),
+            cwd: cwd.to_owned(),
+            permission_mode: AcpPermissionMode::from_str_lossy(saved_mode),
+            allow_web: saved_web,
+        }),
+        _ => None,
+    };
+    let input = AcpPromptInput {
+        system_prompt: req.system_prompt,
+        user_prompt: req.user_prompt,
+        images,
+        history_prefix: req.history_prefix,
+        model: req.model.trim().to_owned(),
+        reasoning_effort: req.reasoning_effort.trim().to_owned(),
+        permission_mode,
+        allow_web: req.allow_web,
+        workspace_dir,
+        // 传入复用键防止单轮结束后触发 `session/close` 销毁待续聊会话；进程退出前仍由
+        // `invalidate_provider_blocking` 同步回收子进程树。
+        reuse_session_key: Some("nsh-single".into()),
+        resume_session,
+    };
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let pending: Arc<
+        std::sync::Mutex<std::collections::HashMap<String, tokio::sync::oneshot::Sender<bool>>>,
+    > = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+    let cancel_reader = cancel.clone();
+    let pending_reader = pending.clone();
+    std::thread::Builder::new()
+        .name("nsh-acp-stdin".into())
+        .spawn(move || {
+            let mut reader = io::stdin().lock();
+            loop {
+                let mut len = [0u8; 4];
+                if reader.read_exact(&mut len).is_err() {
+                    break;
+                }
+                let n = u32::from_le_bytes(len) as usize;
+                if n == 0 || n > 65536 {
+                    break;
+                }
+                let mut buf = vec![0u8; n];
+                if reader.read_exact(&mut buf).is_err() {
+                    break;
+                }
+                if let Ok(decision) = serde_json::from_slice::<AcpPermissionDecision>(&buf) {
+                    if let Ok(mut map) = pending_reader.lock() {
+                        if let Some(tx) = map.remove(&decision.request_id) {
+                            let _ = tx.send(decision.allow);
+                        }
+                    }
+                }
+            }
+            cancel_reader.cancel();
+            if let Ok(mut map) = pending_reader.lock() {
+                map.clear();
+            }
+        })
+        .map_err(|_| "无法监听 ACP 会话通道")?;
+
+    let runtime = AcpRuntime::default();
+    let pending_cb = pending.clone();
+    let result = tauri::async_runtime::block_on(runtime.run_prompt(
+        &profile,
+        input,
+        cancel,
+        |event| match event {
+            AcpStreamEvent::TextDelta(text) => {
+                if !text.is_empty() {
+                    let _ = send(Reply::LlmDelta {
+                        text,
+                        reasoning: String::new(),
+                    });
+                }
+            }
+            AcpStreamEvent::ThoughtDelta(reasoning) => {
+                if !reasoning.is_empty() {
+                    let _ = send(Reply::LlmDelta {
+                        text: String::new(),
+                        reasoning,
+                    });
+                }
+            }
+            AcpStreamEvent::ToolStep(step) => {
+                let _ = send(Reply::AcpToolStep {
+                    id: step.id,
+                    title: step.title,
+                    status: step.status,
+                });
+            }
+        },
+        |prompt| {
+            let id = prompt.request_id.clone();
+            if let Ok(mut map) = pending_cb.lock() {
+                map.insert(id.clone(), prompt.decision);
+            }
+            let _ = send(Reply::AcpPermissionRequest {
+                request_id: id,
+                title: prompt.title,
+                detail: prompt.detail,
+            });
+        },
+    ));
+    runtime.invalidate_provider_blocking(&profile.id);
+    if let Ok(mut map) = pending.lock() {
+        map.clear();
+    }
+    let done = result?;
+    send(Reply::LlmDone {
+        output: done.output,
+        reasoning: done.reasoning,
+        session_id: (!done.session_id.trim().is_empty()).then_some(done.session_id),
+        cwd: (!done.cwd.trim().is_empty()).then_some(done.cwd),
+    })
+}
+
+fn sdk_llm_profile(adapter: &str) -> Result<ProviderProfile, String> {
+    match adapter {
+        "bailian" => Ok(providers::bailian_profile()),
+        "volcengine" => Ok(providers::volcengine_profile()),
+        "siliconflow" => Ok(providers::siliconflow_profile()),
+        "groq" => Ok(providers::groq_llm_profile()),
+        // Anthropic 走 /v1/messages 原生直连（当前 SDK 轻量入口拒绝 anthropic-messages）。
+        "deepseek" | "mimo" | "bigmodel" | "minimax" | "gemini" | "openai" | "kimi" | "ppio"
+        | "open_router" => Ok(ProviderProfile {
+            id: format!("llm-{adapter}"),
+            kind: format!("llm:{adapter}"),
+            display_name: adapter.to_owned(),
+            auth_kind: "api-key".into(),
+            capabilities: vec!["llm".into()],
+            enabled: true,
+            keep_loaded: false,
+            config: serde_json::json!({}),
+            config_fields: Vec::new(),
+            actions: Vec::new(),
+        }),
+        _ => Err(format!("不支持的 SDK 大模型供应商：{adapter}")),
+    }
+}
+
+fn build_sdk_llm_payload(
+    profile: &ProviderProfile,
+    model: &str,
+    system: &str,
+    user: &str,
+    images: &[String],
+    reasoning: &str,
+    web_search: bool,
+) -> Result<(String, Option<String>, serde_json::Value), String> {
+    let model = model.trim();
+    if model.is_empty() {
+        return Err("请先设置模型名称".into());
+    }
+    let (provider_id, base_url) = providers::sdk_llm_endpoint(profile)?;
+    let mut messages = Vec::new();
+    if !system.trim().is_empty() {
+        messages.push(serde_json::json!({ "role": "system", "content": system }));
+    }
+    let inline_images: Vec<&str> = images
+        .iter()
+        .map(String::as_str)
+        .filter(|url| url.starts_with("data:image/") && url.len() <= 12 * 1024 * 1024)
+        .collect();
+    if inline_images.is_empty() {
+        messages.push(serde_json::json!({ "role": "user", "content": user }));
+    } else {
+        let mut parts = vec![serde_json::json!({ "type": "text", "text": user })];
+        for url in inline_images {
+            parts.push(serde_json::json!({
+                "type": "image_url",
+                "imageUrl": { "url": url, "detail": "auto" }
+            }));
+        }
+        messages.push(serde_json::json!({ "role": "user", "content": parts }));
+    }
+    let mut request = serde_json::json!({
+        "providerId": provider_id,
+        "modelId": model,
+        "messages": messages,
+    });
+    if let Some(url) = &base_url {
+        request["baseUrl"] = serde_json::json!(url);
+    }
+    match reasoning.trim() {
+        "zero" | "off" => {
+            request["reasoning"] = serde_json::json!({ "enabled": false });
+        }
+        effort @ ("low" | "medium" | "high" | "xhigh" | "max") => {
+            request["reasoning"] = serde_json::json!({ "enabled": true, "effort": effort });
+        }
+        _ => {}
+    }
+    if web_search {
+        request["webSearch"] = serde_json::json!(true);
+        if profile.kind == "llm:deepseek" && model == "deepseek-v4-pro" {
+            request["apiProtocol"] = serde_json::json!("openai-responses");
+        } else if profile.kind == "llm:mimo" {
+            request["apiProtocol"] = serde_json::json!("openai-compatible");
+        }
+    }
+    Ok((provider_id, base_url, request))
+}
+
+fn consume_sdk_llm_event(ev: &serde_json::Value, output: &mut String, reasoning: &mut String) {
+    let ev = ev.get("event").unwrap_or(ev);
+    match ev
+        .get("type")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+    {
+        "Token" => {
+            let d = ev
+                .get("data")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default();
+            if !d.is_empty() {
+                output.push_str(d);
+                let _ = send(Reply::LlmDelta {
+                    text: d.to_owned(),
+                    reasoning: String::new(),
+                });
+            }
+        }
+        "ReasoningToken" => {
+            let d = ev
+                .get("data")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default();
+            if !d.is_empty() {
+                reasoning.push_str(d);
+                let _ = send(Reply::LlmDelta {
+                    text: String::new(),
+                    reasoning: d.to_owned(),
+                });
+            }
+        }
+        _ => {}
+    }
+}
+
+fn sdk_llm_op(mut task: crate::nsh_wire::SdkLlmRequest) -> Result<(), String> {
+    let key = Zeroizing::new(std::mem::take(&mut task.key));
+    if key.trim().is_empty() {
+        return Err("请重新填写 API Key".into());
+    }
+    let profile = sdk_llm_profile(task.adapter.trim())?;
+    let (provider_id, base_url, payload) = build_sdk_llm_payload(
+        &profile,
+        &task.model,
+        &task.system,
+        &task.user,
+        &task.images,
+        &task.reasoning,
+        task.web_search,
+    )?;
+    let scope = BuiltinSdkScope::llm(&profile, &provider_id, base_url.as_deref())?;
+    let key_field = providers::llm_api_key_field(&profile);
+    let keys = CredentialStoreHandle::from_store(Arc::new(ScopedKeys(vec![(
+        CredentialKey::provider(&profile.id, &key_field)?,
+        key,
+    )])));
+    let cancelled = Arc::new(crate::cancellation::CancellationFlag::new(false));
+    let cancel_reader = cancelled.clone();
+    std::thread::Builder::new()
+        .name("nsh-llm-lifetime".into())
+        .spawn(move || {
+            let _ = io::stdin().read(&mut [0u8; 1]);
+            cancel_reader.store(true, std::sync::atomic::Ordering::Release);
+        })
+        .map_err(|_| "无法监听大模型会话")?;
+
+    let request_id = format!("nsh-llm-{}", uuid::Uuid::new_v4());
+    let (event_tx, mut event_rx) = tokio::sync::mpsc::channel(128);
+    let worker_cancelled = cancelled.clone();
+    let worker_req_id = request_id.clone();
+    let mut task_rx = providers::plugin_runtime::spawn_js_worker("nsh-sdk-llm", move || {
+        let runtime = BuiltinSdkRuntime::create_with_event_sender(
+            &profile,
+            keys,
+            scope,
+            worker_req_id.clone(),
+            worker_cancelled,
+            std::collections::HashMap::new(),
+            Some(event_tx),
+        )?;
+        runtime.run_llm(payload, &worker_req_id, true, Duration::from_secs(180))
+    })?;
+
+    let (output, reasoning) = tauri::async_runtime::block_on(async {
+        let mut output = String::new();
+        let mut reasoning = String::new();
+        let mut event_rx_open = true;
+        loop {
+            tokio::select! {
+                maybe_ev = event_rx.recv(), if event_rx_open => {
+                    match maybe_ev {
+                        Some(ev) => consume_sdk_llm_event(&ev, &mut output, &mut reasoning),
+                        None => event_rx_open = false,
+                    }
+                }
+                res = &mut task_rx => {
+                    while let Ok(ev) = event_rx.try_recv() {
+                        consume_sdk_llm_event(&ev, &mut output, &mut reasoning);
+                    }
+                    let value = res
+                        .map_err(|_| "大语言模型工作线程退出".to_owned())??;
+                    if output.is_empty() {
+                        if let Some(text) = value.get("output").and_then(serde_json::Value::as_str) {
+                            output.push_str(text);
+                        }
+                    }
+                    if reasoning.is_empty() {
+                        if let Some(r) = value.get("reasoningOutput").and_then(serde_json::Value::as_str) {
+                            reasoning.push_str(r);
+                        }
+                    }
+                    return Ok::<_, String>((output, reasoning));
+                }
+            }
+        }
+    })?;
+    if cancelled.load(std::sync::atomic::Ordering::Acquire) {
+        return Err("已取消处理".into());
+    }
+    if output.trim().is_empty() {
+        return Err("模型未返回文本".into());
+    }
+    send(Reply::LlmDone {
+        output,
+        reasoning,
+        session_id: None,
+        cwd: None,
+    })
 }
 
 fn merge_non_sensitive_config(
@@ -527,6 +898,7 @@ fn dispatch() -> Result<(), String> {
     #[derive(serde::Deserialize)]
     #[serde(untagged)]
     enum Command {
+        SdkLlm(crate::nsh_wire::SdkLlmRequest),
         Speech(Request),
         ReadAloud(crate::nsh_wire::ReadAloud),
         Customization(crate::nsh_wire::CustomizationRequest),
@@ -534,6 +906,10 @@ fn dispatch() -> Result<(), String> {
         Packages(crate::nsh_wire::Packages),
     }
     let mut request = match serde_json::from_slice(&header).map_err(|_| "无效的工作任务")? {
+        Command::SdkLlm(task) => {
+            drop(header);
+            return sdk_llm_op(task);
+        }
         Command::Speech(task) => task,
         Command::ReadAloud(task) => {
             drop(header);
@@ -1190,5 +1566,49 @@ mod tests {
         assert_eq!(speaker_id_to_string(Some(serde_json::json!("  A "))), Some("A".into()));
         assert_eq!(speaker_id_to_string(Some(serde_json::json!("   "))), None);
         assert_eq!(speaker_id_to_string(Some(serde_json::Value::Null)), None);
+    }
+
+    #[test]
+    fn sdk_llm_payload_handles_multimodal_web_search_and_provider_protocols() {
+        let ds = sdk_llm_profile("deepseek").unwrap();
+        let (pid, _, payload) = build_sdk_llm_payload(
+            &ds,
+            "deepseek-v4-pro",
+            "sys",
+            "查一下天气",
+            &[
+                "data:image/png;base64,AAAA".into(),
+                "https://evil.invalid/ssrf.png".into(),
+            ],
+            "high",
+            true,
+        )
+        .unwrap();
+        assert_eq!(pid, "deepseek");
+        assert_eq!(payload["webSearch"], true);
+        assert_eq!(payload["apiProtocol"], "openai-responses");
+        assert_eq!(payload["reasoning"]["effort"], "high");
+        let parts = payload["messages"][1]["content"].as_array().unwrap();
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[1]["type"], "image_url");
+        assert_eq!(parts[1]["imageUrl"]["url"], "data:image/png;base64,AAAA");
+
+        let mimo = sdk_llm_profile("mimo").unwrap();
+        let (_, _, mimo_payload) =
+            build_sdk_llm_payload(&mimo, "mimo-v2.6-flash", "", "hi", &[], "off", true).unwrap();
+        assert_eq!(mimo_payload["apiProtocol"], "openai-compatible");
+        assert_eq!(mimo_payload["reasoning"]["enabled"], false);
+
+        let volc = sdk_llm_profile("volcengine").unwrap();
+        assert_eq!(providers::llm_api_key_field(&volc), "arkApiKey");
+
+        let gemini = sdk_llm_profile("gemini").unwrap();
+        let (gpid, _, _) =
+            build_sdk_llm_payload(&gemini, "gemini-3.5-flash", "", "hi", &[], "", true).unwrap();
+        assert_eq!(gpid, "google-ai-studio");
+
+        assert!(sdk_llm_profile("anthropic").is_err());
+        assert!(sdk_llm_profile("custom").is_err());
+        assert!(sdk_llm_profile("unknown").is_err());
     }
 }

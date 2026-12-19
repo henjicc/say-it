@@ -258,6 +258,14 @@ impl AcpPermissionMode {
             Self::Bypass => "完全放开",
         }
     }
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::NoTools => "noTools",
+            Self::Conservative => "conservative",
+            Self::Auto => "auto",
+            Self::Bypass => "bypass",
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -398,14 +406,14 @@ mod tests {
         assert!(
             ds_flash.is_deepseek && ds_flash.reasoning && ds_flash.web_search && ds_flash.vision
         );
-        assert!(!ds_web);
+        assert!(ds_web);
         #[cfg(windows)]
         assert!(ds_flash.tts);
-        let (ds_spoof, _) = check(
+        let (ds_spoof, ds_spoof_web) = check(
             "https://api.deepseek.com.example.org/v1/chat/completions",
             "deepseek-flash",
         );
-        assert!(!ds_spoof.is_deepseek && !ds_spoof.web_search && !ds_spoof.tts);
+        assert!(!ds_spoof.is_deepseek && !ds_spoof.web_search && !ds_spoof.tts && !ds_spoof_web);
         let (ds_chat, _) = check(
             "https://api.deepseek.com/v1/chat/completions",
             "deepseek-chat",
@@ -426,23 +434,16 @@ mod tests {
         );
         assert!(
             !check(
-                "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions",
-                "glm-4.5",
-            )
-            .1
-        );
-        assert!(
-            !check(
                 "https://dashscope.aliyuncs.com.proxy.example/compatible-mode/v1/chat/completions",
                 "qwen-plus",
             )
             .1
         );
-        let (mm_m4, mm_web) = check("https://api.minimaxi.com/v1/chat/completions", "minimax-m4");
-        assert!(mm_m4.web_search && mm_m4.vision && !mm_web);
-        let (mm_m2, _) = check("https://api.minimaxi.com/v1/chat/completions", "minimax-m2");
-        assert!(!mm_m2.web_search && !mm_m2.vision);
-        let (acp, _) = check("acp:codex", "gpt-5-codex");
-        assert!(acp.is_acp && acp.reasoning && acp.web_search && acp.vision && !acp.tts);
+        let (mm_m4, mm_web) = check("https://api.minimax.cn/v1/chat/completions", "minimax-m4");
+        assert!(mm_m4.web_search && mm_m4.vision && mm_web);
+        let (mm_m2, mm_m2_web) = check("https://api.minimax.cn/v1/chat/completions", "minimax-m2");
+        assert!(!mm_m2.web_search && !mm_m2.vision && !mm_m2_web);
+        let (acp, acp_web) = check("acp:codex", "gpt-5-codex");
+        assert!(acp.is_acp && acp.reasoning && acp.web_search && acp.vision && !acp.tts && acp_web);
     }
 }

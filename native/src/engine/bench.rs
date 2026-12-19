@@ -210,7 +210,7 @@ pub(super) async fn cloud(
     thinking: services::Thinking,
     progress: impl FnMut(Measurement, &str, &str),
 ) -> Result<Measurement, String> {
-    cloud_with_options(service, dir, system, text, thinking, false, None, progress).await
+    cloud_with_options(service, dir, system, text, &[], thinking, false, None, progress).await
 }
 
 pub(super) async fn cloud_with_options(
@@ -218,6 +218,7 @@ pub(super) async fn cloud_with_options(
     dir: Option<PathBuf>,
     system: &str,
     text: &str,
+    images: &[String],
     thinking: services::Thinking,
     web_search: bool,
     workspace_id: Option<&str>,
@@ -230,6 +231,7 @@ pub(super) async fn cloud_with_options(
         dir,
         system,
         text,
+        images,
         Some(thinking),
         web_search,
         workspace_id,
@@ -441,6 +443,7 @@ mod tests {
         let job = Job {
             page: Page::Developer,
             settings,
+            ask: Default::default(),
             source: Source::Benchmark(Request {
                 local: true,
                 trained: false,

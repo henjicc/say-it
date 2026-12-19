@@ -300,6 +300,7 @@ mod tests {
             source: Source::Live,
             mic: Input(Some(input)),
             settings,
+            ask: Default::default(),
             tx,
             corrections: Vec::new(),
             command: String::new(),
