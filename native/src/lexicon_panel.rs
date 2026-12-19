@@ -853,6 +853,7 @@ fn proposal_banner(s: Studio) -> View {
                                     }
                                 }
                                 s.lexicon.proposal.set(None);
+                                s.bump_proposal_epoch();
                             }))
                             .child(
                                 primary_face(action("应用建议", move || {
@@ -879,6 +880,7 @@ fn proposal_banner(s: Studio) -> View {
                                         schedule_push(s);
                                     }
                                     s.lexicon.proposal.set(None);
+                                    s.bump_proposal_epoch();
                                     s.message.set("已应用外部 AI 的个性设定建议".into());
                                 }))
                                 .h(px(28.))

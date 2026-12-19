@@ -433,6 +433,13 @@ pub struct Studio {
     pub comparison: crate::comparison::Results,
     pub lab: crate::lab::Lab,
     pub lexicon: crate::lexicon_panel::LexiconState,
+    pub mcp_ui_rev: Signal<u64>,
+    pub mcp_sync_rev: Signal<u64>,
+    mcp_epoch: Stored<Arc<std::sync::atomic::AtomicU64>>,
+    mcp_paused: Stored<Arc<std::sync::atomic::AtomicBool>>,
+    mcp_proposal_epoch: Stored<Arc<std::sync::atomic::AtomicU64>>,
+    mcp_filter_bridge: Stored<crate::mcp::SubtitleFilterBridge>,
+    mcp_sync_tx: Stored<Option<tokio::sync::mpsc::UnboundedSender<McpSyncJob>>>,
     pub status: Signal<String>,
     pub message: Signal<String>,
     pub busy: Signal<Option<(Page, Activity)>>,
@@ -565,7 +572,57 @@ fn visit(
         .copied()
         .unwrap_or_else(|| usize::from(to == (Page::Captions, true)))
 }
+enum McpSyncJob {
+    History(std::path::PathBuf, Vec<crate::history::Record>, bool, bool),
+    Persona(std::path::PathBuf, crate::mcp::PersonaSnapshotData),
+    SubtitleFilter(
+        std::path::PathBuf,
+        u64,
+        crate::application::local_rules_schema::SubtitleFilterConfig,
+    ),
+    Barrier(tokio::sync::oneshot::Sender<()>),
+}
+
 impl Studio {
+    /// 暂停 MCP 后台同步与轮询，并等待当前队列里已入队的磁盘写任务全部落盘后再继续迁移或重置。
+    pub async fn pause_and_drain_mcp(self) {
+        self.mcp_paused.with(|p| p.store(true, Ordering::Release));
+        self.mcp_epoch.with(|e| e.fetch_add(1, Ordering::AcqRel));
+        self.mcp_proposal_epoch
+            .with(|e| e.fetch_add(1, Ordering::AcqRel));
+        let tx = self.mcp_sync_tx.with(|slot| slot.clone());
+        if let Some(tx) = tx {
+            let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+            if tx.send(McpSyncJob::Barrier(done_tx)).is_ok() {
+                let _ = done_rx.await;
+            }
+        }
+    }
+
+    pub fn resume_mcp(self, reset_bridge: bool) {
+        if reset_bridge {
+            self.mcp_filter_bridge.with(|b| b.reset());
+        }
+        self.mcp_epoch.with(|e| e.fetch_add(1, Ordering::AcqRel));
+        self.mcp_proposal_epoch
+            .with(|e| e.fetch_add(1, Ordering::AcqRel));
+        self.mcp_paused.with(|p| p.store(false, Ordering::Release));
+        if let Some(v) = self.mcp_ui_rev.try_get() {
+            let _ = self.mcp_ui_rev.try_set(v.wrapping_add(1));
+        }
+        if let Some(v) = self.mcp_sync_rev.try_get() {
+            let _ = self.mcp_sync_rev.try_set(v.wrapping_add(1));
+        }
+    }
+
+    pub fn bump_proposal_epoch(self) {
+        self.mcp_proposal_epoch
+            .with(|e| e.fetch_add(1, Ordering::AcqRel));
+        if let Some(v) = self.mcp_ui_rev.try_get() {
+            let _ = self.mcp_ui_rev.try_set(v.wrapping_add(1));
+        }
+    }
+
     #[cfg(windows)]
     pub(crate) fn clear_pending_ask_targets(self) {
         self.pending_ask_targets.replace(None);
@@ -735,6 +792,13 @@ impl Studio {
             comparison: crate::comparison::Results::new(),
             lab: crate::lab::Lab::new(),
             lexicon: crate::lexicon_panel::LexiconState::new(!persist),
+            mcp_ui_rev: signal(0),
+            mcp_sync_rev: signal(0),
+            mcp_epoch: stored(Arc::new(std::sync::atomic::AtomicU64::new(0))),
+            mcp_paused: stored(Arc::new(std::sync::atomic::AtomicBool::new(false))),
+            mcp_proposal_epoch: stored(Arc::new(std::sync::atomic::AtomicU64::new(0))),
+            mcp_filter_bridge: stored(crate::mcp::SubtitleFilterBridge::new()),
+            mcp_sync_tx: stored(None),
             status: signal(String::new()),
             message,
             busy: signal(None),
@@ -869,7 +933,210 @@ impl Studio {
                 s.show_caption(|_| {});
             }
         });
+        let mcp_watch_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        if persist {
+            let filter_bridge = s.mcp_filter_bridge.with(|b| b.clone());
+            if let Some(dir) = crate::mcp::data_dir() {
+                let _ = crate::mcp::ensure_beta_root_marker(&dir);
+                let current_filter = s.prefs.with_untracked(|p| p.subtitle_filter.clone());
+                let disk_filter = filter_bridge.bootstrap(&dir, &current_filter);
+                if disk_filter != current_filter {
+                    s.prefs.update(|p| p.subtitle_filter = disk_filter);
+                }
+            }
+            let (mcp_tx, mut mcp_rx) = tokio::sync::mpsc::unbounded_channel::<McpSyncJob>();
+            s.mcp_sync_tx.replace(Some(mcp_tx.clone()));
+            let writer_bridge = filter_bridge.clone();
+            spawn(async move {
+                while let Some(job) = mcp_rx.recv().await {
+                    match job {
+                        McpSyncJob::Barrier(done) => {
+                            let _ = done.send(());
+                        }
+                        McpSyncJob::History(dir, records, enabled, save) => {
+                            let res = nsh_core::element::blocking(move || {
+                                crate::mcp::sync_history_snapshot(&dir, &records, enabled, save)
+                            })
+                            .await;
+                            if let Ok(Err(err)) = res {
+                                crate::dlog!("[mcp] {err}");
+                            }
+                        }
+                        McpSyncJob::Persona(dir, data) => {
+                            let res = nsh_core::element::blocking(move || {
+                                crate::mcp::sync_persona_snapshot(&dir, &data)
+                            })
+                            .await;
+                            if let Ok(Err(err)) = res {
+                                crate::dlog!("[mcp] {err}");
+                            }
+                        }
+                        McpSyncJob::SubtitleFilter(dir, seq, cfg) => {
+                            let bridge = writer_bridge.clone();
+                            let res = nsh_core::element::blocking(move || {
+                                let saved = crate::mcp::save_subtitle_filter_file(&dir, &cfg);
+                                bridge.finish_ui_write(&dir, seq, saved)
+                            })
+                            .await
+                            .map_err(|e| e.to_string())
+                            .and_then(|r| r);
+                            if let Err(err) = res {
+                                crate::dlog!("[mcp] 保存字幕过滤配置失败：{err}");
+                                s.message.try_set(format!("保存字幕过滤配置失败：{err}"));
+                            }
+                        }
+                    }
+                }
+            });
+            let tx_filter = mcp_tx.clone();
+            let ui_bridge = filter_bridge.clone();
+            let paused_filter = s.mcp_paused.with(|p| p.clone());
+            effect(move || {
+                let cfg = subtitle_filter.get();
+                let _ = s.mcp_sync_rev.get();
+                if s.resetting.get_untracked() || paused_filter.load(Ordering::Acquire) {
+                    return;
+                }
+                if let Some(dir) = crate::mcp::data_dir()
+                    && let Some(seq) = ui_bridge.begin_ui_write(&dir, &cfg)
+                    && tx_filter
+                        .send(McpSyncJob::SubtitleFilter(dir.clone(), seq, cfg))
+                        .is_err()
+                {
+                    let _ = ui_bridge.finish_ui_write(&dir, seq, Err("MCP 同步通道已关闭".into()));
+                }
+            });
+            let tx_history = mcp_tx.clone();
+            let paused_history = s.mcp_paused.with(|p| p.clone());
+            let persisted_history = computed(move || {
+                (
+                    s.history.track_for_mcp(),
+                    s.prefs.with(|p| (p.history, p.save_history)),
+                )
+            });
+            effect(move || {
+                let (records, (history_enabled, save_history)) = persisted_history.get();
+                let _ = s.mcp_sync_rev.get();
+                if s.resetting.get_untracked() || paused_history.load(Ordering::Acquire) {
+                    return;
+                }
+                if let Some(dir) = crate::mcp::data_dir() {
+                    let _ = tx_history.send(McpSyncJob::History(
+                        dir,
+                        records,
+                        history_enabled,
+                        save_history,
+                    ));
+                }
+            });
+            let tx_persona = mcp_tx;
+            let paused_persona = s.mcp_paused.with(|p| p.clone());
+            let persona_snap = computed(move || {
+                s.prefs
+                    .with(|p| crate::mcp::extract_persona_snapshot(p))
+            });
+            effect(move || {
+                let data = persona_snap.get();
+                let _ = s.mcp_sync_rev.get();
+                if s.resetting.get_untracked() || paused_persona.load(Ordering::Acquire) {
+                    return;
+                }
+                if let Some(dir) = crate::mcp::data_dir() {
+                    let _ = tx_persona.send(McpSyncJob::Persona(dir, data));
+                }
+            });
+            let watch_stop = mcp_watch_stop.clone();
+            let watch_bridge = filter_bridge;
+            let watch_paused = s.mcp_paused.with(|p| p.clone());
+            let watch_epoch = s.mcp_epoch.with(|e| e.clone());
+            let watch_prop_epoch = s.mcp_proposal_epoch.with(|e| e.clone());
+            spawn(async move {
+                let mut last_dir: Option<std::path::PathBuf> = None;
+                let mut last_proposal_stamp: Option<crate::mcp::FileStamp> = None;
+                loop {
+                    timer(std::time::Duration::from_secs(1)).await;
+                    if watch_stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    if watch_paused.load(Ordering::Acquire)
+                        || s.resetting.try_get().unwrap_or(true)
+                    {
+                        continue;
+                    }
+                    let epoch_before = watch_epoch.load(Ordering::Acquire);
+                    let prop_epoch_before = watch_prop_epoch.load(Ordering::Acquire);
+                    let bridge = watch_bridge.clone();
+                    let prev_dir = last_dir.clone();
+                    let prev_prop = last_proposal_stamp;
+                    let Ok((dir_now, filter_update, prop_stamp_now, proposal_update)) =
+                        nsh_core::element::blocking(move || {
+                            let Some(dir) = crate::settings_ext::cached_effective_data_dir() else {
+                                return (None, None, None, None);
+                            };
+                            let filter_update = bridge.poll_external_change(&dir);
+                            let prop_stamp =
+                                crate::mcp::read_file_stamp(&dir.join(crate::mcp::PROPOSAL_FILE));
+                            let prop_changed =
+                                prev_dir.as_deref() != Some(dir.as_path()) || prop_stamp != prev_prop;
+                            let proposal_update =
+                                prop_changed.then(|| crate::mcp::read_proposal(&dir));
+                            (Some(dir), filter_update, prop_stamp, proposal_update)
+                        })
+                        .await
+                    else {
+                        break;
+                    };
+                    if watch_stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    // 期间发生重置、目录迁移暂停或代数变更时，直接丢弃过期轮询结果，绝不复活旧数据。
+                    if watch_paused.load(Ordering::Acquire)
+                        || watch_epoch.load(Ordering::Acquire) != epoch_before
+                        || s.resetting.try_get().unwrap_or(true)
+                    {
+                        last_dir = None;
+                        last_proposal_stamp = None;
+                        continue;
+                    }
+                    last_dir = dir_now.clone();
+                    if let (Some(dir), Some((seen_seq, next_filter, stamp))) =
+                        (dir_now.as_deref(), filter_update)
+                        && watch_bridge.commit_external_load(dir, seen_seq, &next_filter, stamp)
+                    {
+                        let Some(mut p) = s.prefs.try_get() else {
+                            break;
+                        };
+                        if p.subtitle_filter != next_filter {
+                            p.subtitle_filter = next_filter;
+                            if !s.prefs.try_set(p) {
+                                break;
+                            }
+                        }
+                    }
+                    // 忽略/应用提案期间若代数已前进，放弃过期提案快照，避免闪现幽灵提案横幅。
+                    if watch_prop_epoch.load(Ordering::Acquire) == prop_epoch_before {
+                        last_proposal_stamp = prop_stamp_now;
+                        if let Some(next_proposal) = proposal_update {
+                            let changed = s
+                                .lexicon
+                                .proposal
+                                .try_get()
+                                .is_some_and(|cur| cur != next_proposal);
+                            if !s.lexicon.proposal.try_set(next_proposal) {
+                                break;
+                            }
+                            if changed && let Some(v) = s.mcp_ui_rev.try_get() {
+                                let _ = s.mcp_ui_rev.try_set(v.wrapping_add(1));
+                            }
+                        }
+                    } else {
+                        last_proposal_stamp = None;
+                    }
+                }
+            });
+        }
         cleanup(move || {
+            mcp_watch_stop.store(true, Ordering::Release);
             s.stop.get().request();
             s.cancel.get().store(true, Ordering::Release);
             crate::settings_ext::cancel_update_download(s);
@@ -1811,8 +2078,13 @@ impl Studio {
                 self.status.set(String::new());
                 self.partial.set(String::new());
                 #[cfg(windows)]
-                {
-                    let external = self.output.get_untracked().is_some();
+                let target_app = {
+                    let external_output = self.output.get_untracked();
+                    let app = external_output
+                        .as_ref()
+                        .and_then(|(target, _)| target.app_name())
+                        .unwrap_or_default();
+                    let external = external_output.is_some();
                     self.output.set(None);
                     if external && page == Page::Assistant && self.try_go(Page::Assistant) {
                         self.tab.set(self.job_tab.get());
@@ -1821,7 +2093,10 @@ impl Studio {
                             crate::studio_window(self)
                         }
                     }
-                }
+                    app
+                };
+                #[cfg(not(windows))]
+                let target_app = String::new();
                 #[cfg(windows)]
                 if page == Page::Assistant {
                     if self.restart_answer.replace(false) && !self.exiting.get() {
@@ -1909,7 +2184,7 @@ impl Studio {
                             doc.text.set(text.clone());
                         }
                         if align.is_none() {
-                            self.remember("已完成", text)
+                            self.remember_with_app("已完成", text, target_app)
                         }
                     }
                     Err(e) => {
@@ -1955,6 +2230,10 @@ impl Studio {
     }
 
     fn remember(self, status: &'static str, text: String) {
+        self.remember_with_app(status, text, String::new())
+    }
+
+    fn remember_with_app(self, status: &'static str, text: String, app_name: String) {
         if self.prefs.with_untracked(|p| p.history) {
             let kind = self.task_name.get();
             let dictation = kind == Page::Dictation.name();
@@ -1962,6 +2241,7 @@ impl Studio {
             let mut record = crate::history::Record::new(kind, status, text);
             if dictation && status == "已完成" {
                 record.spoken_ms = self.elapsed.get_untracked();
+                record.app_name = app_name;
                 let raw = self.draft.original.get_untracked();
                 if raw != record.text {
                     record.source = raw

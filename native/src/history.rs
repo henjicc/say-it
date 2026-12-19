@@ -40,6 +40,8 @@ pub struct Record {
     pub spoken_ms: u64,
     pub source: String,
     pub original: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub app_name: String,
     learning: Learning,
     pairs: Vec<(String, String)>,
     #[serde(skip)]
@@ -59,12 +61,20 @@ impl Record {
             spoken_ms: 0,
             source: String::new(),
             original: String::new(),
+            app_name: String::new(),
             learning: Learning::None,
             pairs: vec![],
             transient: true,
             #[cfg(windows)]
             question_service: None,
         }
+    }
+    pub(crate) fn is_persisted_dictation(&self) -> bool {
+        !self.transient && self.kind == Page::Dictation.name() && self.status == "已完成"
+    }
+    #[cfg(test)]
+    pub(crate) fn mark_persisted(&mut self) {
+        self.transient = false;
     }
     pub fn edit(&mut self, next: String) {
         if self.text == next {
@@ -210,6 +220,24 @@ impl History {
             count <= LIMIT
         });
         self.commit(items, persist, message);
+    }
+    pub(crate) fn snapshot_for_mcp(self) -> Vec<Record> {
+        self.items.with_untracked(|items| {
+            items
+                .iter()
+                .filter(|r| r.is_persisted_dictation())
+                .cloned()
+                .collect()
+        })
+    }
+    pub(crate) fn track_for_mcp(self) -> Vec<Record> {
+        self.items.with(|items| {
+            items
+                .iter()
+                .filter(|r| r.is_persisted_dictation())
+                .cloned()
+                .collect()
+        })
     }
     pub fn active(self) -> Vec<(String, String)> {
         self.items.with_untracked(|items| active_rules(items))

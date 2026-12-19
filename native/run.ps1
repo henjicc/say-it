@@ -57,6 +57,18 @@ try {
             }
         if ($LASTEXITCODE -ne 0 -or !$worker) { throw 'SDK worker build failed.' }
         Copy-Item -LiteralPath $worker -Destination (Join-Path $dir 'sayit-sdk.exe')
+        $mcpBin = $null
+        cargo build --locked --manifest-path $backend --bin sayit-mcp --target-dir $workerTarget --message-format=json |
+            ForEach-Object {
+                $item = $_ | ConvertFrom-Json
+                if ($item.reason -eq 'compiler-message' -and $item.message.level -eq 'error') { Write-Host $item.message.rendered }
+                if ($item.reason -eq 'compiler-artifact' -and $item.target.name -eq 'sayit-mcp' -and $item.executable) { $mcpBin = $item.executable }
+            }
+        if ($LASTEXITCODE -ne 0 -or !$mcpBin) { throw 'MCP server build failed.' }
+        $mcpDest = Join-Path $dir 'sayit-mcp.exe'
+        if (!(Test-Path -LiteralPath $mcpDest) -or (Get-Item -LiteralPath $mcpBin).LastWriteTimeUtc -ne (Get-Item -LiteralPath $mcpDest).LastWriteTimeUtc) {
+            Copy-Item -LiteralPath $mcpBin -Destination $mcpDest
+        }
     }
 } finally {
     $env:CARGO_TARGET_DIR = $previousTarget

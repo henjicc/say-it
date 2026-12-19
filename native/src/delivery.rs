@@ -865,7 +865,7 @@ impl Target {
             })
         }
     }
-    fn app_name(self) -> Option<String> {
+    pub(crate) fn app_name(self) -> Option<String> {
         let name = crate::process::process_name(self.process)?;
         if !name.eq_ignore_ascii_case("ApplicationFrameHost.exe") {
             return Some(name);

@@ -32,8 +32,12 @@ const MAX_BUNDLE_FILES: usize = 64;
 const MAX_BUNDLE_FILE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_BUNDLE_TOTAL_BYTES: usize = 32 * 1024 * 1024;
 
-/// 可随 `effective_data_dir()` 迁移且重启后实际生效的条目白名单（绝不包含 `credentials/` 与 `data-root.json`）。
-const MIGRATABLE_FILES: &[&str] = &["mcp-config.json", "persona-proposal.json"];
+/// 可随 `effective_data_dir()` 迁移且生效的条目白名单（绝不包含 `credentials/` 与 `data-root.json`）。
+const MIGRATABLE_FILES: &[&str] = &[
+    "mcp-config.json",
+    "persona-proposal.json",
+    "subtitle-filter.json",
+];
 const MIGRATABLE_DIRS: &[&str] = &["model-packs", "cues", "logs", "meetings", "dev-traces", "ime"];
 /// 仅在执行测试版完整重置时额外清理的默认私有目录子项（`sayit-sdk` 固定读取默认私有目录下的插件）。
 const RESETTABLE_DEFAULT_DIRS: &[&str] = &["connectors"];
@@ -215,7 +219,7 @@ impl Drop for MigrateLock {
     }
 }
 
-fn strip_verbatim(path: PathBuf) -> PathBuf {
+pub(crate) fn strip_verbatim(path: PathBuf) -> PathBuf {
     #[cfg(windows)]
     {
         let s = path.to_string_lossy();
@@ -283,7 +287,7 @@ fn path_is_inside(child: &Path, parent: &Path) -> bool {
     }
 }
 
-fn touches_production_dir(path: &Path) -> bool {
+pub(crate) fn touches_production_dir(path: &Path) -> bool {
     path.components().any(|comp| {
         if let Component::Normal(seg) = comp {
             let text = seg.to_string_lossy();
@@ -561,15 +565,34 @@ pub(crate) fn migrate_test_data_root(
 
     let pointer = default_root.join(POINTER_FILE);
     let is_custom = !path_eq(&target, default_root);
-    if is_custom {
-        let payload = serde_json::to_vec_pretty(&PointerFile {
-            root: target.to_string_lossy().into_owned(),
-        })
-        .map_err(|e| e.to_string())?;
-        services::write_private_file_atomically(&pointer, &payload)?;
-    } else if pointer.exists() {
-        std::fs::remove_file(&pointer).map_err(|e| format!("清理目录指针失败：{e}"))?;
+    let commit_result: Result<(), String> = (|| {
+        crate::mcp::ensure_beta_root_marker(&target)?;
+        if is_custom {
+            let payload = serde_json::to_vec_pretty(&PointerFile {
+                root: target.to_string_lossy().into_owned(),
+            })
+            .map_err(|e| e.to_string())?;
+            services::write_private_file_atomically(&pointer, &payload)?;
+        } else if pointer.exists() {
+            std::fs::remove_file(&pointer).map_err(|e| format!("清理目录指针失败：{e}"))?;
+        }
+        Ok(())
+    })();
+    if let Err(err) = commit_result {
+        for (path, is_dir) in created_entries.into_iter().rev() {
+            if is_dir {
+                let _ = std::fs::remove_dir_all(&path);
+            } else {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+        if !target_existed {
+            let _ = std::fs::remove_dir_all(&target);
+        }
+        return Err(err);
     }
+    // 切换目录后立即撤回旧目录 MCP 授权并清理快照，避免旧客户端配置继续访问旧目录。
+    crate::mcp::revoke_dir(active_root);
 
     Ok(DataRootStatus {
         active_root: active_root.to_path_buf(),
@@ -622,6 +645,8 @@ pub(crate) fn reset_isolated_test_data(
     active_root: &Path,
 ) -> Result<(), String> {
     let _guard = MigrateLock::acquire()?;
+    crate::mcp::revoke_dir(active_root);
+    crate::mcp::revoke_dir(default_root);
     if !path_eq(active_root, default_root) {
         clean_whitelisted_entries(active_root, false)?;
     }
@@ -1578,12 +1603,14 @@ pub fn data_dir_dialog(
                         let default_root = st.default_root;
                         let active_root = st.active_root;
                         spawn(async move {
+                            s.pause_and_drain_mcp().await;
                             let res = nsh_core::element::blocking(move || {
                                 migrate_test_data_root(&default_root, &active_root, &target, |_, _| {})
                             })
                             .await
                             .map_err(|e| e.to_string())
                             .and_then(|r| r);
+                            s.resume_mcp(false);
                             busy.try_set(false);
                             match res {
                                 Ok(next) => {
@@ -1646,6 +1673,7 @@ pub fn data_root_section(s: Studio) -> View {
         let default_root = st.default_root.clone();
         let active_root = st.active_root.clone();
         spawn(async move {
+            s.pause_and_drain_mcp().await;
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
             let work = nsh_core::element::blocking(move || {
                 migrate_test_data_root(&default_root, &active_root, &target, |c, tot| {
@@ -1662,6 +1690,7 @@ pub fn data_root_section(s: Studio) -> View {
             while let Ok(p) = rx.try_recv() {
                 progress.try_set(p);
             }
+            s.resume_mcp(false);
             migrating.try_set(false);
             match res {
                 Ok(next) => {
@@ -1861,6 +1890,19 @@ pub fn mcp_section(s: Studio) -> View {
         }
     };
     let status = signal(initial);
+    let toggling = signal(false);
+    let root_restart_locked = signal(false);
+    if !s.preview {
+        effect(move || {
+            let _ = s.mcp_ui_rev.get();
+            if let Some(dir) = crate::mcp::data_dir() {
+                status.set(crate::mcp::build_status(&dir));
+                let locked = nsh_core::element::data_dir()
+                    .is_some_and(|def| load_data_root_status(&def, &dir).restart_required);
+                root_restart_locked.set(locked);
+            }
+        });
+    }
 
     view()
         .child(group("外部 AI 连接（MCP）").pt(px(22.)).pb(px(6.)))
@@ -1871,6 +1913,9 @@ pub fn mcp_section(s: Studio) -> View {
                     "启用本地 MCP 服务",
                     move || status.with(|st| st.enabled),
                     move || {
+                        if toggling.get_untracked() || root_restart_locked.get_untracked() {
+                            return;
+                        }
                         let next = !status.with_untracked(|st| st.enabled);
                         if s.preview {
                             status.update(|st| st.enabled = next);
@@ -1880,22 +1925,59 @@ pub fn mcp_section(s: Studio) -> View {
                             s.message.set("无法定位测试版数据目录".into());
                             return;
                         };
-                        match crate::mcp::set_enabled(&dir, next) {
-                            Ok(updated) => {
-                                status.set(updated);
-                                s.message.set(
-                                    if next {
-                                        "已开启外部 AI 连接（MCP）"
-                                    } else {
-                                        "已关闭外部 AI 连接（MCP）"
-                                    }
-                                    .into(),
-                                );
+                        toggling.set(true);
+                        let snapshot_args = next.then(|| {
+                            let records = s.history.snapshot_for_mcp();
+                            let (history_enabled, save_history, persona) =
+                                s.prefs.with_untracked(|p| {
+                                    (
+                                        p.history,
+                                        p.save_history,
+                                        crate::mcp::extract_persona_snapshot(p),
+                                    )
+                                });
+                            (records, history_enabled, save_history, persona)
+                        });
+                        spawn(async move {
+                            let res = nsh_core::element::blocking(move || {
+                                let updated = crate::mcp::set_enabled(&dir, next)?;
+                                if let Some((records, history_enabled, save_history, persona)) =
+                                    snapshot_args
+                                {
+                                    crate::mcp::sync_history_snapshot(
+                                        &dir,
+                                        &records,
+                                        history_enabled,
+                                        save_history,
+                                    )?;
+                                    crate::mcp::sync_persona_snapshot(&dir, &persona)?;
+                                }
+                                Ok::<_, String>(updated)
+                            })
+                            .await
+                            .map_err(|e| e.to_string())
+                            .and_then(|r| r);
+                            toggling.try_set(false);
+                            match res {
+                                Ok(updated) => {
+                                    status.try_set(updated);
+                                    s.message.try_set(
+                                        if next {
+                                            "已开启外部 AI 连接（MCP）"
+                                        } else {
+                                            "已关闭外部 AI 连接（MCP）"
+                                        }
+                                        .into(),
+                                    );
+                                }
+                                Err(err) => {
+                                    s.message.try_set(err);
+                                }
                             }
-                            Err(err) => s.message.set(err),
-                        }
+                        });
                     },
-                ),
+                )
+                .disabled(move || toggling.get() || root_restart_locked.get()),
             )
             .tooltip(line(
                 "在测试版隔离数据目录中写入 MCP 开关配置与客户端连接片段，供外部 AI 通过本地 stdio 提交「个性设定」提案，不访问正式版数据。",
@@ -2950,7 +3032,8 @@ pub fn reset_data_dialog(s: Studio) -> View {
                         s.resetting.set(true);
                         err_msg.set(String::new());
                         spawn(async move {
-                            // 重置前必须关闭插件登录窗口与输入法服务，释放 connectors/plugin-webviews 与 ime/ 文件句柄。
+                            // 重置前必须关闭插件登录窗口与输入法服务，并排空 MCP 异步写队列，避免旧数据回写磁盘或复活回内存。
+                            s.pause_and_drain_mcp().await;
                             s.plugins.close_login_and_wait(None).await;
                             #[cfg(windows)]
                             s.ime.stop_and_wait().await;
@@ -2973,7 +3056,9 @@ pub fn reset_data_dialog(s: Studio) -> View {
                                     s.diag_log.set(Vec::new());
                                     s.content_diag_until.set(None);
                                     s.update_check.set(UpdateSnapshot::default());
+                                    s.lexicon.proposal.set(None);
                                     s.resetting.set(false);
+                                    s.resume_mcp(true);
                                     s.modal.set(None);
                                     s.message.set(
                                         "测试版本地数据已重置；若曾更改数据目录，重启测试版后完全生效"
@@ -2982,6 +3067,7 @@ pub fn reset_data_dialog(s: Studio) -> View {
                                 }
                                 Err(err) => {
                                     s.resetting.set(false);
+                                    s.resume_mcp(false);
                                     err_msg.set(format!("重置失败：{err}"));
                                 }
                             }

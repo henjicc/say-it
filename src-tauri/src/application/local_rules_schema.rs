@@ -388,7 +388,7 @@ pub fn write_filter_config_atomically(
     Ok(())
 }
 
-fn replace_file_atomically(source: &Path, destination: &Path) -> Result<(), String> {
+pub fn replace_file_atomically(source: &Path, destination: &Path) -> Result<(), String> {
     #[cfg(windows)]
     {
         use std::os::windows::ffi::OsStrExt;
@@ -413,13 +413,13 @@ fn replace_file_atomically(source: &Path, destination: &Path) -> Result<(), Stri
                 MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
             )
         }
-        .map_err(|e| format!("原子保存字幕过滤配置失败：{e}"))?;
+        .map_err(|e| format!("原子替换文件失败：{e}"))?;
         Ok(())
     }
     #[cfg(not(windows))]
     {
         std::fs::rename(source, destination)
-            .map_err(|e| format!("原子保存字幕过滤配置失败：{e}"))?;
+            .map_err(|e| format!("原子替换文件失败：{e}"))?;
         if let Some(parent) = destination.parent() {
             if let Ok(dir) = std::fs::File::open(parent) {
                 let _ = dir.sync_all();
