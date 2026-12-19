@@ -324,6 +324,8 @@ fn deletion(s: Studio, id: Option<Uuid>) -> View {
         }))
 }
 
+pub const SETTINGS_DIALOG: (Page, usize) = (Page::Settings, 14);
+
 pub fn settings(s: Studio, pro: bool) -> View {
     let label = "保存历史";
     view()

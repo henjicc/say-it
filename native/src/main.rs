@@ -6,11 +6,13 @@ fn main() {}
 #[cfg(any(windows, target_os = "macos"))]
 fn main() -> std::process::ExitCode {
     #[cfg(windows)]
+    let entry = std::time::Instant::now();
+    #[cfg(windows)]
     if std::env::args_os()
         .nth(1)
         .is_some_and(|v| v == "--screenshot")
     {
-        return match sayit_nsh::render_snapshot() {
+        return match sayit_nsh::render_snapshot(entry) {
             Ok(()) => std::process::ExitCode::SUCCESS,
             Err(error) => {
                 eprintln!("{error}");

@@ -174,6 +174,13 @@ fn studio_window(s: Studio) {
         })
         .content(move || {
             engine::residency::studio_opened();
+            effect(move || {
+                s.foreground
+                    .set(desk::window_state().is_some_and(|w| w.visible && w.focused))
+            });
+            cleanup(move || {
+                s.foreground.try_set(false);
+            });
             workspace::workspace(s)
         });
     if desk::open_window(window).is_none() {
@@ -236,7 +243,7 @@ fn desktop_app() -> AnyElement {
     settings_ext::watch_updates(s);
     #[cfg(windows)]
     ime_panel::watch(s);
-    let microphone = computed(move || s.prefs.with(|p| (p.mic.clone(), p.mic_hold)));
+    let microphone = computed(move || s.microphone());
     effect(move || {
         let (name, hold) = microphone.get();
         if let Err(e) = s.input.get().configure(name, hold) {

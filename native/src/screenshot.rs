@@ -947,6 +947,7 @@ fn Preview() -> impl IntoElement {
             })
         }),
         Some("history") => s.modal.set(Some((Page::History, 0))),
+        Some("historysettings") => s.modal.set(Some(crate::history::SETTINGS_DIALOG)),
         Some("rules") => s.modal.set(Some((Page::Lexicon, 1))),
         Some("persona") => s.modal.set(Some((Page::Lexicon, 0))),
         Some(name) if name.starts_with("guide") => s.modal.set(Some(crate::onboarding::DIALOG)),
@@ -1010,7 +1011,7 @@ fn Preview() -> impl IntoElement {
     workspace::workspace(s).into_element()
 }
 
-pub fn render_snapshot() -> Result<(), Box<dyn Error>> {
+pub fn render_snapshot(entry: Instant) -> Result<(), Box<dyn Error>> {
     let path = std::env::args_os().nth(2).ok_or("需要 PNG 输出路径")?;
     if std::env::args_os().nth(3).is_some_and(|v| v == "phone")
         && std::env::args_os().nth(4).is_some_and(|v| v != "dictation")
@@ -1025,6 +1026,16 @@ pub fn render_snapshot() -> Result<(), Box<dyn Error>> {
         Some("compact") => (720, 600),
         _ => return Err("无效的预览模式".into()),
     };
+    let measure = std::env::args_os()
+        .nth(12)
+        .is_some_and(|v| v == "--measure");
+    if measure
+        && (sample_time().is_some()
+            || std::env::args_os().nth(3).is_none_or(|v| v != "simple")
+            || std::env::args_os().nth(4).is_none_or(|v| v != "dictation"))
+    {
+        return Err("首帧计时只支持静态简易听写首页".into());
+    }
     // 本进程不进入正式入口，不能激活主窗口、注册托盘或接管单实例。
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -1037,8 +1048,14 @@ pub fn render_snapshot() -> Result<(), Box<dyn Error>> {
             std::env::args_os().nth(10).is_some_and(|v| v == "busy"),
             sample_time(),
         )
+    } else if measure {
+        // 新建 HWND 以排除复用上一帧的可能。两次都走相同的隐藏和标题栏初始化流程。
+        render(size, Some(("first", entry))).and_then(|frame| {
+            drop(frame);
+            render(size, Some(("reopen", Instant::now())))
+        })
     } else {
-        render(size)
+        render(size, None)
     };
     unsafe {
         OleUninitialize();
@@ -1052,7 +1069,64 @@ pub fn render_snapshot() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-fn render(size: (i32, i32)) -> Result<(Vec<u8>, u32, u32), Box<dyn Error>> {
+fn has_body(pixels: &[u8], width: u32, height: u32) -> bool {
+    // 简易听写首页两栏均需出现正文或控件。系统标题栏和空白背景不算首帧。
+    let w = width as usize;
+    let h = height as usize;
+    [(5, 37), (45, 93)].into_iter().all(|(left, right)| {
+        let mut low = 255u8;
+        let mut high = 0u8;
+        for y in (h / 8..h * 9 / 10).step_by(4) {
+            for x in (w * left / 100..w * right / 100).step_by(4) {
+                let green = pixels[(y * w + x) * 4 + 1];
+                low = low.min(green);
+                high = high.max(green);
+                if high - low > 60 {
+                    return true;
+                }
+            }
+        }
+        false
+    })
+}
+
+fn report_metric(
+    kind: &str,
+    entry: Instant,
+    mounted: Instant,
+    first: Instant,
+) -> windows::core::Result<()> {
+    use windows::Win32::System::{
+        ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX},
+        Threading::GetCurrentProcess,
+    };
+    let mut memory = PROCESS_MEMORY_COUNTERS_EX::default();
+    memory.cb = std::mem::size_of_val(&memory) as u32;
+    unsafe {
+        GetProcessMemoryInfo(
+            GetCurrentProcess(),
+            std::ptr::addr_of_mut!(memory).cast(),
+            memory.cb,
+        )?;
+    }
+    println!(
+        "NSH_METRIC {}",
+        serde_json::json!({
+            "kind": kind,
+            "entry_ms": (first - entry).as_millis(),
+            "content_ms": (first - mounted).as_millis(),
+            "working_set": memory.WorkingSetSize,
+            "private_bytes": memory.PrivateUsage,
+            "peak_working_set": memory.PeakWorkingSetSize,
+        })
+    );
+    Ok(())
+}
+
+fn render(
+    size: (i32, i32),
+    metric: Option<(&str, Instant)>,
+) -> Result<(Vec<u8>, u32, u32), Box<dyn Error>> {
     let id = "com.henjicc.sayit.nshbeta.preview";
     let app = AppView::new(
         None,
@@ -1117,6 +1191,7 @@ fn render(size: (i32, i32)) -> Result<(Vec<u8>, u32, u32), Box<dyn Error>> {
     }
     // NSH 在窗口位置变化时把锚定菜单分派给独立 HWND。等客户区和位置确定后再挂载内容，
     // 保持所有浮层在本次 PrintWindow 的客户区内。
+    let mounted = Instant::now();
     app.load(Root::new::<Preview>(|| ()).app_id(id).into());
     let start = Instant::now();
     let sample = sample_time();
@@ -1135,12 +1210,12 @@ fn render(size: (i32, i32)) -> Result<(Vec<u8>, u32, u32), Box<dyn Error>> {
     );
     let deadline = start + sample.unwrap_or_default() + Duration::from_secs(6);
     let mut previous = None;
-    let result = loop {
+    let result: Result<_, Box<dyn Error>> = loop {
         pump();
         if Instant::now() > deadline {
             break Err("预览窗口未产生稳定画面".into());
         }
-        std::thread::sleep(Duration::from_millis(12));
+        std::thread::sleep(Duration::from_millis(if metric.is_some() { 2 } else { 12 }));
         let elapsed = if timed_transition && sample.is_some_and(|d| d >= Duration::from_millis(400))
         {
             let Some(at) = TRANSITION.get() else {
@@ -1150,11 +1225,19 @@ fn render(size: (i32, i32)) -> Result<(Vec<u8>, u32, u32), Box<dyn Error>> {
         } else {
             start.elapsed()
         };
+        if let Some((kind, entry)) = metric {
+            let frame = capture(hwnd)?;
+            if has_body(&frame.0, frame.1, frame.2) {
+                report_metric(kind, entry, mounted, Instant::now())?;
+                break Ok(frame);
+            }
+            continue;
+        }
         if elapsed < sample.unwrap_or(Duration::from_millis(600)) {
             continue;
         }
         let frame = capture(hwnd)?;
-        if frame.0.chunks_exact(4).any(|p| p != &frame.0[..4]) {
+        if frame.0.chunks_exact(4).any(|p| p[..3] != frame.0[..3]) {
             if sample.is_some() || previous.as_ref() == Some(&frame) {
                 break Ok(frame);
             }
@@ -1165,7 +1248,13 @@ fn render(size: (i32, i32)) -> Result<(Vec<u8>, u32, u32), Box<dyn Error>> {
     unsafe {
         DestroyWindow(hwnd)?;
     }
-    result
+    // PrintWindow 返回 BGRA，待画面选定再转换，避免将逐像素导出成本算入计时。
+    let (mut pixels, w, h) = result?;
+    for pixel in pixels.chunks_exact_mut(4) {
+        pixel.swap(0, 2);
+        pixel[3] = 255;
+    }
+    Ok((pixels, w, h))
 }
 
 fn pump() {
@@ -1210,11 +1299,6 @@ fn capture(hwnd: HWND) -> Result<(Vec<u8>, u32, u32), Box<dyn Error>> {
         SelectObject(dc, old);
         let _ = DeleteObject(bitmap.into());
         let _ = DeleteDC(dc);
-        let mut pixels = pixels.ok_or("无法读取预览画面")?;
-        for pixel in pixels.chunks_exact_mut(4) {
-            pixel.swap(0, 2);
-            pixel[3] = 255;
-        }
-        Ok((pixels, w as u32, h as u32))
+        Ok((pixels.ok_or("无法读取预览画面")?, w as u32, h as u32))
     }
 }

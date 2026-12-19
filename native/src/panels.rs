@@ -172,10 +172,9 @@ fn select(
     options: &[&str],
     key: fn(&mut Preferences) -> &mut usize,
 ) -> View {
-    let width = options.iter().map(|v| v.chars().count()).max().unwrap_or(2) as f32 * 13. + 21.;
     row(
         name,
-        segments(
+        fitted_segments(
             options,
             move || *key(&mut s.prefs.get()),
             move |i| {
@@ -183,7 +182,7 @@ fn select(
                 s.prefs.update(|p| *key(p) = i)
             },
         )
-        .w(px(width * options.len() as f32 + 4.)),
+        .max_w(relative(0.74)),
     )
 }
 
@@ -1680,8 +1679,8 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
                                 .hover(move |v| v.bg(rgb(c)).scale(1.1))
                                 .tooltip(line(name, 12., t.fg))
                                 .when(s.prefs.with_untracked(|p| p.colors.accent == c), |v| {
-                                    v.outline(px(1.5))
-                                        .outline_offset(px(3.))
+                                    v.outline(px(2.))
+                                        .outline_offset(px(2.))
                                         .outline_color(rgb(t.fg))
                                 })
                         }))
@@ -1754,7 +1753,6 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
                 v.child(crate::startup::panel(s, false))
                     .child(crate::settings_ext::data_root_section(s))
                     .child(crate::settings_ext::mcp_section(s))
-                    .child(crate::history::settings(s, false))
             })
             .when(s.layout.get_untracked() == Layout::Single, |v| {
                 v.child(row(
@@ -1764,11 +1762,7 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
             }),
         (Page::Settings, 1) => body
             .child(crate::cues::panel(s, pro))
-            .when(pro, |v| {
-                v.child(crate::settings_ext::silence_section(s))
-                    .child(crate::lab::panel(s))
-            })
-            .when(!pro, |v| v.child(crate::shortcuts::global(s))),
+            .when(pro, |v| v.child(crate::lab::panel(s))),
         (Page::Settings, 3) => body
             .child(group("语音输入"))
             .child(crate::shortcuts::rows(s))
@@ -1795,12 +1789,12 @@ pub fn mode_switch(s: Studio) -> View {
     view()
         .child(row(
             "界面模式",
-            segments(
+            fitted_segments(
                 &["简易模式", "专业模式"],
                 move || s.prefs.with(|p| p.pro as usize),
                 move |i| s.prefs.update(|p| p.pro = i == 1),
             )
-            .w(px(152.)),
+            .max_w(relative(0.74)),
         ))
         .child(when(
             move || s.prefs.with(|p| p.pro) && s.layout.get() != Layout::Pro,

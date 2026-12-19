@@ -358,6 +358,20 @@ impl Document {
     }
 }
 
+// NSH 销毁工作区时可能先释放信号。任务终止句柄由其所有者直接释放。
+#[derive(Default)]
+struct ActiveTask {
+    stop: Arc<crate::engine::Stop>,
+    cancel: Arc<crate::cancellation::CancellationFlag>,
+}
+
+impl Drop for ActiveTask {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Release);
+        self.stop.request();
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct Studio {
     pub page: Signal<Page>,
@@ -422,6 +436,7 @@ pub struct Studio {
     pub recheck: Signal<u32>,
     pub checking: Signal<bool>,
     pub preview: bool,
+    pub foreground: Signal<bool>,
     pub input: Stored<crate::engine::mic::Input>,
     pub can_save: bool,
     pub live_caption: Signal<String>,
@@ -486,8 +501,7 @@ pub struct Studio {
     pub recording_key: Signal<Option<usize>>,
 
     tx: Stored<tokio::sync::mpsc::UnboundedSender<Update>>,
-    stop: Stored<Arc<crate::engine::Stop>>,
-    cancel: Stored<Arc<crate::cancellation::CancellationFlag>>,
+    task: Stored<ActiveTask>,
 }
 
 #[cfg(windows)]
@@ -777,6 +791,7 @@ impl Studio {
             recheck: signal(0),
             checking: signal(false),
             preview: !persist,
+            foreground: signal(false),
             input: stored(if persist {
                 crate::engine::mic::Input::new().unwrap_or_else(|e| {
                     message.set(e);
@@ -854,8 +869,7 @@ impl Studio {
             downloads,
             plugins: crate::plugins::Manager::new(),
             tx: stored(tx),
-            cancel: stored(Arc::default()),
-            stop: stored(Arc::new(crate::engine::Stop::default())),
+            task: stored(ActiveTask::default()),
         };
         s.lab.watch(s);
         s.plugins.watch(s);
@@ -908,15 +922,17 @@ impl Studio {
                 s.finish_exit()
             }
         });
-        let models = computed(move || s.prefs.with(|p| p.models.clone()));
-        effect(move || {
-            let _ = s.data_root_rev.get();
-            let p = Preferences {
-                models: models.get(),
-                ..Default::default()
-            };
-            s.available.set(crate::engine::Models::detect(&p));
-        });
+        if persist {
+            let models = computed(move || s.prefs.with(|p| p.models.clone()));
+            effect(move || {
+                let _ = s.data_root_rev.get();
+                let p = Preferences {
+                    models: models.get(),
+                    ..Default::default()
+                };
+                s.available.set(crate::engine::Models::detect(&p));
+            });
+        }
         #[cfg(windows)]
         effect(move || {
             if let Some(held) = s.held.get() {
@@ -929,7 +945,8 @@ impl Studio {
                 s.previous.replace(None);
             }
             if s.output.get().is_some_and(|(_, origin)| !origin.enabled(s)) {
-                s.cancel.get().store(true, Ordering::Release);
+                s.task
+                    .with(|task| task.cancel.store(true, Ordering::Release));
                 s.stop();
             }
         });
@@ -1142,12 +1159,10 @@ impl Studio {
                 }
             });
         }
+        let update = s.update_cancel.get();
         cleanup(move || {
             mcp_watch_stop.store(true, Ordering::Release);
-            s.stop.get().request();
-            s.cancel.get().store(true, Ordering::Release);
-            crate::settings_ext::cancel_update_download(s);
-            s.plugins.close_login_window_nonblocking(None);
+            crate::settings_ext::cancel_download_in(&update);
         });
         s
     }
@@ -1198,6 +1213,35 @@ impl Studio {
         }
         self.page.set(page);
         true
+    }
+
+    pub fn background_input(self) -> bool {
+        #[cfg(windows)]
+        if self.gestures.get().active()
+            || self
+                .prefs
+                .with(|p| p.assistant_keys.clone())
+                .iter()
+                .enumerate()
+                .any(|(i, key)| {
+                    !key.is_empty() && crate::delivery::Origin::Assistant(i).enabled(self)
+                })
+        {
+            return true;
+        }
+        self.global_key.get()
+            || self.global_caption.get() && self.prefs.with(|p| !p.caption_key.is_empty())
+            || self.orb.get()
+    }
+
+    pub fn microphone(self) -> (String, crate::application::MicHold) {
+        use crate::application::MicHold;
+        let (name, hold) = self.prefs.with(|p| (p.mic.clone(), p.mic_hold));
+        if hold == MicHold::Always || self.foreground.get() || self.background_input() {
+            (name, hold)
+        } else {
+            (name, MicHold::Off)
+        }
     }
 
     pub fn caption_document(self, tab: usize) -> Document {
@@ -1483,9 +1527,11 @@ impl Studio {
         self.elapsed.set(0);
         self.peaks.set([0.; 32]);
         let stop = Arc::new(crate::engine::Stop::default());
-        self.stop.replace(stop.clone());
         let cancel = Arc::new(crate::cancellation::CancellationFlag::new(false));
-        self.cancel.replace(cancel.clone());
+        self.task.replace(ActiveTask {
+            stop: stop.clone(),
+            cancel: cancel.clone(),
+        });
         let ask_runtime = {
             #[cfg(windows)]
             {
@@ -1611,7 +1657,8 @@ impl Studio {
             self.downloads.command(crate::packs::Command::Cancel);
         }
         if self.busy.get_untracked().is_some() {
-            self.cancel.get().store(true, Ordering::Release);
+            self.task
+                .with(|task| task.cancel.store(true, Ordering::Release));
             self.stop();
         }
         self.finish_exit();
@@ -1679,17 +1726,23 @@ impl Studio {
     pub fn interrupt_answer(self) -> Result<(), String> {
         if self.busy.get_untracked() != Some((Page::Assistant, Activity::Processing))
             || self.exiting.get()
-            || self.cancel.get().load(Ordering::Acquire) && !self.restart_answer.get()
+            || self.cancelled() && !self.restart_answer.get()
         {
             return Err("本次回答已停止，请重新发送。".into());
         }
         self.restart_answer.replace(true);
-        self.cancel.get().store(true, Ordering::Release);
+        self.task
+            .with(|task| task.cancel.store(true, Ordering::Release));
         self.partial.set(String::new());
         Ok(())
     }
+    fn cancelled(self) -> bool {
+        self.task.with(|task| task.cancel.load(Ordering::Acquire))
+    }
+
     pub fn cancel_active(self) {
-        self.cancel.get().store(true, Ordering::Release);
+        self.task
+            .with(|task| task.cancel.store(true, Ordering::Release));
         self.stop();
     }
 
@@ -1701,10 +1754,11 @@ impl Studio {
             .get_untracked()
             .is_some_and(|v| matches!(v.1, Activity::Processing | Activity::File))
         {
-            self.cancel.get().store(true, Ordering::Release);
+            self.task
+                .with(|task| task.cancel.store(true, Ordering::Release));
         }
         self.tools.stop();
-        self.stop.get().request();
+        self.task.with(|task| task.stop.request());
         if self.busy.get_untracked() == Some((Page::Transcript, Activity::Mic)) {
             self.busy.set(Some((Page::Transcript, Activity::Saving)));
             self.status.set("正在保存录音…".into());
@@ -1735,17 +1789,26 @@ impl Studio {
         let Some((page, activity)) = self.busy.get_untracked() else {
             return;
         };
-        // 文件解码器可能已经把末句和完成事件排进队列，取消后不再接收。
-        let event = if activity == Activity::File && self.cancel.get().load(Ordering::Acquire) {
-            if !matches!(event, Update::Complete(_)) {
-                return;
+        // 取消时识别末句、模型结果可能已排入 UI 队列。保留终止通知用于释放会话。
+        let event = if self.cancelled() {
+            match event {
+                Update::Complete(_) if activity == Activity::File => {
+                    Update::Complete(Err(if page == Page::Models {
+                        "已取消对比"
+                    } else {
+                        "已取消转写"
+                    }
+                    .into()))
+                }
+                Update::Complete(Ok(_)) => Update::Complete(Err("已取消处理".into())),
+                Update::Partial(_)
+                | Update::Sentence(..)
+                | Update::Processing(_)
+                | Update::Measured(..)
+                | Update::NextReplay => return,
+                _ if activity == Activity::File => return,
+                other => other,
             }
-            Update::Complete(Err(if page == Page::Models {
-                "已取消对比"
-            } else {
-                "已取消转写"
-            }
-            .into()))
         } else {
             event
         };
@@ -1769,7 +1832,7 @@ impl Studio {
             }
             #[cfg(windows)]
             Update::AskTargets { screen, insert } => {
-                if !self.exiting.get() && !self.cancel.get().load(Ordering::Acquire) {
+                if !self.exiting.get() && !self.cancelled() {
                     self.pending_ask_targets.replace(Some((screen, insert)));
                 }
             }
@@ -1791,7 +1854,7 @@ impl Studio {
                     self.finish_exit();
                     return;
                 }
-                if self.cancel.get().load(Ordering::Acquire) {
+                if self.cancelled() {
                     self.pending_ask_targets.replace(None);
                     return;
                 }
@@ -1929,7 +1992,7 @@ impl Studio {
                 self.message.set(error);
             }
             Update::AnswerDelta { delta, notes } => {
-                if !self.cancel.get().load(Ordering::Acquire) {
+                if !self.cancelled() {
                     #[cfg(windows)]
                     self.answer.with(|c| c.append(&delta, &notes));
                     #[cfg(not(windows))]
@@ -1939,7 +2002,7 @@ impl Studio {
             }
             #[cfg(windows)]
             Update::AnswerStep { id, title, active } => {
-                if !self.cancel.get().load(Ordering::Acquire) {
+                if !self.cancelled() {
                     self.answer.with(|c| c.step(id, title, active));
                 }
             }
@@ -1949,7 +2012,7 @@ impl Studio {
                 title,
                 detail,
             } => {
-                if !self.cancel.get().load(Ordering::Acquire) {
+                if !self.cancelled() {
                     self.answer
                         .with(|c| c.permission(self, request_id, title, detail));
                 }
@@ -1961,7 +2024,7 @@ impl Studio {
                 permission_mode,
                 allow_web,
             } => {
-                if !self.cancel.get().load(Ordering::Acquire) {
+                if !self.cancelled() {
                     self.answer.with(|c| {
                         c.set_acp_session(crate::engine::AcpResumeInfo {
                             session_id,
@@ -2047,7 +2110,7 @@ impl Studio {
                 self.busy.set(None);
                 self.status.set(String::new());
                 if let Err(e) = result {
-                    let stopped = self.stop.get().requested();
+                    let stopped = self.task.with(|task| task.stop.requested());
                     for model in self.prefs.get_untracked().comparison.models() {
                         self.comparison.fail_if_running(model, &e, stopped);
                     }
@@ -2061,7 +2124,7 @@ impl Studio {
                     .align_file
                     .replace(None)
                     .filter(|_| result.is_ok() && self.cues.with(|v| !v.is_empty()));
-                let cancelled = self.cancel.get().load(Ordering::Acquire);
+                let cancelled = self.cancelled();
                 if page == Page::Dictation && result.is_ok() && !cancelled && self.tools.tracking()
                 {
                     self.tools.latest.set(self.cues.with(|v| {
@@ -2207,7 +2270,7 @@ impl Studio {
                     }
                     Err(e) => {
                         let status_kind =
-                            if self.cancel.get().load(Ordering::Acquire) || e.starts_with("已取消")
+                            if self.cancelled() || e.starts_with("已取消")
                             {
                                 "已取消"
                             } else {
@@ -2402,7 +2465,10 @@ impl Studio {
         let input = if from_import { self.imported } else { doc };
         let before = input.snapshot();
         let cancel = Arc::new(crate::cancellation::CancellationFlag::new(false));
-        self.cancel.replace(cancel.clone());
+        self.task.replace(ActiveTask {
+            cancel: cancel.clone(),
+            stop: Arc::default(),
+        });
         self.status.set("正在对齐文稿…".into());
         self.busy.set(Some((Page::Captions, Activity::Processing)));
         spawn(async move {
@@ -2694,9 +2760,67 @@ impl Studio {
 #[cfg(test)]
 mod tests {
     use super::*;
+    // NSH 在组件边界捕获 panic，必须在组件外核验断言确实执行到最后。
+    #[test]
+    fn background_standby_requires_an_explicit_global_entry_or_always_on() {
+        use crate::application::MicHold;
+        static FINISHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        #[component]
+        fn StandbyProbe() -> impl IntoElement {
+            let s = Studio::new(false);
+            s.prefs.update(|p| p.mic_hold = MicHold::Minute);
+            assert_eq!(s.microphone().1, MicHold::Off);
+            s.foreground.set(true);
+            assert_eq!(s.microphone().1, MicHold::Minute);
+            s.foreground.set(false);
+            s.global_key.set(true);
+            assert_eq!(s.microphone().1, MicHold::Minute);
+            s.global_key.set(false);
+            #[cfg(windows)]
+            {
+                s.prefs
+                    .update(|p| p.assistant_keys[0] = "ctrl+shift+u".into());
+                s.global_assistant.set([true, false, false]);
+            }
+            assert_eq!(s.microphone().1, MicHold::Off);
+            s.prefs.update(|p| p.mic_hold = MicHold::Always);
+            assert_eq!(s.microphone().1, MicHold::Always);
+            FINISHED.store(true, Ordering::Release);
+            view()
+        }
+        let mut core = nsh_core::Core::new(nsh_core::ApproxTextEngine, size(px(1060.), px(720.)));
+        core.mount_root(&nsh_core::element::Root::new::<StandbyProbe>(|| ()));
+        core.commit().expect("离屏待命策略");
+        assert!(FINISHED.load(Ordering::Acquire), "离屏断言未执行完毕");
+    }
+
+    #[test]
+    fn queued_processing_result_after_cancel_preserves_the_original_draft() {
+        static FINISHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        #[component]
+        fn DraftProbe() -> impl IntoElement {
+            let s = Studio::new(false);
+            s.prefs.update(|p| p.history = false);
+            s.draft.replace("保留试说".into());
+            s.busy.set(Some((Page::Dictation, Activity::Processing)));
+            s.go(Page::Settings);
+            s.stop();
+            s.receive(Update::Complete(Ok("迟到的改写".into())));
+            assert_eq!(s.draft.text.get_untracked(), "保留试说");
+            assert!(s.busy.get_untracked().is_none());
+            FINISHED.store(true, Ordering::Release);
+            view()
+        }
+        let mut core = nsh_core::Core::new(nsh_core::ApproxTextEngine, size(px(1060.), px(720.)));
+        core.mount_root(&nsh_core::element::Root::new::<DraftProbe>(|| ()));
+        core.commit().expect("离屏取消");
+        assert!(FINISHED.load(Ordering::Acquire), "离屏断言未执行完毕");
+    }
+
     #[cfg(windows)]
     #[test]
     fn interpretation_keeps_its_own_result_across_page_changes() {
+        static FINISHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         #[component]
         fn InterpretProbe() -> impl IntoElement {
             let s = Studio::new(false);
@@ -2711,7 +2835,7 @@ mod tests {
             s.receive(Update::Interpreted(Arc::new(Default::default())));
             assert!(s.interpreting.copy().contains("上次测试"));
             s.voice_input(2);
-            assert!(!s.stop.get().requested());
+            assert!(!s.task.with(|task| task.stop.requested()));
             s.receive(Update::Recording);
             assert!(crate::demo::caption_style(s).translate);
             s.go(Page::Settings);
@@ -2725,16 +2849,19 @@ mod tests {
             assert!(s.translated.get_untracked().is_empty());
             assert_eq!(s.responses[2].text.get_untracked(), "示例答复");
             assert!(s.responses[3].text.get_untracked().is_empty());
+            FINISHED.store(true, Ordering::Release);
             view()
         }
         let mut core = nsh_core::Core::new(nsh_core::ApproxTextEngine, size(px(1060.), px(720.)));
         core.mount_root(&nsh_core::element::Root::new::<InterpretProbe>(|| ()));
         core.commit().expect("离屏同传");
+        assert!(FINISHED.load(Ordering::Acquire), "离屏断言未执行完毕");
     }
 
     #[cfg(windows)]
     #[test]
     fn answer_replacement_rechecks_model_and_respects_explicit_stop() {
+        static FINISHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         #[component]
         fn InterruptProbe() -> impl IntoElement {
             let s = Studio::new(false);
@@ -2762,16 +2889,19 @@ mod tests {
             assert!(s.busy.get_untracked().is_none());
             assert!(s.responses[2].text.get_untracked().is_empty());
             assert!(!s.answer.with(|c| c.active()));
+            FINISHED.store(true, Ordering::Release);
             view()
         }
         let mut core = nsh_core::Core::new(nsh_core::ApproxTextEngine, size(px(1060.), px(720.)));
         core.mount_root(&nsh_core::element::Root::new::<InterruptProbe>(|| ()));
         core.commit().expect("离屏助手");
+        assert!(FINISHED.load(Ordering::Acquire), "离屏断言未执行完毕");
     }
 
     #[cfg(windows)]
     #[test]
     fn intent_draft_keeps_unsent_text_and_discards_the_capture_cues() {
+        static FINISHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         #[component]
         fn DraftProbe() -> impl IntoElement {
             use crate::engine::intent::AssistantOutput;
@@ -2802,11 +2932,13 @@ mod tests {
             s.edit_command(String::new());
             review("新选区");
             assert_eq!(s.assistant.text.get_untracked(), "新选区");
+            FINISHED.store(true, Ordering::Release);
             view()
         }
         let mut core = nsh_core::Core::new(nsh_core::ApproxTextEngine, size(px(1060.), px(720.)));
         core.mount_root(&nsh_core::element::Root::new::<DraftProbe>(|| ()));
         core.commit().expect("渲染测试结果");
+        assert!(FINISHED.load(Ordering::Acquire), "离屏断言未执行完毕");
     }
 
     #[test]

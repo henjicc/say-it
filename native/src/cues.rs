@@ -198,6 +198,10 @@ async fn custom(slot: usize) -> Result<bool, String> {
 }
 
 pub fn meter(s: Studio) -> View {
+    input_meter(s, None)
+}
+
+fn input_meter(s: Studio, threshold: Option<Signal<f32>>) -> View {
     let t = theme();
     let level = signal(0.);
     let speaking = signal(false);
@@ -205,20 +209,31 @@ pub fn meter(s: Studio) -> View {
     if s.preview {
         #[cfg(windows)]
         if std::env::args_os().nth(11).is_some_and(|v| v == "meter") {
-            level.set(screenshot::frame().unwrap_or(65.) / 100.);
+            let shown = screenshot::frame().unwrap_or(65.) / 100.;
+            level.set(shown);
+            if let Some(rms) = threshold {
+                rms.set(shown / 10.);
+            }
             speaking.set(true);
         }
     } else {
         let active = computed(move || {
+            let shown = if threshold.is_some() {
+                s.page.get() == Page::Settings && s.tab.get() == 1 && s.modal.get().is_none()
+            } else {
+                s.modal.get() == Some(crate::onboarding::DIALOG)
+            };
             (s.busy.get().is_none()
-                && ((s.page.get() == Page::Settings && s.tab.get() == 1)
-                    || s.modal.get() == Some(crate::onboarding::DIALOG))
-                && desk::window_state().is_some_and(|w| w.visible)
+                && shown
+                && s.foreground.get()
                 && lifecycle() != Lifecycle::Background)
                 .then(|| s.prefs.with(|p| (p.mic.clone(), p.dsp.clone())))
         });
         effect(move || {
             level.set(0.);
+            if let Some(rms) = threshold {
+                rms.set(0.);
+            }
             speaking.set(false);
             error.set(String::new());
             let Some((device, params)) = active.get() else {
@@ -237,10 +252,13 @@ pub fn meter(s: Studio) -> View {
                     let value = rx.borrow_and_update().clone();
                     match value {
                         Ok(v) => {
-                            if v > 0.08 {
+                            if v.display > 0.08 {
                                 last = Some(Instant::now())
                             }
-                            if !level.try_set(v) {
+                            if let Some(rms) = threshold {
+                                rms.try_set(v.rms);
+                            }
+                            if !level.try_set(v.display) {
                                 break;
                             }
                             speaking.try_set(
@@ -250,6 +268,9 @@ pub fn meter(s: Studio) -> View {
                         Err(e) => {
                             error.try_set(format!("无法使用麦克风：{e}"));
                             level.try_set(0.);
+                            if let Some(rms) = threshold {
+                                rms.try_set(0.);
+                            }
                             speaking.try_set(false);
                             break;
                         }
@@ -309,15 +330,17 @@ fn message(error: Signal<String>) -> AnyElement {
     })
 }
 pub fn panel(s: Studio, pro: bool) -> View {
+    let rms = signal(0.);
     view().flex_col()
         .child(group(if pro {"麦克风"} else {"输入设备"}).pt(px(if pro {4.} else {26.})).pb(px(10.)))
         .child(dropdown(s,Picker::Microphone))
-        .child(meter(s))
+        .child(input_meter(s, Some(rms)))
         .child(dropdown(s,Picker::MicHold).tooltip(line("语音输入结束后保持麦克风待命并保留短暂预录缓冲，避免下次按下快捷键开头吞字。",12.,theme().fg)))
         .child(dynamic(move|| {
             if s.prefs.with(|p|p.mic_hold==MicHold::Always){view().child(line("一直保持时，系统会持续显示麦克风使用状态；使用蓝牙耳机时可能停留在通话模式并降低播放音质。",12.,theme().muted))}else{view()}
         }))
         .child(sound(s,pro))
+        .when(pro, |v| v.child(crate::settings_ext::silence_section(s, rms)))
 }
 pub fn sound(s: Studio, pro: bool) -> View {
     let t = theme();

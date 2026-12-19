@@ -1,7 +1,7 @@
 //! 驻留计划只保留选中的模型权重。音频流、热词、取消信号和上下文由各次任务独立持有。
 use super::*;
 use crate::state::Studio;
-use nsh_core::prelude::{spawn, timer};
+use nsh_core::prelude::{spawn, timer, untracked};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::sync::{LazyLock, OnceLock};
@@ -210,7 +210,7 @@ fn select(active: &[(Package, PathBuf)]) {
 }
 
 impl Plan {
-    fn tick(&mut self, p: &Preferences, wanted: Vec<Package>) {
+    fn tick(&mut self, p: &Preferences, wanted: Vec<Package>, prewarm: bool) {
         let selected = wanted
             .into_iter()
             .filter_map(|pack| {
@@ -263,10 +263,11 @@ impl Plan {
             release();
             return;
         }
-        // 每轮只加载一个模型，先识别再标点，最后才启动整理进程。
-        if let Some((pack, path)) = active
-            .iter()
-            .find(|(p, _)| !loaded_ids.contains(&p.manifest().id))
+        // 失焦时继续压力回收和诊断，只暂停新模型的加载。每轮最多加载一个。
+        if prewarm
+            && let Some((pack, path)) = active
+                .iter()
+                .find(|(p, _)| !loaded_ids.contains(&p.manifest().id))
         {
             let m = pack.manifest();
             // 错峰加载期间预算可能已经变化；不得依靠上轮的准入结果新分配权重。
@@ -323,13 +324,14 @@ pub(crate) fn watch(s: Studio) {
             if wanted.is_empty() && plan.selected.is_empty() {
                 continue;
             }
+            let prewarm = s.foreground.get_untracked() || untracked(|| s.background_input());
             let result = nsh_core::element::blocking(move || {
                 if let Ok(_guard) = crate::settings_ext::try_enter_data_write() {
                     let prefs = Preferences {
                         models,
                         ..Default::default()
                     };
-                    plan.tick(&prefs, wanted);
+                    plan.tick(&prefs, wanted, prewarm);
                 }
                 plan
             })

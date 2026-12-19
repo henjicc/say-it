@@ -155,6 +155,13 @@ pub struct Manager {
 impl Manager {
     pub fn new() -> Self {
         let (tx, rx) = mpsc::unbounded_channel();
+        let login = Arc::new(std::sync::Mutex::new(None));
+        let session = login.clone();
+        cleanup(move || {
+            if let Some(handle) = Self::take_matching_login(&session, None) {
+                Self::close_in_background(handle);
+            }
+        });
         Self {
             installed: signal(vec![]),
             catalog: signal(vec![]),
@@ -163,7 +170,7 @@ impl Manager {
             refreshing: signal(false),
             cancel: stored(Arc::default()),
             pending: stored(None),
-            login_session: stored(Arc::new(std::sync::Mutex::new(None))),
+            login_session: stored(login),
             login_gen: stored(0),
             login_open_for: signal(None),
             busy: signal(false),
@@ -187,15 +194,22 @@ impl Manager {
         if matches { guard.take() } else { None }
     }
 
+    fn close_in_background(handle: Arc<cloud::BrowserLoginHandle>) {
+        handle.request_close();
+        if let Err(e) = std::thread::Builder::new()
+            .name("plugin-login-close-bg".into())
+            .spawn(move || handle.close_and_wait())
+        {
+            crate::dlog!("无法启动登录窗口清理线程：{e}");
+        }
+    }
+
     pub fn close_login_window_nonblocking(self, only_for: Option<&str>) {
         let slot = self.login_session.get();
         if let Some(handle) = Self::take_matching_login(&slot, only_for) {
             self.login_gen.with(|g| *g = g.wrapping_add(1));
             self.login_open_for.try_set(None);
-            handle.request_close();
-            let _ = std::thread::Builder::new()
-                .name("plugin-login-close-bg".into())
-                .spawn(move || handle.close_and_wait());
+            Self::close_in_background(handle);
         } else if only_for.is_none() {
             self.login_open_for.try_set(None);
         }
@@ -292,10 +306,7 @@ impl Manager {
             match res {
                 Ok(handle) => {
                     if s.exiting.get() || self.login_gen.get() != epoch {
-                        handle.request_close();
-                        let _ = std::thread::Builder::new()
-                            .name("plugin-login-stale-reap".into())
-                            .spawn(move || handle.close_and_wait());
+                        Self::close_in_background(handle);
                     } else {
                         if let Ok(mut guard) = slot.lock() {
                             *guard = Some(handle);

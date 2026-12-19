@@ -40,7 +40,13 @@ impl MicHold {
         )
     }
 }
-type Meter = watch::Sender<Result<f32, String>>;
+#[derive(Clone, Copy, Default)]
+pub struct Levels {
+    pub display: f32,
+    pub rms: f32,
+}
+
+type Meter = watch::Sender<Result<Levels, String>>;
 enum Command {
     Configure(String, MicHold),
     Meter(String, DspParams, Meter),
@@ -76,8 +82,8 @@ impl Input {
         &self,
         name: String,
         params: DspParams,
-    ) -> Result<watch::Receiver<Result<f32, String>>, String> {
-        let (tx, rx) = watch::channel(Ok(0.));
+    ) -> Result<watch::Receiver<Result<Levels, String>>, String> {
+        let (tx, rx) = watch::channel(Ok(Levels::default()));
         self.channel()?
             .send(Command::Meter(name, params, tx))
             .map_err(|_| "无法监听输入电平")?;
@@ -89,8 +95,8 @@ impl Input {
         channel
             .send(Command::Begin(name, tx))
             .map_err(|_| "无法开始录音")?;
-        let session = Session(channel.clone());
-        Ok((session, rx.recv().map_err(|_| "麦克风线程已退出")??))
+        let capture = rx.recv().map_err(|_| "麦克风线程已退出")??;
+        Ok((Session(channel.clone()), capture))
     }
 }
 
@@ -169,10 +175,13 @@ impl Live {
             Err(mpsc::TryRecvError::Empty) => None,
         } {
             if let Some((meter, processor)) = &mut self.meter
-                && let Some(level) = processor.push(&chunk.samples)
+                && let Some((display, rms)) = processor.levels(&chunk.samples)
                 && self.last_level.elapsed() >= Duration::from_millis(45)
             {
-                let _ = meter.send(Ok((level.sqrt() * 1.8).min(1.)));
+                let _ = meter.send(Ok(Levels {
+                    display: (display.sqrt() * 1.8).min(1.),
+                    rms,
+                }));
                 self.last_level = Instant::now();
             }
             if let Some(sink) = &self.sink {
@@ -193,6 +202,8 @@ fn retain_tail(buffer: &mut VecDeque<f32>, samples: Vec<f32>, rate: u32) {
 }
 fn run(commands: mpsc::Receiver<Command>) {
     let mut live = None::<Live>;
+    // 设备异常可让流先于会话退出。收到对应的 End 前不把设备交给下一次录音。
+    let mut recording = false;
     let mut hold = MicHold::Off;
     let mut selected = String::new();
     loop {
@@ -212,7 +223,16 @@ fn run(commands: mpsc::Receiver<Command>) {
                     selected = name;
                     hold = next;
                 }
+                Command::Begin(_, reply) if recording => {
+                    let _ = reply.send(Err("麦克风正在录音".into()));
+                    continue;
+                }
+                Command::Meter(_, _, reply) if recording || reply.is_closed() => {
+                    let _ = reply.send(Err("正在录音，电平预览已暂停".into()));
+                    continue;
+                }
                 Command::End => {
+                    recording = false;
                     if let Some(v) = &mut live {
                         if let Err(e) = v.read() {
                             if let Some(s) = &v.sink {
@@ -255,7 +275,12 @@ fn run(commands: mpsc::Receiver<Command>) {
                             v.meter = Some((tx, VoiceLevelMeter::new(params, v.capture.rate)))
                         }
                         Command::Begin(_, tx) => {
-                            let _ = tx.send(v.begin());
+                            let result = v.begin();
+                            recording = result.is_ok();
+                            if tx.send(result).is_err() && recording {
+                                recording = false;
+                                v.sink = None;
+                            }
                         }
                         _ => unreachable!(),
                     }
@@ -288,6 +313,41 @@ fn run(commands: mpsc::Receiver<Command>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn rejected_capture_does_not_end_the_active_recording() {
+        let (tx, commands) = mpsc::channel();
+        let input = Input(Some(tx));
+        std::thread::scope(|scope| {
+            let rejected = scope.spawn(|| input.record(String::new()).is_err());
+            let Command::Begin(_, reply) = commands.recv_timeout(Duration::from_secs(2)).unwrap()
+            else {
+                panic!("expected Begin");
+            };
+            reply.send(Err("忙".into())).unwrap();
+            assert!(rejected.join().unwrap());
+            assert!(matches!(
+                commands.try_recv(),
+                Err(mpsc::TryRecvError::Empty)
+            ));
+        });
+    }
+
+    #[test]
+    fn silence_threshold_follows_the_processed_recognition_signal() {
+        let params = DspParams {
+            peak_limit_dbfs: -12.,
+            ..Default::default()
+        };
+        let mut meter = VoiceLevelMeter::new(params.clone(), 48000);
+        let mut live = crate::audio_dsp::StreamDsp::new(params, 48000);
+        let input: Vec<f32> = (0..4800).map(|i| (i as f32 * 0.09).sin() * 0.9).collect();
+        let samples = live.samples(Some(&input));
+        let expected = (samples.iter().map(|x| x * x).sum::<f32>() / samples.len() as f32).sqrt();
+        let (_, rms) = meter.levels(&input).unwrap();
+        assert!(rms > 0. && rms < 0.26);
+        assert_eq!(rms, expected);
+    }
+
     #[test]
     fn release_during_model_load_preserves_buffered_audio() {
         let (input, commands) = mpsc::channel();

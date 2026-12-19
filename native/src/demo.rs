@@ -1290,21 +1290,25 @@ fn activity(s: Studio, kind: Activity) -> View {
         )
 }
 
-const SCRIPT: [(&str, &str); 4] = [
+const SCRIPT: [(&str, &str, &str); 4] = [
     (
         "嗨，很高兴认识你，这是实时字幕的预览效果。",
+        "嗨，很高興認識你，這是即時字幕的預覽效果。",
         "Hi, nice to meet you — this is a preview of the live captions.",
     ),
     (
         "你可以在这里调整字体、颜色、位置和动画，所见即所得。",
+        "你可以在這裡調整字型、顏色、位置與動畫，所見即所得。",
         "You can adjust the font, color, position and animation here, and see the result instantly.",
     ),
     (
         "开启字幕翻译后，识别到的内容会实时翻译成你选择的语言。",
+        "開啟字幕翻譯後，辨識到的內容會即時翻譯成你選擇的語言。",
         "Once translation is turned on, recognized speech is translated into your chosen language in real time.",
     ),
     (
         "调整满意后，点击开始字幕就可以正式使用啦。",
+        "調整滿意後，點擊開始字幕就可以正式使用囉。",
         "Once you're happy with the look, just click Start Captions to begin using it.",
     ),
 ];
@@ -1329,10 +1333,18 @@ pub fn subtitle_sample(s: Studio) -> [Signal<String>; 2] {
     } else {
         1
     };
-    let spans = SCRIPT.map(|(zh, en)| {
-        let original = zh.chars().count() as u64 * 60;
+    let locale = s.prefs.with(|p| crate::i18n::resolve(&p.ui_locale));
+    let english = locale == crate::i18n::Locale::En;
+    let (original_ms, translation_ms) = if english { (26, 60) } else { (60, 26) };
+    let script = SCRIPT.map(|(zh, hant, en)| match locale {
+        crate::i18n::Locale::En => (en, zh),
+        crate::i18n::Locale::ZhHant => (hant, en),
+        crate::i18n::Locale::ZhHans => (zh, en),
+    });
+    let spans = script.map(|(first, second)| {
+        let original = first.chars().count() as u64 * original_ms;
         let translated = if style.translate {
-            en.chars().count() as u64 * 26 + 260
+            second.chars().count() as u64 * translation_ms + 260
         } else {
             0
         };
@@ -1342,7 +1354,7 @@ pub fn subtitle_sample(s: Studio) -> [Signal<String>; 2] {
     let update = move |elapsed: u64| {
         let mut ms = elapsed % cycle;
         let mut index = 0;
-        while index + 1 < SCRIPT.len() && ms >= spans[index] {
+        while index + 1 < script.len() && ms >= spans[index] {
             ms -= spans[index];
             index += 1
         }
@@ -1351,18 +1363,18 @@ pub fn subtitle_sample(s: Studio) -> [Signal<String>; 2] {
                 continue;
             }
             let part = |(zh, en): (&'static str, &'static str)| if i == 0 { zh } else { en };
-            let sentence = part(SCRIPT[index]);
+            let sentence = part(script[index]);
             let count = if i == 0 {
-                ms / 60
+                ms / original_ms
             } else {
-                ms.saturating_sub(260) / 26
+                ms.saturating_sub(260) / translation_ms
             };
             let current = sentence
                 .chars()
                 .take(count as usize + 1)
                 .collect::<String>();
             let partial = current != sentence;
-            let current = SCRIPT[index.saturating_sub(lines - 1)..index]
+            let current = script[index.saturating_sub(lines - 1)..index]
                 .iter()
                 .copied()
                 .map(part)
@@ -1397,7 +1409,7 @@ pub fn subtitle_sample(s: Studio) -> [Signal<String>; 2] {
         let tick = update.clone();
         tick(0);
         set_interval(
-            std::time::Duration::from_millis(if style.translate { 26 } else { 60 }),
+            std::time::Duration::from_millis(if style.translate { 26 } else { original_ms }),
             move || tick(start.elapsed().as_millis() as u64),
         );
     });
@@ -1631,7 +1643,10 @@ pub fn caption_motion(s: Studio, phrase: Signal<String>, v: View) -> View {
 }
 pub fn subtitles(s: Studio) -> View {
     use base64::{Engine, engine::general_purpose::STANDARD};
-    let monitor = desk::window_state()
+    // 隐藏预览固定逻辑屏幕，避免本机显示器比例改变同一基准图。
+    let monitor = (!s.preview)
+        .then(desk::window_state)
+        .flatten()
         .and_then(|w| w.display)
         .and_then(desk::display)
         .map(|monitor| monitor.bounds.size)
@@ -1668,7 +1683,17 @@ pub fn subtitles(s: Studio) -> View {
                     .flex_row()
                     .gap(px(6.))
                     .items_center()
-                    .child(view().w(px(6.)).h(px(6.)).rounded_full().bg(rgb(RED)))
+                    .child(
+                        view()
+                            .w(px(6.))
+                            .h(px(6.))
+                            .rounded_full()
+                            .bg(rgb(RED))
+                            .bind_opacity(
+                                &timeline(s, 2000., 0.)
+                                    .interpolate(&[0., 50., 100.], &[1., 0.5, 1.]),
+                            ),
+                    )
                     .child(line("字幕运行中", 11., 0xffffff)),
             )
         })
@@ -1749,12 +1774,11 @@ pub fn subtitles(s: Studio) -> View {
                 .items_center()
                 .justify_center()
                 .child(
-                    segments(
+                    fitted_segments(
                         &["快速预览", "真实预览"],
                         move || s.floating.get() as usize,
                         move |i| s.floating.set(i == 1),
-                    )
-                    .w(px(164.)),
+                    ),
                 )
                 .child(when(
                     move || s.live.text.with(|v| !v.is_empty()),

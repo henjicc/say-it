@@ -1856,8 +1856,11 @@ pub fn dialog(s: Studio) -> AnyElement {
                 return;
             }
             s.clear_modal_state();
-            let parent = page == Settings && tab == 2 && s.layout.get_untracked() != Layout::Pro;
-            s.modal.set(parent.then_some((Settings, 3)));
+            s.modal.set(match (page, tab) {
+                (Settings, 2) if s.layout.get_untracked() != Layout::Pro => Some((Settings, 3)),
+                crate::history::SETTINGS_DIALOG => Some((History, 0)),
+                _ => None,
+            });
         };
         let about = page == Settings && tab == 0;
         let guide = (page, tab) == (Assistant, 3);
@@ -1894,6 +1897,7 @@ pub fn dialog(s: Studio) -> AnyElement {
             (Settings, 1) => "环境状态",
             (Settings, 2) => "选择提示音",
             (Settings, 3) => "音频与提示音设置",
+            crate::history::SETTINGS_DIALOG => "历史设置",
             crate::settings_ext::UPDATE_DIALOG => "检查更新",
             crate::settings_ext::CONTENT_DIAG_DIALOG => "开启临时正文日志",
             crate::settings_ext::CLEAR_LOGS_DIALOG => "确认清空诊断日志",
@@ -2087,11 +2091,7 @@ pub fn dialog(s: Studio) -> AnyElement {
                                 .when(page == History, |v| {
                                     v.child(view().flex_1()).child(secondary(
                                         "历史设置",
-                                        move || {
-                                            if s.try_go(Settings) {
-                                                s.tab.set(0)
-                                            }
-                                        },
+                                        move || s.modal.set(Some(crate::history::SETTINGS_DIALOG)),
                                     ))
                                 })
                                 .when(!position && !remove_plugin && !reset_data_modal,|v|v.child(tool("关闭", CLOSE, close).w(px(26.)).h(px(26.)).element_ref(&close_button)
@@ -2122,6 +2122,8 @@ pub fn dialog(s: Studio) -> AnyElement {
                                         crate::cues::picker(s)
                                     } else if page == Settings && tab == 3 {
                                         crate::cues::sound(s, true)
+                                    } else if (page, tab) == crate::history::SETTINGS_DIALOG {
+                                        crate::history::settings(s, false)
                                     } else if update_modal {
                                         crate::settings_ext::update_dialog(s)
                                     } else if content_diag_modal {

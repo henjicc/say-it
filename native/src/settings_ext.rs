@@ -5,7 +5,6 @@
 
 use super::*;
 use nsh_core::file_dialog::{FileFilter, OpenDialog, SaveDialog};
-use nsh_core::platform::Lifecycle;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{
@@ -1786,7 +1785,12 @@ fn wire_to_release_info(w: &crate::engine::cloud::wire::WireAvailableUpdate) -> 
 }
 
 pub fn cancel_update_download(s: Studio) {
-    let slot = s.update_cancel.get();
+    cancel_download_in(&s.update_cancel.get());
+}
+
+pub(crate) fn cancel_download_in(
+    slot: &std::sync::Mutex<Option<std::sync::Arc<crate::cancellation::CancellationFlag>>>,
+) {
     if let Ok(mut guard) = slot.lock()
         && let Some(flag) = guard.take()
     {
@@ -3338,49 +3342,8 @@ fn level_bar_row(level: Signal<f32>, threshold: impl Fn() -> f32 + Copy + 'stati
     )
 }
 
-pub fn silence_section(s: Studio) -> View {
+pub fn silence_section(s: Studio, level: Signal<f32>) -> View {
     let t = theme();
-    let level = signal(0.0f32);
-
-    if !s.preview {
-        let active = computed(move || {
-            let enabled = s
-                .prefs
-                .with(|p| p.silence.dictation_enabled || p.silence.subtitle_enabled);
-            (enabled
-                && s.busy.get().is_none()
-                && s.page.get() == Page::Settings
-                && s.tab.get() == 1
-                && desk::window_state().is_some_and(|w| w.visible)
-                && lifecycle() != Lifecycle::Background)
-                .then(|| s.prefs.with(|p| (p.mic.clone(), p.dsp.clone())))
-        });
-        effect(move || {
-            level.set(0.0);
-            let Some((device, params)) = active.get() else {
-                return;
-            };
-            let Ok(mut rx) = s.input.get().meter(device, params) else {
-                return;
-            };
-            spawn(async move {
-                while rx.changed().await.is_ok() {
-                    match rx.borrow_and_update().clone() {
-                        Ok(v) => {
-                            if !level.try_set((v * 0.1).clamp(0.0, 1.0)) {
-                                break;
-                            }
-                        }
-                        Err(_) => {
-                            level.try_set(0.0);
-                            break;
-                        }
-                    }
-                }
-            });
-        });
-    }
-
     view()
         .child(
             group("静音断流")

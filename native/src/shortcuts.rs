@@ -363,6 +363,9 @@ fn caption_enabled(s: Studio, bound: &str, global: bool) -> bool {
 }
 
 pub fn bind(s: Studio, global: bool) {
+    if s.preview {
+        return;
+    }
     let keys = computed(move || s.prefs.with(|p| p.shortcuts.clone()));
     let assistants = computed(move || s.prefs.with(|p| p.assistant_keys.clone()));
     let caption = computed(move || s.prefs.with(|p| p.caption_key.clone()));
@@ -377,7 +380,7 @@ pub fn bind(s: Studio, global: bool) {
             s.message.set(e);
             return;
         }
-        if !s.preview && !subtitle.is_empty() && global == s.global_caption.get() {
+        if !subtitle.is_empty() && global == s.global_caption.get() {
             let bound = subtitle.clone();
             let press = move || {
                 if !caption_enabled(s, &bound, global) {
@@ -415,7 +418,7 @@ pub fn bind(s: Studio, global: bool) {
         for (i, key) in entries.iter().enumerate().filter(|(_, v)| !v.is_empty()) {
             #[cfg(windows)]
             if delivery::Origin::Assistant(i).enabled(s) {
-                if global && !s.preview {
+                if global {
                     let registered = desk::register_global_shortcut(key, move || {
                         delivery::trigger_assistant(s, i)
                     });
@@ -492,7 +495,7 @@ pub fn bind(s: Studio, global: bool) {
                     return;
                 }
                 #[cfg(windows)]
-                let target = if global && !s.preview {
+                let target = if global {
                     let target = delivery::Target::foreground();
                     if target.is_none()
                         && s.busy.get_untracked().is_none()
@@ -537,16 +540,14 @@ pub fn bind(s: Studio, global: bool) {
                 }
             };
             if global {
-                if !s.preview {
-                    let registered = desk::register_global_shortcut(&name, press);
-                    spawn(async move {
-                        if !registered.await {
-                            s.message.set(format!(
-                                "听写方案快捷键「{display_key}」不可用，可能已被其他程序占用"
-                            ));
-                        }
-                    });
-                }
+                let registered = desk::register_global_shortcut(&name, press);
+                spawn(async move {
+                    if !registered.await {
+                        s.message.set(format!(
+                            "听写方案快捷键「{display_key}」不可用，可能已被其他程序占用"
+                        ));
+                    }
+                });
             } else {
                 on_key_with(
                     &name,
@@ -577,7 +578,7 @@ pub fn bind(s: Studio, global: bool) {
                     return;
                 }
                 #[cfg(windows)]
-                let target = if global && !s.preview {
+                let target = if global {
                     let target = delivery::Target::foreground();
                     if target.is_none()
                         && s.busy.get_untracked().is_none()

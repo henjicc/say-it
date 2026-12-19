@@ -369,6 +369,11 @@ impl VoiceLevelMeter {
     }
 
     pub(crate) fn push(&mut self, samples: &[f32]) -> Option<f32> {
+        self.levels(samples).map(|(display, _)| display)
+    }
+
+    /// 同一帧的波形显示电平和断流判定使用的处理后 RMS。底噪抑制只作用于显示。
+    pub(crate) fn levels(&mut self, samples: &[f32]) -> Option<(f32, f32)> {
         if samples.is_empty() {
             return None;
         }
@@ -379,11 +384,13 @@ impl VoiceLevelMeter {
         if processed.is_empty() {
             return None;
         }
-        if self.noise_floor.elapsed_seconds() < PREVIEW_WARMUP_SECONDS {
-            return Some(0.0);
-        }
-        let display = self.noise_floor.display_gain(raw_rms);
-        Some(pcm16le_rms(&processed) * display)
+        let rms = pcm16le_rms(&processed);
+        let display = if self.noise_floor.elapsed_seconds() < PREVIEW_WARMUP_SECONDS {
+            0.0
+        } else {
+            rms * self.noise_floor.display_gain(raw_rms)
+        };
+        Some((display, rms))
     }
 }
 

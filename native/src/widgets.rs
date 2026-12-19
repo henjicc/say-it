@@ -604,6 +604,21 @@ pub fn switch(
 }
 
 // 选项保留在同一视图树里，切换面板不重建键盘焦点。
+// 紧凑分段按翻译后的按钮文字测量，避免中文等宽估算压住较长的英文标签。
+pub fn fitted_segments(
+    names: &[&str],
+    read: impl Fn() -> usize + 'static,
+    set: impl Fn(usize) + 'static,
+) -> View {
+    let font = format!("500 12.5px {FONT}");
+    let width = names
+        .iter()
+        .map(|label| measure_text(&font, &crate::i18n::t(label)).0.ceil() + 26.)
+        .sum::<f32>()
+        + 4.;
+    segments(names, read, set).w(px(width)).max_w(relative(1.))
+}
+
 pub fn segments(
     names: &[&str],
     read: impl Fn() -> usize + 'static,
@@ -720,6 +735,7 @@ pub fn segmented(
                         })
                         .child(
                             line(*name, if tabs { 12. } else { 12.5 }, t.fg)
+                                .flex_shrink(1.)
                                 .min_w(px(0.))
                                 .truncate()
                                 .font_weight(if tabs {
