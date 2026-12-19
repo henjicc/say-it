@@ -43,8 +43,8 @@ const MAX_BUNDLE_TOTAL_BYTES: usize = 32 * 1024 * 1024;
 
 /// 可随 `effective_data_dir()` 迁移且生效的条目白名单（绝不包含 `credentials/` 与 `data-root.json`）。
 const MIGRATABLE_FILES: &[&str] = &[
-    "mcp-config.json",
-    "persona-proposal.json",
+    crate::mcp::MCP_CONFIG_FILE,
+    crate::mcp::PROPOSAL_FILE,
     "subtitle-filter.json",
 ];
 const MIGRATABLE_DIRS: &[&str] = &["model-packs", "cues", "logs", "meetings", "dev-traces", "ime"];
@@ -825,8 +825,10 @@ impl MigrationTxn {
     }
 
     fn backup_existing_if_needed(&mut self, dst: &Path, rel: &Path) -> Result<(), String> {
-        let Ok(meta) = std::fs::symlink_metadata(dst) else {
-            return Ok(());
+        let meta = match std::fs::symlink_metadata(dst) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(format!("检查目标文件失败：{e}")),
         };
         if meta.file_type().is_symlink() || !meta.is_file() {
             return Err(format!(
@@ -883,7 +885,8 @@ impl MigrationTxn {
             let _ = std::fs::remove_dir(dir);
         }
         if !self.target_existed && all_restored {
-            let _ = std::fs::remove_dir_all(&self.target_dir);
+            // 目录可能已被外部程序写入，只允许删除空目录。
+            let _ = std::fs::remove_dir(&self.target_dir);
         }
     }
 }
@@ -1094,27 +1097,14 @@ fn migrate_test_data_root_impl(
     let mut copied = 0usize;
     on_progress(0, total_files);
 
+    let mut suspended = None;
     let copy_and_commit: Result<(), String> = (|| {
-        for name in MIGRATABLE_FILES {
-            if cancel.load(Ordering::Acquire) {
-                return Err("已取消数据目录迁移".into());
-            }
-            let from = canon_active.join(name);
-            if let Ok(meta) = std::fs::symlink_metadata(&from)
-                && !meta.file_type().is_symlink()
-                && meta.is_file()
-            {
-                #[cfg(test)]
-                if faults.fail_after_files.is_some_and(|limit| copied >= limit) {
-                    return Err("注入目标磁盘写入失败".into());
-                }
-                let dst = canon_target.join(name);
-                txn.backup_existing_if_needed(&dst, Path::new(name))?;
-                copy_file_cancellable(&from, &dst, cancel)?;
-                txn.created_files.push(dst);
-                copied += 1;
-                on_progress(copied, total_files);
-            }
+        // 恢复默认位置时，旧授权、提案与过滤规则不得覆盖当前目录中的关闭或删除状态。
+        for name in MIGRATABLE_FILES.iter().copied().chain([
+            crate::mcp::NSH_MCP_HISTORY_FILE,
+            crate::mcp::NSH_MCP_PERSONA_FILE,
+        ]) {
+            txn.backup_existing_if_needed(&canon_target.join(name), Path::new(name))?;
         }
         for name in MIGRATABLE_DIRS {
             if cancel.load(Ordering::Acquire) {
@@ -1150,6 +1140,69 @@ fn migrate_test_data_root_impl(
         if !marker_existed {
             txn.created_files.push(marker_path);
         }
+        // 在发布目标授权前原子移走源授权；若切换指针失败，先撤掉目标授权再还原源文件。
+        let enabled = crate::mcp::read_enabled(&canon_active);
+        let cfg = canon_active.join(crate::mcp::MCP_CONFIG_FILE);
+        match std::fs::symlink_metadata(&cfg) {
+            Ok(meta) if meta.is_file() && !crate::mcp::is_link_or_junction(&meta) => {
+                let tmp = canon_active.join(format!(".mcp-{}.tmp", uuid::Uuid::new_v4()));
+                std::fs::rename(&cfg, &tmp).map_err(|e| format!("撤销原目录 MCP 授权失败：{e}"))?;
+                suspended = Some((cfg, tmp));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            _ => return Err("无法安全迁移 MCP 授权文件".into()),
+        }
+        for &name in MIGRATABLE_FILES {
+            if cancel.load(Ordering::Acquire) {
+                return Err("已取消数据目录迁移".into());
+            }
+            if name == crate::mcp::MCP_CONFIG_FILE {
+                continue;
+            }
+            let from = canon_active.join(name);
+            match std::fs::symlink_metadata(&from) {
+                Ok(meta) if meta.is_file() && !crate::mcp::is_link_or_junction(&meta) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                _ => return Err(format!("无法安全迁移 {name}")),
+            }
+            #[cfg(test)]
+            if faults.fail_after_files.is_some_and(|limit| copied >= limit) {
+                return Err("注入目标磁盘写入失败".into());
+            }
+            let dst = canon_target.join(name);
+            copy_file_cancellable(&from, &dst, cancel)?;
+            txn.created_files.push(dst);
+            copied += 1;
+            on_progress(copied, total_files);
+        }
+        if enabled {
+            for name in [
+                crate::mcp::NSH_MCP_HISTORY_FILE,
+                crate::mcp::NSH_MCP_PERSONA_FILE,
+            ] {
+                let from = canon_active.join(name);
+                if !std::fs::symlink_metadata(&from)
+                    .is_ok_and(|m| m.is_file() && !crate::mcp::is_link_or_junction(&m))
+                {
+                    return Err(format!(
+                        "MCP 快照 {name} 不可用，请重新开启 MCP 或先关闭再迁移"
+                    ));
+                }
+                let dst = canon_target.join(name);
+                copy_file_cancellable(&from, &dst, cancel)?;
+                txn.created_files.push(dst);
+            }
+        }
+        if let Some((_, tmp)) = &suspended {
+            let dst = canon_target.join(crate::mcp::MCP_CONFIG_FILE);
+            copy_file_cancellable(tmp, &dst, cancel)?;
+            txn.created_files.push(dst);
+            copied += 1;
+            on_progress(copied, total_files);
+        }
+        if cancel.load(Ordering::Acquire) {
+            return Err("已取消数据目录迁移".into());
+        }
         let pointer = canon_default.join(POINTER_FILE);
         let is_custom = !path_eq(&canon_target, &canon_default);
         if is_custom {
@@ -1169,11 +1222,21 @@ fn migrate_test_data_root_impl(
 
     if let Err(err) = copy_and_commit {
         txn.rollback();
+        if let Some((cfg, tmp)) = suspended {
+            std::fs::rename(tmp, cfg)
+                .map_err(|e| format!("{err}；恢复原目录 MCP 授权失败：{e}"))?;
+        }
         return Err(err);
     }
 
-    // 切换目录后立即撤回旧目录 MCP 授权并清理快照，避免旧客户端配置继续访问旧目录。
-    crate::mcp::revoke_dir(&canon_active);
+    if let Some((_, tmp)) = suspended {
+        if let Err(err) = std::fs::remove_file(tmp) {
+            crate::dlog!("[data-root] 清理已失效的 MCP 临时配置失败：{err}");
+        }
+    }
+    if let Err(err) = crate::mcp::revoke_dir(&canon_active) {
+        crate::dlog!("[data-root] 原目录已撤权，清理 MCP 快照失败：{err}");
+    }
     let is_custom = !path_eq(&canon_target, &canon_default);
     commit_active_root(canon_target.clone());
 
@@ -1260,9 +1323,9 @@ pub(crate) fn reset_isolated_test_data(
     };
     // 在清理任何磁盘数据前先探测默认目录及 storage.json 的真实可写性，避免“磁盘已删但偏好写回失败”的撕裂状态。
     probe_dir_writable(&canon_default)?;
-    crate::mcp::revoke_dir(&canon_active);
-    crate::mcp::revoke_dir(&canon_default);
+    crate::mcp::revoke_dir(&canon_default)?;
     if !path_eq(&canon_active, &canon_default) {
+        crate::mcp::revoke_dir(&canon_active)?;
         clean_whitelisted_entries(&canon_active, false)?;
     }
     clean_whitelisted_entries(&canon_default, true)?;
@@ -2745,19 +2808,11 @@ pub fn mcp_section(s: Studio) -> View {
                                 let _write_guard = try_enter_data_write()?;
                                 let dir = cached_effective_data_dir()
                                     .ok_or_else(|| "无法定位测试版数据目录".to_owned())?;
-                                let updated = crate::mcp::set_enabled(&dir, next)?;
-                                if let Some((records, history_enabled, save_history, persona)) =
-                                    snapshot_args
-                                {
-                                    crate::mcp::sync_history_snapshot(
-                                        &dir,
-                                        &records,
-                                        history_enabled,
-                                        save_history,
-                                    )?;
-                                    crate::mcp::sync_persona_snapshot(&dir, &persona)?;
+                                if let Some((records, history_enabled, save_history, persona)) = snapshot_args {
+                                    crate::mcp::enable_with_snapshots(&dir, &records, history_enabled, save_history, &persona)
+                                } else {
+                                    crate::mcp::disable(&dir)
                                 }
-                                Ok::<_, String>(updated)
                             })
                             .await
                             .map_err(|e| e.to_string())
@@ -2776,6 +2831,9 @@ pub fn mcp_section(s: Studio) -> View {
                                     );
                                 }
                                 Err(err) => {
+                                    if let Some(dir) = cached_effective_data_dir() {
+                                        status.try_set(crate::mcp::build_status(&dir));
+                                    }
                                     s.message.try_set(err);
                                 }
                             }
@@ -4011,6 +4069,12 @@ mod tests {
         std::fs::create_dir_all(default_root.join("connectors")).unwrap();
         std::fs::write(default_root.join("credentials/vault.enc"), b"keep-me").unwrap();
         std::fs::write(default_root.join("mcp-config.json"), b"{\"enabled\":true}").unwrap();
+        for name in [
+            crate::mcp::NSH_MCP_HISTORY_FILE,
+            crate::mcp::NSH_MCP_PERSONA_FILE,
+        ] {
+            std::fs::write(default_root.join(name), b"{}").unwrap();
+        }
         std::fs::write(default_root.join("logs/app.log"), b"hello").unwrap();
         std::fs::write(default_root.join("model-packs/m.bin"), b"weights").unwrap();
         std::fs::write(default_root.join("connectors/p.json"), b"{}").unwrap();
@@ -4027,6 +4091,28 @@ mod tests {
         std::fs::create_dir_all(&nonempty_sub).unwrap();
         std::fs::write(nonempty_sub.join("other.txt"), b"existing").unwrap();
         assert!(resolve_target_root(&nonempty_parent, &default_root, &default_root).is_err());
+
+        let stop = crate::cancellation::CancellationFlag::new(false);
+        let external = target_parent.join(CUSTOM_ROOT_SUBDIR).join("external.txt");
+        assert!(
+            migrate_test_data_root(
+                &default_root,
+                &default_root,
+                &target_parent,
+                &stop,
+                |c, t| {
+                    if c == t {
+                        std::fs::write(&external, b"external").unwrap();
+                        stop.store(true, Ordering::Release);
+                    }
+                }
+            )
+            .is_err()
+        );
+        assert_eq!(std::fs::read(&external).unwrap(), b"external");
+        assert!(crate::mcp::read_enabled(&default_root));
+        assert!(!crate::mcp::read_enabled(external.parent().unwrap()));
+        std::fs::remove_file(external).unwrap();
 
         // 正常迁移创建独立的 SayItBetaData 子目录，写入归属标记，且实时切换无须重启；credentials 留在默认私有目录。
         let cancel = crate::cancellation::CancellationFlag::new(false);
@@ -4047,7 +4133,17 @@ mod tests {
         assert!(outcome.backup_dir.is_none());
         assert_eq!(last_progress, (3, 3));
         let expected_dst = canonical_or_lexical(&target_parent).join(CUSTOM_ROOT_SUBDIR);
-        assert!(expected_dst.join("mcp-config.json").is_file());
+        assert!(crate::mcp::read_enabled(&expected_dst));
+        assert!(
+            expected_dst
+                .join(crate::mcp::NSH_MCP_HISTORY_FILE)
+                .is_file()
+        );
+        assert!(
+            expected_dst
+                .join(crate::mcp::NSH_MCP_PERSONA_FILE)
+                .is_file()
+        );
         assert!(expected_dst.join("logs/app.log").is_file());
         assert!(expected_dst.join("model-packs/m.bin").is_file());
         assert!(crate::mcp::verify_beta_root_marker(&expected_dst).is_ok());

@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
-const MCP_CONFIG_FILE: &str = "mcp-config.json";
+pub const MCP_CONFIG_FILE: &str = "mcp-config.json";
 pub const PROPOSAL_FILE: &str = "persona-proposal.json";
 pub const BETA_ROOT_MARKER_FILE: &str = ".sayit-nsh-beta-root.json";
 pub const BETA_PRODUCT_ID: &str = crate::ID;
@@ -358,17 +358,56 @@ pub fn read_enabled(dir: &Path) -> bool {
         .is_some_and(|cfg| cfg.enabled)
 }
 
-fn remove_file_if_regular(path: &Path) {
-    if let Ok(meta) = std::fs::symlink_metadata(path)
-        && !is_link_or_junction(&meta)
-        && meta.is_file()
-    {
-        let _ = std::fs::remove_file(path);
+// 写快照和切换授权必须串行，避免关闭后仍有在途写入重新生成私人数据。
+static SNAPSHOT_LOCK: Mutex<()> = Mutex::new(());
+
+fn remove_file_if_regular(path: &Path) -> Result<(), String> {
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Ok(meta) if !is_link_or_junction(&meta) && meta.is_file() => {
+            std::fs::remove_file(path).map_err(|e| format!("清理 MCP 文件失败：{e}"))
+        }
+        Ok(_) => Err("MCP 文件不是普通文件，已拒绝清理".into()),
+        Err(e) => Err(format!("检查 MCP 文件失败：{e}")),
     }
 }
 
-pub fn set_enabled(dir: &Path, enabled: bool) -> Result<McpStatus, String> {
+fn clear_snapshots(dir: &Path) -> Result<(), String> {
+    clear_files(dir, &[NSH_MCP_HISTORY_FILE, NSH_MCP_PERSONA_FILE])
+}
+
+fn clear_files(dir: &Path, names: &[&str]) -> Result<(), String> {
+    let errors: Vec<_> = names
+        .iter()
+        .filter_map(|name| {
+            remove_file_if_regular(&dir.join(name))
+                .err()
+                .map(|e| format!("{name}：{e}"))
+        })
+        .collect();
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("；"))
+    }
+}
+
+#[cfg(test)]
+fn set_enabled(dir: &Path, enabled: bool) -> Result<McpStatus, String> {
+    configure(dir, enabled, |_| Ok(()))
+}
+
+pub fn disable(dir: &Path) -> Result<McpStatus, String> {
+    configure(dir, false, |_| Ok(()))
+}
+
+fn configure(
+    dir: &Path,
+    enabled: bool,
+    prepare: impl FnOnce(&Path) -> Result<(), String>,
+) -> Result<McpStatus, String> {
     let _write_guard = crate::settings_ext::try_enter_data_write()?;
+    let _serial = SNAPSHOT_LOCK.lock().map_err(|_| "MCP 同步异常")?;
     let canon = if enabled {
         ensure_beta_root_marker(dir)?;
         validate_existing_beta_dir(dir)?
@@ -385,32 +424,39 @@ pub fn set_enabled(dir: &Path, enabled: bool) -> Result<McpStatus, String> {
         return Err("MCP 配置文件是符号链接或非普通文件，已拒绝写入".into());
     }
     let payload = serde_json::to_vec_pretty(&McpConfig { enabled }).map_err(|e| e.to_string())?;
-    crate::services::write_private_file_atomically(&cfg_path, &payload)
-        .map_err(|e| format!("保存 MCP 配置失败：{e}"))?;
+    // 快照准备失败时不发布授权，且清除本次写入的部分数据。
+    let publish = || {
+        crate::services::write_private_file_atomically(&cfg_path, &payload)
+            .map_err(|e| format!("保存 MCP 配置失败：{e}"))
+    };
+    if enabled {
+        if !read_enabled(&canon) {
+            clear_snapshots(&canon)?;
+            if let Err(error) = prepare(&canon).and_then(|_| publish()) {
+                clear_snapshots(&canon).map_err(|e| format!("{error}；{e}"))?;
+                return Err(error);
+            }
+        }
+    } else {
+        publish()?;
+    }
     if !enabled {
-        // 关闭 MCP 后移除只读快照，避免历史听写与个性词库继续留在磁盘投影中。
-        remove_file_if_regular(&canon.join(NSH_MCP_HISTORY_FILE));
-        remove_file_if_regular(&canon.join(NSH_MCP_PERSONA_FILE));
+        clear_snapshots(&canon)?;
     }
     Ok(build_status(&canon))
 }
 
-/// 切换数据目录或重置数据时立即撤回旧目录的 MCP 授权并清理快照/提案，防止旧客户端配置继续访问旧目录。
-pub fn revoke_dir(dir: &Path) {
-    let Ok(canon) = validate_existing_beta_dir(dir) else {
-        return;
-    };
-    let cfg_path = canon.join(MCP_CONFIG_FILE);
-    if let Ok(meta) = std::fs::symlink_metadata(&cfg_path)
-        && !is_link_or_junction(&meta)
-        && meta.is_file()
-        && let Ok(payload) = serde_json::to_vec_pretty(&McpConfig { enabled: false })
-    {
-        let _ = crate::services::write_private_file_atomically(&cfg_path, &payload);
-    }
-    remove_file_if_regular(&canon.join(NSH_MCP_HISTORY_FILE));
-    remove_file_if_regular(&canon.join(NSH_MCP_PERSONA_FILE));
-    remove_file_if_regular(&canon.join(PROPOSAL_FILE));
+pub fn revoke_dir(dir: &Path) -> Result<(), String> {
+    let canon = validate_existing_beta_dir(dir)?;
+    clear_files(
+        &canon,
+        &[
+            MCP_CONFIG_FILE,
+            NSH_MCP_HISTORY_FILE,
+            NSH_MCP_PERSONA_FILE,
+            PROPOSAL_FILE,
+        ],
+    )
 }
 
 pub fn build_status(dir: &Path) -> McpStatus {
@@ -469,12 +515,20 @@ pub fn sync_history_snapshot(
     save_history: bool,
 ) -> Result<(), String> {
     let _write_guard = crate::settings_ext::try_enter_data_write()?;
+    let _serial = SNAPSHOT_LOCK.lock().map_err(|_| "MCP 同步异常")?;
     let canon = validate_existing_beta_dir(dir)?;
     if !read_enabled(&canon) {
-        remove_file_if_regular(&canon.join(NSH_MCP_HISTORY_FILE));
-        return Ok(());
+        return remove_file_if_regular(&canon.join(NSH_MCP_HISTORY_FILE));
     }
-    ensure_beta_root_marker(&canon)?;
+    write_history(&canon, records, history_enabled, save_history)
+}
+
+fn write_history(
+    canon: &Path,
+    records: &[crate::history::Record],
+    history_enabled: bool,
+    save_history: bool,
+) -> Result<(), String> {
     let entries = if history_enabled {
         records
             .iter()
@@ -518,12 +572,28 @@ pub fn sync_history_snapshot(
 
 pub fn sync_persona_snapshot(dir: &Path, data: &PersonaSnapshotData) -> Result<(), String> {
     let _write_guard = crate::settings_ext::try_enter_data_write()?;
+    let _serial = SNAPSHOT_LOCK.lock().map_err(|_| "MCP 同步异常")?;
     let canon = validate_existing_beta_dir(dir)?;
     if !read_enabled(&canon) {
-        remove_file_if_regular(&canon.join(NSH_MCP_PERSONA_FILE));
-        return Ok(());
+        return remove_file_if_regular(&canon.join(NSH_MCP_PERSONA_FILE));
     }
-    ensure_beta_root_marker(&canon)?;
+    write_persona(&canon, data)
+}
+
+pub fn enable_with_snapshots(
+    dir: &Path,
+    records: &[crate::history::Record],
+    history_enabled: bool,
+    save_history: bool,
+    data: &PersonaSnapshotData,
+) -> Result<McpStatus, String> {
+    configure(dir, true, |canon| {
+        write_history(canon, records, history_enabled, save_history)?;
+        write_persona(canon, data)
+    })
+}
+
+fn write_persona(canon: &Path, data: &PersonaSnapshotData) -> Result<(), String> {
     let snapshot = NshPersonaSnapshot {
         schema_version: 1,
         product_id: BETA_PRODUCT_ID.to_owned(),
@@ -822,6 +892,13 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("sayit-nsh-mcpcfg-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         assert!(!read_enabled(&dir));
+        let failed = configure(&dir, true, |d| {
+            write_history(d, &[], true, true)?;
+            Err("模拟个性设定写入失败".into())
+        });
+        assert!(failed.is_err());
+        assert!(!read_enabled(&dir));
+        assert!(!dir.join(NSH_MCP_HISTORY_FILE).exists());
         let st = set_enabled(&dir, true).unwrap();
         assert!(st.enabled);
         assert!(read_enabled(&dir));
@@ -842,6 +919,12 @@ mod tests {
         let st_off = set_enabled(&dir, false).unwrap();
         assert!(!st_off.enabled);
         assert!(!dir.join(NSH_MCP_HISTORY_FILE).exists());
+        assert!(!dir.join(NSH_MCP_PERSONA_FILE).exists());
+        set_enabled(&dir, true).unwrap();
+        std::fs::create_dir(dir.join(NSH_MCP_HISTORY_FILE)).unwrap();
+        std::fs::write(dir.join(NSH_MCP_PERSONA_FILE), b"{}").unwrap();
+        assert!(disable(&dir).is_err());
+        assert!(!read_enabled(&dir));
         assert!(!dir.join(NSH_MCP_PERSONA_FILE).exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1075,7 +1158,7 @@ mod tests {
 
         // 重新开启后模拟目录切换撤权（revoke_dir），同一连接同样立即失效
         set_enabled(&dir, true).unwrap();
-        revoke_dir(&dir);
+        revoke_dir(&dir).unwrap();
         let blocked_after_revoke = call(json!({
             "jsonrpc":"2.0","id":8,"method":"tools/call",
             "params":{"name":"get_persona_settings","arguments":{}}
