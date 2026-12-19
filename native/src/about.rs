@@ -4,11 +4,13 @@ use std::time::{Duration, Instant};
 
 const PROJECT: &str = "https://github.com/henjicc/say-it";
 
-pub fn about(s: Studio) -> View {
+fn about_info_rows(
+    s: Studio,
+    info: Signal<String>,
+    icon: ElementRef,
+    include_update_row: bool,
+) -> View {
     let t = theme();
-    let info = signal(String::new());
-    let last = stored(None::<(Instant, u8)>);
-    let icon = element_ref();
     let open = move |url: &'static str| {
         spawn(async move {
             if !nsh_core::element::open_url(url).await {
@@ -26,6 +28,103 @@ pub fn about(s: Studio) -> View {
         )
     };
     view()
+        .w_full()
+        .child(link(
+            "作者",
+            "痕继痕迹",
+            "https://space.bilibili.com/39337803",
+        ))
+        .child(link("GitHub", "henjicc/say-it", PROJECT))
+        .child(link(
+            "开源协议",
+            "GPL-3.0",
+            "https://github.com/henjicc/say-it/blob/main/LICENSE",
+        ))
+        .when(include_update_row, |v| {
+            v.child(row(
+                "软件更新",
+                secondary("查看发布页", move || {
+                    open("https://github.com/henjicc/say-it/releases")
+                }),
+            ))
+        })
+        .child(
+            row(
+                "诊断信息",
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(
+                        action("复制摘要", move || {
+                            crate::settings_ext::copy_diagnostic_summary(s, Some(info));
+                        })
+                        .px(px(8.))
+                        .h(px(28.))
+                        .child(line("复制摘要", 12.5, t.muted)),
+                    )
+                    .child(secondary("导出诊断包", move || {
+                        crate::settings_ext::export_diagnostic_bundle_dialog(s, false, Some(info));
+                    })),
+            )
+            .tooltip(line(
+                "仅包含软硬件配置与性能耗时，不含输入内容、热词或密钥，适合附在 Issue 或邮件中反馈问题。",
+                12.,
+                t.fg,
+            )),
+        )
+        .child(when(
+            move || s.developer.get(),
+            move || {
+                toggle(
+                    "开发者模式",
+                    || true,
+                    move || {
+                        s.developer.set(false);
+                        if s.busy
+                            .get_untracked()
+                            .is_some_and(|v| v.0 == Page::Developer)
+                        {
+                            s.stop();
+                        }
+                        s.tools.clear();
+                        if s.page.get_untracked() == Page::Developer {
+                            s.go(Page::Dictation);
+                        }
+                        info.set("已关闭开发者模式".into());
+                        icon.focus();
+                    },
+                )
+            },
+        ))
+}
+
+fn tap_developer_icon(s: Studio, last: Stored<Option<(Instant, u8)>>, info: Signal<String>) {
+    if s.developer.get_untracked() {
+        return;
+    }
+    let n = last
+        .get()
+        .filter(|(at, _)| at.elapsed() <= Duration::from_millis(1500))
+        .map_or(1, |(_, n)| n + 1);
+    last.replace(Some((Instant::now(), n)));
+    match n {
+        1..=2 => info.set(String::new()),
+        3..=6 => info.set(format!("再点 {} 次开启开发者模式", 7 - n)),
+        _ => {
+            last.replace(None);
+            s.developer.set(true);
+            info.set("已开启开发者模式，可在专业模式中查看运行记录".into())
+        }
+    }
+}
+
+pub fn about(s: Studio) -> View {
+    let t = theme();
+    let info = signal(String::new());
+    let last = stored(None::<(Instant, u8)>);
+    let icon = element_ref();
+    view()
         .relative()
         .px(px(24.))
         .pt(px(28.))
@@ -38,97 +137,112 @@ pub fn about(s: Studio) -> View {
                 .right(px(12.)),
         )
         .child(
-            action("说吧! 图标", move || {
-                if s.developer.get_untracked() {
-                    return;
-                }
-                let n = last
-                    .get()
-                    .filter(|(at, _)| at.elapsed() <= Duration::from_millis(1500))
-                    .map_or(1, |(_, n)| n + 1);
-                last.replace(Some((Instant::now(), n)));
-                match n {
-                    1..=2 => info.set(String::new()),
-                    3..=6 => info.set(format!("再点 {} 次开启开发者模式", 7 - n)),
-                    _ => {
-                        last.replace(None);
-                        s.developer.set(true);
-                        info.set("已开启开发者模式，可在专业模式中查看运行记录".into())
-                    }
-                }
-            })
-            .element_ref(&icon)
-            .w(px(80.))
-            .h(px(80.))
-            .px(px(0.))
-            .rounded(px(18.))
-            .child(
-                svg(nsh_core::element::ImageSrc::svg_markup(include_str!(
-                    "../../src-tauri/icons/source/icon.svg"
-                )))
-                .flex_none()
-                .w(px(99.4))
-                .h(px(99.4)),
-            ),
+            action("说吧! 图标", move || tap_developer_icon(s, last, info))
+                .element_ref(&icon)
+                .w(px(80.))
+                .h(px(80.))
+                .px(px(0.))
+                .rounded(px(18.))
+                .child(
+                    svg(nsh_core::element::ImageSrc::svg_markup(include_str!(
+                        "../../src-tauri/icons/source/icon.svg"
+                    )))
+                    .flex_none()
+                    .w(px(99.4))
+                    .h(px(99.4)),
+                ),
         )
         .child(
             line("说吧!", 20., t.fg)
                 .font_weight(FontWeight::SEMIBOLD)
                 .mt(px(16.)),
         )
-        .child(line(format!("版本 {} · 测试版", crate::settings_ext::app_version()), 13., t.muted).mt(px(4.)))
+        .child(
+            line(
+                format!("版本 {} · 测试版", crate::settings_ext::app_version()),
+                13.,
+                t.muted,
+            )
+            .mt(px(4.)),
+        )
         .child(
             view()
                 .mt(px(8.))
                 .min_h(px(18.))
                 .child(dynamic(move || line(info.get(), 12., t.subtle))),
         )
+        .child(about_info_rows(s, info, icon, true).mt(px(12.)))
+}
+
+/// 平铺嵌入简易模式设置页「关于与引导」的软件信息区块，对齐正式版 v2.2.8+ 内联布局。
+pub fn about_info_section(s: Studio) -> View {
+    let t = theme();
+    let info = signal(String::new());
+    let last = stored(None::<(Instant, u8)>);
+    let icon = element_ref();
+    view()
+        .child(group("软件信息").pt(px(22.)).pb(px(6.)))
         .child(
             view()
-                .w_full()
-                .mt(px(12.))
-                .child(link(
-                    "作者",
-                    "痕继痕迹",
-                    "https://space.bilibili.com/39337803",
-                ))
-                .child(link("GitHub", "henjicc/say-it", PROJECT))
-                .child(link(
-                    "开源协议",
-                    "GPL-3.0",
-                    "https://github.com/henjicc/say-it/blob/main/LICENSE",
-                ))
-                .child(row(
-                    "软件更新",
-                    secondary("查看发布页", move || {
-                        open("https://github.com/henjicc/say-it/releases")
-                    }),
-                ))
-                .child(when(
-                    move || s.developer.get(),
-                    move || {
-                        toggle(
-                            "开发者模式",
-                            || true,
-                            move || {
-                                s.developer.set(false);
-                                if s.busy
-                                    .get_untracked()
-                                    .is_some_and(|v| v.0 == Page::Developer)
-                                {
-                                    s.stop();
-                                }
-                                s.tools.clear();
-                                if s.page.get_untracked() == Page::Developer {
-                                    s.go(Page::Dictation);
-                                }
-                                info.set("已关闭开发者模式".into());
-                                icon.focus();
-                            },
+                .flex_row()
+                .items_center()
+                .gap(px(14.))
+                .py(px(10.))
+                .child(
+                    action("说吧! 图标", move || tap_developer_icon(s, last, info))
+                        .element_ref(&icon)
+                        .w(px(44.))
+                        .h(px(44.))
+                        .px(px(0.))
+                        .rounded(px(10.))
+                        .child(
+                            svg(nsh_core::element::ImageSrc::svg_markup(include_str!(
+                                "../../src-tauri/icons/source/icon.svg"
+                            )))
+                            .flex_none()
+                            .w(px(54.7))
+                            .h(px(54.7)),
+                        ),
+                )
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .child(
+                            view()
+                                .flex_row()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(
+                                    line("说吧!", 15., t.fg)
+                                        .font_weight(FontWeight::SEMIBOLD),
+                                )
+                                .child(line(
+                                    format!("版本 {}", crate::settings_ext::app_version()),
+                                    12.,
+                                    t.muted,
+                                ))
+                                .child(
+                                    view()
+                                        .rounded(px(999.))
+                                        .bg(rgb(t.hover))
+                                        .px(px(6.))
+                                        .py(px(1.))
+                                        .child(line("测试版", 11., t.muted)),
+                                ),
                         )
-                    },
-                )),
+                        .child(dynamic(move || {
+                            let msg = info.get();
+                            if msg.is_empty() {
+                                view().into_element()
+                            } else {
+                                line(msg, 12., t.subtle).mt(px(4.)).into_element()
+                            }
+                        })),
+                ),
         )
+        .child(about_info_rows(s, info, icon, false))
 }
 
 #[derive(Clone, PartialEq)]
@@ -496,11 +610,4 @@ pub fn guide(s: Studio, pro: bool) -> View {
                 .child(line(summary(&list), 12., t.muted))
         }))
         .child(guide())
-        .child(group("软件信息"))
-        .child(row(
-            &format!("说吧! v{}", crate::settings_ext::app_version()),
-            secondary("关于说吧!", move || {
-                s.modal.set(Some((Page::Settings, 0)))
-            }),
-        ))
 }

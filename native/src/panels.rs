@@ -946,12 +946,16 @@ fn orb_options(s: Studio, pro: bool) -> View {
             view()
                 .child(slider(
                     "大小",
-                    (25, 80, 1),
+                    (
+                        crate::application::ORB_SIZE_PERCENT_MIN,
+                        crate::application::ORB_SIZE_PERCENT_MAX,
+                        1,
+                    ),
                     defaults.size,
                     move || s.prefs.with(|p| p.orb.size),
                     move |n| s.prefs.update(|p| p.orb.size = n),
-                    10,
-                    |n| format!("{:.1}%", n as f32 / 10.),
+                    1,
+                    |n| format!("{n}%"),
                 ))
                 .child(slider(
                     "不透明度",
@@ -1772,7 +1776,9 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
             value("查看", NEXT, move || s.go(Page::History)),
         )),
         (Page::Settings, _) if pro => crate::settings_ext::diagnostics_panel(s),
-        (Page::Settings, _) => crate::about::guide(s, false).child(crate::settings_ext::update_section(s)),
+        (Page::Settings, _) => crate::about::guide(s, false)
+            .child(crate::settings_ext::update_section(s))
+            .child(crate::about::about_info_section(s)),
     }
 }
 

@@ -10,6 +10,11 @@ fn decode(value: &str) -> serde_json::Result<Preferences> {
     let raw: serde_json::Value = serde_json::from_str(value)?;
     let has_subtitle_filter = raw.get("subtitle_filter").is_some();
     let has_hotwords = raw.get("hotwords").is_some();
+    let has_orb_size = raw.pointer("/orb/size").is_some();
+    let has_orb_size_v2 = raw
+        .pointer("/orb/size_v2")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     #[cfg(any(windows, target_os = "macos"))]
     {
         let legacy = raw
@@ -34,6 +39,14 @@ fn decode(value: &str) -> serde_json::Result<Preferences> {
             prefs.style.translation_only = layout == 2;
             prefs.style.source_first = layout == 1;
         }
+        if !has_orb_size_v2 {
+            prefs.orb.size = if has_orb_size {
+                crate::application::migrate_legacy_orb_size_percent(prefs.orb.size)
+            } else {
+                crate::application::DEFAULT_ORB_SIZE_PERCENT
+            };
+            prefs.orb.size_v2 = true;
+        }
         prefs.caption_languages.normalize();
         prefs.upgrade_subtitle_filter(has_subtitle_filter);
         prefs.upgrade_hotwords(has_hotwords);
@@ -49,6 +62,14 @@ fn decode(value: &str) -> serde_json::Result<Preferences> {
     #[cfg(not(any(windows, target_os = "macos")))]
     {
         let mut prefs: Preferences = serde_json::from_value(raw)?;
+        if !has_orb_size_v2 {
+            prefs.orb.size = if has_orb_size {
+                crate::application::migrate_legacy_orb_size_percent(prefs.orb.size)
+            } else {
+                crate::application::DEFAULT_ORB_SIZE_PERCENT
+            };
+            prefs.orb.size_v2 = true;
+        }
         prefs.upgrade_subtitle_filter(has_subtitle_filter);
         prefs.upgrade_hotwords(has_hotwords);
         prefs.normalize_transcription();
@@ -133,6 +154,34 @@ fn subtitle_filter_migrates_legacy_words_and_sanitizes_config() {
     assert_eq!(custom.subtitle_filter.mask_mode, "custom");
     assert_eq!(custom.subtitle_filter.custom_mask, "[已屏蔽]");
     assert!(custom.subtitle_filter.rules.is_empty());
+}
+
+#[cfg(all(test, any(windows, target_os = "macos")))]
+#[test]
+fn orb_size_migrates_legacy_tenths_once_and_removes_72px_cap() {
+    use crate::application::{DEFAULT_ORB_SIZE_PERCENT, orb_extent_dip};
+
+    // 缺失 orb 字段时直接使用新版默认 25%，绝不误迁为 15%。
+    let fresh = decode("{}").unwrap();
+    assert_eq!(fresh.orb.size, DEFAULT_ORB_SIZE_PERCENT);
+    assert!(fresh.orb.size_v2);
+
+    // 显式旧值 25（2.5%）迁移为 15%，旧值 45（4.5%）迁移为 34%。
+    let legacy_min = decode(r#"{"orb":{"size":25}}"#).unwrap();
+    assert_eq!(legacy_min.orb.size, 15);
+    assert!(legacy_min.orb.size_v2);
+
+    let legacy_mid = decode(r#"{"orb":{"size":45}}"#).unwrap();
+    assert_eq!(legacy_mid.orb.size, 34);
+    assert!(legacy_mid.orb.size_v2);
+
+    // 已迁移（size_v2=true）的 25% 再次解码保持 25% 不被二次迁移。
+    let v2 = decode(r#"{"orb":{"size":25,"size_v2":true}}"#).unwrap();
+    assert_eq!(v2.orb.size, 25);
+
+    // 100% 对应屏幕短边 1/3（1080 -> 360 DIP），已移除旧 72px 上限。
+    assert_eq!(orb_extent_dip(100, 1080.0), 360.0);
+    assert_eq!(orb_extent_dip(15, 1080.0), 28.0);
 }
 
 #[cfg(all(test, any(windows, target_os = "macos")))]

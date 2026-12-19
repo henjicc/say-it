@@ -17,7 +17,7 @@ use cpal::{
     FromSample, Sample, SampleFormat, SizedSample,
     traits::{DeviceTrait, HostTrait, StreamTrait},
 };
-pub use recognition::Models;
+pub use recognition::{LocalAsrLoadStat, Models, last_local_asr_stat};
 use serde_json::{Value, json};
 use std::{
     path::{Path, PathBuf},
@@ -48,7 +48,7 @@ fn transcribe_event(level: &str, name: &str, _details: Value) {
 pub(crate) fn redact_paths(text: &str) -> String {
     let mut out = text.to_string();
     let mut prefixes: Vec<(String, &'static str)> = Vec::new();
-    if let Some(root) = crate::mcp::data_dir() {
+    if let Some(root) = crate::settings_ext::cached_effective_data_dir() {
         let s = root.to_string_lossy().trim_end_matches(['\\', '/']).to_string();
         if s.len() >= 4 {
             prefixes.push((s, "<data_root>"));
@@ -1983,5 +1983,26 @@ mod tests {
             std::iter::from_fn(|| rx.try_recv().ok())
                 .any(|event| matches!(event,Event::Level(_,ms) if ms>0))
         );
+    }
+
+    #[test]
+    fn symphonia_registers_alac_decoder_for_apple_voice_memos() {
+        use symphonia::core::codecs::audio::well_known::CODEC_ID_ALAC;
+        assert!(
+            symphonia::default::get_codecs()
+                .get_audio_decoder(CODEC_ID_ALAC)
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn redact_paths_masks_windows_and_unix_usernames() {
+        let win = format!(r"failed to open C:\{}\{}\AppData\Local\model.gguf", "Users", "example");
+        assert_eq!(
+            redact_paths(&win),
+            r"failed to open C:\Users\<user>\AppData\Local\model.gguf"
+        );
+        let unix = format!("/home/{}/models/qwen.gguf", "example");
+        assert_eq!(redact_paths(&unix), "/home/<user>/models/qwen.gguf");
     }
 }

@@ -937,6 +937,19 @@ impl Guide {
                     ),
             )
             .child(self.pack_download_section("一键下载并自动配置"))
+            .child(
+                view()
+                    .mt(px(8.))
+                    .items_center()
+                    .child(
+                        line(
+                            "本地模型默认采用智能按需：显存与内存充裕时自动待命以秒出字，玩游戏或其他软件需要资源时自动释放。",
+                            12.,
+                            t.subtle,
+                        )
+                        .text_center(),
+                    ),
+            )
     }
 
     fn cloud_plan(self) -> View {
@@ -1286,6 +1299,19 @@ impl Guide {
                     } else {
                         "下载本地识别模型"
                     }))
+                    .child(
+                        view()
+                            .mt(px(6.))
+                            .items_center()
+                            .child(
+                                line(
+                                    "本地模型默认采用智能按需：显存与内存充裕时自动待命以秒出字，玩游戏或其他软件需要资源时自动释放。",
+                                    12.,
+                                    t.subtle,
+                                )
+                                .text_center(),
+                            ),
+                    )
             }))
     }
 
@@ -2129,7 +2155,9 @@ impl Guide {
                     .child(
                         view()
                             .when(!compact, |v| v.flex_1())
-                            .items_start()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(4.))
                             .child(when(
                                 move || step.get() > 0,
                                 move || {
@@ -2140,7 +2168,20 @@ impl Guide {
                                         step.update(|i| *i = i.saturating_sub(1));
                                     })
                                 },
-                            )),
+                            ))
+                            .child(
+                                action("诊断信息", move || {
+                                    crate::settings_ext::copy_diagnostic_summary(s, None);
+                                })
+                                .px(px(8.))
+                                .h(px(28.))
+                                .tooltip(line(
+                                    "复制脱敏的软硬件配置与性能摘要（不含输入内容或密钥），方便反馈问题",
+                                    12.,
+                                    t.fg,
+                                ))
+                                .child(line("诊断信息", 12., t.subtle)),
+                            ),
                     )
                     .when(!compact, |v| v.child(dots()))
                     .child(

@@ -253,6 +253,41 @@ impl Preferences {
             && self.visible_asr(m)
             && scene_matches(&m.scenes, usage)
     }
+    /// 返回指定用途下拉框应展示的内置云端识别模型列表：
+    /// 语音输入优先列出实时模型，但同时保留「仅提供整段识别的供应商（如 DeepSeek、MiMo、智谱、Groq、硅基流动）」
+    /// 以及当前已选中的整段模型，避免同时有实时和文件模型的供应商（如百炼）重复列出。
+    pub(crate) fn offered_cloud_asr_models(
+        &self,
+        usage: Recognition,
+    ) -> Vec<&'static registry::ModelInfo> {
+        let offered: Vec<&'static registry::ModelInfo> = models()
+            .filter(|m| self.offers_asr(m, usage))
+            .collect();
+        if usage != Recognition::Dictation {
+            return offered;
+        }
+        let selected_id = self.selection.online_asr.get(&usage).map(String::as_str);
+        let realtime_providers: std::collections::HashSet<&str> = offered
+            .iter()
+            .filter(|m| m.category == "realtime")
+            .map(|m| m.provider_id.as_str())
+            .collect();
+        let mut out = Vec::with_capacity(offered.len());
+        for m in &offered {
+            if m.category == "realtime" {
+                out.push(*m);
+            }
+        }
+        for m in &offered {
+            if m.category != "realtime"
+                && (selected_id == Some(m.id.as_str())
+                    || !realtime_providers.contains(m.provider_id.as_str()))
+            {
+                out.push(*m);
+            }
+        }
+        out
+    }
     pub(crate) fn online_asr(&self, usage: Recognition) -> Result<Option<Choice>, &'static str> {
         if self.execution == ExecutionMode::Local {
             return Ok(None);

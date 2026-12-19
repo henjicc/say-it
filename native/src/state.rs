@@ -1361,6 +1361,11 @@ impl Studio {
         self.partial.set(String::new());
         Ok(())
     }
+    pub fn cancel_active(self) {
+        self.cancel.get().store(true, Ordering::Release);
+        self.stop();
+    }
+
     pub fn stop(self) {
         #[cfg(windows)]
         self.restart_answer.replace(false);

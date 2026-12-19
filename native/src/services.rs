@@ -506,6 +506,27 @@ impl Preferences {
                         .routes
                         .insert(DEFAULT_MODEL.into(), service.id.clone());
                 }
+                // 切到全云端时：保留已记住且仍可用的云端听写模型（包括 DeepSeek 等仅支持整段识别的模型）；
+                // 未记住或不可用时优先选实时模型，其次回退到仅提供整段识别的供应商模型。
+                for usage in [
+                    Recognition::Dictation,
+                    Recognition::Captions,
+                    Recognition::Recording,
+                    Recognition::File,
+                ] {
+                    let current_ok = self.online_asr(usage).ok().flatten().is_some();
+                    if !current_ok {
+                        let picked = self
+                            .offered_cloud_asr_models(usage)
+                            .into_iter()
+                            .next()
+                            .map(|m| m.id.clone())
+                            .or_else(|| self.plugin_choices(Some(usage)).next().map(|p| p.id));
+                        if let Some(id) = picked {
+                            self.selection.online_asr.insert(usage, id);
+                        }
+                    }
+                }
             }
             ExecutionMode::Local => {
                 self.selection.routes.clear();
@@ -2723,5 +2744,57 @@ pub(crate) mod tests {
         assert_eq!(Thinking::Model.sdk_effort(Some("high")), "high");
         assert_eq!(Thinking::Model.sdk_effort(Some("minimal")), "minimal");
         assert_eq!(Thinking::Model.sdk_effort(None), "");
+    }
+
+    #[test]
+    fn cloud_asr_preserves_full_segment_only_providers_and_cloud_mode_switch() {
+        let mut p = Preferences::default();
+        p.asr_keys.insert("llm-deepseek".into());
+        p.asr_keys.insert("bailian".into());
+
+        // 语音输入下拉框保留仅支持整段识别的 DeepSeek，同时不重复列出已有实时模型的百炼文件模型。
+        let dictation_models = p.offered_cloud_asr_models(Recognition::Dictation);
+        assert!(
+            dictation_models.iter().any(|m| m.id == "deepseek-asr"),
+            "deepseek-asr should stay visible for dictation"
+        );
+        assert!(
+            dictation_models
+                .iter()
+                .any(|m| m.provider_id == "bailian" && m.category == "realtime"),
+            "bailian realtime model should be offered"
+        );
+        assert!(
+            !dictation_models
+                .iter()
+                .any(|m| m.provider_id == "bailian" && m.category == "file"),
+            "bailian file model should not duplicate when realtime model is offered"
+        );
+
+        // 切换到全云端模式时，已选中的 deepseek-asr 不会被强制覆盖为其他实时模型。
+        p.selection
+            .online_asr
+            .insert(Recognition::Dictation, "deepseek-asr".into());
+        p.switch_execution(ExecutionMode::Cloud, INSTALLED);
+        assert_eq!(
+            p.selection
+                .online_asr
+                .get(&Recognition::Dictation)
+                .map(String::as_str),
+            Some("deepseek-asr")
+        );
+
+        // 仅配置 DeepSeek 时，切到全云端模式应自动回退到 deepseek-asr。
+        let mut ds_only = Preferences::default();
+        ds_only.asr_keys.insert("llm-deepseek".into());
+        ds_only.switch_execution(ExecutionMode::Cloud, INSTALLED);
+        assert_eq!(
+            ds_only
+                .selection
+                .online_asr
+                .get(&Recognition::Dictation)
+                .map(String::as_str),
+            Some("deepseek-asr")
+        );
     }
 }

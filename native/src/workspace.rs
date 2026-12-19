@@ -1997,7 +1997,7 @@ pub fn dialog(s: Studio) -> AnyElement {
                     .max_w(px(if matches!((page,tab),(Lexicon,1)|(Lexicon,3)|(Captions,4)){672.}else if persona{540.}else if page==Assistant && tab>=7{if tab==9{480.}else{460.}}else if intent{512.}else if notice || vision_notice{472.}else if acp_bypass{448.}else if rename_speaker{384.}else if templates{980.}else if scenes{820.}else if remove_plugin || confirm_plugin_action || remove_provider_modal || content_diag_modal || clear_logs_modal || reset_data_modal || delete_profile_modal{430.}else if update_modal{520.}else if guide{660.}else if position{448.}else if script {
                         600.
                     } else if about {
-                        340.
+                        380.
                     } else if page == Settings || page == Models {
                         576.
                     } else if page == History {
@@ -2016,7 +2016,7 @@ pub fn dialog(s: Studio) -> AnyElement {
                         Length::from(px(if matches!((page,tab),(Lexicon,1)|(Lexicon,3)|(Captions,4)){680.}else if persona{560.}else if page==Assistant && tab>=7{crate::interpret::dialog_height(s,tab)}else if intent {if detailed{542.+s.prefs.with(|p|p.intent_scope.ignored.len().min(6)) as f32*34.}else{352.}}else if notice{if (page,tab)==crate::context_panel::REDACTION {212.} else {238.}}else if vision_notice{268.}else if acp_bypass{228.}else if rename_speaker{248.}else if position{216.}else if script {
                             580.
                         } else if about {
-                            if s.developer.get() { 456. } else { 414. }
+                            if s.developer.get() { 504. } else { 462. }
                         } else if page == Settings {
                             match tab {
                                 2 => 534.,

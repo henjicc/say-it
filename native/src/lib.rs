@@ -375,9 +375,7 @@ fn desktop_app() -> AnyElement {
                     .and_then(desk::display)
                     .map(|d| d.bounds.size.width.0.min(d.bounds.size.height.0))
                     .unwrap_or(1080.);
-                (short * s.prefs.with(|p| p.orb.size) as f32 / 1000.)
-                    .clamp(28., 72.)
-                    .round()
+                application::orb_extent_dip(s.prefs.with(|p| p.orb.size), short)
             });
             effect(move || {
                 let side = extent.get();
@@ -415,6 +413,13 @@ fn desktop_app() -> AnyElement {
 }
 
 #[cfg(any(windows, target_os = "macos"))]
+fn open_orb_settings(s: Studio) {
+    s.go(Page::Dictation);
+    s.tab.set(2);
+    studio_window(s);
+}
+
+#[cfg(any(windows, target_os = "macos"))]
 fn orb_button(s: Studio, side: f32, active: bool, start: impl Fn() + 'static) -> View {
     let (accent_color, orb) = s.prefs.with(|p| (p.colors.accent, p.orb.clone()));
     let control = Control::new(accent_color);
@@ -445,6 +450,15 @@ fn orb_button(s: Studio, side: f32, active: bool, start: impl Fn() + 'static) ->
         })
         .hover(move |v| v.bg(rgb(face)))
         .opacity(glass_alpha)
+        .on_context_menu(move |_: &ContextMenuEvent| {
+            if active {
+                if s.busy.get_untracked() == Some((Page::Dictation, Activity::Mic)) {
+                    s.cancel_active();
+                }
+            } else {
+                open_orb_settings(s);
+            }
+        })
         .child(icon(
             Page::Dictation,
             if active { 0xffffff } else { control.fg },

@@ -505,8 +505,8 @@ impl Picker {
             Self::Asr(usage) => Ok(s.prefs.with(|p| {
                 local_asr(s, usage)
                     .chain(
-                        engine::cloud::models()
-                            .filter(|m| p.offers_asr(m, usage))
+                        p.offered_cloud_asr_models(usage)
+                            .into_iter()
                             .map(|m| m.label.clone()),
                     )
                     .chain(p.plugin_choices(Some(usage)).map(|m| m.label))

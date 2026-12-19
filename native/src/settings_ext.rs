@@ -210,8 +210,16 @@ fn read_configured_root(default_root: &Path) -> PathBuf {
         .unwrap_or_else(|| default_root.to_path_buf())
 }
 
+/// 返回已初始化的进程有效数据目录（纯内存读取，不触碰 UI 线程上下文，可安全在后台线程与测试中调用）。
+pub(crate) fn cached_effective_data_dir() -> Option<PathBuf> {
+    ACTIVE_ROOT.get().cloned()
+}
+
 /// 返回本进程启动时解析并锁定的有效数据目录（支持自定义迁移目录，失败时安全回退默认测试目录）。
 pub(crate) fn effective_data_dir() -> Option<PathBuf> {
+    if let Some(root) = ACTIVE_ROOT.get() {
+        return Some(root.clone());
+    }
     let default_root = nsh_core::element::data_dir()?;
     Some(
         ACTIVE_ROOT
@@ -750,6 +758,164 @@ pub(crate) fn build_diagnostic_bundle(
         .map(|(k, v)| (k.as_str(), v.as_slice()))
         .collect();
     write_zip_store(&refs)
+}
+
+pub(crate) fn format_diagnostic_summary(
+    prefs: &application::Preferences,
+    asr_stat: Option<&crate::engine::LocalAsrLoadStat>,
+) -> String {
+    let asr_route = match prefs.online_asr(application::Recognition::Dictation) {
+        Ok(Some(m)) => format!("{} (cloud)", m.id),
+        Ok(None) => format!(
+            "{} (local)",
+            prefs
+                .speech_model(application::Recognition::Dictation)
+                .title(application::Recognition::Dictation)
+        ),
+        Err(err) => format!("unready ({})", crate::engine::redact_paths(err)),
+    };
+    let polish_route = if !prefs.polish {
+        "disabled".to_owned()
+    } else if let Some(svc) = prefs.dictation_service() {
+        format!(
+            "{} / {} (cloud)",
+            crate::services::service_adapter(svc),
+            svc.model
+        )
+    } else {
+        format!("{} (local)", prefs.selection.local_polish.label())
+    };
+    let mut lines = vec![
+        "SayIt Diagnostics Summary (NSH Beta · Redacted)".to_owned(),
+        format!("App: sayit-nsh (beta) v{}", app_version()),
+        format!("Platform: {} / {}", std::env::consts::OS, std::env::consts::ARCH),
+        format!(
+            "Layout: {} · Execution: {:?}",
+            if prefs.pro { "pro" } else { "simple" },
+            prefs.execution
+        ),
+        format!("Dictation ASR: {asr_route}"),
+        format!(
+            "Dictation Polish: {polish_route} (minChars={})",
+            prefs.polish_min_chars
+        ),
+        format!(
+            "Verbose Logging: {} · Custom Providers: {} · Extensions: {}",
+            prefs.diagnostics_verbose,
+            prefs.custom_providers.len(),
+            prefs.extensions.len()
+        ),
+    ];
+    if let Some(stat) = asr_stat {
+        lines.push(format!(
+            "Last Local ASR Load: model={}, backend={}, device={}, load={}ms, warmup={}ms",
+            stat.model_name,
+            if stat.on_gpu { "gpu" } else { "cpu" },
+            crate::engine::redact_paths(&stat.device_name),
+            stat.load_model_ms,
+            stat.warmup_ms
+        ));
+    }
+    lines.join("\n")
+}
+
+pub fn copy_diagnostic_summary(s: Studio, feedback: Option<Signal<String>>) {
+    let summary = s.prefs.with_untracked(|p| {
+        format_diagnostic_summary(p, crate::engine::last_local_asr_stat().as_ref())
+    });
+    if s.preview {
+        if let Some(sig) = feedback {
+            sig.try_set("脱敏诊断摘要已复制，可直接粘贴到 GitHub Issue 或邮件".into());
+        } else {
+            s.message.set("脱敏诊断摘要已复制".into());
+        }
+        return;
+    }
+    spawn(async move {
+        let ok = !matches!(
+            nsh_core::element::set_clipboard_text(summary).await,
+            nsh_core::element::ClipboardWrite::Failed
+        );
+        if ok {
+            if let Some(sig) = feedback {
+                sig.try_set("脱敏诊断摘要已复制，可直接粘贴到 GitHub Issue 或邮件".into());
+            } else {
+                s.message.try_set("脱敏诊断摘要已复制".into());
+            }
+        } else if let Some(sig) = feedback {
+            sig.try_set("复制诊断摘要失败，请重试".into());
+        } else {
+            s.message.try_set("复制诊断摘要失败，请重试".into());
+        }
+    });
+}
+
+pub fn export_diagnostic_bundle_dialog(
+    s: Studio,
+    include_content: bool,
+    feedback: Option<Signal<String>>,
+) {
+    if s.preview {
+        return;
+    }
+    let summary = s.prefs.with_untracked(|p| {
+        format_diagnostic_summary(p, crate::engine::last_local_asr_stat().as_ref())
+    });
+    let meta = serde_json::json!({
+        "app": "sayit-nsh",
+        "channel": "nsh-beta",
+        "version": app_version(),
+        "os": std::env::consts::OS,
+        "arch": std::env::consts::ARCH,
+        "verboseLogging": s.prefs.with_untracked(|p| p.diagnostics_verbose),
+        "includeContentLogs": include_content,
+        "proLayout": s.prefs.with_untracked(|p| p.pro),
+        "executionMode": format!("{:?}", s.prefs.with_untracked(|p| p.execution)),
+        "summary": summary,
+    });
+    let meta_bytes = serde_json::to_vec_pretty(&meta).unwrap_or_default();
+    spawn(async move {
+        let dialog = SaveDialog::new()
+            .file_name("say-it-diagnostics.zip")
+            .filter(FileFilter::new("ZIP 压缩包", ["zip"]));
+        let Ok(Some(dest)) = pick_save_path(dialog).await else {
+            return;
+        };
+        let root = effective_data_dir();
+        let res = nsh_core::element::blocking(move || {
+            let bytes = build_diagnostic_bundle(root.as_deref(), &meta_bytes, include_content)?;
+            let mut f =
+                std::fs::File::create(&dest).map_err(|e| format!("写入诊断包失败：{e}"))?;
+            f.write_all(&bytes)
+                .map_err(|e| format!("写入诊断包失败：{e}"))
+        })
+        .await
+        .map_err(|e| e.to_string())
+        .and_then(|r| r);
+        match res {
+            Ok(()) => {
+                let msg = if include_content {
+                    "诊断包已导出，其中包含输入文本"
+                } else if feedback.is_some() {
+                    "脱敏诊断包已导出（不含输入内容）"
+                } else {
+                    "诊断包已导出"
+                };
+                if let Some(sig) = feedback {
+                    sig.try_set(msg.into());
+                } else {
+                    s.message.try_set(msg.into());
+                }
+            }
+            Err(e) => {
+                if let Some(sig) = feedback {
+                    sig.try_set(e);
+                } else {
+                    s.message.try_set(e);
+                }
+            }
+        }
+    });
 }
 
 fn updates_dir() -> Result<PathBuf, String> {
@@ -2286,6 +2452,19 @@ pub fn diagnostics_panel(s: Studio) -> View {
                     }),
                 ))
                 .child(
+                    row(
+                        "诊断摘要",
+                        secondary("复制诊断摘要", move || {
+                            copy_diagnostic_summary(s, None);
+                        }),
+                    )
+                    .tooltip(line(
+                        "复制不含隐私的软硬件配置与本地模型耗时摘要，适合直接粘贴到 GitHub Issue 或邮件。",
+                        12.,
+                        t.fg,
+                    )),
+                )
+                .child(
                     view()
                         .child(
                             row(
@@ -2307,56 +2486,11 @@ pub fn diagnostics_panel(s: Studio) -> View {
                                             .child(line("包含正文日志", 12.5, t.fg)),
                                     )
                                     .child(secondary("导出诊断包", move || {
-                                        if s.preview {
-                                            return;
-                                        }
-                                        let with_content = include_content.get_untracked();
-                                        let meta = serde_json::json!({
-                                            "app": "sayit-nsh",
-                                            "version": app_version(),
-                                            "os": std::env::consts::OS,
-                                            "arch": std::env::consts::ARCH,
-                                            "verboseLogging": s.prefs.with_untracked(|p| p.diagnostics_verbose),
-                                            "includeContentLogs": with_content,
-                                            "proLayout": s.prefs.with_untracked(|p| p.pro),
-                                            "executionMode": format!("{:?}", s.prefs.with_untracked(|p| p.execution)),
-                                        });
-                                        let meta_bytes =
-                                            serde_json::to_vec_pretty(&meta).unwrap_or_default();
-                                        spawn(async move {
-                                            let dialog = SaveDialog::new()
-                                                .file_name("say-it-diagnostics.zip")
-                                                .filter(FileFilter::new("ZIP 压缩包", ["zip"]));
-                                            let Ok(Some(dest)) = pick_save_path(dialog).await else {
-                                                return;
-                                            };
-                                            let root = effective_data_dir();
-                                            let res = nsh_core::element::blocking(move || {
-                                                let bytes = build_diagnostic_bundle(
-                                                    root.as_deref(),
-                                                    &meta_bytes,
-                                                    with_content,
-                                                )?;
-                                                let mut f = std::fs::File::create(&dest)
-                                                    .map_err(|e| format!("写入诊断包失败：{e}"))?;
-                                                f.write_all(&bytes)
-                                                    .map_err(|e| format!("写入诊断包失败：{e}"))
-                                            })
-                                            .await
-                                            .map_err(|e| e.to_string())
-                                            .and_then(|r| r);
-                                            match res {
-                                                Ok(()) => s.message.set(
-                                                    if with_content {
-                                                        "诊断包已导出，其中包含输入文本"
-                                                    } else {
-                                                        "诊断包已导出"
-                                                    }
-                                                    .into(),
-                                                ),
-                                                Err(e) => s.message.set(e),
-                                            }
-                                        });
+                                        export_diagnostic_bundle_dialog(
+                                            s,
+                                            include_content.get_untracked(),
+                                            None,
+                                        );
                                     })),
                             )
                             .tooltip(line(
@@ -2822,5 +2956,29 @@ mod tests {
         let mut bad_url = valid;
         bad_url.release_url = "http://insecure.invalid/release".into();
         assert_eq!(wire_to_release_info(&bad_url).html_url, RELEASES_PAGE);
+    }
+
+    #[test]
+    fn diagnostic_summary_redacts_device_paths_and_excludes_user_text() {
+        let mut prefs = application::Preferences::default();
+        prefs.hotwords.push(application::Hotword {
+            text: "SECRET_HOTWORD_XYZ".into(),
+            weight: 4,
+        });
+        prefs.context = "SECRET_CONTEXT_ABC".into();
+        let stat = crate::engine::LocalAsrLoadStat {
+            model_name: "Qwen3-ASR-0.6B".into(),
+            device_name: format!(r"Vulkan0 (C:\{}\{}\driver)", "Users", "example"),
+            on_gpu: true,
+            load_model_ms: 420,
+            warmup_ms: 180,
+        };
+        let summary = format_diagnostic_summary(&prefs, Some(&stat));
+        assert!(summary.contains("SayIt Diagnostics Summary"));
+        assert!(summary.contains("Qwen3-ASR-0.6B"));
+        assert!(summary.contains("load=420ms, warmup=180ms"));
+        assert!(summary.contains(r"C:\Users\<user>\driver"));
+        assert!(!summary.contains("SECRET_HOTWORD_XYZ"));
+        assert!(!summary.contains("SECRET_CONTEXT_ABC"));
     }
 }

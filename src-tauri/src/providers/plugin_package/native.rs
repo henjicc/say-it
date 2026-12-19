@@ -546,15 +546,34 @@ fn prepare(
             let archive = stage.join("connector.sayit");
             let dir = stage.join("payload");
             fs::write(&archive, bytes).map_err(|e| e.to_string())?;
-            if extract_archive_capped(&archive, &dir, None, MAX_PREVIEW_UNCOMPRESSED_BYTES, true)?
-                .skipped_large_files
-            {
+            let extracted = extract_archive_capped(
+                &archive,
+                &dir,
+                None,
+                MAX_PREVIEW_UNCOMPRESSED_BYTES,
+                true,
+            )?;
+            if extracted.skipped_large_files {
                 return Err("插件文件过大，模型包请在本地模型页管理".into());
             }
             let declaration = read_package_declaration(&dir)?;
             let manifest = validate_plugin_dir(&dir)?;
             validate_declared_package_kind(&declaration, &manifest)?;
             if manifest.runtime.kind != "javascript" {
+                let missing_bytes =
+                    missing_model_pack_weight_bytes(&extracted.file_entries, &manifest, None);
+                if missing_bytes > 0 {
+                    let size_label = if missing_bytes >= 1024 * 1024 * 1024 {
+                        format!("{:.1} GB", missing_bytes as f64 / (1024.0 * 1024.0 * 1024.0))
+                    } else if missing_bytes >= 1024 * 1024 {
+                        format!("{:.1} MB", missing_bytes as f64 / (1024.0 * 1024.0))
+                    } else {
+                        format!("{} KB", (missing_bytes / 1024).max(1))
+                    };
+                    return Err(format!(
+                        "此文件为模型清单包，缺少约 {size_label} 权重文件；请前往「本地模型」页下载或管理模型包"
+                    ));
+                }
                 return Err("请在本地模型页管理模型包".into());
             }
             let keys = read_trusted_keys(&root.join(TRUST_FILE))?;

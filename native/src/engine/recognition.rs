@@ -5,6 +5,35 @@ use sherpa_onnx::{
     VoiceActivityDetector,
 };
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocalAsrLoadStat {
+    pub model_name: String,
+    pub device_name: String,
+    pub on_gpu: bool,
+    pub load_model_ms: u64,
+    pub warmup_ms: u64,
+}
+
+static LAST_LOCAL_ASR_STAT: std::sync::Mutex<Option<LocalAsrLoadStat>> =
+    std::sync::Mutex::new(None);
+
+pub fn last_local_asr_stat() -> Option<LocalAsrLoadStat> {
+    LAST_LOCAL_ASR_STAT.lock().ok().and_then(|g| g.clone())
+}
+
+fn record_local_asr_stat(model_name: &str, rec: &transcribe::TranscribeRecognizer) {
+    let stat = LocalAsrLoadStat {
+        model_name: model_name.to_owned(),
+        device_name: crate::engine::redact_paths(rec.device_name()),
+        on_gpu: rec.on_gpu(),
+        load_model_ms: rec.load_model_ms(),
+        warmup_ms: rec.warmup_ms(),
+    };
+    if let Ok(mut guard) = LAST_LOCAL_ASR_STAT.lock() {
+        *guard = Some(stat);
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Models {
     pub speech: [bool; SpeechModel::ALL.len()],
@@ -345,8 +374,10 @@ impl Sentence {
         let params = &pack.params;
         let manifest = Package::Speech(model).manifest();
         let recognizer = if manifest.data.engine == "transcribe-cpp" {
+            let loaded = transcribe::create_recognizer(&pack.path("model")?, params, &manifest.name)?;
+            record_local_asr_stat(&manifest.name, &loaded);
             Decoder::Gguf(Box::new(Gguf {
-                model: transcribe::create_recognizer(&pack.path("model")?, params, &manifest.name)?,
+                model: loaded,
                 words: if manifest.hotwords() {
                     p.asr_hotwords()
                 } else {

@@ -323,10 +323,54 @@ impl Default for Colors {
     }
 }
 
+/// 悬浮球相对大小刻度范围（15%~100%，非线性等比映射到屏幕短边 2.5%~1/3）。
+pub const ORB_SIZE_PERCENT_MIN: i32 = 15;
+pub const ORB_SIZE_PERCENT_MAX: i32 = 100;
+pub const DEFAULT_ORB_SIZE_PERCENT: i32 = 25;
+pub const ORB_SIZE_PX_MIN: f32 = 28.0;
+const ORB_SCREEN_RATIO_MIN: f64 = 0.025;
+const ORB_SCREEN_RATIO_MAX: f64 = 1.0 / 3.0;
+const LEGACY_ORB_SIZE_TENTHS_MIN: i32 = 25;
+const LEGACY_ORB_SIZE_TENTHS_MAX: i32 = 80;
+
+/// 将 15..=100 的相对大小刻度按等比指数曲线映射为屏幕短边占比。
+pub fn orb_screen_ratio(size_percent: i32) -> f64 {
+    let clamped = size_percent.clamp(ORB_SIZE_PERCENT_MIN, ORB_SIZE_PERCENT_MAX);
+    let progress = f64::from(clamped - ORB_SIZE_PERCENT_MIN)
+        / f64::from(ORB_SIZE_PERCENT_MAX - ORB_SIZE_PERCENT_MIN);
+    ORB_SCREEN_RATIO_MIN * (ORB_SCREEN_RATIO_MAX / ORB_SCREEN_RATIO_MIN).powf(progress)
+}
+
+/// 将相对大小换算为当前显示器逻辑像素边长（下限 28 DIP，移除 72px 上限，仅受屏幕短边约束）。
+pub fn orb_extent_dip(size_percent: i32, short_side: f32) -> f32 {
+    let reference = if short_side.is_finite() && short_side > 0.0 {
+        short_side
+    } else {
+        1080.0
+    };
+    let max_extent = reference.max(ORB_SIZE_PX_MIN);
+    ((f64::from(reference) * orb_screen_ratio(size_percent)) as f32)
+        .clamp(ORB_SIZE_PX_MIN, max_extent)
+        .round()
+}
+
+/// 将旧版十分之一百分比（25..=80，即 2.5%..=8.0%）迁移到 15..=100 非线性刻度。
+pub fn migrate_legacy_orb_size_percent(legacy_value: i32) -> i32 {
+    let ratio = (f64::from(legacy_value.clamp(LEGACY_ORB_SIZE_TENTHS_MIN, LEGACY_ORB_SIZE_TENTHS_MAX))
+        / 1000.0)
+        .clamp(ORB_SCREEN_RATIO_MIN, ORB_SCREEN_RATIO_MAX);
+    let progress =
+        (ratio / ORB_SCREEN_RATIO_MIN).ln() / (ORB_SCREEN_RATIO_MAX / ORB_SCREEN_RATIO_MIN).ln();
+    let mapped = f64::from(ORB_SIZE_PERCENT_MIN)
+        + progress * f64::from(ORB_SIZE_PERCENT_MAX - ORB_SIZE_PERCENT_MIN);
+    (mapped.round() as i32).clamp(ORB_SIZE_PERCENT_MIN, ORB_SIZE_PERCENT_MAX)
+}
+
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct OrbAppearance {
     pub size: i32,
+    pub size_v2: bool,
     pub opacity: i32,
     pub glass_enabled: bool,
     pub glass_tint: i32,
@@ -335,7 +379,8 @@ pub struct OrbAppearance {
 impl Default for OrbAppearance {
     fn default() -> Self {
         Self {
-            size: 30,
+            size: DEFAULT_ORB_SIZE_PERCENT,
+            size_v2: true,
             opacity: 100,
             glass_enabled: false,
             glass_tint: 8,
@@ -1171,7 +1216,11 @@ impl Preferences {
         ) {
             self.ui_locale = "system".into();
         }
-        self.orb.size = self.orb.size.clamp(25, 80);
+        self.orb.size = self
+            .orb
+            .size
+            .clamp(ORB_SIZE_PERCENT_MIN, ORB_SIZE_PERCENT_MAX);
+        self.orb.size_v2 = true;
         self.orb.opacity = self.orb.opacity.clamp(40, 100);
         self.orb.glass_tint = self.orb.glass_tint.clamp(0, 40);
         self.orb.glass_border = self.orb.glass_border.clamp(0, 30);

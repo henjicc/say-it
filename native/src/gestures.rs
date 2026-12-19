@@ -277,10 +277,8 @@ fn handle(s: Studio, event: Trigger, attrs: &WindowAttributes, pending: Signal<u
         start();
         return;
     }
-    let side = s
-        .prefs
-        .with_untracked(|p| (p.orb.size as f32 * 1.08).clamp(28., 72.));
-    let Some(position) = near_cursor(event.position, side) else {
+    let size_percent = s.prefs.with_untracked(|p| p.orb.size);
+    let Some((side, position)) = near_cursor(event.position, size_percent) else {
         s.message.set("无法定位鼠标所在屏幕".into());
         return;
     };
@@ -346,7 +344,7 @@ fn handle(s: Studio, event: Trigger, attrs: &WindowAttributes, pending: Signal<u
 }
 
 // NSH 的屏幕坐标以点为单位，各显示器使用各自的原点和缩放。
-fn near_cursor((x, y): (i32, i32), side: f32) -> Option<Point<Points>> {
+fn near_cursor((x, y): (i32, i32), size_percent: i32) -> Option<(f32, Point<Points>)> {
     use windows_nsh::{
         Win32::{Foundation::POINT, Graphics::Gdi::*},
         core::PCWSTR,
@@ -379,17 +377,22 @@ fn near_cursor((x, y): (i32, i32), side: f32) -> Option<Point<Points>> {
         nsh_core::desktop::DisplayId::from_name(name.as_bytes())
     };
     let d = desk::display(id)?;
+    let short = d.bounds.size.width.0.min(d.bounds.size.height.0);
+    let side = crate::application::orb_extent_dip(size_percent, short);
     let b = d.visible_bounds;
     let r = info.monitorInfo.rcMonitor;
     let left = d.bounds.origin.x.0 + (x - r.left) as f32 / d.scale_factor + 12.;
     let top = d.bounds.origin.y.0 + (y - r.top) as f32 / d.scale_factor - side / 2.;
-    Some(point(
-        px(left
-            .min(b.origin.x.0 + b.size.width.0 - side)
-            .max(b.origin.x.0)),
-        px(top
-            .min(b.origin.y.0 + b.size.height.0 - side)
-            .max(b.origin.y.0)),
+    Some((
+        side,
+        point(
+            px(left
+                .min(b.origin.x.0 + b.size.width.0 - side)
+                .max(b.origin.x.0)),
+            px(top
+                .min(b.origin.y.0 + b.size.height.0 - side)
+                .max(b.origin.y.0)),
+        ),
     ))
 }
 

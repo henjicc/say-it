@@ -996,5 +996,16 @@
   "编辑短语": ["編輯短語", "Edit Snippet"],
   "例如：公司地址": ["例如：公司地址", "e.g. Company address"],
   "触发词": ["觸發詞", "Trigger"],
-  "拼音同音模糊匹配": ["拼音同音模糊符合", "Pinyin Homophone Matching"]
+  "拼音同音模糊匹配": ["拼音同音模糊符合", "Pinyin Homophone Matching"],
+  "诊断信息": ["診斷資訊", "Diagnostics"],
+  "复制摘要": ["複製摘要", "Copy Summary"],
+  "诊断摘要": ["診斷摘要", "Diagnostic Summary"],
+  "复制诊断摘要": ["複製診斷摘要", "Copy Summary"],
+  "脱敏诊断摘要已复制": ["去識別化診斷摘要已複製", "Redacted diagnostic summary copied"],
+  "脱敏诊断摘要已复制，可直接粘贴到 GitHub Issue 或邮件": ["去識別化診斷摘要已複製，可直接貼到 GitHub Issue 或電子郵件", "Redacted diagnostic summary copied. Ready to paste into a GitHub issue or email."],
+  "脱敏诊断包已导出（不含输入内容）": ["去識別化診斷包已匯出（不含輸入內容）", "Redacted diagnostic bundle exported (no input content)"],
+  "仅包含软硬件配置与性能耗时，不含输入内容、热词或密钥，适合附在 Issue 或邮件中反馈问题。": ["僅包含軟硬體設定與效能耗時，不含輸入內容、熱詞或金鑰，適合附在 Issue 或郵件中回報問題。", "Contains only redacted environment and timing info—no input text, hotwords, or keys."],
+  "复制不含隐私的软硬件配置与本地模型耗时摘要，适合直接粘贴到 GitHub Issue 或邮件。": ["複製不含隱私的軟硬體設定與本機模型耗時摘要，適合直接貼到 GitHub Issue 或郵件。", "Copy a redacted summary of hardware, config, and local model timings for bug reports."],
+  "复制脱敏的软硬件配置与性能摘要（不含输入内容或密钥），方便反馈问题": ["複製去識別化的軟硬體設定與效能摘要（不含輸入內容或金鑰），方便回報問題", "Copy redacted hardware and performance summary (no input text or keys) for troubleshooting"],
+  "本地模型默认采用智能按需：显存与内存充裕时自动待命以秒出字，玩游戏或其他软件需要资源时自动释放。": ["本機模型預設採用智慧按需：顯示記憶體與記憶體充裕時自動待命以秒出字，玩遊戲或其他軟體需要資源時自動釋放。", "Local models use smart on-demand by default: stay ready when VRAM/RAM allows, and auto-release when games or other apps need memory."]
 }
