@@ -3,9 +3,15 @@ use super::*;
 use crate::{
     application::{Preferences, Snippet},
     snippets::{
-        MAX_CONTENT_CHARS, MAX_SNIPPETS, MAX_TRIGGER_CHARS, normalize_voice_core, split_aliases,
-        summarize_content,
+        ClipboardReadResult, LocalDateTimeParts, MAX_CONTENT_CHARS, MAX_SNIPPETS,
+        MAX_TRIGGER_CHARS, classify_nsh_clipboard_read, current_local_datetime,
+        normalize_voice_core, render_content_checked, split_aliases, summarize_content,
+        template_uses_clipboard,
     },
+};
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
 };
 
 const MOBILE_DYNAMIC_VARS: [(&str, &str); 5] = [
@@ -16,12 +22,65 @@ const MOBILE_DYNAMIC_VARS: [(&str, &str); 5] = [
     ("剪贴板", "{{clipboard}}"),
 ];
 
-/// 移动端离线文本处理管线：复用全平台共享的快捷短语整句匹配（含数字 ITN 兜底）与升级版 `rule_table`。
-pub fn process_mobile_text(prefs: &Preferences, raw: &str) -> Result<String, String> {
-    if let Some(matched) = prefs.snippet(raw) {
-        return Ok(matched);
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MobileTextPlan {
+    /// 无需读取剪贴板，已得到最终处理结果。
+    Ready(String),
+    /// 命中包含 `{{clipboard}}` 的快捷短语，需在用户主动触发的异步任务中按需读取系统剪贴板。
+    NeedsClipboard { template: String },
+}
+
+/// 规划移动端本地文本处理：仅在命中且模板确实包含 `{{clipboard}}` 时才请求异步剪贴板读取，
+/// 其余快捷短语与本地规则均同步完成且不触碰剪贴板。
+pub fn plan_mobile_text(
+    prefs: &Preferences,
+    raw: &str,
+    now: LocalDateTimeParts,
+    locale: crate::i18n::Locale,
+) -> Result<MobileTextPlan, String> {
+    if let Some(hit) = prefs.match_snippet(raw) {
+        if template_uses_clipboard(&hit.snippet.content) {
+            return Ok(MobileTextPlan::NeedsClipboard {
+                template: hit.snippet.content.clone(),
+            });
+        }
+        return render_content_checked(
+            &hit.snippet.content,
+            now,
+            locale,
+            ClipboardReadResult::Empty,
+        )
+        .map(MobileTextPlan::Ready);
     }
-    prefs.process(raw)
+    prefs.process(raw).map(MobileTextPlan::Ready)
+}
+
+/// 带显式剪贴板状态的移动端文本处理管线：剪贴板为空或读取受限时明确报错，绝不静默清空 `{{clipboard}}`。
+pub fn process_mobile_text_with_clipboard(
+    prefs: &Preferences,
+    raw: &str,
+    now: LocalDateTimeParts,
+    locale: crate::i18n::Locale,
+    clipboard: ClipboardReadResult<'_>,
+) -> Result<String, String> {
+    match plan_mobile_text(prefs, raw, now, locale)? {
+        MobileTextPlan::Ready(text) => Ok(text),
+        MobileTextPlan::NeedsClipboard { template } => {
+            render_content_checked(&template, now, locale, clipboard)
+        }
+    }
+}
+
+/// 移动端同步离线文本处理管线：复用全平台共享的快捷短语整句匹配（含数字 ITN 兜底）与升级版 `rule_table`。
+/// 若命中含 `{{clipboard}}` 的模板，显式返回能力限制错误，防止同步调用把剪贴板占位符静默替换为空内容。
+pub fn process_mobile_text(prefs: &Preferences, raw: &str) -> Result<String, String> {
+    process_mobile_text_with_clipboard(
+        prefs,
+        raw,
+        current_local_datetime(),
+        crate::i18n::current(),
+        ClipboardReadResult::Unavailable("请通过移动端按钮触发异步剪贴板读取"),
+    )
 }
 
 /// 移动端新建或更新快捷短语，保持与桌面端一致的必填项、上限与重名触发词校验。
@@ -135,6 +194,8 @@ pub(crate) fn home_with(
     }
     let input = signal(String::new());
     let output = signal(String::new());
+    let apply_busy = signal(false);
+    let apply_gen = Arc::new(AtomicU64::new(0));
     let panel_open = signal(expanded || initial_tab > 0);
     let panel_tab = signal(initial_tab.min(1));
     let bulk_draft = signal(prefs.with_untracked(|p| {
@@ -205,6 +266,8 @@ pub(crate) fn home_with(
         let active_loc = locale.get();
         crate::i18n::set_active(active_loc);
         let t = theme();
+        let gen_for_input = apply_gen.clone();
+        let gen_for_apply = apply_gen.clone();
         view()
             .flex_col()
             .flex_1()
@@ -321,7 +384,11 @@ pub(crate) fn home_with(
                             "使用系统键盘听写，或粘贴文本",
                             188.,
                             move || input.get(),
-                            move |v| input.set(v.into()),
+                            move |v| {
+                                gen_for_input.fetch_add(1, Ordering::AcqRel);
+                                apply_busy.try_set(false);
+                                input.set(v.into());
+                            },
                         ))
                         .child(
                             button("应用本地规则", true, move || {
@@ -333,19 +400,79 @@ pub(crate) fn home_with(
                                         return;
                                     }
                                 }
-                                match process_mobile_text(
-                                    &prefs.get_untracked(),
-                                    &input.get_untracked(),
-                                ) {
-                                    Ok(v) => {
+                                let req_id = gen_for_apply.fetch_add(1, Ordering::AcqRel) + 1;
+                                let snapshot = prefs.get_untracked();
+                                let raw = input.get_untracked();
+                                let now = current_local_datetime();
+                                match plan_mobile_text(&snapshot, &raw, now, active_loc) {
+                                    Ok(MobileTextPlan::Ready(v)) => {
+                                        apply_busy.set(false);
                                         output.set(v);
-                                        message.set(String::new())
+                                        message.set(String::new());
                                     }
-                                    Err(e) => message.set(e),
+                                    Ok(MobileTextPlan::NeedsClipboard { template }) => {
+                                        if !persist {
+                                            apply_busy.set(false);
+                                            if let Err(err) = render_content_checked(
+                                                &template,
+                                                now,
+                                                active_loc,
+                                                ClipboardReadResult::Unavailable(
+                                                    "预览模式未读取系统剪贴板",
+                                                ),
+                                            ) {
+                                                message.set(err);
+                                            }
+                                            return;
+                                        }
+                                        apply_busy.set(true);
+                                        message.set(String::new());
+                                        let gen_async = gen_for_apply.clone();
+                                        spawn(async move {
+                                            // 先查是否有文本，避免剪贴板为空时在 iOS 上触发无意义的粘贴权限弹窗。
+                                            let has_text =
+                                                nsh_core::element::clipboard_has_text().await;
+                                            if gen_async.load(Ordering::Acquire) != req_id {
+                                                return;
+                                            }
+                                            let clip_text = if has_text {
+                                                nsh_core::element::clipboard_text().await
+                                            } else {
+                                                String::new()
+                                            };
+                                            if gen_async.load(Ordering::Acquire) != req_id {
+                                                return;
+                                            }
+                                            let clip =
+                                                classify_nsh_clipboard_read(has_text, &clip_text);
+                                            let res = render_content_checked(
+                                                &template,
+                                                current_local_datetime(),
+                                                active_loc,
+                                                clip,
+                                            );
+                                            apply_busy.try_set(false);
+                                            match res {
+                                                Ok(v) => {
+                                                    output.try_set(v);
+                                                    message.try_set(String::new());
+                                                }
+                                                Err(err) => {
+                                                    message.try_set(err);
+                                                }
+                                            }
+                                        });
+                                    }
+                                    Err(e) => {
+                                        apply_busy.set(false);
+                                        message.set(e);
+                                    }
                                 }
                             })
                             .h(px(46.))
-                            .disabled(move || input.with(|v| v.trim().is_empty())),
+                            .disabled(move || {
+                                apply_busy.get() || input.with(|v| v.trim().is_empty())
+                            }),
                         )
                         .child(when(
                             move || !message.get().is_empty(),
@@ -559,6 +686,14 @@ fn mobile_snippets_section(
                             .child(raw_line(format!("+{}", crate::i18n::t(lbl)), 11.5, t.muted))
                         })),
                 )
+                .child(
+                    line(
+                        "{{clipboard}} 仅在点击「应用本地规则」并命中该短语时按需读取系统剪贴板；剪贴板为空或受系统权限限制时会保留原文并提示。",
+                        11.5,
+                        t.subtle,
+                    )
+                    .line_height(nsh_core::LineHeight::Multiple(1.45)),
+                )
                 .child(editor(
                     "展开内容",
                     "展开内容",
@@ -621,7 +756,7 @@ fn mobile_snippets_section(
                     .border_1()
                     .border_color(rgb(t.line))
                     .child(line(
-                        "暂无快捷短语。按住快捷键整句说出触发词（如「我的邮箱」），会跳过润色直接展开整段多行内容。",
+                        "暂无快捷短语。输入或粘贴触发词后点击「应用本地规则」即可展开多行内容。",
                         12.5,
                         t.subtle,
                     ));
@@ -830,5 +965,96 @@ mod tests {
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].content, "上海市示例路 99 号");
         assert_eq!(list[0].aliases, vec!["办公地址"]);
+    }
+
+    #[test]
+    fn mobile_clipboard_snippet_reads_only_on_hit_and_rejects_empty_or_denied_reads() {
+        let now = LocalDateTimeParts {
+            year: 2026,
+            month: 12,
+            day: 19,
+            hour: 14,
+            minute: 30,
+            weekday: 6,
+        };
+        let mut p = Preferences {
+            digits: true,
+            rules: true,
+            snippets_enabled: true,
+            snippets_homophone_match: false,
+            ..Default::default()
+        };
+        p.snippets.push(Snippet {
+            id: "s-date".into(),
+            trigger: "今日日期".into(),
+            content: "{{date}} {{time}} {{weekday}}".into(),
+            enabled: true,
+            ..Default::default()
+        });
+        p.snippets.push(Snippet {
+            id: "s-clip".into(),
+            trigger: "粘贴备注".into(),
+            content: "[{{date}}] {{clipboard}}".into(),
+            enabled: true,
+            ..Default::default()
+        });
+
+        // 1. 不含 {{clipboard}} 的短语与普通文本绝不请求剪贴板，且 {{weekday}} 跟随当前界面语言
+        assert_eq!(
+            plan_mobile_text(&p, "今日日期", now, crate::i18n::Locale::ZhHans).unwrap(),
+            MobileTextPlan::Ready("2026-12-19 14:30 星期六".into())
+        );
+        assert_eq!(
+            plan_mobile_text(&p, "今日日期", now, crate::i18n::Locale::En).unwrap(),
+            MobileTextPlan::Ready("2026-12-19 14:30 Saturday".into())
+        );
+        assert_eq!(
+            plan_mobile_text(&p, "普通句子", now, crate::i18n::Locale::ZhHans).unwrap(),
+            MobileTextPlan::Ready("普通句子".into())
+        );
+
+        // 2. 命中含 {{clipboard}} 的短语才返回 NeedsClipboard 计划
+        assert_eq!(
+            plan_mobile_text(&p, "粘贴备注", now, crate::i18n::Locale::ZhHans).unwrap(),
+            MobileTextPlan::NeedsClipboard {
+                template: "[{{date}}] {{clipboard}}".into()
+            }
+        );
+
+        // 3. 读取到真实文本时单次展开（不二次展开剪贴板中的变量）
+        assert_eq!(
+            process_mobile_text_with_clipboard(
+                &p,
+                "粘贴备注",
+                now,
+                crate::i18n::Locale::ZhHans,
+                ClipboardReadResult::Text("来自剪贴板{{time}}"),
+            )
+            .unwrap(),
+            "[2026-12-19] 来自剪贴板{{time}}"
+        );
+
+        // 4. 剪贴板为空、权限被拒或同步路径不得静默替换为空字符串
+        assert!(
+            process_mobile_text_with_clipboard(
+                &p,
+                "粘贴备注",
+                now,
+                crate::i18n::Locale::ZhHans,
+                ClipboardReadResult::Empty,
+            )
+            .is_err()
+        );
+        assert!(
+            process_mobile_text_with_clipboard(
+                &p,
+                "粘贴备注",
+                now,
+                crate::i18n::Locale::En,
+                ClipboardReadResult::Unavailable("iOS paste permission refused"),
+            )
+            .is_err()
+        );
+        assert!(process_mobile_text(&p, "粘贴备注").is_err());
     }
 }

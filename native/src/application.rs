@@ -1521,12 +1521,12 @@ impl Preferences {
         let text = raw.trim();
         self.polish && !text.is_empty() && text.chars().count() >= self.polish_min_chars as usize
     }
-    pub fn snippet(&self, raw: &str) -> Option<String> {
+    pub fn match_snippet<'a>(&'a self, raw: &str) -> Option<crate::snippets::MatchHit<'a>> {
         if !self.snippets_enabled {
             return None;
         }
-        let hit = crate::snippets::match_voice(raw, &self.snippets, self.snippets_homophone_match)
-            .or_else(|| {
+        crate::snippets::match_voice(raw, &self.snippets, self.snippets_homophone_match).or_else(
+            || {
                 if !self.digits {
                     return None;
                 }
@@ -1538,7 +1538,11 @@ impl Preferences {
                         self.snippets_homophone_match,
                     )
                 })?
-            })?;
+            },
+        )
+    }
+    pub fn snippet(&self, raw: &str) -> Option<String> {
+        let hit = self.match_snippet(raw)?;
         Some(crate::snippets::render_content(&hit.snippet.content))
     }
     pub fn process(&self, raw: &str) -> Result<String, String> {

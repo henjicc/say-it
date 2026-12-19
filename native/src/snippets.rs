@@ -379,7 +379,7 @@ pub struct LocalDateTimeParts {
     pub weekday: u8,
 }
 
-#[cfg(any(windows, target_os = "macos"))]
+/// 获取当前设备本地时区的年月日时分与星期（全平台统一使用 `chrono::Local`，避免移动端回退到 UTC）。
 pub fn current_local_datetime() -> LocalDateTimeParts {
     use chrono::{Datelike, Timelike};
     let now = chrono::Local::now();
@@ -393,100 +393,128 @@ pub fn current_local_datetime() -> LocalDateTimeParts {
     }
 }
 
-#[cfg(all(unix, not(target_os = "macos"), target_pointer_width = "64"))]
-pub fn current_local_datetime() -> LocalDateTimeParts {
-    use std::ffi::{c_char, c_int, c_long};
-    #[repr(C)]
-    struct Tm {
-        tm_sec: c_int,
-        tm_min: c_int,
-        tm_hour: c_int,
-        tm_mday: c_int,
-        tm_mon: c_int,
-        tm_year: c_int,
-        tm_wday: c_int,
-        tm_yday: c_int,
-        tm_isdst: c_int,
-        tm_gmtoff: c_long,
-        tm_zone: *const c_char,
+pub fn weekday_for_locale(weekday: u8, locale: crate::i18n::Locale) -> &'static str {
+    match locale {
+        crate::i18n::Locale::En => match weekday % 7 {
+            0 => "Sunday",
+            1 => "Monday",
+            2 => "Tuesday",
+            3 => "Wednesday",
+            4 => "Thursday",
+            5 => "Friday",
+            _ => "Saturday",
+        },
+        crate::i18n::Locale::ZhHans | crate::i18n::Locale::ZhHant => match weekday % 7 {
+            0 => "星期日",
+            1 => "星期一",
+            2 => "星期二",
+            3 => "星期三",
+            4 => "星期四",
+            5 => "星期五",
+            _ => "星期六",
+        },
     }
-    unsafe extern "C" {
-        fn localtime_r(timep: *const c_long, result: *mut Tm) -> *mut Tm;
+}
+
+/// 剪贴板读取结果：明确区分有效文本、空剪贴板与权限/平台限制，禁止将失败静默替换为空字符串。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClipboardReadResult<'a> {
+    Text(&'a str),
+    Empty,
+    Unavailable(&'a str),
+}
+
+/// 将 NSH `clipboard_has_text` + `clipboard_text` 的返回归类为显式状态：
+/// - `has_text == true` 但文本为空通常对应 iOS 粘贴权限被拒绝或系统限制；
+/// - `has_text == false` 表示剪贴板当前无文本内容。
+pub fn classify_nsh_clipboard_read(has_text: bool, text: &str) -> ClipboardReadResult<'_> {
+    if !text.is_empty() {
+        ClipboardReadResult::Text(text)
+    } else if has_text {
+        ClipboardReadResult::Unavailable("系统权限被拒绝或平台限制")
+    } else {
+        ClipboardReadResult::Empty
     }
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as c_long)
-        .unwrap_or(0);
-    let mut out = std::mem::MaybeUninit::<Tm>::zeroed();
-    let ptr = unsafe { localtime_r(&secs, out.as_mut_ptr()) };
-    if ptr.is_null() {
-        return LocalDateTimeParts {
-            year: 1970,
-            month: 1,
-            day: 1,
-            hour: 0,
-            minute: 0,
-            weekday: 4,
+}
+
+/// 单次扫描渲染动态变量并严格校验 `{{clipboard}}` 可用性：
+/// - 剪贴板为空或读取受限时返回明确错误，绝不静默替换为空字符串；
+/// - 剪贴板文本不做二次展开，未知占位符原样保留；
+/// - `{{weekday}}` 按 `locale` 输出对应语言。
+pub fn render_content_checked(
+    template: &str,
+    now: LocalDateTimeParts,
+    locale: crate::i18n::Locale,
+    clipboard: ClipboardReadResult<'_>,
+) -> Result<String, String> {
+    if !template.contains("{{") {
+        return Ok(template.to_owned());
+    }
+
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(open_idx) = rest.find("{{") {
+        out.push_str(&rest[..open_idx]);
+        let after_open = &rest[open_idx + 2..];
+        let Some(close_idx) = after_open.find("}}") else {
+            out.push_str(&rest[open_idx..]);
+            return Ok(out);
         };
+        let token = after_open[..close_idx].trim().to_ascii_lowercase();
+        match token.as_str() {
+            "date" => {
+                out.push_str(&format!("{:04}-{:02}-{:02}", now.year, now.month, now.day));
+            }
+            "time" => {
+                out.push_str(&format!("{:02}:{:02}", now.hour, now.minute));
+            }
+            "datetime" => {
+                out.push_str(&format!(
+                    "{:04}-{:02}-{:02} {:02}:{:02}",
+                    now.year, now.month, now.day, now.hour, now.minute
+                ));
+            }
+            "weekday" => {
+                out.push_str(weekday_for_locale(now.weekday, locale));
+            }
+            "clipboard" => match clipboard {
+                ClipboardReadResult::Text(text) if !text.is_empty() => out.push_str(text),
+                ClipboardReadResult::Text(_) | ClipboardReadResult::Empty => {
+                    return Err(match locale {
+                        crate::i18n::Locale::En => {
+                            "Clipboard is empty; cannot expand {{clipboard}}. Original text kept."
+                                .to_owned()
+                        }
+                        crate::i18n::Locale::ZhHant => {
+                            "剪貼簿為空，無法展開 {{clipboard}}，已保留原文。".to_owned()
+                        }
+                        crate::i18n::Locale::ZhHans => {
+                            "剪贴板为空，无法展开 {{clipboard}}，已保留原文。".to_owned()
+                        }
+                    });
+                }
+                ClipboardReadResult::Unavailable(reason) => {
+                    return Err(match locale {
+                        crate::i18n::Locale::En => format!(
+                            "Unable to read system clipboard ({reason}); {{{{clipboard}}}} was not replaced."
+                        ),
+                        crate::i18n::Locale::ZhHant => format!(
+                            "目前無法讀取系統剪貼簿（{reason}），未替換 {{{{clipboard}}}}。"
+                        ),
+                        crate::i18n::Locale::ZhHans => format!(
+                            "当前无法读取系统剪贴板（{reason}），未替换 {{{{clipboard}}}}。"
+                        ),
+                    });
+                }
+            },
+            _ => {
+                out.push_str(&rest[open_idx..open_idx + 2 + close_idx + 2]);
+            }
+        }
+        rest = &after_open[close_idx + 2..];
     }
-    let tm = unsafe { out.assume_init() };
-    LocalDateTimeParts {
-        year: (tm.tm_year + 1900).max(0) as u16,
-        month: (tm.tm_mon + 1).clamp(1, 12) as u8,
-        day: tm.tm_mday.clamp(1, 31) as u8,
-        hour: tm.tm_hour.clamp(0, 23) as u8,
-        minute: tm.tm_min.clamp(0, 59) as u8,
-        weekday: tm.tm_wday.rem_euclid(7) as u8,
-    }
-}
-
-// 32 位 Unix / 非 Unix 目标为避免 c_long/time_t ABI 差异，安全回退为纯 Rust UTC 计算。
-#[cfg(not(any(
-    windows,
-    target_os = "macos",
-    all(unix, target_pointer_width = "64")
-)))]
-pub fn current_local_datetime() -> LocalDateTimeParts {
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let days = (secs / 86_400) as i64;
-    let rem = secs % 86_400;
-    let hour = (rem / 3600) as u8;
-    let minute = ((rem % 3600) / 60) as u8;
-    let weekday = ((days + 4).rem_euclid(7)) as u8;
-    // Howard Hinnant civil-from-days algorithm
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = (doy - (153 * mp + 2) / 5 + 1) as u8;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u8;
-    let year = (y + if month <= 2 { 1 } else { 0 }).max(0) as u16;
-    LocalDateTimeParts {
-        year,
-        month,
-        day,
-        hour,
-        minute,
-        weekday,
-    }
-}
-
-fn weekday_zh(weekday: u8) -> &'static str {
-    match weekday % 7 {
-        0 => "星期日",
-        1 => "星期一",
-        2 => "星期二",
-        3 => "星期三",
-        4 => "星期四",
-        5 => "星期五",
-        _ => "星期六",
-    }
+    out.push_str(rest);
+    Ok(out)
 }
 
 /// 单次扫描渲染动态变量（`{{date}}`/`{{time}}`/`{{datetime}}`/`{{weekday}}`/`{{clipboard}}`），
@@ -504,6 +532,7 @@ where
     }
     let mut clipboard_reader = Some(read_clipboard);
     let mut clipboard_cache: Option<String> = None;
+    let locale = crate::i18n::current();
 
     let mut out = String::with_capacity(template.len());
     let mut rest = template;
@@ -529,7 +558,7 @@ where
                 ));
             }
             "weekday" => {
-                out.push_str(weekday_zh(now.weekday));
+                out.push_str(weekday_for_locale(now.weekday, locale));
             }
             "clipboard" => {
                 let text = clipboard_cache.get_or_insert_with(|| {
@@ -619,16 +648,22 @@ fn read_clipboard_sync() -> String {
         .unwrap_or_default()
 }
 
-#[cfg(not(any(windows, target_os = "macos")))]
-fn read_clipboard_sync() -> String {
-    String::new()
-}
-
+#[cfg(any(windows, target_os = "macos"))]
 pub fn render_content(template: &str) -> String {
     if !template.contains("{{") {
         return template.to_owned();
     }
     render_content_with(template, current_local_datetime(), read_clipboard_sync)
+}
+
+/// 非桌面平台不支持同步剪贴板读取，若误调同步渲染且模板包含 `{{clipboard}}`，保留原占位符绝不静默清空；
+/// 移动端实际入口统一走异步 NSH 剪贴板读取 + `render_content_checked`。
+#[cfg(not(any(windows, target_os = "macos")))]
+pub fn render_content(template: &str) -> String {
+    if !template.contains("{{") {
+        return template.to_owned();
+    }
+    render_content_with(template, current_local_datetime(), || "{{clipboard}}".into())
 }
 
 #[cfg(test)]
@@ -717,6 +752,85 @@ mod tests {
         );
         assert!(template_uses_clipboard("hello {{ CLIPBOARD }}"));
         assert!(!template_uses_clipboard("hello {{date}}"));
+    }
+
+    #[test]
+    fn checked_renderer_handles_locales_and_never_silently_empties_clipboard() {
+        let now = LocalDateTimeParts {
+            year: 2026,
+            month: 12,
+            day: 19,
+            hour: 9,
+            minute: 7,
+            weekday: 6,
+        };
+        assert_eq!(
+            render_content_checked(
+                "{{date}} {{time}} {{weekday}}",
+                now,
+                crate::i18n::Locale::En,
+                ClipboardReadResult::Empty,
+            )
+            .unwrap(),
+            "2026-12-19 09:07 Saturday"
+        );
+        assert_eq!(
+            render_content_checked(
+                "{{datetime}} {{weekday}}",
+                now,
+                crate::i18n::Locale::ZhHant,
+                ClipboardReadResult::Empty,
+            )
+            .unwrap(),
+            "2026-12-19 09:07 星期六"
+        );
+        assert_eq!(
+            render_content_checked(
+                "粘贴：{{clipboard}}",
+                now,
+                crate::i18n::Locale::ZhHans,
+                ClipboardReadResult::Text("原始{{date}}"),
+            )
+            .unwrap(),
+            "粘贴：原始{{date}}"
+        );
+        // 剪贴板为空或受权限限制时必须返回明确错误，绝不静默替换为空字符串
+        let empty_err = render_content_checked(
+            "粘贴：{{clipboard}}",
+            now,
+            crate::i18n::Locale::ZhHans,
+            ClipboardReadResult::Empty,
+        )
+        .unwrap_err();
+        assert!(empty_err.contains("{{clipboard}}"));
+
+        let denied_err = render_content_checked(
+            "Paste: {{clipboard}}",
+            now,
+            crate::i18n::Locale::En,
+            ClipboardReadResult::Unavailable("permission denied"),
+        )
+        .unwrap_err();
+        assert!(denied_err.contains("permission denied"));
+        assert!(denied_err.contains("{{clipboard}}"));
+
+        assert_eq!(
+            classify_nsh_clipboard_read(false, ""),
+            ClipboardReadResult::Empty
+        );
+        assert!(matches!(
+            classify_nsh_clipboard_read(true, ""),
+            ClipboardReadResult::Unavailable(_)
+        ));
+        assert_eq!(
+            classify_nsh_clipboard_read(true, "hello"),
+            ClipboardReadResult::Text("hello")
+        );
+        let local_now = current_local_datetime();
+        assert!(local_now.year >= 2024);
+        assert!((1..=12).contains(&local_now.month));
+        assert!((1..=31).contains(&local_now.day));
+        assert!(local_now.weekday < 7);
     }
 
     #[test]
