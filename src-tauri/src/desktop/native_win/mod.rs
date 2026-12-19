@@ -13,6 +13,7 @@ pub(crate) mod candidate;
 pub(crate) mod d2d;
 mod gpu;
 pub(crate) mod host;
+pub(crate) mod monitor;
 pub(crate) mod spout;
 #[cfg(test)]
 pub(crate) mod indicator;

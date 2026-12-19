@@ -7,7 +7,7 @@ use image::DynamicImage;
 use windows::core::{Interface, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, BOOL, HWND, LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    ClientToScreen, GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
@@ -194,28 +194,46 @@ pub(super) fn target_is_hung(target: ActivationTarget) -> bool {
     !window.0.is_null() && unsafe { IsHungAppWindow(window).as_bool() }
 }
 
-fn target_window_has_win32_caret(target: ActivationTarget) -> bool {
+fn target_window_caret(target: ActivationTarget) -> Option<GUITHREADINFO> {
     let window = HWND(target.window_handle as *mut std::ffi::c_void);
     if window.0.is_null() {
-        return false;
+        return None;
     }
     let thread_id = unsafe { GetWindowThreadProcessId(window, None) };
     if thread_id == 0 {
-        return false;
+        return None;
     }
     let mut info = GUITHREADINFO {
         cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
         ..Default::default()
     };
-    if unsafe { GetGUIThreadInfo(thread_id, &mut info).is_err() } {
-        return false;
-    }
+    unsafe { GetGUIThreadInfo(thread_id, &mut info) }.ok()?;
     if info.hwndCaret.0.is_null() || info.hwndCaret != info.hwndFocus {
-        return false;
+        return None;
     }
     let blinking = (info.flags.0 & GUI_CARETBLINKING.0) != 0;
     let has_rect = info.rcCaret.right > info.rcCaret.left || info.rcCaret.bottom > info.rcCaret.top;
-    blinking || has_rect
+    (blinking || has_rect).then_some(info)
+}
+
+impl ActivationTarget {
+    /// Only a visible caret belonging to this target can disambiguate a spanning window.
+    pub(crate) fn caret_screen_point(self) -> Option<(i32, i32)> {
+        let info = target_window_caret(self)?;
+        if info.hwndActive.0 as isize != self.window_handle || info.rcCaret.bottom <= info.rcCaret.top {
+            return None;
+        }
+        let mut point = POINT {
+            x: info.rcCaret.left,
+            y: info.rcCaret.top.midpoint(info.rcCaret.bottom),
+        };
+        if !unsafe { ClientToScreen(info.hwndCaret, &mut point) }.as_bool() {
+            return None;
+        }
+        let [left, top, right, bottom] = target_window_rect(self)?;
+        ((left..right).contains(&point.x) && (top..bottom).contains(&point.y))
+            .then_some((point.x, point.y))
+    }
 }
 
 fn focused_element_editability(
@@ -274,7 +292,7 @@ fn focused_element_editability(
                 }
             }
         }
-        if target_window_has_win32_caret(target) {
+        if target_window_caret(target).is_some() {
             return Ok(Some(true));
         }
         Ok(None)
@@ -511,7 +529,7 @@ pub(crate) fn rapid_click_input_verdict(
                     let is_container = focused_type.is_some_and(|kind| {
                         kind == UIA_WindowControlTypeId || kind == UIA_PaneControlTypeId
                     });
-                    if !is_container && target_window_has_win32_caret(target) {
+                    if !is_container && target_window_caret(target).is_some() {
                         if let Ok(rect) = focused.CurrentBoundingRectangle() {
                             let el_rect = [rect.left, rect.top, rect.right, rect.bottom];
                             if rect_contains_with_tolerance(

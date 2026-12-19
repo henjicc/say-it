@@ -79,7 +79,7 @@ fn run_recorder_action(action: RecorderAction) {
                     Err(error) => error,
                 };
                 if crate::desktop::native_dictation_indicator_enabled() {
-                    crate::desktop::native_indicator_notice(notice);
+                    crate::desktop::native_indicator_notice(notice, Default::default());
                 }
             });
         }

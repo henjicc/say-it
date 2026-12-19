@@ -9,7 +9,7 @@
 //! 视觉规格以 ui/src/indicator/indicator.css 的 dictation-mode 为准。
 //! 状态与绘制位于 sayit-overlay-core::indicator；两个平台的宿主由 native_common 分发。
 
-use super::native_common::{post, post_if_started, run_action};
+use super::native_common::{post, post_if_started, post_on_display, run_action, FocusDisplay};
 use sayit_overlay_core::canvas::TextEngine;
 use sayit_overlay_core::indicator::{Command, Indicator, IndicatorAction, IndicatorState};
 use sayit_overlay_core::look::Look;
@@ -65,9 +65,9 @@ pub(crate) fn native_indicator_prepare() {
 }
 
 /// 仅接受 recording/processing/smartProcessing/fallback；其余状态不在原生接管范围。
-pub(crate) fn native_indicator_set_state(state: &str) {
+pub(crate) fn native_indicator_set_state(state: &str, display: FocusDisplay) {
     if let Some(state) = IndicatorState::from_str(state) {
-        post::<IndicatorWindow>(Command::SetState(state));
+        post_on_display::<IndicatorWindow>(Command::SetState(state), Some(display));
     }
 }
 
@@ -84,6 +84,6 @@ pub(crate) fn native_indicator_hide() {
 }
 
 /// 原生错误/结果通知：显示自定义短文案的面板，几秒后自动消失。
-pub(crate) fn native_indicator_notice(text: String) {
-    post::<IndicatorWindow>(Command::ShowNotice(text));
+pub(crate) fn native_indicator_notice(text: String, display: FocusDisplay) {
+    post_on_display::<IndicatorWindow>(Command::ShowNotice(text), Some(display));
 }

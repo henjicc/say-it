@@ -170,12 +170,15 @@ fn show_indicator(scenes: &mut Scenes, scene: &str) -> Result<(), String> {
     if !crate::desktop::native_dictation_indicator_enabled() {
         return Err("原生听写胶囊已用环境变量关闭".into());
     }
+    let display = crate::desktop::native_common::FocusDisplay::capture(
+        crate::active_app_context::activation_target(),
+    );
     match scene {
-        "notice" => crate::desktop::native_indicator_notice(NOTICE_TEXT.into()),
+        "notice" => crate::desktop::native_indicator_notice(NOTICE_TEXT.into(), display),
         "recording" | "processing" | "smartProcessing" | "fallback" => {
             crate::desktop::native_indicator_prepare();
             crate::desktop::native_indicator_set_text(String::new(), false, None);
-            crate::desktop::native_indicator_set_state(scene);
+            crate::desktop::native_indicator_set_state(scene, display);
         }
         _ => return Err(format!("未知的胶囊状态：{scene}")),
     }

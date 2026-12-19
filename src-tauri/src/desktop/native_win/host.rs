@@ -3,6 +3,7 @@
 //! 资源与一份按需裁剪的软件渲染目标；闲置后自动释放 WARP 渲染目标、本地 DIB 与隐藏的 GPU 设备。
 use super::d2d::{D2dCanvas, DWriteText, SharedGraphics};
 use super::gpu::GpuSurface;
+use super::monitor::Monitor;
 use super::{
     overlay_now, system_dpi, window_dpi, OverlaySurface, WM_COMMAND_QUEUED, WM_FRAME_TICK,
     WM_IDLE_TRIM,
@@ -102,6 +103,7 @@ struct Host<W: OverlaySpec> {
     cached_hit: Option<Hit<W>>,
     cached_dpi: u32,
     cached_area: Option<PxRect>,
+    focus_monitor: Monitor,
     /// 最近一帧光栅化与上屏耗时（微秒），仅在触发 frameStall 诊断事件时上报，用于定位卡顿阶段。
     last_draw_us: u64,
     last_present_us: u64,
@@ -117,18 +119,18 @@ struct Host<W: OverlaySpec> {
 
 impl<W: OverlaySpec> Host<W> {
     fn layout_context(&mut self, refresh_area: bool) -> (u32, PxRect) {
-        #[cfg(test)]
-        let dpi = super::test_seams::dpi().unwrap_or(self.cached_dpi);
-        #[cfg(not(test))]
-        let dpi = self.cached_dpi;
-        let area = if refresh_area || self.cached_area.is_none() {
-            let next = placement_area(W::PLACEMENT);
-            self.cached_area = Some(next);
-            next
-        } else {
-            self.cached_area.unwrap_or_default()
+        let area = match self.cached_area {
+            Some(area) if !refresh_area || W::PLACEMENT != Placement::Screen => area,
+            _ => {
+                let (area, dpi) = placement_area(W::PLACEMENT, self.focus_monitor);
+                self.cached_area = Some(area);
+                if let Some(dpi) = dpi {
+                    self.cached_dpi = dpi;
+                }
+                area
+            }
         };
-        (dpi, area)
+        (self.cached_dpi, area)
     }
 }
 
@@ -349,7 +351,7 @@ fn with_state<W: OverlaySpec, R>(hwnd: HWND, f: impl FnOnce(&mut Host<W>) -> R) 
 }
 
 enum HostMessage<C> {
-    Command(C),
+    Command(C, Option<Monitor>),
     SetLook(Look),
 }
 
@@ -691,16 +693,21 @@ pub(crate) fn set_look(look: Look) {
     }
 }
 
-fn enqueue_command<W: OverlaySpec>(hub: &OverlayHub, slot: Arc<dyn WindowSlot>, command: Command<W>) {
+fn enqueue_command<W: OverlaySpec>(
+    hub: &OverlayHub,
+    slot: Arc<dyn WindowSlot>,
+    command: Command<W>,
+    monitor: Option<Monitor>,
+) {
     if let Some(typed) = slot.as_any().downcast_ref::<TypedSlot<W>>() {
-        if typed.enqueue(HostMessage::Command(command)) {
+        if typed.enqueue(HostMessage::Command(command, monitor)) {
             wake_hub(hub, slot);
         }
     }
 }
 
 /// 第一条命令按需注册窗口槽并唤醒共享 UI 线程创建窗口。
-pub(crate) fn post<W: OverlaySpec>(command: Command<W>) {
+pub(crate) fn post<W: OverlaySpec>(command: Command<W>, monitor: Option<Monitor>) {
     let Some(hub) = hub() else {
         return;
     };
@@ -711,7 +718,7 @@ pub(crate) fn post<W: OverlaySpec>(command: Command<W>) {
             .or_insert_with(|| Arc::new(TypedSlot::<W>::new()))
             .clone()
     };
-    enqueue_command::<W>(hub, slot, command);
+    enqueue_command::<W>(hub, slot, command, monitor);
 }
 
 /// 只在窗口槽已经注册时投递。
@@ -724,7 +731,7 @@ pub(crate) fn post_if_started<W: OverlaySpec>(command: Command<W>) {
         slots.get(&TypeId::of::<W>()).cloned()
     };
     if let Some(slot) = slot {
-        enqueue_command::<W>(hub, slot, command);
+        enqueue_command::<W>(hub, slot, command, None);
     }
 }
 
@@ -768,10 +775,19 @@ fn coalesce_redraws<A>(ops: Ops<A>) -> Ops<A> {
 
 fn dispatch_batch<W: OverlaySpec>(hwnd: HWND, messages: Vec<HostMessage<Command<W>>>) {
     let now = overlay_now();
-    let actual_dpi = window_dpi(hwnd);
+    let actual_dpi = (W::PLACEMENT != Placement::FollowFocus).then(|| window_dpi(hwnd));
     let result = with_state::<W, _>(hwnd, |state| {
-        if actual_dpi != 0 && actual_dpi != state.cached_dpi {
-            state.cached_dpi = actual_dpi;
+        // The HWND can still be on the last session's monitor until the first frame.
+        if W::PLACEMENT == Placement::FollowFocus {
+            if let Some(monitor) = messages.iter().rev().find_map(|message| match message {
+                HostMessage::Command(_, monitor) => *monitor,
+                HostMessage::SetLook(_) => None,
+            }) {
+                state.focus_monitor = monitor;
+                state.cached_area = None;
+            }
+        } else if let Some(dpi) = actual_dpi.filter(|&dpi| dpi != 0 && dpi != state.cached_dpi) {
+            state.cached_dpi = dpi;
             state.surface.discard_dib();
         }
         let (dpi, area) = state.layout_context(true);
@@ -786,7 +802,7 @@ fn dispatch_batch<W: OverlaySpec>(hwnd: HWND, messages: Vec<HostMessage<Command<
         let mut combined = Vec::new();
         for message in messages {
             let step = match message {
-                HostMessage::Command(command) => state.model.apply(command, &cx),
+                HostMessage::Command(command, _) => state.model.apply(command, &cx),
                 HostMessage::SetLook(look) => state.model.set_look(&look),
             };
             combined.extend(step);
@@ -1439,14 +1455,14 @@ fn px_rect(rect: RECT) -> PxRect {
         rect.bottom - rect.top,
     )
 }
-fn placement_area(placement: Placement) -> PxRect {
+fn placement_area(placement: Placement, monitor: Monitor) -> (PxRect, Option<u32>) {
     match placement {
-        Placement::FollowFocus => primary_area(true),
-        Placement::Screen => primary_area(false),
-        Placement::Free => PxRect::default(),
+        Placement::FollowFocus => monitor.work_and_dpi(),
+        Placement::Screen => (primary_screen(), None),
+        Placement::Free => (PxRect::default(), None),
     }
 }
-fn primary_area(work: bool) -> PxRect {
+fn primary_screen() -> PxRect {
     let mut area = RECT {
         left: 0,
         top: 0,
@@ -1460,7 +1476,7 @@ fn primary_area(work: bool) -> PxRect {
             ..Default::default()
         };
         if GetMonitorInfoW(monitor, &mut info).as_bool() {
-            area = if work { info.rcWork } else { info.rcMonitor };
+            area = info.rcMonitor;
         }
     }
     px_rect(area)
@@ -1669,6 +1685,9 @@ unsafe extern "system" fn window_proc<W: OverlaySpec>(
             with_state::<W, _>(hwnd, |state| {
                 state.cached_area = None;
             });
+            if W::PLACEMENT == Placement::FollowFocus {
+                window_event::<W>(hwnd, WindowEvent::AreaChanged, now);
+            }
             return DefWindowProcW(hwnd, message, wparam, lparam);
         }
         WM_SETCURSOR if (lparam.0 & 0xffff) == HTCLIENT as isize => {
@@ -1699,7 +1718,7 @@ pub(crate) fn create_window<W: OverlaySpec>() -> Option<HWND> {
         let dpi = system_dpi();
         let look = current_look();
         let mut model = W::model::<DWriteText>(dpi, &look);
-        let area = placement_area(W::PLACEMENT);
+        let (area, _) = placement_area(W::PLACEMENT, Monitor::default());
         let bounds = model
             .prepare_frame(&Cx {
                 now: overlay_now(),
@@ -1795,6 +1814,7 @@ pub(crate) fn create_window<W: OverlaySpec>() -> Option<HWND> {
                 cached_hit: None,
                 cached_dpi: actual_dpi,
                 cached_area: Some(area),
+                focus_monitor: Monitor::default(),
                 last_draw_us: 0,
                 last_present_us: 0,
                 clock: FrameClock::new(),
@@ -1922,6 +1942,108 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn dictation_prefers_the_target_window_to_the_pointer_until_the_target_is_stale() {
+        use crate::active_app_context::ActivationTarget;
+
+        let _seams = super::super::test_seams::OffscreenGuard::new(96);
+        let window = TestWindowGuard(create_window::<TestWindow>().unwrap());
+        // Exercise negative desktop coordinates on a left-hand display when available.
+        let (work, _) = Monitor::at_point(-1, 0).work_and_dpi();
+        unsafe {
+            SetWindowPos(
+                window.0,
+                HWND::default(),
+                work.x + work.width / 2,
+                work.y + work.height / 2,
+                64,
+                64,
+                SWP_NOACTIVATE | SWP_NOZORDER,
+            )
+            .unwrap();
+        }
+        let target = ActivationTarget {
+            window_handle: window.0.0 as isize,
+            process_id: std::process::id(),
+            cursor_position: Some((0, 0)),
+        };
+        assert_eq!(Monitor::for_input(Some(target)).work_and_dpi().0, work);
+        drop(window);
+        assert_eq!(
+            Monitor::for_input(Some(target)).work_and_dpi(),
+            Monitor::Primary.work_and_dpi()
+        );
+    }
+
+    #[test]
+    fn indicator_keeps_input_work_area_and_scale_until_the_next_session() {
+        use crate::desktop::native_indicator::IndicatorWindow;
+        use sayit_overlay_core::indicator::{Command as Cmd, IndicatorState};
+
+        let _seams = super::super::test_seams::OffscreenGuard::new(96);
+        let hwnd = TestWindowGuard(create_window::<IndicatorWindow>().unwrap());
+        let secondary = Monitor::Offscreen(PxRect::new(-2560, -400, 2560, 1380), 144);
+        let show = |monitor| {
+            dispatch_batch::<IndicatorWindow>(
+                hwnd.0,
+                vec![
+                    HostMessage::Command(Cmd::Prepare, None),
+                    HostMessage::Command(Cmd::SetState(IndicatorState::Recording), Some(monitor)),
+                ],
+            );
+        };
+        let frame = || capture::<IndicatorWindow>(hwnd.0).unwrap().presented;
+        show(secondary);
+        let first = frame();
+        assert_eq!(
+            (first.x, first.y, first.width, first.height),
+            (-1625, 731, 690, 282)
+        );
+        let text = Cmd::SetText {
+            text: "测试".into(),
+            fade: false,
+            preview_from: None,
+        };
+        dispatch_batch::<IndicatorWindow>(hwnd.0, vec![HostMessage::Command(text, None)]);
+        unsafe {
+            SendMessageW(hwnd.0, WM_FRAME_TICK, WPARAM(0), LPARAM(0));
+        }
+        let next = frame();
+        assert_eq!((next.x, next.width), (first.x, first.width));
+        show(Monitor::Offscreen(PxRect::new(0, 0, 1920, 1040), 96));
+        let last = frame();
+        assert_eq!((last.x, last.width), (730, 460));
+    }
+
+    #[test]
+    fn display_change_moves_a_visible_notice_off_a_disconnected_monitor() {
+        use crate::desktop::native_indicator::IndicatorWindow;
+        use sayit_overlay_core::indicator::Command as Cmd;
+
+        let _seams = super::super::test_seams::OffscreenGuard::new(96);
+        let hwnd = TestWindowGuard(create_window::<IndicatorWindow>().unwrap());
+        let monitor = Monitor::Offscreen(PxRect::new(-2560, 0, 2560, 1440), 144);
+        let notice = Cmd::ShowNotice("测试".into());
+        dispatch_batch::<IndicatorWindow>(
+            hwnd.0,
+            vec![HostMessage::Command(notice, Some(monitor))],
+        );
+        // Simulate invalidation of the saved HMONITOR before Windows broadcasts the change.
+        with_state::<IndicatorWindow, _>(hwnd.0, |state| {
+            state.focus_monitor = Monitor::Device(isize::MAX);
+        });
+        unsafe {
+            SendMessageW(hwnd.0, WM_DISPLAYCHANGE, WPARAM(0), LPARAM(0));
+        }
+        let frame = capture::<IndicatorWindow>(hwnd.0).unwrap().presented;
+        let (primary, _) = Monitor::Primary.work_and_dpi();
+        assert_eq!(
+            (frame.x, frame.width),
+            (primary.x + (primary.width - 460) / 2, 460)
+        );
+    }
+
     #[test]
     fn native_host_releases_state_before_reentrant_window_ops_and_actions() {
         let _seams = super::super::test_seams::OffscreenGuard::new(96);

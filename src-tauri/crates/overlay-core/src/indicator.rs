@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 // 与 indicator.rs 的 DEFAULT_INDICATOR_WIDTH/HEIGHT 保持一致。
 const LOGICAL_WIDTH: f32 = 460.0;
 const LOGICAL_HEIGHT: f32 = 188.0;
-// 距主显示器工作区底边的逻辑像素。窗口底部自带 24px 透明内边距，
+// 距目标显示器工作区底边的逻辑像素。窗口底部自带 24px 透明内边距，
 // -12 让可见内容最终停在任务栏上方约 12px（与 macOS 相对 Dock 的取值同理）。
 const OFFSET_Y: f32 = -12.0;
 const WRAP_PADDING_BOTTOM: f32 = 24.0;

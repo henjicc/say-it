@@ -1,3 +1,4 @@
+use super::native_common::FocusDisplay;
 use crate::prelude::*;
 use crate::state::RuntimeState;
 
@@ -56,6 +57,48 @@ fn fallback_indicator_position(
         _ => monitor_y + monitor_height - window_height - margin,
     };
     (x, y)
+}
+
+fn dictation_display(app: &tauri::AppHandle) -> FocusDisplay {
+    app.state::<RuntimeState>()
+        .dictation_runtime
+        .indicator_display()
+}
+
+fn place_dictation_window(window: &tauri::WebviewWindow) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        let (work, dpi) = dictation_display(window.app_handle()).monitor.work_and_dpi();
+        let scale = f64::from(dpi.unwrap_or_else(super::native_win::system_dpi)) / 96.0;
+        let width = (DEFAULT_INDICATOR_WIDTH * scale).round() as i32;
+        let height = (DEFAULT_INDICATOR_HEIGHT * scale).round() as i32;
+        let (x, y) = fallback_indicator_position(
+            work.x,
+            work.y,
+            work.width,
+            work.height,
+            width,
+            height,
+            "bottom",
+            (DICTATION_INDICATOR_OFFSET_Y * scale).round() as i32,
+        );
+        // Use the destination DPI for both operations, even when reusing a hidden WebView.
+        window
+            .set_position(tauri::PhysicalPosition::new(x, y))
+            .map_err(|e| e.to_string())?;
+        window
+            .set_size(tauri::PhysicalSize::new(width as u32, height as u32))
+            .map_err(|e| e.to_string())?;
+    }
+    #[cfg(not(windows))]
+    place_indicator_window(
+        window,
+        DEFAULT_INDICATOR_WIDTH,
+        DEFAULT_INDICATOR_HEIGHT,
+        "bottom",
+        DICTATION_INDICATOR_OFFSET_Y,
+    );
+    Ok(())
 }
 
 fn place_indicator_window(
@@ -338,7 +381,7 @@ pub(crate) fn set_indicator_state(app: tauri::AppHandle, state: String) -> Resul
             // 字幕窗先藏起来；字幕会话未结束时，后续文本更新会重新显示它。
             "recording" | "processing" | "smartProcessing" | "fallback" => {
                 crate::desktop::native_subtitle::native_subtitle_hide();
-                crate::desktop::native_indicator_set_state(&state);
+                crate::desktop::native_indicator_set_state(&state, dictation_display(&app));
             }
             // 字幕显式回退及 error 仍由 WebView 展示，不能落入隐藏分支。
             "subtitle" | "error" => {
@@ -385,6 +428,9 @@ fn set_indicator_state_webview(app: &tauri::AppHandle, state: &str) -> Result<()
         return Ok(());
     }
     let window = ensure_indicator_window(app)?;
+    if state != "subtitle" {
+        place_dictation_window(&window)?;
+    }
     let ignore_cursor = match state {
         "error" => false,
         "subtitle" => SUBTITLE_CLICK_THROUGH.load(std::sync::atomic::Ordering::Relaxed),
@@ -429,13 +475,7 @@ pub(crate) fn show_dictation_indicator_error(
             let _ = window.emit("dictation-indicator-state", json!({ "state": "error" }));
         });
     }
-    place_indicator_window(
-        &window,
-        DEFAULT_INDICATOR_WIDTH,
-        DEFAULT_INDICATOR_HEIGHT,
-        "bottom",
-        DICTATION_INDICATOR_OFFSET_Y,
-    );
+    place_dictation_window(&window)?;
     let _ = window.emit("dictation-indicator-config", json!({ "mode": "dictation" }));
     let _ = window.emit(
         "dictation-indicator-text",
@@ -469,7 +509,7 @@ pub(crate) fn show_dictation_indicator_notice(
             crate::desktop::floating_orb::native_look(app),
         );
         crate::desktop::native_indicator_prepare();
-        crate::desktop::native_indicator_notice(message);
+        crate::desktop::native_indicator_notice(message, dictation_display(app));
         hotkey::set_dictation_active(false);
         return Ok(());
     }
@@ -504,18 +544,12 @@ pub(crate) fn show_dictation_indicator_clipboard_fallback(
             crate::desktop::floating_orb::native_look(app),
         );
         crate::desktop::native_indicator_prepare();
-        crate::desktop::native_indicator_set_state("fallback");
+        crate::desktop::native_indicator_set_state("fallback", dictation_display(app));
         hotkey::set_dictation_active(false);
         return Ok(());
     }
     let window = ensure_indicator_window(app)?;
-    place_indicator_window(
-        &window,
-        DEFAULT_INDICATOR_WIDTH,
-        DEFAULT_INDICATOR_HEIGHT,
-        "bottom",
-        DICTATION_INDICATOR_OFFSET_Y,
-    );
+    place_dictation_window(&window)?;
     let _ = window.emit("dictation-indicator-config", json!({ "mode": "dictation" }));
     let _ = window.emit(
         "dictation-indicator-text",

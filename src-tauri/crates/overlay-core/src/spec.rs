@@ -6,7 +6,7 @@ use crate::window::OverlayModel;
 /// 模型的放置参考区（`Cx::area`）取自哪里。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Placement {
-    /// 跟随焦点屏并贴在底部。Windows：主屏工作区；macOS：焦点屏的 visibleFrame，
+    /// 跟随焦点屏并贴在底部。Windows：听写开始时的输入屏工作区；macOS：焦点屏的 visibleFrame，
     /// dpi 取该屏缩放，宿主再按整屏水平居中并让开 Dock。
     FollowFocus,
     /// 以屏幕为参考区自行摆放。Windows：主屏全屏；macOS：焦点屏的 visibleFrame。
