@@ -465,11 +465,13 @@ pub(crate) fn pointed_text(
     {
         return None;
     }
-    let (found, leaf) = super::uia_point::pointed_by_uia(x, y)?;
-    if found.is_some() {
-        return found;
-    }
-    ocr_pointed_text(target, (x, y), Some(leaf.rect), closed).map(|text| (text, PointSource::Ocr))
+    let leaf = match super::uia_point::pointed_by_uia(x, y) {
+        UiaPointResult::Found(text, source) => return Some((text, source)),
+        UiaPointResult::FocusedInput => return None,
+        UiaPointResult::Fallback(leaf) => leaf,
+    };
+    ocr_pointed_text(target, (x, y), leaf.map(|leaf| leaf.rect), closed)
+        .map(|text| (text, PointSource::Ocr))
 }
 
 /// 截取光标周围一块区域识别文字，取光标所在那一小段。区域限制在光标所在的窗口里，不截到

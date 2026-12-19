@@ -19,6 +19,12 @@ const CIRCLE_PATH_RATIO: f64 = 3.0;
 const CIRCLE_MAX_DIAGONAL: f64 = 240.0;
 const CIRCLE_MIN_PATH: f64 = 300.0;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PointerGesture {
+    Dwell,
+    Circle,
+}
+
 /// 从光标轨迹里认出「指着某处」：移到新位置后停住，或绕着一处画圈。
 pub(crate) struct PointerTracker {
     anchor: (i32, i32),
@@ -32,8 +38,8 @@ impl PointerTracker {
         Self { anchor: start, dwell: None, dwell_reported: false, trail: VecDeque::new() }
     }
 
-    /// 喂入一个采样点，认出指向时返回指着的屏幕坐标。
-    pub(crate) fn push(&mut self, at_ms: u64, x: i32, y: i32) -> Option<(i32, i32)> {
+    /// 喂入一个采样点，认出指向时返回屏幕坐标和动作方式。
+    pub(crate) fn push(&mut self, at_ms: u64, x: i32, y: i32) -> Option<((i32, i32), PointerGesture)> {
         self.trail.push_back((at_ms, x, y));
         while self.trail.front().is_some_and(|(t, _, _)| at_ms - t > CIRCLE_WINDOW_MS) {
             self.trail.pop_front();
@@ -43,7 +49,7 @@ impl PointerTracker {
             self.anchor = center;
             self.dwell = None;
             self.dwell_reported = true;
-            return Some(center);
+            return Some((center, PointerGesture::Circle));
         }
         match self.dwell {
             Some((_, dx, dy)) if distance((dx, dy), (x, y)) <= DWELL_RADIUS as f64 => {}
@@ -61,7 +67,7 @@ impl PointerTracker {
         }
         self.dwell_reported = true;
         self.anchor = (dx, dy);
-        Some((dx, dy))
+        Some(((dx, dy), PointerGesture::Dwell))
     }
 
     fn circle(&self) -> Option<(i32, i32)> {
@@ -190,7 +196,7 @@ mod tests {
         assert!((0..30).all(|step| tracker.push(step * 33, 100, 100).is_none()));
         assert!(tracker.push(1_000, 400, 300).is_none());
         let pointed = (0..20).find_map(|step| tracker.push(1_033 + step * 33, 402, 301));
-        assert_eq!(pointed, Some((400, 300)));
+        assert_eq!(pointed, Some(((400, 300), PointerGesture::Dwell)));
         // 同一处继续停着不再重复报告。
         assert!((0..20).all(|step| tracker.push(1_700 + step * 33, 401, 300).is_none()));
     }
@@ -202,7 +208,8 @@ mod tests {
             let angle = step as f64 * 0.5;
             tracker.push(step * 33, 500 + (60.0 * angle.cos()) as i32, 300 + (40.0 * angle.sin()) as i32)
         });
-        let (x, y) = pointed.expect("绕圈应当被认出");
+        let ((x, y), gesture) = pointed.expect("绕圈应当被认出");
+        assert_eq!(gesture, PointerGesture::Circle);
         assert!((x - 500).abs() <= 10 && (y - 300).abs() <= 10);
     }
 

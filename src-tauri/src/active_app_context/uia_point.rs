@@ -262,23 +262,115 @@ unsafe fn safe_array_f64(array: *mut SAFEARRAY) -> Result<Vec<f64>, String> {
     Ok(unsafe { std::slice::from_raw_parts(data.cast::<f64>(), count) }.to_vec())
 }
 
-/// 前两级：按坐标取整行再截光标所在的一小段；不行就用光标下小控件的名称。允许取图时返回控件边界。
-/// 外层 None 表示无法确认读取权限，调用方不能用截图绕过。
-pub(crate) fn pointed_by_uia(x: i32, y: i32) -> Option<(Option<(String, PointSource)>, ElementInfo)> {
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum UiaPointResult {
+    Found(String, PointSource),
+    FocusedInput,
+    Fallback(Option<ElementInfo>),
+}
+
+fn is_compact_rect_height(rect: [i32; 4], max_height: i32) -> bool {
+    let height = rect[3] - rect[1];
+    height > 0 && height <= max_height
+}
+
+unsafe fn is_text_input_control(element: &IUIAutomationElement) -> bool {
+    let control_type = element.CurrentControlType().ok();
+    if control_type == Some(UIA_EditControlTypeId)
+        || control_type == Some(UIA_ComboBoxControlTypeId)
+    {
+        return true;
+    }
+    element
+        .GetCurrentPatternAs::<IUIAutomationTextEditPattern>(UIA_TextEditPatternId)
+        .is_ok()
+}
+
+unsafe fn is_editable_input_element(element: &IUIAutomationElement) -> bool {
+    if is_text_input_control(element) {
+        return true;
+    }
+    if element
+        .CurrentControlType()
+        .ok()
+        .is_some_and(super::windows::is_non_input_control_type)
+    {
+        return false;
+    }
+    element
+        .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+        .ok()
+        .and_then(|pattern| pattern.CurrentIsReadOnly().ok())
+        .is_some_and(|read_only| !read_only.as_bool())
+}
+
+unsafe fn is_compact_focused_input(
+    automation: &IUIAutomation,
+    leaf: &IUIAutomationElement,
+) -> bool {
+    let walker = automation.ControlViewWalker().ok();
+    let root = automation.GetRootElement().ok();
+    let mut current = leaf.clone();
+    for depth in 0..=FOCUSED_INPUT_ANCESTOR_DEPTH {
+        if current.CurrentControlType().ok() == Some(UIA_WindowControlTypeId) {
+            break;
+        }
+        if current.CurrentHasKeyboardFocus().is_ok_and(|focused| focused.as_bool())
+            && is_editable_input_element(&current)
+            && current.CurrentBoundingRectangle().is_ok_and(|rect| {
+                is_compact_rect_height(
+                    [rect.left, rect.top, rect.right, rect.bottom],
+                    FOCUSED_INPUT_MAX_HEIGHT,
+                )
+            })
+        {
+            return true;
+        }
+        if depth == FOCUSED_INPUT_ANCESTOR_DEPTH {
+            break;
+        }
+        let Some(walker) = &walker else { break };
+        let Ok(parent) = walker.GetParentElement(&current) else { break };
+        if let Some(root) = &root {
+            if automation.CompareElements(&parent, root).is_ok_and(|same| same.as_bool()) {
+                break;
+            }
+        }
+        current = parent;
+    }
+    false
+}
+
+/// 前两级：按坐标取整行再截光标所在的一小段；不行就用光标下小控件的名称。
+/// 聚焦的紧凑输入框直接跳过，避免把输入框标签或占位符当作指向内容。
+pub(crate) fn pointed_by_uia(x: i32, y: i32) -> UiaPointResult {
     let _com = ComScope::enter();
-    let automation = automation().ok()?;
-    let leaf = info(&element_at(&automation, x, y).ok()?).ok()?;
-    if let Ok(line) = line_at(&automation, x, y) {
+    let Ok(automation) = automation() else { return UiaPointResult::Fallback(None) };
+    let Ok(leaf_element) = element_at(&automation, x, y) else {
+        return UiaPointResult::Fallback(None);
+    };
+    if unsafe { is_compact_focused_input(&automation, &leaf_element) } {
+        return UiaPointResult::FocusedInput;
+    }
+    let leaf = info(&leaf_element).ok();
+    if let Ok(line) = line_at_element(&automation, leaf_element.clone(), x, y) {
         if let Some(phrase) = super::dynamic::phrase_around(&line.line, line.offset) {
-            return Some((Some((phrase, PointSource::Text)), leaf));
+            return UiaPointResult::Found(phrase, PointSource::Text);
         }
     }
-    if leaf.contains(x, y) && leaf.rect[3] - leaf.rect[1] <= CONTROL_MAX_HEIGHT && !leaf.name.trim().is_empty() {
-        let width = (leaf.rect[2] - leaf.rect[0]).max(1) as f32;
-        let ratio = (x - leaf.rect[0]) as f32 / width;
-        if let Some(phrase) = super::dynamic::phrase_at(leaf.name.trim(), ratio) {
-            return Some((Some((phrase, PointSource::Control)), leaf));
+    let is_text_input = unsafe { is_text_input_control(&leaf_element) };
+    if let Some(leaf) = leaf.as_ref() {
+        if leaf.contains(x, y)
+            && leaf.rect[3] - leaf.rect[1] <= CONTROL_MAX_HEIGHT
+            && !is_text_input
+            && !leaf.name.trim().is_empty()
+        {
+            let width = (leaf.rect[2] - leaf.rect[0]).max(1) as f32;
+            let ratio = (x - leaf.rect[0]) as f32 / width;
+            if let Some(phrase) = super::dynamic::phrase_at(leaf.name.trim(), ratio) {
+                return UiaPointResult::Found(phrase, PointSource::Control);
+            }
         }
     }
-    Some((None, leaf))
+    UiaPointResult::Fallback(leaf)
 }
