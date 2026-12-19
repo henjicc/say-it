@@ -707,6 +707,15 @@ function InstalledRow({ plugin, manager, hardware, update, officialPluginUpdate,
       {pack?.keepLoaded && pack.residency?.state === "loading" && (
         <p role="status" className="mt-1 text-xs text-[var(--color-fg-subtle)]">{tr("models.plugins.loadingMemory")}</p>
       )}
+      {!pack?.keepLoaded && plugin.enabled && pack?.residency?.state === "loading" && (
+        <p role="status" className="mt-1 text-xs text-[var(--color-fg-subtle)]">{tr("models.plugins.autoLoadingMemory")}</p>
+      )}
+      {!pack?.keepLoaded && plugin.enabled && pack?.residency?.state === "loaded" && (
+        <p role="status" className="mt-1 text-xs text-[var(--color-fg-subtle)]">{tr("models.plugins.autoStandby")}</p>
+      )}
+      {!pack?.keepLoaded && plugin.enabled && pack?.residency?.state === "yielded" && (
+        <p role="status" className="mt-1 text-xs text-[var(--color-warn)]">{tr("models.plugins.yieldedForOthers")}</p>
+      )}
       {pack?.keepLoaded && plugin.enabled && pack.state === "ready" && pack.residency?.state === "unloaded" && (
         <p role="status" className="mt-1 text-xs text-[var(--color-fg-subtle)]">{tr("models.plugins.unusedDeferred")}</p>
       )}

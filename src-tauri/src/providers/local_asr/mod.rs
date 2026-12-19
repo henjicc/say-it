@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
-use crate::application::diagnostics::event as transcribe_event;
+use crate::application::diagnostics::{event as transcribe_event, redact_paths};
 use crate::cancellation::CancellationFlag;
 
 use serde_json::Value;

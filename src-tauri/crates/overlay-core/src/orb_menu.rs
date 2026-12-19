@@ -82,7 +82,7 @@ const POWER_ICON: SvgIcon = SvgIcon {
 /// 后端给的设置快照。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OrbMenuView {
-    /// 十分之一百分比，45 表示 4.5%。
+    /// 相对大小刻度，整数百分比 15..=100。
     pub size_percent: u16,
     pub size_range: (u16, u16),
     pub opacity: u8,
@@ -858,7 +858,7 @@ impl<T: TextEngine> OverlayModel<T> for OrbMenu {
             self.color(close_color, 1.0),
         );
         self.draw_mode_selector(canvas, &rows);
-        let size = format!("{:.1}%", f32::from(self.view.size_percent) / 10.0);
+        let size = format!("{}%", self.view.size_percent);
         self.draw_slider(canvas, Slider::Size, rows.size_label, loc.tr("大小", "大小", "Size"), &size);
         let opacity = format!("{}%", self.view.opacity);
         self.draw_slider(canvas, Slider::Opacity, rows.opacity_label, loc.tr("不透明度", "不透明度", "Opacity"), &opacity);
@@ -940,7 +940,7 @@ mod tests {
     fn view() -> OrbMenuView {
         OrbMenuView {
             size_percent: 45,
-            size_range: (25, 80),
+            size_range: (15, 100),
             opacity: 90,
             opacity_range: (40, 100),
             auto_enter: false,
@@ -1013,11 +1013,11 @@ mod tests {
         let (left, right) = OrbMenu::track(Slider::Size);
         assert_eq!(
             input(&mut model, UiInput::PointPress { id: ID_SIZE, point: Point::new(left - 30.0, y) }),
-            vec![OrbMenuAction::SetSize(25)]
+            vec![OrbMenuAction::SetSize(15)]
         );
         assert_eq!(
             input(&mut model, UiInput::PointDrag { id: ID_SIZE, point: Point::new(right + 30.0, y) }),
-            vec![OrbMenuAction::SetSize(80)]
+            vec![OrbMenuAction::SetSize(100)]
         );
         // 拖到同一个值不再重复发送。
         assert!(input(&mut model, UiInput::PointDrag { id: ID_SIZE, point: Point::new(right + 40.0, y) }).is_empty());
@@ -1028,7 +1028,7 @@ mod tests {
             ..view()
         };
         OverlayModel::<FakeText>::apply(&mut model, Command::Update(stale.clone()), &cx(&FakeText));
-        assert_eq!((model.view.size_percent, model.view.opacity), (80, 70));
+        assert_eq!((model.view.size_percent, model.view.opacity), (100, 70));
         input(&mut model, UiInput::PointRelease { id: ID_SIZE, point: Point::new(right, y) });
         OverlayModel::<FakeText>::apply(&mut model, Command::Update(stale), &cx(&FakeText));
         assert_eq!(model.view.size_percent, 45);
@@ -1052,7 +1052,7 @@ mod tests {
         assert_eq!(key(&mut model, Key::Tab, false), Vec::new());
         assert_eq!(model.focus, Some(ID_SIZE));
         assert_eq!(key(&mut model, Key::Right, false), vec![OrbMenuAction::SetSize(46)]);
-        assert_eq!(key(&mut model, Key::Home, false), vec![OrbMenuAction::SetSize(25)]);
+        assert_eq!(key(&mut model, Key::Home, false), vec![OrbMenuAction::SetSize(15)]);
         key(&mut model, Key::Tab, false);
         assert_eq!(key(&mut model, Key::PageUp, false), vec![OrbMenuAction::SetOpacity(100)]);
         key(&mut model, Key::Tab, false);

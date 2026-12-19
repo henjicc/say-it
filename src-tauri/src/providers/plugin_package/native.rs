@@ -546,7 +546,9 @@ fn prepare(
             let archive = stage.join("connector.sayit");
             let dir = stage.join("payload");
             fs::write(&archive, bytes).map_err(|e| e.to_string())?;
-            if extract_archive_capped(&archive, &dir, None, MAX_PREVIEW_UNCOMPRESSED_BYTES, true)? {
+            if extract_archive_capped(&archive, &dir, None, MAX_PREVIEW_UNCOMPRESSED_BYTES, true)?
+                .skipped_large_files
+            {
                 return Err("插件文件过大，模型包请在本地模型页管理".into());
             }
             let declaration = read_package_declaration(&dir)?;

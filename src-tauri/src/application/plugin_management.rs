@@ -212,12 +212,11 @@ pub(crate) fn sync_resident_models(
         .map_err(|_| "插件注册表锁失败")?;
     let providers = state.providers.lock().map_err(|_| "供应商配置锁失败")?;
     let models_in_use = collect_models_in_use(&app_settings, &profiles, &providers);
-    let (polish, recognizers): (Vec<_>, Vec<_>) = registry
-        .resident_model_specs(&providers, &models_in_use)
-        .into_iter()
-        .partition(|spec| spec.engine == crate::providers::local_llm::ENGINE);
-    crate::providers::local_llm::set_resident(polish.into_iter().next(), app);
-    local_asr_cache::reconcile(recognizers, app)
+    let pinned = registry.resident_model_specs(&providers, &models_in_use);
+    let auto = registry.auto_residency_model_specs(&providers, &models_in_use);
+    drop(providers);
+    drop(registry);
+    crate::application::model_residency::sync_models(app, pinned, auto)
 }
 
 #[tauri::command]
@@ -241,11 +240,13 @@ pub(crate) fn reload_provider_plugins(
     app: tauri::AppHandle,
     state: tauri::State<'_, RuntimeState>,
 ) -> Result<PluginRegistrySnapshot, String> {
+    let residency_suspension = crate::application::model_residency::suspend_all();
     let suspension = local_asr_cache::suspend_all()?;
     let registry = match load_registry(&app) {
         Ok(registry) => registry,
         Err(error) => {
             drop(suspension);
+            drop(residency_suspension);
             sync_resident_models(&app, &state)?;
             return Err(error);
         }
@@ -267,6 +268,7 @@ pub(crate) fn reload_provider_plugins(
         .map_err(|_| "供应商配置锁失败".to_string())?
         .clone();
     drop(suspension);
+    drop(residency_suspension);
     sync_resident_models(&app, &state)?;
     let snapshot = state
         .plugin_registry
@@ -318,16 +320,18 @@ pub(crate) async fn install_provider_plugin(
             }
             if target.is_model_pack || existing_is_model_pack {
                 touched_local_models = true;
+                let residency_guard = crate::application::model_residency::suspend(&target.plugin_id);
                 crate::providers::local_llm::release(Some(&target.plugin_id));
-                Some(local_asr_cache::suspend(&target.plugin_id)?)
+                Some((residency_guard, local_asr_cache::suspend(&target.plugin_id)?))
             } else {
                 None
             }
         }
         None => {
             touched_local_models = true;
+            let residency_guard = crate::application::model_residency::suspend_all();
             crate::providers::local_llm::release(None);
-            Some(local_asr_cache::suspend_all()?)
+            Some((residency_guard, local_asr_cache::suspend_all()?))
         }
     };
     let install_app = app.clone();
@@ -460,10 +464,12 @@ pub(crate) async fn download_model_pack_files(
         files: spec.files,
         params: spec.params,
     };
+    let residency_suspension = crate::application::model_residency::suspend(&plugin_id);
     crate::providers::local_llm::release(Some(&plugin_id));
     let suspension = local_asr_cache::suspend(&plugin_id)?;
     let result = model_download::download_pack(&app, &plugin_id, &spec.model_dir, &pack, &lease).await;
     drop(suspension);
+    drop(residency_suspension);
     match result {
         Ok(model_download::DownloadOutcome::Cancelled) if uninstall_on_cancel => {
             let outcome = uninstall_provider_plugin_inner(app, plugin_id, state);
@@ -498,6 +504,7 @@ pub(crate) fn set_provider_plugin_enabled(
         .ok_or_else(|| format!("插件 {plugin_id} 不存在"))?;
     if !enabled {
         crate::providers::local_llm::release(Some(&plugin_id));
+        let _ = local_asr_cache::evict_lingering_for(std::slice::from_ref(&plugin_id));
         if let Some(runtime) = runtime {
             plugin_runtime::drain_plugin_namespace(
                 &runtime.source_namespace,
@@ -570,6 +577,10 @@ pub(crate) fn set_provider_model_keep_loaded(
         }
         return Err(error);
     }
+    if !keep_loaded && release_now == Some(true) {
+        // 先将弹性托管切入冷却让出态再同步，避免同步立即重新预热或将状态卡在 loading。
+        crate::application::model_residency::mark_yielded(&plugin_id);
+    }
     sync_resident_models(&app, &state)?;
     if !keep_loaded && release_now == Some(true) {
         crate::providers::local_llm::release(Some(&plugin_id));
@@ -618,8 +629,9 @@ fn uninstall_provider_plugin_inner(
         }
     }
     let suspension = if is_model_pack {
+        let residency_guard = crate::application::model_residency::suspend(&plugin_id);
         crate::providers::local_llm::release(Some(&plugin_id));
-        Some(local_asr_cache::suspend(&plugin_id)?)
+        Some((residency_guard, local_asr_cache::suspend(&plugin_id)?))
     } else {
         None
     };

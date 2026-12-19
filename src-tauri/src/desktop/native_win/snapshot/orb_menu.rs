@@ -33,7 +33,7 @@ fn native_snapshot_orb_menu() {
 fn view() -> OrbMenuView {
     OrbMenuView {
         size_percent: 45,
-        size_range: (25, 80),
+        size_range: (15, 100),
         opacity: 90,
         opacity_range: (40, 100),
         auto_enter: false,

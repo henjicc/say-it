@@ -1289,6 +1289,24 @@ impl PluginRegistry {
         settings: &ProviderSettings,
         models_in_use: &HashSet<String>,
     ) -> Vec<LocalModelSpec> {
+        self.in_use_residency_specs(settings, models_in_use, true)
+    }
+
+    /// 处于「按需」模式（已启用但未开常驻）、权重就绪且正被功能选用的模型包，供弹性驻留托管在资源充裕时自动待命。
+    pub fn auto_residency_model_specs(
+        &self,
+        settings: &ProviderSettings,
+        models_in_use: &HashSet<String>,
+    ) -> Vec<LocalModelSpec> {
+        self.in_use_residency_specs(settings, models_in_use, false)
+    }
+
+    fn in_use_residency_specs(
+        &self,
+        settings: &ProviderSettings,
+        models_in_use: &HashSet<String>,
+        keep_loaded: bool,
+    ) -> Vec<LocalModelSpec> {
         let recognizer_in_use = |engines: &[&str]| {
             self.plugins.iter().any(|plugin| {
                 plugin
@@ -1321,14 +1339,14 @@ impl PluginRegistry {
                 if !in_use {
                     return None;
                 }
-                let enabled = settings.profiles.iter().any(|profile| {
+                let matched = settings.profiles.iter().any(|profile| {
                     profile.id == spec.provider_id
                         && profile.kind == format!("model-pack:{}", spec.plugin_id)
                         && profile.enabled
-                        && profile.keep_loaded
+                        && profile.keep_loaded == keep_loaded
                 });
                 let pack = plugin.manifest.model_pack.as_ref()?;
-                (enabled
+                (matched
                     && super::local_asr::cache::supports_residency(&spec.engine)
                     && super::model_download::inspect_pack(&spec.model_dir, pack).state == "ready")
                     .then_some(spec)

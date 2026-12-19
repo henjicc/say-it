@@ -125,7 +125,7 @@ function FloatingOrbMenuApp() {
 
       <div className="orb-menu-content">
         <label className="orb-menu-field">
-          <span><span>{t("assistant.orbMenu.size")}</span><output>{(appearance.sizePercent / 10).toFixed(1)}%</output></span>
+          <span><span>{t("assistant.orbMenu.size")}</span><output>{appearance.sizePercent}%</output></span>
           <RangeInput
             ariaLabel={t("assistant.orbMenu.sizeAria")}
             min={FLOATING_ORB_SIZE_PERCENT_RANGE.min}

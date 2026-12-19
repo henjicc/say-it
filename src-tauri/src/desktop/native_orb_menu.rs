@@ -73,6 +73,10 @@ pub(crate) fn native_orb_menu_hide() {
     }
 }
 
+pub(crate) fn native_orb_menu_is_visible() -> bool {
+    VISIBLE.load(Ordering::Acquire)
+}
+
 fn show_error(app: &AppHandle, error: String) {
     let settings = super::floating_orb::floating_orb_settings(app);
     native_orb_menu_update(super::floating_orb::orb_menu_view_for_app(

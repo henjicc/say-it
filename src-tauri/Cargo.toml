@@ -9,7 +9,7 @@ resolver = "2"
 
 [package]
 name = "say-it"
-version = "2.2.5"
+version = "2.2.9"
 description = "说吧!"
 authors = ["痕继痕迹"]
 license = "GPL-3.0-only"
@@ -76,7 +76,7 @@ arboard = { version = "3", default-features = false }
 cpal = "0.15"
 nnnoiseless = { version = "0.5", default-features = false }
 ebur128 = "0.1"
-symphonia = { version = "0.6.0", features = ["mp3", "aac", "isomp4"] }
+symphonia = { version = "0.6.0", features = ["all"] }
 audiopus = "0.2.0"
 fancy-regex = "0.14"
 # 读取系统代理，与 reqwest 建客户端时用的是同一套逻辑。

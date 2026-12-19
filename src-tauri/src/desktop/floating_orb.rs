@@ -17,12 +17,17 @@ pub(crate) const FLOATING_ORB_LABEL: &str = "floating-orb";
 pub(crate) const FLOATING_ORB_MENU_LABEL: &str = "floating-orb-menu";
 const DEFAULT_MARGIN: f64 = 24.0;
 const MIN_VISIBLE_EDGE: i32 = 16;
-/// 悬浮球实际像素尺寸的安全下限/上限，无论百分比与显示器如何组合都不会突破。
+/// 悬浮球实际像素尺寸的安全下限，保证在极小屏幕上依然清晰可点。
 const ORB_SIZE_PX_MIN: f64 = 28.0;
-const ORB_SIZE_PX_MAX: f64 = 72.0;
-/// 大小设置的取值范围，单位为十分之一百分比（25 = 2.5%，80 = 8.0%）。
-const ORB_SIZE_PERCENT_MIN: u16 = 25;
-const ORB_SIZE_PERCENT_MAX: u16 = 80;
+/// 相对大小设置的取值范围（整数百分比 15% ~ 100%）。
+const ORB_SIZE_PERCENT_MIN: u16 = 15;
+const ORB_SIZE_PERCENT_MAX: u16 = 100;
+/// 相对大小 15% ~ 100% 非线性等比映射到的屏幕短边占比区间（最小 2.5%，最大屏幕短边 1/3）。
+const ORB_SCREEN_RATIO_MIN: f64 = 0.025;
+const ORB_SCREEN_RATIO_MAX: f64 = 1.0 / 3.0;
+/// 旧版 schema（v5 及以前）存储的屏幕短边十分之一百分比范围（2.5% ~ 8.0%）。
+const LEGACY_ORB_SIZE_TENTHS_MIN: u16 = 25;
+const LEGACY_ORB_SIZE_TENTHS_MAX: u16 = 80;
 const ORB_OPACITY_MIN: u8 = 40;
 const ORB_OPACITY_MAX: u8 = 100;
 const ORB_GLASS_TINT_MAX: u8 = 40;
@@ -164,32 +169,62 @@ fn monitor_reference_extent(monitor: Option<&tauri::Monitor>) -> f64 {
         .unwrap_or(1080.0)
 }
 
-/// 把百分比大小换算为当前显示器下的逻辑像素边长，并夹在绝对安全范围内。
+/// 将 15..=100 的相对大小刻度按等比指数曲线映射为屏幕短边占比：
+/// 每 +1% 按恒定倍率平滑放大，小尺寸区细腻微调、大尺寸区可顺滑拉至屏幕短边 1/3。
+fn orb_screen_ratio(size_percent: u16) -> f64 {
+    let clamped = normalized_orb_size_percent(size_percent);
+    let progress = f64::from(clamped - ORB_SIZE_PERCENT_MIN)
+        / f64::from(ORB_SIZE_PERCENT_MAX - ORB_SIZE_PERCENT_MIN);
+    ORB_SCREEN_RATIO_MIN * (ORB_SCREEN_RATIO_MAX / ORB_SCREEN_RATIO_MIN).powf(progress)
+}
+
+/// 将 v5 及以前的「屏幕短边十分之一百分比」（25..=80，如 30 表示 3.0%）
+/// 迁移到新版 15..=100 非线性相对刻度，使老用户升级后视觉大小基本不变。
+pub(crate) fn migrate_legacy_orb_size_percent(legacy_value: u16) -> u16 {
+    let ratio = (f64::from(
+        legacy_value.clamp(LEGACY_ORB_SIZE_TENTHS_MIN, LEGACY_ORB_SIZE_TENTHS_MAX),
+    ) / 1000.0)
+        .clamp(ORB_SCREEN_RATIO_MIN, ORB_SCREEN_RATIO_MAX);
+    let progress = (ratio / ORB_SCREEN_RATIO_MIN).ln()
+        / (ORB_SCREEN_RATIO_MAX / ORB_SCREEN_RATIO_MIN).ln();
+    let mapped = f64::from(ORB_SIZE_PERCENT_MIN)
+        + progress * f64::from(ORB_SIZE_PERCENT_MAX - ORB_SIZE_PERCENT_MIN);
+    normalized_orb_size_percent(mapped.round() as u16)
+}
+
+/// 把相对大小百分比按非线性曲线换算为当前显示器下的逻辑像素边长，
+/// 下限保底 28 DIP，上限仅约束不超过当前显示器短边。
 fn orb_window_extent(size_percent: u16, monitor: Option<&tauri::Monitor>) -> f64 {
-    let percent = normalized_orb_size_percent(size_percent) as f64 / 10.0;
     let reference = monitor_reference_extent(monitor);
-    let extent = (reference * percent / 100.0).clamp(ORB_SIZE_PX_MIN, ORB_SIZE_PX_MAX);
+    let max_extent = reference.max(ORB_SIZE_PX_MIN);
+    let extent = (reference * orb_screen_ratio(size_percent)).clamp(ORB_SIZE_PX_MIN, max_extent);
     #[cfg(windows)]
     let extent = windows_orb_extent(
         extent,
         monitor.map_or(1.0, |monitor| monitor.scale_factor()),
+        max_extent,
     );
     extent
 }
 
 #[cfg(windows)]
-fn windows_orb_extent(extent: f64, scale: f64) -> f64 {
+fn windows_orb_extent(extent: f64, scale: f64, max_extent: f64) -> f64 {
     // 同时对齐 CSS 和物理像素，而不是只取整 DIP：150% 下 65 DIP 会变成
     // 98px 窗口，但 WebView2 的绘制区域会向上取到 99px，裁掉右侧和底部。
-    // 在允许范围内选最近的双重整数尺寸（150% 为偶数 DIP，125% 为 4 的倍数）。
-    (ORB_SIZE_PX_MIN as u32..=ORB_SIZE_PX_MAX as u32)
+    // 在目标值邻域内选最近的双重整数尺寸（150% 为偶数 DIP，125% 为 4 的倍数）。
+    let min_dip = ORB_SIZE_PX_MIN as u32;
+    let max_dip = max_extent.floor().max(ORB_SIZE_PX_MIN) as u32;
+    let center = extent.round().clamp(ORB_SIZE_PX_MIN, max_extent) as u32;
+    let low = center.saturating_sub(20).max(min_dip);
+    let high = center.saturating_add(20).min(max_dip);
+    (low..=high)
         .map(f64::from)
         .filter(|logical| {
             let physical = logical * scale;
             (physical - physical.round()).abs() < 1e-6
         })
         .min_by(|a, b| (a - extent).abs().total_cmp(&(b - extent).abs()))
-        .unwrap_or_else(|| extent.round())
+        .unwrap_or_else(|| extent.round().clamp(ORB_SIZE_PX_MIN, f64::from(max_dip)))
 }
 
 fn any_existing_window(app: &tauri::AppHandle) -> Option<tauri::WebviewWindow> {
@@ -1044,6 +1079,7 @@ fn resize_native_orb(app: &tauri::AppHandle, size_percent: u16) -> Result<(), St
 /// 原生悬浮球开始拖拽（原生窗口过程调用）：抑制主窗口重开并标记
 /// 「这次位置变化是用户亲手拖出来的」。
 pub(crate) fn native_orb_drag_started(app: &tauri::AppHandle) {
+    crate::desktop::native_orb_menu::native_orb_menu_hide();
     mark_floating_orb_interaction(app);
     app.state::<RuntimeState>()
         .floating_orb_runtime
@@ -1318,6 +1354,17 @@ pub(crate) fn sync_floating_orb_window(app: &tauri::AppHandle) -> Result<(), Str
             let _ = dismiss_floating_orb_menu_window(&menu);
         }
         crate::desktop::native_orb_menu::native_orb_menu_hide();
+        let runtime = &app.state::<RuntimeState>().floating_orb_runtime;
+        if runtime.armed.swap(false, Ordering::AcqRel) {
+            runtime.armed_generation.fetch_add(1, Ordering::AcqRel);
+            runtime.transition_generation.fetch_add(1, Ordering::AcqRel);
+            if let Ok(mut target) = runtime.armed_target.lock() {
+                *target = None;
+            }
+            runtime.transient.store(false, Ordering::Release);
+            emit_state(app, "idle", None);
+            crate::desktop::mouse_gesture::resume_detection(app);
+        }
         if use_native_orb() {
             if !app
                 .state::<RuntimeState>()
@@ -1692,6 +1739,14 @@ pub(crate) fn hide_floating_orb_menu(app: tauri::AppHandle) -> Result<(), String
         dismiss_floating_orb_menu_window(&menu)?;
     }
     Ok(())
+}
+
+fn is_floating_orb_menu_visible(app: &tauri::AppHandle) -> bool {
+    if use_native_orb() {
+        return crate::desktop::native_orb_menu::native_orb_menu_is_visible();
+    }
+    app.get_webview_window(FLOATING_ORB_MENU_LABEL)
+        .is_some_and(|window| window.is_visible().unwrap_or(false))
 }
 
 fn floating_orb_open_main_window_inner(app: tauri::AppHandle) -> Result<(), String> {
@@ -2308,6 +2363,7 @@ async fn prepare_transient_orb(
     initial_message: Option<&str>,
     initial_interactive: bool,
 ) -> Result<OrbUi, String> {
+    let _ = hide_floating_orb_menu(app.clone());
     let state = app.state::<RuntimeState>();
     state
         .floating_orb_runtime
@@ -2370,7 +2426,12 @@ async fn start_mouse_gesture_dictation(
     crate::application::dictation::start_from_mouse_gesture(app, target, target_confirmed).await
 }
 
-/// 将已经可见的临时悬浮球原地切入待命态（鼠标停留常驻，离开 2s 自动收起，单击直接开始下一轮语音输入）。
+/// 手势唤出待命球只要指针停在球上、正在拖动或右键设置面板仍打开，就视为使用中不触发自动收起。
+fn is_armed_orb_engaged(cursor_over_orb: bool, dragging: bool, menu_visible: bool) -> bool {
+    cursor_over_orb || dragging || menu_visible
+}
+
+/// 将已经可见的临时悬浮球原地切入待命态（鼠标停留或打开菜单期间常驻，离开 2s 自动收起，单击直接开始下一轮语音输入）。
 fn arm_transient_orb_in_place(
     app: &tauri::AppHandle,
     ui: &OrbUi,
@@ -2403,10 +2464,12 @@ fn arm_transient_orb_in_place(
             {
                 return;
             }
-            // 拖动期间原生悬浮球的矩形要到松手才更新，指针判定会落空，单独算作停留。
-            if is_cursor_over_floating_orb(&watch_app)
-                || runtime.dragged_by_user.load(Ordering::Acquire)
-            {
+            // 拖动期间原生悬浮球的矩形要到松手才更新，指针判定会落空；打开右键菜单时指针会移到面板上，均算作停留。
+            if is_armed_orb_engaged(
+                is_cursor_over_floating_orb(&watch_app),
+                runtime.dragged_by_user.load(Ordering::Acquire),
+                is_floating_orb_menu_visible(&watch_app),
+            ) {
                 last_engaged = Instant::now();
             } else if last_engaged.elapsed() >= Duration::from_millis(ORB_ARMED_LEAVE_DISMISS_MS) {
                 if runtime.armed.swap(false, Ordering::AcqRel) {
@@ -2561,6 +2624,7 @@ pub(crate) fn emit_floating_orb_waveform(app: &tauri::AppHandle, level: f32, pea
 
 #[tauri::command]
 pub(crate) async fn floating_orb_activate(app: tauri::AppHandle) -> Result<(), String> {
+    let _ = hide_floating_orb_menu(app.clone());
     let runtime = &app.state::<RuntimeState>().floating_orb_runtime;
     let was_armed = runtime.armed.swap(false, Ordering::AcqRel);
     let is_transient = runtime.transient.load(Ordering::Acquire);
@@ -2717,15 +2781,15 @@ pub(crate) async fn floating_orb_dismiss_error(app: tauri::AppHandle) -> Result<
 }
 
 /// 临时悬浮球在快捷回车窗口内右键时，先放弃回车并原地退回麦克风待命态以便续录；
-/// 待命态再次右键（或常驻球/其他收尾态）则直接收起/归位。
+/// 其它识别收尾反馈态（或常驻球）右键则直接收起/归位。
 fn should_rearm_transient_on_dismiss_submit(transient: bool, had_active_submit: bool) -> bool {
     transient && had_active_submit
 }
 
 /// 听写完成、悬浮球正显示"可点击发送回车"时，右键放弃回车：
-/// - 临时悬浮球原地切回待命态（麦克风图标，左键可直接续录，再次右键关闭）；
+/// - 临时悬浮球原地切回待命态（麦克风图标，左键可直接续录，右键可打开设置面板，移开 2s 自动收起）；
 /// - 常驻悬浮球直接回到 idle（麦克风图标）；
-/// - 临时悬浮球在待命态或其它收尾态右键时立即关闭/归位。
+/// - 临时悬浮球在其它识别收尾反馈态右键时立即关闭/归位。
 #[tauri::command]
 pub(crate) fn floating_orb_dismiss_submit_enter(app: tauri::AppHandle) -> Result<(), String> {
     let runtime = &app.state::<RuntimeState>().floating_orb_runtime;
@@ -2980,21 +3044,24 @@ mod tests {
         assert_eq!(normalized_orb_opacity(85), 85);
         assert_eq!(normalized_orb_opacity(20), ORB_OPACITY_MIN);
         assert_eq!(normalized_orb_opacity(120), ORB_OPACITY_MAX);
-        // Windows 对齐整数 CSS 像素；其他平台保留原有的小数尺寸。
-        assert_eq!(
-            orb_window_extent(45, None),
-            if cfg!(windows) { 49.0 } else { 48.6 }
-        );
+        // 非线性等比曲线：前半段增量温和，后半段可平滑拉至屏幕短边 1/3（无 72px 硬上限）。
+        let small_step = orb_screen_ratio(25) - orb_screen_ratio(15);
+        let large_step = orb_screen_ratio(100) - orb_screen_ratio(90);
+        assert!(large_step > small_step * 4.0);
+        assert!((orb_screen_ratio(ORB_SIZE_PERCENT_MIN) - ORB_SCREEN_RATIO_MIN).abs() < 1e-9);
+        assert!((orb_screen_ratio(ORB_SIZE_PERCENT_MAX) - ORB_SCREEN_RATIO_MAX).abs() < 1e-9);
     }
 
     #[cfg(windows)]
     #[test]
     fn windows_orb_extent_does_not_round_a_css_circle_outside_its_window() {
+        let max_extent = 1080.0;
         for scale in [1.0, 1.25, 1.5, 1.75, 2.0, 2.25, 2.5, 2.75, 3.0] {
-            for tenth in 280..=720 {
-                let extent = windows_orb_extent(tenth as f64 / 10.0, scale);
+            for percent in ORB_SIZE_PERCENT_MIN..=ORB_SIZE_PERCENT_MAX {
+                let raw = (max_extent * orb_screen_ratio(percent)).clamp(ORB_SIZE_PX_MIN, max_extent);
+                let extent = windows_orb_extent(raw, scale, max_extent);
                 assert_eq!(extent.fract(), 0.0);
-                assert!((ORB_SIZE_PX_MIN..=ORB_SIZE_PX_MAX).contains(&extent));
+                assert!((ORB_SIZE_PX_MIN..=max_extent).contains(&extent));
                 let physical = tauri::LogicalSize::new(extent, extent).to_physical::<u32>(scale);
                 assert_eq!(physical.width as f64, extent * scale);
                 assert_eq!(physical.height, physical.width);
@@ -3005,20 +3072,22 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn windows_fractional_scale_avoids_the_reported_98px_viewport() {
-        assert_eq!(windows_orb_extent(64.8, 1.5), 64.0);
-        assert_eq!(windows_orb_extent(48.6, 1.25), 48.0);
+        assert_eq!(windows_orb_extent(64.8, 1.5, 1080.0), 64.0);
+        assert_eq!(windows_orb_extent(48.6, 1.25, 1080.0), 48.0);
+        assert_eq!(windows_orb_extent(360.0, 1.5, 1080.0), 360.0);
     }
 
     #[test]
-    fn orb_extent_is_clamped_to_absolute_pixel_bounds() {
-        assert_eq!(
-            orb_window_extent(ORB_SIZE_PERCENT_MAX, None),
-            ORB_SIZE_PX_MAX
-        );
-        assert_eq!(
-            orb_window_extent(ORB_SIZE_PERCENT_MIN, None),
-            ORB_SIZE_PX_MIN
-        );
+    fn orb_extent_reaches_one_third_screen_without_72px_cap_and_migrates_legacy_sizes() {
+        // 无显示器信息时回退到 1080 逻辑短边：最大 100% 对应 1/3 屏高（360 DIP），最小保底 28 DIP。
+        assert_eq!(orb_window_extent(ORB_SIZE_PERCENT_MAX, None), 360.0);
+        assert_eq!(orb_window_extent(ORB_SIZE_PERCENT_MIN, None), ORB_SIZE_PX_MIN);
+        assert!(orb_window_extent(60, None) > 72.0);
+        // 旧版 25..=80（2.5%..=8.0%）映射到新版 15..=100 后屏占比基本一致。
+        assert_eq!(migrate_legacy_orb_size_percent(25), 15);
+        assert_eq!(migrate_legacy_orb_size_percent(30), 21);
+        assert_eq!(migrate_legacy_orb_size_percent(45), 34);
+        assert_eq!(migrate_legacy_orb_size_percent(80), 53);
     }
 
     #[test]
@@ -3300,6 +3369,14 @@ mod tests {
         assert!(should_ignore_mouse_gesture_while_armed(true, true));
         assert!(!should_ignore_mouse_gesture_while_armed(true, false));
         assert!(!should_ignore_mouse_gesture_while_armed(false, true));
+    }
+
+    #[test]
+    fn armed_orb_stays_visible_while_hovered_dragged_or_menu_open() {
+        assert!(is_armed_orb_engaged(true, false, false));
+        assert!(is_armed_orb_engaged(false, true, false));
+        assert!(is_armed_orb_engaged(false, false, true));
+        assert!(!is_armed_orb_engaged(false, false, false));
     }
 
     #[test]

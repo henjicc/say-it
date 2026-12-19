@@ -135,6 +135,9 @@ pub(crate) struct Engine {
     context_tokens: usize,
     draft_tokens: usize,
     on_gpu: bool,
+    gpu_device: Option<String>,
+    gpu_total_mb: u64,
+    gpu_free_mb: u64,
     checkpoints: [Checkpoint; 2],
     /// 供输入法屏幕上下文复用的独立命名状态快照，不干扰听写 `HEAD/BODY` 检查点。
     ime_prefix_checkpoint: Option<NamedCheckpoint>,
@@ -304,10 +307,52 @@ fn common_prefix(a: &[i32], b: &[i32]) -> usize {
     a.iter().zip(b).take_while(|(x, y)| x == y).count()
 }
 
+/// 查询当前已注册的首选 GPU/核显设备名称与显存（MB），用于诊断排查选卡与显存余量。
+unsafe fn query_gpu_device() -> (Option<String>, u64, u64) {
+    let dev = {
+        let discrete = sys::ggml_backend_dev_by_type(sys::GGML_BACKEND_DEVICE_TYPE_GPU);
+        if !discrete.is_null() {
+            discrete
+        } else {
+            sys::ggml_backend_dev_by_type(sys::GGML_BACKEND_DEVICE_TYPE_IGPU)
+        }
+    };
+    if dev.is_null() {
+        return (None, 0, 0);
+    }
+    let name_ptr = {
+        let desc = sys::ggml_backend_dev_description(dev);
+        if !desc.is_null() {
+            desc
+        } else {
+            sys::ggml_backend_dev_name(dev)
+        }
+    };
+    let name = (!name_ptr.is_null())
+        .then(|| std::ffi::CStr::from_ptr(name_ptr).to_string_lossy().trim().to_string())
+        .filter(|s| !s.is_empty());
+    let mut free = 0usize;
+    let mut total = 0usize;
+    sys::ggml_backend_dev_memory(dev, &mut free, &mut total);
+    (name, (total as u64) / (1024 * 1024), (free as u64) / (1024 * 1024))
+}
+
 impl Engine {
     /// 模型是否跑在显卡上。
     pub(crate) fn on_gpu(&self) -> bool {
         self.on_gpu
+    }
+
+    pub(crate) fn gpu_device(&self) -> Option<&str> {
+        self.gpu_device.as_deref()
+    }
+
+    pub(crate) fn gpu_total_mb(&self) -> u64 {
+        self.gpu_total_mb
+    }
+
+    pub(crate) fn gpu_free_mb(&self) -> u64 {
+        self.gpu_free_mb
     }
 
     pub(crate) fn load_stages(&self) -> [u64; 3] {
@@ -385,6 +430,9 @@ impl Engine {
                 context_tokens: request.context_tokens as usize,
                 draft_tokens: request.draft_tokens as usize,
                 on_gpu,
+                gpu_device: None,
+                gpu_total_mb: 0,
+                gpu_free_mb: 0,
                 checkpoints: Default::default(),
                 ime_prefix_checkpoint: None,
                 load_stages: [model_ms, started.elapsed().as_millis() as u64 - model_ms, 0],
@@ -392,6 +440,12 @@ impl Engine {
             let warm_started = Instant::now();
             engine.warm_up()?;
             engine.load_stages[2] = warm_started.elapsed().as_millis() as u64;
+            if on_gpu {
+                let (gpu_device, gpu_total_mb, gpu_free_mb) = query_gpu_device();
+                engine.gpu_device = gpu_device;
+                engine.gpu_total_mb = gpu_total_mb;
+                engine.gpu_free_mb = gpu_free_mb;
+            }
             #[cfg(windows)]
             if on_gpu {
                 release_load_pages();
@@ -406,11 +460,26 @@ impl Engine {
             return Err("模型预热分词结果为空".into());
         };
         // 后端第一次遇到某个输出位置数要花几百毫秒做准备，生成阶段只用这几种，加载时各跑一遍。
-        let mut sizes = vec![1, 1 + self.short_draft(), 1 + self.draft_tokens];
-        sizes.dedup();
-        for size in sizes {
+        let mut decode_sizes = vec![1, 1 + self.short_draft(), 1 + self.draft_tokens];
+        decode_sizes.dedup();
+        for size in decode_sizes {
             self.decode(&vec![filler_token; size], 0, true)?;
             unsafe { sys::llama_memory_clear(sys::llama_get_memory(self.context), true) };
+        }
+        // Vulkan 后端（尤其启用 coopmat/coopmat2 时）首次遇到中/大批量 prefill 会现场编译着色器管线；
+        // 在后台加载期把预填充常用的 64 与 512（默认 n_ubatch）档位一并预热，避免首次松手润色撞上十余秒卡顿。
+        if self.on_gpu {
+            let mut prefill_sizes = vec![
+                SPECULATIVE_PREFILL_CHUNK.min(self.context_tokens),
+                512usize.min(self.context_tokens),
+            ];
+            prefill_sizes.dedup();
+            for size in prefill_sizes {
+                if size > 1 + self.draft_tokens {
+                    self.decode(&vec![filler_token; size], 0, false)?;
+                    unsafe { sys::llama_memory_clear(sys::llama_get_memory(self.context), true) };
+                }
+            }
         }
         Ok(())
     }

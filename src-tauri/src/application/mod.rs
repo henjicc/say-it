@@ -26,6 +26,7 @@ pub(crate) mod local_rules_engine;
 pub(crate) mod local_rules_schema;
 pub(crate) mod mcp_bridge;
 pub(crate) mod meeting;
+pub(crate) mod model_residency;
 pub(crate) mod performance;
 #[cfg(feature = "performance-acceptance")]
 pub(crate) mod performance_acceptance;

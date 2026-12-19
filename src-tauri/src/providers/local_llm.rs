@@ -6,7 +6,7 @@ mod prompt;
 pub(crate) use prompt::*;
 use super::plugin::LocalModelSpec;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -56,15 +56,17 @@ pub(crate) fn bundled_engine_path() -> PathBuf {
     let suffix = std::env::consts::EXE_SUFFIX;
     #[cfg(debug_assertions)]
     {
+        let sidecar = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("binaries")
+            .join(format!("sayit-llm-{TRIPLE}{suffix}"));
+        if sidecar.is_file() {
+            return sidecar;
+        }
         return std::env::current_exe()
             .ok()
             .and_then(|path| path.parent().map(|parent| parent.join(format!("sayit-llm{suffix}"))))
             .filter(|path| path.is_file())
-            .unwrap_or_else(|| {
-                PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                    .join("binaries")
-                    .join(format!("sayit-llm-{TRIPLE}{suffix}"))
-            });
+            .unwrap_or(sidecar);
     }
     #[cfg(not(debug_assertions))]
     {
@@ -677,6 +679,78 @@ struct Runtime {
     #[cfg_attr(not(windows), allow(dead_code))]
     ime_arbiter: PriorityArbiter,
     asr_gpu: Mutex<AsrGpu>,
+    metrics: Mutex<DiagnosticMetrics>,
+}
+
+const MAX_RUN_SAMPLES: usize = 10;
+
+#[derive(Clone, Debug, Default)]
+struct LoadSample {
+    plugin_id: String,
+    gpu: bool,
+    gpu_device: Option<String>,
+    gpu_total_mb: u64,
+    gpu_free_mb: u64,
+    load_ms: u64,
+}
+
+#[derive(Clone, Debug)]
+struct RunSample {
+    plugin_id: String,
+    prompt_tokens: u64,
+    prompt_evaluated: u64,
+    output_tokens: u64,
+    forward_passes: u64,
+    prompt_ms: f64,
+    generate_ms: f64,
+}
+
+#[derive(Default)]
+struct DiagnosticMetrics {
+    last_load: Option<LoadSample>,
+    recent_runs: VecDeque<RunSample>,
+}
+
+/// 供诊断摘要与诊断包读取最近加载与正式润色性能统计（纯数字与设备名，不含任何用户文本）。
+pub(crate) fn diagnostic_metrics() -> Value {
+    let Ok(metrics) = runtime().metrics.lock() else {
+        return json!({});
+    };
+    let last_load = metrics.last_load.as_ref().map(|sample| {
+        json!({
+            "pluginId": sample.plugin_id,
+            "gpu": sample.gpu,
+            "gpuDevice": sample.gpu_device,
+            "gpuTotalMb": sample.gpu_total_mb,
+            "gpuFreeMb": sample.gpu_free_mb,
+            "loadMs": sample.load_ms,
+        })
+    });
+    let recent_runs: Vec<Value> = metrics
+        .recent_runs
+        .iter()
+        .map(|run| {
+            let tok_per_sec = if run.generate_ms > 0.0 {
+                Some(((run.output_tokens as f64) * 1000.0 / run.generate_ms * 10.0).round() / 10.0)
+            } else {
+                None
+            };
+            json!({
+                "pluginId": run.plugin_id,
+                "promptTokens": run.prompt_tokens,
+                "promptEvaluated": run.prompt_evaluated,
+                "outputTokens": run.output_tokens,
+                "forwardPasses": run.forward_passes,
+                "promptMs": run.prompt_ms.round(),
+                "generateMs": run.generate_ms.round(),
+                "tokensPerSec": tok_per_sec,
+            })
+        })
+        .collect();
+    json!({
+        "lastLoad": last_load,
+        "recentRuns": recent_runs,
+    })
 }
 
 /// 本地识别在显卡上运行的次数，以及把这件事告诉听写整理进程的通道。
@@ -725,6 +799,7 @@ impl Drop for AsrGpuTurn {
 #[derive(Default)]
 struct Resident {
     plugin_id: Option<String>,
+    loading: bool,
     load_error: Option<String>,
 }
 
@@ -741,6 +816,7 @@ fn runtime() -> &'static Runtime {
         arbiter: PriorityArbiter::default(),
         ime_arbiter: PriorityArbiter::default(),
         asr_gpu: Mutex::default(),
+        metrics: Mutex::default(),
     })
 }
 
@@ -1150,11 +1226,19 @@ async fn spawn_process(
     let mut stdin = child.stdin.take().ok_or("本地整理模型进程没有输入管道")?;
     let stdout = child.stdout.take().ok_or("本地整理模型进程没有输出管道")?;
     let stderr = child.stderr.take().ok_or("本地整理模型进程没有错误输出管道")?;
-    // 推理库只把警告和错误写到这里，比如显存不够时的原因。
+    // 推理库只把警告和错误写到这里，比如显存不够时的原因。使用 engineLog 键避免被通用 message 脱敏规则误杀，同时脱敏路径中的本机用户名。
     tauri::async_runtime::spawn(async move {
         let mut lines = BufReader::new(stderr).lines();
         while let Ok(Some(line)) = lines.next_line().await {
-            crate::application::diagnostics::event("warn", "localLlm.engine", json!({"message":line}));
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            crate::application::diagnostics::event(
+                "warn",
+                "localLlm.engine",
+                json!({"engineLog": crate::application::diagnostics::redact_paths(trimmed)}),
+            );
         }
     });
     let (commands, mut queue) = mpsc::unbounded_channel::<String>();
@@ -1202,10 +1286,34 @@ async fn spawn_process(
     )
     .await?;
     let on_gpu = loaded["gpu"].as_bool() == Some(true);
+    let gpu_device = loaded["gpuDevice"].as_str().map(str::to_string);
+    let gpu_total_mb = loaded["gpuTotalMb"].as_u64().unwrap_or(0);
+    let gpu_free_mb = loaded["gpuFreeMb"].as_u64().unwrap_or(0);
+    let load_ms = loaded["loadMs"].as_u64().unwrap_or(0);
+    if log_event == "localLlm.loaded" {
+        if let Ok(mut metrics) = runtime().metrics.lock() {
+            metrics.last_load = Some(LoadSample {
+                plugin_id: plugin_id.clone(),
+                gpu: on_gpu,
+                gpu_device: gpu_device.clone(),
+                gpu_total_mb,
+                gpu_free_mb,
+                load_ms,
+            });
+        }
+    }
     crate::application::diagnostics::event(
         "info",
         log_event,
-        json!({"pluginId":plugin_id,"loadMs":loaded["loadMs"],"stagesMs":loaded["stagesMs"],"gpu":on_gpu}),
+        json!({
+            "pluginId": plugin_id,
+            "loadMs": load_ms,
+            "stagesMs": loaded["stagesMs"],
+            "gpu": on_gpu,
+            "gpuDevice": gpu_device,
+            "gpuTotalMb": gpu_total_mb,
+            "gpuFreeMb": gpu_free_mb,
+        }),
     );
     Ok(Process {
         child,
@@ -1245,10 +1353,17 @@ async fn ensure_loaded(spec: &LocalModelSpec) -> Result<(Link, bool), String> {
 static IDLE_REAPER_RUNNING: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
-struct IdleReaperGuard;
+struct IdleReaperGuard(bool);
+impl IdleReaperGuard {
+    fn disarm(&mut self) {
+        self.0 = false;
+    }
+}
 impl Drop for IdleReaperGuard {
     fn drop(&mut self) {
-        IDLE_REAPER_RUNNING.store(false, std::sync::atomic::Ordering::Release);
+        if self.0 {
+            IDLE_REAPER_RUNNING.store(false, std::sync::atomic::Ordering::Release);
+        }
     }
 }
 
@@ -1268,7 +1383,7 @@ fn ensure_idle_reaper_running() {
 
 /// 进程级单实例闲置回收器：闲置满 `LINGER` 且未配置常驻时结束本地推理子进程。
 async fn release_when_idle() {
-    let _guard = IdleReaperGuard;
+    let mut guard = IdleReaperGuard(true);
     loop {
         let idle = runtime()
             .last_used
@@ -1280,8 +1395,9 @@ async fn release_when_idle() {
         }
         let mut process = runtime().process.lock().await;
         if process.is_none() {
-            // 在持有 process 锁期间清零标记，防止退出释放锁与 ensure_loaded 获取锁之间丢失回收器。
+            // 在持有 process 锁期间清零标记并解除 Drop 守卫，防止退出后覆写新回收器的运行标志。
             IDLE_REAPER_RUNNING.store(false, std::sync::atomic::Ordering::Release);
+            guard.disarm();
             return;
         }
         // 等锁的这会儿可能刚好又有人用上了。
@@ -1298,9 +1414,10 @@ async fn release_when_idle() {
             tokio::time::sleep(LINGER).await;
             continue;
         }
-        // 丢掉句柄即结束进程，显存随之释放；同样在锁内清零标志保证与 ensure_loaded 原子交接。
+        // 丢掉句柄即结束进程，显存随之释放；同样在锁内清零标志并解除 Drop 守卫，保证与 ensure_loaded 原子交接。
         *process = None;
         IDLE_REAPER_RUNNING.store(false, std::sync::atomic::Ordering::Release);
+        guard.disarm();
         return;
     }
 }
@@ -1389,19 +1506,43 @@ async fn run(
     // 保留引擎原始输出写入缓存，让 v12 开头 `\n</think>\n<dictate>` 与下一轮草稿 token 对齐；
     // 面向调用方的修剪由 `parse_output` 统一完成。
     let output = reply["text"].as_str().unwrap_or_default().to_string();
+    let prompt_tokens = reply["promptTokens"].as_u64().unwrap_or(0);
+    let prompt_evaluated = reply["promptEvaluated"].as_u64().unwrap_or(0);
+    let output_tokens = reply["outputTokens"].as_u64().unwrap_or(0);
+    let forward_passes = reply["forwardPasses"].as_u64().unwrap_or(0);
+    let prompt_ms = reply["promptMs"].as_f64().unwrap_or(0.0);
+    let generate_ms = reply["generateMs"].as_f64().unwrap_or(0.0);
     crate::application::diagnostics::event(
-        "debug",
+        "info",
         "localLlm.run",
         json!({
-            "promptTokens":reply["promptTokens"],
-            "promptEvaluated":reply["promptEvaluated"],
-            "outputTokens":reply["outputTokens"],
-            "forwardPasses":reply["forwardPasses"],
-            "promptMs":reply["promptMs"],
-            "generateMs":reply["generateMs"],
-            "previousChars":previous.chars().count(),
+            "pluginId": spec.plugin_id,
+            "speculative": speculative,
+            "promptTokens": prompt_tokens,
+            "promptEvaluated": prompt_evaluated,
+            "outputTokens": output_tokens,
+            "forwardPasses": forward_passes,
+            "promptMs": prompt_ms,
+            "generateMs": generate_ms,
+            "previousChars": previous.chars().count(),
         }),
     );
+    if !speculative {
+        if let Ok(mut metrics) = runtime().metrics.lock() {
+            if metrics.recent_runs.len() >= MAX_RUN_SAMPLES {
+                metrics.recent_runs.pop_front();
+            }
+            metrics.recent_runs.push_back(RunSample {
+                plugin_id: spec.plugin_id.clone(),
+                prompt_tokens,
+                prompt_evaluated,
+                output_tokens,
+                forward_passes,
+                prompt_ms,
+                generate_ms,
+            });
+        }
+    }
     if let Ok(mut memo) = runtime().memo.lock() {
         *memo = Some(Memo {
             model,
@@ -1544,11 +1685,18 @@ pub(crate) async fn summarize(
 /// 设置要常驻的模型包并立即加载；`None` 取消常驻，已加载的进程按闲置时间照常回收。
 pub(crate) fn set_resident(spec: Option<LocalModelSpec>, app: &tauri::AppHandle) {
     let plugin_id = spec.as_ref().map(|spec| spec.plugin_id.clone());
+    let already_loaded = plugin_id.as_deref().is_some_and(has_loaded_plugin);
     if let Ok(mut resident) = runtime().resident.lock() {
-        if resident.plugin_id == plugin_id {
+        if resident.plugin_id == plugin_id
+            && (plugin_id.is_none() || resident.loading || already_loaded)
+        {
             return;
         }
-        *resident = Resident { plugin_id, load_error: None };
+        *resident = Resident {
+            plugin_id,
+            loading: spec.is_some(),
+            load_error: None,
+        };
     }
     let Some(spec) = spec else {
         return;
@@ -1556,10 +1704,20 @@ pub(crate) fn set_resident(spec: Option<LocalModelSpec>, app: &tauri::AppHandle)
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         let error = ensure_loaded(&spec).await.err();
-        if let Ok(mut resident) = runtime().resident.lock() {
+        let still_wanted = if let Ok(mut resident) = runtime().resident.lock() {
             if resident.plugin_id.as_deref() == Some(&spec.plugin_id) {
+                resident.loading = false;
                 resident.load_error = error;
+                true
+            } else {
+                false
             }
+        } else {
+            false
+        };
+        if !still_wanted {
+            // 后台加载期间已被取消常驻、让出或停用：立即释放刚加载的进程，防止残留占显存。
+            let _ = release_if_idle(&spec.plugin_id);
         }
         use tauri::Emitter;
         if let Err(error) = app.emit("plugin-registry-changed", ()) {
@@ -1568,24 +1726,78 @@ pub(crate) fn set_resident(spec: Option<LocalModelSpec>, app: &tauri::AppHandle)
     });
 }
 
-/// 插件面板显示的常驻状态。
+/// 错峰等待加载新润色模型前，若当前常驻意图指向另一个旧模型，立即清除旧常驻意图。
+pub(crate) fn clear_resident_if_different(expected_plugin_id: &str) {
+    if let Ok(mut resident) = runtime().resident.lock() {
+        if resident
+            .plugin_id
+            .as_deref()
+            .is_some_and(|id| id != expected_plugin_id)
+        {
+            *resident = Resident::default();
+        }
+    }
+}
+
+/// 插件面板显示的常驻/自动待命状态。
 pub(crate) fn residency(spec: &LocalModelSpec) -> super::local_asr::cache::ResidencyStatus {
     let status = |state: &str, error| super::local_asr::cache::ResidencyStatus { state: state.into(), error };
     // 进程锁只在加载期间被长时间占着，拿不到就是正在加载。
-    let loaded = runtime()
-        .process
-        .try_lock()
-        .map(|slot| slot.as_ref().is_some_and(|process| process.plugin_id == spec.plugin_id));
+    let loaded = runtime().process.try_lock().map(|mut slot| {
+        let exited = slot
+            .as_mut()
+            .is_some_and(|process| !matches!(process.child.try_wait(), Ok(None)));
+        if exited {
+            *slot = None;
+        }
+        slot.as_ref()
+            .is_some_and(|process| process.plugin_id == spec.plugin_id)
+    });
     let Ok(resident) = runtime().resident.lock() else {
         return status("unloaded", None);
     };
     let wanted = resident.plugin_id.as_deref() == Some(&spec.plugin_id);
     match loaded {
         Ok(true) => status("loaded", None),
-        _ if !wanted => status("unloaded", None),
-        _ if resident.load_error.is_some() => status("failed", resident.load_error.clone()),
-        _ => status("loading", None),
+        _ if wanted && resident.load_error.is_some() => status("failed", resident.load_error.clone()),
+        _ if wanted && resident.loading => status("loading", None),
+        Err(_) if wanted => status("loading", None),
+        _ if crate::application::model_residency::is_yielded(&spec.plugin_id) => status("yielded", None),
+        _ => status("unloaded", None),
     }
+}
+
+/// 检查本地整理模型当前是否正在推理或加载中（包含选区编辑、智能助手、字幕优化等非音频路径）。
+pub(crate) fn is_busy() -> bool {
+    runtime().arbiter.active_dictation.load(Ordering::Acquire) > 0
+        || runtime().process.try_lock().is_err()
+}
+
+/// 检查指定插件的本地整理模型当前是否实际驻留在子进程中（包括自动待命与 LINGER 态）。
+pub(crate) fn has_loaded_plugin(plugin_id: &str) -> bool {
+    runtime().process.try_lock().is_ok_and(|mut slot| {
+        slot.as_mut().is_some_and(|process| {
+            process.plugin_id == plugin_id && matches!(process.child.try_wait(), Ok(None))
+        })
+    })
+}
+
+/// 仅在当前无活跃推理且未在加载中时结束指定模型子进程，返回是否已确认处于释放状态。
+pub(crate) fn release_if_idle(plugin_id: &str) -> bool {
+    if runtime().arbiter.active_dictation.load(Ordering::Acquire) > 0 {
+        return false;
+    }
+    let process = match runtime().process.try_lock() {
+        Ok(mut slot) => {
+            let wanted = slot
+                .as_ref()
+                .is_some_and(|process| process.plugin_id == plugin_id);
+            wanted.then(|| slot.take()).flatten()
+        }
+        Err(_) => return false,
+    };
+    terminate_process_sync(process);
+    true
 }
 
 /// 听写一开始就把模型加载好，说话的时间正好用来加载。识别模型在关键路径上，先等它加载完。
@@ -1698,6 +1910,11 @@ fn terminate_process_sync(process: Option<Process>) {
 /// 卸载、停用、重装、重新下载模型包和迁移数据目录之前调用；应用退出时也调用。
 /// 给了 `plugin_id` 时只在加载的正是这个模型包时才动。
 pub(crate) fn release(plugin_id: Option<&str>) {
+    if let Ok(mut resident) = runtime().resident.lock() {
+        if plugin_id.is_none() || resident.plugin_id.as_deref() == plugin_id {
+            *resident = Resident::default();
+        }
+    }
     if plugin_id.is_none() {
         release_ime_model();
     }

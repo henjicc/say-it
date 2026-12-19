@@ -12,10 +12,11 @@ use std::sync::{Mutex, MutexGuard};
 
 const STATE_FILE_NAME: &str = "say-it-state.json";
 const LEGACY_APP_IDENTIFIERS: &[&str] = &["com.vibecode.sayit"];
-const CURRENT_STATE_SCHEMA_VERSION: u32 = 5;
+const CURRENT_STATE_SCHEMA_VERSION: u32 = 6;
 const FOUR_CLICK_DEFAULT_SCHEMA_VERSION: u32 = 2;
 const CREDENTIAL_MIGRATION_SCHEMA_VERSION: u32 = 4;
 const INDEPENDENT_RAPID_CLICK_SCHEMA_VERSION: u32 = 5;
+const ORB_NONLINEAR_SIZE_SCHEMA_VERSION: u32 = 6;
 static CREDENTIAL_MIGRATION_PROCESS_LOCK: Mutex<()> = Mutex::new(());
 
 struct CredentialMigrationLock {
@@ -88,6 +89,51 @@ pub(crate) struct PersistedData {
     pub(crate) ime: ImeSettings,
     #[serde(default)]
     pub(crate) meeting_bar_position: Option<crate::state::FloatingOrbPosition>,
+    /// 加载旧版（< v6）配置时标记原始 JSON 是否显式包含 `floating_orb.sizePercent`，
+    /// 避免缺省字段填入新默认值后被误当作旧刻度迁移。
+    #[serde(skip)]
+    has_legacy_orb_size: bool,
+}
+
+#[derive(Deserialize)]
+struct LegacyOrbSizeProbe {
+    #[serde(default)]
+    floating_orb: Option<LegacyOrbSizeFieldProbe>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LegacyOrbSizeFieldProbe {
+    size_percent: Option<u16>,
+}
+
+fn parse_persisted_data(text: &str) -> Result<PersistedData, serde_json::Error> {
+    let mut data: PersistedData = serde_json::from_str(text)?;
+    if data.schema_version < ORB_NONLINEAR_SIZE_SCHEMA_VERSION {
+        data.has_legacy_orb_size = serde_json::from_str::<LegacyOrbSizeProbe>(text)
+            .ok()
+            .and_then(|probe| probe.floating_orb)
+            .and_then(|orb| orb.size_percent)
+            .is_some();
+    }
+    Ok(data)
+}
+
+/// 序列化配置供落盘；当以 `< v6` 版本写回（例如凭据迁移落盘 v4 或修复 v4/v5 备份）
+/// 且原始配置原本不含 `floating_orb.sizePercent` 时省略该字段，避免下次启动把
+/// 反序列化填入的新默认值误判为旧刻度再迁移。
+fn serialize_persisted_data(data: &PersistedData) -> Result<Vec<u8>, String> {
+    if data.schema_version < ORB_NONLINEAR_SIZE_SCHEMA_VERSION && !data.has_legacy_orb_size {
+        let mut value = serde_json::to_value(data).map_err(|error| error.to_string())?;
+        if let Some(orb) = value
+            .get_mut("floating_orb")
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            orb.remove("sizePercent");
+        }
+        return serde_json::to_vec_pretty(&value).map_err(|error| error.to_string());
+    }
+    serde_json::to_vec_pretty(data).map_err(|error| error.to_string())
 }
 
 fn default_schema_version() -> u32 {
@@ -212,6 +258,7 @@ pub(crate) fn save_persisted_state_with_overrides(
         mouse_gesture,
         ime,
         meeting_bar_position,
+        has_legacy_orb_size: false,
     };
     let bytes = serde_json::to_vec_pretty(&data).map_err(|e| e.to_string())?;
     let file = state_file_path(app)?;
@@ -274,6 +321,17 @@ fn migrate_post_credential_persisted_data(data: &mut PersistedData) {
             data.mouse_gesture.rapid_click_enabled = false;
         }
         data.schema_version = INDEPENDENT_RAPID_CLICK_SCHEMA_VERSION;
+    }
+    // v6 起悬浮球大小改为 15..=100 的非线性相对刻度（映射至屏幕短边 2.5%..=1/3）；
+    // 旧版显式保存过的 25..=80（屏幕短边十分之一百分比）按视觉等大折算迁移一次，缺省字段保留新版默认。
+    if data.schema_version < ORB_NONLINEAR_SIZE_SCHEMA_VERSION {
+        if data.has_legacy_orb_size {
+            data.floating_orb.size_percent =
+                crate::desktop::floating_orb::migrate_legacy_orb_size_percent(
+                    data.floating_orb.size_percent,
+                );
+        }
+        data.schema_version = ORB_NONLINEAR_SIZE_SCHEMA_VERSION;
     }
 }
 
@@ -613,7 +671,7 @@ fn migrate_obs_plaintext_password(
         store.set(&key, &data.obs_overlay.obs_password)?;
     }
     data.obs_overlay.obs_password.clear();
-    let bytes = serde_json::to_vec_pretty(data).map_err(|error| error.to_string())?;
+    let bytes = serialize_persisted_data(data)?;
     let backup = file.with_extension("json.bak");
     write_private_file_atomically(&backup, &bytes)
         .map_err(|error| format!("重写脱敏 OBS 备份配置失败：{error}"))?;
@@ -641,7 +699,7 @@ fn migrate_credentials_and_ids(
                     || !backup_data.obs_overlay.obs_password.is_empty()
             });
         if backup_requires_repair {
-            let bytes = serde_json::to_vec_pretty(data).map_err(|error| error.to_string())?;
+            let bytes = serialize_persisted_data(data)?;
             write_private_file_atomically(&backup, &bytes)
                 .map_err(|error| format!("修复旧配置备份失败：{error}"))?;
         }
@@ -680,7 +738,7 @@ fn migrate_credentials_and_ids(
         data.obs_overlay.obs_password.clear();
         data.schema_version = CREDENTIAL_MIGRATION_SCHEMA_VERSION;
         ensure_no_plaintext_credentials(&data.providers)?;
-        serde_json::to_vec_pretty(data).map_err(|error| error.to_string())
+        serialize_persisted_data(data)
     })();
     let bytes = match prepare_result {
         Ok(bytes) => bytes,
@@ -727,7 +785,7 @@ fn load_persisted_data_from_path(file: &Path) -> Result<PersistedData, String> {
     if !file.exists() {
         let text = fs::read_to_string(&backup)
             .map_err(|error| format!("主配置不存在且读取备份失败：{error}"))?;
-        let data = serde_json::from_str(&text)
+        let data = parse_persisted_data(&text)
             .map_err(|error| format!("主配置不存在且备份损坏：{error}"))?;
         write_private_file_atomically(file, text.as_bytes())
             .map_err(|error| format!("从备份恢复主配置失败：{error}"))?;
@@ -735,12 +793,12 @@ fn load_persisted_data_from_path(file: &Path) -> Result<PersistedData, String> {
     }
 
     let text = fs::read_to_string(file).map_err(|error| format!("读取配置文件失败：{error}"))?;
-    match serde_json::from_str::<PersistedData>(&text) {
+    match parse_persisted_data(&text) {
         Ok(data) => Ok(data),
         Err(primary) => {
             let backup_text = fs::read_to_string(&backup)
                 .map_err(|_| format!("配置文件损坏且备份不可用：{primary}"))?;
-            let data = serde_json::from_str(&backup_text).map_err(|backup_error| {
+            let data = parse_persisted_data(&backup_text).map_err(|backup_error| {
                 format!("配置文件及备份均损坏：主文件 {primary}；备份 {backup_error}")
             })?;
             write_private_file_atomically(file, backup_text.as_bytes())
@@ -906,7 +964,7 @@ mod tests {
         assert_eq!(data.schema_version, 1);
         assert!(!data.floating_orb.enabled);
         assert!(data.floating_orb.position.is_none());
-        assert_eq!(data.floating_orb.size_percent, 30);
+        assert_eq!(data.floating_orb.size_percent, 25);
         assert_eq!(data.floating_orb.opacity, 100);
         assert!(!data.floating_orb.glass_enabled);
         assert_eq!(
@@ -1006,6 +1064,84 @@ mod tests {
         .unwrap();
         migrate_post_credential_persisted_data(&mut current_rapid_only);
         assert!(current_rapid_only.mouse_gesture.rapid_click_enabled);
+    }
+
+    #[test]
+    fn schema_v5_migrates_legacy_orb_size_once_and_preserves_v6_values() {
+        let mut legacy_saved = parse_persisted_data(
+            &serde_json::json!({
+                "schema_version": INDEPENDENT_RAPID_CLICK_SCHEMA_VERSION,
+                "floating_orb": {
+                    "sizePercent": 45
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        migrate_post_credential_persisted_data(&mut legacy_saved);
+        assert_eq!(legacy_saved.schema_version, CURRENT_STATE_SCHEMA_VERSION);
+        assert_eq!(legacy_saved.floating_orb.size_percent, 34);
+
+        // 显式保存的旧最小值 25（2.5%）即使与新默认值同值，也会正确迁移为 15%。
+        let mut legacy_explicit_min = parse_persisted_data(
+            &serde_json::json!({
+                "schema_version": INDEPENDENT_RAPID_CLICK_SCHEMA_VERSION,
+                "floating_orb": {
+                    "sizePercent": 25
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        migrate_post_credential_persisted_data(&mut legacy_explicit_min);
+        assert_eq!(legacy_explicit_min.floating_orb.size_percent, 15);
+
+        let mut legacy_missing = parse_persisted_data(
+            &serde_json::json!({
+                "schema_version": INDEPENDENT_RAPID_CLICK_SCHEMA_VERSION
+            })
+            .to_string(),
+        )
+        .unwrap();
+        migrate_post_credential_persisted_data(&mut legacy_missing);
+        assert_eq!(legacy_missing.floating_orb.size_percent, 25);
+
+        let mut current_v6 = parse_persisted_data(
+            &serde_json::json!({
+                "schema_version": CURRENT_STATE_SCHEMA_VERSION,
+                "floating_orb": {
+                    "sizePercent": 25
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        migrate_post_credential_persisted_data(&mut current_v6);
+        assert_eq!(current_v6.floating_orb.size_percent, 25);
+
+        // v2 缺省 floating_orb 经凭据迁移落盘 v4 后再次加载，仍保留新默认值 25 而不会被误迁为 15。
+        let dir = std::env::temp_dir().join(format!(
+            "say-it-orb-size-relaunch-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(STATE_FILE_NAME);
+        fs::write(
+            &file,
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "schema_version": 2,
+                "app_settings": {}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let store = FakeCredentialStore::default();
+        let first = load_normalized_persisted_data(&file, &store).unwrap();
+        let second = load_normalized_persisted_data(&file, &store).unwrap();
+        assert_eq!(first.floating_orb.size_percent, 25);
+        assert_eq!(second.floating_orb.size_percent, 25);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

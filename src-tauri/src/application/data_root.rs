@@ -619,6 +619,7 @@ fn migrate_blocking(app: &AppHandle, target: &str) -> Result<(), String> {
         crate::application::history::resume_after_data_root_migration();
         crate::ime::restore_after_failed_migration(app, ime_was_active);
     } else {
+        crate::application::model_residency::disable_until_restart();
         crate::providers::local_asr::cache::disable_until_restart()?;
         crate::providers::local_llm::release(None);
     }

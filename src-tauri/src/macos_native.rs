@@ -253,6 +253,7 @@ unsafe extern "C" {
         working_set: *mut u64,
         unified_memory: *mut bool,
     );
+    fn sayit_macos_memory_pressure_level() -> i32;
     fn sayit_macos_volume_available_capacity(
         path: *const c_char,
         capacity: *mut u64,
@@ -981,6 +982,11 @@ pub(crate) fn hardware() -> MacHardware {
         gpu_working_set_bytes: working_set,
         unified_memory: unified,
     }
+}
+
+/// 系统内核报告的统一内存压力等级：0=正常，1=警告，2=严重。
+pub(crate) fn memory_pressure_level() -> i32 {
+    unsafe { sayit_macos_memory_pressure_level() }
 }
 
 pub(crate) fn volume_available_capacity(path: &Path) -> Result<u64, String> {

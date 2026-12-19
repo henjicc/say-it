@@ -285,12 +285,23 @@ export default function App() {
             >
               <div className="mx-auto flex h-full w-full max-w-[1040px] flex-col items-center justify-center px-4 py-3 sm:px-10 sm:py-4">
                 {isDownload ? (
-                  <DownloadScene
-                    messages={messages}
-                    version={version}
-                    links={downloadLinks}
-                    platform={platform}
-                  />
+                  <>
+                    <DownloadScene
+                      messages={messages}
+                      version={version}
+                      links={downloadLinks}
+                      platform={platform}
+                    />
+                    <a
+                      href="https://beian.miit.gov.cn/"
+                      target="_blank"
+                      rel="noreferrer"
+                      className="absolute inset-x-0 bottom-3 mx-auto w-fit text-[11px] leading-none no-underline transition-opacity hover:opacity-85 hover:underline sm:bottom-3.5"
+                      style={{ color: "var(--si-fg-faint)" }}
+                    >
+                      苏ICP备2026104281号-1
+                    </a>
+                  </>
                 ) : (
                   <div className="flex w-full flex-col items-center">
                     {/* 上半：大标题 + 副标题（手机端收紧字号与间距，桌面端保持单行大气） */}

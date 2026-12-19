@@ -49,7 +49,7 @@ export const useFloatingOrbStore = create<FloatingOrbState>((set, get) => ({
   settings: {
     enabled: false,
     position: null,
-    sizePercent: 30,
+    sizePercent: 25,
     opacity: 100,
     glassEnabled: false,
     glassMaterial: "sidebar",

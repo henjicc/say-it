@@ -9,6 +9,7 @@ import { TriggerStep } from "@/components/onboarding/TriggerStep";
 import { WelcomeStep } from "@/components/onboarding/WelcomeStep";
 import "@/components/onboarding/Onboarding.css";
 import { Button } from "@/components/ui/Button";
+import { Tooltip } from "@/components/ui/Tooltip";
 import type { ShortcutCombo } from "@/features/dictation/hotkeys";
 import { shortcutBindingsQuery, type ShortcutBindingItem } from "@/features/hotkeys/catalog";
 import { useHardware } from "@/features/models/localModelNeeds";
@@ -51,9 +52,11 @@ import {
 } from "@/features/onboarding/setup";
 import { setQueryData, useCachedQuery, useQueryData } from "@/hooks/useCachedQuery";
 import { useT } from "@/i18n";
+import { copyText } from "@/lib/clipboard";
 import { cn } from "@/lib/cn";
 import { isMacOS } from "@/lib/platform";
 import { CMD, cmd, type DataRootStatus } from "@/lib/tauri";
+import { notify, notifyError } from "@/store/useToastStore";
 import { useCustomizationStore } from "@/store/useCustomizationStore";
 import { useDictationStore } from "@/store/useDictationStore";
 import { POLISH_SCENE_GROUPS, useDictPrefs, type PolishLevel } from "@/store/useDictPrefs";
@@ -737,12 +740,27 @@ export function OnboardingWizard({
 
           {/* 固定底栏：minmax(0,1fr) 保证左右列严格等宽，步骤进度点在任何文案与窗口宽度下绝对居中 */}
           <footer className="grid flex-none grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-center gap-4 pt-5">
-            <div className="flex items-center justify-start">
+            <div className="flex items-center justify-start gap-1">
               {step > 0 && (
                 <Button variant="text" onClick={handleBack} disabled={saving}>
                   {t("onboarding.wizard.back")}
                 </Button>
               )}
+              <Tooltip content={t("onboarding.wizard.copyDiagnosticsTip")}>
+                <Button
+                  variant="text"
+                  size="sm"
+                  className="text-[var(--color-fg-faint)] hover:text-[var(--color-fg-muted)]"
+                  onClick={() => {
+                    void cmd<string>(CMD.getDiagnosticSummary)
+                      .then((summary) => copyText(summary))
+                      .then(() => notify(t("onboarding.wizard.diagnosticsCopied")))
+                      .catch(notifyError);
+                  }}
+                >
+                  {t("onboarding.wizard.copyDiagnostics")}
+                </Button>
+              </Tooltip>
             </div>
 
             <nav aria-label={t("onboarding.wizard.stepsLabel")} className="flex items-center justify-center gap-2">

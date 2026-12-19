@@ -170,6 +170,12 @@ export const enSettings: Record<keyof typeof zhSettings, string> = {
   "settings.about.allUpToDate": "App, local models, and plugins are all up to date",
   "settings.about.checking": "Checking…",
   "settings.about.checkUpdate": "Check for Updates",
+  "settings.about.diagnostics": "Diagnostics",
+  "settings.about.diagnosticsHint": "Includes only hardware, model config, and timing stats — no dictated text, hotwords, or API keys. Safe to paste into GitHub Issues or email.",
+  "settings.about.copyDiagnostics": "Copy Summary",
+  "settings.about.exportDiagnostics": "Export Bundle",
+  "settings.about.diagnosticsCopied": "Redacted diagnostic summary copied — ready to paste into an Issue or email",
+  "settings.about.diagnosticsExported": "Redacted diagnostic bundle exported (no input text included)",
   "settings.about.developerMode": "Developer Mode",
 
   // HistoryView
@@ -332,6 +338,10 @@ export const enSettings: Record<keyof typeof zhSettings, string> = {
   "settings.diag.openLogDir": "Open Log Folder",
   "settings.diag.clearLogsLabel": "Clear Logs",
   "settings.diag.clearLogsButton": "Clear Diagnostic Logs",
+  "settings.diag.copySummaryLabel": "Diagnostic Summary",
+  "settings.diag.copySummaryButton": "Copy Summary",
+  "settings.diag.copySummaryHint": "Copy a redacted Markdown summary of hardware, model setup, and local timing stats for GitHub Issues or email.",
+  "settings.diag.summaryCopiedToast": "Redacted diagnostic summary copied",
   "settings.diag.exportLabel": "Export Diagnostic Bundle",
   "settings.diag.exportHint": "By default includes only app version, platform, redacted settings, and runtime logs — no history, API keys, audio, or screenshots.",
   "settings.diag.exportRisk": "Warning: Export bundle includes dictated text",

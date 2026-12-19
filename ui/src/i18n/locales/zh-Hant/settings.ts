@@ -170,6 +170,12 @@ export const zhHantSettings: Record<keyof typeof zhSettings, string> = {
   "settings.about.allUpToDate": "軟體、本機模型與外掛均已是最新版本",
   "settings.about.checking": "檢查中…",
   "settings.about.checkUpdate": "檢查更新",
+  "settings.about.diagnostics": "診斷資訊",
+  "settings.about.diagnosticsHint": "僅包含軟硬體設定與效能耗時，不含輸入內容、熱詞或金鑰，適合附在 Issue 或郵件中回報問題。",
+  "settings.about.copyDiagnostics": "複製摘要",
+  "settings.about.exportDiagnostics": "匯出診斷包",
+  "settings.about.diagnosticsCopied": "去敏診斷摘要已複製，可直接貼至 GitHub Issue 或郵件",
+  "settings.about.diagnosticsExported": "去敏診斷包已匯出（不含輸入內容）",
   "settings.about.developerMode": "開發者模式",
 
   // HistoryView
@@ -332,6 +338,10 @@ export const zhHantSettings: Record<keyof typeof zhSettings, string> = {
   "settings.diag.openLogDir": "開啟日誌目錄",
   "settings.diag.clearLogsLabel": "清空日誌",
   "settings.diag.clearLogsButton": "清空診斷日誌",
+  "settings.diag.copySummaryLabel": "診斷摘要",
+  "settings.diag.copySummaryButton": "複製診斷摘要",
+  "settings.diag.copySummaryHint": "複製不含隱私的軟硬體設定與本機模型耗時摘要，適合直接貼至 GitHub Issue 或郵件。",
+  "settings.diag.summaryCopiedToast": "去敏診斷摘要已複製",
   "settings.diag.exportLabel": "匯出診斷包",
   "settings.diag.exportHint": "預設僅包含版本、平台、不含隱私的設定與執行日誌，不包含歷史紀錄、金鑰、音訊或螢幕截圖。",
   "settings.diag.exportRisk": "風險：匯出包包含輸入文字",

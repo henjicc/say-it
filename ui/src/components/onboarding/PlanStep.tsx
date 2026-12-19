@@ -339,6 +339,10 @@ function LocalPlanSection({
 
       <PackDownloadPanel items={items} />
 
+      <p className="text-center text-xs leading-relaxed text-[var(--color-fg-subtle)]">
+        {t("onboarding.plan.local.autoResidencyHint")}
+      </p>
+
       {error && (
         <p role="alert" className="text-center text-xs text-[var(--color-err)]">
           {error}
@@ -530,6 +534,10 @@ function HybridPlanSection({
           ? t("onboarding.plan.hybrid.localPolishReady")
           : t("onboarding.plan.hybrid.localAsrReady")}
       />
+
+      <p className="text-center text-xs leading-relaxed text-[var(--color-fg-subtle)]">
+        {t("onboarding.plan.local.autoResidencyHint")}
+      </p>
 
       {(linkError || error) && (
         <p role="alert" className="text-center text-xs text-[var(--color-err)]">

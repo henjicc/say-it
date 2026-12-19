@@ -80,6 +80,7 @@ pub fn peek_install_target(source: &Path) -> Option<InstallTargetPeek> {
 #[serde(rename_all = "camelCase")]
 pub struct PackagePreview {
     pub source_path: String,
+    pub plugin_id: String,
     pub package_kind: String,
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -93,6 +94,8 @@ pub struct PackagePreview {
     /// 官方签名扩展插件声明复用的内置供应商 ID（如 `bailian`）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credential_provider_id: Option<String>,
+    /// 缺少的模型权重总字节数（非零表示仅清单包，安装后需联网下载或手动拷贝权重）；完整离线包或非模型包为 0。
+    pub missing_weight_bytes: u64,
     /// 预览时包文件的大小和修改时间；安装时对不上说明文件在确认后被换过。
     pub archive_stamp: String,
 }
@@ -616,14 +619,15 @@ pub fn preview_from_path(app: &tauri::AppHandle, source: &Path) -> Result<Packag
     let extracted = plugin_staging_dir(app)?.join(format!(".preview-{}", Uuid::new_v4()));
     let archive_stamp = archive_stamp(&source)?;
     let result = (|| {
-        let skipped_large_files =
+        let extracted_archive =
             extract_archive_capped(&source, &extracted, None, MAX_PREVIEW_UNCOMPRESSED_BYTES, true)?;
         let declaration = read_package_declaration(&extracted)?;
         let trusted = load_trusted_keys(app)?;
         // 预览只为了告诉用户「这是什么、谁签的」。带权重的模型包不为此解出几个 GB 再逐个算哈希：
         // 清单和签名足够回答，文件内容在安装时对照清单校验。
-        let (manifest, trust) = if skipped_large_files {
+        let (manifest, trust) = if extracted_archive.skipped_large_files {
             let manifest = super::plugin::read_manifest(&extracted)?;
+            super::plugin::validate_id("插件", &manifest.id)?;
             let trust = installed_trust(&manifest, &trusted)?;
             (manifest, trust)
         } else {
@@ -639,8 +643,21 @@ pub fn preview_from_path(app: &tauri::AppHandle, source: &Path) -> Result<Packag
         let credential_provider_id = is_official_signed(&manifest, &trust)
             .then(|| manifest.provider.credential_provider_id.clone())
             .flatten();
+        let existing_model_dir = (manifest.runtime.kind == "model-pack")
+            .then(|| {
+                crate::application::data_root::data_root(app)
+                    .ok()
+                    .map(|root| root.join("models").join(&manifest.id))
+            })
+            .flatten();
+        let missing_weight_bytes = missing_model_pack_weight_bytes(
+            &extracted_archive.file_entries,
+            &manifest,
+            existing_model_dir.as_deref(),
+        );
         Ok(PackagePreview {
             source_path: source.to_string_lossy().into_owned(),
+            plugin_id: manifest.id,
             package_kind: declaration.kind,
             name: manifest.name,
             description: manifest
@@ -663,11 +680,44 @@ pub fn preview_from_path(app: &tauri::AppHandle, source: &Path) -> Result<Packag
                 .as_ref()
                 .map(|signature| public_key_fingerprint(&signature.public_key)),
             credential_provider_id,
+            missing_weight_bytes,
             archive_stamp,
         })
     })();
     let _ = std::fs::remove_dir_all(&extracted);
     result
+}
+
+/// 统计模型包清单声明但既未打进 `.sayit` 压缩包、本机模型目录里也未通过校验的权重字节数。
+fn missing_model_pack_weight_bytes(
+    archive_entries: &std::collections::HashSet<String>,
+    manifest: &PluginManifest,
+    existing_model_dir: Option<&Path>,
+) -> u64 {
+    if manifest.runtime.kind != "model-pack" {
+        return 0;
+    }
+    let Some(pack) = manifest.model_pack.as_ref() else {
+        return 0;
+    };
+    let mut missing = 0_u64;
+    for file in &pack.files {
+        let Ok(relative) = safe_model_file_path(&file.path) else {
+            continue;
+        };
+        let key = relative.to_string_lossy().replace('\\', "/");
+        if archive_entries.contains(&key) {
+            continue;
+        }
+        if existing_model_dir.is_some_and(|dir| {
+            let existing = dir.join(&relative);
+            existing.is_file() && super::model_download::verify_model_file(&existing, file).is_ok()
+        }) {
+            continue;
+        }
+        missing = missing.saturating_add(file.size_bytes);
+    }
+    missing
 }
 
 fn dispatch_sayit_package(
@@ -726,13 +776,19 @@ const PREVIEW_ENTRY_BYTES: u64 = 8 * 1024 * 1024;
 /// 预览阶段（用户尚未确认安装）限制解包写入总大小，防止恶意包在预览时写入数百 MB~2 GB 临时文件。
 const MAX_PREVIEW_UNCOMPRESSED_BYTES: u64 = 32 * 1024 * 1024;
 
-/// 返回是否有条目因 `skip_large_files` 被跳过。
+#[derive(Debug)]
+struct ExtractedArchive {
+    skipped_large_files: bool,
+    file_entries: std::collections::HashSet<String>,
+}
+
+/// 返回解包摘要（是否有条目因 `skip_large_files` 被跳过，以及压缩包内全部非目录文件条目）。
 fn extract_archive(
     archive_path: &Path,
     destination: &Path,
     app: Option<&tauri::AppHandle>,
     skip_large_files: bool,
-) -> Result<bool, String> {
+) -> Result<ExtractedArchive, String> {
     extract_archive_capped(
         archive_path,
         destination,
@@ -750,7 +806,7 @@ fn extract_archive_capped(
     app: Option<&tauri::AppHandle>,
     max_uncompressed_bytes: u64,
     skip_large_files: bool,
-) -> Result<bool, String> {
+) -> Result<ExtractedArchive, String> {
     let file = std::fs::File::open(archive_path).map_err(|error| error.to_string())?;
     let mut archive =
         ZipArchive::new(file).map_err(|error| format!("插件包不是有效 ZIP：{error}"))?;
@@ -771,6 +827,7 @@ fn extract_archive_capped(
     }
     std::fs::create_dir_all(destination).map_err(|error| error.to_string())?;
     let mut paths = std::collections::HashSet::new();
+    let mut file_entries = std::collections::HashSet::new();
     let mut extracted_bytes = 0_u64;
     let mut skipped = false;
     for index in 0..archive.len() {
@@ -793,6 +850,7 @@ fn extract_archive_capped(
             std::fs::create_dir_all(target).map_err(|error| error.to_string())?;
             continue;
         }
+        file_entries.insert(key.clone());
         let parent = target.parent().ok_or("插件包文件路径无效")?;
         std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
         reject_native_extension(&relative)?;
@@ -866,7 +924,10 @@ fn extract_archive_capped(
             }),
         );
     }
-    Ok(skipped)
+    Ok(ExtractedArchive {
+        skipped_large_files: skipped,
+        file_entries,
+    })
 }
 
 pub fn uninstall(app: &tauri::AppHandle, plugin_id: &str) -> Result<(), String> {
@@ -1615,5 +1676,45 @@ mod tests {
         assert!(zip_peek.is_model_pack);
 
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn missing_model_pack_weight_bytes_distinguishes_manifest_only_and_bundled_archives() {
+        let manifest: PluginManifest = serde_json::from_value(serde_json::json!({
+            "apiVersion": 5,
+            "id": "demo-pack",
+            "name": "Demo Pack",
+            "version": "1.0.0",
+            "provider": { "id": "local-demo", "displayName": "Demo", "capabilities": ["asr"], "config": {}, "configFields": [] },
+            "source": { "namespace": "demo-pack" },
+            "capabilities": [],
+            "models": [],
+            "runtime": { "kind": "model-pack" },
+            "modelPack": {
+                "engine": "sherpa-onnx-offline",
+                "files": [
+                    { "path": "model.onnx", "sha256": "00", "sizeBytes": 1000, "download": { "url": "https://example.com/model.onnx" } },
+                    { "path": "tokens.txt", "sha256": "11", "sizeBytes": 200, "download": { "url": "https://example.com/tokens.txt" } }
+                ],
+                "params": {}
+            }
+        }))
+        .unwrap();
+
+        let manifest_only: std::collections::HashSet<String> = ["manifest.json".to_string()].into();
+        assert_eq!(missing_model_pack_weight_bytes(&manifest_only, &manifest, None), 1200);
+
+        let bundled: std::collections::HashSet<String> = [
+            "manifest.json".to_string(),
+            "model.onnx".to_string(),
+            "tokens.txt".to_string(),
+        ]
+        .into();
+        assert_eq!(missing_model_pack_weight_bytes(&bundled, &manifest, None), 0);
+
+        // 大小写不一致时与安装期校验保持一致，不误判为已内嵌。
+        let wrong_case: std::collections::HashSet<String> =
+            ["Model.onnx".to_string(), "tokens.txt".to_string()].into();
+        assert_eq!(missing_model_pack_weight_bytes(&wrong_case, &manifest, None), 1000);
     }
 }

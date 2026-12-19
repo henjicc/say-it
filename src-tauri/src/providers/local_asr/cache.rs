@@ -1,6 +1,7 @@
 //! 仅实时会话共享识别器：开了常驻的一直留着，没开的用完再留一小段时间；
 //! 文件识别独占临时识别器，音频流与 VAD 归会话所有。
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use serde::Serialize;
@@ -61,9 +62,9 @@ struct Entry<T> {
     state: Mutex<LoadState<T>>,
 }
 
-/// 没开常驻的模型从一次实时会话开始起继续留在内存里的时长：连续听写不必每次重新加载，
-/// 这么久没有新的会话用到它就释放。
-const LINGER: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+/// 没开常驻的模型从一次实时会话开始起继续留在内存里的时长：与本地整理模型一致保持 10 分钟，
+/// 避免日常短暂间隔后立刻卸载并触发冷重载。
+const LINGER: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
 struct Lingering<T> {
     value: Arc<T>,
@@ -136,8 +137,20 @@ impl<T> ResidentCache<T> {
                 entry
             });
         }
-        // 启用状态刚变过，停用的包不能继续占着内存；把模型句柄带出锁外再析构。
-        let evicted_lingering = self.lingering.drain().map(|(_, item)| item.value).collect();
+        // 仅回收已被挂起或禁用的短期缓存，保留其余刚用完的模型，避免分层让出润色时误清识别缓存。
+        let mut evicted_lingering = Vec::new();
+        let disabled = self.disabled;
+        let all_suspended = self.all_suspended;
+        let suspended = &self.suspended;
+        self.lingering.retain(|key, item| {
+            let blocked = disabled || all_suspended > 0 || suspended.contains_key(&key.plugin_id);
+            if blocked {
+                evicted_lingering.push(item.value.clone());
+                false
+            } else {
+                true
+            }
+        });
         (jobs, evicted_entries, evicted_lingering)
     }
 
@@ -211,6 +224,40 @@ fn cache() -> &'static Mutex<ResidentCache<Recognizer>> {
     CACHE.get_or_init(|| Mutex::new(ResidentCache::default()))
 }
 
+static PRELOAD_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+
+fn preload_settled_notify() -> &'static tokio::sync::Notify {
+    static NOTIFY: OnceLock<tokio::sync::Notify> = OnceLock::new();
+    NOTIFY.get_or_init(tokio::sync::Notify::new)
+}
+
+/// 当前是否有后台识别模型正在预载中。
+pub(crate) fn has_preload_in_flight() -> bool {
+    PRELOAD_IN_FLIGHT.load(Ordering::Acquire) > 0
+}
+
+/// 等待当前所有进行中的后台识别模型预载完成，供弹性托管错峰启动润色模型，避免并发抢占 PCIe 与 Vulkan。
+pub(crate) async fn wait_preloads_settled() {
+    loop {
+        let mut notified = std::pin::pin!(preload_settled_notify().notified());
+        // 先注册等待者再读原子计数，防止计数归零与 notify_waiters() 抢在首次 poll 之前导致丢失唤醒。
+        notified.as_mut().enable();
+        if PRELOAD_IN_FLIGHT.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        notified.await;
+    }
+}
+
+struct PreloadFlightGuard;
+impl Drop for PreloadFlightGuard {
+    fn drop(&mut self) {
+        if PRELOAD_IN_FLIGHT.fetch_sub(1, Ordering::AcqRel) == 1 {
+            preload_settled_notify().notify_waiters();
+        }
+    }
+}
+
 /// 同一个模型同一时间只加载一份：几次会话接连开始、或常驻预载还没完成时，后来的等先开始的那次
 /// 加载完再取用，不各自再加载一份。多份大模型同时加载会把显存挤满，谁都加载不完。
 fn load_gate(key: &ModelKey) -> Arc<Mutex<()>> {
@@ -243,11 +290,27 @@ pub fn supports_residency(engine: &str) -> bool {
 fn load(spec: &LocalModelSpec) -> Result<Recognizer, String> {
     let started = std::time::Instant::now();
     let recognizer = load_engine(spec)?;
-    crate::application::diagnostics::event(
-        "debug",
-        "localAsr.loaded",
-        serde_json::json!({ "pluginId": spec.plugin_id, "engine": spec.engine, "loadMs": started.elapsed().as_millis() as u64 }),
-    );
+    let mut payload = serde_json::json!({
+        "pluginId": spec.plugin_id,
+        "engine": spec.engine,
+        "loadMs": started.elapsed().as_millis() as u64,
+    });
+    if let Some(obj) = payload.as_object_mut() {
+        match &recognizer {
+            Recognizer::Segment(super::SegmentRecognizer::Transcribe(transcribe)) => {
+                obj.insert("gpu".into(), transcribe.on_gpu().into());
+                if !transcribe.device_name().is_empty() {
+                    obj.insert("device".into(), transcribe.device_name().into());
+                }
+                obj.insert("loadModelMs".into(), transcribe.load_model_ms().into());
+                obj.insert("warmupMs".into(), transcribe.warmup_ms().into());
+            }
+            _ => {
+                obj.insert("gpu".into(), false.into());
+            }
+        }
+    }
+    crate::application::diagnostics::event("info", "localAsr.loaded", payload);
     Ok(recognizer)
 }
 
@@ -312,9 +375,17 @@ pub(super) fn acquire(spec: &LocalModelSpec) -> Result<Arc<Recognizer>, String> 
 
 pub fn status(spec: &LocalModelSpec) -> Result<ResidencyStatus, String> {
     let cache = cache().lock().map_err(|_| "本地模型缓存锁失败")?;
-    let Some(entry) = cache.entries.get(&ModelKey::from(spec)) else {
+    let key = ModelKey::from(spec);
+    let Some(entry) = cache.entries.get(&key) else {
+        let state = if cache.lingering.contains_key(&key) {
+            "loaded"
+        } else if crate::application::model_residency::is_yielded(&spec.plugin_id) {
+            "yielded"
+        } else {
+            "unloaded"
+        };
         return Ok(ResidencyStatus {
-            state: "unloaded".into(),
+            state: state.into(),
             error: None,
         });
     };
@@ -347,8 +418,10 @@ pub fn reconcile(specs: Vec<LocalModelSpec>, app: &tauri::AppHandle) -> Result<(
         });
     }
     for (spec, entry) in jobs {
+        PRELOAD_IN_FLIGHT.fetch_add(1, Ordering::AcqRel);
         let app = app.clone();
         tauri::async_runtime::spawn_blocking(move || {
+            let _flight_guard = PreloadFlightGuard;
             let gate = load_gate(&ModelKey::from(&spec));
             let _loading = pass_gate(&gate);
             // 排队期间会话已经加载好并交给了这个条目，不再加载第二份。
@@ -362,7 +435,10 @@ pub fn reconcile(specs: Vec<LocalModelSpec>, app: &tauri::AppHandle) -> Result<(
                     crate::application::diagnostics::event(
                         "error",
                         "localAsr.preloadFailed",
-                        serde_json::json!({ "pluginId": spec.plugin_id, "message": error }),
+                        serde_json::json!({
+                            "pluginId": spec.plugin_id,
+                            "errorDetail": crate::application::diagnostics::redact_paths(error),
+                        }),
                     );
                 }
                 match entry.state.lock() {
@@ -382,6 +458,54 @@ pub fn reconcile(specs: Vec<LocalModelSpec>, app: &tauri::AppHandle) -> Result<(
         });
     }
     Ok(())
+}
+
+/// 检查指定模型当前是否实际驻留在常驻缓存（Ready）或 LINGER 短期缓存中。
+/// 纯内部查询，绝不回调 `model_residency`，避免跨模块锁重入死锁。
+pub(crate) fn is_loaded_or_lingering(spec: &LocalModelSpec) -> bool {
+    let Ok(cache) = cache().lock() else {
+        return false;
+    };
+    let key = ModelKey::from(spec);
+    if cache.lingering.contains_key(&key) {
+        return true;
+    }
+    cache
+        .entries
+        .get(&key)
+        .is_some_and(|entry| {
+            entry
+                .state
+                .lock()
+                .is_ok_and(|state| matches!(*state, LoadState::Ready(_)))
+        })
+}
+
+/// 立即清理指定插件处于 LINGER 短期缓存中的识别器实例（不影响正在使用中的会话引用）。
+pub(crate) fn evict_lingering_for(plugin_ids: &[String]) -> bool {
+    if plugin_ids.is_empty() {
+        return false;
+    }
+    let evicted = match cache().lock() {
+        Ok(mut c) => {
+            let mut removed = Vec::new();
+            c.lingering.retain(|key, item| {
+                if plugin_ids.iter().any(|id| id == &key.plugin_id) {
+                    removed.push(item.value.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+            removed
+        }
+        Err(_) => return false,
+    };
+    let had = !evicted.is_empty();
+    if had {
+        tauri::async_runtime::spawn_blocking(move || drop(evicted));
+    }
+    had
 }
 
 /// 包文件正在替换时禁止重新预载；完成后的注册表同步负责再次加载。
@@ -767,5 +891,40 @@ mod tests {
             assert!(weak.upgrade().is_none(), "最后一个会话结束后必须释放识别器");
         }
         cache().lock().unwrap().reconcile(vec![]);
+    }
+
+    #[tokio::test]
+    async fn wait_preloads_settled_wakes_after_flight_guard_drops() {
+        PRELOAD_IN_FLIGHT.fetch_add(1, Ordering::AcqRel);
+        let guard = PreloadFlightGuard;
+        assert!(has_preload_in_flight());
+
+        let waiter = tokio::spawn(async {
+            wait_preloads_settled().await;
+        });
+        tokio::task::yield_now().await;
+        assert!(!waiter.is_finished());
+
+        drop(guard);
+        tokio::time::timeout(std::time::Duration::from_secs(2), waiter)
+            .await
+            .expect("预载计数归零后等待方应立即被唤醒")
+            .unwrap();
+        assert!(!has_preload_in_flight());
+    }
+
+    #[test]
+    fn reconcile_preserves_unblocked_lingering_models() {
+        let spec = spec();
+        let key = ModelKey::from(&spec);
+        let mut cache = ResidentCache::<usize>::default();
+        let value = Arc::new(9);
+        cache.linger(&spec, value.clone()).unwrap();
+        cache.reconcile(vec![]);
+        assert!(cache.lingering.contains_key(&key));
+
+        cache.suspended.insert(spec.plugin_id.clone(), 1);
+        cache.reconcile(vec![]);
+        assert!(!cache.lingering.contains_key(&key));
     }
 }

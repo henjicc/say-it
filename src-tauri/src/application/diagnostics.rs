@@ -376,7 +376,270 @@ pub(crate) fn open_diagnostic_directory(app: AppHandle) -> Result<(), String> {
         .map_err(|error| format!("打开日志目录失败：{error}"))
 }
 
-#[tauri::command]
+/// 脱敏日志或错误文本中的本机用户目录、自定义数据目录及常见 `Users/<name>` 路径段。
+pub(crate) fn redact_paths(text: &str) -> String {
+    let mut out = text.to_string();
+    // 先脱敏当前进程环境中的敏感目录前缀（含自定义数据目录与用户主目录，支持大小写不敏感）。
+    let mut prefixes: Vec<(String, &'static str)> = Vec::new();
+    if let Some(root) = crate::application::data_root::current_data_root() {
+        let s = root.to_string_lossy().trim_end_matches(['\\', '/']).to_string();
+        if s.len() >= 4 {
+            prefixes.push((s, "<data_root>"));
+        }
+    }
+    for env_key in ["USERPROFILE", "HOME"] {
+        if let Ok(val) = std::env::var(env_key) {
+            let s = val.trim_end_matches(['\\', '/']).to_string();
+            if s.len() >= 4 {
+                prefixes.push((s, "<home>"));
+            }
+        }
+    }
+    // 较长前缀优先匹配，防止 <home> 先截断位于用户目录下的 <data_root>。
+    prefixes.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+    for (prefix, replacement) in prefixes {
+        out = replace_path_prefix(&out, &prefix, replacement);
+        if prefix.contains('\\') {
+            let escaped = prefix.replace('\\', "\\\\");
+            out = replace_path_prefix(&out, &escaped, replacement);
+        }
+        let alt = if prefix.contains('\\') {
+            prefix.replace('\\', "/")
+        } else {
+            prefix.replace('/', "\\")
+        };
+        if alt != prefix {
+            out = replace_path_prefix(&out, &alt, replacement);
+        }
+    }
+    // 再兜底脱敏通用用户目录段（大小写不敏感，覆盖 JSON/Debug 双反斜杠转义路径且不在含空格用户名处提前截断）。
+    for marker in ["\\\\users\\\\", "\\users\\", "/users/", "/home/"] {
+        let mut cursor = 0;
+        while cursor < out.len() {
+            let lower = out[cursor..].to_ascii_lowercase();
+            let Some(pos) = lower.find(marker) else {
+                break;
+            };
+            let name_start = cursor + pos + marker.len();
+            let rest = &out[name_start..];
+            let name_len = rest
+                .find(|c: char| matches!(c, '\\' | '/' | '"' | '\'' | '\r' | '\n' | ';' | ',' | ')' | ']'))
+                .unwrap_or(rest.len());
+            if name_len > 0 && &rest[..name_len] != "<user>" {
+                out.replace_range(name_start..name_start + name_len, "<user>");
+                cursor = name_start + "<user>".len();
+            } else {
+                cursor = name_start + name_len;
+            }
+        }
+    }
+    out
+}
+
+fn replace_path_prefix(text: &str, prefix: &str, replacement: &str) -> String {
+    if prefix.is_empty() {
+        return text.to_string();
+    }
+    let needle = prefix.to_ascii_lowercase();
+    let mut out = text.to_string();
+    let mut cursor = 0;
+    while cursor < out.len() {
+        let lower = out[cursor..].to_ascii_lowercase();
+        let Some(pos) = lower.find(&needle) else {
+            break;
+        };
+        let start = cursor + pos;
+        let end = start + prefix.len();
+        out.replace_range(start..end, replacement);
+        cursor = start + replacement.len();
+    }
+    out
+}
+
+fn diagnostic_configuration(app: &AppHandle) -> Value {
+    let state = app.state::<crate::state::RuntimeState>();
+    let settings = state
+        .app_settings
+        .lock()
+        .map(|s| s.clone())
+        .ok();
+    let providers = state.providers.lock().map(|p| p.clone()).ok();
+    let local_models = match (state.plugin_registry.lock().ok(), providers.as_ref()) {
+        (Some(registry), Some(providers)) => registry
+            .snapshot_with_provider_settings(Some(providers))
+            .plugins
+            .into_iter()
+            .filter_map(|plugin| {
+                let pack = plugin.model_pack?;
+                let mode = if !plugin.enabled {
+                    "off"
+                } else if pack.keep_loaded {
+                    "pinned"
+                } else {
+                    "on_demand"
+                };
+                Some(json!({
+                    "pluginId": plugin.id,
+                    "engine": pack.engine,
+                    "mode": mode,
+                    "packState": pack.state,
+                    "residencyState": pack.residency.as_ref().map(|r| r.state.as_str()).unwrap_or("none"),
+                    "autoActive": super::model_residency::is_auto_active(&plugin.id),
+                }))
+            })
+            .collect::<Vec<_>>(),
+        _ => Vec::new(),
+    };
+    let Some(settings) = settings else {
+        return json!({"unavailable": true});
+    };
+    let dictation = &settings.dictation_prefs;
+    let smart_enabled = dictation
+        .get("smartProcessingEnabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let requested_smart = dictation
+        .get("smartLlmProviderId")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let resolved_smart = providers
+        .as_ref()
+        .map(|p| super::smart_text::resolve_llm_provider_id(p, requested_smart))
+        .unwrap_or_else(|| requested_smart.to_string());
+    json!({
+        "historyEnabled": settings.history_prefs.get("enabled").and_then(Value::as_bool).unwrap_or(true),
+        "finalDraftObservationEnabled": settings.history_prefs.get("finalDraftObservationEnabled").and_then(Value::as_bool).unwrap_or(false),
+        "correctionLearningEnabled": settings.history_prefs.get("correctionLearningEnabled").and_then(Value::as_bool).unwrap_or(false),
+        "cloudLearningContextEnabled": settings.history_prefs.get("cloudLearningContextEnabled").and_then(Value::as_bool).unwrap_or(false),
+        "learningMemoryRetentionDays": settings.history_prefs.get("learningMemoryRetentionDays").and_then(Value::as_u64).unwrap_or(180),
+        "historyRetentionDays": settings.history_prefs.get("retentionDays").and_then(Value::as_u64).unwrap_or(30),
+        "smartInputRecordingEnabled": settings.history_prefs.get("smartInputRecordingEnabled").and_then(Value::as_bool).unwrap_or(false),
+        "verboseLogging": settings.diagnostics_prefs.get("verboseLogging").and_then(Value::as_bool).unwrap_or(false),
+        "dictationAsrModel": dictation.get("asrModel").and_then(Value::as_str).unwrap_or(""),
+        "smartProcessingEnabled": smart_enabled,
+        "smartLlmProviderId": resolved_smart,
+        "localModels": local_models,
+        "autoResidency": super::model_residency::diagnostic_summary(),
+    })
+}
+
+/// 生成不含隐私的可复制 Markdown 诊断摘要，方便用户直接粘贴至 GitHub Issues 或邮件反馈。
+#[tauri::command(async)]
+pub(crate) fn get_diagnostic_summary(app: AppHandle) -> Result<String, String> {
+    let version = app.package_info().version.to_string();
+    let hw = super::setup::current_hardware_snapshot();
+    let config = diagnostic_configuration(&app);
+    let llm_metrics = crate::providers::local_llm::diagnostic_metrics();
+
+    let mut lines = Vec::new();
+    lines.push("### SayIt 诊断摘要".to_string());
+    lines.push(format!(
+        "- **版本 / 系统**：v{version} (`{}` / `{}`)",
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    ));
+    let gpu_desc = match (&hw.gpu_name, hw.gpu_memory_mb) {
+        (Some(name), total) if total > 0 => {
+            if hw.unified_memory {
+                format!("{name}（统一内存显卡上限 {total} MB，当前可用 {} MB）", hw.gpu_available_mb)
+            } else {
+                format!("{name}（显存 {total} MB，当前可用 {} MB）", hw.gpu_available_mb)
+            }
+        }
+        (Some(name), _) => name.clone(),
+        _ => "未检测到独立显卡".to_string(),
+    };
+    lines.push(format!(
+        "- **硬件**：{gpu_desc}｜内存 {} MB（当前可用 {} MB）",
+        hw.memory_mb, hw.memory_available_mb
+    ));
+    let asr = config["dictationAsrModel"].as_str().unwrap_or("");
+    let smart_on = config["smartProcessingEnabled"].as_bool().unwrap_or(false);
+    let smart_provider = config["smartLlmProviderId"].as_str().unwrap_or("");
+    lines.push(format!(
+        "- **听写配置**：识别模型 `{}`｜智能润色 `{}`{}",
+        if asr.is_empty() { "未配置" } else { asr },
+        if smart_on { "已开启" } else { "已关闭" },
+        if smart_on && !smart_provider.is_empty() {
+            format!("（`{smart_provider}`）")
+        } else {
+            String::new()
+        }
+    ));
+
+    if let Some(models) = config["localModels"].as_array() {
+        let active_models: Vec<&Value> = models
+            .iter()
+            .filter(|m| m["mode"].as_str() != Some("off"))
+            .collect();
+        if !active_models.is_empty() {
+            lines.push("- **本地模型状态**：".to_string());
+            for m in active_models {
+                let id = m["pluginId"].as_str().unwrap_or("-");
+                let mode = match m["mode"].as_str() {
+                    Some("pinned") => "常驻",
+                    Some("on_demand") => "按需",
+                    _ => "停用",
+                };
+                let state = m["residencyState"].as_str().unwrap_or("unloaded");
+                let pack_state = m["packState"].as_str().unwrap_or("-");
+                let state_note = match (mode, state) {
+                    ("按需", "loaded") if m["autoActive"].as_bool() == Some(true) => "自动待命/loaded",
+                    (_, "yielded") => "已暂让显存/yielded",
+                    _ => state,
+                };
+                lines.push(format!("  - `{id}`：{mode}（{state_note}，文件：{pack_state}）"));
+            }
+        }
+    }
+
+    if let Some(load) = llm_metrics.get("lastLoad").filter(|v| !v.is_null()) {
+        let id = load["pluginId"].as_str().unwrap_or("-");
+        let on_gpu = load["gpu"].as_bool().unwrap_or(false);
+        let device = load["gpuDevice"].as_str().unwrap_or(if on_gpu { "GPU" } else { "CPU" });
+        let load_ms = load["loadMs"].as_u64().unwrap_or(0);
+        let total = load["gpuTotalMb"].as_u64().unwrap_or(0);
+        let free = load["gpuFreeMb"].as_u64().unwrap_or(0);
+        let mem_note = if total > 0 {
+            format!("，加载后显存余量 {free}/{total} MB")
+        } else {
+            String::new()
+        };
+        lines.push(format!(
+            "- **本地润色最近加载**：`{id}`｜设备 `{device}`（GPU={on_gpu}{mem_note}）｜加载耗时 {load_ms} ms"
+        ));
+    }
+
+    if let Some(runs) = llm_metrics.get("recentRuns").and_then(Value::as_array) {
+        if !runs.is_empty() {
+            let count = runs.len();
+            let avg_gen: f64 = runs.iter().filter_map(|r| r["generateMs"].as_f64()).sum::<f64>() / count as f64;
+            let avg_tps_vals: Vec<f64> = runs.iter().filter_map(|r| r["tokensPerSec"].as_f64()).collect();
+            let tps_note = if avg_tps_vals.is_empty() {
+                String::new()
+            } else {
+                let avg_tps = avg_tps_vals.iter().sum::<f64>() / avg_tps_vals.len() as f64;
+                format!("（约 {avg_tps:.1} tok/s）")
+            };
+            let latest = runs.last().unwrap();
+            lines.push(format!(
+                "- **本地润色近期推理**（最近 {count} 次）：平均生成 {:.0} ms{tps_note}；最近一次 prompt {} ms（评估 {}/{} tokens）+ generate {} ms（{} tokens / {} 次前向）",
+                avg_gen,
+                latest["promptMs"].as_f64().unwrap_or(0.0).round(),
+                latest["promptEvaluated"].as_u64().unwrap_or(0),
+                latest["promptTokens"].as_u64().unwrap_or(0),
+                latest["generateMs"].as_f64().unwrap_or(0.0).round(),
+                latest["outputTokens"].as_u64().unwrap_or(0),
+                latest["forwardPasses"].as_u64().unwrap_or(0),
+            ));
+        }
+    }
+
+    lines.push("> 以上摘要仅包含软硬件配置与纯数字性能数据，不含任何用户输入内容、热词、屏幕文字、密钥或本机用户名路径。".to_string());
+    Ok(lines.join("\n"))
+}
+
+#[tauri::command(async)]
 pub(crate) fn export_diagnostic_bundle(
     app: AppHandle,
     destination: String,
@@ -412,6 +675,7 @@ pub(crate) fn export_diagnostic_bundle(
         }
     }
     let file = File::create(&destination).map_err(|error| format!("创建诊断包失败：{error}"))?;
+    let _ = flush(logger);
     let mut archive = zip::ZipWriter::new(file);
     let options = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
     archive
@@ -423,6 +687,8 @@ pub(crate) fn export_diagnostic_bundle(
         "arch": std::env::consts::ARCH,
         "contentIncluded": include_content,
         "exportedAtMs": now_millis(),
+        "hardware": super::setup::current_hardware_snapshot(),
+        "localLlmMetrics": crate::providers::local_llm::diagnostic_metrics(),
     });
     archive
         .write_all(
@@ -434,21 +700,7 @@ pub(crate) fn export_diagnostic_bundle(
     archive
         .start_file("configuration.json", options)
         .map_err(|error| format!("创建配置投影失败：{error}"))?;
-    let configuration = app
-        .state::<crate::state::RuntimeState>()
-        .app_settings
-        .lock()
-        .map(|settings| json!({
-            "historyEnabled": settings.history_prefs.get("enabled").and_then(Value::as_bool).unwrap_or(true),
-            "finalDraftObservationEnabled": settings.history_prefs.get("finalDraftObservationEnabled").and_then(Value::as_bool).unwrap_or(false),
-            "correctionLearningEnabled": settings.history_prefs.get("correctionLearningEnabled").and_then(Value::as_bool).unwrap_or(false),
-            "cloudLearningContextEnabled": settings.history_prefs.get("cloudLearningContextEnabled").and_then(Value::as_bool).unwrap_or(false),
-            "learningMemoryRetentionDays": settings.history_prefs.get("learningMemoryRetentionDays").and_then(Value::as_u64).unwrap_or(180),
-            "historyRetentionDays": settings.history_prefs.get("retentionDays").and_then(Value::as_u64).unwrap_or(30),
-            "smartInputRecordingEnabled": settings.history_prefs.get("smartInputRecordingEnabled").and_then(Value::as_bool).unwrap_or(false),
-            "verboseLogging": settings.diagnostics_prefs.get("verboseLogging").and_then(Value::as_bool).unwrap_or(false),
-        }))
-        .unwrap_or_else(|_| json!({"unavailable":true}));
+    let configuration = diagnostic_configuration(&app);
     archive
         .write_all(
             serde_json::to_string_pretty(&configuration)
@@ -601,7 +853,11 @@ fn sanitize(value: Value) -> Value {
                     let normalized = key.to_ascii_lowercase();
                     let allowed_summary = normalized.ends_with("chars")
                         || normalized.ends_with("bytes")
-                        || normalized.contains("fingerprint");
+                        || normalized.contains("fingerprint")
+                        || (!value.is_string()
+                            && (normalized.ends_with("tokens")
+                                || normalized.ends_with("ms")
+                                || normalized.ends_with("evaluated")));
                     let sensitive = !allowed_summary
                         && (matches!(normalized.as_str(), "message" | "detail" | "error")
                             || [
@@ -715,16 +971,56 @@ mod tests {
             "rawText":"secret sentence",
             "message":"another secret sentence",
             "apiKey":"token",
+            "userPrompt":"do not log prompt text",
             "textChars":15,
             "textFingerprint":"abc",
+            "promptTokens":128,
+            "promptEvaluated":42,
+            "promptMs":35.5,
+            "outputTokens":24,
             "status":"ok"
         }));
         assert_eq!(value["rawText"], "[redacted]");
         assert_eq!(value["apiKey"], "[redacted]");
         assert_eq!(value["message"], "[redacted]");
+        assert_eq!(value["userPrompt"], "[redacted]");
         assert_eq!(value["textChars"], 15);
+        assert_eq!(value["promptTokens"], 128);
+        assert_eq!(value["promptEvaluated"], 42);
+        assert_eq!(value["promptMs"], 35.5);
+        assert_eq!(value["outputTokens"], 24);
         assert_eq!(value["status"], "ok");
         assert!(!value.to_string().contains("secret sentence"));
+        assert!(!value.to_string().contains("do not log prompt text"));
+    }
+
+    #[test]
+    fn redact_paths_masks_windows_and_unix_usernames() {
+        let win = format!(r"failed to open C:\{}\{}\AppData\Local\model.gguf", "Users", "example");
+        assert_eq!(
+            redact_paths(&win),
+            r"failed to open C:\Users\<user>\AppData\Local\model.gguf"
+        );
+        let win_space = format!(r"failed to open c:\{}\{}\AppData\Local\model.gguf", "users", "example user");
+        assert_eq!(
+            redact_paths(&win_space),
+            r"failed to open c:\users\<user>\AppData\Local\model.gguf"
+        );
+        let win_escaped = format!(r"failed to open C:\\{}\\{}\\AppData\\Local\\model.gguf", "Users", "example");
+        assert_eq!(
+            redact_paths(&win_escaped),
+            r"failed to open C:\\Users\\<user>\\AppData\\Local\\model.gguf"
+        );
+        let mac = format!("error at /{}/{}/Library/Application Support/m.gguf", "Users", "example");
+        assert_eq!(
+            redact_paths(&mac),
+            "error at /Users/<user>/Library/Application Support/m.gguf"
+        );
+        let linux = format!("error at /{}/{}/.local/share/m.gguf", "home", "example");
+        assert_eq!(
+            redact_paths(&linux),
+            "error at /home/<user>/.local/share/m.gguf"
+        );
     }
 
     #[test]

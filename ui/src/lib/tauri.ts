@@ -217,6 +217,7 @@ export const CMD = {
   getUsageSummary: "get_usage_summary",
   clearUsageSummary: "clear_usage_summary",
   getDiagnosticStatus: "get_diagnostic_status",
+  getDiagnosticSummary: "get_diagnostic_summary",
   setContentDiagnostics: "set_content_diagnostics",
   clearDiagnosticLogs: "clear_diagnostic_logs",
   openDiagnosticDirectory: "open_diagnostic_directory",
@@ -312,7 +313,7 @@ export interface MouseGestureSnapshot {
 export interface FloatingOrbSettings {
   enabled: boolean;
   position?: { x: number; y: number } | null;
-  /** 屏幕参考边长的十分之一百分比，如 45 表示 4.5%，详见 floating-orb/interaction.ts */
+  /** 悬浮球相对大小刻度（15..=100 整数百分比），详见 floating-orb/interaction.ts */
   sizePercent: number;
   opacity: number;
   glassEnabled: boolean;
@@ -559,7 +560,7 @@ export function emitEvent(event: string, payload?: unknown): Promise<void> {
 }
 
 export interface ModelResidencyStatus {
-  state: "unloaded" | "loading" | "loaded" | "failed";
+  state: "unloaded" | "loading" | "loaded" | "yielded" | "failed";
   error?: string;
 }
 

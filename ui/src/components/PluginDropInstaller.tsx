@@ -4,6 +4,7 @@ import { CircleX, LoaderCircle, TriangleAlert } from "lucide-react";
 import { Button } from "@/components/ui/Button";
 import { Modal } from "@/components/ui/Modal";
 import { firstAcceptedPath, PLUGIN_PACKAGE_DROP_ROUTE } from "@/features/fileDrop/routes";
+import { useLocalModels } from "@/features/models/localModels";
 import { installPluginPackage, requiresExplicitTrust } from "@/features/plugins/pluginInstaller";
 import { useT, type MessageKey } from "@/i18n";
 import { localizeProviderName } from "@/i18n/catalog";
@@ -14,6 +15,12 @@ import { useUiStore } from "@/store/useUiStore";
 
 function fileName(path: string) {
   return path.split(/[\\/]/).pop() || path;
+}
+
+function formatBytes(value: number) {
+  if (value >= 1024 ** 3) return `${(value / 1024 ** 3).toFixed(1)} GB`;
+  if (value >= 1024 ** 2) return `${(value / 1024 ** 2).toFixed(1)} MB`;
+  return `${Math.max(1, Math.round(value / 1024))} KB`;
 }
 
 type InstallState =
@@ -141,12 +148,12 @@ export function PluginDropInstaller() {
     setInstallState({ status: "installing" });
     setTrustReason("");
     try {
-      await installPluginPackage(sourcePath, {
+      const snapshot = await installPluginPackage(sourcePath, {
         allowUnsigned: allowUntrusted,
         trustSigningKey: allowUntrusted,
         expectedArchiveStamp: preview?.archiveStamp,
       });
-      // 装完后给出清晰引导：同声传译插件直接跳到「更多功能 → 同声传译」，其余回到对应列表。
+      // 装完后给出清晰引导：同声传译插件直接跳到「更多功能 → 同声传译」，清单模型包自动续传权重，其余回到对应列表。
       finishCurrent();
       const isLiveInterpret = Boolean(preview?.capabilities.includes("speech-translation"));
       if (isLiveInterpret) {
@@ -166,8 +173,21 @@ export function PluginDropInstaller() {
               }),
         );
       } else {
+        const installedPack = preview?.packageKind === "model-pack"
+          ? snapshot.plugins.find((item) => item.id === preview.pluginId)
+          : undefined;
+        const needsDownload = Boolean(
+          installedPack?.modelPack
+          && installedPack.modelPack.state !== "ready"
+          && installedPack.modelPack.downloadable,
+        );
         openModels(preview?.packageKind === "model-pack" ? "local" : "plugins");
-        notify(t("models.pluginDrop.installed", { name: preview?.name ?? fileName(sourcePath) }));
+        if (needsDownload && installedPack) {
+          void useLocalModels.getState().install([installedPack.id]);
+          notify(t("models.pluginDrop.installedManifestDownloading", { name: preview?.name ?? fileName(sourcePath) }), "info");
+        } else {
+          notify(t("models.pluginDrop.installed", { name: preview?.name ?? fileName(sourcePath) }));
+        }
       }
       void emitEvent(EVT.pluginRegistryChanged).catch((error) => {
         console.error("刷新插件目录失败", error);
@@ -313,6 +333,11 @@ export function PluginDropInstaller() {
                 <dt className="text-[var(--color-fg-subtle)]">{t("models.pluginDrop.signature")}</dt>
                 <dd className="text-[var(--color-fg)]">{t(TRUST_KEY[preview.trust])}</dd>
               </dl>
+              {(preview.missingWeightBytes ?? 0) > 0 && (
+                <p role="status" className="mt-4 break-words rounded-[var(--radius-md)] bg-[color-mix(in_srgb,var(--color-warn)_10%,transparent)] px-3 py-2.5 text-xs leading-relaxed text-[var(--color-warn)]">
+                  {t("models.pluginDrop.manifestOnlyHint", { size: formatBytes(preview.missingWeightBytes ?? 0) })}
+                </p>
+              )}
               <p className="mt-4 break-all text-xs text-[var(--color-fg-subtle)]">{fileName(sourcePath)}</p>
               <p className="mt-3 text-xs leading-relaxed text-[var(--color-fg-subtle)]">{t("models.pluginDrop.replaceExistingHint")}</p>
             </>
@@ -330,6 +355,7 @@ export function PluginDropInstaller() {
 
 interface PackagePreview {
   sourcePath: string;
+  pluginId: string;
   packageKind: "provider-plugin" | "model-pack";
   name: string;
   description?: string;
@@ -339,6 +365,7 @@ interface PackagePreview {
   trust: "trusted" | "signed-untrusted" | "integrity-only" | "unsigned";
   signingKeyId?: string;
   credentialProviderId?: string;
+  missingWeightBytes?: number;
   archiveStamp: string;
 }
 

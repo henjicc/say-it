@@ -43,6 +43,82 @@ mod words;
 fn transcribe_event(level: &str, name: &str, _details: Value) {
     eprintln!("[{level}] {name}");
 }
+
+/// 脱敏错误与诊断文本中的本机数据目录、用户目录和常见 `Users/<name>` 路径段。
+pub(crate) fn redact_paths(text: &str) -> String {
+    let mut out = text.to_string();
+    let mut prefixes: Vec<(String, &'static str)> = Vec::new();
+    if let Some(root) = crate::mcp::data_dir() {
+        let s = root.to_string_lossy().trim_end_matches(['\\', '/']).to_string();
+        if s.len() >= 4 {
+            prefixes.push((s, "<data_root>"));
+        }
+    }
+    for env_key in ["USERPROFILE", "HOME"] {
+        if let Ok(val) = std::env::var(env_key) {
+            let s = val.trim_end_matches(['\\', '/']).to_string();
+            if s.len() >= 4 {
+                prefixes.push((s, "<home>"));
+            }
+        }
+    }
+    prefixes.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+    for (prefix, replacement) in prefixes {
+        out = replace_path_prefix(&out, &prefix, replacement);
+        if prefix.contains('\\') {
+            out = replace_path_prefix(&out, &prefix.replace('\\', "\\\\"), replacement);
+        }
+        let alt = if prefix.contains('\\') {
+            prefix.replace('\\', "/")
+        } else {
+            prefix.replace('/', "\\")
+        };
+        if alt != prefix {
+            out = replace_path_prefix(&out, &alt, replacement);
+        }
+    }
+    for marker in ["\\\\users\\\\", "\\users\\", "/users/", "/home/"] {
+        let mut cursor = 0;
+        while cursor < out.len() {
+            let lower = out[cursor..].to_ascii_lowercase();
+            let Some(pos) = lower.find(marker) else {
+                break;
+            };
+            let name_start = cursor + pos + marker.len();
+            let rest = &out[name_start..];
+            let name_len = rest
+                .find(|c: char| matches!(c, '\\' | '/' | '"' | '\'' | '\r' | '\n' | ';' | ',' | ')' | ']'))
+                .unwrap_or(rest.len());
+            if name_len > 0 && &rest[..name_len] != "<user>" {
+                out.replace_range(name_start..name_start + name_len, "<user>");
+                cursor = name_start + "<user>".len();
+            } else {
+                cursor = name_start + name_len;
+            }
+        }
+    }
+    out
+}
+
+fn replace_path_prefix(text: &str, prefix: &str, replacement: &str) -> String {
+    if prefix.is_empty() {
+        return text.to_string();
+    }
+    let needle = prefix.to_ascii_lowercase();
+    let mut out = text.to_string();
+    let mut cursor = 0;
+    while cursor < out.len() {
+        let lower = out[cursor..].to_ascii_lowercase();
+        let Some(pos) = lower.find(&needle) else {
+            break;
+        };
+        let start = cursor + pos;
+        let end = start + prefix.len();
+        out.replace_range(start..end, replacement);
+        cursor = start + replacement.len();
+    }
+    out
+}
 pub mod intent;
 #[path = "../../src-tauri/src/providers/local_llm/prompt.rs"]
 mod prompt;
