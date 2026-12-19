@@ -104,16 +104,91 @@ impl Pack {
     }
 }
 
+#[derive(Clone)]
+enum Weights {
+    Streaming(Arc<Mutex<OnlineRecognizer>>),
+    Offline(Arc<Mutex<OfflineRecognizer>>),
+    Gguf(Arc<transcribe::TranscribeRecognizer>),
+}
+
+static SPEECH: residency::Slot<Weights> = residency::Slot::new();
+static PUNCT: residency::Slot<Arc<Mutex<OfflinePunctuation>>> = residency::Slot::new();
+
+pub(super) fn select(speech: Option<&Path>, punct: Option<&Path>) {
+    SPEECH.select(speech);
+    PUNCT.select(punct);
+}
+
+pub(super) fn loaded(pack: Package, path: &Path) -> bool {
+    match pack {
+        Package::Punctuation => PUNCT.loaded(path).is_some(),
+        Package::Speech(_) => SPEECH.loaded(path).is_some(),
+        _ => false,
+    }
+}
+
+pub(super) fn warm(package: Package, p: &Preferences) -> Result<(), String> {
+    let pack = Pack::load(p, package)?;
+    match package {
+        Package::Punctuation => punctuation(&pack).map(drop),
+        Package::Speech(model) => weights(&pack, model).map(drop),
+        _ => unreachable!(),
+    }
+}
+
+fn weights(pack: &Pack, model: SpeechModel) -> Result<Weights, String> {
+    SPEECH.get(&pack.dir, || {
+        let params = &pack.params;
+        let manifest = Package::Speech(model).manifest();
+        if model == SpeechModel::Paraformer {
+            let config = online::paraformer_config(
+                pack.path("encoder")?,
+                pack.path("decoder")?,
+                pack.path("tokens")?,
+                &pack.params,
+            );
+            let recognizer = OnlineRecognizer::create(&config).ok_or("无法启动 Paraformer")?;
+            Ok(Weights::Streaming(Arc::new(Mutex::new(recognizer))))
+        } else if manifest.data.engine == "transcribe-cpp" {
+            let loaded =
+                transcribe::create_recognizer(&pack.path("model")?, params, &manifest.name)?;
+            record_local_asr_stat(&manifest.name, &loaded);
+            Ok(Weights::Gguf(Arc::new(loaded)))
+        } else {
+            let mut config = OfflineRecognizerConfig::default();
+            config.model_config.sense_voice = OfflineSenseVoiceModelConfig {
+                model: Some(pack.path("model")?),
+                language: Some(online::string_param(params, "language", "auto")),
+                use_itn: params["useItn"].as_bool().unwrap_or(true),
+            };
+            config.model_config.tokens = Some(pack.path("tokens")?);
+            config.model_config.num_threads = online::int_param(params, "numThreads", 4);
+            config.model_config.provider = Some("cpu".into());
+            let recognizer = OfflineRecognizer::create(&config).ok_or("无法启动整句识别模型")?;
+            Ok(Weights::Offline(Arc::new(Mutex::new(recognizer))))
+        }
+    })
+}
+
+fn punctuation(pack: &Pack) -> Result<Arc<Mutex<OfflinePunctuation>>, String> {
+    PUNCT.get(&pack.dir, || {
+        let mut config = OfflinePunctuationConfig::default();
+        config.model.ct_transformer = Some(pack.path("model")?);
+        config.model.num_threads = online::int_param(&pack.params, "numThreads", 1);
+        let model = OfflinePunctuation::create(&config).ok_or("标点模型加载失败")?;
+        Ok(Arc::new(Mutex::new(model)))
+    })
+}
+
 pub(super) fn punctuate(p: &Preferences, text: &str) -> Result<String, String> {
     if !Package::Punctuation.dir(p).exists() {
         return Ok(text.to_owned());
     }
     let pack = Pack::punctuation(p)?;
-    let mut config = OfflinePunctuationConfig::default();
-    config.model.ct_transformer = Some(pack.path("model")?);
-    config.model.num_threads = online::int_param(&pack.params, "numThreads", 1);
-    let model = OfflinePunctuation::create(&config).ok_or("标点模型加载失败")?;
+    let model = punctuation(&pack)?;
     let output = model
+        .lock()
+        .map_err(|_| "标点引擎不可用")?
         .add_punctuation(text)
         .filter(|s| !s.trim().is_empty())
         .ok_or("标点模型未返回结果")?;
@@ -190,24 +265,16 @@ impl Session {
     ) -> Result<impl FnOnce() -> Result<Self, String> + '_, String> {
         let model = p.speech_model(usage);
         let pack = Pack::speech(p, model)?;
-        Ok(move || match model {
-            SpeechModel::Paraformer => {
-                let config = online::paraformer_config(
-                    pack.path("encoder")?,
-                    pack.path("decoder")?,
-                    pack.path("tokens")?,
-                    &pack.params,
-                );
-                let recognizer = OnlineRecognizer::create(&config).ok_or("无法启动 Paraformer")?;
-                Ok(Self::Streaming(
-                    online::OnlineSession::from_recognizer(Arc::new(Mutex::new(recognizer)), None)?,
-                    0,
-                ))
-            }
-            _ => Ok(Self::Sentence(Sentence::new(
+        Ok(move || match weights(&pack, model)? {
+            Weights::Streaming(recognizer) => Ok(Self::Streaming(
+                online::OnlineSession::from_recognizer(recognizer, None)?,
+                0,
+            )),
+            weights => Ok(Self::Sentence(Sentence::new(
                 p,
                 model,
                 pack,
+                weights,
                 cancel,
                 !usage.uses_file_audio(),
             )?)),
@@ -249,12 +316,12 @@ impl Session {
 }
 
 enum Decoder {
-    Sherpa(OfflineRecognizer),
+    Sherpa(Arc<Mutex<OfflineRecognizer>>),
     Gguf(Box<Gguf>),
 }
 
 struct Gguf {
-    model: transcribe::TranscribeRecognizer,
+    model: Arc<transcribe::TranscribeRecognizer>,
     words: Vec<String>,
     context: String,
     recent: String,
@@ -333,6 +400,7 @@ impl Decoder {
                 Ok((result.text, words))
             }
             Self::Sherpa(recognizer) => {
+                let recognizer = recognizer.lock().map_err(|_| "整句识别引擎不可用")?;
                 let stream = recognizer.create_stream();
                 stream.accept_waveform(RATE as i32, samples);
                 recognizer.decode(&stream);
@@ -368,15 +436,15 @@ impl Sentence {
         p: &Preferences,
         model: SpeechModel,
         pack: Pack,
+        weights: Weights,
         cancel: Arc<crate::cancellation::CancellationFlag>,
         live: bool,
     ) -> Result<Self, String> {
         let params = &pack.params;
         let manifest = Package::Speech(model).manifest();
-        let recognizer = if manifest.data.engine == "transcribe-cpp" {
-            let loaded = transcribe::create_recognizer(&pack.path("model")?, params, &manifest.name)?;
-            record_local_asr_stat(&manifest.name, &loaded);
-            Decoder::Gguf(Box::new(Gguf {
+        let recognizer = match weights {
+            Weights::Streaming(_) => unreachable!(),
+            Weights::Gguf(loaded) => Decoder::Gguf(Box::new(Gguf {
                 model: loaded,
                 words: if manifest.hotwords() {
                     p.asr_hotwords()
@@ -391,20 +459,8 @@ impl Sentence {
                 recent: String::new(),
                 draft: String::new(),
                 cancel,
-            }))
-        } else {
-            let mut config = OfflineRecognizerConfig::default();
-            config.model_config.sense_voice = OfflineSenseVoiceModelConfig {
-                model: Some(pack.path("model")?),
-                language: Some(online::string_param(params, "language", "auto")),
-                use_itn: params["useItn"].as_bool().unwrap_or(true),
-            };
-            config.model_config.tokens = Some(pack.path("tokens")?);
-            config.model_config.num_threads = online::int_param(params, "numThreads", 4);
-            config.model_config.provider = Some("cpu".into());
-            let recognizer = OfflineRecognizer::create(&config).ok_or("无法启动整句识别模型")?;
-
-            Decoder::Sherpa(recognizer)
+            })),
+            Weights::Offline(recognizer) => Decoder::Sherpa(recognizer),
         };
         let window = online::int_param(params, "vadWindowSize", 512);
         let silence = online::float_param(params, "vadMinSilenceDuration", 1.2);

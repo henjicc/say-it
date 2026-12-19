@@ -1011,6 +1011,7 @@ fn migrate_test_data_root_impl(
     mut on_progress: impl FnMut(usize, usize),
 ) -> Result<MigrationOutcome, String> {
     let _guard = MigrateLock::acquire()?;
+    crate::engine::residency::release();
     if cancel.load(Ordering::Acquire) {
         return Err("已取消数据目录迁移".into());
     }
@@ -1314,6 +1315,7 @@ pub(crate) fn reset_isolated_test_data(
     active_root: &Path,
 ) -> Result<(), String> {
     let _guard = MigrateLock::acquire()?;
+    crate::engine::residency::release();
     let canon_default = verify_beta_owned_root(default_root, default_root, true)?;
     let canon_active = if path_eq(active_root, &canon_default) {
         canon_default.clone()
@@ -1631,6 +1633,7 @@ pub(crate) fn format_diagnostic_summary(
             prefs.execution
         ),
         format!("Dictation ASR: {asr_route}"),
+        format!("Resident Models: [{}]", crate::engine::residency::ready_models()),
         format!(
             "Dictation Polish: {polish_route} (minChars={})",
             prefs.polish_min_chars

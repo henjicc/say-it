@@ -172,7 +172,10 @@ fn studio_window(s: Studio) {
                 s.stop()
             }
         })
-        .content(move || workspace::workspace(s));
+        .content(move || {
+            engine::residency::studio_opened();
+            workspace::workspace(s)
+        });
     if desk::open_window(window).is_none() {
         s.message.set("无法打开测试版主窗口".into())
     }
@@ -228,6 +231,7 @@ fn desktop_app() -> AnyElement {
     answer::attach(s);
     #[cfg(windows)]
     cleanup(system_mute::restore_system_mute_if_active);
+    engine::residency::watch(s);
     cues::configure(s);
     settings_ext::watch_updates(s);
     #[cfg(windows)]

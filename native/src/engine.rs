@@ -12,6 +12,7 @@ pub(crate) mod lab;
 mod meeting;
 pub(crate) mod mic;
 mod recognition;
+pub(crate) mod residency;
 pub(crate) mod trace;
 use cpal::{
     FromSample, Sample, SampleFormat, SizedSample,
@@ -1646,12 +1647,42 @@ pub(crate) fn local_runtime() -> Result<tokio::runtime::Runtime, String> {
         .map_err(|e| e.to_string())
 }
 
-struct LocalModel<'a> {
-    _process: tokio::process::Child,
+// 常驻子进程的管道需绑定长寿命 I/O 驱动，单次任务的 runtime 退出不能关闭它。
+fn model_runtime() -> Result<&'static tokio::runtime::Runtime, String> {
+    static DRIVER: std::sync::OnceLock<Result<tokio::runtime::Runtime, String>> =
+        std::sync::OnceLock::new();
+    DRIVER
+        .get_or_init(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .build()
+                .map_err(|e| e.to_string())
+        })
+        .as_ref()
+        .map_err(Clone::clone)
+}
+
+struct ModelProcess {
+    process: tokio::process::Child,
     stdin: tokio::process::ChildStdin,
     lines: tokio::io::Lines<tokio::io::BufReader<tokio::process::ChildStdout>>,
-    cancel: &'a crate::cancellation::CancellationFlag,
     id: u64,
+}
+
+struct LocalModel<'a> {
+    lease: tokio::sync::OwnedMutexGuard<Option<ModelProcess>>,
+    cancel: &'a crate::cancellation::CancellationFlag,
+    ready: bool,
+}
+
+impl Drop for LocalModel<'_> {
+    fn drop(&mut self) {
+        // 未收齐回复的会话不能交给下一个请求，否则旧内容会串到新任务里。
+        if !self.ready || self.cancel.load(Ordering::Acquire) {
+            self.lease.take();
+        }
+    }
 }
 
 impl<'a> LocalModel<'a> {
@@ -1661,24 +1692,47 @@ impl<'a> LocalModel<'a> {
     ) -> Result<Self, String> {
         use std::process::Stdio;
         use tokio::io::{AsyncBufReadExt, BufReader};
-        let mut command = tokio::process::Command::new(engine_path()?);
-        #[cfg(windows)]
-        command.creation_flags(0x08000000);
-        let mut child = command
-            .kill_on_drop(true)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| e.to_string())?;
+        let cell = residency::TEXT.get(&model, || Ok(Arc::new(tokio::sync::Mutex::new(None))))?;
+        let mut lease = tokio::select! {
+            biased;
+            _=cancel.cancelled()=>return Err("已取消本地处理".into()),
+            lease=cell.lock_owned()=>lease,
+        };
+        if lease
+            .as_mut()
+            .is_some_and(|p| matches!(p.process.try_wait(), Ok(None)))
+        {
+            return Ok(Self {
+                lease,
+                cancel,
+                ready: true,
+            });
+        }
+        let mut child = {
+            let _driver = model_runtime()?.enter();
+            let mut command = tokio::process::Command::new(engine_path()?);
+            #[cfg(windows)]
+            command.creation_flags(0x08000000);
+            command
+                .kill_on_drop(true)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .map_err(|e| e.to_string())?
+        };
         let stdin = child.stdin.take().ok_or("整理引擎未启动")?;
         let lines = BufReader::new(child.stdout.take().ok_or("整理引擎没有输出")?).lines();
-        let mut client = Self {
-            _process: child,
+        *lease = Some(ModelProcess {
+            process: child,
             stdin,
             lines,
-            cancel,
             id: 0,
+        });
+        let mut client = Self {
+            lease,
+            cancel,
+            ready: false,
         };
         client.exchange(json!({"op":"load","model":model,"gpu":true,"threads":4,"contextTokens":8192,"draftTokens":7})).await?;
         Ok(client)
@@ -1686,14 +1740,16 @@ impl<'a> LocalModel<'a> {
 
     async fn exchange(&mut self, mut request: Value) -> Result<Value, String> {
         use tokio::io::AsyncWriteExt;
-        self.id += 1;
-        request["id"] = json!(self.id);
+        self.ready = false;
+        let io = self.lease.as_mut().ok_or("整理引擎未启动")?;
+        io.id += 1;
+        request["id"] = json!(io.id);
         let reply = async {
-            self.stdin
+            io.stdin
                 .write_all(format!("{request}\n").as_bytes())
                 .await
                 .map_err(|e| e.to_string())?;
-            self.lines
+            io.lines
                 .next_line()
                 .await
                 .map_err(|e| e.to_string())?
@@ -1709,6 +1765,10 @@ impl<'a> LocalModel<'a> {
         if let Some(error) = reply["error"].as_str() {
             return Err(error.to_owned());
         }
+        if reply["id"].as_u64() != Some(io.id) {
+            return Err("本地模型响应序号不匹配".into());
+        }
+        self.ready = true;
         Ok(reply)
     }
 

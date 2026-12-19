@@ -1592,6 +1592,7 @@ impl Studio {
 
     pub fn quit(self) {
         self.exiting.replace(true);
+        crate::engine::residency::shutdown();
         #[cfg(windows)]
         {
             self.pending_ask_targets.replace(None);

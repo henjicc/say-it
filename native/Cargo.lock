@@ -3655,6 +3655,7 @@ dependencies = [
  "fs2",
  "hound",
  "image",
+ "libc",
  "nnnoiseless",
  "nsh-core",
  "nsh-macos-app",
