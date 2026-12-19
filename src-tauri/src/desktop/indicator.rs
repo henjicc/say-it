@@ -76,10 +76,16 @@ fn place_indicator_window(
         }
     }
 
-    if let Ok(Some(monitor)) = window.current_monitor() {
+    let app = window.app_handle();
+    let monitor = app
+        .cursor_position()
+        .ok()
+        .and_then(|point| app.monitor_from_point(point.x, point.y).ok().flatten())
+        .or_else(|| window.current_monitor().ok().flatten());
+    if let Some(monitor) = monitor {
         let size = monitor.size();
         let position = monitor.position();
-        let scale = window.scale_factor().unwrap_or(1.0);
+        let scale = monitor.scale_factor();
         let win_w = (width * scale) as i32;
         let win_h = (height * scale) as i32;
         let margin = (offset_y * scale) as i32;
@@ -94,6 +100,7 @@ fn place_indicator_window(
             margin,
         );
         let _ = window.set_position(tauri::PhysicalPosition::new(x, y));
+        let _ = window.set_size(tauri::LogicalSize::new(width, height));
     }
 }
 

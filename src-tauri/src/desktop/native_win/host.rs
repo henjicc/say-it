@@ -25,9 +25,10 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Graphics::Dwm::{DwmGetCompositionTimingInfo, DWM_TIMING_INFO};
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MonitorFromPoint, MonitorFromRect, ScreenToClient, MONITORINFO,
-    MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY,
+    GetMonitorInfoW, MonitorFromPoint, MonitorFromRect, MonitorFromWindow, ScreenToClient,
+    HMONITOR, MONITORINFO, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY,
 };
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{
     SetWaitableTimer, WaitForSingleObject, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, INFINITE,
@@ -55,11 +56,11 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_HOME, VK_LEFT, VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
-    GetWindowLongPtrW, GetWindowRect, KillTimer, PostMessageW, RegisterClassW, SendMessageW,
-    SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    SystemParametersInfoW, TranslateMessage, WindowFromPoint, GWLP_USERDATA, GWL_EXSTYLE,
-    HTCAPTION, HTCLIENT,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos,
+    GetForegroundWindow, GetMessageW, GetWindowLongPtrW, GetWindowRect, IsWindowVisible,
+    KillTimer, PostMessageW, RegisterClassW, SendMessageW, SetCursor, SetForegroundWindow,
+    SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW,
+    TranslateMessage, WindowFromPoint, GWLP_USERDATA, GWL_EXSTYLE, HTCAPTION, HTCLIENT,
     HWND_MESSAGE, HWND_TOPMOST, MA_NOACTIVATE, MSG, SPI_GETWHEELSCROLLLINES, SWP_FRAMECHANGED,
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE,
     SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WHEEL_DELTA, WINDOW_EX_STYLE, WINDOW_STYLE,
@@ -115,20 +116,67 @@ struct Host<W: OverlaySpec> {
     allow_drag_reposition: bool,
 }
 
+/// `Placement::FollowFocus` 在批处理前的屏幕工作区与 DPI 决策：
+/// - 隐藏态：按当前鼠标/焦点屏刷新工作区与对应缩放，保证每次唤起都落在目标屏且首帧尺寸不跳动；
+/// - 可见态且已有锁定屏：保持当前屏幕不随听写中途移鼠标跳屏，仅在需要时同步 DPI；
+/// - 可见态但缓存被显示变更清空：按窗口当前所在屏刷新，不跳去其他屏。
+fn resolve_follow_focus_layout(
+    visible: bool,
+    cached_area: Option<PxRect>,
+    cached_dpi: u32,
+    fallback_dpi: u32,
+    focus_monitor: impl FnOnce() -> (PxRect, Option<u32>),
+    window_monitor: impl FnOnce() -> (PxRect, Option<u32>),
+) -> (PxRect, u32) {
+    if !visible || cached_area.is_none() {
+        let (area, monitor_dpi) = if visible {
+            window_monitor()
+        } else {
+            focus_monitor()
+        };
+        let next_dpi = monitor_dpi.unwrap_or(fallback_dpi);
+        let dpi = if next_dpi != 0 { next_dpi } else { cached_dpi };
+        (area, dpi)
+    } else {
+        let dpi = if fallback_dpi != 0 {
+            fallback_dpi
+        } else {
+            cached_dpi
+        };
+        (cached_area.unwrap_or_default(), dpi)
+    }
+}
+
 impl<W: OverlaySpec> Host<W> {
-    fn layout_context(&mut self, refresh_area: bool) -> (u32, PxRect) {
+    fn layout_context(&mut self, hwnd: HWND, refresh_area: bool) -> (u32, PxRect) {
         #[cfg(test)]
         let dpi = super::test_seams::dpi().unwrap_or(self.cached_dpi);
         #[cfg(not(test))]
         let dpi = self.cached_dpi;
         let area = if refresh_area || self.cached_area.is_none() {
-            let next = placement_area(W::PLACEMENT);
+            let next = placement_area(W::PLACEMENT, hwnd);
             self.cached_area = Some(next);
             next
         } else {
             self.cached_area.unwrap_or_default()
         };
         (dpi, area)
+    }
+
+    fn sync_follow_focus_monitor(&mut self, hwnd: HWND, visible: bool, fallback_dpi: u32) {
+        let (area, next_dpi) = resolve_follow_focus_layout(
+            visible,
+            self.cached_area,
+            self.cached_dpi,
+            fallback_dpi,
+            focus_monitor_area_and_dpi,
+            || window_monitor_area_and_dpi(hwnd, true),
+        );
+        self.cached_area = Some(area);
+        if next_dpi != 0 && next_dpi != self.cached_dpi {
+            self.cached_dpi = next_dpi;
+            self.surface.discard_dib();
+        }
     }
 }
 
@@ -769,12 +817,16 @@ fn coalesce_redraws<A>(ops: Ops<A>) -> Ops<A> {
 fn dispatch_batch<W: OverlaySpec>(hwnd: HWND, messages: Vec<HostMessage<Command<W>>>) {
     let now = overlay_now();
     let actual_dpi = window_dpi(hwnd);
+    let visible = unsafe { IsWindowVisible(hwnd).as_bool() };
     let result = with_state::<W, _>(hwnd, |state| {
-        if actual_dpi != 0 && actual_dpi != state.cached_dpi {
+        if W::PLACEMENT == Placement::FollowFocus {
+            state.sync_follow_focus_monitor(hwnd, visible, actual_dpi);
+        } else if actual_dpi != 0 && actual_dpi != state.cached_dpi {
             state.cached_dpi = actual_dpi;
             state.surface.discard_dib();
         }
-        let (dpi, area) = state.layout_context(true);
+        let refresh_area = W::PLACEMENT != Placement::FollowFocus;
+        let (dpi, area) = state.layout_context(hwnd, refresh_area);
         state.surface_dirty = true;
         state.cached_hit = None;
         let cx = Cx {
@@ -808,7 +860,7 @@ fn update_inner<W: OverlaySpec>(
     f: impl FnOnce(&mut Model<W>, &Cx<'_, DWriteText>) -> Ops<Action<W>>,
 ) {
     let result = with_state::<W, _>(hwnd, |state| {
-        let (dpi, area) = state.layout_context(refresh_area);
+        let (dpi, area) = state.layout_context(hwnd, refresh_area);
         if mark_dirty {
             state.surface_dirty = true;
         }
@@ -866,7 +918,7 @@ fn window_event_with_area<W: OverlaySpec>(
             state.cached_dpi = actual_dpi;
             state.surface.discard_dib();
         }
-        let (dpi, fallback_area) = state.layout_context(false);
+        let (dpi, fallback_area) = state.layout_context(hwnd, false);
         let area = if area_override.width > 0 && area_override.height > 0 {
             area_override
         } else {
@@ -974,7 +1026,7 @@ fn finish<W: OverlaySpec>(hwnd: HWND, now: Instant) {
 fn redraw<W: OverlaySpec>(hwnd: HWND, now: Instant, cached_layout: Option<(u32, PxRect)>) {
     let draw_started = Instant::now();
     let presentation = with_state::<W, _>(hwnd, |state| {
-        let (dpi, area) = cached_layout.unwrap_or_else(|| state.layout_context(false));
+        let (dpi, area) = cached_layout.unwrap_or_else(|| state.layout_context(hwnd, false));
         let cx = Cx {
             now,
             dpi,
@@ -1439,22 +1491,28 @@ fn px_rect(rect: RECT) -> PxRect {
         rect.bottom - rect.top,
     )
 }
-fn placement_area(placement: Placement) -> PxRect {
+fn placement_area(placement: Placement, hwnd: HWND) -> PxRect {
     match placement {
-        Placement::FollowFocus => primary_area(true),
+        Placement::FollowFocus => {
+            if !hwnd.0.is_null() && unsafe { IsWindowVisible(hwnd).as_bool() } {
+                window_monitor_area_and_dpi(hwnd, true).0
+            } else {
+                focus_monitor_area_and_dpi().0
+            }
+        }
         Placement::Screen => primary_area(false),
         Placement::Free => PxRect::default(),
     }
 }
-fn primary_area(work: bool) -> PxRect {
+fn monitor_area_and_dpi(monitor: HMONITOR, work: bool) -> (PxRect, Option<u32>) {
     let mut area = RECT {
         left: 0,
         top: 0,
         right: 1920,
         bottom: 1080,
     };
+    let mut dpi = None;
     unsafe {
-        let monitor = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
         let mut info = MONITORINFO {
             cbSize: std::mem::size_of::<MONITORINFO>() as u32,
             ..Default::default()
@@ -1462,8 +1520,53 @@ fn primary_area(work: bool) -> PxRect {
         if GetMonitorInfoW(monitor, &mut info).as_bool() {
             area = if work { info.rcWork } else { info.rcMonitor };
         }
+        let mut dpi_x: u32 = 0;
+        let mut dpi_y: u32 = 0;
+        if GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y).is_ok()
+            && dpi_x >= 96
+        {
+            dpi = Some(dpi_x);
+        }
     }
-    px_rect(area)
+    (px_rect(area), dpi)
+}
+/// 焦点屏工作区与有效 DPI：优先取当前鼠标所在显示器，取不到时退回前台窗口所在屏，
+/// 最后退回主屏。离屏快照测试固定用主屏，避免基准随测试机鼠标位置漂移。
+fn focus_monitor_area_and_dpi() -> (PxRect, Option<u32>) {
+    #[cfg(test)]
+    if super::test_seams::offscreen() {
+        return (primary_area(true), None);
+    }
+    unsafe {
+        let mut point = POINT::default();
+        let monitor = if GetCursorPos(&mut point).is_ok() {
+            MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST)
+        } else {
+            let foreground = GetForegroundWindow();
+            if !foreground.0.is_null() {
+                MonitorFromWindow(foreground, MONITOR_DEFAULTTONEAREST)
+            } else {
+                MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY)
+            }
+        };
+        monitor_area_and_dpi(monitor, true)
+    }
+}
+fn window_monitor_area_and_dpi(hwnd: HWND, work: bool) -> (PxRect, Option<u32>) {
+    #[cfg(test)]
+    if super::test_seams::offscreen() {
+        return (primary_area(work), None);
+    }
+    unsafe {
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        monitor_area_and_dpi(monitor, work)
+    }
+}
+fn primary_area(work: bool) -> PxRect {
+    unsafe {
+        let monitor = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+        monitor_area_and_dpi(monitor, work).0
+    }
 }
 unsafe extern "system" fn window_proc<W: OverlaySpec>(
     hwnd: HWND,
@@ -1513,7 +1616,7 @@ unsafe extern "system" fn window_proc<W: OverlaySpec>(
         WM_TIMER if wparam.0 == CURSOR_POLL_TIMER => {
             let cursor = cursor_position();
             let result = with_state::<W, _>(hwnd, |state| {
-                let (dpi, area) = state.layout_context(false);
+                let (dpi, area) = state.layout_context(hwnd, false);
                 state.cached_hit = None;
                 let ops = state.model.on_cursor_poll(
                     cursor,
@@ -1696,10 +1799,14 @@ unsafe extern "system" fn window_proc<W: OverlaySpec>(
 pub(crate) fn create_window<W: OverlaySpec>() -> Option<HWND> {
     let result = (|| -> Result<_, String> {
         let graphics = SharedGraphics::for_current_thread()?;
-        let dpi = system_dpi();
+        let (area, initial_dpi) = match W::PLACEMENT {
+            Placement::FollowFocus => focus_monitor_area_and_dpi(),
+            Placement::Screen => (primary_area(false), None),
+            Placement::Free => (PxRect::default(), None),
+        };
+        let dpi = initial_dpi.unwrap_or_else(system_dpi);
         let look = current_look();
         let mut model = W::model::<DWriteText>(dpi, &look);
-        let area = placement_area(W::PLACEMENT);
         let bounds = model
             .prepare_frame(&Cx {
                 now: overlay_now(),
@@ -2144,5 +2251,48 @@ mod tests {
         // 闲置释放 WARP 渲染目标后，下次重绘应无缝按需重建。
         redraw::<TestWindow>(second.0, overlay_now(), None);
         assert!(SharedGraphics::has_software_target_on_current_thread());
+    }
+
+    #[test]
+    fn follow_focus_switches_monitor_while_hidden_and_stays_locked_while_visible() {
+        let laptop = PxRect::new(0, 0, 1920, 1040);
+        let external = PxRect::new(1920, 0, 2560, 1400);
+        // 隐藏态唤起：切到鼠标所在的外接屏，并直接采用目标屏 96 DPI，不用旧隐藏窗口的 144 DPI。
+        assert_eq!(
+            resolve_follow_focus_layout(
+                false,
+                Some(laptop),
+                144,
+                144,
+                || (external, Some(96)),
+                || (laptop, Some(144)),
+            ),
+            (external, 96)
+        );
+        // 可见态说话期间鼠标移回笔记本屏：胶囊锁定在外接屏，不跨屏乱跳。
+        assert_eq!(
+            resolve_follow_focus_layout(
+                true,
+                Some(external),
+                96,
+                96,
+                || (laptop, Some(144)),
+                || (external, Some(96)),
+            ),
+            (external, 96)
+        );
+        // 可见态遭遇显示变更（cached_area 清空）：按窗口当前所在外接屏刷新，不跳回鼠标屏。
+        let external_resized = PxRect::new(1920, 0, 2560, 1360);
+        assert_eq!(
+            resolve_follow_focus_layout(
+                true,
+                None,
+                96,
+                96,
+                || (laptop, Some(144)),
+                || (external_resized, Some(96)),
+            ),
+            (external_resized, 96)
+        );
     }
 }
