@@ -1220,6 +1220,13 @@ fn nodes(s: Studio, page: Page, target: search::Target) -> View {
                                         })
                                         .when_some(
                                             s.prefs.with(|p| {
+                                                #[cfg(windows)]
+                                                if (page, id) == (Dictation, 7)
+                                                    && crate::ime_panel::ime_isolation_block_reason()
+                                                        .is_some()
+                                                {
+                                                    return Some("已隔离".to_owned());
+                                                }
                                                 let off = match (page, id) {
                                                     (Dictation, 1) => !p.polish,
                                                     (Dictation, 3) => !p.rules,

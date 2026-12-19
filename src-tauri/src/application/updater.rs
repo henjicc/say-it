@@ -26,6 +26,48 @@ use crate::state::RuntimeState;
 
 pub(crate) const UPDATER_STATE_CHANGED_EVENT: &str = "updater-state-changed";
 
+pub(crate) const PRODUCT_ID_PRODUCTION: &str = crate::nsh_wire::PRODUCT_ID_PRODUCTION;
+pub(crate) const PRODUCT_ID_NSH_BETA: &str = crate::nsh_wire::NSH_PRODUCT_ID;
+
+/// 每个发行产品线独立的更新归属与安装策略，防止测试版下载或启动正式版安装包。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct UpdateProductPolicy {
+    pub(crate) product_id: &'static str,
+    pub(crate) allowed_channels: &'static [&'static str],
+    pub(crate) allowed_asset_prefixes: &'static [&'static str],
+    pub(crate) forbidden_asset_prefixes: &'static [&'static str],
+    pub(crate) install_supported: bool,
+}
+
+impl UpdateProductPolicy {
+    pub(crate) const PRODUCTION: Self = Self {
+        product_id: PRODUCT_ID_PRODUCTION,
+        allowed_channels: &["stable", "beta"],
+        allowed_asset_prefixes: &["SayIt_", "SayIt-", "say-it_", "say-it-"],
+        forbidden_asset_prefixes: &["SayIt-NSH-Beta", "SayItNshBeta", "sayit-nsh-beta"],
+        install_supported: true,
+    };
+
+    /// 原生 NSH 测试版独立身份：尚未建立独立发布通道，底层强制禁用下载与安装，绝不允许回退正式版资产。
+    pub(crate) const NSH_BETA: Self = Self {
+        product_id: PRODUCT_ID_NSH_BETA,
+        allowed_channels: &[crate::nsh_wire::NSH_UPDATER_CHANNEL],
+        allowed_asset_prefixes: crate::nsh_wire::NSH_UPDATER_ASSET_PREFIXES,
+        forbidden_asset_prefixes: &["SayIt_", "SayIt-", "say-it_", "say-it-"],
+        install_supported: crate::nsh_wire::NSH_UPDATER_INSTALL_SUPPORTED,
+    };
+
+    pub(crate) fn for_nsh_worker(product_id: &str) -> Result<Self, String> {
+        match product_id.trim() {
+            PRODUCT_ID_NSH_BETA => Ok(Self::NSH_BETA),
+            PRODUCT_ID_PRODUCTION => Err(
+                "原生测试版工作进程禁止以正式版产品身份执行更新操作，已拦截以防覆盖正式版".into(),
+            ),
+            other => Err(format!("未知或不受支持的更新产品身份：{other}")),
+        }
+    }
+}
+
 const UPDATER_FORMAT_VERSION: u32 = 1;
 const UPDATER_KEY_ID: &str = "henjicc-sayit-updater-v1";
 const UPDATER_PUBLIC_KEY_BASE64: &str = "iO29iBDxg1JKC8L5At9Y953MrChEX0sSjdaLZFILUIk=";
@@ -272,6 +314,8 @@ struct SignedManifestEnvelope {
 #[serde(rename_all = "camelCase")]
 struct UpdateManifest {
     format_version: u32,
+    #[serde(default)]
+    product: Option<String>,
     #[allow(dead_code)]
     generated_at: String,
     channels: UpdateChannels,
@@ -484,6 +528,7 @@ fn current_platform_spec() -> Option<(&'static str, &'static str)> {
 
 fn select_channel_release(manifest: &UpdateManifest, channel: &str) -> Result<Option<ManifestRelease>, String> {
     match channel {
+        "stable" => Ok(manifest.channels.stable.clone()),
         "beta" => match (&manifest.channels.stable, &manifest.channels.beta) {
             (Some(stable), Some(beta)) => {
                 if compare_semver(&beta.version, &stable.version)? == std::cmp::Ordering::Greater {
@@ -496,7 +541,7 @@ fn select_channel_release(manifest: &UpdateManifest, channel: &str) -> Result<Op
             (Some(stable), None) => Ok(Some(stable.clone())),
             (None, None) => Ok(None),
         },
-        _ => Ok(manifest.channels.stable.clone()),
+        other => Err(format!("不支持的更新通道：{other}")),
     }
 }
 
@@ -534,10 +579,109 @@ fn validate_safe_installer_filename(filename: &str, expected_ext: &str) -> Resul
     Ok(())
 }
 
+fn validate_manifest_product(
+    manifest: &UpdateManifest,
+    policy: &UpdateProductPolicy,
+) -> Result<(), String> {
+    // 既有正式版签名清单尚未写 product 字段，缺省视为正式版；非正式版产品必须显式匹配自身 product 标识。
+    let manifest_product = manifest
+        .product
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(PRODUCT_ID_PRODUCTION);
+    if manifest_product != policy.product_id {
+        return Err(format!(
+            "更新清单归属产品为 {manifest_product}，与当前产品 {} 不匹配，已拒绝使用",
+            policy.product_id
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_channel_for_product(
+    channel: &str,
+    policy: &UpdateProductPolicy,
+) -> Result<(), String> {
+    let trimmed = channel.trim();
+    if policy.allowed_channels.contains(&trimmed) {
+        Ok(())
+    } else {
+        Err(format!(
+            "更新通道「{trimmed}」不属于当前产品（{}）允许的通道范围",
+            policy.product_id
+        ))
+    }
+}
+
+pub(crate) fn validate_installer_asset_for_product(
+    filename: &str,
+    expected_ext: &str,
+    policy: &UpdateProductPolicy,
+) -> Result<(), String> {
+    validate_safe_installer_filename(filename, expected_ext)?;
+    let lower = filename.to_ascii_lowercase();
+    let matches_allowed = policy
+        .allowed_asset_prefixes
+        .iter()
+        .any(|prefix| lower.starts_with(&prefix.to_ascii_lowercase()));
+    if !matches_allowed {
+        return Err(format!(
+            "安装包「{filename}」不属于当前产品（{}），已拒绝操作",
+            policy.product_id
+        ));
+    }
+    // 禁止前缀检查必须排除比允许前缀更短的泛前缀误伤（例如 SayIt-NSH-Beta_ 起始含 SayIt-），
+    // 只拦截「未命中允许前缀」或「明确命中其他产品更长专用前缀」的情况。
+    let forbidden_hit = policy.forbidden_asset_prefixes.iter().any(|bad| {
+        let bad_lower = bad.to_ascii_lowercase();
+        lower.starts_with(&bad_lower)
+            && !policy.allowed_asset_prefixes.iter().any(|ok| {
+                let ok_lower = ok.to_ascii_lowercase();
+                lower.starts_with(&ok_lower) && ok_lower.len() > bad_lower.len()
+            })
+    });
+    if forbidden_hit {
+        return Err(format!(
+            "安装包「{filename}」归属其他产品线，禁止由当前产品（{}）处理",
+            policy.product_id
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn verify_cached_installer_for_product(
+    updates_dir: &Path,
+    filename: &str,
+    expected_size: u64,
+    expected_sha256: &str,
+    expected_ext: &str,
+    policy: &UpdateProductPolicy,
+) -> Result<PathBuf, String> {
+    if !policy.install_supported {
+        return Err(format!(
+            "当前产品（{}）尚未建立独立发布通道，已禁用安装包校验与安装",
+            policy.product_id
+        ));
+    }
+    validate_installer_asset_for_product(filename, expected_ext, policy)?;
+    let path = updates_dir.join(filename);
+    if !path.is_file() {
+        return Err("安装包文件已丢失，请重新下载".into());
+    }
+    let expected_sha = expected_sha256.trim().to_ascii_lowercase();
+    let (size, sha) = compute_sha256_blocking(path.clone())?;
+    if size != expected_size || sha != expected_sha {
+        return Err("安装包完整性校验未通过，请重新下载".into());
+    }
+    Ok(path)
+}
+
 fn validate_and_build_available(
     release: ManifestRelease,
     platform_key: &str,
     expected_ext: &str,
+    policy: &UpdateProductPolicy,
 ) -> Result<AvailableUpdate, String> {
     let _ = parse_semver(&release.version)?;
     validate_https_allowed_url(&release.release_url)?;
@@ -545,7 +689,7 @@ fn validate_and_build_available(
         .assets
         .get(platform_key)
         .ok_or_else(|| format!("版本 {} 暂未提供当前系统（{platform_key}）的安装包", release.version))?;
-    validate_safe_installer_filename(&asset.filename, expected_ext)?;
+    validate_installer_asset_for_product(&asset.filename, expected_ext, policy)?;
     if asset.size_bytes == 0 || asset.size_bytes > MAX_INSTALLER_BYTES {
         return Err("安装包大小超出允许范围".into());
     }
@@ -778,6 +922,9 @@ async fn evaluate_check(
             return Ok(EvaluatedUpdate::UpToDate { source: None });
         }
     };
+    let policy = &UpdateProductPolicy::PRODUCTION;
+    validate_manifest_product(&manifest, policy)?;
+    validate_channel_for_product(channel, policy)?;
     let Some(release) = select_channel_release(&manifest, channel)? else {
         return Ok(EvaluatedUpdate::UpToDate { source: Some(source) });
     };
@@ -787,7 +934,7 @@ async fn evaluate_check(
     let Some((platform_key, expected_ext)) = current_platform_spec() else {
         return Err("当前系统暂不支持应用内下载安装包".into());
     };
-    let available = validate_and_build_available(release, platform_key, expected_ext)?;
+    let available = validate_and_build_available(release, platform_key, expected_ext, policy)?;
 
     // 检查是否已在本地完整下载并校验过同一安装包
     let mut ready_path = None;
@@ -1550,18 +1697,35 @@ pub(crate) enum StandaloneCheckOutcome {
 }
 
 pub(crate) async fn check_for_updates_standalone(
+    policy: &UpdateProductPolicy,
     current_version: &str,
     channel_pref: Option<&str>,
     updates_dir: &Path,
 ) -> Result<StandaloneCheckOutcome, String> {
-    let channel = effective_channel(current_version, channel_pref);
+    if !policy.install_supported {
+        return Err(format!(
+            "当前产品（{}）尚未建立独立发布通道，已禁用在线检查与安装以防覆盖正式版",
+            policy.product_id
+        ));
+    }
+    let channel = if policy.product_id == PRODUCT_ID_PRODUCTION {
+        effective_channel(current_version, channel_pref).to_owned()
+    } else {
+        channel_pref
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "缺少独立产品更新通道".to_string())?
+            .to_owned()
+    };
+    validate_channel_for_product(&channel, policy)?;
     let (source, manifest) = match fetch_verified_manifest().await? {
         ManifestFetchOutcome::Found { source, manifest } => (source, manifest),
         ManifestFetchOutcome::NotPublishedYet => {
             return Ok(StandaloneCheckOutcome::UpToDate { source: None });
         }
     };
-    let Some(release) = select_channel_release(&manifest, channel)? else {
+    validate_manifest_product(&manifest, policy)?;
+    let Some(release) = select_channel_release(&manifest, &channel)? else {
         return Ok(StandaloneCheckOutcome::UpToDate {
             source: Some(source.into()),
         });
@@ -1574,20 +1738,26 @@ pub(crate) async fn check_for_updates_standalone(
     let Some((platform_key, expected_ext)) = current_platform_spec() else {
         return Err("当前系统暂不支持应用内下载安装包".into());
     };
-    let available = validate_and_build_available(release, platform_key, expected_ext)?;
+    let available = validate_and_build_available(release, platform_key, expected_ext, policy)?;
     let mut ready_path = None;
-    let candidate = updates_dir.join(&available.filename);
-    if candidate.is_file() {
-        let expected_size = available.size_bytes;
-        let expected_sha = available.sha256.clone();
-        let check_path = candidate.clone();
-        if let Ok(Ok((size, sha))) =
-            tokio::task::spawn_blocking(move || compute_sha256_blocking(check_path)).await
-        {
-            if size == expected_size && sha == expected_sha {
-                ready_path = Some(candidate);
-            }
-        }
+    let check_dir = updates_dir.to_path_buf();
+    let check_name = available.filename.clone();
+    let check_size = available.size_bytes;
+    let check_sha = available.sha256.clone();
+    let check_policy = *policy;
+    if let Ok(Ok(verified)) = tokio::task::spawn_blocking(move || {
+        verify_cached_installer_for_product(
+            &check_dir,
+            &check_name,
+            check_size,
+            &check_sha,
+            expected_ext,
+            &check_policy,
+        )
+    })
+    .await
+    {
+        ready_path = Some(verified);
     }
     Ok(StandaloneCheckOutcome::Available {
         source: source.into(),
@@ -1597,15 +1767,22 @@ pub(crate) async fn check_for_updates_standalone(
 }
 
 pub(crate) async fn download_update_standalone(
+    policy: &UpdateProductPolicy,
     available: &AvailableUpdate,
     updates_dir: &Path,
     cancel_flag: &CancellationFlag,
     mut on_progress: impl FnMut(u64, u64),
 ) -> Result<PathBuf, String> {
+    if !policy.install_supported {
+        return Err(format!(
+            "当前产品（{}）尚未建立独立发布通道，已禁止下载安装包以防误覆盖正式版",
+            policy.product_id
+        ));
+    }
     let Some((_, expected_ext)) = current_platform_spec() else {
         return Err("当前系统暂不支持应用内下载安装包".into());
     };
-    validate_safe_installer_filename(&available.filename, expected_ext)?;
+    validate_installer_asset_for_product(&available.filename, expected_ext, policy)?;
     if available.size_bytes == 0 || available.size_bytes > MAX_INSTALLER_BYTES {
         return Err("安装包大小超出允许范围".into());
     }
@@ -1709,19 +1886,33 @@ pub(crate) fn verify_and_launch_installer(
     expected_size: u64,
     expected_sha256: &str,
 ) -> Result<(), String> {
+    verify_and_launch_installer_for_product(
+        &UpdateProductPolicy::PRODUCTION,
+        updates_dir,
+        filename,
+        expected_size,
+        expected_sha256,
+    )
+}
+
+pub(crate) fn verify_and_launch_installer_for_product(
+    policy: &UpdateProductPolicy,
+    updates_dir: &Path,
+    filename: &str,
+    expected_size: u64,
+    expected_sha256: &str,
+) -> Result<(), String> {
     let Some((_, expected_ext)) = current_platform_spec() else {
         return Err("当前平台暂不支持自动唤起安装".into());
     };
-    validate_safe_installer_filename(filename, expected_ext)?;
-    let path = updates_dir.join(filename);
-    if !path.is_file() {
-        return Err("安装包文件已丢失，请重新下载".into());
-    }
-    let expected_sha = expected_sha256.trim().to_ascii_lowercase();
-    let (size, sha) = compute_sha256_blocking(path.clone())?;
-    if size != expected_size || sha != expected_sha {
-        return Err("安装包完整性校验未通过，请重新下载".into());
-    }
+    let path = verify_cached_installer_for_product(
+        updates_dir,
+        filename,
+        expected_size,
+        expected_sha256,
+        expected_ext,
+        policy,
+    )?;
     #[cfg(windows)]
     {
         std::process::Command::new(&path)
@@ -1877,6 +2068,7 @@ mod tests {
         };
         let manifest = UpdateManifest {
             format_version: 1,
+            product: None,
             generated_at: "2026-12-06T00:00:00.000Z".into(),
             channels: UpdateChannels {
                 stable: Some(make_rel("2.0.0", false)),
@@ -1894,6 +2086,7 @@ mod tests {
 
         let stable_newer = UpdateManifest {
             format_version: 1,
+            product: None,
             generated_at: "2026-12-06T00:00:00.000Z".into(),
             channels: UpdateChannels {
                 stable: Some(make_rel("2.1.0", false)),
@@ -1936,5 +2129,120 @@ mod tests {
         assert!(validate_updater_prefs_patch(&serde_json::json!({
             "ignoredModelVersions": { "": "2.3.0" }
         })).is_err());
+    }
+
+    #[test]
+    fn product_isolation_blocks_wrong_product_channel_asset_and_stale_cache() {
+        // 1. NSH worker 拒绝正式版或未知产品身份。
+        assert_eq!(
+            UpdateProductPolicy::for_nsh_worker(PRODUCT_ID_NSH_BETA).unwrap(),
+            UpdateProductPolicy::NSH_BETA
+        );
+        assert!(UpdateProductPolicy::for_nsh_worker(PRODUCT_ID_PRODUCTION).is_err());
+        assert!(UpdateProductPolicy::for_nsh_worker("").is_err());
+
+        // 2. 清单产品归属校验：缺省 product 或正式版 product 不得用于 NSH 测试版。
+        let prod_manifest = UpdateManifest {
+            format_version: 1,
+            product: None,
+            generated_at: "2026-12-19T00:00:00Z".into(),
+            channels: UpdateChannels {
+                stable: None,
+                beta: None,
+            },
+        };
+        assert!(validate_manifest_product(&prod_manifest, &UpdateProductPolicy::PRODUCTION).is_ok());
+        assert!(validate_manifest_product(&prod_manifest, &UpdateProductPolicy::NSH_BETA).is_err());
+
+        let beta_manifest = UpdateManifest {
+            format_version: 1,
+            product: Some(PRODUCT_ID_NSH_BETA.into()),
+            generated_at: "2026-12-19T00:00:00Z".into(),
+            channels: UpdateChannels {
+                stable: None,
+                beta: None,
+            },
+        };
+        assert!(validate_manifest_product(&beta_manifest, &UpdateProductPolicy::NSH_BETA).is_ok());
+        assert!(validate_manifest_product(&beta_manifest, &UpdateProductPolicy::PRODUCTION).is_err());
+
+        // 3. 通道归属校验：正式版通道与原生测试版通道互不接受。
+        assert!(validate_channel_for_product("stable", &UpdateProductPolicy::PRODUCTION).is_ok());
+        assert!(validate_channel_for_product("beta", &UpdateProductPolicy::PRODUCTION).is_ok());
+        assert!(validate_channel_for_product("nsh-beta", &UpdateProductPolicy::PRODUCTION).is_err());
+        assert!(validate_channel_for_product("stable", &UpdateProductPolicy::NSH_BETA).is_err());
+        assert!(validate_channel_for_product("beta", &UpdateProductPolicy::NSH_BETA).is_err());
+        assert!(validate_channel_for_product("nsh-beta", &UpdateProductPolicy::NSH_BETA).is_ok());
+
+        // 4. 资产归属校验：测试版拒收正式版安装包，正式版拒收测试版安装包。
+        assert!(validate_installer_asset_for_product(
+            "SayIt_2.2.9_x64-setup.exe",
+            ".exe",
+            &UpdateProductPolicy::PRODUCTION
+        )
+        .is_ok());
+        assert!(validate_installer_asset_for_product(
+            "SayIt_2.2.9_x64-setup.exe",
+            ".exe",
+            &UpdateProductPolicy::NSH_BETA
+        )
+        .is_err());
+        assert!(validate_installer_asset_for_product(
+            "SayIt-NSH-Beta_0.1.0_x64-setup.exe",
+            ".exe",
+            &UpdateProductPolicy::NSH_BETA
+        )
+        .is_ok());
+        assert!(validate_installer_asset_for_product(
+            "SayIt-NSH-Beta_0.1.0_x64-setup.exe",
+            ".exe",
+            &UpdateProductPolicy::PRODUCTION
+        )
+        .is_err());
+
+        // 5. 旧缓存正式版安装包 + 当前测试版 install_supported=false 均在安装前被硬拦截。
+        let dir = std::env::temp_dir().join(format!("sayit-upd-iso-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let prod_cached = dir.join("SayIt_2.2.9_x64-setup.exe");
+        let beta_cached = dir.join("SayIt-NSH-Beta_0.1.0_x64-setup.exe");
+        std::fs::write(&prod_cached, b"fake-prod-installer").unwrap();
+        std::fs::write(&beta_cached, b"fake-beta-installer").unwrap();
+        let (prod_size, prod_sha) = compute_sha256_blocking(prod_cached).unwrap();
+        let (beta_size, beta_sha) = compute_sha256_blocking(beta_cached).unwrap();
+
+        assert!(verify_cached_installer_for_product(
+            &dir,
+            "SayIt_2.2.9_x64-setup.exe",
+            prod_size,
+            &prod_sha,
+            ".exe",
+            &UpdateProductPolicy::NSH_BETA,
+        )
+        .is_err());
+        assert!(verify_and_launch_installer_for_product(
+            &UpdateProductPolicy::NSH_BETA,
+            &dir,
+            "SayIt-NSH-Beta_0.1.0_x64-setup.exe",
+            beta_size,
+            &beta_sha,
+        )
+        .is_err());
+        // 正式版缓存校验仍可正常通过自身归属资产。
+        assert!(verify_cached_installer_for_product(
+            &dir,
+            "SayIt_2.2.9_x64-setup.exe",
+            prod_size,
+            &prod_sha,
+            ".exe",
+            &UpdateProductPolicy::PRODUCTION,
+        )
+        .is_ok());
+        // 6. select_channel_release 对未知通道必须显式报错，绝不静默回退到 stable。
+        assert!(select_channel_release(&prod_manifest, "nsh-beta").is_err());
+        assert!(select_channel_release(&prod_manifest, "").is_err());
+        assert!(select_channel_release(&prod_manifest, "stable").is_ok());
+        assert!(select_channel_release(&prod_manifest, "beta").is_ok());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

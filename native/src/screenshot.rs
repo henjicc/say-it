@@ -791,13 +791,15 @@ fn Preview() -> impl IntoElement {
         }
         Some("updatemodal") => {
             let wire = engine::cloud::wire::WireAvailableUpdate {
-                version: "2.3.0-beta.1".into(),
-                tag: "v2.3.0-beta.1".into(),
+                product_id: crate::settings_ext::NSH_UPDATER_PRODUCT_ID.into(),
+                channel: crate::settings_ext::NSH_UPDATER_CHANNEL.into(),
+                version: "0.2.0-nsh-beta.1".into(),
+                tag: "v0.2.0-nsh-beta.1".into(),
                 pub_date: "2026-12-18".into(),
                 prerelease: true,
-                notes: "- 原生 NSH 主界面设置页与诊断工具完善\n- 接通 Windows TSF 输入法、签名更新安装与插件登录窗口\n- 优化云端多密钥与 ACP Agent 管理".into(),
+                notes: "- 原生 NSH 主界面设置页与诊断工具完善\n- 加强产品隔离与安全防护\n- 优化云端多密钥与 ACP Agent 管理".into(),
                 release_url: "https://github.com/henjicc/say-it/releases".into(),
-                filename: "SayIt_2.3.0-beta.1_x64-setup.exe".into(),
+                filename: "SayIt-NSH-Beta_0.2.0-nsh-beta.1_x64-setup.exe".into(),
                 size_bytes: 48 * 1024 * 1024,
                 sha256: "0".repeat(64),
                 urls: vec!["https://github.com/henjicc/say-it/releases".into()],

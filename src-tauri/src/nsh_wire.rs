@@ -2,6 +2,15 @@
 use serde::{Deserialize, Serialize};
 pub(crate) const ARG: &str = "--nsh-sdk-stdio-v2";
 pub(crate) const MAX_HEADER: u64 = 16 * 1024 * 1024;
+pub(crate) const PRODUCT_ID_PRODUCTION: &str = "com.henjicc.sayit";
+pub(crate) const NSH_PRODUCT_ID: &str = "com.henjicc.sayit.nshbeta";
+pub(crate) const NSH_UPDATER_CHANNEL: &str = "nsh-beta";
+pub(crate) const NSH_UPDATER_INSTALL_SUPPORTED: bool = false;
+pub(crate) const NSH_UPDATER_DISABLED_REASON: &str =
+    "原生测试版尚未建立独立发布通道，已禁用应用内下载与安装，防止误覆盖正式版。";
+pub(crate) const NSH_UPDATER_ASSET_PREFIXES: &[&str] =
+    &["SayIt-NSH-Beta_", "SayItNshBeta_", "sayit-nsh-beta_"];
+pub(crate) const NSH_IME_ISOLATION_BLOCK_REASON: &str = "当前 Windows TSF 输入法组件（sayit-tsf v0.1.9）硬编码了正式版 CLSID、ProgramData\\SayItIME 与通信管道，尚不具备独立测试版隔离身份。为避免覆盖或卸载正式版输入法及抢占管道，原生测试版已禁用系统注册与后台输入法服务，仅保留本地偏好配置。";
 #[derive(Clone, Default, PartialEq, Debug, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Bailian {
@@ -333,10 +342,17 @@ pub(crate) struct ImeWireSnippet {
 #[derive(Serialize, Deserialize)]
 pub(crate) enum ImeRequest {
     Register {
+        #[serde(default)]
+        product_id: String,
         data_root: std::path::PathBuf,
     },
-    Unregister,
+    Unregister {
+        #[serde(default)]
+        product_id: String,
+    },
     Serve {
+        #[serde(default)]
+        product_id: String,
         data_root: std::path::PathBuf,
         settings: ImeWireSettings,
         #[serde(default)]
@@ -376,6 +392,10 @@ pub(crate) enum ImeEvent {
 
 #[derive(Clone, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct WireAvailableUpdate {
+    #[serde(default)]
+    pub product_id: String,
+    #[serde(default)]
+    pub channel: String,
     pub version: String,
     pub tag: String,
     pub pub_date: String,
@@ -391,15 +411,21 @@ pub(crate) struct WireAvailableUpdate {
 #[derive(Serialize, Deserialize)]
 pub(crate) enum UpdaterRequest {
     Check {
+        #[serde(default)]
+        product_id: String,
         current_version: String,
         channel: Option<String>,
         updates_dir: std::path::PathBuf,
     },
     Download {
+        #[serde(default)]
+        product_id: String,
         available: WireAvailableUpdate,
         updates_dir: std::path::PathBuf,
     },
     Install {
+        #[serde(default)]
+        product_id: String,
         updates_dir: std::path::PathBuf,
         filename: String,
         size_bytes: u64,
@@ -409,6 +435,9 @@ pub(crate) enum UpdaterRequest {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum UpdaterReply {
+    Disabled {
+        reason: String,
+    },
     UpToDate {
         source: Option<String>,
     },

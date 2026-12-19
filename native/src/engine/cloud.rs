@@ -686,12 +686,20 @@ pub(crate) fn send_acp_permission(
     tx.try_send(bytes).map_err(|_| "ACP 权限通道已关闭".into())
 }
 
+pub(crate) const NSH_PRODUCT_ID: &str = wire::NSH_PRODUCT_ID;
+
 pub(crate) fn updater_check(
     current_version: String,
     channel: Option<String>,
     updates_dir: PathBuf,
 ) -> Result<wire::UpdaterReply, String> {
+    if !crate::settings_ext::NSH_UPDATER_INSTALL_SUPPORTED {
+        return Ok(wire::UpdaterReply::Disabled {
+            reason: crate::settings_ext::NSH_UPDATER_DISABLED_REASON.into(),
+        });
+    }
     let header = Process::encode(&wire::UpdaterRequest::Check {
+        product_id: NSH_PRODUCT_ID.into(),
         current_version,
         channel,
         updates_dir,
@@ -700,7 +708,9 @@ pub(crate) fn updater_check(
     let never = crate::cancellation::CancellationFlag::new(false);
     match process.next(&never, Instant::now() + Duration::from_secs(40))? {
         Reply::Updater(
-            reply @ (wire::UpdaterReply::UpToDate { .. } | wire::UpdaterReply::Available { .. }),
+            reply @ (wire::UpdaterReply::Disabled { .. }
+            | wire::UpdaterReply::UpToDate { .. }
+            | wire::UpdaterReply::Available { .. }),
         ) => Ok(reply),
         _ => Err("无效的更新检查响应".into()),
     }
@@ -712,7 +722,9 @@ pub(crate) fn updater_download(
     cancel: &crate::cancellation::CancellationFlag,
     mut on_progress: impl FnMut(u64, u64),
 ) -> Result<PathBuf, String> {
+    crate::settings_ext::validate_nsh_update_download(&available)?;
     let header = Process::encode(&wire::UpdaterRequest::Download {
+        product_id: NSH_PRODUCT_ID.into(),
         available,
         updates_dir,
     })?;
@@ -735,7 +747,15 @@ pub(crate) fn updater_install(
     size_bytes: u64,
     sha256: String,
 ) -> Result<(), String> {
+    crate::settings_ext::validate_nsh_update_install(
+        NSH_PRODUCT_ID,
+        &updates_dir,
+        &filename,
+        size_bytes,
+        &sha256,
+    )?;
     let header = Process::encode(&wire::UpdaterRequest::Install {
+        product_id: NSH_PRODUCT_ID.into(),
         updates_dir,
         filename,
         size_bytes,
@@ -754,7 +774,13 @@ pub(crate) fn ime_register(
     data_root: PathBuf,
     mut on_progress: impl FnMut(String, String, u64, u64),
 ) -> Result<bool, String> {
-    let header = Process::encode(&wire::ImeRequest::Register { data_root })?;
+    if let Some(reason) = crate::ime_panel::ime_isolation_block_reason() {
+        return Err(reason.into());
+    }
+    let header = Process::encode(&wire::ImeRequest::Register {
+        product_id: NSH_PRODUCT_ID.into(),
+        data_root,
+    })?;
     let process = Process::launch_with_grace("输入法注册", header, true)?;
     let never = crate::cancellation::CancellationFlag::new(false);
     let until = Instant::now() + Duration::from_secs(600);
@@ -776,7 +802,12 @@ pub(crate) fn ime_register(
 pub(crate) fn ime_unregister(
     mut on_progress: impl FnMut(String, String, u64, u64),
 ) -> Result<bool, String> {
-    let header = Process::encode(&wire::ImeRequest::Unregister)?;
+    if let Some(reason) = crate::ime_panel::ime_isolation_block_reason() {
+        return Err(reason.into());
+    }
+    let header = Process::encode(&wire::ImeRequest::Unregister {
+        product_id: NSH_PRODUCT_ID.into(),
+    })?;
     let process = Process::launch_with_grace("输入法卸载", header, true)?;
     let never = crate::cancellation::CancellationFlag::new(false);
     let until = Instant::now() + Duration::from_secs(180);
@@ -823,7 +854,11 @@ impl ImeDaemon {
         mut on_progress: impl FnMut(String, String, u64, u64),
         on_event: impl Fn(ImeDaemonEvent) + Send + 'static,
     ) -> Result<Self, String> {
+        if let Some(reason) = crate::ime_panel::ime_isolation_block_reason() {
+            return Err(reason.into());
+        }
         let header = Process::encode(&wire::ImeRequest::Serve {
+            product_id: NSH_PRODUCT_ID.into(),
             data_root,
             settings,
             snippets,

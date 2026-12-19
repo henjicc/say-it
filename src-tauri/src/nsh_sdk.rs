@@ -998,7 +998,11 @@ fn ime_op(op: crate::nsh_wire::ImeRequest) -> Result<(), String> {
     use crate::nsh_wire::{ImeControl, ImeEvent, ImeRequest};
 
     match op {
-        ImeRequest::Register { data_root } => {
+        ImeRequest::Register {
+            product_id,
+            data_root,
+        } => {
+            installer_windows::ensure_nsh_ime_isolated(&product_id, Some(&data_root))?;
             if !data_root.is_absolute() {
                 return Err("输入法数据目录必须为绝对路径".into());
             }
@@ -1040,7 +1044,8 @@ fn ime_op(op: crate::nsh_wire::ImeRequest) -> Result<(), String> {
                 registered: installer_windows::is_tsf_registered(),
             }))
         }
-        ImeRequest::Unregister => {
+        ImeRequest::Unregister { product_id } => {
+            installer_windows::ensure_nsh_ime_isolated(&product_id, None)?;
             if installer_windows::is_tsf_registered() {
                 let _ = send(Reply::Ime(ImeEvent::Progress {
                     phase: "unregistering".into(),
@@ -1055,6 +1060,7 @@ fn ime_op(op: crate::nsh_wire::ImeRequest) -> Result<(), String> {
             }))
         }
         ImeRequest::Serve {
+            product_id,
             data_root,
             settings,
             snippets,
@@ -1062,6 +1068,7 @@ fn ime_op(op: crate::nsh_wire::ImeRequest) -> Result<(), String> {
             accent,
             bg,
         } => {
+            installer_windows::ensure_nsh_ime_isolated(&product_id, Some(&data_root))?;
             if !data_root.is_absolute() {
                 return Err("输入法数据目录必须为绝对路径".into());
             }
@@ -1223,13 +1230,34 @@ fn ime_op(_: crate::nsh_wire::ImeRequest) -> Result<(), String> {
     Err("当前平台暂不支持 Windows TSF 输入法运行时".into())
 }
 
+fn validate_nsh_updates_dir(updates_dir: &std::path::Path) -> Result<(), String> {
+    if !updates_dir.is_absolute() {
+        return Err("更新缓存目录必须为绝对路径".into());
+    }
+    let touches_prod = updates_dir.components().any(|comp| {
+        if let std::path::Component::Normal(seg) = comp {
+            let text = seg.to_string_lossy();
+            text.eq_ignore_ascii_case("SayItData")
+                || text.eq_ignore_ascii_case(crate::nsh_wire::PRODUCT_ID_PRODUCTION)
+        } else {
+            false
+        }
+    });
+    if touches_prod {
+        return Err("原生测试版更新缓存目录不得指向正式版目录".into());
+    }
+    Ok(())
+}
+
 fn updater_op(op: crate::nsh_wire::UpdaterRequest) -> Result<(), String> {
     use crate::application::updater::{
-        self, AvailableUpdate, StandaloneCheckOutcome,
+        self, AvailableUpdate, StandaloneCheckOutcome, UpdateProductPolicy,
     };
     use crate::nsh_wire::{UpdaterReply, UpdaterRequest, WireAvailableUpdate};
 
-    let to_wire = |a: AvailableUpdate| WireAvailableUpdate {
+    let to_wire = |product_id: &str, channel: &str, a: AvailableUpdate| WireAvailableUpdate {
+        product_id: product_id.to_owned(),
+        channel: channel.to_owned(),
         version: a.version,
         tag: a.tag,
         pub_date: a.pub_date,
@@ -1256,16 +1284,26 @@ fn updater_op(op: crate::nsh_wire::UpdaterRequest) -> Result<(), String> {
 
     match op {
         UpdaterRequest::Check {
+            product_id,
             current_version,
             channel,
             updates_dir,
         } => {
-            if !updates_dir.is_absolute() {
-                return Err("更新缓存目录必须为绝对路径".into());
+            let policy = UpdateProductPolicy::for_nsh_worker(&product_id)?;
+            validate_nsh_updates_dir(&updates_dir)?;
+            if !policy.install_supported {
+                return send(Reply::Updater(UpdaterReply::Disabled {
+                    reason: crate::nsh_wire::NSH_UPDATER_DISABLED_REASON.into(),
+                }));
             }
+            let effective_ch = channel
+                .as_deref()
+                .unwrap_or(crate::nsh_wire::NSH_UPDATER_CHANNEL)
+                .to_owned();
             let outcome = tauri::async_runtime::block_on(updater::check_for_updates_standalone(
+                &policy,
                 &current_version,
-                channel.as_deref(),
+                Some(&effective_ch),
                 &updates_dir,
             ))?;
             match outcome {
@@ -1278,17 +1316,27 @@ fn updater_op(op: crate::nsh_wire::UpdaterRequest) -> Result<(), String> {
                     ready_path,
                 } => send(Reply::Updater(UpdaterReply::Available {
                     source,
-                    available: to_wire(available),
+                    available: to_wire(policy.product_id, &effective_ch, available),
                     ready_path,
                 })),
             }
         }
         UpdaterRequest::Download {
+            product_id,
             available,
             updates_dir,
         } => {
-            if !updates_dir.is_absolute() {
-                return Err("更新缓存目录必须为绝对路径".into());
+            let policy = UpdateProductPolicy::for_nsh_worker(&product_id)?;
+            validate_nsh_updates_dir(&updates_dir)?;
+            if available.product_id != policy.product_id {
+                return Err(format!(
+                    "待下载安装包归属产品（{}）与当前产品（{}）不一致，已拒绝下载",
+                    available.product_id, policy.product_id
+                ));
+            }
+            updater::validate_channel_for_product(&available.channel, &policy)?;
+            if !policy.install_supported {
+                return Err(crate::nsh_wire::NSH_UPDATER_DISABLED_REASON.into());
             }
             let cancel = Arc::new(crate::cancellation::CancellationFlag::new(false));
             let cancel_reader = cancel.clone();
@@ -1301,6 +1349,7 @@ fn updater_op(op: crate::nsh_wire::UpdaterRequest) -> Result<(), String> {
                 .map_err(|_| "无法监听下载取消通道")?;
             let avail = from_wire(available);
             let path = tauri::async_runtime::block_on(updater::download_update_standalone(
+                &policy,
                 &avail,
                 &updates_dir,
                 &cancel,
@@ -1311,15 +1360,24 @@ fn updater_op(op: crate::nsh_wire::UpdaterRequest) -> Result<(), String> {
             send(Reply::Updater(UpdaterReply::Ready { path }))
         }
         UpdaterRequest::Install {
+            product_id,
             updates_dir,
             filename,
             size_bytes,
             sha256,
         } => {
-            if !updates_dir.is_absolute() {
-                return Err("更新缓存目录必须为绝对路径".into());
+            let policy = UpdateProductPolicy::for_nsh_worker(&product_id)?;
+            validate_nsh_updates_dir(&updates_dir)?;
+            if !policy.install_supported {
+                return Err(crate::nsh_wire::NSH_UPDATER_DISABLED_REASON.into());
             }
-            updater::verify_and_launch_installer(&updates_dir, &filename, size_bytes, &sha256)?;
+            updater::verify_and_launch_installer_for_product(
+                &policy,
+                &updates_dir,
+                &filename,
+                size_bytes,
+                &sha256,
+            )?;
             send(Reply::Updater(UpdaterReply::Launched))
         }
     }
@@ -2202,5 +2260,108 @@ mod tests {
         let look = make_overlay_look(true, 0x2563eb, 0x111114);
         assert_eq!(look.theme.accent, [0x25, 0x63, 0xeb]);
         assert_eq!(look.theme.custom_background, Some([0x11, 0x11, 0x14]));
+    }
+
+    #[test]
+    fn nsh_sdk_updater_and_ime_ops_enforce_production_isolation() {
+        use crate::nsh_wire::{ImeRequest, UpdaterRequest, WireAvailableUpdate};
+        let dir = std::env::temp_dir().join(format!("sayit-sdk-iso-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // P0-01: 拒绝正式版产品身份、正式版缓存目录、空通道以及未开通独立渠道的下载/安装（不泄漏取消线程）。
+        assert!(updater_op(UpdaterRequest::Check {
+            product_id: crate::nsh_wire::PRODUCT_ID_PRODUCTION.into(),
+            current_version: "2.2.9".into(),
+            channel: Some("stable".into()),
+            updates_dir: dir.clone(),
+        })
+        .is_err());
+
+        let prod_updates =
+            std::path::PathBuf::from(r"C:\Users\example\AppData\Local\com.henjicc.sayit\updates");
+        assert!(updater_op(UpdaterRequest::Check {
+            product_id: crate::nsh_wire::NSH_PRODUCT_ID.into(),
+            current_version: "0.1.0-nsh-beta".into(),
+            channel: Some(crate::nsh_wire::NSH_UPDATER_CHANNEL.into()),
+            updates_dir: prod_updates,
+        })
+        .is_err());
+
+        assert!(updater_op(UpdaterRequest::Download {
+            product_id: crate::nsh_wire::NSH_PRODUCT_ID.into(),
+            available: WireAvailableUpdate {
+                product_id: crate::nsh_wire::PRODUCT_ID_PRODUCTION.into(),
+                channel: "stable".into(),
+                version: "2.3.0".into(),
+                filename: "SayIt_2.3.0_x64-setup.exe".into(),
+                size_bytes: 128,
+                sha256: "0".repeat(64),
+                ..Default::default()
+            },
+            updates_dir: dir.clone(),
+        })
+        .is_err());
+
+        assert!(updater_op(UpdaterRequest::Download {
+            product_id: crate::nsh_wire::NSH_PRODUCT_ID.into(),
+            available: WireAvailableUpdate {
+                product_id: crate::nsh_wire::NSH_PRODUCT_ID.into(),
+                channel: String::new(),
+                version: "0.2.0-nsh-beta".into(),
+                filename: "SayIt-NSH-Beta_0.2.0-nsh-beta_x64-setup.exe".into(),
+                size_bytes: 128,
+                sha256: "0".repeat(64),
+                ..Default::default()
+            },
+            updates_dir: dir.clone(),
+        })
+        .is_err());
+
+        assert!(updater_op(UpdaterRequest::Download {
+            product_id: crate::nsh_wire::NSH_PRODUCT_ID.into(),
+            available: WireAvailableUpdate {
+                product_id: crate::nsh_wire::NSH_PRODUCT_ID.into(),
+                channel: crate::nsh_wire::NSH_UPDATER_CHANNEL.into(),
+                version: "0.2.0-nsh-beta".into(),
+                filename: "SayIt-NSH-Beta_0.2.0-nsh-beta_x64-setup.exe".into(),
+                size_bytes: 128,
+                sha256: "0".repeat(64),
+                ..Default::default()
+            },
+            updates_dir: dir.clone(),
+        })
+        .is_err());
+
+        assert!(updater_op(UpdaterRequest::Install {
+            product_id: crate::nsh_wire::NSH_PRODUCT_ID.into(),
+            updates_dir: dir.clone(),
+            filename: "SayIt_2.3.0_x64-setup.exe".into(),
+            size_bytes: 128,
+            sha256: "0".repeat(64),
+        })
+        .is_err());
+
+        // P0-02: 拒绝所有会与正式版冲突的 TSF 系统注册、卸载与管道启动请求。
+        assert!(ime_op(ImeRequest::Register {
+            product_id: "com.henjicc.sayit.nshbeta".into(),
+            data_root: dir.clone(),
+        })
+        .is_err());
+        assert!(ime_op(ImeRequest::Unregister {
+            product_id: "com.henjicc.sayit.nshbeta".into(),
+        })
+        .is_err());
+        assert!(ime_op(ImeRequest::Serve {
+            product_id: "com.henjicc.sayit.nshbeta".into(),
+            data_root: dir.clone(),
+            settings: Default::default(),
+            snippets: vec![],
+            dark: false,
+            accent: 0x2563eb,
+            bg: 0xffffff,
+        })
+        .is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

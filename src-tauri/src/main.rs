@@ -262,16 +262,19 @@ fn exit_with_dev_launcher() {
 }
 
 fn main() {
-    #[cfg(windows)]
-    if let Some(code) = ime::installer_windows::handle_cli_subcommand_if_present() {
-        std::process::exit(code);
-    }
     let worker = std::env::current_exe().ok().is_some_and(|path| {
         path.file_stem().is_some_and(|name| name.eq_ignore_ascii_case("sayit-sdk"))
     });
     let sdk_arg = std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(nsh_wire::ARG));
+    // sayit-sdk 工作进程只允许经由匿名管道协议启动，绝不允许通过提权 CLI 子命令操作正式版 TSF 输入法。
     if worker != sdk_arg {
         std::process::exit(2);
+    }
+    #[cfg(windows)]
+    if !worker {
+        if let Some(code) = ime::installer_windows::handle_cli_subcommand_if_present() {
+            std::process::exit(code);
+        }
     }
     #[cfg(target_os = "macos")]
     exit_with_dev_launcher();

@@ -1007,5 +1007,17 @@
   "仅包含软硬件配置与性能耗时，不含输入内容、热词或密钥，适合附在 Issue 或邮件中反馈问题。": ["僅包含軟硬體設定與效能耗時，不含輸入內容、熱詞或金鑰，適合附在 Issue 或郵件中回報問題。", "Contains only redacted environment and timing info—no input text, hotwords, or keys."],
   "复制不含隐私的软硬件配置与本地模型耗时摘要，适合直接粘贴到 GitHub Issue 或邮件。": ["複製不含隱私的軟硬體設定與本機模型耗時摘要，適合直接貼到 GitHub Issue 或郵件。", "Copy a redacted summary of hardware, config, and local model timings for bug reports."],
   "复制脱敏的软硬件配置与性能摘要（不含输入内容或密钥），方便反馈问题": ["複製去識別化的軟硬體設定與效能摘要（不含輸入內容或金鑰），方便回報問題", "Copy redacted hardware and performance summary (no input text or keys) for troubleshooting"],
-  "本地模型默认采用智能按需：显存与内存充裕时自动待命以秒出字，玩游戏或其他软件需要资源时自动释放。": ["本機模型預設採用智慧按需：顯示記憶體與記憶體充裕時自動待命以秒出字，玩遊戲或其他軟體需要資源時自動釋放。", "Local models use smart on-demand by default: stay ready when VRAM/RAM allows, and auto-release when games or other apps need memory."]
+  "本地模型默认采用智能按需：显存与内存充裕时自动待命以秒出字，玩游戏或其他软件需要资源时自动释放。": ["本機模型預設採用智慧按需：顯示記憶體與記憶體充裕時自動待命以秒出字，玩遊戲或其他軟體需要資源時自動釋放。", "Local models use smart on-demand by default: stay ready when VRAM/RAM allows, and auto-release when games or other apps need memory."],
+  "独立通道筹备中": ["獨立通道籌備中", "Channel Pending"],
+  "已隔离禁用": ["已隔離停用", "Isolated / Disabled"],
+  "已隔离": ["已隔離", "Isolated"],
+  "开发测试版 · 对齐正式版": ["開發測試版 · 對齊正式版", "Native Beta · Parity Base"],
+  "已检测到本机注册有正式版说吧输入法。": ["已偵測到本機註冊有正式版說吧輸入法。", "Production SayIt IME is registered on this system."],
+  "检测到测试版旧配置中保留了已启用标记（当前已安全拦截未运行）。": ["偵測到測試版舊設定中保留了已啟用標記（目前已安全攔截未執行）。", "A legacy enabled flag remains in Beta preferences (safely blocked and not running)."],
+  "清除旧启用标记": ["清除舊啟用標記", "Clear Legacy Flag"],
+  "已关闭测试版输入法偏好（未触动正式版系统输入法）": ["已關閉測試版輸入法偏好（未觸動正式版系統輸入法）", "Beta IME preference disabled (production IME untouched)"],
+  "原生测试版尚未建立独立发布通道，已禁用应用内下载与安装，防止误覆盖正式版。": ["原生測試版尚未建立獨立發佈通道，已停用應用內下載與安裝，防止誤覆蓋正式版。", "The native Beta does not yet have an independent release channel; in-app download and install are disabled to prevent overwriting the production build."],
+  "原生测试版与正式版完全隔离，待建立独立 nsh-beta 发布通道后启用应用内更新。": ["原生測試版與正式版完全隔離，待建立獨立 nsh-beta 發佈通道後啟用應用內更新。", "The native Beta is isolated from production and will enable in-app updates once a dedicated nsh-beta channel is available."],
+  "原生测试版尚未建立独立发布通道，已暂停自动检查更新，绝不拉取正式版安装包。": ["原生測試版尚未建立獨立發佈通道，已暫停自動檢查更新，絕不拉取正式版安裝包。", "Auto-check is paused while the native Beta lacks a dedicated release channel; production installers will never be fetched."],
+  "当前 Windows TSF 输入法组件（sayit-tsf v0.1.9）硬编码了正式版 CLSID、ProgramData\\SayItIME 与通信管道，尚不具备独立测试版隔离身份。为避免覆盖或卸载正式版输入法及抢占管道，原生测试版已禁用系统注册与后台输入法服务，仅保留本地偏好配置。": ["目前 Windows TSF 輸入法元件（sayit-tsf v0.1.9）硬編碼了正式版 CLSID、ProgramData\\SayItIME 與通訊管道，尚不具備獨立測試版隔離身分。為避免覆蓋或解除安裝正式版輸入法及搶佔管道，原生測試版已停用系統註冊與背景輸入法服務，僅保留本機偏好設定。", "The current Windows TSF shell (sayit-tsf v0.1.9) hardcodes production's CLSID, ProgramData\\SayItIME, and Named Pipe. To prevent overwriting, uninstalling, or hijacking production's IME, system registration and daemon startup are disabled in Beta; local preferences remain preserved."]
 }

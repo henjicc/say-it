@@ -55,16 +55,111 @@ pub fn locale_label(code: &str) -> &'static str {
         .map_or("跟随系统", |(_, l)| *l)
 }
 
-/// 读取主项目统一版本号（来自 `src-tauri/tauri.conf.json`），避免将测试壳 crate 的 `0.1.0` 误判为待更新旧版。
+pub(crate) use crate::engine::cloud::wire::{
+    NSH_PRODUCT_ID as NSH_UPDATER_PRODUCT_ID, NSH_UPDATER_ASSET_PREFIXES, NSH_UPDATER_CHANNEL,
+    NSH_UPDATER_DISABLED_REASON, NSH_UPDATER_INSTALL_SUPPORTED,
+};
+
+/// 原生测试版独立版本号（绝不冒用正式版版本号参与更新判定，避免误拉正式版安装包）。
 pub(crate) fn app_version() -> &'static str {
     static VER: OnceLock<String> = OnceLock::new();
-    VER.get_or_init(|| {
+    VER.get_or_init(|| format!("{}-nsh-beta", env!("CARGO_PKG_VERSION")))
+}
+
+/// 仅用于展示当前原生版对齐的正式版功能基线版本，不参与更新比较与安装。
+pub(crate) fn parity_base_version() -> &'static str {
+    static BASE: OnceLock<String> = OnceLock::new();
+    BASE.get_or_init(|| {
         serde_json::from_str::<serde_json::Value>(include_str!("../../src-tauri/tauri.conf.json"))
             .ok()
             .and_then(|v| v["version"].as_str().map(str::to_owned))
             .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned())
+            .unwrap_or_else(|| "unknown".to_owned())
     })
+}
+
+fn expected_installer_ext() -> &'static str {
+    if cfg!(target_os = "macos") {
+        ".dmg"
+    } else {
+        ".exe"
+    }
+}
+
+/// 校验资产归属：必须匹配原生测试版产品身份、通道、安全文件名与测试版前缀。
+pub(crate) fn validate_nsh_asset_ownership(
+    product_id: &str,
+    channel: &str,
+    filename: &str,
+) -> Result<(), String> {
+    if product_id.trim() != NSH_UPDATER_PRODUCT_ID {
+        return Err(format!(
+            "更新资产归属产品（{product_id}）与原生测试版（{NSH_UPDATER_PRODUCT_ID}）不一致，已拒绝"
+        ));
+    }
+    if channel.trim() != NSH_UPDATER_CHANNEL {
+        return Err(format!(
+            "更新通道「{channel}」不属于原生测试版独立通道（{NSH_UPDATER_CHANNEL}），已拒绝"
+        ));
+    }
+    if filename.is_empty()
+        || filename == "."
+        || filename == ".."
+        || filename.contains('/')
+        || filename.contains('\\')
+        || filename.contains("..")
+        || !filename
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+    {
+        return Err(format!("安装包文件名非法：{filename}"));
+    }
+    let lower = filename.to_ascii_lowercase();
+    if !lower.ends_with(expected_installer_ext()) {
+        return Err(format!("安装包扩展名与当前平台不匹配：{filename}"));
+    }
+    let has_beta_prefix = NSH_UPDATER_ASSET_PREFIXES
+        .iter()
+        .any(|p| lower.starts_with(&p.to_ascii_lowercase()));
+    if !has_beta_prefix {
+        return Err(format!(
+            "安装包「{filename}」不是原生测试版专属资产（可能属于正式版），已拒绝操作"
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_nsh_update_download(
+    available: &crate::engine::cloud::wire::WireAvailableUpdate,
+) -> Result<(), String> {
+    if !NSH_UPDATER_INSTALL_SUPPORTED {
+        return Err(NSH_UPDATER_DISABLED_REASON.into());
+    }
+    validate_nsh_asset_ownership(&available.product_id, &available.channel, &available.filename)
+}
+
+pub(crate) fn validate_nsh_update_install(
+    product_id: &str,
+    updates_dir: &Path,
+    filename: &str,
+    size_bytes: u64,
+    sha256: &str,
+) -> Result<(), String> {
+    if !NSH_UPDATER_INSTALL_SUPPORTED {
+        return Err(NSH_UPDATER_DISABLED_REASON.into());
+    }
+    validate_nsh_asset_ownership(product_id, NSH_UPDATER_CHANNEL, filename)?;
+    if !updates_dir.is_absolute() || touches_production_dir(updates_dir) {
+        return Err("更新缓存目录非法或指向正式版目录，已拒绝安装".into());
+    }
+    if size_bytes == 0 || sha256.trim().len() != 64 {
+        return Err("安装包元数据无效，已拒绝安装".into());
+    }
+    let candidate = updates_dir.join(filename);
+    if !candidate.is_file() {
+        return Err("未找到已校验的原生测试版安装包".into());
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -959,6 +1054,22 @@ pub fn check_updates_now(s: Studio, manual: bool) {
     if s.preview {
         return;
     }
+    if !NSH_UPDATER_INSTALL_SUPPORTED {
+        s.update_check.update(|u| {
+            u.checking = false;
+            u.checked = true;
+            u.available = None;
+            u.wire_available = None;
+            u.ready_path = None;
+            u.downloaded_bytes = 0;
+            u.total_bytes = 0;
+            u.error.clear();
+        });
+        if manual {
+            s.message.set(NSH_UPDATER_DISABLED_REASON.into());
+        }
+        return;
+    }
     let busy = s
         .update_check
         .with_untracked(|u| u.checking || u.downloading || u.installing);
@@ -972,7 +1083,7 @@ pub fn check_updates_now(s: Studio, manual: bool) {
         }
         return;
     };
-    let channel = s.prefs.with_untracked(|p| p.updater.channel.clone());
+    let channel = NSH_UPDATER_CHANNEL.to_owned();
     let version = app_version().to_owned();
     let my_gen = s.update_gen.with(|g| {
         *g = g.wrapping_add(1);
@@ -1002,6 +1113,15 @@ pub fn check_updates_now(s: Studio, manual: bool) {
             }
             u.checking = false;
             match res {
+                Ok(engine::cloud::wire::UpdaterReply::Disabled { .. }) => {
+                    u.checked = true;
+                    u.available = None;
+                    u.wire_available = None;
+                    u.ready_path = None;
+                    u.downloaded_bytes = 0;
+                    u.total_bytes = 0;
+                    u.error.clear();
+                }
                 Ok(engine::cloud::wire::UpdaterReply::UpToDate { source }) => {
                     u.checked = true;
                     u.source = source;
@@ -1017,6 +1137,18 @@ pub fn check_updates_now(s: Studio, manual: bool) {
                     available,
                     ready_path,
                 }) => {
+                    if let Err(err) = validate_nsh_asset_ownership(
+                        &available.product_id,
+                        &available.channel,
+                        &available.filename,
+                    ) {
+                        u.checked = true;
+                        u.available = None;
+                        u.wire_available = None;
+                        u.ready_path = None;
+                        u.error = err;
+                        return;
+                    }
                     u.checked = true;
                     u.source = Some(source);
                     u.available = Some(wire_to_release_info(&available));
@@ -1049,6 +1181,12 @@ fn start_update_download(s: Studio) {
     if s.preview {
         return;
     }
+    if !NSH_UPDATER_INSTALL_SUPPORTED {
+        s.update_check.update(|u| {
+            u.error = NSH_UPDATER_DISABLED_REASON.into();
+        });
+        return;
+    }
     let Some(wire) = s.update_check.with_untracked(|u| {
         (!u.downloading && !u.installing)
             .then(|| u.wire_available.clone())
@@ -1056,6 +1194,10 @@ fn start_update_download(s: Studio) {
     }) else {
         return;
     };
+    if let Err(err) = validate_nsh_update_download(&wire) {
+        s.update_check.update(|u| u.error = err);
+        return;
+    }
     let dir = match updates_dir() {
         Ok(d) => d,
         Err(e) => {
@@ -1131,6 +1273,13 @@ fn install_downloaded_update(s: Studio) {
     if s.preview {
         return;
     }
+    if !NSH_UPDATER_INSTALL_SUPPORTED {
+        s.update_check.update(|u| {
+            u.installing = false;
+            u.error = NSH_UPDATER_DISABLED_REASON.into();
+        });
+        return;
+    }
     #[cfg(windows)]
     if s.busy.get_untracked().is_some()
         || s.downloads.progress.get_untracked().is_some()
@@ -1156,6 +1305,16 @@ fn install_downloaded_update(s: Studio) {
             return;
         }
     };
+    if let Err(err) = validate_nsh_update_install(
+        &wire.product_id,
+        &dir,
+        &wire.filename,
+        wire.size_bytes,
+        &wire.sha256,
+    ) {
+        s.update_check.update(|u| u.error = err);
+        return;
+    }
     s.update_check.update(|u| {
         u.installing = true;
         u.error.clear();
@@ -1194,9 +1353,9 @@ fn install_downloaded_update(s: Studio) {
     });
 }
 
-/// 启动后若开启「自动检查更新」，静默执行一次已签名清单校验（网络失败不弹窗打扰）。
+/// 启动后仅当当前产品具备独立发布通道时才执行自动检查更新；原生测试版未建独立通道前绝不拉取正式版更新清单。
 pub fn watch_updates(s: Studio) {
-    if s.preview {
+    if s.preview || !NSH_UPDATER_INSTALL_SUPPORTED {
         return;
     }
     spawn(async move {
@@ -1840,6 +1999,7 @@ pub fn mcp_section(s: Studio) -> View {
 pub fn update_section(s: Studio) -> View {
     let t = theme();
     let version = app_version();
+    let base_ver = parity_base_version();
     let check_now = move || check_updates_now(s, true);
 
     view()
@@ -1854,7 +2014,15 @@ pub fn update_section(s: Studio) -> View {
                         .items_center()
                         .gap(px(8.))
                         .child(line(format!("v{version}"), 13., t.muted))
-                        .child(if let Some(rel) = snap.available.clone() {
+                        .child(if !NSH_UPDATER_INSTALL_SUPPORTED {
+                            secondary("查看发布页", move || {
+                                spawn(async move {
+                                    if !nsh_core::element::open_url(RELEASES_PAGE).await {
+                                        s.message.set("无法打开发布页面".into());
+                                    }
+                                });
+                            })
+                        } else if let Some(rel) = snap.available.clone() {
                             let label = if snap.ready_path.is_some() {
                                 format!("安装 v{}", rel.version)
                             } else if snap.downloading {
@@ -1877,15 +2045,41 @@ pub fn update_section(s: Studio) -> View {
                             .disabled(snap.checking)
                         }),
                 ))
+                .when(!NSH_UPDATER_INSTALL_SUPPORTED, |v| {
+                    let warn_fg = if dark() { 0xf59e0b } else { 0xb45309 };
+                    v.child(
+                        view()
+                            .gap(px(2.))
+                            .child(
+                                line(
+                                    format!(
+                                        "{} v{base_ver} · {NSH_UPDATER_PRODUCT_ID}",
+                                        crate::i18n::t("开发测试版 · 对齐正式版")
+                                    ),
+                                    11.5,
+                                    t.muted,
+                                ),
+                            )
+                            .child(
+                                line(NSH_UPDATER_DISABLED_REASON, 12., warn_fg)
+                                    .line_height(nsh_core::LineHeight::Multiple(1.5)),
+                            ),
+                    )
+                })
                 .when(!snap.error.is_empty(), |v| {
                     v.child(line(snap.error.clone(), 12., RED))
                 })
                 .when(
-                    snap.error.is_empty() && snap.checked && snap.available.is_none(),
+                    NSH_UPDATER_INSTALL_SUPPORTED
+                        && snap.error.is_empty()
+                        && snap.checked
+                        && snap.available.is_none(),
                     |v| v.child(line("软件已是当前通道最新", 12., t.subtle)),
                 )
                 .when_some(
-                    snap.error.is_empty().then_some(snap.available).flatten(),
+                    (NSH_UPDATER_INSTALL_SUPPORTED && snap.error.is_empty())
+                        .then_some(snap.available)
+                        .flatten(),
                     |v, rel| {
                         let hint = if snap.ready_path.is_some() {
                             format!("新版本 v{} 安装包已校验就绪，点击立即安装", rel.version)
@@ -1902,41 +2096,45 @@ pub fn update_section(s: Studio) -> View {
         .child(
             row(
                 "更新通道",
-                segments(
-                    &["正式版", "测试版"],
-                    move || usize::from(s.prefs.with(|p| p.updater.channel == "beta")),
-                    move |i| {
-                        if s.update_check
-                            .with_untracked(|u| u.downloading || u.installing)
-                        {
-                            s.message.set("正在下载或安装更新，暂无法切换通道".into());
-                            return;
-                        }
-                        let next = if i == 1 { "beta" } else { "stable" };
-                        let changed = s.prefs.with_untracked(|p| p.updater.channel != next);
-                        s.prefs.update(|p| p.updater.channel = next.into());
-                        if changed {
-                            s.update_gen.with(|g| *g = g.wrapping_add(1));
-                            s.update_check.set(UpdateSnapshot::default());
-                        }
-                    },
-                )
-                .w(px(152.)),
+                view()
+                    .rounded(px(4.))
+                    .border_1()
+                    .border_color(rgb(t.line))
+                    .bg(rgb(t.surface))
+                    .px(px(8.))
+                    .py(px(3.))
+                    .child(line(
+                        if NSH_UPDATER_INSTALL_SUPPORTED {
+                            NSH_UPDATER_CHANNEL
+                        } else {
+                            "独立通道筹备中"
+                        },
+                        12.,
+                        t.muted,
+                    )),
             )
             .tooltip(line(
-                "正式版仅接收稳定发行版；测试版可提前体验 beta 版本，同时也会收到更新的正式版。",
+                "原生测试版与正式版完全隔离，待建立独立 nsh-beta 发布通道后启用应用内更新。",
                 12.,
                 t.fg,
             )),
         )
         .child(
-            toggle(
+            row(
                 "自动检查更新",
-                move || s.prefs.with(|p| p.updater.auto_check),
-                move || s.prefs.update(|p| p.updater.auto_check = !p.updater.auto_check),
+                switch(
+                    "自动检查更新",
+                    move || NSH_UPDATER_INSTALL_SUPPORTED && s.prefs.with(|p| p.updater.auto_check),
+                    move || {
+                        if NSH_UPDATER_INSTALL_SUPPORTED {
+                            s.prefs.update(|p| p.updater.auto_check = !p.updater.auto_check);
+                        }
+                    },
+                )
+                .disabled(!NSH_UPDATER_INSTALL_SUPPORTED),
             )
             .tooltip(line(
-                "默认开启。启动后自动验证已签名更新清单并提示新版本，不会在未经确认时强制安装。",
+                "原生测试版尚未建立独立发布通道，已暂停自动检查更新，绝不拉取正式版安装包。",
                 12.,
                 t.fg,
             )),
@@ -2042,9 +2240,19 @@ pub fn update_dialog(s: Studio) -> View {
                 );
             } else if snap.ready_path.is_some() {
                 body = body.child(line(
-                    "安装包已完成 SHA-256 完整性校验，点击「立即安装」启动安装程序。",
+                    if NSH_UPDATER_INSTALL_SUPPORTED {
+                        "安装包已完成 SHA-256 完整性校验，点击「立即安装」启动安装程序。"
+                    } else {
+                        NSH_UPDATER_DISABLED_REASON
+                    },
                     12.,
-                    if dark() { t.success } else { 0x047857 },
+                    if !NSH_UPDATER_INSTALL_SUPPORTED {
+                        if dark() { 0xf59e0b } else { 0xb45309 }
+                    } else if dark() {
+                        t.success
+                    } else {
+                        0x047857
+                    },
                 ));
             } else if !snap.error.is_empty() {
                 body = body.child(
@@ -2075,18 +2283,20 @@ pub fn update_dialog(s: Studio) -> View {
                             });
                         }))
                     })
-                    .child(
-                        button(
-                            if snap.installing {
-                                "正在启动…"
-                            } else {
-                                "立即安装"
-                            },
-                            true,
-                            move || install_downloaded_update(s),
+                    .when(NSH_UPDATER_INSTALL_SUPPORTED, |v| {
+                        v.child(
+                            button(
+                                if snap.installing {
+                                    "正在启动…"
+                                } else {
+                                    "立即安装"
+                                },
+                                true,
+                                move || install_downloaded_update(s),
+                            )
+                            .disabled(snap.installing),
                         )
-                        .disabled(snap.installing),
-                    );
+                    });
             } else {
                 let web_url = url.clone();
                 footer = footer
@@ -2099,7 +2309,7 @@ pub fn update_dialog(s: Studio) -> View {
                             }
                         });
                     }))
-                    .when(has_package, |v| {
+                    .when(NSH_UPDATER_INSTALL_SUPPORTED && has_package, |v| {
                         v.child(button("下载更新", true, move || start_update_download(s)))
                     });
             }
@@ -2936,13 +3146,15 @@ mod tests {
     #[test]
     fn wire_release_info_sanitizes_date_and_non_https_release_url() {
         let valid = crate::engine::cloud::wire::WireAvailableUpdate {
+            product_id: NSH_UPDATER_PRODUCT_ID.into(),
+            channel: NSH_UPDATER_CHANNEL.into(),
             version: "2.3.0-beta.1".into(),
             tag: "v2.3.0-beta.1".into(),
             pub_date: "2026-12-18T10:00:00Z".into(),
             prerelease: true,
             notes: "  更新内容  ".into(),
             release_url: "https://github.com/henjicc/say-it/releases/tag/v2.3.0-beta.1".into(),
-            filename: "SayIt_2.3.0-beta.1_x64-setup.exe".into(),
+            filename: "SayIt-NSH-Beta_2.3.0-beta.1_x64-setup.exe".into(),
             size_bytes: 1024,
             sha256: "0".repeat(64),
             urls: vec![],
@@ -2980,5 +3192,91 @@ mod tests {
         assert!(summary.contains(r"C:\Users\<user>\driver"));
         assert!(!summary.contains("SECRET_HOTWORD_XYZ"));
         assert!(!summary.contains("SECRET_CONTEXT_ABC"));
+    }
+
+    #[test]
+    fn nsh_updater_guards_block_wrong_product_channel_asset_and_disabled_install() {
+        let ext = expected_installer_ext();
+        let valid_beta_name = format!("SayIt-NSH-Beta_0.1.0_x64-setup{ext}");
+        let prod_name = format!("SayIt_2.2.9_x64-setup{ext}");
+
+        assert!(validate_nsh_asset_ownership(
+            NSH_UPDATER_PRODUCT_ID,
+            NSH_UPDATER_CHANNEL,
+            &valid_beta_name
+        )
+        .is_ok());
+        // 错误产品 ID
+        assert!(validate_nsh_asset_ownership(
+            "com.henjicc.sayit",
+            NSH_UPDATER_CHANNEL,
+            &valid_beta_name
+        )
+        .is_err());
+        // 错误通道（正式版 stable / beta 通道不得用于原生测试版）
+        assert!(validate_nsh_asset_ownership(
+            NSH_UPDATER_PRODUCT_ID,
+            "stable",
+            &valid_beta_name
+        )
+        .is_err());
+        assert!(validate_nsh_asset_ownership(
+            NSH_UPDATER_PRODUCT_ID,
+            "beta",
+            &valid_beta_name
+        )
+        .is_err());
+        // 错误资产（正式版安装包名称不得被原生测试版接受）
+        assert!(validate_nsh_asset_ownership(
+            NSH_UPDATER_PRODUCT_ID,
+            NSH_UPDATER_CHANNEL,
+            &prod_name
+        )
+        .is_err());
+        // 路径穿越资产
+        assert!(validate_nsh_asset_ownership(
+            NSH_UPDATER_PRODUCT_ID,
+            NSH_UPDATER_CHANNEL,
+            &format!("../{valid_beta_name}")
+        )
+        .is_err());
+
+        // 原生测试版尚未建立独立发布通道前，下载与安装调用链全部硬拒绝（含旧缓存正式版安装包）。
+        let dir = std::env::temp_dir().join(format!("sayit-nsh-upd-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(&prod_name), b"prod-cached").unwrap();
+        std::fs::write(dir.join(&valid_beta_name), b"beta-cached").unwrap();
+        let wire_prod = crate::engine::cloud::wire::WireAvailableUpdate {
+            product_id: "com.henjicc.sayit".into(),
+            channel: "stable".into(),
+            version: "2.3.0".into(),
+            filename: prod_name.clone(),
+            size_bytes: 11,
+            sha256: "a".repeat(64),
+            ..Default::default()
+        };
+        assert!(validate_nsh_update_download(&wire_prod).is_err());
+        assert!(validate_nsh_update_install(
+            NSH_UPDATER_PRODUCT_ID,
+            &dir,
+            &prod_name,
+            11,
+            &"a".repeat(64)
+        )
+        .is_err());
+        assert!(validate_nsh_update_install(
+            NSH_UPDATER_PRODUCT_ID,
+            &dir,
+            &valid_beta_name,
+            11,
+            &"a".repeat(64)
+        )
+        .is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // 版本号与产品身份不得冒用正式版 tauri.conf.json。
+        assert_eq!(crate::ID, NSH_UPDATER_PRODUCT_ID);
+        assert!(app_version().contains("nsh-beta"));
+        assert_ne!(app_version(), parity_base_version());
     }
 }

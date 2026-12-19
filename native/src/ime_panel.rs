@@ -84,6 +84,47 @@ pub(crate) fn ranking_label(ime: &ImeSettings) -> &'static str {
         .map_or("水杉神经重排", |(_, l)| *l)
 }
 
+pub(crate) use crate::engine::cloud::wire::NSH_IME_ISOLATION_BLOCK_REASON as IME_ISOLATION_BLOCK_REASON;
+
+pub(crate) fn ime_isolation_block_reason() -> Option<&'static str> {
+    Some(IME_ISOLATION_BLOCK_REASON)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ImeLifecycleAction {
+    StartupAutoRestore,
+    Enable,
+    Disable,
+    Redeploy,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ImeActionPlan {
+    LocalDisableOnly,
+    Blocked(String),
+}
+
+/// 统一决定全部 IME 生命周期路径在隔离期内的行为：禁止触发 UAC、注册表修改或管道抢占，停用仅清理本地偏好。
+pub(crate) fn plan_ime_action(
+    action: ImeLifecycleAction,
+    block_reason: &str,
+) -> ImeActionPlan {
+    match action {
+        ImeLifecycleAction::Disable => ImeActionPlan::LocalDisableOnly,
+        ImeLifecycleAction::StartupAutoRestore
+        | ImeLifecycleAction::Enable
+        | ImeLifecycleAction::Redeploy => ImeActionPlan::Blocked(block_reason.to_owned()),
+    }
+}
+
+fn idle_phase() -> String {
+    if ime_isolation_block_reason().is_some() {
+        "blocked".into()
+    } else {
+        "idle".into()
+    }
+}
+
 pub(crate) fn probe_host_tsf_registered() -> bool {
     use winreg::RegKey;
     use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_READ};
@@ -143,6 +184,7 @@ pub struct ImeRuntime {
     pub progress: Signal<Option<(String, u64, u64)>>,
     pub error: Signal<String>,
     pub registered: Signal<bool>,
+    pub host_prod_registered: Signal<bool>,
     pub busy: Signal<bool>,
     pub neural_tier: Signal<Option<String>>,
     pub neural_error: Signal<String>,
@@ -150,15 +192,23 @@ pub struct ImeRuntime {
 
 impl ImeRuntime {
     pub fn new(preview: bool) -> Self {
+        let blocked = ime_isolation_block_reason().is_some();
         Self {
             daemon: stored(Arc::new(Mutex::new(None))),
             daemon_gen: stored(0),
-            phase: signal(if preview { "ready".into() } else { "idle".into() }),
+            phase: signal(if blocked {
+                "blocked".into()
+            } else if preview {
+                "ready".into()
+            } else {
+                "idle".into()
+            }),
             progress: signal(None),
             error: signal(String::new()),
-            registered: signal(preview),
+            registered: signal(!blocked && preview),
+            host_prod_registered: signal(false),
             busy: signal(false),
-            neural_tier: signal(preview.then(|| "6x256".into())),
+            neural_tier: signal((!blocked && preview).then(|| "6x256".into())),
             neural_error: signal(String::new()),
         }
     }
@@ -182,7 +232,7 @@ impl ImeRuntime {
                     }
                 });
         }
-        self.phase.try_set("idle".into());
+        self.phase.try_set(idle_phase());
         self.progress.try_set(None);
         self.neural_tier.try_set(None);
         self.neural_error.try_set(String::new());
@@ -200,7 +250,7 @@ impl ImeRuntime {
             }
         })
         .await;
-        self.phase.try_set("idle".into());
+        self.phase.try_set(idle_phase());
         self.progress.try_set(None);
         self.neural_tier.try_set(None);
         self.neural_error.try_set(String::new());
@@ -283,6 +333,15 @@ impl ImeRuntime {
     }
 
     fn start_daemon(self, s: Studio, on_ready_msg: Option<&'static str>) {
+        if let Some(reason) = ime_isolation_block_reason()
+            && let ImeActionPlan::Blocked(msg) =
+                plan_ime_action(ImeLifecycleAction::StartupAutoRestore, reason)
+        {
+            self.phase.try_set("blocked".into());
+            self.registered.try_set(false);
+            self.error.try_set(msg);
+            return;
+        }
         if s.preview || self.busy.get_untracked() {
             return;
         }
@@ -370,6 +429,20 @@ impl ImeRuntime {
     }
 
     fn deploy_and_start(self, s: Studio, is_redeploy: bool) {
+        let action = if is_redeploy {
+            ImeLifecycleAction::Redeploy
+        } else {
+            ImeLifecycleAction::Enable
+        };
+        if let Some(reason) = ime_isolation_block_reason()
+            && let ImeActionPlan::Blocked(msg) = plan_ime_action(action, reason)
+        {
+            self.phase.try_set("blocked".into());
+            self.registered.try_set(false);
+            self.error.try_set(msg.clone());
+            s.message.try_set(msg);
+            return;
+        }
         if s.preview {
             s.prefs.update(|p| p.ime.enabled = true);
             return;
@@ -499,6 +572,21 @@ impl ImeRuntime {
     }
 
     fn disable(self, s: Studio) {
+        if let Some(reason) = ime_isolation_block_reason()
+            && matches!(
+                plan_ime_action(ImeLifecycleAction::Disable, reason),
+                ImeActionPlan::LocalDisableOnly
+            )
+        {
+            // 隔离保护期内仅关闭测试版自身偏好，绝不触发系统卸载，防止误卸正式版输入法。
+            self.stop_nonblocking();
+            self.registered.try_set(false);
+            self.error.try_set(String::new());
+            s.prefs.update(|p| p.ime.enabled = false);
+            s.message
+                .try_set("已关闭测试版输入法偏好（未触动正式版系统输入法）".into());
+            return;
+        }
         if s.preview {
             s.prefs.update(|p| p.ime.enabled = false);
             return;
@@ -587,10 +675,22 @@ pub fn watch(s: Studio) {
     if s.preview {
         return;
     }
-    let reg = probe_host_tsf_registered();
-    s.ime.registered.set(reg);
-    if s.prefs.with_untracked(|p| p.ime.enabled) && reg {
-        s.ime.start_daemon(s, None);
+    let prod_reg = probe_host_tsf_registered();
+    s.ime.host_prod_registered.set(prod_reg);
+    if let Some(reason) = ime_isolation_block_reason()
+        && matches!(
+            plan_ime_action(ImeLifecycleAction::StartupAutoRestore, reason),
+            ImeActionPlan::Blocked(_)
+        )
+    {
+        // 绝不在启动时自动恢复或抢占正式版 Named Pipe，亦不把正式版注册项误报为测试版已注册。
+        s.ime.registered.set(false);
+        s.ime.phase.set("blocked".into());
+    } else {
+        s.ime.registered.set(prod_reg);
+        if s.prefs.with_untracked(|p| p.ime.enabled) && prod_reg {
+            s.ime.start_daemon(s, None);
+        }
     }
 
     let ime_settings = computed(move || s.prefs.with(|p| p.ime.clone()));
@@ -649,6 +749,10 @@ pub(crate) fn beta_pill() -> View {
 fn status_pill(phase: &str, enabled: bool) -> View {
     let t = theme();
     let (label, bg_color, border_color, fg_color) = match phase {
+        "blocked" => {
+            let tint = blend(t.bg, 0xd97706, 14);
+            ("已隔离禁用", tint, tint, 0xd97706)
+        }
         "downloading" => {
             let tint = blend(t.bg, t.accent, 14);
             ("下载中…", tint, tint, t.accent)
@@ -732,6 +836,8 @@ fn ranking_status_note(
 pub fn panel(s: Studio) -> View {
     let t = theme();
 
+    let isolated_blocked = ime_isolation_block_reason().is_some();
+
     view()
         .gap(px(20.))
         .child(
@@ -755,9 +861,9 @@ pub fn panel(s: Studio) -> View {
                         "启用说吧输入法",
                         switch(
                             "启用说吧输入法",
-                            move || s.prefs.with(|p| p.ime.enabled),
+                            move || !isolated_blocked && s.prefs.with(|p| p.ime.enabled),
                             move || {
-                                if s.ime.busy.get_untracked() {
+                                if isolated_blocked || s.ime.busy.get_untracked() {
                                     return;
                                 }
                                 let enabled = s.prefs.with_untracked(|p| p.ime.enabled);
@@ -768,14 +874,65 @@ pub fn panel(s: Studio) -> View {
                                 }
                             },
                         )
-                        .disabled(move || s.ime.busy.get()),
+                        .disabled(move || isolated_blocked || s.ime.busy.get()),
                     )
                     .tooltip(line(
-                        "默认关闭的可选功能。开启后将下载拼音词库并请求一次 Windows 管理员授权，无需重启即可在语言栏切换；关闭后自动移除语言栏条目。",
+                        if isolated_blocked {
+                            IME_ISOLATION_BLOCK_REASON
+                        } else {
+                            "默认关闭的可选功能。开启后将下载拼音词库并请求一次 Windows 管理员授权，无需重启即可在语言栏切换；关闭后自动移除语言栏条目。"
+                        },
                         12.,
                         t.fg,
                     )),
                 )
+                .when(isolated_blocked, |v| {
+                    v.child(dynamic(move || {
+                        let prod = s.ime.host_prod_registered.get();
+                        let legacy_enabled = s.prefs.with(|p| p.ime.enabled);
+                        let warn_fg = if dark() { 0xf59e0b } else { 0xb45309 };
+                        view()
+                            .mt(px(4.))
+                            .rounded(px(6.))
+                            .border_1()
+                            .border_color(rgba((0xd97706 << 8) | 0x44))
+                            .bg(rgba((0xd97706 << 8) | 0x16))
+                            .px(px(10.))
+                            .py(px(8.))
+                            .gap(px(6.))
+                            .when(prod, |box_v| {
+                                box_v.child(
+                                    line("已检测到本机注册有正式版说吧输入法。", 12., warn_fg)
+                                        .font_weight(FontWeight::MEDIUM),
+                                )
+                            })
+                            .child(
+                                line(IME_ISOLATION_BLOCK_REASON, 12., warn_fg)
+                                    .line_height(nsh_core::LineHeight::Multiple(1.5)),
+                            )
+                            .when(legacy_enabled, |box_v| {
+                                box_v.child(
+                                    view()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(8.))
+                                        .pt(px(2.))
+                                        .child(
+                                            line(
+                                                "检测到测试版旧配置中保留了已启用标记（当前已安全拦截未运行）。",
+                                                11.5,
+                                                warn_fg,
+                                            )
+                                            .flex_1(),
+                                        )
+                                        .child(secondary("清除旧启用标记", move || {
+                                            s.ime.disable(s);
+                                        })),
+                                )
+                            })
+                    }))
+                })
                 .child(dynamic(move || {
                     let enabled = s.prefs.with(|p| p.ime.enabled);
                     let phase = s.ime.phase.get();
@@ -867,7 +1024,7 @@ pub fn panel(s: Studio) -> View {
                 })),
         )
         .child(when(
-            move || s.prefs.with(|p| p.ime.enabled),
+            move || !isolated_blocked && s.prefs.with(|p| p.ime.enabled),
             move || {
                 slide(
                     view()
@@ -1028,7 +1185,9 @@ pub fn panel(s: Studio) -> View {
                                         })
                                         .gap(px(5.))
                                         .px(px(8.))
-                                        .disabled(move || s.ime.busy.get())
+                                        .disabled(move || {
+                                            s.ime.busy.get() || isolated_blocked
+                                        })
                                         .child(glyph(
                                             "M21 12a9 9 0 1 1-2.64-6.36M21 3v6h-6",
                                             t.muted,
@@ -1074,4 +1233,36 @@ pub fn panel(s: Studio) -> View {
                     .child(line("水杉输入法", 12., t.accent)),
                 ),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ime_lifecycle_blocks_system_registration_and_pipe_while_unisolated() {
+        let reason = ime_isolation_block_reason().expect("当前未隔离 DLL 必须处于隔离禁用状态");
+
+        // 启动自动恢复、启用、重新部署全部受阻，绝不覆盖/抢占正式版。
+        assert!(matches!(
+            plan_ime_action(ImeLifecycleAction::StartupAutoRestore, reason),
+            ImeActionPlan::Blocked(_)
+        ));
+        assert!(matches!(
+            plan_ime_action(ImeLifecycleAction::Enable, reason),
+            ImeActionPlan::Blocked(_)
+        ));
+        assert!(matches!(
+            plan_ime_action(ImeLifecycleAction::Redeploy, reason),
+            ImeActionPlan::Blocked(_)
+        ));
+
+        // 停用仅操作测试版自身配置，绝不执行系统卸载。
+        assert_eq!(
+            plan_ime_action(ImeLifecycleAction::Disable, reason),
+            ImeActionPlan::LocalDisableOnly
+        );
+        // 停止或重置运行时后，隔离状态下阶段必须保持 blocked 而不回退为 idle。
+        assert_eq!(idle_phase(), "blocked");
+    }
 }
