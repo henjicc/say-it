@@ -332,11 +332,8 @@ impl Picker {
                     Ok(None) => {}
                 }
                 let model = s.prefs.with(|p| p.speech_model(usage));
-                if s.available.get().has(model) {
-                    model.title(usage).into()
-                } else {
-                    String::new()
-                }
+                // 保留用户实际选择，即使权重缺失也要让设置页显示它并给出提示。
+                model.title(usage).into()
             }
             Self::DefaultModel => s.prefs.with(|p| {
                 p.default_service()
@@ -370,11 +367,7 @@ impl Picker {
                     return String::new();
                 }
                 let model = s.prefs.with(|p| p.subtitle_model());
-                if s.available.get().local(model) == engine::Model::Current {
-                    model.label().into()
-                } else {
-                    String::new()
-                }
+                model.label().into()
             }
             Self::Polish => s.prefs.with(|p| {
                 if let Some(route) = p.dictation_route() {
@@ -1472,6 +1465,19 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                 let Picker::Asr(usage) = kind else {
                     return view();
                 };
+                let local_model = s.prefs.with(|p| {
+                    (p.online_asr(usage).ok().flatten().is_none(), p.speech_model(usage))
+                });
+                if local_model.0
+                    && local_model.1 != SpeechModel::Paraformer
+                    && !s.available.get().has(local_model.1)
+                {
+                    return view().pb(px(4.)).child(line(
+                        "这个模型未安装或不可用，请重新选择。",
+                        12.,
+                        RED,
+                    ));
+                }
                 match s.prefs.with(|p| p.online_asr(usage)) {
                     Ok(Some(_)) => view()
                         .pb(px(4.))
@@ -1483,6 +1489,21 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                         view().child(line(e, 12., t.muted))
                     }
                     _ => view(),
+                }
+            }))
+        })
+        .when(kind == Picker::SubtitleModel, |v| {
+            v.child(dynamic(move || {
+                if s.prefs.with(|p| p.cloud_captions()) || s.cloud_only() {
+                    return view();
+                }
+                let model = s.prefs.with(|p| p.subtitle_model());
+                if s.available.get().local(model) != engine::Model::Current {
+                    view()
+                        .pb(px(4.))
+                        .child(line("这个模型未安装或不可用，请重新选择。", 12., RED))
+                } else {
+                    view()
                 }
             }))
         })
