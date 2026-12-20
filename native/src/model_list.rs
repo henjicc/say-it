@@ -265,10 +265,34 @@ pub fn item(s: Studio, pack: Pack, recommended: bool) -> View {
 pub fn list(s: Studio, pro: bool) -> View {
     let t = theme();
     if !pro {
+        let (speech, polish, hint) = crate::engine::residency::recommend();
+        let recommended = [speech, polish]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>();
+        let has_recommendation = {
+            recommended.iter().any(|pack| Pack::ALL.contains(pack))
+        };
+        let mut recommendation = view();
+        if !recommended.is_empty() {
+            let footprint = recommended.iter().map(|pack| pack.size()).sum::<u64>();
+            let mut card = group("推荐给这台电脑").child(line(hint, 12., t.muted));
+            for pack in recommended.iter().copied() {
+                card = card
+                    .child(line(TYPES[describe(pack).0], 12., t.muted))
+                    .child(item(s, pack, true));
+            }
+            recommendation = card.child(line(
+                format!("合计约占 {}", bytes(footprint)),
+                12.,
+                t.muted,
+            ));
+        }
         return view()
+            .child(recommendation)
             .child(group("全部模型"))
             .children(TYPES.into_iter().enumerate().map(move |(i, name)| {
-                let open = signal(true);
+                let open = signal(!has_recommendation);
                 view()
                     .child(row(
                         name,
@@ -283,31 +307,12 @@ pub fn list(s: Studio, pro: bool) -> View {
                     .child(when(
                         move || open.get(),
                         move || {
-                            let mut content = view().child(line(HINTS[i], 12., t.muted));
-                            let mut recommended = Vec::new();
-                            if i == 0 {
-                                let (speech, polish, hint) = crate::engine::residency::recommend();
-                                recommended = [speech, polish]
-                                    .into_iter()
-                                    .flatten()
-                                    .filter(|pack| describe(*pack).0 == i)
-                                    .collect::<Vec<_>>();
-                                if !recommended.is_empty() {
-                                    content = content
-                                        .child(
-                                            group("推荐给这台电脑").child(line(hint, 12., t.muted)),
-                                        )
-                                        .children(
-                                            recommended.iter().copied().map(|pack| item(s, pack, true)),
-                                        );
-                                }
-                            }
+                            let content = view().child(line(HINTS[i], 12., t.muted));
                             entrance(
                                 content.children(
                                     Pack::ALL
                                         .into_iter()
                                         .filter(|p| describe(*p).0 == i)
-                                        .filter(|p| !recommended.contains(p))
                                         .map(|p| item(s, p, false)),
                                 ),
                                 0.,
@@ -380,20 +385,6 @@ pub fn list(s: Studio, pro: bool) -> View {
                 })
                 .collect::<Vec<_>>();
             let mut body = view().w_full();
-            let mut recommended = Vec::new();
-            if category == 0 {
-                let (speech, polish, hint) = crate::engine::residency::recommend();
-                recommended = [speech, polish]
-                    .into_iter()
-                    .flatten()
-                    .filter(|pack| items.contains(pack))
-                    .collect::<Vec<_>>();
-                if !recommended.is_empty() {
-                    body = body
-                        .child(group("推荐给这台电脑").child(line(hint, 12., t.muted)))
-                        .children(recommended.iter().copied().map(|pack| item(s, pack, true)));
-                }
-            }
             if items.is_empty() {
                 body = body.child(group("没有符合筛选条件的模型"))
             }
@@ -402,9 +393,6 @@ pub fn list(s: Studio, pro: bool) -> View {
                     .iter()
                     .copied()
                     .filter(|p| {
-                        if recommended.contains(p) {
-                            return false;
-                        }
                         let downloaded = p.status(models) == Model::Current
                             || s.prefs.with(|prefs| p.directory_present(prefs));
                         downloaded == ready
