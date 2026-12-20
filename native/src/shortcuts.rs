@@ -1139,7 +1139,7 @@ fn mode(s: Studio, i: usize, guide: bool) -> View {
             set_binding(s, i, |b| b.hold = value == 1);
         },
     )
-    .w(px(if guide { 146. } else { 114. }))
+    .w(px(if guide { 146. } else { 130. }))
 }
 
 pub fn rows(s: Studio) -> View {

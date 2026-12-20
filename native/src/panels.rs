@@ -182,6 +182,7 @@ fn select(
                 s.prefs.update(|p| *key(p) = i)
             },
         )
+        .when(name == "外观色调", |v| v.w(px(205.)))
         .max_w(relative(0.74)),
     )
 }
@@ -2019,14 +2020,14 @@ pub fn more(s: Studio) -> View {
                         .child(card(
                             0,
                             "翻译输入",
-                            "录音或输入文字，确认后翻译为目标语言。",
+                            "说出内容，翻译后自动输入到当前位置。",
                             TRANSLATE,
                         ))
                         .child(card(
                             1,
                             "选区编辑",
                             if cfg!(windows) {
-                                "选中文本后说出修改指令，未选中时可修改上一次输入。"
+                                "选中文本后说出改写、润色或排版指令，即时替换。"
                             } else {
                                 "粘贴原文，说出修改要求，确认后查看改写结果。"
                             },
@@ -2042,7 +2043,7 @@ pub fn more(s: Studio) -> View {
                         .child(card(
                             2,
                             "智能助手",
-                            "用语音或文字提问，提交给所选模型。",
+                            "随时语音提问，支持联网检索、看屏理解与语音朗读。",
                             QUESTION,
                         ))
                         .child(card(
