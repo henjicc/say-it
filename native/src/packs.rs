@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 use std::{
     fs,
     io::Write,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     sync::LazyLock,
     time::{Duration, Instant},
 };
@@ -31,7 +31,7 @@ pub enum Pack {
 struct Document {
     manifest: Manifest,
 }
-#[derive(Deserialize)]
+#[derive(Deserialize, Clone)]
 pub struct Manifest {
     pub id: String,
     pub name: String,
@@ -40,7 +40,7 @@ pub struct Manifest {
     #[serde(rename = "modelPack")]
     pub data: Data,
 }
-#[derive(Deserialize, Default)]
+#[derive(Deserialize, Default, Clone)]
 #[serde(default, rename_all = "camelCase")]
 struct Capability {
     supports_alignment_timestamps: bool,
@@ -58,13 +58,13 @@ impl Manifest {
         self.models.iter().any(|m| m.supports_context)
     }
 }
-#[derive(Deserialize)]
+#[derive(Deserialize, Clone)]
 pub struct Data {
     pub engine: String,
     pub params: serde_json::Value,
     pub files: Vec<Entry>,
 }
-#[derive(Deserialize)]
+#[derive(Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct Entry {
     pub path: String,
@@ -72,7 +72,7 @@ pub struct Entry {
     sha256: String,
     download: Download,
 }
-#[derive(Deserialize)]
+#[derive(Deserialize, Clone)]
 struct Download {
     url: String,
 }
@@ -179,11 +179,51 @@ impl Pack {
             .map(|f| f.size_bytes)
             .sum()
     }
+    fn external_manifest(self, p: &Preferences) -> Option<Manifest> {
+        let root = engine::model_root(p);
+        let path = root
+            .parent()?
+            .join("plugins")
+            .join(self.manifest().id.clone())
+            .join("manifest.json");
+        let bytes = fs::read(path).ok()?;
+        let manifest = serde_json::from_slice::<Manifest>(&bytes).ok()?;
+        let catalog = self.manifest();
+        (manifest.id == catalog.id
+            && manifest.data.engine == catalog.data.engine
+            && !manifest.data.files.is_empty()
+            && manifest.data.params.is_object()
+            && manifest.data.files.iter().all(|file| {
+                safe_model_file_path(&file.path).is_some()
+                    && file.size_bytes > 0
+                    && file.sha256.len() == 64
+                    && file.sha256.bytes().all(|byte| byte.is_ascii_hexdigit())
+            }))
+        .then_some(manifest)
+    }
+    pub fn has_external_manifest(self, p: &Preferences) -> bool {
+        self.external_manifest(p).is_some()
+    }
+    pub fn manifest_for(self, p: &Preferences) -> Manifest {
+        self.external_manifest(p)
+            .unwrap_or_else(|| self.manifest().clone())
+    }
+    pub fn size_for(self, p: &Preferences) -> u64 {
+        self.manifest_for(p)
+            .data
+            .files
+            .iter()
+            .map(|file| file.size_bytes)
+            .sum()
+    }
     fn installed(self, root: &Path) -> PathBuf {
         root.join(format!("{}-{}", self.source().0, self.manifest().version))
     }
     fn complete(self, dir: &Path) -> bool {
-        self.manifest().data.files.iter().all(|entry| {
+        self.complete_with(self.manifest(), dir)
+    }
+    fn complete_with(self, manifest: &Manifest, dir: &Path) -> bool {
+        manifest.data.files.iter().all(|entry| {
             dir.join(&entry.path)
                 .metadata()
                 .is_ok_and(|m| m.is_file() && m.len() == entry.size_bytes)
@@ -199,13 +239,17 @@ impl Pack {
         dirs.push(root.join(self.manifest().id.as_str()));
         dirs
     }
-    /// 目录存在代表用户曾经下载过该模型，即使当前清单校验尚未通过也要在界面保留。
+    /// 只有清单中的全部权重都存在且大小匹配时才算已下载。
     pub fn directory_present(self, p: &Preferences) -> bool {
-        self.candidates(p).iter().any(|dir| dir.is_dir())
+        let manifest = self.manifest_for(p);
+        self.candidates(p)
+            .iter()
+            .any(|dir| dir.is_dir() && self.complete_with(&manifest, dir))
     }
     pub fn dir(self, p: &Preferences) -> PathBuf {
+        let manifest = self.manifest_for(p);
         for dir in self.candidates(p) {
-            if self.complete(&dir) {
+            if self.complete_with(&manifest, &dir) {
                 return dir;
             }
         }
@@ -223,6 +267,23 @@ impl Pack {
             Model::Missing
         }
     }
+}
+
+pub(crate) fn safe_model_file_path(value: &str) -> Option<&Path> {
+    let path = Path::new(value);
+    if value.trim().is_empty()
+        || value.contains('\\')
+        || path.is_absolute()
+        || path.components().any(|component| {
+            matches!(
+                component,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            )
+        })
+    {
+        return None;
+    }
+    Some(path)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -518,6 +579,48 @@ mod tests {
         );
         files.values_mut().next().unwrap().1.clear();
         assert!(Pack::from_official_manifest(&m.id, &m.version, &files).is_err());
+    }
+
+    #[test]
+    fn external_manifest_paths_must_stay_inside_the_model_package() {
+        assert!(safe_model_file_path("weights/model.gguf").is_some());
+        for path in ["../model.gguf", "weights\\model.gguf", "C:/model.gguf", ""] {
+            assert!(safe_model_file_path(path).is_none(), "{path}");
+        }
+    }
+
+    #[test]
+    fn installed_formal_manifest_overrides_catalog_for_existing_model_files() {
+        let root =
+            std::env::temp_dir().join(format!("sayit-formal-model-{}", uuid::Uuid::new_v4()));
+        let models = root.join("models");
+        let id = "official.llama-polish-4b";
+        let dir = models.join(id);
+        fs::create_dir_all(root.join("plugins").join(id)).unwrap();
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("model.gguf"), b"abc").unwrap();
+        fs::write(
+            root.join("plugins").join(id).join("manifest.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "id": id,
+                "name": "SayIt-Polish 4B",
+                "version": "2.3.0",
+                "models": [],
+                "modelPack": {
+                    "engine": "llama-cpp",
+                    "params": {"model": "model.gguf"},
+                "files": [{"path": "model.gguf", "sizeBytes": 3, "sha256": "0000000000000000000000000000000000000000000000000000000000000000", "download": {"url": ""}}]
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let mut prefs = Preferences::default();
+        prefs.models = models.to_string_lossy().into_owned();
+        let pack = Pack::Text(Polish::Balanced);
+        assert_eq!(pack.manifest_for(&prefs).version, "2.3.0");
+        assert_eq!(pack.dir(&prefs), dir);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

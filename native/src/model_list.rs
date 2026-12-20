@@ -88,8 +88,10 @@ fn mode_index(value: LocalModelMode) -> usize {
 pub fn item(s: Studio, pack: Pack, recommended: bool) -> View {
     let t = theme();
     let manager = s.downloads;
-    let manifest = pack.manifest();
-    let size = pack.size();
+    let prefs = s.prefs.get_untracked();
+    let manifest = pack.manifest_for(&prefs);
+    let external_manifest = pack.has_external_manifest(&prefs);
+    let size = pack.size_for(&prefs);
     let progress = computed(move || manager.progress.get().filter(|p| p.pack == pack));
     let active = computed(move || progress.get().map(|p| p.command));
     let status = computed(move || pack.status(s.available.get()));
@@ -175,6 +177,13 @@ pub fn item(s: Studio, pack: Pack, recommended: bool) -> View {
                     }
                     if present.get() {
                         return view().child(line("已下载，版本待校验", 12., t.muted));
+                    }
+                    if external_manifest {
+                        return view().child(line(
+                            "正式版模型未完整安装，请在正式版更新",
+                            12.,
+                            t.muted,
+                        ));
                     }
                     let label = if status.get() == Model::Legacy {
                         "更新"
@@ -286,7 +295,11 @@ pub fn list(s: Studio, pro: bool) -> View {
         let has_recommendation = { recommended.iter().any(|pack| Pack::ALL.contains(pack)) };
         let mut recommendation = view();
         if !recommended.is_empty() {
-            let footprint = recommended.iter().map(|pack| pack.size()).sum::<u64>();
+            let prefs = s.prefs.get_untracked();
+            let footprint = recommended
+                .iter()
+                .map(|pack| pack.size_for(&prefs))
+                .sum::<u64>();
             let mut card = group("推荐给这台电脑").child(line(hint, 12., t.muted));
             for pack in recommended.iter().copied() {
                 card = card

@@ -178,7 +178,7 @@ impl Choice {
         merged
     }
 }
-fn scene_matches(scenes: &[String], usage: Recognition) -> bool {
+pub(crate) fn scene_matches(scenes: &[String], usage: Recognition) -> bool {
     scenes.iter().any(|scene| match usage {
         Recognition::Dictation => matches!(scene.as_str(), "dictationRealtime" | "dictationFile"),
         Recognition::Captions => scene == "subtitles",

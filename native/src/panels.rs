@@ -544,7 +544,7 @@ pub fn model_folder(s: Studio) -> View {
                 })),
         )
         .child(line(
-            "下载的模型保存在测试版中，优先于此目录。本地翻译和纪要需要 SayIt Polish v2.2。",
+            "下载的模型保存在测试版中，优先于此目录。本地翻译和纪要需要对应的 SayIt Polish 本地模型。",
             12.,
             t.muted,
         ))

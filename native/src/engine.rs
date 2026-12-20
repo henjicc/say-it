@@ -500,9 +500,12 @@ impl Preferences {
 fn llm_model(p: &Preferences, model: Polish) -> Result<(PathBuf, Model), String> {
     let pack = Package::Text(model);
     let dir = pack.dir(p);
-    let data = &pack.manifest().data;
+    let manifest = pack.manifest_for(p);
+    let data = &manifest.data;
     let current = data.params["model"].as_str().ok_or("缺少整理模型参数")?;
-    let file = dir.join(current);
+    let file = dir.join(
+        crate::packs::safe_model_file_path(current).ok_or("整理模型参数不是包内相对路径")?,
+    );
     let expected = data
         .files
         .iter()

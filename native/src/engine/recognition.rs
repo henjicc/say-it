@@ -66,6 +66,7 @@ impl Models {
 
 struct Pack {
     dir: PathBuf,
+    manifest: crate::packs::Manifest,
     params: Value,
 }
 impl Pack {
@@ -76,9 +77,10 @@ impl Pack {
         Self::load(p, Package::Punctuation)
     }
     fn load(p: &Preferences, package: Package) -> Result<Self, String> {
-        let pack = &package.manifest().data;
+        let manifest = package.manifest_for(p);
+        let params = manifest.data.params.clone();
         let dir = package.dir(p);
-        for entry in &pack.files {
+        for entry in &manifest.data.files {
             let file = &entry.path;
             let size = std::fs::metadata(dir.join(file))
                 .map_err(|_| format!("缺少 {file}，请在本地模型页下载"))?
@@ -89,13 +91,16 @@ impl Pack {
         }
         Ok(Self {
             dir,
-            params: pack.params.clone(),
+            manifest,
+            params,
         })
     }
     fn path(&self, key: &str) -> Result<String, String> {
         let name = self.params[key]
             .as_str()
             .ok_or_else(|| format!("缺少模型参数 {key}"))?;
+        let name = crate::packs::safe_model_file_path(name)
+            .ok_or_else(|| format!("模型参数 {key} 不是包内相对路径"))?;
         self.dir
             .join(name)
             .into_os_string()
@@ -139,7 +144,7 @@ pub(super) fn warm(package: Package, p: &Preferences) -> Result<(), String> {
 fn weights(pack: &Pack, model: SpeechModel) -> Result<Weights, String> {
     SPEECH.get(&pack.dir, || {
         let params = &pack.params;
-        let manifest = Package::Speech(model).manifest();
+        let manifest = &pack.manifest;
         if model == SpeechModel::Paraformer {
             let config = online::paraformer_config(
                 pack.path("encoder")?,
@@ -441,7 +446,7 @@ impl Sentence {
         live: bool,
     ) -> Result<Self, String> {
         let params = &pack.params;
-        let manifest = Package::Speech(model).manifest();
+        let manifest = &pack.manifest;
         let recognizer = match weights {
             Weights::Streaming(_) => unreachable!(),
             Weights::Gguf(loaded) => Decoder::Gguf(Box::new(Gguf {

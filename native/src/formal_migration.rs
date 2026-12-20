@@ -1,8 +1,9 @@
-use crate::application::Preferences;
+use crate::application::{Preferences, Recognition};
 use serde_json::{Map, Value};
 use std::path::PathBuf;
 
-const MARKER: &str = "formal_preferences_import_v7";
+const MARKER: &str = "formal_preferences_import_v8";
+const PREVIOUS_MARKER: &str = "formal_preferences_import_v7";
 
 pub(crate) fn import_once(
     current: Option<&Preferences>,
@@ -20,6 +21,7 @@ pub(crate) fn import_once(
     let fresh_value = serde_json::to_value(fresh).map_err(|e| format!("默认偏好编码失败：{e}"))?;
     let mut target = current_value.clone();
     apply_mapping(&mut target, &current_value, &fresh_value, &state);
+    repair_v7_cloud_asr(&mut target, &fresh_value, &state);
     let imported: Preferences =
         serde_json::from_value(target).map_err(|e| format!("正式版偏好迁移失败：{e}"))?;
     if imported == current {
@@ -31,7 +33,35 @@ pub(crate) fn import_once(
 }
 
 pub(crate) fn mark_imported() -> Result<(), String> {
-    nsh_core::storage::Storage::set_item(MARKER, "v7").map_err(|e| format!("迁移标记写入失败：{e}"))
+    nsh_core::storage::Storage::set_item(MARKER, "v8").map_err(|e| format!("迁移标记写入失败：{e}"))
+}
+
+fn repair_v7_cloud_asr(target: &mut Value, fresh: &Value, state: &Value) {
+    if nsh_core::storage::Storage::get_item(PREVIOUS_MARKER).is_none() {
+        return;
+    }
+    let Some(model) = value_at(state, &["app_settings", "subtitlePrefs", "asrModel"])
+        .and_then(Value::as_str)
+        .filter(|model| is_supported_online_speech_model(model, Recognition::Captions))
+    else {
+        return;
+    };
+    let already_online = value_at(target, &["online_asr", "Captions"])
+        .and_then(Value::as_str)
+        .is_some_and(|value| value == model);
+    if already_online
+        || value_at(target, &["recognition", "Captions"]).and_then(Value::as_str) != Some("FunAsr")
+    {
+        return;
+    }
+    if let Some(default) = value_at(fresh, &["recognition", "Captions"]).cloned() {
+        set_value(target, &["recognition", "Captions"], default);
+    }
+    set_value(
+        target,
+        &["online_asr", "Captions"],
+        Value::String(model.to_owned()),
+    );
 }
 
 fn read_formal_state() -> Result<Option<Value>, String> {
@@ -171,42 +201,30 @@ fn apply_mapping(target: &mut Value, current: &Value, fresh: &Value, state: &Val
             Value::String(mode.into()),
         );
     }
-    if let Some(model) = value(dict, &["asrModel"])
-        .and_then(Value::as_str)
-        .and_then(native_speech_model)
-    {
-        set_if_default(
-            target,
-            current,
-            fresh,
-            &["recognition", "Dictation"],
-            Value::String(model.into()),
-        );
-    }
-    if let Some(model) = value(subtitle, &["asrModel"])
-        .and_then(Value::as_str)
-        .and_then(native_speech_model)
-    {
-        set_if_default(
-            target,
-            current,
-            fresh,
-            &["recognition", "Captions"],
-            Value::String(model.into()),
-        );
-    }
-    if let Some(model) = value(app, &["transcriptionPrefs", "asrModel"])
-        .and_then(Value::as_str)
-        .and_then(native_speech_model)
-    {
-        set_if_default(
-            target,
-            current,
-            fresh,
-            &["recognition", "Recording"],
-            Value::String(model.into()),
-        );
-    }
+    copy_speech_model(
+        target,
+        current,
+        fresh,
+        "Dictation",
+        Recognition::Dictation,
+        dict.get("asrModel"),
+    );
+    copy_speech_model(
+        target,
+        current,
+        fresh,
+        "Captions",
+        Recognition::Captions,
+        subtitle.get("asrModel"),
+    );
+    copy_speech_model(
+        target,
+        current,
+        fresh,
+        "Recording",
+        Recognition::Recording,
+        value(app, &["transcriptionPrefs", "asrModel"]),
+    );
     copy_string(target, current, fresh, &["mic"], dict, &["micDeviceId"]);
     copy_string(
         target,
@@ -516,6 +534,47 @@ fn copy_local_model_modes(target: &mut Value, current: &Value, fresh: &Value, st
     }
 }
 
+fn copy_speech_model(
+    target: &mut Value,
+    current: &Value,
+    fresh: &Value,
+    usage: &str,
+    recognition: Recognition,
+    source: Option<&Value>,
+) {
+    let Some(model) = source
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+    else {
+        return;
+    };
+    if let Some(local) = native_speech_model(model) {
+        set_if_default(
+            target,
+            current,
+            fresh,
+            &["recognition", usage],
+            Value::String(local.into()),
+        );
+    } else if is_supported_online_speech_model(model, recognition) {
+        set_if_default(
+            target,
+            current,
+            fresh,
+            &["online_asr", usage],
+            Value::String(model.into()),
+        );
+    }
+}
+
+fn is_supported_online_speech_model(model: &str, usage: Recognition) -> bool {
+    let model = model.trim();
+    crate::engine::cloud::registry::model_info(model).is_some_and(|info| {
+        matches!(info.category.as_str(), "realtime" | "file")
+            && crate::engine::cloud::scene_matches(&info.scenes, usage)
+    })
+}
 fn copy_string(
     target: &mut Value,
     current: &Value,
@@ -1101,10 +1160,11 @@ fn native_speech_model(model: &str) -> Option<&'static str> {
     match model {
         "local-qwen3-asr-1.7b-sentence-q5" => Some("Qwen17"),
         "local-qwen3-asr-0.6b-sentence-q5" => Some("Qwen06"),
-        "local-funasr-nano-sentence-int8" | "fun-asr-realtime-2026-02-28" => Some("FunAsr"),
+        "local-funasr-nano-sentence-int8" => Some("FunAsr"),
         "local-cohere-transcribe-2-sentence-q5" => Some("Cohere"),
         "local-cohere-transcribe-2-nano-sentence-q5" => Some("CohereNano"),
         "local-sensevoice-small-int8" => Some("SenseVoice"),
+        "sensevoice-local" | "sensevoice-local-file" | "local-sensevoice" => Some("SenseVoice"),
         _ => None,
     }
 }
@@ -1236,6 +1296,54 @@ mod tests {
         assert_eq!(imported.assistant.reasoning, crate::services::Thinking::Off);
     }
 
+    #[test]
+    fn keeps_formal_cloud_asr_selection_in_online_route() {
+        let fresh = crate::settings::fresh_install_preferences(true);
+        let value = serde_json::to_value(&fresh).unwrap();
+        let state = serde_json::json!({
+            "app_settings": {
+                "subtitlePrefs": {"asrModel": "fun-asr-realtime-2026-02-28"}
+            }
+        });
+        let mut target = value.clone();
+        apply_mapping(&mut target, &value, &value, &state);
+        let imported: Preferences = serde_json::from_value(target).unwrap();
+        assert_eq!(
+            imported
+                .selection
+                .online_asr
+                .get(&crate::application::Recognition::Captions),
+            Some(&"fun-asr-realtime-2026-02-28".to_owned())
+        );
+        assert_ne!(
+            imported.speech_model(crate::application::Recognition::Captions),
+            crate::application::SpeechModel::FunAsr
+        );
+        assert!(is_supported_online_speech_model(
+            "qwen-audio-3.1-asr-flash-streaming",
+            Recognition::Dictation
+        ));
+        assert!(is_supported_online_speech_model(
+            "qwen-audio-3.1-asr-flash-streaming",
+            Recognition::Captions
+        ));
+        assert!(is_supported_online_speech_model(
+            "seed-asr-realtime-2.0",
+            Recognition::Captions
+        ));
+        assert!(!is_supported_online_speech_model(
+            "local-funasr-nano-sentence-int8",
+            Recognition::Captions
+        ));
+        assert!(!is_supported_online_speech_model(
+            "qwen-audio-3.1-asr-flash-filetrans",
+            Recognition::Captions
+        ));
+        assert!(is_supported_online_speech_model(
+            "qwen-audio-3.1-asr-flash-filetrans",
+            Recognition::Recording
+        ));
+    }
     #[test]
     fn preserves_beta_overrides_when_they_are_not_fresh_defaults() {
         let fresh = crate::settings::fresh_install_preferences(true);
