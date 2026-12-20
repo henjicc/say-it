@@ -562,8 +562,6 @@ pub fn preferences(persist: bool, message: Signal<String>) -> (Signal<Preference
                     save(&prefs).and_then(|_| crate::formal_migration::mark_imported())
                 {
                     message.set(format!("正式版设置已读取，但迁移保存失败：{error}"));
-                } else {
-                    message.set("已迁移正式版的兼容设置；供应商密钥需在测试版单独登录".into());
                 }
             }
             Ok(None) => {}
