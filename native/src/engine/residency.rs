@@ -157,6 +157,14 @@ pub(crate) fn ready_models() -> String {
     READY.lock().expect("驻留诊断锁").join(", ")
 }
 
+pub(crate) fn is_ready(pack: Package) -> bool {
+    READY
+        .lock()
+        .expect("驻留诊断锁")
+        .iter()
+        .any(|id| *id == pack.manifest().id)
+}
+
 pub(crate) fn recommend() -> (Option<Package>, Option<Package>, String) {
     let resources = snapshot();
     let fit = |pack: Package| {
@@ -286,7 +294,9 @@ fn select(active: &[(Package, PathBuf)], p: &Preferences) {
         path(&|p| matches!(p, Package::Speech(model) if model == speech)),
         path(&|p| p == Package::Punctuation),
     );
-    TEXT.select(path(&|p| matches!(p, Package::Text(model) if model == polish)));
+    TEXT.select(path(
+        &|p| matches!(p, Package::Text(model) if model == polish),
+    ));
 }
 
 impl Plan {
@@ -417,7 +427,8 @@ pub(crate) fn watch(s: Studio) {
                 break;
             };
             let (prefs, wanted) = if STUDIO_OPEN.load(Ordering::Acquire) {
-                s.prefs.with_untracked(|p| (p.clone(), targets(p, available)))
+                s.prefs
+                    .with_untracked(|p| (p.clone(), targets(p, available)))
             } else {
                 (Preferences::default(), vec![])
             };

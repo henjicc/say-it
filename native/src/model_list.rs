@@ -215,6 +215,21 @@ pub fn item(s: Studio, pack: Pack, recommended: bool) -> View {
                         },
                     ))
                     .w(px(210.))
+                    .child(dynamic(move || {
+                        let mode = selected.get();
+                        if mode == LocalModelMode::Off {
+                            return view().into_element();
+                        }
+                        let ready = crate::engine::residency::is_ready(pack);
+                        let Some(text) = (match (mode, ready) {
+                            (LocalModelMode::Pinned, true) => Some("已常驻内存"),
+                            (LocalModelMode::OnDemand, true) => Some("已加载待命"),
+                            _ => None,
+                        }) else {
+                            return view().into_element();
+                        };
+                        line(text, 11., theme().muted).mt(px(4.)).into_element()
+                    }))
             },
         ))
         .child(when(
@@ -266,13 +281,8 @@ pub fn list(s: Studio, pro: bool) -> View {
     let t = theme();
     if !pro {
         let (speech, polish, hint) = crate::engine::residency::recommend();
-        let recommended = [speech, polish]
-            .into_iter()
-            .flatten()
-            .collect::<Vec<_>>();
-        let has_recommendation = {
-            recommended.iter().any(|pack| Pack::ALL.contains(pack))
-        };
+        let recommended = [speech, polish].into_iter().flatten().collect::<Vec<_>>();
+        let has_recommendation = { recommended.iter().any(|pack| Pack::ALL.contains(pack)) };
         let mut recommendation = view();
         if !recommended.is_empty() {
             let footprint = recommended.iter().map(|pack| pack.size()).sum::<u64>();
@@ -282,11 +292,8 @@ pub fn list(s: Studio, pro: bool) -> View {
                     .child(line(TYPES[describe(pack).0], 12., t.muted))
                     .child(item(s, pack, true));
             }
-            recommendation = card.child(line(
-                format!("合计约占 {}", bytes(footprint)),
-                12.,
-                t.muted,
-            ));
+            recommendation =
+                card.child(line(format!("合计约占 {}", bytes(footprint)), 12., t.muted));
         }
         return view()
             .child(recommendation)
