@@ -34,6 +34,8 @@ mod broadcast;
 mod context;
 #[cfg(any(windows, target_os = "macos"))]
 mod context_panel;
+#[cfg(windows)]
+mod capslock;
 #[cfg(any(windows, target_os = "macos"))]
 #[path = "../../src-tauri/src/application/learning/correction.rs"]
 mod correction;

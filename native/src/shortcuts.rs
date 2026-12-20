@@ -3,6 +3,28 @@ use application::{Binding, Shortcuts};
 use nsh_core::keymap::{Key, Keystroke, When};
 use nsh_core::platform::Os;
 
+fn is_caps_lock(key: &str) -> bool {
+    matches!(
+        key.trim().to_ascii_lowercase().as_str(),
+        "capslock" | "caps_lock" | "caps lock"
+    )
+}
+
+fn contains_caps_lock(key: &str) -> bool {
+    key.split('+').any(is_caps_lock)
+}
+
+fn normalize_recorded_key(key: &str, code: &str) -> String {
+    if key.eq_ignore_ascii_case("capslock") || code.eq_ignore_ascii_case("capslock") {
+        "capslock".into()
+    } else {
+        code.strip_prefix("Key")
+            .or_else(|| code.strip_prefix("Digit"))
+            .unwrap_or(if key == " " { "space" } else { key })
+            .to_ascii_lowercase()
+    }
+}
+
 pub const NAVIGATION: [(&str, Page); 5] = [
     ("mod+1", Page::Dictation),
     ("mod+2", Page::Captions),
@@ -12,6 +34,9 @@ pub const NAVIGATION: [(&str, Page); 5] = [
 ];
 
 fn parse(key: &str, platform: Os) -> Result<Keystroke, String> {
+    if contains_caps_lock(key) {
+        return Err("大写锁定键只能作为全局听写快捷键".into());
+    }
     let k = Keystroke::parse(key, platform).map_err(|_| "无法识别这个组合键")?;
     if k.reserved(platform).is_some()
         || ["mod+shift+h", "mod+shift+m"]
@@ -38,8 +63,18 @@ struct Triggers {
 
 fn bindings(entries: &Shortcuts, platform: Os) -> Result<Vec<(Keystroke, Triggers)>, String> {
     let mut groups: Vec<(Keystroke, Triggers)> = Vec::new();
+    let mut caps_tap = false;
+    let mut caps_hold = false;
     for entry in &entries.0 {
         if entry.key.is_empty() {
+            continue;
+        }
+        if is_caps_lock(&entry.key) {
+            let flag = if entry.hold { &mut caps_hold } else { &mut caps_tap };
+            if *flag {
+                return Err("该组合键已使用相同触发方式".into());
+            }
+            *flag = true;
             continue;
         }
         let key = parse(&entry.key, platform)?;
@@ -64,6 +99,20 @@ fn bindings(entries: &Shortcuts, platform: Os) -> Result<Vec<(Keystroke, Trigger
     Ok(groups)
 }
 
+fn caps_lock_mode(entries: &Shortcuts) -> Result<Option<bool>, String> {
+    let mut mode = None;
+    for entry in entries.0.iter().filter(|entry| is_caps_lock(&entry.key)) {
+        if let Some(previous) = mode {
+            if previous != entry.hold {
+                return Err("大写锁定键不能同时设置按一下和按住".into());
+            }
+            return Err("该组合键已使用相同触发方式".into());
+        }
+        mode = Some(entry.hold);
+    }
+    Ok(mode)
+}
+
 const CAPTION_KEY: usize = Shortcuts::LIMIT + 3;
 
 fn validate_hotkeys(
@@ -73,6 +122,7 @@ fn validate_hotkeys(
     profiles: &[crate::application::Profile],
     platform: Os,
 ) -> Result<(), String> {
+    caps_lock_mode(dictation)?;
     let mut used = bindings(dictation, platform)?
         .into_iter()
         .map(|v| v.0)
@@ -84,6 +134,9 @@ fn validate_hotkeys(
         .chain(profiles.iter().map(|p| p.shortcut_key.trim()))
         .filter(|s| !s.is_empty())
     {
+        if is_caps_lock(entry) {
+            return Err("大写锁定键只能作为全局听写快捷键".into());
+        }
         let key = parse(entry, platform)?;
         if used.contains(&key) {
             return Err("这个组合键已分配给其他功能".into());
@@ -131,6 +184,9 @@ fn set_binding(s: Studio, i: usize, update: impl FnOnce(&mut Binding)) -> bool {
 pub fn format_key(key: &str) -> String {
     if key.trim().is_empty() {
         return String::new();
+    }
+    if is_caps_lock(key) {
+        return "Caps Lock".into();
     }
     match parse(key, os()) {
         Ok(k) => k.label(os(), cfg!(target_os = "macos")).replace('+', " + "),
@@ -215,7 +271,7 @@ pub fn profile_recorder(
             return;
         }
         let m = e.modifiers;
-        let mut parts = Vec::new();
+        let mut parts = Vec::<String>::new();
         for (held, name) in [
             (m.ctrl, "ctrl"),
             (m.alt, "alt"),
@@ -223,14 +279,14 @@ pub fn profile_recorder(
             (m.cmd, "cmd"),
         ] {
             if held {
-                parts.push(name);
+                parts.push(name.into());
             }
         }
         if matches!(key, "Control" | "Meta" | "Shift" | "Alt") {
             preview.set(
                 parts
                     .into_iter()
-                    .map(|v| match v {
+                    .map(|v| match v.as_str() {
                         "ctrl" => "Ctrl",
                         "alt" => "Alt",
                         "cmd" => "Cmd",
@@ -242,12 +298,7 @@ pub fn profile_recorder(
             );
             return;
         }
-        let code_key = e
-            .code
-            .strip_prefix("Key")
-            .or_else(|| e.code.strip_prefix("Digit"))
-            .unwrap_or(if key == " " { "space" } else { key });
-        parts.push(code_key);
+        parts.push(normalize_recorded_key(key, e.code.as_ref()));
         on_save(parts.join("+").to_ascii_lowercase());
         cancel();
     };
@@ -323,6 +374,9 @@ fn label(key: &str) -> String {
     if key.is_empty() {
         return "点击设置".into();
     }
+    if is_caps_lock(key) {
+        return "Caps Lock".into();
+    }
     match parse(key, os()) {
         Ok(k) => k.label(os(), cfg!(target_os = "macos")).replace('+', " + "),
         Err(_) => "请重新设置".into(),
@@ -362,6 +416,68 @@ fn caption_enabled(s: Studio, bound: &str, global: bool) -> bool {
         && s.prefs.with_untracked(|p| p.caption_key == bound)
 }
 
+#[cfg(windows)]
+static CAPS_TASK_STARTED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+
+#[cfg(windows)]
+fn disable_capslock(s: Studio) {
+    capslock::set_binding(false, false);
+    if s.held
+        .get_untracked()
+        .as_ref()
+        .is_some_and(|held| held.vk == 0x14)
+    {
+        s.held.set(None);
+    }
+}
+
+#[cfg(windows)]
+fn start_capslock_task(s: Studio) {
+    if CAPS_TASK_STARTED.set(()).is_err() {
+        return;
+    }
+    let Some(mut events) = capslock::events() else {
+        return;
+    };
+    spawn(async move {
+        while let Some(event) = events.recv().await {
+            if s.exiting.get()
+                || !s.global_key.get_untracked()
+                || s.recording_key.get_untracked().is_some()
+                || s.modal.get_untracked().is_some()
+            {
+                continue;
+            }
+            let target = delivery::Target::foreground();
+            if target.is_none()
+                && s.busy.get_untracked().is_none()
+                && !delivery::local_window()
+            {
+                continue;
+            }
+            match event {
+                capslock::Event::Toggle => delivery::trigger(s, target),
+                capslock::Event::Start => {
+                    if s.held.get_untracked().is_none()
+                        && matches!(
+                            s.busy.get_untracked(),
+                            None | Some((Page::Dictation, Activity::Mic))
+                        )
+                    {
+                        s.held.set(Some(crate::state::HeldKey {
+                            vk: 0x14,
+                            paired: false,
+                            target,
+                            profile_id: None,
+                        }));
+                    }
+                }
+                capslock::Event::Stop => {}
+            }
+        }
+    });
+}
+
 pub fn bind(s: Studio, global: bool) {
     if s.preview {
         return;
@@ -371,12 +487,28 @@ pub fn bind(s: Studio, global: bool) {
     let caption = computed(move || s.prefs.with(|p| p.caption_key.clone()));
     effect(move || {
         if s.recording_key.get().is_some() || s.modal.get().is_some() {
+            #[cfg(windows)]
+            if global {
+                disable_capslock(s);
+            }
             return;
+        }
+        let dictation_keys = keys.get();
+        #[cfg(windows)]
+        if global {
+            let caps_mode = caps_lock_mode(&dictation_keys).ok().flatten();
+            let enabled = s.global_key.get() && caps_mode.is_some();
+            if enabled {
+                capslock::set_binding(true, caps_mode.unwrap_or(false));
+                start_capslock_task(s);
+            } else {
+                disable_capslock(s);
+            }
         }
         let entries = assistants.get();
         let subtitle = caption.get();
         let profiles = s.prefs.with(|p| p.profiles.clone());
-        if let Err(e) = validate_hotkeys(&keys.get(), &entries, &subtitle, &profiles, os()) {
+        if let Err(e) = validate_hotkeys(&dictation_keys, &entries, &subtitle, &profiles, os()) {
             s.message.set(e);
             return;
         }
@@ -875,7 +1007,7 @@ fn recorder(s: Studio, i: usize, guide: bool) -> View {
             return;
         }
         let m = e.modifiers;
-        let mut parts = Vec::new();
+        let mut parts = Vec::<String>::new();
         for (held, name) in [
             (m.ctrl, "ctrl"),
             (m.alt, "alt"),
@@ -883,14 +1015,14 @@ fn recorder(s: Studio, i: usize, guide: bool) -> View {
             (m.cmd, "cmd"),
         ] {
             if held {
-                parts.push(name)
+                parts.push(name.into())
             }
         }
         if matches!(key, "Control" | "Meta" | "Shift" | "Alt") {
             preview.set(
                 parts
                     .into_iter()
-                    .map(|v| match v {
+                    .map(|v| match v.as_str() {
                         "ctrl" => "Ctrl",
                         "alt" => "Alt",
                         "cmd" => "Cmd",
@@ -902,12 +1034,7 @@ fn recorder(s: Studio, i: usize, guide: bool) -> View {
             );
             return;
         }
-        let key = e
-            .code
-            .strip_prefix("Key")
-            .or_else(|| e.code.strip_prefix("Digit"))
-            .unwrap_or(if key == " " { "space" } else { key });
-        parts.push(key);
+        parts.push(normalize_recorded_key(key, e.code.as_ref()));
         save(parts.join("+").to_ascii_lowercase())
     };
     view()
@@ -1218,6 +1345,46 @@ mod tests {
                 Os::Windows
             )
             .is_ok()
+        );
+    }
+
+    #[test]
+    fn caps_lock_is_normalized_and_allowed_only_for_dictation() {
+        assert!(is_caps_lock("CapsLock"));
+        assert!(is_caps_lock("caps_lock"));
+        assert_eq!(normalize_recorded_key("CapsLock", "CapsLock"), "capslock");
+
+        let mut p: application::Preferences = serde_json::from_str("{}").unwrap();
+        p.shortcuts.0[0].key = "capslock".into();
+        assert_eq!(caps_lock_mode(&p.shortcuts), Ok(Some(false)));
+        assert!(validate_hotkeys(
+            &p.shortcuts,
+            &p.assistant_keys,
+            &p.caption_key,
+            &p.profiles,
+            Os::Windows
+        )
+        .is_ok());
+        assert_eq!(parse("capslock", Os::Windows).unwrap_err(), "大写锁定键只能作为全局听写快捷键");
+    }
+
+    #[test]
+    fn caps_lock_cannot_mix_tap_and_hold_or_be_reused() {
+        let mut shortcuts = Shortcuts::default();
+        shortcuts.0[0].key = "capslock".into();
+        shortcuts.0[0].hold = true;
+        shortcuts.0.push(Binding {
+            key: "CAPS_LOCK".into(),
+            hold: false,
+        });
+        assert_eq!(
+            caps_lock_mode(&shortcuts),
+            Err("大写锁定键不能同时设置按一下和按住".into())
+        );
+        shortcuts.0[1].hold = true;
+        assert_eq!(
+            caps_lock_mode(&shortcuts),
+            Err("该组合键已使用相同触发方式".into())
         );
     }
 }
