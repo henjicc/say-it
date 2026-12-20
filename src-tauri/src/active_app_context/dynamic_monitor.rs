@@ -470,8 +470,7 @@ pub(crate) fn pointed_text(
         UiaPointResult::FocusedInput => return None,
         UiaPointResult::Fallback(leaf) => leaf,
     };
-    ocr_pointed_text(target, (x, y), leaf.map(|leaf| leaf.rect), closed)
-        .map(|text| (text, PointSource::Ocr))
+    ocr_pointed_text(target, (x, y), leaf.map(|leaf| leaf.rect), closed).map(|text| (text, PointSource::Ocr))
 }
 
 /// 截取光标周围一块区域识别文字，取光标所在那一小段。区域限制在光标所在的窗口里，不截到
@@ -482,11 +481,7 @@ pub(crate) fn ocr_pointed_text(
     within: Option<[i32; 4]>,
     closed: &Arc<AtomicBool>,
 ) -> Option<String> {
-    let _com = super::uia_point::ComScope::enter();
-    if closed.load(Ordering::Acquire)
-        || super::windows::focused_target_is_password(target).unwrap_or(true)
-        || super::uia_point::automation().and_then(|a| super::uia_point::element_at(&a, x, y)).is_err()
-    {
+    if closed.load(Ordering::Acquire) {
         return None;
     }
     let (width, height) = POINTER_REGION;
@@ -541,17 +536,4 @@ fn cursor() -> Option<(i32, i32)> {
 
 fn key_down(key: u16) -> bool {
     (unsafe { GetAsyncKeyState(key as i32) } as u16 & 0x8000) != 0
-}
-
-pub(super) fn probe_text(x: i32, y: i32, cancelled: &AtomicBool) -> Result<super::pointer_probe::Reading, String> {
-    let closed = &Arc::new(AtomicBool::new(false));
-    let result_started = Instant::now();
-    let found = pointed_text((x, y), &[], closed);
-    let result_ms = result_started.elapsed().as_millis() as u64;
-    let ocr_started = Instant::now();
-    let ocr_text = window_at(x, y)
-        .filter(|&target| !cancelled.load(Ordering::Acquire) && !target_is_blocked_or_hung(target, &[]))
-        .and_then(|target| ocr_pointed_text(target, (x, y), None, closed));
-    let ocr_ms = ocr_started.elapsed().as_millis() as u64;
-    Ok(super::pointer_probe::Reading { found, result_ms, ocr_text, ocr_ms, ocr_error: None })
 }

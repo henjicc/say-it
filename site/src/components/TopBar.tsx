@@ -1,6 +1,6 @@
 import type { Locale, SiteMessages } from "@site/i18n/messages";
 import { REPO_LINKS } from "@site/lib/releases";
-import { AppMark, ArrowLeftIcon, GitHubIcon, MoonIcon, SunIcon } from "./Icons";
+import { AppMark, ArrowLeftIcon, BilibiliIcon, GitHubIcon, MoonIcon, SunIcon } from "./Icons";
 
 export function TopBar({
   messages,
@@ -11,7 +11,6 @@ export function TopBar({
   onToggleLocale,
   onToggleTone,
   onGoHome,
-  onGoDownload,
 }: {
   messages: SiteMessages;
   locale: Locale;
@@ -21,7 +20,6 @@ export function TopBar({
   onToggleLocale: () => void;
   onToggleTone: () => void;
   onGoHome: () => void;
-  onGoDownload: () => void;
 }) {
   const progressPct = ((current + 1) / total) * 100;
 
@@ -90,23 +88,26 @@ export function TopBar({
           </button>
 
           <a
+            href={REPO_LINKS.bilibili}
+            target="_blank"
+            rel="noreferrer"
+            className="si-ghost flex h-8 w-8 items-center justify-center"
+            aria-label={messages.bilibiliLabel}
+            title={messages.bilibiliLabel}
+          >
+            <BilibiliIcon />
+          </a>
+
+          <a
             href={REPO_LINKS.github}
             target="_blank"
             rel="noreferrer"
-            className="si-ghost hidden h-8 w-8 items-center justify-center sm:flex"
+            className="si-ghost flex h-8 w-8 items-center justify-center"
             aria-label="GitHub"
             title="GitHub"
           >
             <GitHubIcon />
           </a>
-
-          <button
-            type="button"
-            onClick={onGoDownload}
-            className="si-btn inline-flex h-8 items-center px-3 text-xs font-medium sm:px-3.5"
-          >
-            {messages.navDownload}
-          </button>
         </div>
       </div>
 

@@ -3,11 +3,12 @@ import { MESSAGES, type Locale } from "./i18n/messages";
 import { persistLocaleChoice, readInitialLocale } from "./i18n/locale";
 import {
   DOWNLOAD_LINKS,
+  REPO_LINKS,
   type DownloadLinks,
   detectPlatform,
   fetchLatestRelease,
 } from "./lib/releases";
-import { AppleIcon, WindowsIcon } from "./components/Icons";
+import { AppleIcon, GitHubIcon, StarIcon, WindowsIcon } from "./components/Icons";
 import { TopBar } from "./components/TopBar";
 import { PluginSkillModal } from "./components/PluginSkillModal";
 import { AppFeatureDemo } from "./components/AppFeatureDemo";
@@ -268,7 +269,6 @@ export default function App() {
         onToggleLocale={handleToggleLocale}
         onToggleTone={() => setTone((prev) => (prev === "light" ? "dark" : "light"))}
         onGoHome={() => goTo(0)}
-        onGoDownload={() => goTo(TOTAL_SCENES - 1)}
       />
 
       {/* 主舞台：居中上下结构，单行大标题 + 放大清晰的主界面同源精巧动效 */}
@@ -306,6 +306,30 @@ export default function App() {
                   <div className="flex w-full flex-col items-center">
                     {/* 上半：大标题 + 副标题（手机端收紧字号与间距，桌面端保持单行大气） */}
                     <div className="scene-copy flex w-full max-w-[920px] flex-col items-center text-center">
+                      {index === 0 && (
+                        <a
+                          href={REPO_LINKS.github}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="si-star-pill mb-3.5 inline-flex items-center gap-2 px-3 py-1 text-xs font-medium no-underline sm:mb-4"
+                        >
+                          <span className="inline-flex items-center gap-1.5">
+                            <GitHubIcon className="h-3.5 w-3.5 flex-none" />
+                            <span>{messages.heroBadgeLabel}</span>
+                          </span>
+                          <span
+                            className="h-3 w-[1px] flex-none"
+                            style={{ background: "var(--si-line-strong)" }}
+                            aria-hidden="true"
+                          />
+                          <span className="inline-flex items-center gap-1">
+                            <span className="inline-flex" style={{ color: "var(--si-star)" }}>
+                              <StarIcon className="h-3.5 w-3.5 flex-none" />
+                            </span>
+                            <span>{messages.heroBadgeCta} ↗</span>
+                          </span>
+                        </a>
+                      )}
                       <HeadingTag
                         className="text-[clamp(1.7rem,6.2vw,3.6rem)] font-semibold tracking-tight sm:whitespace-nowrap"
                         style={{ color: "var(--si-fg)", lineHeight: 1.12, textWrap: "balance" }}

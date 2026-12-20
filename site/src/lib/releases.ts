@@ -24,6 +24,7 @@ const LATEST_SCRIPT_TIMEOUT_MS = 6_000;
 
 export const REPO_LINKS = {
   authorHome: "https://henjihenji.com/",
+  bilibili: "https://space.bilibili.com/39337803",
   github: `https://github.com/${REPO}`,
   releases: `https://github.com/${REPO}/releases`,
   changelog: `https://github.com/${REPO}/blob/main/CHANGELOG.md`,
