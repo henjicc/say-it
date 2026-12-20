@@ -21,6 +21,42 @@ mod uia_point;
 
 mod windows {
     use super::*;
+    use ::windows::Win32::UI::Accessibility::{
+        UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId, UIA_DataItemControlTypeId,
+        UIA_HeaderItemControlTypeId, UIA_HyperlinkControlTypeId, UIA_ImageControlTypeId,
+        UIA_ListControlTypeId, UIA_ListItemControlTypeId, UIA_MenuControlTypeId,
+        UIA_MenuItemControlTypeId, UIA_RadioButtonControlTypeId, UIA_ScrollBarControlTypeId,
+        UIA_SliderControlTypeId, UIA_SplitButtonControlTypeId, UIA_TabItemControlTypeId,
+        UIA_TableControlTypeId, UIA_ToolBarControlTypeId, UIA_TreeControlTypeId,
+        UIA_TreeItemControlTypeId, UIA_CONTROLTYPE_ID,
+    };
+
+    const NON_INPUT_CONTROL_TYPES: [UIA_CONTROLTYPE_ID; 19] = [
+        UIA_ButtonControlTypeId,
+        UIA_CheckBoxControlTypeId,
+        UIA_DataItemControlTypeId,
+        UIA_HeaderItemControlTypeId,
+        UIA_HyperlinkControlTypeId,
+        UIA_ImageControlTypeId,
+        UIA_ListControlTypeId,
+        UIA_ListItemControlTypeId,
+        UIA_MenuControlTypeId,
+        UIA_MenuItemControlTypeId,
+        UIA_RadioButtonControlTypeId,
+        UIA_ScrollBarControlTypeId,
+        UIA_SliderControlTypeId,
+        UIA_SplitButtonControlTypeId,
+        UIA_TabItemControlTypeId,
+        UIA_TableControlTypeId,
+        UIA_ToolBarControlTypeId,
+        UIA_TreeControlTypeId,
+        UIA_TreeItemControlTypeId,
+    ];
+
+    pub(super) fn is_non_input_control_type(control_type: UIA_CONTROLTYPE_ID) -> bool {
+        NON_INPUT_CONTROL_TYPES.contains(&control_type)
+    }
+
     pub(super) fn create_uia_automation(context: &str) -> Result<IUIAutomation, String> {
         let open = || unsafe {
             let client: IUIAutomation2 =
@@ -147,8 +183,10 @@ mod dynamic_monitor {
         let Some((hwnd, rect)) = target(&a, x, y) else {
             return Ok(Reading::default());
         };
-        let Some((found, _)) = uia_point::pointed_by_uia(x, y) else {
-            return Ok(Reading::default());
+        let found = match uia_point::pointed_by_uia(x, y) {
+            uia_point::UiaPointResult::Found(text, source) => Some((text, source)),
+            uia_point::UiaPointResult::FocusedInput => return Ok(Reading::default()),
+            uia_point::UiaPointResult::Fallback(_) => None,
         };
         let uia_ms = start.elapsed().as_millis() as u64;
         let ocr = Instant::now();

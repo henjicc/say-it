@@ -1311,7 +1311,8 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                 {
                     crate::provider::brand(m.provider, 15.)
                 } else {
-                    view().child(icon(Page::Models, t.subtle, 15.))
+                    // 供应商无法解析时不显示通用图标，占位文字保持与其他值控件相同的起始位置。
+                    view()
                 }
             }))
         })
