@@ -688,6 +688,27 @@ impl Manager {
     }
 }
 
+pub fn install_package_button(s: Studio, primary: bool) -> View {
+    let manager = s.plugins;
+    let disabled = move || manager.busy.get() || s.busy.get().is_some();
+    button("安装 .sayit 包", primary, move || {
+        spawn(async move {
+            let dialog = OpenDialog::files().filter(FileFilter::new("说吧包", ["sayit"]));
+            match pick_paths(dialog).await {
+                Ok(Some(paths)) => {
+                    if let Some(file) = paths.into_iter().next() {
+                        manager.dispatch(Packages::Inspect(file))
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => s.message.set(e),
+            }
+        });
+    })
+    .h(px(26.))
+    .disabled(disabled)
+}
+
 pub fn actions(s: Studio) -> View {
     let manager = s.plugins;
     let disabled = move || manager.busy.get() || s.busy.get().is_some();
@@ -702,24 +723,7 @@ pub fn actions(s: Studio) -> View {
             })
             .disabled(disabled),
         )
-        .child(
-            button("安装 .sayit 包", true, move || {
-                spawn(async move {
-                    let dialog = OpenDialog::files().filter(FileFilter::new("说吧包", ["sayit"]));
-                    match pick_paths(dialog).await {
-                        Ok(Some(paths)) => {
-                            if let Some(file) = paths.into_iter().next() {
-                                manager.dispatch(Packages::Inspect(file))
-                            }
-                        }
-                        Ok(None) => {}
-                        Err(e) => s.message.set(e),
-                    }
-                });
-            })
-            .h(px(26.))
-            .disabled(disabled),
-        )
+        .child(install_package_button(s, true))
 }
 
 fn capability(code: &str) -> &str {

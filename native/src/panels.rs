@@ -510,6 +510,7 @@ pub fn model_actions(s: Studio) -> View {
         .child(secondary("模型目录", move || {
             s.modal.set(Some((Page::Models, 1)))
         }))
+        .child(crate::plugins::install_package_button(s, false))
 }
 pub fn model_folder(s: Studio) -> View {
     let t = theme();
