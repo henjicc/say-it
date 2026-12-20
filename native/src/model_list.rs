@@ -216,6 +216,7 @@ pub fn item(s: Studio, pack: Pack, recommended: bool) -> View {
                     ))
                     .w(px(210.))
                     .child(dynamic(move || {
+                        let _ = s.residency_rev.get();
                         let mode = selected.get();
                         if mode == LocalModelMode::Off {
                             return view().into_element();

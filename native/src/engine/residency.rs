@@ -444,7 +444,10 @@ pub(crate) fn watch(s: Studio) {
             })
             .await;
             match result {
-                Ok(next) => plan = next,
+                Ok(next) => {
+                    plan = next;
+                    s.residency_rev.update(|v| *v = v.wrapping_add(1));
+                }
                 Err(e) => {
                     crate::dlog!("[resident] 调度退出：{e}");
                     break;
