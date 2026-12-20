@@ -120,7 +120,8 @@ function verify(id) {
     return
   }
   if (animated.has(id)) {
-    const [before, during, after] = [320, 530, 900].map(t => capture(id, t, "-" + t))
+    // 页面切换在 400ms 触发，320ms 仍可能是窗口已清空但新页面尚未挂载的空白帧。
+    const [before, during, after] = [440, 625, 850].map(t => capture(id, t, "-" + t))
     // 避开试说演示的循环动画和标题栏。
     const body = id === "guideslide" ? [0.28, 0.22, 0.72, 0.76] : [0.03, 0.12, 0.38, 0.82]
     result.motion = [diff(before, during, body), diff(during, after, body), diff(before, after, body)]
