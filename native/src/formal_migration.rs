@@ -2,7 +2,7 @@ use crate::application::Preferences;
 use serde_json::{Map, Value};
 use std::path::PathBuf;
 
-const MARKER: &str = "formal_preferences_import_v3";
+const MARKER: &str = "formal_preferences_import_v4";
 
 pub(crate) fn import_once(
     current: Option<&Preferences>,
@@ -31,7 +31,7 @@ pub(crate) fn import_once(
 }
 
 pub(crate) fn mark_imported() -> Result<(), String> {
-    nsh_core::storage::Storage::set_item(MARKER, "v3").map_err(|e| format!("迁移标记写入失败：{e}"))
+    nsh_core::storage::Storage::set_item(MARKER, "v4").map_err(|e| format!("迁移标记写入失败：{e}"))
 }
 
 fn read_formal_state() -> Result<Option<Value>, String> {
@@ -776,6 +776,43 @@ fn copy_shortcuts(target: &mut Value, current: &Value, fresh: &Value, state: &Va
             );
         }
     }
+    if let Some(shortcuts) = state.get("assistant_shortcuts") {
+        for (index, name) in ["translateSpeech", "editSelection", "ask"]
+            .into_iter()
+            .enumerate()
+        {
+            let Some(item) = shortcuts.get(name) else {
+                continue;
+            };
+            let caps_lock = item
+                .get("capsLock")
+                .or_else(|| item.get("caps_lock"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let code = item
+                .get("keyCode")
+                .or_else(|| item.get("key_code"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if caps_lock && !code.trim().is_empty() && !code.eq_ignore_ascii_case("capslock") {
+                let invalid = normalize_key(code, false);
+                let legacy_value = value_at(current, &["assistant_keys"])
+                    .and_then(Value::as_array)
+                    .and_then(|keys| keys.get(index))
+                    .and_then(Value::as_str);
+                if legacy_value == Some(invalid.as_str()) {
+                    if let Some(keys) = target
+                        .get_mut("assistant_keys")
+                        .and_then(Value::as_array_mut)
+                    {
+                        if let Some(key) = keys.get_mut(index) {
+                            *key = Value::String(String::new());
+                        }
+                    }
+                }
+            }
+        }
+    }
     if let Some(key) = state.get("subtitle_shortcut").and_then(shortcut) {
         set_if_default(target, current, fresh, &["caption_key"], Value::String(key));
     }
@@ -946,6 +983,7 @@ mod tests {
         let fresh = crate::settings::fresh_install_preferences(true);
         let mut current = fresh.clone();
         current.shortcuts.0[0].key = "capslock".into();
+        current.assistant_keys = ["a".into(), String::new(), "q".into()];
         current.mic = "beta-mic".into();
         let current_value = serde_json::to_value(&current).unwrap();
         let fresh_value = serde_json::to_value(&fresh).unwrap();
@@ -961,6 +999,10 @@ mod tests {
             "assistant_shortcuts": {
                 "translateSpeech": {
                     "keyCode": "KeyA",
+                    "capsLock": true
+                },
+                "ask": {
+                    "keyCode": "KeyQ",
                     "capsLock": true
                 }
             }
