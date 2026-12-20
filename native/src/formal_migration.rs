@@ -2,7 +2,7 @@ use crate::application::Preferences;
 use serde_json::{Map, Value};
 use std::path::PathBuf;
 
-const MARKER: &str = "formal_preferences_import_v5";
+const MARKER: &str = "formal_preferences_import_v6";
 
 pub(crate) fn import_once(
     current: Option<&Preferences>,
@@ -31,7 +31,7 @@ pub(crate) fn import_once(
 }
 
 pub(crate) fn mark_imported() -> Result<(), String> {
-    nsh_core::storage::Storage::set_item(MARKER, "v5").map_err(|e| format!("迁移标记写入失败：{e}"))
+    nsh_core::storage::Storage::set_item(MARKER, "v6").map_err(|e| format!("迁移标记写入失败：{e}"))
 }
 
 fn read_formal_state() -> Result<Option<Value>, String> {
@@ -327,6 +327,107 @@ fn apply_mapping(target: &mut Value, current: &Value, fresh: &Value, state: &Val
     copy_snippets(target, current, fresh, dict);
     copy_shortcuts(target, current, fresh, state);
     copy_local_model_modes(target, current, fresh, state);
+    copy_assistant_preferences(target, current, fresh, app);
+}
+
+fn copy_assistant_preferences(target: &mut Value, current: &Value, fresh: &Value, app: &Value) {
+    let Some(source) = value(app, &["assistantPrefs"]) else {
+        return;
+    };
+    for (source_key, dest) in [
+        ("autoFoldBubble", "auto_fold"),
+        ("webSearchEnabled", "web_search_enabled"),
+    ] {
+        if let Some(v) = source.get(source_key).and_then(Value::as_bool) {
+            set_if_default(target, current, fresh, &["assistant", dest], Value::Bool(v));
+        }
+    }
+    for (source_key, dest) in [("sourceLanguage", "source"), ("targetLanguage", "target")] {
+        if let Some(v) = source.get(source_key).and_then(Value::as_str) {
+            set_if_default(
+                target,
+                current,
+                fresh,
+                &["assistant", dest],
+                Value::String(v.to_owned()),
+            );
+        }
+    }
+    let collections = ["translateSpeech", "editSelection", "ask"]
+        .into_iter()
+        .map(|key| value(source, &[key]).and_then(assistant_collection))
+        .collect::<Option<Vec<_>>>();
+    if let Some(collections) = collections {
+        set_if_default(
+            target,
+            current,
+            fresh,
+            &["assistant", "templates"],
+            Value::Array(collections),
+        );
+    }
+    if let Some(value) = source.get("reasoningEffort").and_then(Value::as_str) {
+        let effort = match value {
+            "off" | "none" | "zero" => "off",
+            "low" => "low",
+            "medium" => "medium",
+            "high" => "high",
+            "xhigh" => "xhigh",
+            "max" => "max",
+            _ => "model",
+        };
+        set_if_default(
+            target,
+            current,
+            fresh,
+            &["assistant", "reasoning"],
+            Value::String(effort.into()),
+        );
+    }
+}
+
+fn assistant_collection(source: &Value) -> Option<Value> {
+    let items = source
+        .get("templates")?
+        .as_array()?
+        .iter()
+        .filter_map(assistant_template)
+        .take(crate::templates::LIMIT)
+        .collect::<Vec<_>>();
+    if items.is_empty() {
+        return None;
+    }
+    let active_id = source.get("activeTemplateId").and_then(Value::as_str);
+    let active = active_id
+        .and_then(|id| {
+            items
+                .iter()
+                .position(|item| item.get("id").and_then(Value::as_str) == Some(id))
+        })
+        .unwrap_or(0);
+    let trash = source
+        .get("templateTrash")
+        .and_then(Value::as_array)
+        .map(|entries| {
+            entries
+                .iter()
+                .filter_map(|entry| entry.get("template").and_then(assistant_template))
+                .take(crate::templates::LIMIT)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    Some(serde_json::json!({"active": active, "items": items, "trash": trash}))
+}
+
+fn assistant_template(value: &Value) -> Option<Value> {
+    let object = value.as_object()?;
+    let id = object.get("id")?.as_str()?.trim();
+    let name = object.get("name")?.as_str()?;
+    let prompt = object.get("prompt")?.as_str()?;
+    if id.is_empty() || prompt.is_empty() {
+        return None;
+    }
+    Some(serde_json::json!({"id": id, "name": name, "prompt": prompt}))
 }
 
 fn copy_local_model_modes(target: &mut Value, current: &Value, fresh: &Value, state: &Value) {
@@ -972,9 +1073,10 @@ mod tests {
     #[test]
     fn imports_compatible_preferences_without_credentials() {
         let fresh = crate::settings::fresh_install_preferences(true);
-        let current = fresh.clone();
+        let mut current = fresh.clone();
+        current.assistant.screen_vision_enabled = false;
         let current_value = serde_json::to_value(&current).unwrap();
-        let fresh_value = current_value.clone();
+        let fresh_value = serde_json::to_value(&fresh).unwrap();
         let state = serde_json::json!({
             "app_settings": {
                 "dictationPrefs": {
@@ -989,6 +1091,28 @@ mod tests {
                 "theme": {"tone": "dark", "accent": "#123456"},
                 "subtitlePrefs": {
                     "translationLayout": "bilingual"
+                },
+                "assistantPrefs": {
+                    "autoFoldBubble": false,
+                    "webSearchEnabled": false,
+                    "sourceLanguage": "auto",
+                    "targetLanguage": "en",
+                    "reasoningEffort": "medium",
+                    "translateSpeech": {
+                        "activeTemplateId": "custom-translate",
+                        "templates": [{"id": "custom-translate", "name": "我的翻译", "prompt": "保留术语"}],
+                        "templateTrash": []
+                    },
+                    "editSelection": {
+                        "activeTemplateId": "edit-smart",
+                        "templates": [{"id": "edit-smart", "name": "编辑", "prompt": "保留段落"}],
+                        "templateTrash": []
+                    },
+                    "ask": {
+                        "activeTemplateId": "ask-direct",
+                        "templates": [{"id": "ask-direct", "name": "问答", "prompt": "先给结论"}],
+                        "templateTrash": []
+                    }
                 },
                 "uiPrefs": {"locale": "zh-Hans"},
                 "executionModePrefs": {"mode": "local"}
@@ -1024,6 +1148,20 @@ mod tests {
         assert_eq!(imported.ui_locale, "zh-Hans");
         assert!(imported.silent_start);
         assert!(imported.ime.enabled);
+        assert!(!imported.assistant.auto_fold);
+        assert!(!imported.assistant.web_search_enabled);
+        assert!(!imported.assistant.screen_vision_enabled);
+        assert_eq!(imported.assistant.languages.target, "en");
+        assert_eq!(
+            imported.assistant.reasoning,
+            crate::services::Thinking::Medium
+        );
+        assert_eq!(imported.assistant.templates[0].active, 0);
+        assert_eq!(
+            imported.assistant.templates[0].items[0].id,
+            "custom-translate"
+        );
+        assert_eq!(imported.assistant.templates[0].items[0].prompt, "保留术语");
         assert_eq!(
             imported.local_model_modes["official.transcribe-qwen3-asr-1.7b"],
             crate::application::LocalModelMode::Pinned
@@ -1035,17 +1173,34 @@ mod tests {
     }
 
     #[test]
+    fn migrates_formal_zero_reasoning_to_disabled() {
+        let fresh = crate::settings::fresh_install_preferences(true);
+        let current = serde_json::to_value(&fresh).unwrap();
+        let state = serde_json::json!({
+            "app_settings": {
+                "assistantPrefs": {"reasoningEffort": "zero"}
+            }
+        });
+        let mut target = current.clone();
+        apply_mapping(&mut target, &current, &current, &state);
+        let imported: Preferences = serde_json::from_value(target).unwrap();
+        assert_eq!(imported.assistant.reasoning, crate::services::Thinking::Off);
+    }
+
+    #[test]
     fn preserves_beta_overrides_when_they_are_not_fresh_defaults() {
         let fresh = crate::settings::fresh_install_preferences(true);
         let mut current = fresh.clone();
         current.shortcuts.0[0].key = "capslock".into();
         current.assistant_keys = ["a".into(), String::new(), "q".into()];
         current.mic = "beta-mic".into();
+        current.assistant.auto_fold = false;
         let current_value = serde_json::to_value(&current).unwrap();
         let fresh_value = serde_json::to_value(&fresh).unwrap();
         let state = serde_json::json!({
             "app_settings": {
                 "dictationPrefs": {"micDeviceId": "formal-mic"},
+                "assistantPrefs": {"autoFoldBubble": true},
             },
             "dictation": {
                 "key_code": "KeyD",
@@ -1069,5 +1224,6 @@ mod tests {
         assert_eq!(imported.mic, "beta-mic");
         assert_eq!(imported.shortcuts.0[0].key, "capslock");
         assert!(imported.assistant_keys.iter().all(String::is_empty));
+        assert!(!imported.assistant.auto_fold);
     }
 }
