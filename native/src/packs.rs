@@ -196,7 +196,17 @@ impl Pack {
         {
             return dir;
         }
-        engine::model_root(p).join(self.source().0)
+        let root = engine::model_root(p);
+        let source = root.join(self.source().0);
+        if self.complete(&source) {
+            return source;
+        }
+        // 正式版模型目录按供应商清单 ID 保存，原生版的简化目录名需要兼容读取。
+        let formal = root.join(self.manifest().id.as_str());
+        if self.complete(&formal) {
+            return formal;
+        }
+        source
     }
     pub fn status(self, models: engine::Models) -> Model {
         let ready = match self {
@@ -537,10 +547,26 @@ mod tests {
         assert_eq!(p.local_model(None), Polish::Balanced);
         assert_eq!(p.local_model(Some(engine::Task::Translate)), Polish::Large);
         assert_eq!(p.local_model(Some(engine::Task::Summary)), Polish::Balanced);
-        assert!(Pack::Speech(SpeechModel::Qwen06).manifest().supports_context());
-        assert!(Pack::Speech(SpeechModel::Qwen17).manifest().supports_context());
-        assert!(!Pack::Speech(SpeechModel::Cohere).manifest().supports_context());
-        assert!(!Pack::Speech(SpeechModel::CohereNano).manifest().supports_context());
+        assert!(
+            Pack::Speech(SpeechModel::Qwen06)
+                .manifest()
+                .supports_context()
+        );
+        assert!(
+            Pack::Speech(SpeechModel::Qwen17)
+                .manifest()
+                .supports_context()
+        );
+        assert!(
+            !Pack::Speech(SpeechModel::Cohere)
+                .manifest()
+                .supports_context()
+        );
+        assert!(
+            !Pack::Speech(SpeechModel::CohereNano)
+                .manifest()
+                .supports_context()
+        );
     }
     #[tokio::test]
     async fn cancelling_paused_download_does_not_connect_or_install() {

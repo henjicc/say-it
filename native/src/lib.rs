@@ -30,12 +30,12 @@ mod audio_dsp;
 mod benchmark;
 #[cfg(any(windows, target_os = "macos"))]
 mod broadcast;
+#[cfg(windows)]
+mod capslock;
 #[cfg(any(windows, target_os = "macos"))]
 mod context;
 #[cfg(any(windows, target_os = "macos"))]
 mod context_panel;
-#[cfg(windows)]
-mod capslock;
 #[cfg(any(windows, target_os = "macos"))]
 #[path = "../../src-tauri/src/application/learning/correction.rs"]
 mod correction;
@@ -43,6 +43,8 @@ mod correction;
 mod demo;
 #[cfg(any(windows, target_os = "macos"))]
 mod developer;
+#[cfg(any(windows, target_os = "macos"))]
+mod formal_migration;
 #[cfg(any(windows, target_os = "macos"))]
 mod history;
 pub mod i18n;
@@ -79,11 +81,11 @@ mod plugins;
 mod polish;
 #[cfg(any(windows, target_os = "macos"))]
 mod polish_panel;
-#[cfg(any(windows, target_os = "macos"))]
-mod profile_panel;
 #[cfg(windows)]
 #[path = "../../src-tauri/src/active_app_context/process_name.rs"]
 mod process;
+#[cfg(any(windows, target_os = "macos"))]
+mod profile_panel;
 #[cfg(any(windows, target_os = "macos"))]
 mod provider;
 #[cfg(any(windows, target_os = "macos"))]
@@ -100,14 +102,14 @@ mod services;
 mod settings;
 #[cfg(any(windows, target_os = "macos"))]
 mod settings_ext;
-pub mod snippets;
-#[cfg(any(windows, target_os = "macos"))]
-mod snippet_panel;
 #[cfg(any(windows, target_os = "macos"))]
 mod shortcuts;
 #[cfg(any(windows, target_os = "macos"))]
 #[path = "../../src-tauri/src/application/smart_prompt.rs"]
 mod smart_prompt;
+#[cfg(any(windows, target_os = "macos"))]
+mod snippet_panel;
+pub mod snippets;
 #[cfg(any(windows, target_os = "macos"))]
 mod startup;
 #[cfg(any(windows, target_os = "macos"))]
@@ -117,10 +119,10 @@ mod texture;
 mod widgets;
 
 #[cfg(any(windows, target_os = "macos"))]
-mod script;
-mod rules;
-#[cfg(any(windows, target_os="macos"))]
 mod rule_panel;
+mod rules;
+#[cfg(any(windows, target_os = "macos"))]
+mod script;
 #[cfg(any(windows, target_os = "macos"))]
 mod template_panel;
 #[cfg(any(windows, target_os = "macos"))]

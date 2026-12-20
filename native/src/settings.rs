@@ -215,7 +215,10 @@ fn hotwords_migrate_legacy_vocabulary_and_render_context_preview() {
     assert!(p.vocabulary.is_empty());
     assert_eq!(p.hotwords.len(), 3);
     assert_eq!(p.hotwords[0].text, "Antigravity");
-    assert_eq!(p.hotwords[0].weight, crate::application::DEFAULT_HOTWORD_WEIGHT);
+    assert_eq!(
+        p.hotwords[0].weight,
+        crate::application::DEFAULT_HOTWORD_WEIGHT
+    );
     assert_eq!(p.hotwords[1].text, "说吧");
     assert_eq!(p.hotwords[2].text, "Qwen");
     assert_eq!(p.render_context_preview(), "术语：Antigravity 说吧 Qwen。");
@@ -384,7 +387,10 @@ fn dictation_profiles_migrate_legacy_snapshots_and_resolve_priority_safely() {
             .map(|v| v.id.as_str()),
         Some("p-raw")
     );
-    assert!(p.select_dictation_profile(None, Some("notepad.exe")).is_none());
+    assert!(
+        p.select_dictation_profile(None, Some("notepad.exe"))
+            .is_none()
+    );
 
     // 3. 覆写应用与在线读屏授权红线
     let mut local_job = p.clone();
@@ -392,7 +398,10 @@ fn dictation_profiles_migrate_legacy_snapshots_and_resolve_priority_safely() {
     local_job.apply_dictation_profile(&chat);
     assert!(!local_job.polish);
     assert!(local_job.rules);
-    assert_eq!(local_job.speech_model(Recognition::Dictation), SpeechModel::FunAsr);
+    assert_eq!(
+        local_job.speech_model(Recognition::Dictation),
+        SpeechModel::FunAsr
+    );
     assert!(!local_job.context_enabled());
 
     let mut cloud_job = Preferences::default();
@@ -425,7 +434,10 @@ fn dictation_profiles_migrate_legacy_snapshots_and_resolve_priority_safely() {
     assert_eq!(pure_cloud.execution, ExecutionMode::Custom);
     assert!(
         pure_cloud
-            .check_source(crate::application::Page::Dictation, &crate::engine::Source::Live)
+            .check_source(
+                crate::application::Page::Dictation,
+                &crate::engine::Source::Live
+            )
             .is_ok()
     );
 
@@ -459,7 +471,10 @@ fn assistant_reasoning_defaults_to_low_when_omitted() {
     let parsed = decode(r#"{"assistant":{}}"#).unwrap();
     assert_eq!(parsed.assistant.reasoning, crate::services::Thinking::Low);
     let explicit_off = decode(r#"{"assistant":{"reasoning":"off"}}"#).unwrap();
-    assert_eq!(explicit_off.assistant.reasoning, crate::services::Thinking::Off);
+    assert_eq!(
+        explicit_off.assistant.reasoning,
+        crate::services::Thinking::Off
+    );
 }
 
 fn normalize_preferences(prefs: &mut Preferences) {
@@ -534,6 +549,27 @@ pub fn preferences(persist: bool, message: Signal<String>) -> (Signal<Preference
         .ok()
         .and_then(|v| v.clone())
         .unwrap_or_else(|| fresh_install_preferences(persist && loaded.is_ok()));
+    #[cfg(any(windows, target_os = "macos"))]
+    if persist {
+        let fresh = fresh_install_preferences(true);
+        match crate::formal_migration::import_once(
+            loaded.as_ref().ok().and_then(|v| v.as_ref()),
+            &fresh,
+        ) {
+            Ok(Some(imported)) => {
+                prefs = imported;
+                if let Err(error) =
+                    save(&prefs).and_then(|_| crate::formal_migration::mark_imported())
+                {
+                    message.set(format!("正式版设置已读取，但迁移保存失败：{error}"));
+                } else {
+                    message.set("已迁移正式版的兼容设置；供应商密钥需在测试版单独登录".into());
+                }
+            }
+            Ok(None) => {}
+            Err(error) => message.set(format!("正式版设置迁移失败：{error}")),
+        }
+    }
     normalize_preferences(&mut prefs);
     let signal = signal(prefs);
     let writable = persist && loaded.is_ok();
@@ -547,4 +583,45 @@ pub fn preferences(persist: bool, message: Signal<String>) -> (Signal<Preference
         });
     }
     (signal, writable)
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) fn persisted_for_preview() -> Option<Preferences> {
+    let path = beta_storage_path()?;
+    let bytes = std::fs::read(path).ok()?;
+    let storage: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    storage
+        .get("preferences")
+        .and_then(serde_json::Value::as_str)
+        .and_then(|value| decode(value).ok())
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+fn beta_storage_path() -> Option<std::path::PathBuf> {
+    #[cfg(windows)]
+    {
+        let roaming = std::env::var_os("APPDATA")
+            .map(std::path::PathBuf::from)
+            .map(|dir| dir.join("com.henjicc.sayit.nshbeta").join("storage.json"));
+        let local = std::env::var_os("LOCALAPPDATA")
+            .map(std::path::PathBuf::from)
+            .map(|dir| dir.join("com.henjicc.sayit.nshbeta").join("storage.json"));
+        if let Some(path) = roaming.as_ref().filter(|path| path.is_file()) {
+            return Some(path.clone());
+        }
+        return local.or(roaming);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        return std::env::var_os("HOME")
+            .map(std::path::PathBuf::from)
+            .map(|dir| {
+                dir.join("Library")
+                    .join("Application Support")
+                    .join("com.henjicc.sayit.nshbeta")
+                    .join("storage.json")
+            });
+    }
+    #[allow(unreachable_code)]
+    None
 }

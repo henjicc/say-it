@@ -1,0 +1,975 @@
+use crate::application::Preferences;
+use serde_json::{Map, Value};
+use std::path::PathBuf;
+
+const MARKER: &str = "formal_preferences_import_v3";
+
+pub(crate) fn import_once(
+    current: Option<&Preferences>,
+    fresh: &Preferences,
+) -> Result<Option<Preferences>, String> {
+    if nsh_core::storage::Storage::get_item(MARKER).is_some() {
+        return Ok(None);
+    }
+    let Some(state) = read_formal_state()? else {
+        return Ok(None);
+    };
+    let current = current.cloned().unwrap_or_else(|| fresh.clone());
+    let current_value =
+        serde_json::to_value(&current).map_err(|e| format!("当前偏好编码失败：{e}"))?;
+    let fresh_value = serde_json::to_value(fresh).map_err(|e| format!("默认偏好编码失败：{e}"))?;
+    let mut target = current_value.clone();
+    apply_mapping(&mut target, &current_value, &fresh_value, &state);
+    let imported: Preferences =
+        serde_json::from_value(target).map_err(|e| format!("正式版偏好迁移失败：{e}"))?;
+    if imported == current {
+        nsh_core::storage::Storage::set_item(MARKER, "no-compatible-settings")
+            .map_err(|e| format!("迁移标记写入失败：{e}"))?;
+        return Ok(None);
+    }
+    Ok(Some(imported))
+}
+
+pub(crate) fn mark_imported() -> Result<(), String> {
+    nsh_core::storage::Storage::set_item(MARKER, "v3").map_err(|e| format!("迁移标记写入失败：{e}"))
+}
+
+fn read_formal_state() -> Result<Option<Value>, String> {
+    let Some(default) = formal_default_dir() else {
+        return Ok(None);
+    };
+    let root = match std::fs::symlink_metadata(default.join("data-root.json")) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => return Ok(None),
+        Ok(_) => {
+            let pointer = default.join("data-root.json");
+            let Ok(bytes) = std::fs::read(pointer) else {
+                return Ok(None);
+            };
+            let pointer: Value = serde_json::from_slice(&bytes)
+                .map_err(|e| format!("正式版数据目录指针无效：{e}"))?;
+            let Some(root) = pointer.get("root").and_then(Value::as_str) else {
+                return Ok(None);
+            };
+            PathBuf::from(root.trim())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => default,
+        Err(_) => return Ok(None),
+    };
+    if !root.is_absolute() || !root.is_dir() {
+        return Ok(None);
+    }
+    let root = std::fs::canonicalize(root).map_err(|_| "正式版数据目录无法规范化".to_owned())?;
+    if root
+        .components()
+        .any(|component| component.as_os_str().to_string_lossy() == crate::ID)
+    {
+        return Ok(None);
+    }
+    let state_path = root.join("say-it-state.json");
+    let meta = match std::fs::symlink_metadata(&state_path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("读取正式版状态文件失败：{error}")),
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Ok(None);
+    }
+    let Ok(bytes) = std::fs::read(&state_path) else {
+        return Ok(None);
+    };
+    let mut state: Value =
+        serde_json::from_slice(&bytes).map_err(|e| format!("正式版状态文件无效：{e}"))?;
+    if state
+        .get("app_settings")
+        .and_then(Value::as_object)
+        .is_none()
+    {
+        return Ok(None);
+    }
+    if let Some(object) = state.as_object_mut() {
+        let models = root.join("models").to_string_lossy().into_owned();
+        object.insert("_formal_models_dir".into(), Value::String(models));
+    }
+    Ok(Some(state))
+}
+
+fn formal_default_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        return std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .map(|dir| dir.join("com.henjicc.sayit"));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        return std::env::var_os("HOME").map(PathBuf::from).map(|dir| {
+            dir.join("Library")
+                .join("Application Support")
+                .join("com.henjicc.sayit")
+        });
+    }
+    #[allow(unreachable_code)]
+    None
+}
+
+fn formal_app(state: &Value) -> Option<&Value> {
+    state.get("app_settings")
+}
+
+fn value<'a>(object: &'a Value, path: &[&str]) -> Option<&'a Value> {
+    path.iter().try_fold(object, |v, key| v.get(*key))
+}
+
+fn value_at<'a>(root: &'a Value, path: &[&str]) -> Option<&'a Value> {
+    path.iter().try_fold(root, |v, key| v.get(*key))
+}
+
+fn set_if_default(target: &mut Value, current: &Value, fresh: &Value, path: &[&str], value: Value) {
+    if value_at(current, path) == value_at(fresh, path) {
+        set_value(target, path, value);
+    }
+}
+
+fn set_value(root: &mut Value, path: &[&str], value: Value) {
+    let Some((last, parents)) = path.split_last() else {
+        return;
+    };
+    let mut cursor = root;
+    for key in parents {
+        let Some(object) = cursor.as_object_mut() else {
+            return;
+        };
+        cursor = object
+            .entry((*key).to_owned())
+            .or_insert_with(|| Value::Object(Map::new()));
+    }
+    if let Some(object) = cursor.as_object_mut() {
+        object.insert((*last).to_owned(), value);
+    }
+}
+
+fn apply_mapping(target: &mut Value, current: &Value, fresh: &Value, state: &Value) {
+    let Some(app) = formal_app(state) else {
+        return;
+    };
+    let dict = value(app, &["dictationPrefs"]).unwrap_or(&Value::Null);
+    let subtitle = value(app, &["subtitlePrefs"]).unwrap_or(&Value::Null);
+    let history = value(app, &["historyPrefs"]).unwrap_or(&Value::Null);
+    let theme = value(app, &["theme"]).unwrap_or(&Value::Null);
+    let ui = value(app, &["uiPrefs"]).unwrap_or(&Value::Null);
+    let customization = value(app, &["customizationPrefs"]).unwrap_or(&Value::Null);
+
+    if let Some(mode) = value(app, &["executionModePrefs", "mode"])
+        .and_then(Value::as_str)
+        .and_then(native_execution_mode)
+    {
+        set_if_default(
+            target,
+            current,
+            fresh,
+            &["execution"],
+            Value::String(mode.into()),
+        );
+    }
+    if let Some(model) = value(dict, &["asrModel"])
+        .and_then(Value::as_str)
+        .and_then(native_speech_model)
+    {
+        set_if_default(
+            target,
+            current,
+            fresh,
+            &["recognition", "Dictation"],
+            Value::String(model.into()),
+        );
+    }
+    if let Some(model) = value(subtitle, &["asrModel"])
+        .and_then(Value::as_str)
+        .and_then(native_speech_model)
+    {
+        set_if_default(
+            target,
+            current,
+            fresh,
+            &["recognition", "Captions"],
+            Value::String(model.into()),
+        );
+    }
+    if let Some(model) = value(app, &["transcriptionPrefs", "asrModel"])
+        .and_then(Value::as_str)
+        .and_then(native_speech_model)
+    {
+        set_if_default(
+            target,
+            current,
+            fresh,
+            &["recognition", "Recording"],
+            Value::String(model.into()),
+        );
+    }
+    copy_string(target, current, fresh, &["mic"], dict, &["micDeviceId"]);
+    copy_string(
+        target,
+        current,
+        fresh,
+        &["models"],
+        state,
+        &["_formal_models_dir"],
+    );
+    copy_bool(
+        target,
+        current,
+        fresh,
+        &["mute_system_audio"],
+        dict,
+        &["muteSystemAudio"],
+    );
+    copy_bool(
+        target,
+        current,
+        fresh,
+        &["polish"],
+        dict,
+        &["smartProcessingEnabled"],
+    );
+    copy_local_polish(target, current, fresh, dict);
+    copy_input_preferences(target, current, fresh, state, dict);
+    copy_u32(
+        target,
+        current,
+        fresh,
+        &["polish_min_chars"],
+        dict,
+        &["smartProcessingMinChars"],
+    );
+    copy_bool(
+        target,
+        current,
+        fresh,
+        &["auto_intent"],
+        dict,
+        &["smartAutoIntent"],
+    );
+    copy_bool(
+        target,
+        current,
+        fresh,
+        &["rules"],
+        dict,
+        &["localRulesEnabled"],
+    );
+    copy_bool(
+        target,
+        current,
+        fresh,
+        &["snippets_enabled"],
+        dict,
+        &["snippetsEnabled"],
+    );
+    copy_bool(
+        target,
+        current,
+        fresh,
+        &["snippets_homophone_match"],
+        dict,
+        &["snippetsHomophoneMatch"],
+    );
+    copy_string(
+        target,
+        current,
+        fresh,
+        &["context"],
+        customization,
+        &["contextTemplate"],
+    );
+    copy_bool(target, current, fresh, &["history"], history, &["enabled"]);
+    copy_bool(
+        target,
+        current,
+        fresh,
+        &["save_history"],
+        history,
+        &["enabled"],
+    );
+    copy_string(target, current, fresh, &["ui_locale"], ui, &["locale"]);
+    copy_bool(
+        target,
+        current,
+        fresh,
+        &["silent_start"],
+        state,
+        &["startup", "silent_start"],
+    );
+    copy_string(
+        target,
+        current,
+        fresh,
+        &["updater", "channel"],
+        state,
+        &["updater", "channel"],
+    );
+    copy_bool(
+        target,
+        current,
+        fresh,
+        &["updater", "auto_check"],
+        state,
+        &["updater", "autoCheck"],
+    );
+    copy_ime(target, current, fresh, state);
+    copy_theme(target, current, fresh, theme);
+    copy_orb(target, current, fresh, state);
+    copy_silence(target, current, fresh, dict);
+    copy_cues(target, current, fresh, dict);
+    copy_caption_settings(target, current, fresh, subtitle);
+    copy_hotwords(target, current, fresh, customization);
+    copy_rules(target, current, fresh, dict);
+    copy_snippets(target, current, fresh, dict);
+    copy_shortcuts(target, current, fresh, state);
+}
+
+fn copy_string(
+    target: &mut Value,
+    current: &Value,
+    fresh: &Value,
+    path: &[&str],
+    src: &Value,
+    src_path: &[&str],
+) {
+    if let Some(v) = value(src, src_path).and_then(Value::as_str) {
+        if !v.trim().is_empty() {
+            set_if_default(target, current, fresh, path, Value::String(v.to_owned()));
+        }
+    }
+}
+
+fn copy_bool(
+    target: &mut Value,
+    current: &Value,
+    fresh: &Value,
+    path: &[&str],
+    src: &Value,
+    src_path: &[&str],
+) {
+    if let Some(v) = value(src, src_path).and_then(Value::as_bool) {
+        set_if_default(target, current, fresh, path, Value::Bool(v));
+    }
+}
+
+fn copy_u32(
+    target: &mut Value,
+    current: &Value,
+    fresh: &Value,
+    path: &[&str],
+    src: &Value,
+    src_path: &[&str],
+) {
+    if let Some(v) = value(src, src_path)
+        .and_then(Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok())
+    {
+        set_if_default(target, current, fresh, path, Value::from(v));
+    }
+}
+
+fn copy_local_polish(target: &mut Value, current: &Value, fresh: &Value, dict: &Value) {
+    let Some(model) = dict
+        .get("smartLlmProviderId")
+        .and_then(Value::as_str)
+        .and_then(native_polish_model)
+    else {
+        return;
+    };
+    set_if_default(
+        target,
+        current,
+        fresh,
+        &["local_polish"],
+        Value::String(model.into()),
+    );
+}
+
+fn copy_input_preferences(
+    target: &mut Value,
+    current: &Value,
+    fresh: &Value,
+    state: &Value,
+    dict: &Value,
+) {
+    if let Some(enabled) = dict.get("localPunctuationEnabled").and_then(Value::as_bool) {
+        set_if_default(
+            target,
+            current,
+            fresh,
+            &["disable_punctuation"],
+            Value::Bool(!enabled),
+        );
+    }
+    if let Some(enabled) = dict.get("localItnEnabled").and_then(Value::as_bool) {
+        set_if_default(target, current, fresh, &["digits"], Value::Bool(enabled));
+    }
+    if let Some(method) = state
+        .get("dictation")
+        .and_then(|v| v.get("inject_method"))
+        .and_then(Value::as_str)
+    {
+        set_if_default(
+            target,
+            current,
+            fresh,
+            &["paste"],
+            Value::Bool(method.eq_ignore_ascii_case("paste")),
+        );
+    }
+}
+
+fn copy_theme(target: &mut Value, current: &Value, fresh: &Value, theme: &Value) {
+    if let Some(tone) = value(theme, &["tone"]).and_then(Value::as_str) {
+        let index = match tone {
+            "light" => 1,
+            "dark" => 2,
+            _ => 0,
+        };
+        set_if_default(target, current, fresh, &["theme"], Value::from(index));
+    }
+    let accent = hex_color(value(theme, &["accent"]).and_then(Value::as_str));
+    let background = hex_color(value(theme, &["background"]).and_then(Value::as_str));
+    if accent.is_some() || background.is_some() {
+        let base = value_at(current, &["colors"])
+            .cloned()
+            .unwrap_or_else(|| Value::Object(Map::new()));
+        let mut colors = base.as_object().cloned().unwrap_or_default();
+        if let Some(v) = accent
+            && value_at(current, &["colors", "accent"]) == value_at(fresh, &["colors", "accent"])
+        {
+            colors.insert("accent".into(), Value::from(v));
+        }
+        if let Some(v) = background
+            && value_at(current, &["colors", "background"])
+                == value_at(fresh, &["colors", "background"])
+        {
+            colors.insert("background".into(), Value::from(v));
+        }
+        set_value(target, &["colors"], Value::Object(colors));
+    }
+}
+
+fn hex_color(value: Option<&str>) -> Option<u32> {
+    let text = value?.trim().strip_prefix('#')?;
+    (text.len() == 6)
+        .then(|| u32::from_str_radix(text, 16).ok())
+        .flatten()
+}
+
+fn copy_orb(target: &mut Value, current: &Value, fresh: &Value, state: &Value) {
+    let Some(orb) = state.get("floating_orb") else {
+        return;
+    };
+    let mut next = value_at(current, &["orb"])
+        .cloned()
+        .unwrap_or_else(|| Value::Object(Map::new()));
+    let Some(object) = next.as_object_mut() else {
+        return;
+    };
+    for (source, dest) in [
+        ("sizePercent", "size"),
+        ("opacity", "opacity"),
+        ("glassTint", "glass_tint"),
+        ("glassBorder", "glass_border"),
+    ] {
+        if let Some(v) = orb.get(source).and_then(Value::as_i64) {
+            if value_at(current, &["orb", dest]) == value_at(fresh, &["orb", dest]) {
+                object.insert(dest.into(), Value::from(v));
+            }
+        }
+    }
+    if let Some(v) = orb.get("glassEnabled").and_then(Value::as_bool) {
+        if value_at(current, &["orb", "glass_enabled"])
+            == value_at(fresh, &["orb", "glass_enabled"])
+        {
+            object.insert("glass_enabled".into(), Value::Bool(v));
+        }
+    }
+    set_value(target, &["orb"], next);
+}
+
+fn copy_silence(target: &mut Value, current: &Value, fresh: &Value, dict: &Value) {
+    let mut next = value_at(current, &["silence"])
+        .cloned()
+        .unwrap_or_else(|| Value::Object(Map::new()));
+    let Some(object) = next.as_object_mut() else {
+        return;
+    };
+    for (source, dest) in [
+        ("dictationSilenceDisconnectEnabled", "dictation_enabled"),
+        ("dictationSilenceDisconnectMs", "dictation_ms"),
+        ("dictationSilenceThreshold", "dictation_threshold"),
+        ("subtitleSilenceDisconnectEnabled", "subtitle_enabled"),
+        ("subtitleSilenceDisconnectMs", "subtitle_ms"),
+        ("subtitleSilenceThreshold", "subtitle_threshold"),
+    ] {
+        if let Some(v) = dict.get(source) {
+            if value_at(current, &["silence", dest]) == value_at(fresh, &["silence", dest]) {
+                object.insert(dest.into(), v.clone());
+            }
+        }
+    }
+    set_value(target, &["silence"], next);
+}
+
+fn copy_cues(target: &mut Value, current: &Value, fresh: &Value, dict: &Value) {
+    let mut next = value_at(current, &["cues"])
+        .cloned()
+        .unwrap_or_else(|| Value::Object(Map::new()));
+    let Some(object) = next.as_object_mut() else {
+        return;
+    };
+    for (source, dest) in [("cueEnabled", "enabled"), ("cueHoldEnabled", "hold")] {
+        if let Some(v) = dict.get(source) {
+            if value_at(current, &["cues", dest]) == value_at(fresh, &["cues", dest]) {
+                object.insert(dest.into(), v.clone());
+            }
+        }
+    }
+    if let Some(v) = dict
+        .get("cueHoldMinutes")
+        .and_then(Value::as_u64)
+        .and_then(|n| u8::try_from(n).ok())
+    {
+        if value_at(current, &["cues", "minutes"]) == value_at(fresh, &["cues", "minutes"]) {
+            object.insert("minutes".into(), Value::from(v));
+        }
+    }
+    for (source, index) in [("cueStart", 0usize), ("cueEnd", 1usize)] {
+        if let Some(v) = dict.get(source).and_then(Value::as_str) {
+            let mut tones = object
+                .get("tones")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            if tones.len() == 2
+                && value_at(current, &["cues", "tones"]) == value_at(fresh, &["cues", "tones"])
+            {
+                tones[index] = Value::String(v.to_owned());
+                object.insert("tones".into(), Value::Array(tones));
+            }
+        }
+    }
+    set_value(target, &["cues"], next);
+}
+
+fn copy_caption_settings(target: &mut Value, current: &Value, fresh: &Value, subtitle: &Value) {
+    let mut style = value_at(current, &["style"])
+        .cloned()
+        .unwrap_or_else(|| Value::Object(Map::new()));
+    let Some(object) = style.as_object_mut() else {
+        return;
+    };
+    for (source, dest) in [
+        ("lineCount", "lines"),
+        ("widthPercent", "width"),
+        ("backgroundOpacity", "opacity"),
+        ("rounded", "radius"),
+        ("offsetYPercent", "offset"),
+        ("fontFamily", "font"),
+        ("motionEnabled", "motion"),
+        ("fadeEnabled", "fade"),
+        ("motionDurationMs", "motion_ms"),
+        ("fadeDurationMs", "fade_ms"),
+    ] {
+        if let Some(v) = subtitle.get(source) {
+            if value_at(current, &["style", dest]) == value_at(fresh, &["style", dest]) {
+                object.insert(dest.into(), v.clone());
+            }
+        }
+    }
+    if let Some(v) = subtitle.get("translationEnabled").and_then(Value::as_bool) {
+        if value_at(current, &["style", "translate"]) == value_at(fresh, &["style", "translate"]) {
+            object.insert("translate".into(), Value::Bool(v));
+        }
+    }
+    if let Some(v) = subtitle.get("translationLayout").and_then(Value::as_str) {
+        if value_at(current, &["style", "translation_only"])
+            == value_at(fresh, &["style", "translation_only"])
+        {
+            object.insert(
+                "translation_only".into(),
+                Value::Bool(v == "translationOnly"),
+            );
+        }
+        if v == "bilingual" {
+            set_if_default(
+                target,
+                current,
+                fresh,
+                &["caption_bilingual"],
+                Value::Bool(true),
+            );
+        }
+    }
+    if let Some(v) = subtitle.get("translationOrder").and_then(Value::as_str) {
+        if value_at(current, &["style", "source_first"])
+            == value_at(fresh, &["style", "source_first"])
+        {
+            object.insert("source_first".into(), Value::Bool(v == "sourceFirst"));
+        }
+    }
+    set_value(target, &["style"], style);
+    if let Some(source) = value(subtitle, &["translationSourceLang"]).and_then(Value::as_str) {
+        let mut langs = value_at(current, &["caption_languages"])
+            .cloned()
+            .unwrap_or_else(|| Value::Object(Map::new()));
+        if let Some(object) = langs.as_object_mut() {
+            if value_at(current, &["caption_languages", "source"])
+                == value_at(fresh, &["caption_languages", "source"])
+            {
+                object.insert("source".into(), Value::String(source.to_owned()));
+            }
+            if let Some(target_lang) = subtitle
+                .get("translationTargetLang")
+                .and_then(Value::as_str)
+            {
+                if value_at(current, &["caption_languages", "target"])
+                    == value_at(fresh, &["caption_languages", "target"])
+                {
+                    object.insert("target".into(), Value::String(target_lang.to_owned()));
+                }
+            }
+        }
+        set_value(target, &["caption_languages"], langs);
+    }
+}
+
+fn copy_hotwords(target: &mut Value, current: &Value, fresh: &Value, customization: &Value) {
+    let Some(items) = customization.get("hotwords").and_then(Value::as_array) else {
+        return;
+    };
+    let words: Vec<Value> = items
+        .iter()
+        .filter_map(|item| {
+            let text = item.get("text").and_then(Value::as_str)?;
+            let weight = item
+                .get("weight")
+                .cloned()
+                .unwrap_or_else(|| Value::from(100));
+            Some(serde_json::json!({"text": text, "weight": weight}))
+        })
+        .collect();
+    if !words.is_empty() {
+        set_if_default(target, current, fresh, &["hotwords"], Value::Array(words));
+    }
+}
+
+fn copy_rules(target: &mut Value, current: &Value, fresh: &Value, dict: &Value) {
+    let Some(items) = dict.get("localRules").and_then(Value::as_array) else {
+        return;
+    };
+    let rules: Vec<Value> = items
+        .iter()
+        .filter_map(|item| {
+            let id = item.get("id").and_then(Value::as_str)?.to_owned();
+            Some(serde_json::json!({
+                "id": id,
+                "enabled": item.get("enabled").and_then(Value::as_bool).unwrap_or(true),
+                "name": item.get("name").and_then(Value::as_str).unwrap_or(""),
+                "mode": if item.get("pattern").is_some() { "regex" } else { "find" },
+                "find": item.get("find").and_then(Value::as_str).unwrap_or(""),
+                "pattern": item.get("pattern").and_then(Value::as_str).unwrap_or(""),
+                "flags": item.get("flags").and_then(Value::as_str).unwrap_or("g"),
+                "replacement": item.get("replacement").and_then(Value::as_str).unwrap_or(""),
+                "builtin": item.get("builtin").and_then(Value::as_bool).unwrap_or(false),
+                "note": item.get("note").and_then(Value::as_str).unwrap_or("")
+            }))
+        })
+        .collect();
+    if !rules.is_empty() {
+        set_if_default(target, current, fresh, &["rule_table"], Value::Array(rules));
+    }
+}
+
+fn copy_snippets(target: &mut Value, current: &Value, fresh: &Value, dict: &Value) {
+    let Some(items) = dict.get("snippets").and_then(Value::as_array) else {
+        return;
+    };
+    let snippets: Vec<Value> = items
+        .iter()
+        .map(|item| {
+            serde_json::json!({
+                "id": item.get("id").and_then(Value::as_str).unwrap_or(""),
+                "enabled": item.get("enabled").and_then(Value::as_bool).unwrap_or(true),
+                "trigger": item.get("trigger").and_then(Value::as_str).unwrap_or(""),
+                "aliases": item.get("aliases").cloned().unwrap_or_else(|| Value::Array(Vec::new())),
+                "shortcut_code": item.get("shortcutCode").and_then(Value::as_str).unwrap_or(""),
+                "content": item.get("content").and_then(Value::as_str).unwrap_or("")
+            })
+        })
+        .collect();
+    if !snippets.is_empty() {
+        set_if_default(
+            target,
+            current,
+            fresh,
+            &["snippets"],
+            Value::Array(snippets),
+        );
+    }
+}
+
+fn copy_ime(target: &mut Value, current: &Value, fresh: &Value, state: &Value) {
+    let Some(source) = state.get("ime") else {
+        return;
+    };
+    let mut ime = value_at(current, &["ime"])
+        .cloned()
+        .unwrap_or_else(|| Value::Object(Map::new()));
+    let Some(object) = ime.as_object_mut() else {
+        return;
+    };
+    for (source_key, dest) in [
+        ("enabled", "enabled"),
+        ("schemaId", "schema_id"),
+        ("shuangpinScheme", "shuangpin_scheme"),
+        ("learningEnabled", "learning_enabled"),
+        ("autocorrectEnabled", "autocorrect_enabled"),
+        ("fuzzyPinyin", "fuzzy_pinyin"),
+        ("shiftToggleEn", "shift_toggle_en"),
+        ("pageSize", "page_size"),
+        ("screenHotwordsEnabled", "screen_hotwords_enabled"),
+        ("rankingMode", "ranking_mode"),
+        ("aiCorrectionEnabled", "ai_correction_enabled"),
+    ] {
+        if let Some(v) = source.get(source_key) {
+            if value_at(current, &["ime", dest]) == value_at(fresh, &["ime", dest]) {
+                object.insert(dest.into(), v.clone());
+            }
+        }
+    }
+    set_value(target, &["ime"], ime);
+}
+
+fn copy_shortcuts(target: &mut Value, current: &Value, fresh: &Value, state: &Value) {
+    if let Some(dictation) = state.get("dictation") {
+        let mut bindings = Vec::new();
+        if let Some(key) = shortcut(dictation) {
+            bindings.push(serde_json::json!({
+                "key": key,
+                "hold": dictation.get("press_hold_mode").and_then(Value::as_bool).unwrap_or(false)
+            }));
+        }
+        if let Some(extra) = dictation.get("extra_shortcuts").and_then(Value::as_array) {
+            for item in extra.iter().take(4) {
+                if let Some(key) = shortcut(item) {
+                    bindings.push(serde_json::json!({
+                        "key": key,
+                        "hold": item.get("triggerMode").and_then(Value::as_str) == Some("hold")
+                    }));
+                }
+            }
+        }
+        if !bindings.is_empty() {
+            set_if_default(
+                target,
+                current,
+                fresh,
+                &["shortcuts"],
+                Value::Array(bindings),
+            );
+        }
+    }
+    if let Some(key) = state.get("subtitle_shortcut").and_then(shortcut) {
+        set_if_default(target, current, fresh, &["caption_key"], Value::String(key));
+    }
+    if let Some(shortcuts) = state.get("assistant_shortcuts") {
+        let keys = ["translateSpeech", "editSelection", "ask"]
+            .map(|name| shortcuts.get(name).and_then(shortcut).unwrap_or_default());
+        if keys.iter().any(|key| !key.is_empty()) {
+            set_if_default(
+                target,
+                current,
+                fresh,
+                &["assistant_keys"],
+                serde_json::to_value(keys).unwrap(),
+            );
+        }
+    }
+}
+
+fn shortcut(value: &Value) -> Option<String> {
+    let object = value.as_object()?;
+    let mut parts = Vec::new();
+    if object.get("ctrl").and_then(Value::as_bool).unwrap_or(false) {
+        parts.push("ctrl");
+    }
+    if object
+        .get("shift")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        parts.push("shift");
+    }
+    if object.get("alt").and_then(Value::as_bool).unwrap_or(false) {
+        parts.push("alt");
+    }
+    if object.get("meta").and_then(Value::as_bool).unwrap_or(false) {
+        parts.push("mod");
+    }
+    let code = object
+        .get("key_code")
+        .or_else(|| object.get("keyCode"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let caps_lock = object
+        .get("caps_lock")
+        .or_else(|| object.get("capsLock"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if caps_lock && !code.trim().is_empty() && !code.eq_ignore_ascii_case("capslock") {
+        return None;
+    }
+    let key = normalize_key(code, caps_lock);
+    if key.is_empty() {
+        return None;
+    }
+    parts.push(&key);
+    Some(parts.join("+"))
+}
+
+fn normalize_key(code: &str, caps_lock: bool) -> String {
+    let raw = code.trim();
+    if raw.is_empty() && caps_lock {
+        return "capslock".into();
+    }
+    let value = raw
+        .strip_prefix("Key")
+        .or_else(|| raw.strip_prefix("Digit"))
+        .unwrap_or(raw);
+    match value {
+        "CapsLock" | "CAPSLOCK" | "capslock" => "capslock".into(),
+        "Space" => "space".into(),
+        "Enter" => "enter".into(),
+        "Tab" => "tab".into(),
+        "Escape" | "Esc" => "esc".into(),
+        "Backspace" => "backspace".into(),
+        other => other.to_ascii_lowercase(),
+    }
+}
+
+fn native_execution_mode(mode: &str) -> Option<&'static str> {
+    match mode {
+        "custom" => Some("Custom"),
+        "local" => Some("Local"),
+        "cloud" => Some("Cloud"),
+        _ => None,
+    }
+}
+
+fn native_polish_model(model: &str) -> Option<&'static str> {
+    match model {
+        "local-polish-1.7b" => Some("Light"),
+        "local-polish-4b" => Some("Balanced"),
+        "local-polish-9b" => Some("Large"),
+        _ => None,
+    }
+}
+
+fn native_speech_model(model: &str) -> Option<&'static str> {
+    match model {
+        "local-qwen3-asr-1.7b-sentence-q5" => Some("Qwen17"),
+        "local-qwen3-asr-0.6b-sentence-q5" => Some("Qwen06"),
+        "local-funasr-nano-sentence-int8" | "fun-asr-realtime-2026-02-28" => Some("FunAsr"),
+        "local-cohere-transcribe-2-sentence-q5" => Some("Cohere"),
+        "local-cohere-transcribe-2-nano-sentence-q5" => Some("CohereNano"),
+        "local-sensevoice-small-int8" => Some("SenseVoice"),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn imports_compatible_preferences_without_credentials() {
+        let fresh = crate::settings::fresh_install_preferences(true);
+        let current = fresh.clone();
+        let current_value = serde_json::to_value(&current).unwrap();
+        let fresh_value = current_value.clone();
+        let state = serde_json::json!({
+            "app_settings": {
+                "dictationPrefs": {
+                    "asrModel": "local-qwen3-asr-1.7b-sentence-q5",
+                    "micDeviceId": "示例麦克风",
+                    "localRulesEnabled": true,
+                    "smartProcessingEnabled": true,
+                    "smartLlmProviderId": "local-polish-4b",
+                    "localPunctuationEnabled": false,
+                    "localItnEnabled": false
+                },
+                "theme": {"tone": "dark", "accent": "#123456"},
+                "subtitlePrefs": {
+                    "translationLayout": "bilingual"
+                },
+                "uiPrefs": {"locale": "zh-Hans"},
+                "executionModePrefs": {"mode": "local"}
+            },
+            "startup": {"silent_start": true},
+            "ime": {"enabled": true},
+            "dictation": {"inject_method": "type"}
+        });
+        let mut target = current_value.clone();
+        apply_mapping(&mut target, &fresh_value, &fresh_value, &state);
+        let imported: Preferences = serde_json::from_value(target).unwrap();
+        assert_eq!(imported.execution, crate::application::ExecutionMode::Local);
+        assert_eq!(
+            imported.speech_model(crate::application::Recognition::Dictation),
+            crate::application::SpeechModel::Qwen17
+        );
+        assert_eq!(imported.mic, "示例麦克风");
+        assert!(imported.rules && imported.polish);
+        assert_eq!(
+            imported.selection.local_polish,
+            crate::application::Polish::Balanced
+        );
+        assert!(imported.disable_punctuation);
+        assert!(!imported.digits);
+        assert!(!imported.paste);
+        assert!(imported.caption_bilingual);
+        assert_eq!(imported.theme, 2);
+        assert_eq!(imported.colors.accent, 0x123456);
+        assert_eq!(imported.ui_locale, "zh-Hans");
+        assert!(imported.silent_start);
+        assert!(imported.ime.enabled);
+    }
+
+    #[test]
+    fn preserves_beta_overrides_when_they_are_not_fresh_defaults() {
+        let fresh = crate::settings::fresh_install_preferences(true);
+        let mut current = fresh.clone();
+        current.shortcuts.0[0].key = "capslock".into();
+        current.mic = "beta-mic".into();
+        let current_value = serde_json::to_value(&current).unwrap();
+        let fresh_value = serde_json::to_value(&fresh).unwrap();
+        let state = serde_json::json!({
+            "app_settings": {
+                "dictationPrefs": {"micDeviceId": "formal-mic"},
+            },
+            "dictation": {
+                "key_code": "KeyD",
+                "ctrl": true,
+                "shift": true
+            },
+            "assistant_shortcuts": {
+                "translateSpeech": {
+                    "keyCode": "KeyA",
+                    "capsLock": true
+                }
+            }
+        });
+        let mut target = current_value.clone();
+        apply_mapping(&mut target, &current_value, &fresh_value, &state);
+        let imported: Preferences = serde_json::from_value(target).unwrap();
+        assert_eq!(imported.mic, "beta-mic");
+        assert_eq!(imported.shortcuts.0[0].key, "capslock");
+        assert!(imported.assistant_keys.iter().all(String::is_empty));
+    }
+}

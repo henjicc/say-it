@@ -179,6 +179,13 @@ fn Preview() -> impl IntoElement {
         return mobile::home(false, expanded());
     }
     let s = Studio::new(false);
+    if std::env::var_os("SAYIT_SCREENSHOT_PREFERENCES").is_some() {
+        if let Some(mut persisted) = crate::settings::persisted_for_preview() {
+            persisted.needs_setup = false;
+            s.available.set(crate::engine::Models::detect(&persisted));
+            s.prefs.set(persisted);
+        }
+    }
     if std::env::args_os().nth(3).is_some_and(|v| v == "recorder") {
         s.elapsed.set(75200);
         s.meters.set([
@@ -231,12 +238,7 @@ fn Preview() -> impl IntoElement {
         tab.min(panels::tabs(page).len() - 1)
     };
     s.tab.set(tab);
-    if page == Page::Models
-        && matches!(
-            scenario_tag.as_deref(),
-            Some("download" | "catalog")
-        )
-    {
+    if page == Page::Models && matches!(scenario_tag.as_deref(), Some("download" | "catalog")) {
         s.prefs.update(|p| p.models = "fixture-empty-models".into());
     }
     let expanded = expanded();
@@ -245,19 +247,32 @@ fn Preview() -> impl IntoElement {
             p.ui_locale = code.into();
         }
         p.polish = expanded;
-        if expanded
-            && (page == Page::Dictation || scenario_tag.as_deref() == Some("guide4"))
-        {
+        if expanded && (page == Page::Dictation || scenario_tag.as_deref() == Some("guide4")) {
             p.read_context = crate::context::Permission::Local;
         }
-        p.subtitle_filter.enabled = expanded || matches!(scenario_tag.as_deref(), Some("filter" | "filtercustom" | "filterbulk"));
-        if page == Page::Captions && (tab == 4 || matches!(scenario_tag.as_deref(), Some("filter" | "filtercustom" | "filterbulk"))) {
+        p.subtitle_filter.enabled = expanded
+            || matches!(
+                scenario_tag.as_deref(),
+                Some("filter" | "filtercustom" | "filterbulk")
+            );
+        if page == Page::Captions
+            && (tab == 4
+                || matches!(
+                    scenario_tag.as_deref(),
+                    Some("filter" | "filtercustom" | "filterbulk")
+                ))
+        {
             if scenario_tag.as_deref() == Some("filtercustom") {
                 p.subtitle_filter.mask_mode = "custom".into();
             }
             if p.subtitle_filter.enabled {
-                let mut sample = crate::rules::parse_with("敏感词, 旧词 =  ! 上下文例外", true, true).expect("示例过滤规则");
-                sample.extend(crate::rules::parse(r"/1[3-9]\d(\d{4})(\d{4})/g => 1**$2", false).expect("示例正则过滤"));
+                let mut sample =
+                    crate::rules::parse_with("敏感词, 旧词 =  ! 上下文例外", true, true)
+                        .expect("示例过滤规则");
+                sample.extend(
+                    crate::rules::parse(r"/1[3-9]\d(\d{4})(\d{4})/g => 1**$2", false)
+                        .expect("示例正则过滤"),
+                );
                 if let Some(re) = sample.iter_mut().find(|r| !r.is_find_mode()) {
                     re.name = "手机号脱敏".into();
                 }
@@ -265,8 +280,10 @@ fn Preview() -> impl IntoElement {
             }
         }
         p.rules = expanded;
-        if scenario_tag.as_deref()==Some("rulefind"){
-            p.rule_table.extend(crate::rules::parse("示列, 事例 = 示例 ! 事例分析",true).expect("示例规则"));
+        if scenario_tag.as_deref() == Some("rulefind") {
+            p.rule_table.extend(
+                crate::rules::parse("示列, 事例 = 示例 ! 事例分析", true).expect("示例规则"),
+            );
         }
         p.pro = pro;
         p.theme = if dark { 2 } else { 1 }
@@ -404,8 +421,8 @@ fn Preview() -> impl IntoElement {
         }
         Some("filter") => s.modal.set(Some((Page::Captions, 4))),
         Some(
-            mode @ ("plugins" | "modelimport" | "plugininstall" | "pluginremove" | "pluginpicker" | "pluginkey"
-            | "pluginactions"),
+            mode @ ("plugins" | "modelimport" | "plugininstall" | "pluginremove" | "pluginpicker"
+            | "pluginkey" | "pluginactions"),
         ) => crate::plugins::sample(s, mode),
         Some(
             mode @ ("volckeys" | "addcloud" | "addcustom" | "addagent" | "addagentclaude"
@@ -664,7 +681,9 @@ fn Preview() -> impl IntoElement {
             }
             s.modal.set(Some(crate::polish_panel::DIALOG))
         }
-        Some(op @ ("snippet" | "snippetedit" | "snippettry" | "snippetsmodal" | "snippetslist")) => {
+        Some(
+            op @ ("snippet" | "snippetedit" | "snippettry" | "snippetsmodal" | "snippetslist"),
+        ) => {
             s.prefs.update(|p| {
                 p.snippets_enabled = true;
                 p.snippets_homophone_match = true;
