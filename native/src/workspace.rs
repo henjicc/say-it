@@ -136,6 +136,7 @@ fn workspace_body(s: Studio, page: Page, mode: Layout, split: Signal<f32>) -> Vi
     let work = matches!(page, Dictation | Captions | Transcript | Assistant);
     let dual = mode == Layout::Split && work;
     let directory = mode == Layout::Split && !work;
+    let model_directory = directory && page == Models;
     let last_tab = stored(s.tab.get_untracked());
     let tab = computed(move || {
         if s.page.get() == page && s.layout.get() == mode {
@@ -188,16 +189,17 @@ fn workspace_body(s: Studio, page: Page, mode: Layout, split: Signal<f32>) -> Vi
             20.
         }))
         .pb(px(if pro { 40. } else { 24. }))
-        .when(directory, |v| {
+        .when(directory && !model_directory, |v| {
             v.child(dynamic(move || {
                 heading(if page == Settings {
                     tabs(Settings)[tab.get()]
-                } else if page == Models {
-                    "模型与服务"
                 } else {
                     page.name()
                 })
             }))
+        })
+        .when(model_directory, |v| {
+            v.child(dynamic(move || heading(panels::title(Models, tab.get(), false))))
         })
         .when(compact && !work, |v| {
             v.child(
@@ -213,7 +215,10 @@ fn workspace_body(s: Studio, page: Page, mode: Layout, split: Signal<f32>) -> Vi
             )
         })
         .when(
-            !pro && page != Assistant && tabs(page).len() > 1 && !(directory && page == Settings),
+            !pro
+                && page != Assistant
+                && tabs(page).len() > 1
+                && !(directory && matches!(page, Settings | Models)),
             |v| {
                 v.child(
                     segmented(
@@ -565,6 +570,7 @@ fn workspace_body(s: Studio, page: Page, mode: Layout, split: Signal<f32>) -> Vi
         .overflow_hidden()
         .when(pro && page != History, |v| v.child(nodes(s, page, target)))
         .when(directory, |v| v.child(settings_nav(s, page)))
+        .when(model_directory, |v| v.child(model_categories(s)))
         .child(inspector)
         .when(dual, |v| {
             v.child(divider(s, split)).child(if page == Dictation {
@@ -1269,6 +1275,70 @@ fn nodes(s: Studio, page: Page, target: search::Target) -> View {
         )
     })
 }
+
+fn model_categories(s: Studio) -> View {
+    let t = theme();
+    catalog("模型与服务")
+        .child(
+            scroll().flex_1().child(
+                view()
+                    .child(dynamic(move || {
+                        node(
+                            "用途",
+                            s.tab.get() == 0,
+                            glyph(GRID, if s.tab.get() == 0 { t.accent } else { t.muted }, 15.),
+                            move || select_tab(s, 0),
+                        )
+                    }))
+                    .child(
+                        view()
+                            .flex_row()
+                            .mt(px(10.))
+                            .mb(px(4.))
+                            .px(px(10.))
+                            .child(line("模型来源", 12., t.faint)),
+                    )
+                    .child(dynamic(move || {
+                        node(
+                            "本地模型",
+                            s.tab.get() == 1,
+                            glyph(
+                                "M3 4h18v6H3zM3 14h18v6H3zM6 7h1M6 17h1",
+                                if s.tab.get() == 1 { t.accent } else { t.muted },
+                                15.,
+                            ),
+                            move || select_tab(s, 1),
+                        )
+                    }))
+                    .child(dynamic(move || {
+                        node(
+                            "供应商",
+                            s.tab.get() == 2,
+                            glyph(
+                                icon_path(Models),
+                                if s.tab.get() == 2 { t.accent } else { t.muted },
+                                15.,
+                            ),
+                            move || select_tab(s, 2),
+                        )
+                    }))
+                    .child(view().h(px(1.)).my(px(8.)).bg(rgb(t.line)))
+                    .child(dynamic(move || {
+                        node(
+                            "插件",
+                            s.tab.get() == 3,
+                            glyph(
+                                crate::plugins::ICON,
+                                if s.tab.get() == 3 { t.accent } else { t.muted },
+                                15.,
+                            ),
+                            move || select_tab(s, 3),
+                        )
+                    })),
+            ),
+        )
+}
+
 fn settings_nav(s: Studio, page: Page) -> View {
     let t = theme();
     view()
