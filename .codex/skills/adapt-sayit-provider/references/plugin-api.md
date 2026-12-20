@@ -106,7 +106,9 @@ Plugin API 只接受 v5。`source.namespace` 必须与插件 ID 一致，宿主�
 LLM module 还必须声明 `acceptedInputKinds`（至少含 `text`，可扩展 `image`、`audio`、`video`）、
 `modelDiscovery`，以及可选的 `contextWindow`、`maxOutputTokens`。`executionModes` 仅允许
 `request-response`、`event-stream`。`features` 使用 `reasoning`、`usage`、`sampling`、`tool-call`、
-`parallel-tools`、`json-output`、`structured-schema`；不得夸大实际能力。模型发现只能返回清单中
+`parallel-tools`、`json-output`、`structured-schema`、`web-search`；不得夸大实际能力。声明
+`web-search` 表示连接器自行实现联网检索：用户开启联网且选用该模型时，宿主会在 `chat` 的
+`payload` 中附 `webSearch: true`（未开启时不发送该字段），连接器需把搜索结果交给模型或调用自有搜索工具。模型发现只能返回清单中
 已静态声明且已有 module 的模型 ID，不能把临时发现结果直接变成不可执行选项。
 
 ## 入口接口
@@ -138,7 +140,7 @@ export default function createProvider(host) {
 翻译操作接收宿主提供的文本、源语言、目标语言与模型等字段；不要依赖未声明字段。流式增量通过 `host.emit({ type: "delta", text })` 发出，最终返回供应商响应中归一化后的结果。
 
 LLM 调用进入 `invoke({ operation: "chat", payload })`。`payload` 是 SDK 聊天请求，包含
-`providerId`、`modelId`、`messages`、`requestId`、`mode` 以及可选 reasoning/capabilities/policy。
+`providerId`、`modelId`、`messages`、`requestId`、`mode` 以及可选 reasoning/capabilities/policy/webSearch。
 正文和推理增量分别发送 `{type:"text",text}`、`{type:"reasoning",text}`；用量发送
 `{type:"usage",data}`，结束发送 `{type:"finish",finishReason}`，失败发送 `{type:"error",message}`。
 最终返回 `{output,reasoningOutput,usage,finishReason}`；SDK 统一发射 `Usage → Finish → Done`。
