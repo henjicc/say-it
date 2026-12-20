@@ -189,24 +189,27 @@ impl Pack {
                 .is_ok_and(|m| m.is_file() && m.len() == entry.size_bytes)
         })
     }
-    pub fn dir(self, p: &Preferences) -> PathBuf {
-        if let Some(dir) = crate::settings_ext::cached_effective_data_dir()
-            .map(|d| self.installed(&d.join("model-packs")))
-            .filter(|d| self.complete(d))
-        {
-            return dir;
+    fn candidates(self, p: &Preferences) -> Vec<PathBuf> {
+        let mut dirs = Vec::with_capacity(3);
+        if let Some(root) = crate::settings_ext::cached_effective_data_dir() {
+            dirs.push(self.installed(&root.join("model-packs")));
         }
         let root = engine::model_root(p);
-        let source = root.join(self.source().0);
-        if self.complete(&source) {
-            return source;
+        dirs.push(root.join(self.source().0));
+        dirs.push(root.join(self.manifest().id.as_str()));
+        dirs
+    }
+    /// 目录存在代表用户曾经下载过该模型，即使当前清单校验尚未通过也要在界面保留。
+    pub fn directory_present(self, p: &Preferences) -> bool {
+        self.candidates(p).iter().any(|dir| dir.is_dir())
+    }
+    pub fn dir(self, p: &Preferences) -> PathBuf {
+        for dir in self.candidates(p) {
+            if self.complete(&dir) {
+                return dir;
+            }
         }
-        // 正式版模型目录按供应商清单 ID 保存，原生版的简化目录名需要兼容读取。
-        let formal = root.join(self.manifest().id.as_str());
-        if self.complete(&formal) {
-            return formal;
-        }
-        source
+        engine::model_root(p).join(self.source().0)
     }
     pub fn status(self, models: engine::Models) -> Model {
         let ready = match self {

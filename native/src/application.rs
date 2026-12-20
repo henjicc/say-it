@@ -139,6 +139,9 @@ pub struct Preferences {
     pub mic: String,
     pub caption_output: Option<String>,
     pub models: String,
+    /// 本地模型包的启用与驻留策略，键为模型清单 ID。
+    #[serde(default)]
+    pub local_model_modes: std::collections::BTreeMap<String, LocalModelMode>,
     pub services: Vec<Service>,
     pub execution: ExecutionMode,
     #[cfg(any(windows, target_os = "macos"))]
@@ -175,6 +178,26 @@ pub struct Preferences {
     pub silence: SilenceDisconnect,
     pub updater: UpdaterPrefs,
     pub diagnostics_verbose: bool,
+}
+
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    PartialEq,
+    Ord,
+    PartialOrd,
+    Default,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum LocalModelMode {
+    Off,
+    #[default]
+    OnDemand,
+    Pinned,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]

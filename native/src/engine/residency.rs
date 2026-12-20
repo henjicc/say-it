@@ -1,6 +1,6 @@
 //! 驻留计划只保留选中的模型权重。音频流、热词、取消信号和上下文由各次任务独立持有。
 use super::*;
-use crate::state::Studio;
+use crate::{application::LocalModelMode, state::Studio};
 use nsh_core::prelude::{spawn, timer, untracked};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
@@ -157,29 +157,107 @@ pub(crate) fn ready_models() -> String {
     READY.lock().expect("驻留诊断锁").join(", ")
 }
 
+pub(crate) fn recommend() -> (Option<Package>, Option<Package>, String) {
+    let resources = snapshot();
+    let fit = |pack: Package| {
+        resources.can_fit(
+            model_footprint(&pack.manifest().id, &pack.manifest().data.engine),
+            0,
+            0,
+            true,
+        )
+    };
+    let speech = [
+        Package::Speech(SpeechModel::Qwen17),
+        Package::Speech(SpeechModel::Cohere),
+        Package::Speech(SpeechModel::Qwen06),
+        Package::Speech(SpeechModel::CohereNano),
+        Package::Speech(SpeechModel::FunAsr),
+        Package::Speech(SpeechModel::SenseVoice),
+        Package::Speech(SpeechModel::Paraformer),
+    ];
+    let polish = [
+        Package::Text(Polish::Large),
+        Package::Text(Polish::Balanced),
+        Package::Text(Polish::Light),
+    ];
+    let choose = |packs: &[Package]| {
+        packs
+            .iter()
+            .copied()
+            .find(|pack| fit(*pack))
+            .or_else(|| packs.first().copied())
+    };
+    let hint = if resources.gpu_memory_mb > 0 {
+        format!(
+            "{} · 显存 {} · 内存 {}",
+            if resources.gpu_memory_mb >= 6_000 {
+                "高性能显卡"
+            } else {
+                "独立显卡"
+            },
+            crate::model_list::bytes(resources.gpu_memory_mb.saturating_mul(1024 * 1024)),
+            crate::model_list::bytes(resources.memory_mb.saturating_mul(1024 * 1024)),
+        )
+    } else {
+        format!(
+            "处理器模式 · 内存 {}",
+            crate::model_list::bytes(resources.memory_mb.saturating_mul(1024 * 1024))
+        )
+    };
+    (choose(&speech), choose(&polish), hint)
+}
+
 fn targets(p: &Preferences, available: Models) -> Vec<Package> {
     let mut list = vec![];
     if p.needs_setup || p.execution == crate::application::ExecutionMode::Cloud {
         return list;
     }
     let model = p.speech_model(Recognition::Dictation);
-    if matches!(p.online_asr(Recognition::Dictation), Ok(None)) && available.has(model) {
+    if matches!(p.online_asr(Recognition::Dictation), Ok(None))
+        && available.has(model)
+        && mode(p, Package::Speech(model)) != LocalModelMode::Off
+    {
         list.push(Package::Speech(model));
-        if !model.built_in_punctuation() && !p.disable_punctuation && available.punctuation {
+        if !model.built_in_punctuation()
+            && !p.disable_punctuation
+            && available.punctuation
+            && mode(p, Package::Punctuation) != LocalModelMode::Off
+        {
             list.push(Package::Punctuation);
         }
     }
     let local = p.local_model(None);
-    if p.polish && p.dictation_route().is_none() && available.local(local) == Model::Current {
+    if p.polish
+        && p.dictation_route().is_none()
+        && available.local(local) == Model::Current
+        && mode(p, Package::Text(local)) != LocalModelMode::Off
+    {
         list.push(Package::Text(local));
     }
+    for pack in Package::ALL {
+        if mode(p, pack) == LocalModelMode::Pinned
+            && !list.contains(&pack)
+            && pack.status(available) == Model::Current
+        {
+            list.push(pack);
+        }
+    }
     list
+}
+
+fn mode(p: &Preferences, pack: Package) -> LocalModelMode {
+    p.local_model_modes
+        .get(pack.manifest().id.as_str())
+        .copied()
+        .unwrap_or_default()
 }
 
 #[derive(Default)]
 struct Plan {
     controller: ResidencyController,
     selected: Vec<(Package, PathBuf)>,
+    selected_modes: Vec<LocalModelMode>,
 }
 
 fn loaded(pack: Package, path: &Path) -> bool {
@@ -195,18 +273,20 @@ fn loaded(pack: Package, path: &Path) -> bool {
     }
 }
 
-fn select(active: &[(Package, PathBuf)]) {
-    let path = |kind: fn(Package) -> bool| {
+fn select(active: &[(Package, PathBuf)], p: &Preferences) {
+    let speech = p.speech_model(Recognition::Dictation);
+    let polish = p.local_model(None);
+    let path = |kind: &dyn Fn(Package) -> bool| {
         active
             .iter()
             .find(|(pack, _)| kind(*pack))
             .map(|(_, p)| p.as_path())
     };
     recognition::select(
-        path(|p| matches!(p, Package::Speech(_))),
-        path(|p| p == Package::Punctuation),
+        path(&|p| matches!(p, Package::Speech(model) if model == speech)),
+        path(&|p| p == Package::Punctuation),
     );
-    TEXT.select(path(|p| matches!(p, Package::Text(_))));
+    TEXT.select(path(&|p| matches!(p, Package::Text(model) if model == polish)));
 }
 
 impl Plan {
@@ -233,8 +313,12 @@ impl Plan {
             .filter(|(pack, path)| loaded(*pack, path))
             .map(|(pack, _)| pack.manifest().id.clone())
             .collect();
-        if selected != self.selected {
-            let specs = selected
+        let selected_modes = selected
+            .iter()
+            .map(|(pack, _)| mode(p, *pack))
+            .collect::<Vec<_>>();
+        if selected != self.selected || selected_modes != self.selected_modes {
+            let specs: Vec<LocalModelSpec> = selected
                 .iter()
                 .map(|(pack, _)| {
                     let m = pack.manifest();
@@ -244,21 +328,38 @@ impl Plan {
                     }
                 })
                 .collect();
-            self.controller
-                .set_targets(vec![], specs, &snapshot, &loaded_ids, now, true);
+            let (pinned, auto): (Vec<_>, Vec<_>) = specs
+                .into_iter()
+                .zip(selected.iter())
+                .partition(|(_, (pack, _))| mode(p, *pack) == LocalModelMode::Pinned);
+            self.controller.set_targets(
+                pinned.into_iter().map(|(spec, _)| spec).collect(),
+                auto.into_iter().map(|(spec, _)| spec).collect(),
+                &snapshot,
+                &loaded_ids,
+                now,
+                true,
+            );
             self.selected = selected;
+            self.selected_modes = selected_modes;
         }
         let decision = self.controller.evaluate(&snapshot, &loaded_ids, now, true);
         for (event, id, reason) in decision.events {
             crate::dlog!("[resident] {event} {id} {reason}");
         }
+        let (resident_polish, resident_speech) = self.controller.effective_resident_specs();
+        let resident_ids = resident_polish
+            .into_iter()
+            .chain(resident_speech)
+            .map(|spec| spec.plugin_id)
+            .collect::<HashSet<_>>();
         let active: Vec<_> = self
             .selected
             .iter()
-            .filter(|(pack, _)| self.controller.is_auto_active(&pack.manifest().id))
+            .filter(|(pack, _)| resident_ids.contains(&pack.manifest().id))
             .cloned()
             .collect();
-        select(&active);
+        select(&active, p);
         if STOP.load(Ordering::Acquire) || !STUDIO_OPEN.load(Ordering::Acquire) {
             release();
             return;
@@ -315,11 +416,10 @@ pub(crate) fn watch(s: Studio) {
             let Some(available) = s.available.try_get() else {
                 break;
             };
-            let (models, wanted) = if STUDIO_OPEN.load(Ordering::Acquire) {
-                s.prefs
-                    .with_untracked(|p| (p.models.clone(), targets(p, available)))
+            let (prefs, wanted) = if STUDIO_OPEN.load(Ordering::Acquire) {
+                s.prefs.with_untracked(|p| (p.clone(), targets(p, available)))
             } else {
-                (String::new(), vec![])
+                (Preferences::default(), vec![])
             };
             if wanted.is_empty() && plan.selected.is_empty() {
                 continue;
@@ -327,10 +427,6 @@ pub(crate) fn watch(s: Studio) {
             let prewarm = s.foreground.get_untracked() || untracked(|| s.background_input());
             let result = nsh_core::element::blocking(move || {
                 if let Ok(_guard) = crate::settings_ext::try_enter_data_write() {
-                    let prefs = Preferences {
-                        models,
-                        ..Default::default()
-                    };
                     plan.tick(&prefs, wanted, prewarm);
                 }
                 plan
@@ -348,7 +444,7 @@ pub(crate) fn watch(s: Studio) {
 }
 
 pub(crate) fn release() {
-    select(&[]);
+    select(&[], &Preferences::default());
     READY.lock().expect("驻留诊断锁").clear();
 }
 pub(crate) fn shutdown() {

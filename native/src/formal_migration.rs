@@ -2,7 +2,7 @@ use crate::application::Preferences;
 use serde_json::{Map, Value};
 use std::path::PathBuf;
 
-const MARKER: &str = "formal_preferences_import_v4";
+const MARKER: &str = "formal_preferences_import_v5";
 
 pub(crate) fn import_once(
     current: Option<&Preferences>,
@@ -31,7 +31,7 @@ pub(crate) fn import_once(
 }
 
 pub(crate) fn mark_imported() -> Result<(), String> {
-    nsh_core::storage::Storage::set_item(MARKER, "v4").map_err(|e| format!("迁移标记写入失败：{e}"))
+    nsh_core::storage::Storage::set_item(MARKER, "v5").map_err(|e| format!("迁移标记写入失败：{e}"))
 }
 
 fn read_formal_state() -> Result<Option<Value>, String> {
@@ -326,6 +326,50 @@ fn apply_mapping(target: &mut Value, current: &Value, fresh: &Value, state: &Val
     copy_rules(target, current, fresh, dict);
     copy_snippets(target, current, fresh, dict);
     copy_shortcuts(target, current, fresh, state);
+    copy_local_model_modes(target, current, fresh, state);
+}
+
+fn copy_local_model_modes(target: &mut Value, current: &Value, fresh: &Value, state: &Value) {
+    let Some(profiles) = state
+        .pointer("/providers/profiles")
+        .and_then(Value::as_array)
+    else {
+        return;
+    };
+    let mut modes = Map::new();
+    for profile in profiles {
+        let Some(kind) = profile.get("kind").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(id) = kind.strip_prefix("model-pack:") else {
+            continue;
+        };
+        let enabled = profile
+            .get("enabled")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let pinned = profile
+            .get("keepLoaded")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let mode = if !enabled {
+            "off"
+        } else if pinned {
+            "pinned"
+        } else {
+            "on_demand"
+        };
+        modes.insert(id.to_owned(), Value::String(mode.into()));
+    }
+    if !modes.is_empty() {
+        set_if_default(
+            target,
+            current,
+            fresh,
+            &["local_model_modes"],
+            Value::Object(modes),
+        );
+    }
 }
 
 fn copy_string(
@@ -951,7 +995,11 @@ mod tests {
             },
             "startup": {"silent_start": true},
             "ime": {"enabled": true},
-            "dictation": {"inject_method": "type"}
+            "dictation": {"inject_method": "type"},
+            "providers": {"profiles": [
+                {"kind": "model-pack:official.transcribe-qwen3-asr-1.7b", "enabled": true, "keepLoaded": true},
+                {"kind": "model-pack:official.llama-polish-1.7b", "enabled": false, "keepLoaded": false}
+            ]}
         });
         let mut target = current_value.clone();
         apply_mapping(&mut target, &fresh_value, &fresh_value, &state);
@@ -976,6 +1024,14 @@ mod tests {
         assert_eq!(imported.ui_locale, "zh-Hans");
         assert!(imported.silent_start);
         assert!(imported.ime.enabled);
+        assert_eq!(
+            imported.local_model_modes["official.transcribe-qwen3-asr-1.7b"],
+            crate::application::LocalModelMode::Pinned
+        );
+        assert_eq!(
+            imported.local_model_modes["official.llama-polish-1.7b"],
+            crate::application::LocalModelMode::Off
+        );
     }
 
     #[test]

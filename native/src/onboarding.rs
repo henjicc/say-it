@@ -774,7 +774,7 @@ impl Guide {
                         packs.push(pack);
                     }
                 }
-                view().children(packs.into_iter().map(|p| model_list::item(s, p)))
+                view().children(packs.into_iter().map(|p| model_list::item(s, p, false)))
             }))
     }
 

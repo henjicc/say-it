@@ -1,5 +1,5 @@
 use crate::{
-    application::{Polish, SpeechModel},
+    application::{LocalModelMode, Polish, SpeechModel},
     engine::Model,
     packs::{Command, Pack},
     state::Studio,
@@ -68,7 +68,24 @@ pub(crate) fn bytes(n: u64) -> String {
         format!("{mb:.1} MB")
     }
 }
-pub fn item(s: Studio, pack: Pack) -> View {
+fn mode(s: Studio, pack: Pack) -> LocalModelMode {
+    s.prefs.with(|p| {
+        p.local_model_modes
+            .get(pack.manifest().id.as_str())
+            .copied()
+            .unwrap_or_default()
+    })
+}
+
+fn mode_index(value: LocalModelMode) -> usize {
+    match value {
+        LocalModelMode::Off => 0,
+        LocalModelMode::OnDemand => 1,
+        LocalModelMode::Pinned => 2,
+    }
+}
+
+pub fn item(s: Studio, pack: Pack, recommended: bool) -> View {
     let t = theme();
     let manager = s.downloads;
     let manifest = pack.manifest();
@@ -76,6 +93,7 @@ pub fn item(s: Studio, pack: Pack) -> View {
     let progress = computed(move || manager.progress.get().filter(|p| p.pack == pack));
     let active = computed(move || progress.get().map(|p| p.command));
     let status = computed(move || pack.status(s.available.get()));
+    let present = computed(move || s.prefs.with(|p| pack.directory_present(p)));
     view()
         .flex_col()
         .py(px(12.))
@@ -100,7 +118,11 @@ pub fn item(s: Studio, pack: Pack) -> View {
                                     line(&manifest.name, 13., t.fg).font_weight(FontWeight::MEDIUM),
                                 )
                                 .child(line(format!("v{}", manifest.version), 12., t.muted))
-                                .child(line(bytes(size), 12., t.muted)),
+                                .child(line(bytes(size), 12., t.muted))
+                                .child(when(
+                                    move || recommended,
+                                    move || line("推荐", 11., t.accent),
+                                )),
                         )
                         .child(line(describe(pack).1, 12., t.muted))
                         .child(when(
@@ -142,12 +164,17 @@ pub fn item(s: Studio, pack: Pack) -> View {
                         return view().child(line(
                             if missing {
                                 "缺少整理引擎"
+                            } else if present.get() {
+                                "已下载"
                             } else {
                                 "已就绪"
                             },
                             12.,
                             if missing { RED } else { t.success },
                         ));
+                    }
+                    if present.get() {
+                        return view().child(line("已下载，版本待校验", 12., t.muted));
                     }
                     let label = if status.get() == Model::Legacy {
                         "更新"
@@ -167,6 +194,29 @@ pub fn item(s: Studio, pack: Pack) -> View {
                         })
                 })),
         )
+        .child(when(
+            move || status.get() == Model::Current,
+            move || {
+                let selected = computed(move || mode(s, pack));
+                view()
+                    .mt(px(6.))
+                    .child(segments(
+                        &["关闭", "按需", "常驻"],
+                        move || mode_index(selected.get()),
+                        move |id| {
+                            let next = match id {
+                                0 => LocalModelMode::Off,
+                                2 => LocalModelMode::Pinned,
+                                _ => LocalModelMode::OnDemand,
+                            };
+                            s.prefs.update(|p| {
+                                p.local_model_modes.insert(pack.manifest().id.clone(), next);
+                            });
+                        },
+                    ))
+                    .w(px(210.))
+            },
+        ))
         .child(when(
             move || active.get().is_some(),
             move || {
@@ -233,12 +283,32 @@ pub fn list(s: Studio, pro: bool) -> View {
                     .child(when(
                         move || open.get(),
                         move || {
+                            let mut content = view().child(line(HINTS[i], 12., t.muted));
+                            let mut recommended = Vec::new();
+                            if i == 0 {
+                                let (speech, polish, hint) = crate::engine::residency::recommend();
+                                recommended = [speech, polish]
+                                    .into_iter()
+                                    .flatten()
+                                    .filter(|pack| describe(*pack).0 == i)
+                                    .collect::<Vec<_>>();
+                                if !recommended.is_empty() {
+                                    content = content
+                                        .child(
+                                            group("推荐给这台电脑").child(line(hint, 12., t.muted)),
+                                        )
+                                        .children(
+                                            recommended.iter().copied().map(|pack| item(s, pack, true)),
+                                        );
+                                }
+                            }
                             entrance(
-                                view().child(line(HINTS[i], 12., t.muted)).children(
+                                content.children(
                                     Pack::ALL
                                         .into_iter()
                                         .filter(|p| describe(*p).0 == i)
-                                        .map(|p| item(s, p)),
+                                        .filter(|p| !recommended.contains(p))
+                                        .map(|p| item(s, p, false)),
                                 ),
                                 0.,
                             )
@@ -310,6 +380,20 @@ pub fn list(s: Studio, pro: bool) -> View {
                 })
                 .collect::<Vec<_>>();
             let mut body = view().w_full();
+            let mut recommended = Vec::new();
+            if category == 0 {
+                let (speech, polish, hint) = crate::engine::residency::recommend();
+                recommended = [speech, polish]
+                    .into_iter()
+                    .flatten()
+                    .filter(|pack| items.contains(pack))
+                    .collect::<Vec<_>>();
+                if !recommended.is_empty() {
+                    body = body
+                        .child(group("推荐给这台电脑").child(line(hint, 12., t.muted)))
+                        .children(recommended.iter().copied().map(|pack| item(s, pack, true)));
+                }
+            }
             if items.is_empty() {
                 body = body.child(group("没有符合筛选条件的模型"))
             }
@@ -317,12 +401,19 @@ pub fn list(s: Studio, pro: bool) -> View {
                 let group_items = items
                     .iter()
                     .copied()
-                    .filter(|p| (p.status(models) == Model::Current) == ready)
+                    .filter(|p| {
+                        if recommended.contains(p) {
+                            return false;
+                        }
+                        let downloaded = p.status(models) == Model::Current
+                            || s.prefs.with(|prefs| p.directory_present(prefs));
+                        downloaded == ready
+                    })
                     .collect::<Vec<_>>();
                 if !group_items.is_empty() {
                     body = body
                         .child(group(label))
-                        .children(group_items.into_iter().map(|p| item(s, p)))
+                        .children(group_items.into_iter().map(|p| item(s, p, false)))
                 }
             }
             entrance(body, 0.)
