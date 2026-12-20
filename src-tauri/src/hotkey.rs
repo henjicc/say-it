@@ -9,7 +9,7 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::mpsc::{channel, Sender};
-use std::sync::{Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use serde_json::json;
@@ -20,15 +20,16 @@ use windows::Win32::System::Threading::{
     GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, GetKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
-    KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_CONTROL, VK_LCONTROL, VK_LMENU, VK_LSHIFT,
-    VK_LWIN, VK_MENU, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT,
+    GetAsyncKeyState, GetKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE,
+    KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP,
+    MOUSEINPUT, VIRTUAL_KEY, VK_CONTROL, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU,
+    VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetMessageW, SetWindowsHookExW, TranslateMessage, HC_ACTION,
     KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_INJECTED, MSG, MSLLHOOKSTRUCT, WH_KEYBOARD_LL,
     WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
-    WM_XBUTTONDOWN, WM_XBUTTONUP,
+    WM_XBUTTONDOWN, WM_XBUTTONUP, XBUTTON1,
 };
 
 pub const MOD_CTRL: u8 = 1;
@@ -74,9 +75,12 @@ const MAX_ASSISTANT_BINDINGS: usize = 3;
 /// 不带注入标记、扫描码与真实键盘一致，只有按住时长在 1ms 内；人手按键至少持续数十毫秒。
 /// 快捷键按下后延迟这么久才生效，期间抬起的视为模拟点击：作废触发，不再补发成锁定键切换。
 const MIN_HUMAN_PRESS_MS: u32 = 15;
+const SHORT_PRESS_CANCEL_MS: u32 = 500;
 /// 本应用自行注入的按键标记（关闭已开启的锁定键、长按模式短按补发、屏蔽修饰键抬起、模拟粘贴/键入）。
 /// 钩子识别到此标记后始终放行且绝不触发热键，避免自我回环，同时放开 Logi Options+ 等外设软件映射。
-pub(crate) const INTERNAL_EXTRA_INFO: usize = 0x5341_5949_544B;
+/// Windows 的 WH_MOUSE_LL 回调只会保留 `dwExtraInfo` 的低 32 位，因此标记必须控制在 32 位内，
+/// 否则补发的鼠标侧键事件无法被识别，会再次触发快捷键形成死循环。
+pub(crate) const INTERNAL_EXTRA_INFO: usize = 0x5341_5954;
 /// `SendInput` 切换锁定键状态异步生效，短时间内不重复关闭同一锁定键，避免再次翻开。
 const FORCE_LOCK_OFF_COOLDOWN: Duration = Duration::from_millis(150);
 
@@ -197,6 +201,9 @@ enum PressSignal {
     End {
         hotkey: HotkeySignal,
     },
+    QuickRelease {
+        hotkey: HotkeySignal,
+    },
 }
 
 enum AssistantSignal {
@@ -226,6 +233,7 @@ static ASSISTANT_TX: OnceLock<Mutex<Sender<AssistantSignal>>> = OnceLock::new();
 static CAPTURE_TX: OnceLock<Mutex<Sender<(u16, bool, u8)>>> = OnceLock::new();
 static CONTEXT_DEBUG_TX: OnceLock<Mutex<Sender<()>>> = OnceLock::new();
 static LOCK_KEY_TX: OnceLock<Mutex<Sender<LockKeyCommand>>> = OnceLock::new();
+static MOUSE_BACK_TX: OnceLock<Mutex<Sender<()>>> = OnceLock::new();
 static DICTATION_ACTIVE: AtomicBool = AtomicBool::new(false);
 static ESCAPE_TRIGGERED: AtomicBool = AtomicBool::new(false);
 
@@ -267,14 +275,68 @@ pub fn init(app: AppHandle) {
     let (press_tx, press_rx) = channel::<PressSignal>();
     let _ = PRESS_TX.set(Mutex::new(press_tx));
     std::thread::spawn(move || {
+        let mut start_cancellations: [Option<(
+            u32,
+            u32,
+            Arc<crate::application::dictation::StartCancellation>,
+        )>; MAX_DICTATION_BINDINGS] = std::array::from_fn(|_| None);
         while let Ok(signal) = press_rx.recv() {
             match signal {
                 PressSignal::Start {
                     hotkey,
                     delay_ms,
                     mask_modifier,
-                } => emit_press_start(hotkey, delay_ms, mask_modifier),
-                PressSignal::End { hotkey } => emit_press_end(hotkey),
+                } => {
+                    if let Some(cancellation) =
+                        emit_press_start(hotkey, delay_ms, mask_modifier)
+                    {
+                        start_cancellations[hotkey.slot as usize] = Some((
+                            hotkey.sequence,
+                            hotkey.generation,
+                            cancellation,
+                        ));
+                    }
+                }
+                PressSignal::End { hotkey } => {
+                    let slot = hotkey.slot as usize;
+                    if slot < MAX_DICTATION_BINDINGS
+                        && start_cancellations[slot].as_ref().is_some_and(
+                            |(sequence, generation, _)| {
+                                *sequence == hotkey.sequence && *generation == hotkey.generation
+                            },
+                        )
+                    {
+                        start_cancellations[slot] = None;
+                    }
+                    emit_press_end(hotkey);
+                }
+                PressSignal::QuickRelease { hotkey } => {
+                    let slot = hotkey.slot as usize;
+                    let cancellation = if slot < MAX_DICTATION_BINDINGS
+                        && start_cancellations[slot].as_ref().is_some_and(
+                            |(sequence, generation, _)| {
+                                *sequence == hotkey.sequence && *generation == hotkey.generation
+                            },
+                        )
+                    {
+                        start_cancellations[slot]
+                            .take()
+                            .map(|(_, _, cancellation)| cancellation)
+                    } else {
+                        None
+                    };
+                    let started = cancellation
+                        .as_ref()
+                        .is_some_and(|cancellation| cancellation.cancel());
+                    if HOTKEY_GENERATION.load(Ordering::SeqCst) == hotkey.generation {
+                        if started {
+                            if let Some(cancellation) = cancellation {
+                                emit_cancel_started(cancellation);
+                            }
+                        }
+                        emit_replay_mouse_back();
+                    }
+                }
             }
         }
     });
@@ -355,6 +417,14 @@ pub fn init(app: AppHandle) {
                     crate::dlog!("[hotkey] 已拦截锁定键 ({reason}, vk={vk:#04x})");
                 }
             }
+        }
+    });
+
+    let (mouse_back_tx, mouse_back_rx) = channel::<()>();
+    let _ = MOUSE_BACK_TX.set(Mutex::new(mouse_back_tx));
+    std::thread::spawn(move || {
+        while mouse_back_rx.recv().is_ok() {
+            unsafe { replay_mouse_back() };
         }
     });
 
@@ -439,8 +509,24 @@ fn signal_press_end(hotkey: HotkeySignal) {
     }
 }
 
+fn signal_quick_release(hotkey: HotkeySignal) {
+    if let Some(lock) = PRESS_TX.get() {
+        if let Ok(tx) = lock.lock() {
+            let _ = tx.send(PressSignal::QuickRelease { hotkey });
+        }
+    }
+}
+
 fn signal_cancel() {
     if let Some(lock) = CANCEL_TX.get() {
+        if let Ok(tx) = lock.lock() {
+            let _ = tx.send(());
+        }
+    }
+}
+
+fn signal_replay_mouse_back() {
+    if let Some(lock) = MOUSE_BACK_TX.get() {
         if let Ok(tx) = lock.lock() {
             let _ = tx.send(());
         }
@@ -794,6 +880,24 @@ unsafe fn tap_key(vk: u16) {
     SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
 }
 
+unsafe fn replay_mouse_back() {
+    let input = |flags| INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dx: 0,
+                dy: 0,
+                mouseData: u32::from(XBUTTON1),
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: INTERNAL_EXTRA_INFO,
+            },
+        },
+    };
+    let inputs = [input(MOUSEEVENTF_XDOWN), input(MOUSEEVENTF_XUP)];
+    SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+}
+
 /// 未分配的虚拟键，前台程序收到也不会做任何事。
 const VK_MASK: u16 = 0xE8;
 
@@ -816,6 +920,19 @@ fn force_lock_off(vk: u16) -> bool {
 /// 按住时长短于人手可能达到的下限，说明是程序模拟的点击。`time` 为系统毫秒时间戳，会回绕。
 fn is_synthetic_tap(down_time: u32, up_time: u32) -> bool {
     up_time.wrapping_sub(down_time) < MIN_HUMAN_PRESS_MS
+}
+
+fn is_short_press_cancel(
+    vk: u16,
+    has_paired_toggle: bool,
+    stops_active: bool,
+    down_time: u32,
+    up_time: u32,
+) -> bool {
+    vk == VK_XBUTTON1
+        && !has_paired_toggle
+        && !stops_active
+        && up_time.wrapping_sub(down_time) < SHORT_PRESS_CANCEL_MS
 }
 
 fn key_down(vk: u16) -> bool {
@@ -958,13 +1075,17 @@ fn press_hold_delay_ms(vk: u16, mods: u8, has_paired_toggle: bool) -> u32 {
     }
 }
 
-fn emit_press_start(signal: HotkeySignal, delay_ms: u32, mask_modifier: bool) {
+fn emit_press_start(
+    signal: HotkeySignal,
+    delay_ms: u32,
+    mask_modifier: bool,
+) -> Option<Arc<crate::application::dictation::StartCancellation>> {
     if delay_ms > 0 {
         std::thread::sleep(Duration::from_millis(u64::from(delay_ms)));
     }
     let slot = signal.slot as usize;
     if !press_still_current(signal) || !TRIGGERED[slot].load(Ordering::SeqCst) {
-        return;
+        return None;
     }
     PRESS_HOLD_STARTED[slot].store(true, Ordering::SeqCst);
     if mask_modifier {
@@ -972,8 +1093,15 @@ fn emit_press_start(signal: HotkeySignal, delay_ms: u32, mask_modifier: bool) {
     }
     crate::dlog!("[hotkey] 触发长按开始 (slot={slot})");
     if let (Some(app), Some(profile_id)) = (APP.get(), profile_for_signal(signal)) {
-        crate::application::dictation::request_start_with_profile(app.clone(), profile_id);
+        let cancellation = Arc::new(crate::application::dictation::StartCancellation::new());
+        crate::application::dictation::request_start_with_profile_guarded(
+            app.clone(),
+            profile_id,
+            cancellation.clone(),
+        );
+        return Some(cancellation);
     }
+    None
 }
 
 fn emit_press_end(signal: HotkeySignal) {
@@ -990,6 +1118,18 @@ fn emit_cancel() {
     if let Some(app) = APP.get() {
         crate::application::dictation::request_cancel(app.clone());
     }
+}
+
+fn emit_cancel_started(cancellation: Arc<crate::application::dictation::StartCancellation>) {
+    crate::dlog!("[hotkey] 短按取消本次听写");
+    if let Some(app) = APP.get() {
+        crate::application::dictation::request_cancel_started(app.clone(), cancellation);
+    }
+}
+
+fn emit_replay_mouse_back() {
+    crate::dlog!("[hotkey] 短按取消并补发鼠标后退");
+    signal_replay_mouse_back();
 }
 
 fn emit_subtitle_toggle(sequence: u32, delay_ms: u32, mask_modifier: bool) {
@@ -1599,6 +1739,15 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
 unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 {
         let msg = wparam.0 as u32;
+        if matches!(
+            msg,
+            WM_MBUTTONDOWN | WM_MBUTTONUP | WM_XBUTTONDOWN | WM_XBUTTONUP
+        ) {
+            let ms = &*(lparam.0 as *const MSLLHOOKSTRUCT);
+            if ms.dwExtraInfo & 0xFFFF_FFFF == INTERNAL_EXTRA_INFO {
+                return CallNextHookEx(None, code, wparam, lparam);
+            }
+        }
         let parsed = match msg {
             WM_MBUTTONDOWN => Some((VK_MBUTTON, true, false)),
             WM_MBUTTONUP => Some((VK_MBUTTON, false, true)),
@@ -1745,10 +1894,26 @@ fn handle_binding_event(
                     handled_toggle_slots[toggle_slot] = true;
                 }
                 let stops_active = PRESS_STOPS_ACTIVE[slot].swap(false, Ordering::SeqCst);
+                let down_time = PRESS_DOWN_TIME[slot].load(Ordering::SeqCst);
+                if is_short_press_cancel(
+                    vk,
+                    paired_toggle.is_some(),
+                    stops_active,
+                    down_time,
+                    now_ms,
+                ) {
+                    PRESS_HOLD_STARTED[slot].store(false, Ordering::SeqCst);
+                    signal_quick_release(HotkeySignal {
+                        slot: slot as u8,
+                        generation,
+                        sequence: PRESS_SEQUENCE[slot].load(Ordering::SeqCst),
+                    });
+                    continue;
+                }
                 if is_rejected_synthetic_tap(
                     vk,
                     is_injected,
-                    PRESS_DOWN_TIME[slot].load(Ordering::SeqCst),
+                    down_time,
                     now_ms,
                 ) {
                     PRESS_SEQUENCE[slot].fetch_add(1, Ordering::SeqCst);
@@ -2278,5 +2443,56 @@ mod tests {
             press_hold_delay_ms(VK_RMENU.0, 0, true),
             PRESS_HOLD_START_MS.load(Ordering::SeqCst)
         );
+    }
+
+    #[test]
+    fn internal_extra_info_fits_mouse_hook_bits() {
+        assert!(INTERNAL_EXTRA_INFO <= u32::MAX as usize);
+    }
+
+    #[test]
+    fn x1_quick_release_cancels_only_fresh_standalone_presses() {
+        assert!(is_short_press_cancel(
+            VK_XBUTTON1,
+            false,
+            false,
+            1000,
+            1499
+        ));
+        assert!(!is_short_press_cancel(
+            VK_XBUTTON1,
+            false,
+            false,
+            1000,
+            1500
+        ));
+        assert!(!is_short_press_cancel(
+            VK_XBUTTON1,
+            false,
+            true,
+            1000,
+            1200
+        ));
+        assert!(!is_short_press_cancel(
+            VK_XBUTTON1,
+            true,
+            false,
+            1000,
+            1200
+        ));
+        assert!(!is_short_press_cancel(
+            VK_XBUTTON2,
+            false,
+            false,
+            1000,
+            1200
+        ));
+        assert!(is_short_press_cancel(
+            VK_XBUTTON1,
+            false,
+            false,
+            u32::MAX - 100,
+            300
+        ));
     }
 }
