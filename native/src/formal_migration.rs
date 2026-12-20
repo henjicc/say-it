@@ -2,7 +2,7 @@ use crate::application::Preferences;
 use serde_json::{Map, Value};
 use std::path::PathBuf;
 
-const MARKER: &str = "formal_preferences_import_v6";
+const MARKER: &str = "formal_preferences_import_v7";
 
 pub(crate) fn import_once(
     current: Option<&Preferences>,
@@ -31,7 +31,7 @@ pub(crate) fn import_once(
 }
 
 pub(crate) fn mark_imported() -> Result<(), String> {
-    nsh_core::storage::Storage::set_item(MARKER, "v6").map_err(|e| format!("迁移标记写入失败：{e}"))
+    nsh_core::storage::Storage::set_item(MARKER, "v7").map_err(|e| format!("迁移标记写入失败：{e}"))
 }
 
 fn read_formal_state() -> Result<Option<Value>, String> {
@@ -366,6 +366,7 @@ fn copy_assistant_preferences(target: &mut Value, current: &Value, fresh: &Value
             Value::Array(collections),
         );
     }
+    copy_assistant_model_routes(target, current, fresh, source);
     if let Some(value) = source.get("reasoningEffort").and_then(Value::as_str) {
         let effort = match value {
             "off" | "none" | "zero" => "off",
@@ -383,6 +384,48 @@ fn copy_assistant_preferences(target: &mut Value, current: &Value, fresh: &Value
             &["assistant", "reasoning"],
             Value::String(effort.into()),
         );
+    }
+}
+
+fn copy_assistant_model_routes(target: &mut Value, current: &Value, fresh: &Value, source: &Value) {
+    for (source_key, route_key) in [
+        ("translateSpeech", "翻译输入"),
+        ("editSelection", "选区编辑"),
+        ("ask", "智能助手"),
+    ] {
+        let Some(feature) = value(source, &[source_key]) else {
+            continue;
+        };
+        let Some(provider) = feature.get("llmProviderId").and_then(Value::as_str) else {
+            continue;
+        };
+        if provider.trim().is_empty() || provider == "default" {
+            continue;
+        }
+        let model = feature
+            .get("llmModel")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim();
+        if let Some(local) = crate::application::Polish::from_key(provider)
+            .or_else(|| crate::application::Polish::from_key(model))
+        {
+            set_if_default(
+                target,
+                current,
+                fresh,
+                &["assistant_models", route_key],
+                serde_json::to_value(local).expect("本地整理模型可序列化"),
+            );
+        } else if !model.is_empty() {
+            set_if_default(
+                target,
+                current,
+                fresh,
+                &["routes", route_key],
+                Value::String(format!("provider:{provider}:{model}")),
+            );
+        }
     }
 }
 
@@ -1109,6 +1152,8 @@ mod tests {
                         "templateTrash": []
                     },
                     "ask": {
+                        "llmProviderId": "deepseek",
+                        "llmModel": "deepseek-chat",
                         "activeTemplateId": "ask-direct",
                         "templates": [{"id": "ask-direct", "name": "问答", "prompt": "先给结论"}],
                         "templateTrash": []
@@ -1162,6 +1207,10 @@ mod tests {
             "custom-translate"
         );
         assert_eq!(imported.assistant.templates[0].items[0].prompt, "保留术语");
+        assert_eq!(
+            imported.selection.routes.get("智能助手"),
+            Some(&"provider:deepseek:deepseek-chat".to_owned())
+        );
         assert_eq!(
             imported.local_model_modes["official.transcribe-qwen3-asr-1.7b"],
             crate::application::LocalModelMode::Pinned
