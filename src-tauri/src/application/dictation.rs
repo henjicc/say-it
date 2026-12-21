@@ -716,6 +716,51 @@ pub(crate) struct DictationRuntime {
     changed: Arc<tokio::sync::Notify>,
     inline_demo: AtomicBool,
 }
+
+#[derive(Default)]
+pub(crate) struct StartCancellation {
+    pub(crate) follow_up: bool,
+    cancelled: AtomicBool,
+    started: AtomicBool,
+    started_epoch: AtomicU64,
+}
+
+impl StartCancellation {
+    pub(crate) fn new(follow_up: bool) -> Self {
+        Self { follow_up, ..Self::default() }
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+
+    fn has_started(&self) -> bool {
+        self.started.load(Ordering::SeqCst)
+    }
+
+    fn try_start(&self) -> bool {
+        if self.is_cancelled() {
+            return false;
+        }
+        self.started.store(true, Ordering::SeqCst);
+        !self.is_cancelled()
+    }
+
+    pub(crate) fn cancel(&self) -> bool {
+        self.cancelled.store(true, Ordering::SeqCst);
+        self.has_started()
+    }
+
+    fn attach_epoch(&self, epoch: u64) {
+        self.started_epoch.store(epoch, Ordering::SeqCst);
+    }
+
+    fn started_epoch(&self) -> Option<u64> {
+        let epoch = self.started_epoch.load(Ordering::SeqCst);
+        (epoch != 0).then_some(epoch)
+    }
+}
+
 impl Default for DictationRuntime {
     fn default() -> Self {
         Self {
@@ -760,16 +805,30 @@ pub(crate) fn initialize(app: AppHandle) {
 pub(crate) fn request_toggle_with_profile(app: AppHandle, profile_id: Option<String>) {
     let activation_target = crate::active_app_context::activation_target();
     tauri::async_runtime::spawn(async move {
-        if let Err(e) = toggle_from_shortcut(app.clone(), activation_target, profile_id).await {
+        if let Err(e) =
+            toggle_from_shortcut(app.clone(), activation_target, profile_id, None).await
+        {
             present_runtime_error(&app, e).await;
         }
     });
 }
-pub(crate) fn request_start_with_profile(app: AppHandle, profile_id: Option<String>) {
+pub(crate) fn request_start_with_profile_guarded(
+    app: AppHandle,
+    profile_id: Option<String>,
+    cancellation: Arc<StartCancellation>,
+) {
     let activation_target = crate::active_app_context::activation_target();
     tauri::async_runtime::spawn(async move {
-        // 长按开始也走 toggle：若另一条快捷键已启动听写，本次按下只负责停止当前会话。
-        if let Err(e) = toggle_from_shortcut(app.clone(), activation_target, profile_id).await {
+        if cancellation.is_cancelled() {
+            return;
+        }
+        let result =
+            toggle_from_shortcut(app.clone(), activation_target, profile_id, Some(&cancellation))
+                .await;
+        if cancellation.is_cancelled() {
+            return;
+        }
+        if let Err(e) = result {
             present_runtime_error(&app, e).await;
         }
     });
@@ -784,6 +843,15 @@ pub(crate) fn request_stop(app: AppHandle) {
 pub(crate) fn request_cancel(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         if let Err(e) = cancel(app.clone()).await {
+            publish_state(&app, Some(e));
+        }
+    });
+}
+
+pub(crate) fn request_cancel_started(app: AppHandle, cancellation: Arc<StartCancellation>) {
+    tauri::async_runtime::spawn(async move {
+        let result = cancel_session(app.clone(), None, Some(&cancellation)).await;
+        if let Err(e) = result {
             publish_state(&app, Some(e));
         }
     });
@@ -879,7 +947,7 @@ async fn present_runtime_error(app: &AppHandle, error: String) {
 
 #[tauri::command]
 pub(crate) async fn dictation_toggle(app: AppHandle) -> Result<(), String> {
-    let result = toggle(app.clone(), None, None).await;
+    let result = toggle(app.clone(), None, None, None).await;
     if let Err(error) = &result {
         present_runtime_error(&app, error.clone()).await;
     }
@@ -887,7 +955,7 @@ pub(crate) async fn dictation_toggle(app: AppHandle) -> Result<(), String> {
 }
 #[tauri::command]
 pub(crate) async fn dictation_start(app: AppHandle) -> Result<(), String> {
-    let result = start(app.clone(), None, None).await;
+    let result = start(app.clone(), None, None, None).await;
     if let Err(error) = &result {
         present_runtime_error(&app, error.clone()).await;
     }
@@ -1037,6 +1105,7 @@ async fn toggle(
     app: AppHandle,
     activation_target: Option<crate::active_app_context::ActivationTarget>,
     shortcut_profile_id: Option<String>,
+    cancellation: Option<&StartCancellation>,
 ) -> Result<(), String> {
     let phase = app
         .state::<RuntimeState>()
@@ -1047,7 +1116,7 @@ async fn toggle(
         .phase;
     match phase {
         DictationPhase::Idle | DictationPhase::Failed => {
-            start(app, activation_target, shortcut_profile_id).await
+            start(app, activation_target, shortcut_profile_id, cancellation).await
         }
         DictationPhase::WaitingForVoice | DictationPhase::Recording => stop(app).await,
         _ => Ok(()),
@@ -1072,6 +1141,7 @@ async fn toggle_from_shortcut(
     app: AppHandle,
     activation_target: Option<crate::active_app_context::ActivationTarget>,
     shortcut_profile_id: Option<String>,
+    cancellation: Option<&StartCancellation>,
 ) -> Result<(), String> {
     crate::desktop::native_test::end();
     let phase = app
@@ -1083,16 +1153,18 @@ async fn toggle_from_shortcut(
         .phase;
     // 回答窗拿着焦点时，听写快捷键用来语音追问；结束仍走下面的 toggle 与松开停止。
     if matches!(phase, DictationPhase::Idle | DictationPhase::Failed)
-        && crate::desktop::native_answer::hotkey_follows_up()
+        && cancellation.map_or_else(crate::desktop::native_answer::hotkey_follows_up, |c| c.follow_up)
     {
         return crate::application::assistant::start_follow_up_voice(app, true).await;
     }
     if !shortcut_uses_floating_orb(&app, phase) {
-        return toggle(app, activation_target, shortcut_profile_id).await;
+        return toggle(app, activation_target, shortcut_profile_id, cancellation).await;
     }
 
     crate::desktop::sync_floating_orb_window(&app)?;
-    crate::desktop::set_floating_orb_phase(&app, "recording", "聆听中…");
+    if cancellation.is_none() {
+        crate::desktop::set_floating_orb_phase(&app, "recording", "聆听中…");
+    }
     let target_confirmed = activation_target.is_some();
     if let Err(error) = start_internal(
         app.clone(),
@@ -1100,6 +1172,7 @@ async fn toggle_from_shortcut(
         shortcut_profile_id,
         None,
         DictationTrigger::FloatingOrb { target_confirmed },
+        cancellation,
     )
     .await
     {
@@ -1112,6 +1185,7 @@ async fn start(
     app: AppHandle,
     activation_target: Option<crate::active_app_context::ActivationTarget>,
     shortcut_profile_id: Option<String>,
+    cancellation: Option<&StartCancellation>,
 ) -> Result<(), String> {
     start_internal(
         app,
@@ -1119,6 +1193,7 @@ async fn start(
         shortcut_profile_id,
         None,
         DictationTrigger::Standard,
+        cancellation,
     )
     .await
 }
@@ -1133,6 +1208,7 @@ pub(crate) async fn start_assistant(
         None,
         Some(request),
         DictationTrigger::Standard,
+        None,
     )
     .await
 }
@@ -1148,6 +1224,7 @@ pub(crate) async fn start_from_floating_orb(
         None,
         None,
         DictationTrigger::FloatingOrb { target_confirmed },
+        None,
     )
     .await
 }
@@ -1163,6 +1240,7 @@ pub(crate) async fn start_from_mouse_gesture(
         None,
         None,
         DictationTrigger::MouseGesture { target_confirmed },
+        None,
     )
     .await
 }
@@ -1238,6 +1316,7 @@ async fn start_internal(
     shortcut_profile_id: Option<String>,
     assistant_request: Option<crate::application::assistant::AssistantRequest>,
     trigger: DictationTrigger,
+    cancellation: Option<&StartCancellation>,
 ) -> Result<(), String> {
     let result = start_session(
         app.clone(),
@@ -1245,6 +1324,7 @@ async fn start_internal(
         shortcut_profile_id,
         assistant_request,
         trigger,
+        cancellation,
     )
     .await;
     if let Err(error) = &result {
@@ -1281,6 +1361,7 @@ async fn start_session(
     shortcut_profile_id: Option<String>,
     assistant_request: Option<crate::application::assistant::AssistantRequest>,
     trigger: DictationTrigger,
+    cancellation: Option<&StartCancellation>,
 ) -> Result<(), String> {
     let start_requested_at = Instant::now();
     let inline_follow_up = assistant_request
@@ -1297,6 +1378,9 @@ async fn start_session(
     let state = app.state::<RuntimeState>();
     let operation = state.dictation_runtime.operation.clone();
     let _guard = operation.lock().await;
+    if cancellation.is_some_and(StartCancellation::is_cancelled) {
+        return Ok(());
+    }
     let phase = state
         .dictation_runtime
         .session
@@ -1308,6 +1392,11 @@ async fn start_session(
             return Err("当前有其他语音识别任务正在进行".into());
         }
         return Ok(());
+    }
+    if let Some(guard) = cancellation {
+        if !guard.try_start() {
+            return Ok(());
+        }
     }
     crate::application::final_draft::cancel_current(&app, "newDictationStarted");
     let prefs_value = state
@@ -1390,6 +1479,15 @@ async fn start_session(
         .epochs
         .fetch_add(1, Ordering::AcqRel)
         + 1;
+    if let Some(guard) = cancellation {
+        guard.attach_epoch(epoch);
+        if guard.is_cancelled() {
+            return Ok(());
+        }
+        if trigger.is_floating_orb() {
+            crate::desktop::set_floating_orb_phase(&app, "recording", "聆听中…");
+        }
+    }
     // 会话生命周期事件：有始有终才健康。曾经出现过会话无声消失（无完成/失败/
     // 取消任何记录）导致首次听写没有注入也没有剪贴板回退，靠这组事件定位。
     crate::application::diagnostics::event(
@@ -1850,7 +1948,7 @@ struct IdleStopped {
 /// 自动结束时用户多半已在做别的事：已识别的原文只存进历史，不切窗口、不粘贴、
 /// 不调用智能处理，其余收尾与取消相同。
 async fn auto_stop_idle(app: AppHandle, epoch: u64) {
-    let stopped = match cancel_session(app.clone(), Some(epoch)).await {
+    let stopped = match cancel_session(app.clone(), Some(epoch), None).await {
         Ok(Some(stopped)) => stopped,
         Ok(None) => return,
         Err(error) => {
@@ -2652,7 +2750,7 @@ async fn drain_file_recording(
 }
 
 async fn cancel(app: AppHandle) -> Result<(), String> {
-    cancel_session(app, None).await.map(|_| ())
+    cancel_session(app, None, None).await.map(|_| ())
 }
 
 /// `idle_epoch` 为自动结束的会话：只有它仍在录音或等待说话时才取消，并带出取消前的原文；
@@ -2660,10 +2758,20 @@ async fn cancel(app: AppHandle) -> Result<(), String> {
 async fn cancel_session(
     app: AppHandle,
     idle_epoch: Option<u64>,
+    start_cancellation: Option<&StartCancellation>,
 ) -> Result<Option<IdleStopped>, String> {
     let state = app.state::<RuntimeState>();
     let operation = state.dictation_runtime.operation.clone();
     let _guard = operation.lock().await;
+    let expected_started_epoch = match start_cancellation {
+        Some(cancellation) => match cancellation.started_epoch() {
+            Some(epoch) => Some(epoch),
+            None => {
+                return Ok(None);
+            }
+        },
+        None => None,
+    };
     let mut idle_stopped = None;
     let (
         asr,
@@ -2702,6 +2810,13 @@ async fn cancel_session(
                     .unwrap_or(0),
                 trigger: s.trigger,
             });
+        }
+        if let Some(expected_epoch) = expected_started_epoch {
+            if s.epoch != expected_epoch
+                || matches!(s.phase, DictationPhase::Idle | DictationPhase::Failed)
+            {
+                return Ok(None);
+            }
         }
         let ids = (
             s.asr_session_id.take(),
@@ -5640,6 +5755,26 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn start_cancellation_only_claims_a_session_that_actually_started() {
+        let cancelled_before_start = StartCancellation::new(false);
+        assert_eq!(cancelled_before_start.started_epoch(), None);
+        assert!(!cancelled_before_start.cancel());
+        assert!(!cancelled_before_start.try_start());
+        assert!(!cancelled_before_start.has_started());
+        cancelled_before_start.attach_epoch(9);
+        assert_eq!(cancelled_before_start.started_epoch(), Some(9));
+
+        let started_before_cancel = StartCancellation::new(false);
+        assert!(started_before_cancel.try_start());
+        assert!(started_before_cancel.has_started());
+        assert!(started_before_cancel.cancel());
+        assert!(started_before_cancel.has_started());
+        assert!(!started_before_cancel.try_start());
+        started_before_cancel.attach_epoch(7);
+        assert_eq!(started_before_cancel.started_epoch(), Some(7));
+    }
 
     #[test]
     fn floating_error_details_preserve_the_reason_alongside_recovery_hints() {

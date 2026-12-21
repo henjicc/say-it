@@ -34,7 +34,7 @@
 typedef bool (*SayItCapsLockCallback)(void *context, uint64_t flags, bool trigger);
 typedef bool (*SayItFnKeyCallback)(void *context, bool pressed, uint64_t flags);
 typedef bool (*SayItEscapeCallback)(void *context, bool pressed);
-typedef bool (*SayItMouseSideCallback)(void *context, uint16_t vk, bool pressed, uint64_t flags);
+typedef bool (*SayItMouseSideCallback)(void *context, uint16_t vk, bool pressed, uint64_t flags, uint64_t timestamp, bool *replay);
 typedef void (*SayItAudioCallback)(void *context, const float *samples, size_t count);
 typedef void (*SayItAudioErrorCallback)(void *context, const char *message);
 typedef void (*SayItThemeChangedCallback)(void *context);
@@ -3550,7 +3550,6 @@ static void SayItHIDInputValueCallback(
 }
 
 static CGEventRef SayItKeyboardEventCallback(CGEventTapProxy proxy, CGEventType type, CGEventRef event, void *context) {
-    (void)proxy;
     SayItKeyboardTap *owner = (__bridge SayItKeyboardTap *)context;
     if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) {
         if (owner.tap != NULL) CGEventTapEnable(owner.tap, true);
@@ -3566,8 +3565,21 @@ static CGEventRef SayItKeyboardEventCallback(CGEventTapProxy proxy, CGEventType 
         else if (buttonNumber == 6) vk = 0x102;
         if (vk != 0) {
             bool pressed = (type == kCGEventOtherMouseDown);
+            bool replay = false;
             bool swallow = owner.mouseSideCallback != NULL
-                && owner.mouseSideCallback(owner.context, vk, pressed, (uint64_t)CGEventGetFlags(event));
+                && owner.mouseSideCallback(owner.context, vk, pressed, (uint64_t)CGEventGetFlags(event),
+                                           CGEventGetTimestamp(event), &replay);
+            if (replay && !pressed && (buttonNumber == 3 || buttonNumber == 4)) {
+                // 只向后续监听器补发按下，随后放行原始抬起，避免再次触发自己的快捷键。
+                CGEventRef down = CGEventCreateCopy(event);
+                if (down != NULL) {
+                    CGEventSetType(down, kCGEventOtherMouseDown);
+                    CGEventTapPostEvent(proxy, down);
+                    CFRelease(down);
+                    return event;
+                }
+                NSLog(@"[hotkey] 无法复制侧键事件，跳过短按补发");
+            }
             return swallow ? NULL : event;
         }
         return event;
@@ -3600,7 +3612,8 @@ static CGEventRef SayItKeyboardEventCallback(CGEventTapProxy proxy, CGEventType 
                             owner.context,
                             vk,
                             pressed,
-                            (uint64_t)CGEventGetFlags(event)
+                            (uint64_t)CGEventGetFlags(event),
+                            CGEventGetTimestamp(event), NULL
                         );
                     }
                 }

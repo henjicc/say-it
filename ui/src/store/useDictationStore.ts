@@ -49,6 +49,8 @@ interface DictationState {
   profiles: DictationProfile[];
   injectMethod: "paste" | "type";
   pressHoldMode: boolean;
+  shortPressPassthrough: boolean;
+  shortPressMs: number;
   activeAppContext?: ActiveAppContextSummary;
 }
 
@@ -66,5 +68,7 @@ export const useDictationStore = create<DictationState>(() => ({
   profiles: [],
   injectMethod: "paste",
   pressHoldMode: false,
+  shortPressPassthrough: false,
+  shortPressMs: 500,
   activeAppContext: undefined,
 }));

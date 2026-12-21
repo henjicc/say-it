@@ -12,6 +12,7 @@ import type { SetupPermissionsState } from "@/features/onboarding/permissions";
 import { useT } from "@/i18n";
 import { cn } from "@/lib/cn";
 import { isMacOS } from "@/lib/platform";
+import { ShortPressRows, supportsShortPress } from "@/views/dictation/ShortPressRows";
 import { useDictationStore } from "@/store/useDictationStore";
 
 interface KeyPreset {
@@ -66,6 +67,8 @@ export function TriggerStep({
   const t = useT();
   const shortcut = useDictationStore((state) => state.shortcut);
   const pressHoldMode = useDictationStore((state) => state.pressHoldMode);
+  const extraShortcuts = useDictationStore((state) => state.extraShortcuts);
+  const profiles = useDictationStore((state) => state.profiles);
   const [capturing, setCapturing] = useState(false);
   const [capturePreview, setCapturePreview] = useState("");
   const [saveError, setSaveError] = useState("");
@@ -91,6 +94,10 @@ export function TriggerStep({
   const effectiveShortcut: ShortcutCombo = pendingCapsLock
     ? { keyCode: "CapsLock", ...EMPTY_MODS }
     : shortcut;
+  const showShortPress = supportsShortPress(
+    { ...effectiveShortcut, triggerMode: pressHoldMode ? "pressHold" : "toggle" },
+    [...extraShortcuts, ...profiles],
+  );
   const activePreset = presets.find((preset) => matchesShortcut(effectiveShortcut, preset.combo));
   const defaultCap = isMacOS ? "Fn" : "CapsLock";
   const capText = activePreset?.cap || shortcutLabel(effectiveShortcut) || defaultCap;
@@ -382,6 +389,11 @@ export function TriggerStep({
             </button>
           </div>
         </div>
+        {showShortPress && (
+          <div className="px-2">
+            <ShortPressRows />
+          </div>
+        )}
       </div>
 
       {needsInputMonitoring && (

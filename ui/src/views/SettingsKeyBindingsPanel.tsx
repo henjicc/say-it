@@ -1,8 +1,9 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import { InspectorBody } from "@/components/layout/MasterDetail";
 import { Button } from "@/components/ui/Button";
 import { Group, Row } from "@/components/ui/Group";
 import { Select } from "@/components/ui/Input";
+import { ShortPressRows, supportsShortPress } from "@/views/dictation/ShortPressRows";
 import { ShortcutRecorder } from "@/features/dictation/ShortcutRecorder";
 import type { ShortcutTriggerMode } from "@/features/dictation/hotkeys";
 import {
@@ -121,7 +122,15 @@ export function SettingsKeyBindingsPanel() {
             ? (isWindows ? t("settings.keys.descWindows") : t("settings.keys.descMac"))
             : undefined}
         >
-          {group.items.map((item) => <BindingRow key={shortcutTargetKey(item.target)} item={item} />)}
+          {group.items.map((item) => (
+            <Fragment key={shortcutTargetKey(item.target)}>
+              <BindingRow item={item} />
+              {(item.target.kind === "dictationMain" || item.target.kind === "dictationExtra")
+                && supportsShortPress(item, group.items) && (
+                  <ShortPressRows extraId={item.target.kind === "dictationExtra" ? item.target.shortcutId : undefined} />
+                )}
+            </Fragment>
+          ))}
         </Group>
       ))}
     </InspectorBody>
