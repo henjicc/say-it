@@ -32,6 +32,21 @@ impl Screens {
             .or_else(|| self.list.first())
     }
 
+    /// 听写胶囊所在屏：启用指针锚定时优先按指针坐标落屏，否则跟随焦点屏。
+    pub fn indicator_screen_for(
+        &self,
+        fallback: Option<u32>,
+        anchor_px: Option<(i32, i32)>,
+    ) -> Option<&ScreenInfo> {
+        if let Some(anchor) = anchor_px {
+            let (_, id) = screen::px_to_pts(&self.list, anchor, None);
+            if let Some(found) = self.list.iter().find(|s| s.id == id) {
+                return Some(found);
+            }
+        }
+        self.indicator_screen(fallback)
+    }
+
     /// 非胶囊窗口的布局区：焦点屏的 visibleFrame。
     pub fn area_screen(&self) -> Option<&ScreenInfo> {
         self.list
@@ -371,6 +386,14 @@ mod tests {
                 primary_height: 982.0,
             };
             assert_eq!(screens.indicator_screen(Some(1)), Some(&external));
+            assert_eq!(
+                screens.indicator_screen_for(Some(1), Some((100, 100))),
+                Some(&primary)
+            );
+            assert_eq!(
+                screens.indicator_screen_for(Some(1), Some((x as i32 + 100, y as i32 + 100))),
+                Some(&external)
+            );
             let requested = PxRect::new(x as i32 + 526, y as i32 + 806, 460, 188);
             assert_eq!(indicator_placement(&external, requested), requested);
             screens.main = None;

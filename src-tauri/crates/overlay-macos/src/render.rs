@@ -35,9 +35,15 @@ pub(crate) struct RenderCx {
     pub screens: Arc<screens::Screens>,
 }
 impl RenderCx {
-    fn model(&self, placement: Placement, dpi: u32, fallback: Option<u32>) -> Cx<'_, CtText> {
+    fn model(
+        &self,
+        placement: Placement,
+        dpi: u32,
+        fallback: Option<u32>,
+        anchor_px: Option<(i32, i32)>,
+    ) -> Cx<'_, CtText> {
         let screen = (placement == Placement::FollowFocus)
-            .then(|| self.screens.indicator_screen(fallback))
+            .then(|| self.screens.indicator_screen_for(fallback, anchor_px))
             .flatten();
         Cx {
             now: self.now,
@@ -75,7 +81,7 @@ impl RenderCx {
                 next_dpi,
             )
         } else {
-            let cx = self.model(placement, dpi, fallback);
+            let cx = self.model(placement, dpi, fallback, None);
             let next_dpi = cx.dpi;
             (cx, next_dpi)
         }
@@ -327,12 +333,19 @@ impl<M: OverlayModel<CtText> + 'static> Host<M> {
         }
     }
 
+    fn model_cx<'a>(&self, cx: &'a RenderCx) -> Cx<'a, CtText> {
+        cx.model(
+            self.slot.placement,
+            self.dpi,
+            self.slot.snapshot().screen,
+            self.model.placement_anchor_px(),
+        )
+    }
+
     pub fn apply(&mut self, command: M::Command, cx: &RenderCx) {
         self.surface_dirty = true;
-        let ops = self.model.apply(
-            command,
-            &cx.model(self.slot.placement, self.dpi, self.slot.snapshot().screen),
-        );
+        let model_cx = self.model_cx(cx);
+        let ops = self.model.apply(command, &model_cx);
         self.execute(ops, cx);
     }
     /// 声明可取得键盘焦点；只在 `attach` 之前调用，此时提交槽还没有共享出去。
@@ -351,19 +364,14 @@ impl<M: OverlayModel<CtText> + 'static> Host<M> {
     }
     pub fn key(&mut self, input: KeyInput, cx: &RenderCx) {
         self.surface_dirty = true;
-        let ops = self.model.key(
-            input,
-            &cx.model(self.slot.placement, self.dpi, self.slot.snapshot().screen),
-        );
+        let model_cx = self.model_cx(cx);
+        let ops = self.model.key(input, &model_cx);
         self.execute(ops, cx);
     }
     pub fn wheel(&mut self, point: Point, lines: f32, cx: &RenderCx) {
         self.surface_dirty = true;
-        let ops = self.model.wheel(
-            point,
-            lines,
-            &cx.model(self.slot.placement, self.dpi, self.slot.snapshot().screen),
-        );
+        let model_cx = self.model_cx(cx);
+        let ops = self.model.wheel(point, lines, &model_cx);
         self.execute(ops, cx);
     }
     /// AppKit 与 PointerModel 在主线程创建，模型与命中快照先在渲染线程创建。
@@ -375,10 +383,8 @@ impl<M: OverlayModel<CtText> + 'static> Host<M> {
     }
     pub fn input(&mut self, input: <M::Pointer as PointerModel>::Input, cx: &RenderCx) {
         self.surface_dirty = true;
-        let ops = self.model.input(
-            input,
-            &cx.model(self.slot.placement, self.dpi, self.slot.snapshot().screen),
-        );
+        let model_cx = self.model_cx(cx);
+        let ops = self.model.input(input, &model_cx);
         self.execute(ops, cx);
     }
     fn sync_hit(&self) {
@@ -428,19 +434,23 @@ impl<M: OverlayModel<CtText> + 'static> Host<M> {
     }
     fn redraw(&mut self, cx: &RenderCx) {
         let fallback = self.slot.snapshot().screen;
+        let anchor = self.model.placement_anchor_px();
         let Some(mut spec) = self
             .model
-            .prepare_frame(&cx.model(self.slot.placement, self.dpi, fallback))
+            .prepare_frame(&cx.model(self.slot.placement, self.dpi, fallback, anchor))
         else {
             return;
         };
         let follow = self.slot.placement == Placement::FollowFocus;
         let screen = follow
-            .then(|| cx.screens.indicator_screen(fallback).copied())
+            .then(|| cx.screens.indicator_screen_for(fallback, anchor).copied())
             .flatten();
         if follow {
             let Some(screen) = screen else { return };
-            spec.bounds = screens::indicator_placement(&screen, spec.bounds);
+            // 仅默认底部锚定需要由宿主覆写为整屏水平居中并避让底部 Dock；指针锚定保留模型坐标。
+            if anchor.is_none() {
+                spec.bounds = screens::indicator_placement(&screen, spec.bounds);
+            }
         }
         let Some((crop, bounds)) =
             content_frame(spec.bounds, self.model.content_bounds(), spec.dpi)
@@ -469,6 +479,7 @@ impl<M: OverlayModel<CtText> + 'static> Host<M> {
                         alpha,
                         look: cx.look,
                         screen,
+                        follow_focus_anchor: follow.then_some(anchor).flatten(),
                         drag_epoch: self.drag_epoch,
                     }));
                     return;
@@ -512,6 +523,7 @@ impl<M: OverlayModel<CtText> + 'static> Host<M> {
             alpha,
             look: cx.look,
             screen,
+            follow_focus_anchor: follow.then_some(anchor).flatten(),
             drag_epoch: self.drag_epoch,
         }));
     }
@@ -562,7 +574,7 @@ impl<M: OverlayModel<CtText> + 'static> AnyHost for Host<M> {
         }
     }
     fn frame(&mut self, cx: &RenderCx) {
-        let model_cx = cx.model(self.slot.placement, self.dpi, self.slot.snapshot().screen);
+        let model_cx = self.model_cx(cx);
         if self.cursor_poll_at.is_some_and(|at| at <= cx.now) {
             self.cursor_poll_at = None;
             if let Some(screen) = crate::screens::cursor_px() {
@@ -613,7 +625,7 @@ impl<M: OverlayModel<CtText> + 'static> AnyHost for Host<M> {
             self.dpi = next_dpi;
             self.model.window_event(event, &model_cx)
         } else {
-            let model_cx = cx.model(self.slot.placement, self.dpi, self.slot.snapshot().screen);
+            let model_cx = self.model_cx(cx);
             self.model.window_event(event, &model_cx)
         };
         self.execute(ops, cx);

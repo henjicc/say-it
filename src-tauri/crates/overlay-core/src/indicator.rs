@@ -907,6 +907,11 @@ impl<T: TextEngine> OverlayModel<T> for Indicator<T::Layout> {
             && self.fresh_started.is_none()
             && self.springs_settled()
     }
+    fn placement_anchor_px(&self) -> Option<(i32, i32)> {
+        (self.position == IndicatorPosition::Cursor)
+            .then_some(self.cursor_anchor)
+            .flatten()
+    }
     fn prepare_frame(&mut self, cx: &Cx<'_, T>) -> Option<FrameSpec> {
         self.state?;
         if self.hover.x > 0.01 || self.shows_skip_hint() {

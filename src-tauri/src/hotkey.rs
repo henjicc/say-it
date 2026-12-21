@@ -76,7 +76,8 @@ const MAX_ASSISTANT_BINDINGS: usize = 3;
 const MIN_HUMAN_PRESS_MS: u32 = 15;
 /// 本应用自行注入的按键标记（关闭已开启的锁定键、长按模式短按补发、屏蔽修饰键抬起、模拟粘贴/键入）。
 /// 钩子识别到此标记后始终放行且绝不触发热键，避免自我回环，同时放开 Logi Options+ 等外设软件映射。
-pub(crate) const INTERNAL_EXTRA_INFO: usize = 0x5341_5949_544B;
+/// Windows 的 WH_MOUSE_LL 回调只保留 `dwExtraInfo` 低 32 位，因此标记必须控制在 32 位内。
+pub(crate) const INTERNAL_EXTRA_INFO: usize = 0x5341_5954;
 /// `SendInput` 切换锁定键状态异步生效，短时间内不重复关闭同一锁定键，避免再次翻开。
 const FORCE_LOCK_OFF_COOLDOWN: Duration = Duration::from_millis(150);
 
@@ -1599,6 +1600,15 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
 unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 {
         let msg = wparam.0 as u32;
+        if matches!(
+            msg,
+            WM_MBUTTONDOWN | WM_MBUTTONUP | WM_XBUTTONDOWN | WM_XBUTTONUP
+        ) {
+            let ms = &*(lparam.0 as *const MSLLHOOKSTRUCT);
+            if ms.dwExtraInfo & 0xFFFF_FFFF == INTERNAL_EXTRA_INFO {
+                return CallNextHookEx(None, code, wparam, lparam);
+            }
+        }
         let parsed = match msg {
             WM_MBUTTONDOWN => Some((VK_MBUTTON, true, false)),
             WM_MBUTTONUP => Some((VK_MBUTTON, false, true)),
@@ -2278,5 +2288,10 @@ mod tests {
             press_hold_delay_ms(VK_RMENU.0, 0, true),
             PRESS_HOLD_START_MS.load(Ordering::SeqCst)
         );
+    }
+
+    #[test]
+    fn internal_extra_info_fits_low_level_mouse_hook_bits() {
+        assert!(INTERNAL_EXTRA_INFO <= u32::MAX as usize);
     }
 }

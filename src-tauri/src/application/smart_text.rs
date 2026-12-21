@@ -846,6 +846,10 @@ fn plugin_llm_request(
     Ok(request)
 }
 
+fn plugin_web_search_enabled(requested: bool, features: &[String]) -> bool {
+    requested && features.iter().any(|feature| feature == "web-search")
+}
+
 async fn run_plugin_llm(
     state: &RuntimeState,
     profile: ProviderProfile,
@@ -860,7 +864,7 @@ async fn run_plugin_llm(
         messages,
         structured_json,
         capability.features.iter().any(|feature| feature == "reasoning"),
-        web_search,
+        plugin_web_search_enabled(web_search, &capability.features),
     )?;
     let cancelled = Arc::new(CancellationFlag::new(false));
     let _cancel_on_drop = cancelled.cancel_on_drop();
@@ -902,6 +906,7 @@ where
     F: FnMut(&str, &str),
 {
     let (spec, capability) = resolve_plugin_llm(state, &profile)?;
+    let web_search = plugin_web_search_enabled(web_search, &capability.features);
     let request = plugin_llm_request(
         &profile,
         messages,
@@ -3044,6 +3049,11 @@ mod tests {
     #[test]
     fn web_search_flag_is_forwarded_to_plugin_requests() {
         let plugin = llm_profile("plugin:test", "zero");
+        let declared = vec!["web-search".to_string()];
+        let undeclared = vec!["reasoning".to_string()];
+        assert!(plugin_web_search_enabled(true, &declared));
+        assert!(!plugin_web_search_enabled(false, &declared));
+        assert!(!plugin_web_search_enabled(true, &undeclared));
         let request = plugin_llm_request(&plugin, messages(), false, false, true).unwrap();
         assert_eq!(request["webSearch"], json!(true));
         let request = plugin_llm_request(&plugin, messages(), false, false, false).unwrap();

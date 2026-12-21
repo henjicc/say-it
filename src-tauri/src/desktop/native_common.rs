@@ -79,6 +79,26 @@ pub(crate) fn native_overlay_set_look(look: sayit_overlay_core::look::Look) {
     let _ = look;
 }
 
+/// 当前鼠标指针的 DesktopPx 坐标，与各原生悬浮窗的布局区同坐标系。
+pub(crate) fn native_cursor_px() -> Option<(i32, i32)> {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::POINT;
+        use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+        let mut cursor = POINT::default();
+        unsafe { GetCursorPos(&mut cursor) }.ok()?;
+        Some((cursor.x, cursor.y))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        sayit_overlay_macos::cursor_px()
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

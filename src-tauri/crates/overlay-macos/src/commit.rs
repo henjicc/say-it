@@ -33,6 +33,8 @@ pub(crate) struct Frame {
     pub alpha: f32,
     pub look: Look,
     pub screen: Option<ScreenInfo>,
+    /// `FollowFocus` 窗口按指针锚定时携带的锚点，供主线程显示前复核所在屏时使用同一选屏逻辑。
+    pub follow_focus_anchor: Option<(i32, i32)>,
     /// 该帧所对应的系统拖拽代际；低于槽位当前代际时保持窗口现有 OS 原点，防止松手瞬间旧帧回跳。
     pub drag_epoch: u64,
 }
@@ -303,7 +305,11 @@ impl MainHost {
                     screens::refresh(mtm);
                     let snapshot = screens::snapshot();
                     let fallback = self.panel.screen().map(|s| screens::screen_id(&s));
-                    if snapshot.indicator_screen(fallback).copied() != frame.screen {
+                    if snapshot
+                        .indicator_screen_for(fallback, frame.follow_focus_anchor)
+                        .copied()
+                        != frame.screen
+                    {
                         crate::render::run_on_host(
                             self.slot.id,
                             Box::new(|host, cx| host.redraw(cx)),

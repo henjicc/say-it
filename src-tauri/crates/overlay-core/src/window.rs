@@ -315,6 +315,11 @@ pub trait OverlayModel<T: TextEngine> {
     fn is_static_transition(&self) -> bool {
         false
     }
+    /// 当 `Placement::FollowFocus` 模型自行按指针锚定屏幕位置时返回该锚点（DesktopPx）；
+    /// 宿主应按该点选择所在屏，并跳过底部居中的位置覆写。
+    fn placement_anchor_px(&self) -> Option<(i32, i32)> {
+        None
+    }
 }
 
 #[cfg(test)]
