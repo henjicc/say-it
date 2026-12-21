@@ -121,3 +121,55 @@ test("首次无指纹文件且现有产物晚于源码时直接补落指纹并�
     assert.equal(bootstrap.reason, "mtime-bootstrap");
   });
 });
+
+test("Linux CPU/Vulkan 共用 stamp 时切换变体必须重建", () => {
+  withTempDir((dir) => {
+    const srcDir = path.join(dir, "src-tauri", "llm-engine");
+    const binPath = path.join(dir, "src-tauri", "binaries", "sayit-llm-x86_64-unknown-linux-gnu");
+    const stampPath = path.join(dir, "src-tauri", "target", "sidecar-stamps", "llm-engine-linux-x64.json");
+    mkdirSync(srcDir, { recursive: true });
+    mkdirSync(path.dirname(binPath), { recursive: true });
+    writeFileSync(path.join(srcDir, "main.rs"), "fn main() {}", "utf8");
+    writeFileSync(binPath, "bin", "utf8");
+
+    const initial = canReuseSidecar({
+      name: "llm-engine",
+      outputPath: binPath,
+      stampPath,
+      variant: "vulkan",
+      inputs: ["src-tauri/llm-engine"],
+      rootDir: dir,
+      argv: [],
+      env: {},
+    });
+    assert.equal(initial.skip, false);
+    writeSidecarStamp(stampPath, { name: "llm-engine", fingerprint: initial.fingerprint, variant: "vulkan" });
+
+    assert.equal(
+      canReuseSidecar({
+        name: "llm-engine",
+        outputPath: binPath,
+        stampPath,
+        variant: "vulkan",
+        inputs: ["src-tauri/llm-engine"],
+        rootDir: dir,
+        argv: [],
+        env: {},
+      }).skip,
+      true,
+    );
+    assert.equal(
+      canReuseSidecar({
+        name: "llm-engine",
+        outputPath: binPath,
+        stampPath,
+        variant: "cpu",
+        inputs: ["src-tauri/llm-engine"],
+        rootDir: dir,
+        argv: [],
+        env: {},
+      }).skip,
+      false,
+    );
+  });
+});
