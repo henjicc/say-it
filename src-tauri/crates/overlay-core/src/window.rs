@@ -9,6 +9,29 @@ pub const FIRST_FRAME_DT: f32 = 0.016;
 /// 穿透态下低频轮询全局指针的周期（25Hz），用于悬停浮现并临时接管右上角控制按钮点击。
 pub const CURSOR_POLL_INTERVAL: Duration = Duration::from_millis(40);
 
+/// 跟随锚点位置：坐标为 DesktopPx；`screen_id` 在 macOS 混合缩放多屏下用于消除重叠坐标的歧义。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PlacementAnchor {
+    pub px: (i32, i32),
+    pub screen_id: Option<u32>,
+}
+
+impl PlacementAnchor {
+    pub const fn new(x: i32, y: i32) -> Self {
+        Self {
+            px: (x, y),
+            screen_id: None,
+        }
+    }
+
+    pub const fn on_screen(x: i32, y: i32, screen_id: u32) -> Self {
+        Self {
+            px: (x, y),
+            screen_id: Some(screen_id),
+        }
+    }
+}
+
 /// 本帧上屏参数：bounds（DesktopPx）已含入场/退场位移；alpha 为整窗不透明度，未量化。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FrameSpec {
@@ -315,9 +338,9 @@ pub trait OverlayModel<T: TextEngine> {
     fn is_static_transition(&self) -> bool {
         false
     }
-    /// 当 `Placement::FollowFocus` 模型自行按指针锚定屏幕位置时返回该锚点（DesktopPx）；
-    /// 宿主应按该点选择所在屏，并跳过底部居中的位置覆写。
-    fn placement_anchor_px(&self) -> Option<(i32, i32)> {
+    /// 当 `Placement::FollowFocus` 模型自行按指针锚定屏幕位置时返回该锚点；
+    /// 宿主应按该锚点选择所在屏，并跳过底部居中的位置覆写。
+    fn placement_anchor(&self) -> Option<PlacementAnchor> {
         None
     }
 }

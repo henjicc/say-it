@@ -9,7 +9,7 @@
 //! 视觉规格以 ui/src/indicator/indicator.css 的 dictation-mode 为准。
 //! 状态与绘制位于 sayit-overlay-core::indicator；两个平台的宿主由 native_common 分发。
 
-use super::native_common::{native_cursor_px, post, post_if_started, run_action};
+use super::native_common::{native_cursor_anchor, post, post_if_started, run_action};
 use sayit_overlay_core::canvas::TextEngine;
 use sayit_overlay_core::indicator::{
     Command, Indicator, IndicatorAction, IndicatorPosition, IndicatorState,
@@ -91,7 +91,7 @@ pub(crate) fn native_indicator_prepare() {
         show_waveform,
     });
     let anchor = if position == IndicatorPosition::Cursor {
-        native_cursor_px()
+        native_cursor_anchor()
     } else {
         None
     };

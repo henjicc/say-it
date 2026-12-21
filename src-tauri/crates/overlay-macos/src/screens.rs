@@ -15,6 +15,7 @@ use objc2_foundation::{
 };
 use sayit_overlay_core::geom::PxRect;
 use sayit_overlay_core::screen::{self, QRect, ScreenInfo};
+use sayit_overlay_core::window::PlacementAnchor;
 
 #[derive(Clone, Default)]
 pub(crate) struct Screens {
@@ -32,14 +33,15 @@ impl Screens {
             .or_else(|| self.list.first())
     }
 
-    /// 听写胶囊所在屏：启用指针锚定时优先按指针坐标落屏，否则跟随焦点屏。
+    /// 听写胶囊所在屏：启用指针锚定时优先按指针所属屏幕落屏（携带 `screen_id` 消除混合缩放重叠歧义），
+    /// 否则跟随焦点屏。
     pub fn indicator_screen_for(
         &self,
         fallback: Option<u32>,
-        anchor_px: Option<(i32, i32)>,
+        anchor: Option<PlacementAnchor>,
     ) -> Option<&ScreenInfo> {
-        if let Some(anchor) = anchor_px {
-            let (_, id) = screen::px_to_pts(&self.list, anchor, None);
+        if let Some(anchor) = anchor {
+            let (_, id) = screen::px_to_pts(&self.list, anchor.px, anchor.screen_id);
             if let Some(found) = self.list.iter().find(|s| s.id == id) {
                 return Some(found);
             }
@@ -72,8 +74,8 @@ impl Screens {
     }
 }
 
-/// 指针的 DesktopPx 坐标；屏幕快照尚未采集时为 None。
-pub fn cursor_px() -> Option<(i32, i32)> {
+/// 指针的 DesktopPx 坐标与所属屏幕 ID（按 Quartz 全局坐标直接选屏，避免混合缩放下 DesktopPx 重叠歧义）。
+pub fn cursor_anchor() -> Option<PlacementAnchor> {
     let snapshot = snapshot();
     if snapshot.list.is_empty() {
         return None;
@@ -84,14 +86,22 @@ pub fn cursor_px() -> Option<(i32, i32)> {
     if !point.x.is_finite() || !point.y.is_finite() {
         return None;
     }
-    Some(screen::pts_to_px(
-        &snapshot.list,
-        screen::QPoint {
-            x: point.x,
-            y: point.y,
-        },
-        None,
-    ))
+    let q = screen::QPoint {
+        x: point.x,
+        y: point.y,
+    };
+    let target = screen::screen_for_point(&snapshot.list, q, None);
+    let scale = target.map_or(1.0, |s| s.scale);
+    let px = ((q.x * scale).round() as i32, (q.y * scale).round() as i32);
+    Some(PlacementAnchor {
+        px,
+        screen_id: target.map(|s| s.id),
+    })
+}
+
+/// 指针的 DesktopPx 坐标；屏幕快照尚未采集时为 None。
+pub fn cursor_px() -> Option<(i32, i32)> {
+    cursor_anchor().map(|anchor| anchor.px)
 }
 
 /// 百分比布局的逻辑参考尺寸，与 `Placement::Screen` 的布局区同屏；屏幕快照尚未采集时为 None。
@@ -387,13 +397,34 @@ mod tests {
             };
             assert_eq!(screens.indicator_screen(Some(1)), Some(&external));
             assert_eq!(
-                screens.indicator_screen_for(Some(1), Some((100, 100))),
+                screens.indicator_screen_for(Some(1), Some(PlacementAnchor::on_screen(200, 200, 1))),
                 Some(&primary)
             );
             assert_eq!(
-                screens.indicator_screen_for(Some(1), Some((x as i32 + 100, y as i32 + 100))),
+                screens.indicator_screen_for(
+                    Some(1),
+                    Some(PlacementAnchor::on_screen(x as i32 + 100, y as i32 + 100, 2))
+                ),
                 Some(&external)
             );
+            if x > 0.0 {
+                // 混合缩放下 Retina 主屏（0..3024）与右侧 1x 外接屏（1512..3024）的 DesktopPx 重叠，
+                // 携带 screen_id 后同一像素坐标能准确落到指针实际所在屏幕。
+                assert_eq!(
+                    screens.indicator_screen_for(
+                        Some(1),
+                        Some(PlacementAnchor::on_screen(2000, 100, 1))
+                    ),
+                    Some(&primary)
+                );
+                assert_eq!(
+                    screens.indicator_screen_for(
+                        Some(1),
+                        Some(PlacementAnchor::on_screen(2000, 100, 2))
+                    ),
+                    Some(&external)
+                );
+            }
             let requested = PxRect::new(x as i32 + 526, y as i32 + 806, 460, 188);
             assert_eq!(indicator_placement(&external, requested), requested);
             screens.main = None;

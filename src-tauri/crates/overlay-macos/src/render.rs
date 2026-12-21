@@ -6,7 +6,10 @@ use sayit_overlay_core::{
     look::Look,
     present::MainOp,
     spec::Placement,
-    window::{Cx, FrameClock, KeyInput, Ops, OverlayModel, PointerModel, WindowEvent, WindowOp},
+    window::{
+        Cx, FrameClock, KeyInput, Ops, OverlayModel, PlacementAnchor, PointerModel, WindowEvent,
+        WindowOp,
+    },
 };
 use std::any::Any;
 use std::collections::BTreeMap;
@@ -40,10 +43,10 @@ impl RenderCx {
         placement: Placement,
         dpi: u32,
         fallback: Option<u32>,
-        anchor_px: Option<(i32, i32)>,
+        anchor: Option<PlacementAnchor>,
     ) -> Cx<'_, CtText> {
         let screen = (placement == Placement::FollowFocus)
-            .then(|| self.screens.indicator_screen_for(fallback, anchor_px))
+            .then(|| self.screens.indicator_screen_for(fallback, anchor))
             .flatten();
         Cx {
             now: self.now,
@@ -338,7 +341,7 @@ impl<M: OverlayModel<CtText> + 'static> Host<M> {
             self.slot.placement,
             self.dpi,
             self.slot.snapshot().screen,
-            self.model.placement_anchor_px(),
+            self.model.placement_anchor(),
         )
     }
 
@@ -434,7 +437,7 @@ impl<M: OverlayModel<CtText> + 'static> Host<M> {
     }
     fn redraw(&mut self, cx: &RenderCx) {
         let fallback = self.slot.snapshot().screen;
-        let anchor = self.model.placement_anchor_px();
+        let anchor = self.model.placement_anchor();
         let Some(mut spec) = self
             .model
             .prepare_frame(&cx.model(self.slot.placement, self.dpi, fallback, anchor))

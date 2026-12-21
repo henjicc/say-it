@@ -115,4 +115,4 @@ pub fn set_look(look: core::look::Look) {
     render::set_look(look);
 }
 
-pub use screens::{cursor_px, reference_size};
+pub use screens::{cursor_anchor, cursor_px, reference_size};

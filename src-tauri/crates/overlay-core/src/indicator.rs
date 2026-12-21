@@ -9,7 +9,7 @@ use crate::geom::{Point, PxRect, Rect, Shape, Stroke};
 use crate::look::{Look, Profile, Tone};
 use crate::ui::paint::{self, fg};
 use crate::ui::{HitKind, HitMap, UiInput, UiPointer};
-use crate::window::{Cx, FrameSpec, Ops, OverlayModel, WindowEvent, WindowOp};
+use crate::window::{Cx, FrameSpec, Ops, OverlayModel, PlacementAnchor, WindowEvent, WindowOp};
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
@@ -142,8 +142,8 @@ pub enum Command {
         position: IndicatorPosition,
         show_waveform: bool,
     },
-    /// 写入唤起瞬间采样的鼠标物理屏幕坐标，供 `IndicatorPosition::Cursor` 定位。
-    SetCursorAnchor(Option<(i32, i32)>),
+    /// 写入唤起瞬间采样的鼠标锚点（含可选屏幕 ID），供 `IndicatorPosition::Cursor` 定位。
+    SetCursorAnchor(Option<PlacementAnchor>),
     /// 原生错误/结果通知：自定义文案，自动消失。
     ShowNotice(String),
     Hide,
@@ -270,7 +270,7 @@ pub struct Indicator<L> {
     interactive: bool,
     position: IndicatorPosition,
     show_waveform: bool,
-    cursor_anchor: Option<(i32, i32)>,
+    cursor_anchor: Option<PlacementAnchor>,
     text_target: TextTarget,
     /// 最近一次量出的几何；比 `text_target` 小时，从 `text_shrink_since` 起等满保持时间才收。
     text_measured: TextTarget,
@@ -907,7 +907,7 @@ impl<T: TextEngine> OverlayModel<T> for Indicator<T::Layout> {
             && self.fresh_started.is_none()
             && self.springs_settled()
     }
-    fn placement_anchor_px(&self) -> Option<(i32, i32)> {
+    fn placement_anchor(&self) -> Option<PlacementAnchor> {
         (self.position == IndicatorPosition::Cursor)
             .then_some(self.cursor_anchor)
             .flatten()
@@ -923,7 +923,8 @@ impl<T: TextEngine> OverlayModel<T> for Indicator<T::Layout> {
         let width = (LOGICAL_WIDTH * scale).round() as i32;
         let height = (LOGICAL_HEIGHT * scale).round() as i32;
         let (x, y) = match (self.position, self.cursor_anchor) {
-            (IndicatorPosition::Cursor, Some((cursor_x, cursor_y))) => {
+            (IndicatorPosition::Cursor, Some(anchor)) => {
+                let (cursor_x, cursor_y) = anchor.px;
                 let content_bottom_px = height - (WRAP_PADDING_BOTTOM * scale).round() as i32;
                 let content_h_px = (self.visible_content_height() * scale).round() as i32;
                 let content_top_offset = content_bottom_px - content_h_px;
@@ -2157,7 +2158,7 @@ mod tests {
             &cx(now, &text),
         );
         model.apply(
-            Command::SetCursorAnchor(Some((960, 600))),
+            Command::SetCursorAnchor(Some(PlacementAnchor::new(960, 600))),
             &cx(now, &text),
         );
         model.apply(
@@ -2182,7 +2183,10 @@ mod tests {
         assert_eq!(content_bottom_px, 600 - (CURSOR_GAP_ABOVE * scale).round() as i32);
 
         // 右下角钳制在工作区内
-        model.apply(Command::SetCursorAnchor(Some((1915, 1035))), &cx(now, &text));
+        model.apply(
+            Command::SetCursorAnchor(Some(PlacementAnchor::new(1915, 1035))),
+            &cx(now, &text),
+        );
         let clamped = model.prepare_frame(&cx(now + Duration::from_millis(320), &text)).unwrap();
         assert_eq!(clamped.bounds.x, 1920 - expected_w);
         assert!(clamped.bounds.bottom() <= 1040);
@@ -2194,7 +2198,10 @@ mod tests {
             area: PxRect::new(-1920, 0, 1920, 1040),
             text: &text,
         };
-        model.apply(Command::SetCursorAnchor(Some((-1000, 10))), &multi_area);
+        model.apply(
+            Command::SetCursorAnchor(Some(PlacementAnchor::new(-1000, 10))),
+            &multi_area,
+        );
         let flipped = model.prepare_frame(&multi_area).unwrap();
         assert!(flipped.bounds.x >= -1920 && flipped.bounds.right() <= 0);
         assert!(flipped.bounds.y >= 0 && flipped.bounds.bottom() <= 1040);

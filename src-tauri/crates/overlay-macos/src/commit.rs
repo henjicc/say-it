@@ -17,6 +17,7 @@ use sayit_overlay_core::{
     present::{CommitQueue, MainOp},
     spec::Placement,
     screen::{self, QRect, ScreenInfo},
+    window::PlacementAnchor,
 };
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -34,7 +35,7 @@ pub(crate) struct Frame {
     pub look: Look,
     pub screen: Option<ScreenInfo>,
     /// `FollowFocus` 窗口按指针锚定时携带的锚点，供主线程显示前复核所在屏时使用同一选屏逻辑。
-    pub follow_focus_anchor: Option<(i32, i32)>,
+    pub follow_focus_anchor: Option<PlacementAnchor>,
     /// 该帧所对应的系统拖拽代际；低于槽位当前代际时保持窗口现有 OS 原点，防止松手瞬间旧帧回跳。
     pub drag_epoch: u64,
 }

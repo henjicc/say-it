@@ -3,6 +3,7 @@
 //! 一个窗口只需在主 crate 实现 `OverlaySpec`，再经这里的 `post` 投递命令。
 
 use sayit_overlay_core::spec::OverlaySpec;
+use sayit_overlay_core::window::PlacementAnchor;
 
 const PLATFORM_DEFAULT: bool = cfg!(any(windows, target_os = "macos"));
 
@@ -79,24 +80,29 @@ pub(crate) fn native_overlay_set_look(look: sayit_overlay_core::look::Look) {
     let _ = look;
 }
 
-/// 当前鼠标指针的 DesktopPx 坐标，与各原生悬浮窗的布局区同坐标系。
-pub(crate) fn native_cursor_px() -> Option<(i32, i32)> {
+/// 当前鼠标指针的 DesktopPx 坐标与所属屏幕 ID（macOS 混合缩放下消歧），与各原生悬浮窗的布局区同坐标系。
+pub(crate) fn native_cursor_anchor() -> Option<PlacementAnchor> {
     #[cfg(windows)]
     {
         use windows::Win32::Foundation::POINT;
         use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
         let mut cursor = POINT::default();
         unsafe { GetCursorPos(&mut cursor) }.ok()?;
-        Some((cursor.x, cursor.y))
+        Some(PlacementAnchor::new(cursor.x, cursor.y))
     }
     #[cfg(target_os = "macos")]
     {
-        sayit_overlay_macos::cursor_px()
+        sayit_overlay_macos::cursor_anchor()
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     {
         None
     }
+}
+
+/// 当前鼠标指针的 DesktopPx 坐标，与各原生悬浮窗的布局区同坐标系。
+pub(crate) fn native_cursor_px() -> Option<(i32, i32)> {
+    native_cursor_anchor().map(|anchor| anchor.px)
 }
 
 #[cfg(test)]
