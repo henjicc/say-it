@@ -674,9 +674,8 @@ pub fn sdk_llm_endpoint(profile: &ProviderProfile) -> Result<(String, Option<Str
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .trim();
-            if !(endpoint.starts_with("https://") || endpoint.starts_with("http://")) {
-                return Err(format!("{} 的接口地址无效", profile.display_name));
-            }
+            crate::providers::plugin_runtime::validate_custom_http_endpoint(endpoint)
+                .map_err(|reason| format!("{} 的接口地址无效：{reason}", profile.display_name))?;
             // SDK 把末尾的 /messages 当作 Anthropic 请求路径。显式补 /v1 可保留 OpenAI 兼容网关的前缀。
             let base = endpoint.trim_end_matches('/');
             let normalized = if base.ends_with("/messages") {

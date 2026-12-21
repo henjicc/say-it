@@ -208,6 +208,13 @@ pub(crate) fn update_provider_config(
             if is_acp && key == "env" {
                 return Err("ACP Agent 不支持在配置中持久化环境变量".to_string());
             }
+            if profile.kind == "llm:custom" && key == "endpoint" {
+                let endpoint = value
+                    .as_str()
+                    .ok_or_else(|| "接口地址必须是字符串".to_string())?
+                    .trim();
+                crate::providers::plugin_runtime::validate_custom_http_endpoint(endpoint)?;
+            }
             if secret_fields.contains(key) || crate::providers::is_sensitive_config_key(key) {
                 let value = value
                     .as_str()
@@ -281,13 +288,15 @@ pub(crate) fn add_llm_provider(
     if display_name.is_empty() {
         return Err("供应商名称不能为空".to_string());
     }
+    if display_name.chars().count() > 80 {
+        return Err("供应商名称不能超过 80 个字符".to_string());
+    }
     if api_key.is_empty() {
         return Err("API Key 不能为空".to_string());
     }
     let endpoint = request.endpoint.trim();
-    if adapter == "custom" && !(endpoint.starts_with("https://") || endpoint.starts_with("http://"))
-    {
-        return Err("自定义供应商必须填写有效的 http 或 https 接口地址".to_string());
+    if adapter == "custom" {
+        crate::providers::plugin_runtime::validate_custom_http_endpoint(endpoint)?;
     }
 
     let (previous_settings, settings, credential_change) = {
@@ -297,6 +306,11 @@ pub(crate) fn add_llm_provider(
             .map_err(|_| "Provider settings lock failed".to_string())?;
         let previous_settings = guard.clone();
         let mut settings = normalize_settings(previous_settings.clone());
+        let resolved_display_name = if adapter == "custom" {
+            resolve_new_custom_provider_name(&settings, display_name)?
+        } else {
+            display_name.to_string()
+        };
         let id = format!("llm-{}", Uuid::new_v4().simple());
         let models = if model.is_empty() {
             Vec::new()
@@ -311,7 +325,7 @@ pub(crate) fn add_llm_provider(
             keep_loaded: false,
             id: id.clone(),
             kind: format!("llm:{adapter}"),
-            display_name: display_name.to_string(),
+            display_name: resolved_display_name,
             auth_kind: "api-key".to_string(),
             capabilities,
             enabled: true,
@@ -569,4 +583,160 @@ pub(crate) fn set_provider_keep_loaded(
         settings,
         Some(&state.credentials),
     ))
+}
+
+const DEFAULT_CUSTOM_LLM_NAMES: &[&str] = &[
+    "自定义 OpenAI 兼容接口",
+    "自訂 OpenAI 相容介面",
+    "Custom OpenAI-Compatible API",
+];
+
+fn has_provider_display_name(
+    settings: &crate::providers::ProviderSettings,
+    name: &str,
+    skip_idx: Option<usize>,
+) -> bool {
+    settings.profiles.iter().enumerate().any(|(idx, item)| {
+        skip_idx != Some(idx) && item.display_name.trim().eq_ignore_ascii_case(name)
+    })
+}
+
+fn resolve_new_custom_provider_name(
+    settings: &crate::providers::ProviderSettings,
+    raw_name: &str,
+) -> Result<String, String> {
+    let trimmed = raw_name.trim();
+    if trimmed.is_empty() {
+        return Err("供应商名称不能为空".to_string());
+    }
+    if trimmed.chars().count() > 80 {
+        return Err("供应商名称不能超过 80 个字符".to_string());
+    }
+    if !has_provider_display_name(settings, trimmed, None) {
+        return Ok(trimmed.to_string());
+    }
+    // 用户未自定义名称（保持预设默认名）时自动追加序号避免同名无法区分；显式填了重名则拒绝提示。
+    if DEFAULT_CUSTOM_LLM_NAMES
+        .iter()
+        .any(|default_name| default_name.eq_ignore_ascii_case(trimmed))
+    {
+        for index in 2..=999 {
+            let candidate = format!("{trimmed} {index}");
+            if !has_provider_display_name(settings, &candidate, None) {
+                return Ok(candidate);
+            }
+        }
+    }
+    Err(format!("已存在同名服务「{trimmed}」，请换一个名称"))
+}
+
+fn apply_provider_rename(
+    settings: &mut crate::providers::ProviderSettings,
+    provider_id: &str,
+    raw_name: &str,
+) -> Result<(), String> {
+    let trimmed = raw_name.trim();
+    if trimmed.is_empty() {
+        return Err("服务名称不能为空".to_string());
+    }
+    if trimmed.chars().count() > 80 {
+        return Err("服务名称不能超过 80 个字符".to_string());
+    }
+    let Some(target_idx) = settings.profiles.iter().position(|p| p.id == provider_id) else {
+        return Err(format!("供应商 {provider_id} 不存在"));
+    };
+    if settings.profiles[target_idx].kind != "llm:custom" {
+        return Err("当前服务不支持重命名".to_string());
+    }
+    if has_provider_display_name(settings, trimmed, Some(target_idx)) {
+        return Err(format!("已存在同名服务「{trimmed}」，请换一个名称"));
+    }
+    settings.profiles[target_idx].display_name = trimmed.to_string();
+    Ok(())
+}
+
+#[tauri::command]
+pub(crate) fn rename_provider(
+    app: tauri::AppHandle,
+    provider_id: String,
+    display_name: String,
+    state: tauri::State<'_, RuntimeState>,
+) -> Result<ProviderSettingsResponse, String> {
+    let (previous_settings, settings) = {
+        let mut guard = state
+            .providers
+            .lock()
+            .map_err(|_| "Provider settings lock failed".to_string())?;
+        let previous_settings = guard.clone();
+        let mut settings = normalize_settings(previous_settings.clone());
+        apply_provider_rename(&mut settings, &provider_id, &display_name)?;
+        *guard = settings.clone();
+        (previous_settings, settings)
+    };
+    if let Err(error) = save_persisted_state(&app, &state) {
+        if let Ok(mut guard) = state.providers.lock() {
+            *guard = previous_settings;
+        }
+        return Err(error);
+    }
+    Ok(provider_settings_response(
+        settings,
+        Some(&state.credentials),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn custom_provider_rename_updates_name_and_rejects_duplicates_or_builtins() {
+        let mut settings = crate::providers::ProviderSettings::default();
+        settings.profiles.push(ProviderProfile {
+            keep_loaded: false,
+            id: "llm-custom-1".into(),
+            kind: "llm:custom".into(),
+            display_name: "自定义 OpenAI 兼容接口".into(),
+            auth_kind: "api-key".into(),
+            capabilities: vec!["llm".into()],
+            enabled: true,
+            config: json!({ "endpoint": "http://192.168.1.5:8000/v1" }),
+            config_fields: vec![],
+            actions: vec![],
+        });
+        settings.profiles.push(ProviderProfile {
+            keep_loaded: false,
+            id: "llm-custom-2".into(),
+            kind: "llm:custom".into(),
+            display_name: "本机 Ollama".into(),
+            auth_kind: "api-key".into(),
+            capabilities: vec!["llm".into()],
+            enabled: true,
+            config: json!({ "endpoint": "http://127.0.0.1:11434/v1" }),
+            config_fields: vec![],
+            actions: vec![],
+        });
+
+        assert!(apply_provider_rename(&mut settings, "llm-custom-1", "   ").is_err());
+        assert!(apply_provider_rename(&mut settings, "llm-custom-1", "本机 ollama").is_err());
+        assert!(apply_provider_rename(&mut settings, "bailian", "别名").is_err());
+        // 新增自定义服务与重命名保持同一唯一名约束：默认名自动编号，显式重名拒绝。
+        assert_eq!(
+            resolve_new_custom_provider_name(&settings, "自定义 OpenAI 兼容接口").unwrap(),
+            "自定义 OpenAI 兼容接口 2"
+        );
+        assert!(resolve_new_custom_provider_name(&settings, "本机 OLLAMA").is_err());
+
+        apply_provider_rename(&mut settings, "llm-custom-1", "公司聚合网关").unwrap();
+        let renamed = settings
+            .profiles
+            .iter()
+            .find(|p| p.id == "llm-custom-1")
+            .unwrap();
+        assert_eq!(renamed.display_name, "公司聚合网关");
+        assert_eq!(
+            renamed.config["endpoint"],
+            json!("http://192.168.1.5:8000/v1")
+        );
+    }
 }

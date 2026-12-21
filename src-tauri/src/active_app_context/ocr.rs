@@ -472,6 +472,7 @@ mod tests {
                 trust: "unsigned".into(),
                 credential_provider_id: None,
                 official_signed: false,
+                allow_private_lan: false,
             },
             profile,
         };

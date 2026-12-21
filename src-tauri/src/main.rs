@@ -764,6 +764,7 @@ fn main() {
             list_providers,
             set_default_provider,
             update_provider_config,
+            rename_provider,
             add_llm_provider,
             detect_acp_presets,
             add_acp_provider,

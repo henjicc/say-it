@@ -75,6 +75,7 @@ mod tests {
             trust: "trusted".into(),
             credential_provider_id: None,
             official_signed: false,
+            allow_private_lan: false,
         }
     }
 

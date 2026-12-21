@@ -75,6 +75,7 @@ fn fixture(
         trust: "unsigned".into(),
         credential_provider_id: None,
         official_signed: false,
+        allow_private_lan: false,
     };
     let profile = ProviderProfile {
         keep_loaded: false,

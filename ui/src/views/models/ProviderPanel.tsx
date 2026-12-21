@@ -270,7 +270,15 @@ function CredentialsGroup({ profile }: { profile: ProviderProfile }) {
   const t = useT();
   const { confirm, dialog } = useConfirm();
   const loadProviders = useProviderStore((state) => state.load);
+  const renameProvider = useProviderStore((state) => state.renameProvider);
   const queue = useProviderConfigQueue(profile.id);
+  const isCustomLlm = profile.kind === "llm:custom";
+  const [nameDraft, setNameDraft] = useState(profile.displayName);
+  const nameDraftRef = useRef(nameDraft);
+  const nameDirtyRef = useRef(false);
+  const nameTimerRef = useRef<number | null>(null);
+  const savedDisplayNameRef = useRef(profile.displayName);
+  savedDisplayNameRef.current = profile.displayName;
   const endpointField: ConfigField = {
     key: "endpoint",
     label: t("models.provider.endpoint"),
@@ -287,10 +295,72 @@ function CredentialsGroup({ profile }: { profile: ProviderProfile }) {
   const timersRef = useRef(new Map<string, number>());
   const configuredSecrets = profile.status?.configuredSecrets ?? [];
 
+  useEffect(() => {
+    if (nameDirtyRef.current) return;
+    nameDraftRef.current = profile.displayName;
+    setNameDraft(profile.displayName);
+  }, [profile.displayName]);
+
   useEffect(() => () => {
     for (const timer of timersRef.current.values()) window.clearTimeout(timer);
+    if (nameTimerRef.current !== null) window.clearTimeout(nameTimerRef.current);
     draftRef.current = {};
   }, []);
+
+  const persistDisplayName = async (rawValue: string, restoreCurrentOnEmpty: boolean) => {
+    const trimmed = rawValue.trim();
+    if (!trimmed) {
+      if (restoreCurrentOnEmpty) {
+        const current = savedDisplayNameRef.current;
+        nameDirtyRef.current = false;
+        nameDraftRef.current = current;
+        setNameDraft(current);
+        setError("");
+      }
+      return;
+    }
+    if (trimmed === savedDisplayNameRef.current) {
+      if (nameDraftRef.current === rawValue) {
+        nameDirtyRef.current = false;
+        if (rawValue !== trimmed) {
+          nameDraftRef.current = trimmed;
+          setNameDraft(trimmed);
+        }
+      }
+      return;
+    }
+    try {
+      await enqueueProviderTask(profile.id, () => renameProvider(profile.id, trimmed));
+      if (nameDraftRef.current === rawValue) {
+        nameDirtyRef.current = false;
+        if (rawValue !== trimmed) {
+          nameDraftRef.current = trimmed;
+          setNameDraft(trimmed);
+        }
+      }
+      setError("");
+    } catch (reason) {
+      setError(t("models.common.autoSaveFailed", { reason: String(reason) }));
+    }
+  };
+
+  const updateDisplayName = (value: string, immediate = false) => {
+    nameDirtyRef.current = true;
+    nameDraftRef.current = value;
+    setNameDraft(value);
+    if (nameTimerRef.current !== null) {
+      window.clearTimeout(nameTimerRef.current);
+      nameTimerRef.current = null;
+    }
+    if (immediate) {
+      void persistDisplayName(value, true);
+      return;
+    }
+    nameTimerRef.current = window.setTimeout(() => {
+      nameTimerRef.current = null;
+      void persistDisplayName(nameDraftRef.current, false);
+    }, 500);
+  };
 
   const persist = async (field: ConfigField, rawValue: unknown) => {
     if (field.secret && (typeof rawValue !== "string" || !rawValue.trim())) return;
@@ -352,6 +422,20 @@ function CredentialsGroup({ profile }: { profile: ProviderProfile }) {
 
   return (
     <Group>
+      {isCustomLlm && (
+        <Row label={t("models.provider.displayName")} controlId={`provider-${profile.id}-displayName`}>
+          <div className={ROW_CONTROL_W}>
+            <Input
+              id={`provider-${profile.id}-displayName`}
+              value={nameDraft}
+              maxLength={80}
+              placeholder={t("models.provider.displayNamePlaceholder")}
+              onChange={(event) => updateDisplayName(event.target.value)}
+              onBlur={() => updateDisplayName(nameDraftRef.current, true)}
+            />
+          </div>
+        </Row>
+      )}
       {fields.map((field, index) => {
         const controlId = `provider-${profile.id}-${field.key}`;
         const fieldLabel = localizeProviderFieldLabel(profile.id, field.key, field.label);
@@ -1226,7 +1310,7 @@ export function ProviderPanel({ profile, simple = false }: { profile: ProviderPr
       />
       <InspectorBody>
         {error && <p role="alert" className="text-xs text-[var(--color-err)]">{error}</p>}
-        {isAcp ? <AcpConnectionGroup profile={profile} simple={simple} /> : <CredentialsGroup profile={profile} />}
+        {isAcp ? <AcpConnectionGroup key={profile.id} profile={profile} simple={simple} /> : <CredentialsGroup key={profile.id} profile={profile} />}
         {categories.length > 0 && (
           <div className="flex items-center gap-2">
             {categories.length > 1 && (

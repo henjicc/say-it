@@ -35,6 +35,7 @@ export function AddProviderModal({ open, onClose, onAdded, onOpenPlugins }: {
   const detectAcpPresets = useProviderStore((state) => state.detectAcpPresets);
   const [tab, setTab] = useState<ProviderKindTab>("cloud");
   const [adapter, setAdapter] = useState<string>(PRESETS[0].adapter);
+  const [customLlmName, setCustomLlmName] = useState("");
   const [apiKey, setApiKey] = useState("");
   const [endpoint, setEndpoint] = useState("");
   const [acpPresets, setAcpPresets] = useState<AcpPresetStatus[]>(FALLBACK_ACP_PRESETS);
@@ -67,6 +68,7 @@ export function AddProviderModal({ open, onClose, onAdded, onOpenPlugins }: {
   }, [open, detectAcpPresets]);
 
   const close = () => {
+    setCustomLlmName("");
     setApiKey("");
     setEndpoint("");
     setCustomName("");
@@ -82,7 +84,8 @@ export function AddProviderModal({ open, onClose, onAdded, onOpenPlugins }: {
     try {
       if (tab === "cloud") {
         const model = "model" in preset ? preset.model : (recommendedLlmModels(`llm:${adapter}`)[0]?.id ?? "");
-        const profile = await add({ adapter, displayName: preset.name, model, apiKey: apiKey.trim(), endpoint });
+        const displayName = adapter === "custom" ? (customLlmName.trim() || preset.name) : preset.name;
+        const profile = await add({ adapter, displayName, model, apiKey: apiKey.trim(), endpoint });
         close();
         onAdded(profile.id);
       } else {
@@ -142,15 +145,26 @@ export function AddProviderModal({ open, onClose, onAdded, onOpenPlugins }: {
               <Select
                 value={adapter}
                 renderOptionIcon={(value) => <ProviderIcon provider={{ adapter: value }} className="h-4 w-4" />}
-                onChange={(event) => { setAdapter(event.target.value); setEndpoint(""); setError(""); }}
+                onChange={(event) => { setAdapter(event.target.value); setCustomLlmName(""); setEndpoint(""); setError(""); }}
               >
                 {PRESETS.map((item) => <option key={item.adapter} value={item.adapter}>{item.name}</option>)}
               </Select>
             </Field>
             {adapter === "custom" && (
-              <Field label={t("models.addProvider.endpoint")} hint={t("models.addProvider.endpointHint")}>
-                <Input value={endpoint} placeholder="https://example.com/v1/" onChange={(event) => setEndpoint(event.target.value)} />
-              </Field>
+              <>
+                <Field label={t("models.addProvider.customName")} controlId="new-llm-custom-name">
+                  <Input
+                    id="new-llm-custom-name"
+                    value={customLlmName}
+                    maxLength={80}
+                    placeholder={t("models.addProvider.customNamePlaceholder")}
+                    onChange={(event) => setCustomLlmName(event.target.value)}
+                  />
+                </Field>
+                <Field label={t("models.addProvider.endpoint")} hint={t("models.addProvider.endpointHint")}>
+                  <Input value={endpoint} placeholder="https://example.com/v1/" onChange={(event) => setEndpoint(event.target.value)} />
+                </Field>
+              </>
             )}
             <Field
               label={t("models.addProvider.apiKey")}
