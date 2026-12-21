@@ -6,8 +6,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
-#[cfg(not(windows))]
-use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 use tokio_util::sync::CancellationToken;
 
 pub(crate) const ANSWER_WINDOW_LABEL: &str = "assistant-answer";
@@ -21,7 +19,7 @@ const ANSWER_SHADOW_GUTTER: f64 = 40.0;
 const ANSWER_WINDOW_WIDTH: f64 = ANSWER_CONTENT_WIDTH + ANSWER_SHADOW_GUTTER * 2.0;
 const ANSWER_WINDOW_HEIGHT: f64 = ANSWER_CONTENT_HEIGHT + ANSWER_SHADOW_GUTTER * 2.0;
 #[cfg(not(windows))]
-static REGISTERED_SHORTCUTS: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
+static REGISTERED_SHORTCUTS: OnceLock<Mutex<Vec<(AssistantAction, String)>>> = OnceLock::new();
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -78,7 +76,7 @@ impl AssistantShortcutSettings {
 #[cfg(not(windows))]
 struct RegistrationGuard<'a> {
     app: &'a AppHandle,
-    registered: Vec<String>,
+    registered: Vec<(AssistantAction, String)>,
     committed: bool,
 }
 
@@ -92,11 +90,11 @@ impl<'a> RegistrationGuard<'a> {
         }
     }
 
-    fn push(&mut self, shortcut: String) {
-        self.registered.push(shortcut);
+    fn push(&mut self, action: AssistantAction, shortcut: String) {
+        self.registered.push((action, shortcut));
     }
 
-    fn commit(mut self) -> Vec<String> {
+    fn commit(mut self) -> Vec<(AssistantAction, String)> {
         self.committed = true;
         std::mem::take(&mut self.registered)
     }
@@ -108,8 +106,12 @@ impl Drop for RegistrationGuard<'_> {
         if self.committed {
             return;
         }
-        for value in &self.registered {
-            let _ = self.app.global_shortcut().unregister(value.as_str());
+        for (action, shortcut) in &self.registered {
+            crate::hotkey::unregister_accelerator(
+                self.app,
+                shortcut.as_str(),
+                &crate::hotkey::assistant_action_id(*action),
+            );
         }
     }
 }
@@ -293,8 +295,12 @@ fn set_shortcuts_inner(
 
     // 第二步：解析全部成功后，才注销旧键并注册新键。
     // 顺序不能反：新旧集合若有重叠，先注册会拿到 AlreadyRegistered。
-    for shortcut in registered.drain(..) {
-        let _ = app.global_shortcut().unregister(shortcut.as_str());
+    for (action, shortcut) in registered.drain(..) {
+        crate::hotkey::unregister_accelerator(
+            app,
+            shortcut.as_str(),
+            &crate::hotkey::assistant_action_id(action),
+        );
     }
     #[cfg(target_os = "macos")]
     crate::hotkey::set_assistant_fn_bindings(Vec::new())?;
@@ -305,33 +311,33 @@ fn set_shortcuts_inner(
     for (action, shortcut, trigger_mode) in planned {
         let callback_action = action;
         let pressed = Arc::new(AtomicBool::new(false));
-        app.global_shortcut()
-            .on_shortcut(shortcut.as_str(), move |app, _, event| {
+        let action_unique = crate::hotkey::assistant_action_id(action);
+        crate::hotkey::register_accelerator(
+            app,
+            shortcut.as_str(),
+            &action_unique,
+            &shortcut,
+            move |app, is_pressed| {
                 if crate::hotkey::is_capturing() {
                     return;
                 }
-                match event.state {
-                    ShortcutState::Pressed => {
-                        if pressed.swap(true, Ordering::SeqCst) {
-                            return;
-                        }
-                        // 必须在全局快捷键回调内同步冻结前台窗口。回调返回后 macOS
-                        // 可能把本应用短暂视为活跃进程，异步任务再查询就会丢失原选区。
-                        let target = crate::active_app_context::activation_target();
-                        request_shortcut(app.clone(), callback_action, target);
+                if is_pressed {
+                    if pressed.swap(true, Ordering::SeqCst) {
+                        return;
                     }
-                    ShortcutState::Released => {
-                        if !pressed.swap(false, Ordering::SeqCst)
-                            || trigger_mode != crate::state::ShortcutTriggerMode::PressHold
-                        {
-                            return;
-                        }
-                        request_shortcut_release(app.clone());
-                    }
+                    // 必须在全局快捷键回调内同步冻结前台窗口。回调返回后 macOS
+                    // 可能把本应用短暂视为活跃进程，异步任务再查询就会丢失原选区。
+                    let target = crate::active_app_context::activation_target();
+                    request_shortcut(app.clone(), callback_action, target);
+                } else if pressed.swap(false, Ordering::SeqCst)
+                    && trigger_mode == crate::state::ShortcutTriggerMode::PressHold
+                {
+                    request_shortcut_release(app.clone());
                 }
-            })
-            .map_err(|error| format!("注册智能助手快捷键 {shortcut} 失败：{error}"))?;
-        guard.push(shortcut);
+            },
+        )
+        .map_err(|error| format!("注册智能助手快捷键 {shortcut} 失败：{error}"))?;
+        guard.push(action, shortcut);
     }
     #[cfg(target_os = "macos")]
     crate::hotkey::set_assistant_fn_bindings(fn_bindings)?;
@@ -1797,33 +1803,44 @@ async fn wait_modifiers_released() -> Result<(), String> {
 
 /// `select` 时按住 Shift 按 `steps` 次左方向键往回选，否则按一次右方向键收起选区。
 async fn move_caret(steps: usize, select: bool) -> Result<(), String> {
-    use enigo::{Direction, Enigo, Key, Keyboard, Settings};
-    tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
-        let mut enigo = Enigo::new(&Settings {
-            windows_dw_extra_info: Some(crate::hotkey::INTERNAL_EXTRA_INFO),
-            ..Settings::default()
+    #[cfg(target_os = "linux")]
+    {
+        return tauri::async_runtime::spawn_blocking(move || {
+            crate::linux_native::input::move_caret(steps, select)
         })
-        .map_err(|e| format!("初始化输入失败：{e}"))?;
-        if !select {
-            return enigo
-                .key(Key::RightArrow, Direction::Click)
-                .map_err(|e| format!("模拟按键失败：{e}"));
-        }
-        enigo
-            .key(Key::Shift, Direction::Press)
-            .map_err(|e| format!("模拟按键失败：{e}"))?;
-        let clicks = (0..steps).try_for_each(|_| {
+        .await
+        .map_err(|e| format!("按键任务失败：{e}"))?;
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        use enigo::{Direction, Enigo, Key, Keyboard, Settings};
+        tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
+            let mut enigo = Enigo::new(&Settings {
+                windows_dw_extra_info: Some(crate::hotkey::INTERNAL_EXTRA_INFO),
+                ..Settings::default()
+            })
+            .map_err(|e| format!("初始化输入失败：{e}"))?;
+            if !select {
+                return enigo
+                    .key(Key::RightArrow, Direction::Click)
+                    .map_err(|e| format!("模拟按键失败：{e}"));
+            }
             enigo
-                .key(Key::LeftArrow, Direction::Click)
-                .map_err(|e| format!("模拟按键失败：{e}"))
-        });
-        let release = enigo
-            .key(Key::Shift, Direction::Release)
-            .map_err(|e| format!("释放按键失败：{e}"));
-        clicks.and(release)
-    })
-    .await
-    .map_err(|e| format!("按键任务失败：{e}"))?
+                .key(Key::Shift, Direction::Press)
+                .map_err(|e| format!("模拟按键失败：{e}"))?;
+            let clicks = (0..steps).try_for_each(|_| {
+                enigo
+                    .key(Key::LeftArrow, Direction::Click)
+                    .map_err(|e| format!("模拟按键失败：{e}"))
+            });
+            let release = enigo
+                .key(Key::Shift, Direction::Release)
+                .map_err(|e| format!("释放按键失败：{e}"));
+            clicks.and(release)
+        })
+        .await
+        .map_err(|e| format!("按键任务失败：{e}"))?
+    }
 }
 
 #[tauri::command]

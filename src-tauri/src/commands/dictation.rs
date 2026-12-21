@@ -110,7 +110,67 @@ pub(crate) fn resolve_application_identity(
             window_title: None,
         })
     }
-    #[cfg(not(any(windows, target_os = "macos")))]
+    #[cfg(target_os = "linux")]
+    {
+        if !path.is_file() {
+            return Err("请选择有效的可执行文件或 .desktop 启动项".into());
+        }
+        let file_name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| "无法读取应用程序文件名".to_string())?;
+        if path
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("desktop"))
+        {
+            let content =
+                std::fs::read_to_string(&path).map_err(|e| format!("读取启动项失败：{e}"))?;
+            let mut name = None;
+            let mut exec = None;
+            for line in content.lines() {
+                let line = line.trim();
+                if let Some(value) = line.strip_prefix("Name=") {
+                    if name.is_none() {
+                        name = Some(value.trim().to_string());
+                    }
+                } else if let Some(value) = line.strip_prefix("Exec=") {
+                    exec = Some(value.trim().to_string());
+                }
+            }
+            let exec_name = exec
+                .unwrap_or_default()
+                .split_whitespace()
+                .next()
+                .map(|token| token.trim_matches('"').to_string())
+                .filter(|token| !token.is_empty())
+                .and_then(|token| {
+                    std::path::Path::new(&token)
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .map(str::to_string)
+                })
+                .unwrap_or_else(|| file_name.to_string());
+            let app_name = name
+                .filter(|name| !name.is_empty())
+                .unwrap_or_else(|| exec_name.clone());
+            return Ok(crate::active_app_context::AppIdentity {
+                process_name: exec_name,
+                app_name,
+                window_title: None,
+            });
+        }
+        let app_name = path
+            .file_stem()
+            .and_then(|name| name.to_str())
+            .unwrap_or(file_name)
+            .to_string();
+        Ok(crate::active_app_context::AppIdentity {
+            process_name: file_name.to_string(),
+            app_name,
+            window_title: None,
+        })
+    }
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
     {
         let _ = path;
         Err("当前平台不支持从本地选择应用程序".into())
@@ -201,14 +261,31 @@ pub(crate) async fn write_clipboard_text_inner(text: String) -> Result<(), Strin
         crate::windows_native::wait_clipboard_restored();
         #[cfg(target_os = "macos")]
         crate::macos_native::wait_clipboard_restored();
-        let mut clipboard =
-            arboard::Clipboard::new().map_err(|error| format!("打开剪贴板失败：{error}"))?;
-        clipboard
-            .set_text(text)
-            .map_err(|error| format!("写入剪贴板失败：{error}"))
+        #[cfg(target_os = "linux")]
+        {
+            return crate::linux_native::clipboard::write_text(&text);
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let mut clipboard =
+                arboard::Clipboard::new().map_err(|error| format!("打开剪贴板失败：{error}"))?;
+            clipboard
+                .set_text(text)
+                .map_err(|error| format!("写入剪贴板失败：{error}"))
+        }
     })
     .await
     .map_err(|error| format!("剪贴板任务失败：{error}"))?
+}
+
+/// Linux 非 KDE Wayland 下 portal 逐字输入无法处理非 ASCII，实际执行前切到粘贴方式。
+pub(crate) fn effective_inject_method(method: String, text: &str) -> String {
+    #[cfg(target_os = "linux")]
+    if method == "type" && crate::linux_native::input::portal_input_needs_paste(text) {
+        return "paste".to_string();
+    }
+    let _ = text;
+    method
 }
 
 /// 把文本注入当前拥有键盘焦点的窗口。
@@ -233,7 +310,7 @@ pub(crate) async fn inject_text_with_policy(
     if text.is_empty() {
         return Ok(());
     }
-    let method = method.unwrap_or_else(|| "paste".to_string());
+    let method = effective_inject_method(method.unwrap_or_else(|| "paste".to_string()), &text);
     let char_count = text.chars().count();
     dlog!("[inject] 开始注入：方式={method}，{char_count} 字");
     let result = tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
@@ -242,17 +319,17 @@ pub(crate) async fn inject_text_with_policy(
             crate::windows_native::wait_clipboard_restored();
             #[cfg(target_os = "macos")]
             crate::macos_native::wait_clipboard_restored();
-            let mut clipboard =
-                arboard::Clipboard::new().map_err(|e| format!("打开剪贴板失败: {e}"))?;
-            clipboard
-                .set_text(text.clone())
-                .map_err(|e| format!("写入剪贴板失败: {e}"))?;
+            // 逐字输入不经过剪贴板；不要先把结果写进去再输入。
             if method == "type" {
                 #[cfg(target_os = "macos")]
                 {
                     return crate::macos_native::type_text(&text);
                 }
-                #[cfg(not(target_os = "macos"))]
+                #[cfg(target_os = "linux")]
+                {
+                    return crate::linux_native::input::type_text(&text);
+                }
+                #[cfg(not(any(target_os = "macos", target_os = "linux")))]
                 {
                     let mut enigo = Enigo::new(&EnigoSettings {
                         windows_dw_extra_info: Some(crate::hotkey::INTERNAL_EXTRA_INFO),
@@ -261,6 +338,16 @@ pub(crate) async fn inject_text_with_policy(
                     .map_err(|e| format!("初始化输入失败: {e}"))?;
                     return enigo.text(&text).map_err(|e| format!("模拟输入失败: {e}"));
                 }
+            }
+            #[cfg(target_os = "linux")]
+            crate::linux_native::clipboard::write_text(&text)?;
+            #[cfg(not(target_os = "linux"))]
+            {
+                let mut clipboard =
+                    arboard::Clipboard::new().map_err(|e| format!("打开剪贴板失败: {e}"))?;
+                clipboard
+                    .set_text(text.clone())
+                    .map_err(|e| format!("写入剪贴板失败: {e}"))?;
             }
             std::thread::sleep(Duration::from_millis(60));
             #[cfg(target_os = "macos")]
@@ -279,7 +366,11 @@ pub(crate) async fn inject_text_with_policy(
             {
                 return crate::macos_native::type_text(&text);
             }
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(target_os = "linux")]
+            {
+                return crate::linux_native::input::type_text(&text);
+            }
+            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
             {
                 let mut enigo = Enigo::new(&EnigoSettings {
                     windows_dw_extra_info: Some(crate::hotkey::INTERNAL_EXTRA_INFO),
@@ -305,7 +396,30 @@ pub(crate) async fn inject_text_with_policy(
             return crate::windows_native::paste_text(&text);
         }
 
-        #[cfg(not(any(target_os = "macos", windows)))]
+        #[cfg(target_os = "linux")]
+        {
+            // paste 模式
+            let previous = crate::linux_native::clipboard::read_text().ok().flatten();
+            crate::linux_native::clipboard::write_text(&text)?;
+            // 给系统一点时间让剪贴板生效。
+            std::thread::sleep(Duration::from_millis(60));
+
+            let paste_result = send_paste_shortcut();
+
+            // 等目标窗口完成粘贴后再还原剪贴板，避免把内容清掉。发送失败时也要
+            // 立即还原，不能把识别结果意外留在用户剪贴板里。
+            if paste_result.is_ok() {
+                std::thread::sleep(Duration::from_millis(180));
+            }
+            if let Some(prev) = previous {
+                let _ = crate::linux_native::clipboard::write_text(&prev);
+            } else {
+                let _ = crate::linux_native::clipboard::clear();
+            }
+            paste_result
+        }
+
+        #[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
         {
             // paste 模式
             let mut clipboard =
@@ -342,36 +456,51 @@ pub(crate) async fn inject_text_with_policy(
 
 #[cfg(not(any(target_os = "macos", windows)))]
 fn send_keep_result_paste_shortcut() -> Result<(), String> {
-    use enigo::{Direction, Enigo, Key, Keyboard, Settings};
-    let mut enigo = Enigo::new(&Settings::default()).map_err(|e| format!("初始化输入失败: {e}"))?;
-    let modifier = Key::Control;
-    enigo
-        .key(modifier, Direction::Press)
-        .map_err(|e| format!("模拟粘贴失败: {e}"))?;
-    let click = enigo
-        .key(Key::Unicode('v'), Direction::Click)
-        .map_err(|e| format!("模拟粘贴失败: {e}"));
-    let release = enigo
-        .key(modifier, Direction::Release)
-        .map_err(|e| format!("释放粘贴按键失败: {e}"));
-    click?;
-    release
+    #[cfg(target_os = "linux")]
+    {
+        return crate::linux_native::input::paste_shortcut();
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        use enigo::{Direction, Enigo, Key, Keyboard, Settings};
+        let mut enigo =
+            Enigo::new(&Settings::default()).map_err(|e| format!("初始化输入失败: {e}"))?;
+        let modifier = Key::Control;
+        enigo
+            .key(modifier, Direction::Press)
+            .map_err(|e| format!("模拟粘贴失败: {e}"))?;
+        let click = enigo
+            .key(Key::Unicode('v'), Direction::Click)
+            .map_err(|e| format!("模拟粘贴失败: {e}"));
+        let release = enigo
+            .key(modifier, Direction::Release)
+            .map_err(|e| format!("释放粘贴按键失败: {e}"));
+        click?;
+        release
+    }
 }
 
 #[cfg(not(any(target_os = "macos", windows)))]
 fn send_paste_shortcut() -> Result<(), String> {
-    let mut enigo =
-        Enigo::new(&EnigoSettings::default()).map_err(|e| format!("初始化输入失败: {e}"))?;
-    enigo
-        .key(Key::Control, Direction::Press)
-        .map_err(|e| format!("模拟粘贴失败: {e}"))?;
-    enigo
-        .key(Key::Unicode('v'), Direction::Click)
-        .map_err(|e| format!("模拟粘贴失败: {e}"))?;
-    enigo
-        .key(Key::Control, Direction::Release)
-        .map_err(|e| format!("模拟粘贴失败: {e}"))?;
-    Ok(())
+    #[cfg(target_os = "linux")]
+    {
+        return crate::linux_native::input::paste_shortcut();
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let mut enigo =
+            Enigo::new(&EnigoSettings::default()).map_err(|e| format!("初始化输入失败: {e}"))?;
+        enigo
+            .key(Key::Control, Direction::Press)
+            .map_err(|e| format!("模拟粘贴失败: {e}"))?;
+        enigo
+            .key(Key::Unicode('v'), Direction::Click)
+            .map_err(|e| format!("模拟粘贴失败: {e}"))?;
+        enigo
+            .key(Key::Control, Direction::Release)
+            .map_err(|e| format!("模拟粘贴失败: {e}"))?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]

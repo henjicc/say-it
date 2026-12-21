@@ -412,9 +412,19 @@ fn read_clipboard_text_best_effort() -> String {
     crate::windows_native::wait_clipboard_restored();
     #[cfg(target_os = "macos")]
     crate::macos_native::wait_clipboard_restored();
-    arboard::Clipboard::new()
-        .and_then(|mut clipboard| clipboard.get_text())
-        .unwrap_or_default()
+    #[cfg(target_os = "linux")]
+    {
+        return crate::linux_native::clipboard::read_text()
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        arboard::Clipboard::new()
+            .and_then(|mut clipboard| clipboard.get_text())
+            .unwrap_or_default()
+    }
 }
 
 /// 渲染快捷短语中的动态变量（单次扫描，避免剪贴板内容触发二次展开）。

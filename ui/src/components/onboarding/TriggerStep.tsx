@@ -11,7 +11,7 @@ import { PermissionCallout } from "@/features/onboarding/PermissionCallout";
 import type { SetupPermissionsState } from "@/features/onboarding/permissions";
 import { useT } from "@/i18n";
 import { cn } from "@/lib/cn";
-import { isMacOS } from "@/lib/platform";
+import { isLinux, isMacOS } from "@/lib/platform";
 import { useDictationStore } from "@/store/useDictationStore";
 
 interface KeyPreset {
@@ -33,6 +33,13 @@ const WIN_KEY_PRESETS: readonly KeyPreset[] = [
   { id: "caps", combo: { keyCode: "CapsLock", ...EMPTY_MODS }, cap: "CapsLock", isCaps: true },
   { id: "alt-space", combo: { ...EMPTY_MODS, keyCode: "Space", alt: true }, cap: "Alt + Space" },
   { id: "ctrl-space", combo: { ...EMPTY_MODS, keyCode: "Space", ctrl: true }, cap: "Ctrl + Space" },
+];
+
+// Linux 下 CapsLock 会触发系统大写锁定，Ctrl+Space 是 fcitx5 默认切换键，均不可用。
+const LINUX_KEY_PRESETS: readonly KeyPreset[] = [
+  { id: "ctrl-shift-space", combo: { ...EMPTY_MODS, keyCode: "Space", ctrl: true, shift: true }, cap: "Ctrl + Shift + Space" },
+  { id: "ctrl-alt-space", combo: { ...EMPTY_MODS, keyCode: "Space", ctrl: true, alt: true }, cap: "Ctrl + Alt + Space" },
+  { id: "alt-space", combo: { ...EMPTY_MODS, keyCode: "Space", alt: true }, cap: "Alt + Space" },
 ];
 
 const DEMO_WAVE_HEIGHTS = [8, 14, 16, 10, 15, 9];
@@ -87,15 +94,15 @@ export function TriggerStep({
     return () => window.clearInterval(timer);
   }, []);
 
-  const presets = isMacOS ? MAC_KEY_PRESETS : WIN_KEY_PRESETS;
+  const presets = isMacOS ? MAC_KEY_PRESETS : isLinux ? LINUX_KEY_PRESETS : WIN_KEY_PRESETS;
   const effectiveShortcut: ShortcutCombo = pendingCapsLock
     ? { keyCode: "CapsLock", ...EMPTY_MODS }
     : shortcut;
   const activePreset = presets.find((preset) => matchesShortcut(effectiveShortcut, preset.combo));
-  const defaultCap = isMacOS ? "Fn" : "CapsLock";
+  const defaultCap = isMacOS ? "Fn" : isLinux ? "Ctrl + Shift + Space" : "CapsLock";
   const capText = activePreset?.cap || shortcutLabel(effectiveShortcut) || defaultCap;
   const isCaps = activePreset?.isCaps || matchesShortcut(effectiveShortcut, { keyCode: "CapsLock", ...EMPTY_MODS });
-  const capsHoldUnsupported = isMacOS && effectiveShortcut.keyCode === "CapsLock";
+  const capsHoldUnsupported = (isMacOS || isLinux) && effectiveShortcut.keyCode === "CapsLock";
   const needsInputMonitoring = permissions.needed
     && effectiveShortcut.keyCode === "CapsLock"
     && !permissions.inputMonitoringReady;

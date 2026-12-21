@@ -1,6 +1,6 @@
 #[cfg(any(windows, target_os = "macos"))]
 mod cursor_overlay;
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 mod debug;
 mod dynamic;
 mod redact;
@@ -23,7 +23,7 @@ mod uia_point;
 mod normalize;
 #[cfg(windows)]
 mod ocr;
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 mod ocr_layout;
 #[cfg(windows)]
 mod screen_capture;
@@ -42,7 +42,7 @@ use tokio::sync::oneshot::error::TryRecvError;
 
 const MAX_CONCURRENT_CAPTURES: usize = 4;
 
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 pub(crate) use debug::{
     request_debug_capture, reset_debug_capture, set_debug_capture_overrides, DEBUG_STATE_EVENT,
 };
@@ -455,7 +455,7 @@ impl ContextCaptureService {
         }
     }
 
-    #[cfg(any(windows, target_os = "macos"))]
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
     pub(crate) fn begin_debug_capture(
         &self,
         target: ActivationTarget,
@@ -472,7 +472,7 @@ impl ContextCaptureService {
         // 和听写一样：先读软件文字，不足阈值时再截图识别补全。
         let supplement = match options.method {
             ActiveAppContextExtractionMethod::NativeText
-                if cfg!(any(windows, target_os = "macos")) =>
+                if cfg!(any(windows, target_os = "macos", target_os = "linux")) =>
             {
                 Supplement::Merged(options.ocr_provider.clone())
             }
@@ -586,7 +586,7 @@ impl ContextCaptureService {
         }
     }
 
-    #[cfg(any(windows, target_os = "macos", test))]
+    #[cfg(any(windows, target_os = "macos", target_os = "linux", test))]
     pub(crate) async fn resolve(&self, handle: ContextCaptureHandle) -> CapturedActiveAppContext {
         let max_wait = handle.deadline.saturating_duration_since(handle.started);
         self.resolve_with_wait(handle, max_wait).await
@@ -896,10 +896,10 @@ pub(crate) fn shutdown() {
     }
 }
 
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 pub(crate) fn reset_debug_capture() {}
 
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 pub(crate) fn set_debug_capture_overrides(
     _ocr_model: Option<String>,
     _max_capture_side: Option<u32>,

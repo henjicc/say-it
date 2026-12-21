@@ -3917,6 +3917,7 @@ async fn finalize(app: AppHandle, epoch: u64) {
         );
         (processed, raw_text, active_app_context, smart_applied, learned.rule_ids)
     };
+    let method = crate::commands::dictation::effective_inject_method(method, &processed);
     if !finalize_session_is_current(&state, epoch, active_app_context_cancellation.as_ref()) {
         cleanup_stale_finalize(&state, lease, temp_path);
         return;
@@ -4169,7 +4170,23 @@ async fn finalize(app: AppHandle, epoch: u64) {
                 }
                 Err(error) => Err(error),
             },
-            None => Err("语音输入开始时的目标窗口已丢失".into()),
+            None => {
+                #[cfg(target_os = "linux")]
+                if !trigger.is_floating_orb() && crate::linux_native::supports_targetless_injection() {
+                    play_cue_async(app.clone(), "end", &prefs);
+                    end_cue_played = true;
+                    if !inline_demo {
+                        let _ = crate::desktop::set_indicator_state(app.clone(), "hidden".into());
+                    }
+                    inject_text_inner(processed.clone(), Some(method.clone())).await
+                } else {
+                    Err("语音输入开始时的目标窗口已丢失".into())
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    Err("语音输入开始时的目标窗口已丢失".into())
+                }
+            }
         }
     };
     // 结果本该直接上屏（听写、翻译输入、可编辑选区的改写）却注入不了时，留在剪贴板并提示粘贴；
@@ -4401,6 +4418,7 @@ async fn finalize(app: AppHandle, epoch: u64) {
     );
     let _ = crate::application::history::record_usage(&app, &processed, recorded_duration_ms);
     hotkey::set_dictation_active(false);
+    let typed_without_clipboard = method == "type";
     if trigger.is_floating_orb() {
         if !used_clipboard_fallback && !processed.is_empty() {
             if let Some(target) = activation_target {
@@ -4442,9 +4460,19 @@ async fn finalize(app: AppHandle, epoch: u64) {
                 (crate::i18n::tr3("未识别到内容", "未辨識到內容", "No speech detected"), 2000)
             } else if submit_enter_target.is_some() {
                 // 悬浮球需要保持展示到快捷回车窗口结束，用户才有机会点击。
-                (crate::i18n::tr3("已完成并复制", "已完成並複製", "Done & copied"), crate::desktop::ORB_SUBMIT_ENTER_WINDOW_MS)
+                let message = if typed_without_clipboard {
+                    crate::i18n::tr3("已完成", "已完成", "Done")
+                } else {
+                    crate::i18n::tr3("已完成并复制", "已完成並複製", "Done & copied")
+                };
+                (message, crate::desktop::ORB_SUBMIT_ENTER_WINDOW_MS)
             } else {
-                (crate::i18n::tr3("已完成并复制", "已完成並複製", "Done & copied"), 1200)
+                let message = if typed_without_clipboard {
+                    crate::i18n::tr3("已完成", "已完成", "Done")
+                } else {
+                    crate::i18n::tr3("已完成并复制", "已完成並複製", "Done & copied")
+                };
+                (message, 1200)
             };
             crate::desktop::complete_floating_orb(
                 app.clone(),

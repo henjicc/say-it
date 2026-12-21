@@ -174,7 +174,22 @@ fn permission_check(app: &AppHandle) -> SetupCheckResult {
             None,
         )
     }
-    #[cfg(not(any(windows, target_os = "macos")))]
+    #[cfg(target_os = "linux")]
+    {
+        let _ = app;
+        check(
+            "permissions",
+            "ready",
+            tr3("系统权限", "系統權限", "System Permissions"),
+            tr3(
+                "Linux 基础语音输入无需额外授权（X11 会话需允许合成键鼠事件）",
+                "Linux 基礎語音輸入無需額外授權（X11 工作階段需允許合成鍵鼠事件）",
+                "Basic dictation on Linux requires no extra permission (X11 sessions must allow synthetic input)",
+            ),
+            None,
+        )
+    }
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
     {
         let _ = app;
         check(
@@ -601,7 +616,128 @@ fn hardware_probe() -> HardwareProbe {
     }
 }
 
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(target_os = "linux")]
+fn hardware_probe() -> HardwareProbe {
+    fn memory_kb(key: &str) -> Option<u64> {
+        let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+        text.lines().find_map(|line| {
+            let rest = line.strip_prefix(key)?;
+            rest.trim().trim_end_matches("kB").trim().parse::<u64>().ok()
+        })
+    }
+    let memory_mb = memory_kb("MemTotal:").unwrap_or(0).div_ceil(1024);
+    let memory_available_mb = memory_kb("MemAvailable:").map(|kb| kb.div_ceil(1024));
+    fn read_u64(path: std::path::PathBuf) -> Option<u64> {
+        std::fs::read_to_string(path).ok()?.trim().parse().ok()
+    }
+    // 驱动未提供 nvidia-smi（AMD/Intel/ nouveau 等）时，从 DRM 设备表和 amdgpu 的显存读数兜底。
+    fn drm_gpus(memory_mb: u64, memory_available_mb: u64) -> Vec<(String, u64, u64, bool)> {
+        let Ok(entries) = std::fs::read_dir("/sys/class/drm") else {
+            return Vec::new();
+        };
+        let mut gpus = Vec::new();
+        for entry in entries.flatten() {
+            let file_name = entry.file_name();
+            let file_name = file_name.to_string_lossy();
+            let Some(suffix) = file_name.strip_prefix("card") else {
+                continue;
+            };
+            if suffix.is_empty() || !suffix.chars().all(|ch| ch.is_ascii_digit()) {
+                continue;
+            }
+            let device = entry.path().join("device");
+            let Ok(vendor_raw) = std::fs::read_to_string(device.join("vendor")) else {
+                continue;
+            };
+            let vendor = vendor_raw.trim().to_ascii_lowercase();
+            let driver = std::fs::read_to_string(device.join("uevent"))
+                .ok()
+                .and_then(|text| {
+                    text.lines().find_map(|line| {
+                        line.strip_prefix("DRIVER=").map(str::trim).map(str::to_string)
+                    })
+                })
+                .unwrap_or_default();
+            let label = match vendor.as_str() {
+                "0x10de" => "NVIDIA GPU",
+                "0x1002" => "AMD Radeon",
+                "0x8086" => "Intel Graphics",
+                _ if !driver.is_empty() => "GPU",
+                _ => continue,
+            };
+            let vram_total = read_u64(device.join("mem_info_vram_total"))
+                .unwrap_or(0)
+                .div_ceil(1024 * 1024);
+            let vram_used = read_u64(device.join("mem_info_vram_used"))
+                .unwrap_or(0)
+                .div_ceil(1024 * 1024);
+            let unified = match vendor.as_str() {
+                "0x8086" => true,
+                "0x1002" => vram_total == 0 || vram_total < 2048,
+                _ => false,
+            };
+            let (memory, available) = if unified {
+                let cap = memory_mb.saturating_mul(2) / 3;
+                (cap, cap.min(memory_available_mb))
+            } else {
+                (vram_total, vram_total.saturating_sub(vram_used))
+            };
+            let name = if driver.is_empty() {
+                label.to_string()
+            } else {
+                format!("{label} ({driver})")
+            };
+            gpus.push((name, memory, available, unified));
+        }
+        gpus.sort_by(|left, right| {
+            left.3
+                .cmp(&right.3)
+                .then_with(|| right.1.cmp(&left.1))
+        });
+        gpus
+    }
+    let gpu = std::process::Command::new("nvidia-smi")
+        .args([
+            "--query-gpu=name,memory.total,memory.free",
+            "--format=csv,noheader,nounits",
+        ])
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .and_then(|output| {
+            let text = String::from_utf8_lossy(&output.stdout);
+            text.lines().find_map(|line| {
+                let mut parts = line.split(',').map(str::trim);
+                let name = parts.next()?.to_string();
+                let total = parts.next()?.parse::<u64>().ok()?;
+                let free = parts.next()?.parse::<u64>().ok()?;
+                Some((name, total, free, false))
+            })
+        })
+        .or_else(|| {
+            drm_gpus(memory_mb, memory_available_mb.unwrap_or(0))
+                .into_iter()
+                .next()
+        });
+    let (gpu_name, gpu_memory_mb, gpu_available_mb, unified_memory, gpu_probe_available) = match gpu {
+        Some((name, total, free, unified)) => (Some(name), total, free, unified, Some(free)),
+        None => (None, 0, 0, false, None),
+    };
+    HardwareProbe {
+        summary: HardwareSummary {
+            gpu_name,
+            gpu_memory_mb,
+            gpu_available_mb,
+            memory_mb,
+            memory_available_mb: memory_available_mb.unwrap_or(0),
+            unified_memory,
+        },
+        gpu_available_mb: gpu_probe_available,
+        memory_available_mb,
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 fn hardware_probe() -> HardwareProbe {
     HardwareProbe::default()
 }

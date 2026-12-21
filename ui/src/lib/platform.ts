@@ -4,13 +4,18 @@ const userAgent = navigator.userAgent;
 
 export const isMacOS = userAgent.includes("Macintosh");
 export const isWindows = userAgent.includes("Windows");
-export const defaultSubtitleFontFamily = isMacOS ? "PingFang SC" : "Microsoft YaHei";
+export const isLinux = userAgent.includes("Linux");
+export const defaultSubtitleFontFamily = isMacOS
+  ? "PingFang SC"
+  : isLinux
+    ? "Noto Sans CJK SC"
+    : "Microsoft YaHei";
 
 export function subtitleFontStack(fontFamily?: string) {
   const selected = (fontFamily || defaultSubtitleFontFamily)
     .replaceAll("\\", "\\\\")
     .replaceAll('"', '\\"');
-  return `"${selected}", "PingFang SC", "Microsoft YaHei", sans-serif`;
+  return `"${selected}", "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", sans-serif`;
 }
 
 export const defaultOcrModelId = "local-ppocr-v6-tiny";
@@ -29,4 +34,4 @@ export function getContextDebugShortcutHint(): string {
 
 export const shortcutModifierLabels = isMacOS
   ? { ctrl: "⌃", alt: "⌥", shift: "⇧", meta: "⌘" }
-  : { ctrl: "Ctrl", alt: "Alt", shift: "Shift", meta: "Win" };
+  : { ctrl: "Ctrl", alt: "Alt", shift: "Shift", meta: isLinux ? "Super" : "Win" };

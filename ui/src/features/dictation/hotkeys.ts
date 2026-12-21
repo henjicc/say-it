@@ -2,7 +2,7 @@ import { t } from "@/i18n";
 import { CMD, cmd, cmdSilent } from "@/lib/tauri";
 import { useDictationStore } from "@/store/useDictationStore";
 import { reportShortcutConflict } from "@/features/hotkeys/conflictFeedback";
-import { isMacOS, shortcutModifierLabels } from "@/lib/platform";
+import { isLinux, isMacOS, shortcutModifierLabels } from "@/lib/platform";
 
 type Tone = "" | "ok" | "err";
 
@@ -69,14 +69,16 @@ export const MAX_DICTATION_EXTRA_SHORTCUTS = 4;
 export const MAX_PROFILE_CONTEXT_NOTE_CHARS = 500;
 
 let hooks: HotkeyHooks = { setStatus: () => {} };
-let mainShortcut: ShortcutCombo = {
-  keyCode: isMacOS ? "Fn" : "CapsLock",
-  ctrl: false,
-  shift: false,
-  alt: false,
-  meta: false,
-  capsLock: false,
-};
+let mainShortcut: ShortcutCombo = isLinux
+  ? { keyCode: "Space", ctrl: true, shift: true, alt: false, meta: false, capsLock: false }
+  : {
+      keyCode: isMacOS ? "Fn" : "CapsLock",
+      ctrl: false,
+      shift: false,
+      alt: false,
+      meta: false,
+      capsLock: false,
+    };
 let dictInjectMethod: "paste" | "type" = "paste";
 let dictPressHoldMode = false;
 let dictExtraShortcuts: ExtraDictationShortcut[] = [];

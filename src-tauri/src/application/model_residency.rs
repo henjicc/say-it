@@ -845,9 +845,9 @@ fn ensure_watcher_started(app: AppHandle) {
             .name("sayit-vram-watcher".into())
             .spawn(move || run_windows_watcher(app));
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
-        tauri::async_runtime::spawn(run_macos_watcher(app));
+        tauri::async_runtime::spawn(run_polling_watcher(app));
     }
 }
 
@@ -1044,8 +1044,8 @@ fn run_windows_watcher(app: AppHandle) {
     }
 }
 
-#[cfg(target_os = "macos")]
-async fn run_macos_watcher(app: AppHandle) {
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+async fn run_polling_watcher(app: AppHandle) {
     let mut fast_recheck = false;
     loop {
         if runtime()

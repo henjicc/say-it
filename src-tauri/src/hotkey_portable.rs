@@ -71,6 +71,8 @@ pub(crate) fn is_native_tap_vk(vk: u16) -> bool {
 pub(crate) const INTERNAL_EXTRA_INFO: usize = 0x5341_5949_544B;
 #[cfg(target_os = "macos")]
 const CONTEXT_DEBUG_SHORTCUT: &str = "Control+Shift+F8";
+#[cfg(target_os = "linux")]
+const CONTEXT_DEBUG_SHORTCUT: &str = "Ctrl+Shift+F8";
 
 #[derive(Clone, Debug)]
 pub struct HotkeyBinding {
@@ -155,12 +157,37 @@ struct KeyboardTapHandle {
     monitor_media_key: bool,
 }
 
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy)]
+enum LinuxHotkeyBackend {
+    Kde,
+    Portal,
+    Tauri,
+}
+
+#[cfg(target_os = "linux")]
+fn linux_hotkey_backend() -> LinuxHotkeyBackend {
+    static BACKEND: OnceLock<LinuxHotkeyBackend> = OnceLock::new();
+    *BACKEND.get_or_init(|| {
+        if crate::linux_native::hotkey::available() {
+            return LinuxHotkeyBackend::Kde;
+        }
+        let is_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some()
+            || std::env::var("XDG_SESSION_TYPE").is_ok_and(|value| value == "wayland");
+        if is_wayland && crate::linux_native::portal_hotkey::available() {
+            LinuxHotkeyBackend::Portal
+        } else {
+            LinuxHotkeyBackend::Tauri
+        }
+    })
+}
+
 static APP: OnceLock<AppHandle> = OnceLock::new();
 static DICTATION_SHORTCUTS: OnceLock<Mutex<RegisteredSet>> = OnceLock::new();
 static SUBTITLE_SHORTCUT: OnceLock<Mutex<Option<String>>> = OnceLock::new();
 static DICTATION_ACTIVE: AtomicBool = AtomicBool::new(false);
 static CAPTURING: AtomicBool = AtomicBool::new(false);
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 static CONTEXT_DEBUG_ACTIVE: AtomicBool = AtomicBool::new(false);
 #[cfg(target_os = "macos")]
 static CAPS_LOCK_BINDINGS: OnceLock<Mutex<Vec<CapsLockBinding>>> = OnceLock::new();
@@ -252,15 +279,55 @@ pub fn set_dictation_active(active: bool) {
 }
 
 pub fn set_context_debug_active(active: bool) -> Result<(), String> {
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = active;
-        return Ok(());
-    }
     #[cfg(target_os = "macos")]
     {
-        set_macos_context_debug_active(active)
+        return set_macos_context_debug_active(active);
     }
+    #[cfg(target_os = "linux")]
+    {
+        return set_linux_context_debug_active(active);
+    }
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+    {
+        let _ = active;
+        Ok(())
+    }
+    #[cfg(windows)]
+    {
+        let _ = active;
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn set_linux_context_debug_active(active: bool) -> Result<(), String> {
+    let app = APP
+        .get()
+        .ok_or_else(|| "全局快捷键尚未初始化".to_string())?;
+    let previous = CONTEXT_DEBUG_ACTIVE.swap(active, Ordering::SeqCst);
+    if previous == active {
+        return Ok(());
+    }
+    if active {
+        let result = register_accelerator(
+            app,
+            CONTEXT_DEBUG_SHORTCUT,
+            "context-debug",
+            "当前软件上下文调试",
+            |app, pressed| {
+                if pressed && !CAPTURING.load(Ordering::SeqCst) {
+                    crate::active_app_context::request_debug_capture(app.clone());
+                }
+            },
+        );
+        if let Err(error) = result {
+            CONTEXT_DEBUG_ACTIVE.store(false, Ordering::SeqCst);
+            return Err(format!("注册上下文调试快捷键 Ctrl+Shift+F8 失败：{error}"));
+        }
+    } else {
+        unregister_accelerator(app, CONTEXT_DEBUG_SHORTCUT, "context-debug");
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "macos")]
@@ -470,21 +537,26 @@ fn register_bindings(app: &AppHandle, bindings: &[HotkeyBinding]) -> Result<Vec<
         let toggle_profile_id = group.toggle_profile_id;
         let press_hold_profile_id = group.press_hold_profile_id;
         let press_state = Arc::new(PortablePressState::default());
-        if let Err(error) =
-            app.global_shortcut()
-                .on_shortcut(shortcut.as_str(), move |app, _, event| {
-                    if is_capturing() {
-                        return;
-                    }
-                    dispatch_dictation_group_key(
-                        app,
-                        event.state == ShortcutState::Pressed,
-                        &press_state,
-                        &toggle_profile_id,
-                        &press_hold_profile_id,
-                    );
-                })
-        {
+        let action_unique = dictation_action_id(&shortcut);
+        let action_friendly = shortcut.clone();
+        if let Err(error) = register_accelerator(
+            app,
+            shortcut.as_str(),
+            &action_unique,
+            &action_friendly,
+            move |app, pressed| {
+                if is_capturing() {
+                    return;
+                }
+                dispatch_dictation_group_key(
+                    app,
+                    pressed,
+                    &press_state,
+                    &toggle_profile_id,
+                    &press_hold_profile_id,
+                );
+            },
+        ) {
             unregister_shortcuts(app, &shortcuts);
             return Err(format!("注册快捷键 {shortcut} 失败：{error}"));
         }
@@ -511,9 +583,94 @@ fn register_bindings(app: &AppHandle, bindings: &[HotkeyBinding]) -> Result<Vec<
     Ok(shortcuts)
 }
 
+fn fnv1a(text: &str) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for byte in text.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+fn dictation_action_id(shortcut: &str) -> String {
+    format!("dictation-{:016x}", fnv1a(shortcut))
+}
+
+fn subtitle_action_id(shortcut: &str) -> String {
+    format!("subtitle-{:016x}", fnv1a(shortcut))
+}
+
+pub(crate) fn assistant_action_id(
+    action: crate::application::assistant::AssistantAction,
+) -> String {
+    match action {
+        crate::application::assistant::AssistantAction::TranslateSpeech => {
+            "assistant-translate-speech".into()
+        }
+        crate::application::assistant::AssistantAction::EditSelection => {
+            "assistant-edit-selection".into()
+        }
+        crate::application::assistant::AssistantAction::Ask => "assistant-ask".into(),
+    }
+}
+
+/// 注册一个全局快捷键：KDE 会话走 KGlobalAccel；非 KDE Wayland 走 xdg portal；
+/// 其余（X11、macOS）走 Tauri 的 global-shortcut。
+pub(crate) fn register_accelerator(
+    app: &AppHandle,
+    shortcut: &str,
+    action_unique: &str,
+    action_friendly: &str,
+    callback: impl Fn(&AppHandle, bool) + Send + Sync + 'static,
+) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    match linux_hotkey_backend() {
+        LinuxHotkeyBackend::Kde => {
+            let app = app.clone();
+            return crate::linux_native::hotkey::register(
+                action_unique,
+                action_friendly,
+                shortcut,
+                move |pressed| callback(&app, pressed),
+            );
+        }
+        LinuxHotkeyBackend::Portal => {
+            let app = app.clone();
+            return crate::linux_native::portal_hotkey::register(
+                action_unique,
+                action_friendly,
+                shortcut,
+                move |pressed| callback(&app, pressed),
+            );
+        }
+        LinuxHotkeyBackend::Tauri => {}
+    }
+    app.global_shortcut()
+        .on_shortcut(shortcut, move |app, _, event| {
+            callback(app, event.state == ShortcutState::Pressed);
+        })
+        .map_err(|error| error.to_string())
+}
+
+pub(crate) fn unregister_accelerator(app: &AppHandle, shortcut: &str, action_unique: &str) {
+    #[cfg(target_os = "linux")]
+    match linux_hotkey_backend() {
+        LinuxHotkeyBackend::Kde => {
+            crate::linux_native::hotkey::unregister(action_unique);
+            return;
+        }
+        LinuxHotkeyBackend::Portal => {
+            crate::linux_native::portal_hotkey::unregister(action_unique);
+            return;
+        }
+        LinuxHotkeyBackend::Tauri => {}
+    }
+    let _ = app.global_shortcut().unregister(shortcut);
+}
+
 fn unregister_shortcuts(app: &AppHandle, shortcuts: &[String]) {
     for shortcut in shortcuts {
-        let _ = app.global_shortcut().unregister(shortcut.as_str());
+        unregister_accelerator(app, shortcut.as_str(), &dictation_action_id(shortcut));
     }
 }
 
@@ -563,16 +720,22 @@ pub fn set_hotkeys(bindings: &[HotkeyBinding]) -> Result<(), String> {
 }
 
 fn register_subtitle_shortcut(app: &AppHandle, shortcut: &str) -> Result<(), String> {
-    app.global_shortcut()
-        .on_shortcut(shortcut, |app, _, event| {
+    let action_unique = subtitle_action_id(shortcut);
+    register_accelerator(
+        app,
+        shortcut,
+        &action_unique,
+        shortcut,
+        |app, pressed| {
             if is_capturing() {
                 return;
             }
-            if event.state == ShortcutState::Pressed {
+            if pressed {
                 crate::application::subtitles::request_toggle(app.clone());
             }
-        })
-        .map_err(|error| format!("注册跨平台字幕快捷键失败：{error}"))
+        },
+    )
+    .map_err(|error| format!("注册跨平台字幕快捷键失败：{error}"))
 }
 
 pub fn set_subtitle_hotkey(vk: u16, mods: u8) -> Result<(), String> {
@@ -592,7 +755,7 @@ pub fn set_subtitle_hotkey(vk: u16, mods: u8) -> Result<(), String> {
     if is_native_tap_vk(vk) {
         let previous_global = current.take();
         if let Some(old) = &previous_global {
-            let _ = app.global_shortcut().unregister(old.as_str());
+            unregister_accelerator(app, old.as_str(), &subtitle_action_id(old));
         }
         if let Err(error) = configure_native_subtitle_binding(Some((vk, mods))) {
             if let Some(old) = previous_global {
@@ -615,7 +778,7 @@ pub fn set_subtitle_hotkey(vk: u16, mods: u8) -> Result<(), String> {
     configure_native_subtitle_binding(None)?;
     let previous = current.take();
     if let Some(old) = &previous {
-        let _ = app.global_shortcut().unregister(old.as_str());
+        unregister_accelerator(app, old.as_str(), &subtitle_action_id(old));
     }
     if let Err(error) = register_subtitle_shortcut(app, &shortcut) {
         #[cfg(target_os = "macos")]
@@ -661,6 +824,12 @@ pub fn clear_subtitle_hotkey() {
 
 pub fn set_capturing(active: bool) {
     CAPTURING.store(active, Ordering::SeqCst);
+    #[cfg(target_os = "linux")]
+    match linux_hotkey_backend() {
+        LinuxHotkeyBackend::Kde => crate::linux_native::hotkey::set_capturing(active),
+        LinuxHotkeyBackend::Portal => crate::linux_native::portal_hotkey::set_capturing(active),
+        LinuxHotkeyBackend::Tauri => {}
+    }
     #[cfg(target_os = "macos")]
     {
         if active {
@@ -1515,7 +1684,7 @@ fn unregister(slot: Option<&Mutex<Option<String>>>) {
     let Some(app) = APP.get() else { return };
     let Some(slot) = slot else { return };
     if let Some(shortcut) = slot.lock().expect("shortcut lock").take() {
-        let _ = app.global_shortcut().unregister(shortcut.as_str());
+        unregister_accelerator(app, shortcut.as_str(), &subtitle_action_id(&shortcut));
     }
 }
 

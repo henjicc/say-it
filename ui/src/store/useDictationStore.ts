@@ -1,6 +1,6 @@
 import { create } from "zustand";
 import { t } from "@/i18n";
-import { isMacOS } from "@/lib/platform";
+import { isLinux, isMacOS } from "@/lib/platform";
 import type { DictationProfile, ExtraDictationShortcut, ShortcutCombo } from "@/features/dictation/hotkeys";
 
 type Tone = "" | "ok" | "err";
@@ -60,11 +60,13 @@ export const useDictationStore = create<DictationState>(() => ({
   log: "",
   phase: "idle",
   recording: false,
-  shortcutLabel: isMacOS ? "Fn" : "Caps Lock",
-  shortcut: { keyCode: isMacOS ? "Fn" : "CapsLock", ctrl: false, shift: false, alt: false, meta: false, capsLock: false },
+  shortcutLabel: isMacOS ? "Fn" : isLinux ? "Ctrl + Shift + Space" : "Caps Lock",
+  shortcut: isLinux
+    ? { keyCode: "Space", ctrl: true, shift: true, alt: false, meta: false, capsLock: false }
+    : { keyCode: isMacOS ? "Fn" : "CapsLock", ctrl: false, shift: false, alt: false, meta: false, capsLock: false },
   extraShortcuts: [],
   profiles: [],
-  injectMethod: "paste",
+  injectMethod: isLinux ? "type" : "paste",
   pressHoldMode: false,
   activeAppContext: undefined,
 }));

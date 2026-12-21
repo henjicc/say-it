@@ -25,7 +25,7 @@ import {
 import { ApiKeyLink } from "@/features/settings/apiKeyLinks";
 import { useT } from "@/i18n";
 import { cn } from "@/lib/cn";
-import { isMacOS } from "@/lib/platform";
+import { isLinux, isMacOS } from "@/lib/platform";
 import { useProviderStore, type AcpPresetStatus } from "@/store/useProviderStore";
 
 interface AskKeyPreset {
@@ -46,8 +46,14 @@ export const MAC_ASK_PRESETS: readonly AskKeyPreset[] = [
   { id: "ctrl-q", combo: { ...EMPTY_MODS, keyCode: "KeyQ", ctrl: true }, cap: "⌃ + Q" },
 ];
 
+// Linux 下 CapsLock 是系统大写锁定键，全局快捷键不能使用 CapsLock 修饰。
+export const LINUX_ASK_PRESETS: readonly AskKeyPreset[] = [
+  { id: "ctrl-alt-q", combo: { ...EMPTY_MODS, keyCode: "KeyQ", ctrl: true, alt: true }, cap: "Ctrl + Alt + Q" },
+  { id: "alt-q", combo: { ...EMPTY_MODS, keyCode: "KeyQ", alt: true }, cap: "Alt + Q" },
+];
+
 export function defaultAskShortcut(): ShortcutCombo {
-  return (isMacOS ? MAC_ASK_PRESETS[0] : WIN_ASK_PRESETS[0]).combo;
+  return (isMacOS ? MAC_ASK_PRESETS[0] : isLinux ? LINUX_ASK_PRESETS[0] : WIN_ASK_PRESETS[0]).combo;
 }
 
 const DEMO_WAVE_HEIGHTS = [8, 14, 10, 15, 9];
@@ -129,7 +135,7 @@ export function AssistantStep({
     return () => window.clearInterval(timer);
   }, [autoPlay]);
 
-  const presets = isMacOS ? MAC_ASK_PRESETS : WIN_ASK_PRESETS;
+  const presets = isMacOS ? MAC_ASK_PRESETS : isLinux ? LINUX_ASK_PRESETS : WIN_ASK_PRESETS;
   const activePreset = presets.find((item) => matchesShortcut(shortcut, item.combo));
   const capText = activePreset?.cap || shortcutLabel(shortcut) || presets[0].cap;
 

@@ -156,6 +156,13 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 ocr-rs = { version = "=2.3.2", default-features = false }
 # Linux 与 Windows/macOS 对齐：有 Vulkan 设备时 transcribe.cpp 走 GPU，无设备自动回退 CPU。
 transcribe-cpp = { version = "0.6.0", default-features = false, features = ["vulkan"] }
+x11rb = { version = "0.13", features = ["xinput"] }
+zbus = "5"
+# wayland-scanner 展开的协议代码引用 wayland-backend，需要保持直接依赖。
+wayland-backend = "0.3"
+wayland-client = "0.31"
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+wayland-scanner = "0.31"
 
 [features]
 default = ["custom-protocol"]

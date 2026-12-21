@@ -16,6 +16,8 @@ mod hotkey;
 #[cfg(not(windows))]
 #[path = "hotkey_portable.rs"]
 mod hotkey;
+#[cfg(target_os = "linux")]
+mod linux_native;
 mod i18n;
 mod ime;
 #[cfg(target_os = "macos")]
@@ -128,6 +130,8 @@ const MACOS_AUTOSTART_LABEL: &str = "com.henjicc.sayit.autostart";
 
 #[cfg(debug_assertions)]
 const DEV_SILENT_ENV: &str = "SAYIT_DEV_SILENT";
+/// 供非 KDE Wayland 合成器把全局快捷键直接绑定到 CLI 触发听写。
+const TOGGLE_DICTATION_ARG: &str = "--toggle-dictation";
 
 fn should_start_hidden(launched_via_autostart: bool, silent_start: bool) -> bool {
     launched_via_autostart && silent_start
@@ -318,6 +322,7 @@ fn main() {
 
     let app = builder
         .plugin(tauri_plugin_single_instance::init(|app, args, cwd| {
+            let toggle_dictation = args.iter().any(|arg| arg == TOGGLE_DICTATION_ARG);
             match application::plugin_management::queue_provider_plugin_imports(
                 app,
                 &args,
@@ -331,6 +336,10 @@ fn main() {
                 }
                 Ok(_) => {}
                 Err(error) => eprintln!("[plugin-import] 接收双击导入路径失败: {error}"),
+            }
+            if toggle_dictation {
+                application::dictation::request_toggle_with_profile(app.clone(), None);
+                return;
             }
             if let Err(error) = ensure_main_window(app) {
                 eprintln!("[window] 单实例唤起主窗口失败: {error}");
@@ -542,8 +551,13 @@ fn main() {
             // OBS 接入是可选能力；本地端口被占用时不影响既有桌面字幕功能，状态会在前端显示。
             let _ = start_obs_overlay_server(&state);
 
+            #[cfg(target_os = "linux")]
+            linux_native::start();
             hotkey::init(app.handle().clone());
             application::dictation::initialize(app.handle().clone());
+            if initial_args.iter().any(|arg| arg == TOGGLE_DICTATION_ARG) {
+                application::dictation::request_toggle_with_profile(app.handle().clone(), None);
+            }
             if let Err(error) = crate::desktop::mouse_gesture::initialize(&app.handle()) {
                 eprintln!("[mouse-gesture] 启动监听失败: {error}");
             }
@@ -1027,6 +1041,8 @@ fn handle_exit_events(app: &tauri::AppHandle, event: tauri::RunEvent) {
         tauri::RunEvent::ExitRequested { code: None, api, .. } => api.prevent_exit(),
         tauri::RunEvent::Exit => {
             desktop::restore_system_mute_if_active();
+            #[cfg(target_os = "linux")]
+            linux_native::shutdown();
             desktop::spout_subtitle::shutdown();
             ime::shutdown(app);
             application::model_residency::disable_until_restart();
