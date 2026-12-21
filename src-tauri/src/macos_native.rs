@@ -372,7 +372,6 @@ unsafe extern "C" {
     ) -> bool;
     fn sayit_macos_floating_orb_owns_pointer_event(ns_window: *mut c_void) -> bool;
     fn sayit_macos_pointer_is_over_dock() -> bool;
-    fn sayit_macos_paste_current_clipboard(error: *mut *mut c_char) -> bool;
     fn sayit_macos_paste_text(text: *const c_char, error: *mut *mut c_char) -> bool;
     fn sayit_macos_wait_clipboard_restored();
     fn sayit_macos_type_text(text: *const c_char, error: *mut *mut c_char) -> bool;
@@ -1325,17 +1324,6 @@ pub(crate) fn paste_text(text: &str) -> Result<(), String> {
 /// 等上一次异步粘贴把原剪贴板还原完再继续；其他后台剪贴板读写前调用，免得读到临时文字或被还原覆盖。
 pub(crate) fn wait_clipboard_restored() {
     unsafe { sayit_macos_wait_clipboard_restored() }
-}
-
-pub(crate) fn paste_current_clipboard() -> Result<(), String> {
-    let mut error = ptr::null_mut();
-    if unsafe { sayit_macos_paste_current_clipboard(&mut error) } {
-        Ok(())
-    } else {
-        Err(unsafe {
-            take_string(error).unwrap_or_else(|| "发送 macOS 粘贴快捷键失败".into())
-        })
-    }
 }
 
 pub(crate) fn type_text(text: &str) -> Result<(), String> {

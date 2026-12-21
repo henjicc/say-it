@@ -208,7 +208,7 @@ export const zhAssistant = {
   "assistant.orb.phase.recording": "聆听中…",
   "assistant.orb.phase.processing": "识别中…",
   "assistant.orb.phase.smartProcessing": "处理中…",
-  "assistant.orb.phase.success": "已完成并复制",
+  "assistant.orb.phase.success": "已完成",
   "assistant.orb.phase.fallback": "已复制，请粘贴",
   "assistant.orb.phase.error": "语音输入失败",
   "assistant.orb.phase.cancelled": "已取消",

@@ -5,7 +5,7 @@
 //! - 松手润色完成后：
 //!   - 轨道 A（`NativeIme`）：若当前前台仍处于原绑定的非密码框说吧输入法会话且终稿为单行，
 //!     直接通过 TSF 原生 `CommitText` 落字，全程不覆写系统剪贴板；
-//!   - 轨道 B（`Clipboard`）：若含换行、焦点已切走或原生提交失败，无缝回退至 `inject_text_with_policy`。
+//!   - 轨道 B（`Clipboard`）：若含换行、焦点已切走或原生提交失败，无缝回退至 `inject_text_inner`。
 
 use std::sync::Arc;
 

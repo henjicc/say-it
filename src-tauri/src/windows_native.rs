@@ -392,8 +392,9 @@ fn hand_over_offered_text(window: HWND) {
     }
 }
 
-/// 粘贴全程无人读取且本窗口仍是所有者时，把文字作为普通剪贴板内容实体化（清掉临时排除标记），
-/// 供用户直接 Ctrl+V 或从剪贴板历史找回；若已被其他程序接管则直接返回 `Ok(false)`。
+/// 粘贴全程无人读取且本窗口仍是所有者时，把文字实体化保留在当前剪贴板供用户直接 Ctrl+V，
+/// 同时保留瞬态排除标记避免被 Windows 剪贴板历史（Win+V）和第三方剪贴板管理器收录；
+/// 若已被其他程序接管则直接返回 `Ok(false)`。
 fn materialize_unread_text(window: HWND) -> Result<bool, String> {
     if unsafe { GetClipboardOwner() }.ok() != Some(window) {
         return Ok(false);
@@ -411,6 +412,13 @@ fn materialize_unread_text(window: HWND) -> Result<bool, String> {
     }
     let bytes: Vec<u8> = utf16.iter().flat_map(|unit| unit.to_ne_bytes()).collect();
     set_clipboard_bytes(CF_UNICODETEXT.0.into(), &bytes)?;
+    if let Err(error) = write_transient_markers() {
+        crate::application::diagnostics::event(
+            "warn",
+            "clipboard.materializeMarkerFailed",
+            serde_json::json!({ "error": error }),
+        );
+    }
     Ok(true)
 }
 
@@ -580,7 +588,7 @@ fn run_paste_worker(jobs: std::sync::mpsc::Receiver<PasteJob>) {
                 }
                 PasteRenderOutcome::NeverRendered => {
                     // 全程没有任何进程读取过文字，说明粘贴确定未生效：若本窗口仍是剪贴板所有者，
-                    // 把文字作为普通剪贴板内容实体化留存，不再用旧剪贴板覆盖。
+                    // 把文字实体化留在当前剪贴板（保留瞬态排除标记，不进入剪贴板历史），不再用旧剪贴板覆盖。
                     match materialize_unread_text(window) {
                         Ok(true) => {
                             crate::application::diagnostics::event(
@@ -612,7 +620,7 @@ fn paste_once(window: HWND, text: &str) -> Result<ClipboardSnapshot, String> {
     let pasted = offer_text(window, text).and_then(|()| {
         // 等待期间照常处理消息：剪贴板监视程序这时来读，不能让它卡住。
         pump_messages_until(Instant::now() + PASTE_KEY_DELAY, || false);
-        wait_interfering_modifiers_released(true)?;
+        wait_interfering_modifiers_released()?;
         OFFERED.with_borrow_mut(|offered| {
             if let Some(offered) = offered {
                 offered.keys_sent = true;
@@ -639,7 +647,7 @@ fn interfering_modifier_down() -> bool {
         .any(|vk| unsafe { GetAsyncKeyState(i32::from(vk.0)) } < 0)
 }
 
-fn wait_interfering_modifiers_released(pump_messages: bool) -> Result<(), String> {
+fn wait_interfering_modifiers_released() -> Result<(), String> {
     if !interfering_modifier_down() {
         return Ok(());
     }
@@ -650,11 +658,7 @@ fn wait_interfering_modifiers_released(pump_messages: bool) -> Result<(), String
             return Err("当前仍有 Alt/Shift/Win 键未松开，已取消模拟粘贴".into());
         }
         let step_end = (now + MODIFIER_WAIT_POLL).min(deadline);
-        if pump_messages {
-            pump_messages_until(step_end, || false);
-        } else {
-            std::thread::sleep(step_end.saturating_duration_since(now));
-        }
+        pump_messages_until(step_end, || false);
     }
     Ok(())
 }
@@ -697,12 +701,6 @@ fn press_paste_keys() -> Result<(), String> {
         return Err("模拟粘贴按键被系统拦截（目标窗口可能处于更高权限）".into());
     }
     Ok(())
-}
-
-/// 用于无需还原剪贴板的粘贴路径（如悬浮球），复用同一套修饰键等待与原生 Ctrl+V 发送逻辑。
-pub(crate) fn send_paste_shortcut() -> Result<(), String> {
-    wait_interfering_modifiers_released(false)?;
-    press_paste_keys()
 }
 
 /// 剪贴板上只登记文字格式，数据等读取时再交出；临时标记直接写入。

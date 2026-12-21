@@ -189,12 +189,6 @@ pub(crate) fn set_startup_settings(
     })
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ClipboardDisposition {
-    RestorePrevious,
-    KeepResult,
-}
-
 pub(crate) async fn write_clipboard_text_inner(text: String) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
         #[cfg(windows)]
@@ -211,23 +205,15 @@ pub(crate) async fn write_clipboard_text_inner(text: String) -> Result<(), Strin
     .map_err(|error| format!("剪贴板任务失败：{error}"))?
 }
 
-/// 把文本注入当前拥有键盘焦点的窗口。
-/// - paste：备份剪贴板 → 写入文本 → 模拟平台粘贴键 → 还原剪贴板（更适合长中文）。
-/// - type：逐字 Unicode 模拟输入。
-pub(crate) async fn inject_text_inner(text: String, method: Option<String>) -> Result<(), String> {
-    inject_text_with_policy(text, method, ClipboardDisposition::RestorePrevious).await
-}
-
 /// 实际上屏的文字：结尾换行不输入，免得在聊天框里触发发送。
 pub(crate) fn delivered_text(text: &str) -> &str {
     text.trim_end_matches(['\r', '\n'])
 }
 
-pub(crate) async fn inject_text_with_policy(
-    text: String,
-    method: Option<String>,
-    clipboard_disposition: ClipboardDisposition,
-) -> Result<(), String> {
+/// 把文本注入当前拥有键盘焦点的窗口。
+/// - paste：备份剪贴板 → 写入带瞬态排除标记的文本 → 模拟平台粘贴键 → 还原剪贴板（更适合长中文）。
+/// - type：逐字 Unicode 模拟输入，不触碰剪贴板。
+pub(crate) async fn inject_text_inner(text: String, method: Option<String>) -> Result<(), String> {
     let started = std::time::Instant::now();
     let text = delivered_text(&text).to_string();
     if text.is_empty() {
@@ -237,43 +223,6 @@ pub(crate) async fn inject_text_with_policy(
     let char_count = text.chars().count();
     dlog!("[inject] 开始注入：方式={method}，{char_count} 字");
     let result = tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
-        if clipboard_disposition == ClipboardDisposition::KeepResult {
-            #[cfg(windows)]
-            crate::windows_native::wait_clipboard_restored();
-            #[cfg(target_os = "macos")]
-            crate::macos_native::wait_clipboard_restored();
-            let mut clipboard =
-                arboard::Clipboard::new().map_err(|e| format!("打开剪贴板失败: {e}"))?;
-            clipboard
-                .set_text(text.clone())
-                .map_err(|e| format!("写入剪贴板失败: {e}"))?;
-            if method == "type" {
-                #[cfg(target_os = "macos")]
-                {
-                    return crate::macos_native::type_text(&text);
-                }
-                #[cfg(not(target_os = "macos"))]
-                {
-                    let mut enigo = Enigo::new(&EnigoSettings {
-                        windows_dw_extra_info: Some(crate::hotkey::INTERNAL_EXTRA_INFO),
-                        ..EnigoSettings::default()
-                    })
-                    .map_err(|e| format!("初始化输入失败: {e}"))?;
-                    return enigo.text(&text).map_err(|e| format!("模拟输入失败: {e}"));
-                }
-            }
-            std::thread::sleep(Duration::from_millis(60));
-            #[cfg(target_os = "macos")]
-            {
-                return crate::macos_native::paste_current_clipboard();
-            }
-            #[cfg(windows)]
-            {
-                return crate::windows_native::send_paste_shortcut();
-            }
-            #[cfg(not(any(target_os = "macos", windows)))]
-            return send_keep_result_paste_shortcut();
-        }
         if method == "type" {
             #[cfg(target_os = "macos")]
             {
@@ -338,24 +287,6 @@ pub(crate) async fn inject_text_with_policy(
     }
     crate::application::performance::record("text.injection", started.elapsed().as_millis() as u64);
     result
-}
-
-#[cfg(not(any(target_os = "macos", windows)))]
-fn send_keep_result_paste_shortcut() -> Result<(), String> {
-    use enigo::{Direction, Enigo, Key, Keyboard, Settings};
-    let mut enigo = Enigo::new(&Settings::default()).map_err(|e| format!("初始化输入失败: {e}"))?;
-    let modifier = Key::Control;
-    enigo
-        .key(modifier, Direction::Press)
-        .map_err(|e| format!("模拟粘贴失败: {e}"))?;
-    let click = enigo
-        .key(Key::Unicode('v'), Direction::Click)
-        .map_err(|e| format!("模拟粘贴失败: {e}"));
-    let release = enigo
-        .key(modifier, Direction::Release)
-        .map_err(|e| format!("释放粘贴按键失败: {e}"));
-    click?;
-    release
 }
 
 #[cfg(not(any(target_os = "macos", windows)))]
