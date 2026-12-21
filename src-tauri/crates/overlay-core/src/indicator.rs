@@ -96,6 +96,32 @@ const TEXT_SHRINK_HOLD_S: f32 = 0.6;
 /// 同时与已定稿文字保留轻柔的层次区分。
 const PREVIEW_TEXT_WEIGHT: f32 = 0.85;
 
+/// 听写预览窗（胶囊/文字框）的锚定位置。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum IndicatorPosition {
+    /// 固定在当前焦点显示器工作区底部居中（默认）。
+    #[default]
+    Bottom,
+    /// 唤起时锚定在鼠标指针附近，并钳制在所在显示器工作区内。
+    Cursor,
+}
+
+impl IndicatorPosition {
+    pub fn from_str(value: &str) -> Self {
+        if value == "cursor" {
+            Self::Cursor
+        } else {
+            Self::Bottom
+        }
+    }
+}
+
+/// 鼠标锚定模式下，可见内容与指针之间的上下留白（逻辑像素）。
+const CURSOR_GAP_ABOVE: f32 = 18.0;
+const CURSOR_GAP_BELOW: f32 = 24.0;
+/// 刚进入录音、尚未量出文字框时用于上方防溢出翻转的保守估算高度（逻辑像素）。
+const CURSOR_FALLBACK_TEXT_H: f32 = 40.0;
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
     Prepare,
@@ -111,6 +137,13 @@ pub enum Command {
         level: f32,
         peaks: Vec<f32>,
     },
+    /// 更新预览位置与是否显示底部录音波形/处理胶囊（不改变当前可见状态）。
+    SetStyle {
+        position: IndicatorPosition,
+        show_waveform: bool,
+    },
+    /// 写入唤起瞬间采样的鼠标物理屏幕坐标，供 `IndicatorPosition::Cursor` 定位。
+    SetCursorAnchor(Option<(i32, i32)>),
     /// 原生错误/结果通知：自定义文案，自动消失。
     ShowNotice(String),
     Hide,
@@ -235,6 +268,9 @@ pub struct Indicator<L> {
     /// 宿主能把指针事件交给胶囊时才允许点击跳过（Windows）；否则始终点击穿透。
     clickable: bool,
     interactive: bool,
+    position: IndicatorPosition,
+    show_waveform: bool,
+    cursor_anchor: Option<(i32, i32)>,
     text_target: TextTarget,
     /// 最近一次量出的几何；比 `text_target` 小时，从 `text_shrink_since` 起等满保持时间才收。
     text_measured: TextTarget,
@@ -284,6 +320,9 @@ impl<L> Indicator<L> {
             hovering: false,
             clickable: false,
             interactive: false,
+            position: IndicatorPosition::Bottom,
+            show_waveform: true,
+            cursor_anchor: None,
             text_target: TextTarget::default(),
             text_measured: TextTarget::default(),
             text_shrink_since: None,
@@ -308,6 +347,11 @@ impl<L> Indicator<L> {
     pub fn clickable(mut self) -> Self {
         self.clickable = true;
         self
+    }
+    /// 建窗时写入已保存的预览位置与波形开关，避免首帧闪烁。
+    pub fn set_initial_style(&mut self, position: IndicatorPosition, show_waveform: bool) {
+        self.position = position;
+        self.show_waveform = show_waveform;
     }
     fn reset_wave(&mut self) {
         self.wave_bars.clear();
@@ -357,16 +401,44 @@ impl<L> Indicator<L> {
     fn shows_skip_hint(&self) -> bool {
         self.hovering && self.state == Some(IndicatorState::SmartProcessing)
     }
-    /// 录音、识别、智能处理中胶囊接收指针（右键取消；录音左键结束、智能处理左键跳过）；
-    /// 通知等其余状态保持点击穿透。
+    /// 录音、识别、智能处理中且显示胶囊时接收指针（右键取消；录音左键结束、智能处理左键跳过）；
+    /// 隐藏波形胶囊或处于通知等状态时保持点击穿透，避免在鼠标附近挡住点击。
     fn sync_interactive(&mut self, ops: &mut Ops<IndicatorAction>) {
-        let want = self.clickable && self.state.is_some_and(IndicatorState::is_pill);
+        let want = self.clickable
+            && self.show_waveform
+            && self.state.is_some_and(IndicatorState::is_pill);
         if !self.allows_left_click() {
             self.hovering = false;
         }
         if want != self.interactive {
             self.interactive = want;
             ops.push(WindowOp::SetInteractive(want));
+        }
+    }
+    /// 是否绘制底部面板（录音波形/处理中点阵胶囊，或通知/剪贴板兜底面板）。
+    fn shows_pill_surface(&self) -> bool {
+        self.show_waveform || self.notice.x > 0.01 || self.shows_notice()
+    }
+    /// 是否存在仍在持续推进的胶囊动效（波形滚动或处理中扫描）。
+    fn pill_animating(&self) -> bool {
+        self.show_waveform && self.state.is_some_and(IndicatorState::is_pill)
+    }
+    fn visible_content_height(&self) -> f32 {
+        let bottom = Self::content_bottom();
+        let mut top = bottom;
+        if self.shows_pill_surface() {
+            top = top.min(self.pill_rect().top);
+        }
+        if self.notice.x > 0.01 {
+            top = top.min(bottom - self.notice_size.1);
+        }
+        if self.text_alpha.x > 0.01 {
+            top = top.min(self.text_rect().top);
+        }
+        if top < bottom {
+            bottom - top
+        } else {
+            CURSOR_FALLBACK_TEXT_H
         }
     }
     fn begin_exit(&mut self) -> Ops<IndicatorAction> {
@@ -544,10 +616,10 @@ impl<L> Indicator<L> {
     /// 每帧推进全部动画。
     fn tick_animations(&mut self, dt: f32, now: Instant) {
         self.settle_text_shrink(now);
-        if self.state == Some(IndicatorState::Recording) {
+        if self.show_waveform && self.state == Some(IndicatorState::Recording) {
             self.advance_wave(dt);
         }
-        if self.morph.x > 0.001 || self.morph_target() > 0.0 {
+        if self.show_waveform && (self.morph.x > 0.001 || self.morph_target() > 0.0) {
             self.scan_t += dt;
         }
         self.pill_w.step(self.pill_target(), dt, 260.0, 28.0);
@@ -610,8 +682,12 @@ impl<L> Indicator<L> {
     }
     fn text_rect(&self) -> Rect {
         let width = self.text_w.x;
-        let bottom =
-            self.pill_rect().top - STACK_GAP + (1.0 - self.text_alpha.x) * TEXT_ENTER_SLIDE;
+        let anchor_bottom = if self.shows_pill_surface() {
+            self.pill_rect().top - STACK_GAP
+        } else {
+            Self::content_bottom()
+        };
+        let bottom = anchor_bottom + (1.0 - self.text_alpha.x) * TEXT_ENTER_SLIDE;
         Rect::new(
             (LOGICAL_WIDTH - width) / 2.0,
             bottom - self.text_h.x,
@@ -706,6 +782,27 @@ impl<T: TextEngine> OverlayModel<T> for Indicator<T::Layout> {
                 self.push_wave_chunk(level, &peaks);
                 Vec::new()
             }
+            Command::SetStyle {
+                position,
+                show_waveform,
+            } => {
+                self.position = position;
+                self.show_waveform = show_waveform;
+                if !show_waveform {
+                    self.hovering = false;
+                    self.hover.snap(0.0);
+                }
+                let mut ops = Vec::new();
+                self.sync_interactive(&mut ops);
+                if self.state.is_some() {
+                    ops.push(WindowOp::Redraw);
+                }
+                ops
+            }
+            Command::SetCursorAnchor(anchor) => {
+                self.cursor_anchor = anchor;
+                Vec::new()
+            }
             Command::ShowNotice(text) => {
                 self.fresh_from = 0;
                 self.fresh_started = None;
@@ -792,21 +889,21 @@ impl<T: TextEngine> OverlayModel<T> for Indicator<T::Layout> {
         ops.push(WindowOp::Redraw);
         ops
     }
-    /// 录音波形与处理中扫描持续动画；其余状态只在弹簧、淡入或入退场未完成时要帧。
+    /// 录音波形与处理中扫描持续动画（仅在显示波形胶囊时）；其余状态只在弹簧、淡入或入退场未完成时要帧。
     /// 通知静止倒计时交给 `next_wakeup` 一次性唤醒，不在等待期间 60~120fps 空转。
     fn wants_frames(&self, _: Instant) -> bool {
         self.transition.is_animating()
-            || self.state.is_some_and(IndicatorState::is_pill)
+            || self.pill_animating()
             || self.fresh_started.is_some()
             || (self.state.is_some() && !self.springs_settled())
     }
     fn next_wakeup(&self, _: Instant) -> Option<Instant> {
         self.notice_deadline
     }
-    /// 通知/兜底状态且弹簧与文字淡入都落定时，入退场仅改窗口位移与整窗透明度，宿主可直接零重绘合成。
+    /// 非连续动画状态且弹簧与文字淡入都落定时，入退场仅改窗口位移与整窗透明度，宿主可直接零重绘合成。
     fn is_static_transition(&self) -> bool {
         self.transition.is_animating()
-            && !self.state.is_some_and(IndicatorState::is_pill)
+            && !self.pill_animating()
             && self.fresh_started.is_none()
             && self.springs_settled()
     }
@@ -820,8 +917,27 @@ impl<T: TextEngine> OverlayModel<T> for Indicator<T::Layout> {
         let scale = if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 };
         let width = (LOGICAL_WIDTH * scale).round() as i32;
         let height = (LOGICAL_HEIGHT * scale).round() as i32;
-        let x = cx.area.x + (cx.area.width - width) / 2;
-        let y = cx.area.bottom() - height - (OFFSET_Y * scale).round() as i32;
+        let (x, y) = match (self.position, self.cursor_anchor) {
+            (IndicatorPosition::Cursor, Some((cursor_x, cursor_y))) => {
+                let content_bottom_px = height - (WRAP_PADDING_BOTTOM * scale).round() as i32;
+                let content_h_px = (self.visible_content_height() * scale).round() as i32;
+                let content_top_offset = content_bottom_px - content_h_px;
+                let raw_x = cursor_x - width / 2;
+                let above_y = cursor_y - (CURSOR_GAP_ABOVE * scale).round() as i32 - content_bottom_px;
+                let raw_y = if above_y + content_top_offset < cx.area.y {
+                    cursor_y + (CURSOR_GAP_BELOW * scale).round() as i32 - content_top_offset
+                } else {
+                    above_y
+                };
+                let max_x = (cx.area.right() - width).max(cx.area.x);
+                let max_y = (cx.area.bottom() - height).max(cx.area.y);
+                (raw_x.clamp(cx.area.x, max_x), raw_y.clamp(cx.area.y, max_y))
+            }
+            _ => (
+                cx.area.x + (cx.area.width - width) / 2,
+                cx.area.bottom() - height - (OFFSET_Y * scale).round() as i32,
+            ),
+        };
         let visual = self.transition.visual();
         let slide = ((1.0 - visual) * TRANSITION_SLIDE_PX * scale).round() as i32;
         Some(FrameSpec {
@@ -835,21 +951,30 @@ impl<T: TextEngine> OverlayModel<T> for Indicator<T::Layout> {
     }
     fn dirty_bounds(&self) -> Option<Rect> {
         self.state?;
-        let mut rect = self.pill_rect();
+        let mut rect: Option<Rect> = None;
+        let mut include = |r: Rect| {
+            rect = Some(match rect {
+                Some(existing) => union_rect(existing, r),
+                None => r,
+            });
+        };
+        if self.shows_pill_surface() {
+            include(self.pill_rect());
+        }
         if self.text_alpha.x > 0.01 {
-            rect = union_rect(rect, self.text_rect());
+            include(self.text_rect());
         }
         if self.notice.x > 0.01 {
             let (width, height) = self.notice_size;
             let bottom = Self::content_bottom();
-            let notice_rect = Rect::new(
+            include(Rect::new(
                 (LOGICAL_WIDTH - width) / 2.0,
                 bottom - height,
                 (LOGICAL_WIDTH + width) / 2.0,
                 bottom,
-            );
-            rect = union_rect(rect, notice_rect);
+            ));
         }
+        let rect = rect?;
         const MARGIN: f32 = 2.0;
         Some(Rect::new(
             (rect.left - MARGIN).max(0.0),
@@ -860,7 +985,7 @@ impl<T: TextEngine> OverlayModel<T> for Indicator<T::Layout> {
     }
     fn hit(&self) -> HitMap {
         let mut map = HitMap::new(self.dpi);
-        if self.interactive && self.transition.visual() > 0.5 {
+        if self.interactive && self.show_waveform && self.transition.visual() > 0.5 {
             let pill = self.pill_rect();
             map.push(
                 PILL_ID,
@@ -879,10 +1004,13 @@ impl<T: TextEngine> OverlayModel<T> for Indicator<T::Layout> {
         if self.state.is_none() {
             return Vec::new();
         }
-        let mut shapes = vec![Shape::RoundedRect {
-            rect: self.pill_rect(),
-            radius: self.pill_radius(),
-        }];
+        let mut shapes = Vec::new();
+        if self.shows_pill_surface() {
+            shapes.push(Shape::RoundedRect {
+                rect: self.pill_rect(),
+                radius: self.pill_radius(),
+            });
+        }
         if self.text_alpha.x > 0.01 {
             shapes.push(Shape::RoundedRect {
                 rect: self.text_rect(),
@@ -906,19 +1034,24 @@ impl<L> Indicator<L> {
         if self.text_alpha.x > 0.01 {
             self.draw_text_box(canvas, now);
         }
+        if !self.shows_pill_surface() {
+            return;
+        }
         let pill = self.pill_rect();
         paint::panel(canvas, &self.look, pill, self.pill_radius(), 1.0, self.hover.x);
         let notice = self.notice.x.clamp(0.0, 1.0);
         let content = (1.0 - self.hover.x.clamp(0.0, 1.0)) * (1.0 - notice);
-        let morph = self.morph.x.clamp(0.0, 1.0);
-        if morph < 0.999 {
-            self.draw_waveform(canvas, pill, (1.0 - morph) * content, 1.0 - morph);
-        }
-        if morph > 0.001 {
-            self.draw_scan(canvas, pill, morph * content);
-        }
-        if self.hover.x > 0.01 {
-            self.draw_skip_hint(canvas, pill, self.hover.x.clamp(0.0, 1.0) * (1.0 - notice));
+        if self.show_waveform {
+            let morph = self.morph.x.clamp(0.0, 1.0);
+            if morph < 0.999 {
+                self.draw_waveform(canvas, pill, (1.0 - morph) * content, 1.0 - morph);
+            }
+            if morph > 0.001 {
+                self.draw_scan(canvas, pill, morph * content);
+            }
+            if self.hover.x > 0.01 {
+                self.draw_skip_hint(canvas, pill, self.hover.x.clamp(0.0, 1.0) * (1.0 - notice));
+            }
         }
         if notice > 0.01 {
             self.draw_notice(canvas, pill, notice);
@@ -2004,6 +2137,120 @@ mod tests {
             );
         }
         assert!(model.text_scroll.x > 0.0);
+    }
+
+    #[test]
+    fn cursor_position_centers_above_pointer_flips_at_top_and_clamps_to_area() {
+        let now = Instant::now();
+        let text = FakeText;
+        let mut model = Model::new(&Look::WINDOWS_LEGACY);
+        model.apply(
+            Command::SetStyle {
+                position: IndicatorPosition::Cursor,
+                show_waveform: false,
+            },
+            &cx(now, &text),
+        );
+        model.apply(
+            Command::SetCursorAnchor(Some((960, 600))),
+            &cx(now, &text),
+        );
+        model.apply(
+            Command::SetState(IndicatorState::Recording),
+            &cx(now, &text),
+        );
+        model.apply(
+            Command::SetText {
+                text: "测试鼠标附近预览".into(),
+                fade: false,
+                preview_from: None,
+            },
+            &cx(now, &text),
+        );
+        settled(&mut model, now, &text);
+        let scale = 144.0_f32 / 96.0;
+        let frame = model.prepare_frame(&cx(now + Duration::from_millis(320), &text)).unwrap();
+        let expected_w = (LOGICAL_WIDTH * scale).round() as i32;
+        let expected_h = (LOGICAL_HEIGHT * scale).round() as i32;
+        assert_eq!(frame.bounds.x, 960 - expected_w / 2);
+        let content_bottom_px = frame.bounds.y + expected_h - (WRAP_PADDING_BOTTOM * scale).round() as i32;
+        assert_eq!(content_bottom_px, 600 - (CURSOR_GAP_ABOVE * scale).round() as i32);
+
+        // 右下角钳制在工作区内
+        model.apply(Command::SetCursorAnchor(Some((1915, 1035))), &cx(now, &text));
+        let clamped = model.prepare_frame(&cx(now + Duration::from_millis(320), &text)).unwrap();
+        assert_eq!(clamped.bounds.x, 1920 - expected_w);
+        assert!(clamped.bounds.bottom() <= 1040);
+
+        // 顶部边缘翻转到指针下方
+        let multi_area = Cx {
+            now,
+            dpi: 96,
+            area: PxRect::new(-1920, 0, 1920, 1040),
+            text: &text,
+        };
+        model.apply(Command::SetCursorAnchor(Some((-1000, 10))), &multi_area);
+        let flipped = model.prepare_frame(&multi_area).unwrap();
+        assert!(flipped.bounds.x >= -1920 && flipped.bounds.right() <= 0);
+        assert!(flipped.bounds.y >= 0 && flipped.bounds.bottom() <= 1040);
+    }
+
+    #[test]
+    fn hidden_waveform_stops_idle_frames_drops_pill_and_keeps_notices() {
+        let now = Instant::now();
+        let text = FakeText;
+        let step_frames = |model: &mut Model, start: Instant, frames: u32| {
+            for i in 1..=frames {
+                model.on_frame(0.016, &cx(start + Duration::from_millis(u64::from(i) * 16), &text));
+            }
+        };
+        let mut model = Model::new(&Look::WINDOWS_LEGACY).clickable();
+        model.apply(
+            Command::SetStyle {
+                position: IndicatorPosition::Bottom,
+                show_waveform: false,
+            },
+            &cx(now, &text),
+        );
+        let ops = model.apply(Command::SetState(IndicatorState::Recording), &cx(now, &text));
+        assert!(!ops.contains(&WindowOp::SetInteractive(true)));
+        step_frames(&mut model, now, 60);
+        assert!(!<Model as OverlayModel<FakeText>>::wants_frames(&model, now + Duration::from_millis(960)));
+        assert!(<Model as OverlayModel<FakeText>>::dirty_bounds(&model).is_none());
+
+        let mut empty_canvas = RecordingCanvas::new(144);
+        model.draw(&mut empty_canvas, now + Duration::from_millis(960));
+        assert!(empty_canvas.calls.is_empty());
+
+        let t_text = now + Duration::from_millis(1000);
+        model.apply(
+            Command::SetText {
+                text: "只看文字预览".into(),
+                fade: false,
+                preview_from: None,
+            },
+            &cx(t_text, &text),
+        );
+        step_frames(&mut model, t_text, 60);
+        let t_after_text = t_text + Duration::from_millis(960);
+        assert!((model.text_rect().bottom - Indicator::<Rc<FakeLayout>>::content_bottom()).abs() < 0.1);
+        assert!(!<Model as OverlayModel<FakeText>>::wants_frames(&model, t_after_text));
+
+        let mut text_canvas = RecordingCanvas::new(144);
+        model.draw(&mut text_canvas, t_after_text);
+        let rounded_rects = text_canvas
+            .calls
+            .iter()
+            .filter(|call| matches!(call, Draw::FillRounded(..)))
+            .count();
+        assert_eq!(rounded_rects, 1, "隐藏波形后仅应绘制一个文本框底板");
+
+        // 通知与剪贴板兜底在隐藏波形时仍必须正常渲染
+        let t_notice = t_after_text + Duration::from_millis(40);
+        model.apply(Command::ShowNotice("出错提示".into()), &cx(t_notice, &text));
+        step_frames(&mut model, t_notice, 60);
+        assert!(model.shows_pill_surface());
+        assert!(<Model as OverlayModel<FakeText>>::dirty_bounds(&model).is_some());
     }
 
 }

@@ -210,6 +210,7 @@ pub(crate) fn prepare_dictation_indicator(app: &tauri::AppHandle) -> Result<(), 
             crate::desktop::floating_orb::native_look(app),
         );
         crate::desktop::native_indicator_attach(app);
+        crate::application::dictation::apply_indicator_style(app);
         crate::desktop::native_indicator_prepare();
         return Ok(());
     }
@@ -475,6 +476,7 @@ pub(crate) fn show_dictation_indicator_notice(
         crate::desktop::native_common::native_overlay_set_look(
             crate::desktop::floating_orb::native_look(app),
         );
+        crate::application::dictation::apply_indicator_style(app);
         crate::desktop::native_indicator_prepare();
         crate::desktop::native_indicator_notice(message);
         hotkey::set_dictation_active(false);
@@ -510,6 +512,7 @@ pub(crate) fn show_dictation_indicator_clipboard_fallback(
         crate::desktop::native_common::native_overlay_set_look(
             crate::desktop::floating_orb::native_look(app),
         );
+        crate::application::dictation::apply_indicator_style(app);
         crate::desktop::native_indicator_prepare();
         crate::desktop::native_indicator_set_state("fallback");
         hotkey::set_dictation_active(false);

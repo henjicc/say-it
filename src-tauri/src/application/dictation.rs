@@ -320,6 +320,10 @@ fn default_true_bool() -> bool {
     true
 }
 
+fn default_indicator_position() -> String {
+    "bottom".into()
+}
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 struct DictationPrefs {
@@ -373,6 +377,12 @@ struct DictationPrefs {
     /// 忽略自动意图识别的软件名单（进程名或应用名），命中时仅做听写。
     #[serde(default)]
     smart_auto_intent_blocked_apps: Vec<String>,
+    /// 听写预览窗位置：`"bottom"`（默认）或 `"cursor"`（鼠标附近）。
+    #[serde(default = "default_indicator_position")]
+    indicator_position: String,
+    /// 是否显示底部录音波形/处理中胶囊；关闭后仅保留实时文字预览。
+    #[serde(default = "default_true_bool")]
+    indicator_show_waveform: bool,
     #[serde(flatten)]
     dsp: DspParams,
 }
@@ -415,6 +425,8 @@ impl Default for DictationPrefs {
             smart_auto_intent: false,
             smart_auto_intent_disabled: default_smart_auto_intent_disabled(),
             smart_auto_intent_blocked_apps: vec![],
+            indicator_position: default_indicator_position(),
+            indicator_show_waveform: true,
             dsp: DspParams::default(),
         }
     }
@@ -5185,6 +5197,9 @@ pub(crate) fn validate_dictation_settings_value(value: &Value) -> Result<(), Str
     if prefs.asr_model.trim().is_empty() {
         return Err("语音输入模型不能为空".into());
     }
+    if !matches!(prefs.indicator_position.as_str(), "bottom" | "cursor") {
+        return Err(format!("无效的听写预览位置：{}", prefs.indicator_position));
+    }
     validate_rules(&prefs)?;
     crate::application::snippets::validate_snippets(&prefs.snippets)?;
     validate_smart_processing(&prefs)?;
@@ -5334,6 +5349,23 @@ pub(crate) fn apply_cue_output(app: &AppHandle) {
         (true, minutes) => crate::desktop::CueHold::For(Duration::from_secs(minutes * 60)),
     };
     crate::desktop::configure_cue_output(prefs.cue_enabled, hold);
+}
+
+/// 将已保存的听写预览位置与波形胶囊开关同步到原生听写指示器。
+pub(crate) fn apply_indicator_style(app: &AppHandle) {
+    let prefs = app
+        .state::<RuntimeState>()
+        .app_settings
+        .lock()
+        .ok()
+        .and_then(|settings| {
+            serde_json::from_value::<DictationPrefs>(settings.dictation_prefs.clone()).ok()
+        });
+    let Some(prefs) = prefs else { return };
+    crate::desktop::native_indicator_set_style(
+        &prefs.indicator_position,
+        prefs.indicator_show_waveform,
+    );
 }
 
 /// 按麦克风保活设置同步空闲采集流：
@@ -6585,6 +6617,26 @@ mod tests {
         let enabled: DictationPrefs =
             serde_json::from_value(serde_json::json!({ "muteSystemAudio": true })).unwrap();
         assert!(enabled.mute_system_audio);
+    }
+
+    #[test]
+    fn indicator_style_defaults_backward_compatibly_and_validates_position() {
+        let legacy: DictationPrefs = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!(legacy.indicator_position, "bottom");
+        assert!(legacy.indicator_show_waveform);
+
+        let custom = serde_json::json!({
+            "asrModel": "qwen-audio-3.1-asr-flash-streaming",
+            "indicatorPosition": "cursor",
+            "indicatorShowWaveform": false
+        });
+        assert!(validate_dictation_settings_value(&custom).is_ok());
+
+        let invalid = serde_json::json!({
+            "asrModel": "qwen-audio-3.1-asr-flash-streaming",
+            "indicatorPosition": "floating-corner"
+        });
+        assert!(validate_dictation_settings_value(&invalid).is_err());
     }
 
     #[tokio::test]

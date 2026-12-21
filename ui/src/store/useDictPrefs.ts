@@ -60,6 +60,7 @@ export const ACTIVE_APP_CONTEXT_PLACEHOLDER = "{{active_app_context}}";
 export const APP_SCENE_PLACEHOLDER = "{{app_scene}}";
 /** 整理程度：轻只做清理，中是模板本来的尺度，高会重新组织语言。 */
 export type PolishLevel = "light" | "medium" | "high";
+export type IndicatorPosition = "bottom" | "cursor";
 /** 可以单独选整理程度的场景，名称与后端 `smart_text::BUILTIN_SCENE_APPS` 加「通用」一致。 */
 export const POLISH_SCENES = ["AI 对话", "终端", "代码编辑器", "聊天", "写作", "浏览器", "通用"] as const;
 /** 设置页归并后的三大场景分组，与 `smartSceneAppOverrides` 的值对应。 */
@@ -900,6 +901,10 @@ export interface DictPrefs extends DspParams {
   smartAutoIntentDisabled: AutoIntentAction[];
   /** 忽略自动意图识别的软件名单（命中时仅做听写）。 */
   smartAutoIntentBlockedApps: string[];
+  /** 听写预览窗位置：`bottom` 固定底部居中，`cursor` 唤起时跟随鼠标附近。 */
+  indicatorPosition: IndicatorPosition;
+  /** 是否显示底部录音波形/处理中胶囊；关闭后仅保留实时文字预览。 */
+  indicatorShowWaveform: boolean;
   subtitleSilenceDisconnectEnabled: boolean;
   subtitleSilenceDisconnectMs: number;
   subtitleSilenceThreshold: number;
@@ -950,6 +955,8 @@ function defaults(): DictPrefs {
     smartAutoIntent: false,
     smartAutoIntentDisabled: [...DEFAULT_AUTO_INTENT_DISABLED],
     smartAutoIntentBlockedApps: [],
+    indicatorPosition: "bottom",
+    indicatorShowWaveform: true,
     subtitleSilenceDisconnectEnabled: true,
     subtitleSilenceDisconnectMs: 5000,
     subtitleSilenceThreshold: 0.0001,
@@ -1040,6 +1047,8 @@ function readStored(): DictPrefs {
   base.activeAppContextBlockedApps = normalizeBlockedApps(base.activeAppContextBlockedApps);
   base.smartAutoIntentDisabled = normalizeAutoIntentDisabled(base.smartAutoIntentDisabled);
   base.smartAutoIntentBlockedApps = normalizeBlockedApps(base.smartAutoIntentBlockedApps);
+  base.indicatorPosition = base.indicatorPosition === "cursor" ? "cursor" : "bottom";
+  base.indicatorShowWaveform = base.indicatorShowWaveform !== false;
   if (!base.smartTemplates.some((template) => template.id === base.smartTemplateId)) {
     base.smartTemplateId = base.smartTemplates[0]?.id ?? DEFAULT_SMART_TEMPLATE_ID;
   }
@@ -1211,6 +1220,10 @@ export function hydrateDictPrefs(value: Record<string, unknown>): boolean {
   next.activeAppContextBlockedApps = normalizeBlockedApps(next.activeAppContextBlockedApps);
   next.smartAutoIntentDisabled = normalizeAutoIntentDisabled(value.smartAutoIntentDisabled);
   next.smartAutoIntentBlockedApps = normalizeBlockedApps(next.smartAutoIntentBlockedApps);
+  next.indicatorPosition = value.indicatorPosition === "cursor" ? "cursor" : "bottom";
+  next.indicatorShowWaveform = typeof value.indicatorShowWaveform === "boolean"
+    ? value.indicatorShowWaveform
+    : true;
   if (!next.smartTemplates.some((template) => template.id === next.smartTemplateId)) {
     next.smartTemplateId = next.smartTemplates[0]?.id ?? DEFAULT_SMART_TEMPLATE_ID;
   }

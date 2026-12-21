@@ -600,6 +600,7 @@ pub(crate) fn update_app_settings(
     }
     if domain == "dictation" {
         crate::application::dictation::apply_cue_output(&app);
+        crate::application::dictation::apply_indicator_style(&app);
         crate::application::dictation::apply_mic_keep_alive(&app);
         crate::ime::sync_snippets(&state);
     }
