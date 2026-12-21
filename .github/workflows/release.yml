@@ -186,13 +186,65 @@ jobs:
           path: src-tauri/target/release/bundle/dmg/SayIt_*_arm64.dmg
           if-no-files-found: error
 
+  build-linux:
+    if: ${{ inputs.publish_from_run_id == '' }}
+    needs: verify-version
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: './src-tauri -> target'
+
+      - name: install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev \
+            librsvg2-dev libasound2-dev libopus-dev libvulkan-dev glslc \
+            spirv-headers patchelf rpm
+
+      - run: npm ci
+
+      - name: build Linux packages
+        run: npm run tauri:build -- --bundles rpm,deb
+
+      - name: normalize Linux asset names
+        run: |
+          set -euo pipefail
+          version="$(node -p "require('./package.json').version")"
+          rpm_dir="src-tauri/target/release/bundle/rpm"
+          deb_dir="src-tauri/target/release/bundle/deb"
+          rpm_src="$(find "$rpm_dir" -maxdepth 1 -type f -name '*.rpm' -print -quit)"
+          deb_src="$(find "$deb_dir" -maxdepth 1 -type f -name '*.deb' -print -quit)"
+          test -n "$rpm_src"
+          test -n "$deb_src"
+          mv "$rpm_src" "$rpm_dir/SayIt_${version}_x86_64.rpm"
+          mv "$deb_src" "$deb_dir/SayIt_${version}_amd64.deb"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: sayit-linux-x64
+          path: |
+            src-tauri/target/release/bundle/rpm/SayIt_*_x86_64.rpm
+            src-tauri/target/release/bundle/deb/SayIt_*_amd64.deb
+          if-no-files-found: error
+
   publish:
     if: >-
       always() && (
-        (github.event_name == 'push' && needs.build-windows.result == 'success' && needs.build-macos.result == 'success') ||
+        (github.event_name == 'push' && needs.build-windows.result == 'success' && needs.build-macos.result == 'success' && needs.build-linux.result == 'success') ||
         (github.event_name == 'workflow_dispatch' && inputs.publish_from_run_id != '' && needs.verify-version.result == 'success')
       )
-    needs: [verify-version, build-windows, build-macos]
+    needs: [verify-version, build-windows, build-macos, build-linux]
     permissions:
       contents: write
       actions: read
@@ -242,10 +294,12 @@ jobs:
           set -euo pipefail
           shopt -s nullglob
           assets=(release-assets/*)
-          test "${#assets[@]}" -eq 2
+          test "${#assets[@]}" -eq 4
+          version="$(node -p "require('./package.json').version")"
+          test -f "release-assets/SayIt_${version}_x86_64.rpm"
+          test -f "release-assets/SayIt_${version}_amd64.deb"
           (cd release-assets && sha256sum SayIt_* > SHA256SUMS.txt)
           upload_assets=("${assets[@]}" release-assets/SHA256SUMS.txt)
-          version="$(node -p "require('./package.json').version")"
           current_latest_tag="$(gh release view --json tagName -q .tagName 2>/dev/null || true)"
           eval "$(VERSION="$version" CURRENT_LATEST_TAG="$current_latest_tag" node --input-type=module -e '
             import { STABLE_ALIAS_FILENAMES, isPrerelease, shouldAdvanceStableLatest } from "./scripts/updater-manifest.mjs";

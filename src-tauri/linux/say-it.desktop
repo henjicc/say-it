@@ -1,7 +1,7 @@
 [Desktop Entry]
 Categories={{categories}}
 Comment={{comment}}
-Exec={{exec}}
+Exec={{exec}} %F
 Icon={{icon}}
 Name=说吧!
 Name[en]=SayIt

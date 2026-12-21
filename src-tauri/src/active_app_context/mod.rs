@@ -7,6 +7,8 @@ mod redact;
 mod references;
 #[cfg(windows)]
 mod dynamic_monitor;
+#[cfg(target_os = "linux")]
+mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "macos")]
@@ -915,7 +917,11 @@ pub(crate) fn activation_target() -> Option<ActivationTarget> {
     {
         macos::activation_target()
     }
-    #[cfg(not(any(windows, target_os = "macos")))]
+    #[cfg(target_os = "linux")]
+    {
+        linux::activation_target()
+    }
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
     {
         unsupported::activation_target()
     }
@@ -936,7 +942,11 @@ pub(crate) fn activate_target(target: ActivationTarget) -> Result<(), String> {
     {
         macos::activate_target(target)
     }
-    #[cfg(not(any(windows, target_os = "macos")))]
+    #[cfg(target_os = "linux")]
+    {
+        linux::activate_target(target)
+    }
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
     {
         let _ = target;
         Err("当前平台不支持恢复原输入窗口".into())
@@ -1081,7 +1091,11 @@ pub(crate) fn app_identity(target: ActivationTarget) -> Option<AppIdentity> {
     {
         macos::app_identity(target)
     }
-    #[cfg(not(any(windows, target_os = "macos")))]
+    #[cfg(target_os = "linux")]
+    {
+        linux::app_identity(target)
+    }
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
     {
         unsupported::app_identity(target)
     }
@@ -1097,7 +1111,11 @@ pub(crate) fn list_running_apps() -> Vec<AppIdentity> {
     {
         macos::list_running_apps()
     }
-    #[cfg(not(any(windows, target_os = "macos")))]
+    #[cfg(target_os = "linux")]
+    {
+        linux::list_running_apps()
+    }
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
     {
         unsupported::list_running_apps()
     }
