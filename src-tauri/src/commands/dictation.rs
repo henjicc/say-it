@@ -395,6 +395,7 @@ mod tests {
         let settings = DictationSettings {
             key_code: "F9".into(),
             ctrl: true,
+            shift: false,
             profiles: vec![profile("one", "方案一", "F9")],
             ..Default::default()
         };
@@ -410,6 +411,7 @@ mod tests {
         let settings = DictationSettings {
             key_code: "F9".into(),
             ctrl: true,
+            shift: false,
             press_hold_mode: false,
             profiles: vec![hold],
             ..Default::default()

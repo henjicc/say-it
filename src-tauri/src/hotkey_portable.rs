@@ -1551,10 +1551,11 @@ mod tests {
 
     #[test]
     fn command_shift_space_remains_available() {
-        assert_eq!(
-            shortcut_string(0x20, MOD_WIN | MOD_SHIFT).as_deref(),
-            Some("Shift+CommandOrControl+Space")
-        );
+        #[cfg(target_os = "macos")]
+        let expected = Some("Shift+CommandOrControl+Space");
+        #[cfg(not(target_os = "macos"))]
+        let expected = Some("Shift+Super+Space");
+        assert_eq!(shortcut_string(0x20, MOD_WIN | MOD_SHIFT).as_deref(), expected);
     }
 
     #[cfg(target_os = "macos")]

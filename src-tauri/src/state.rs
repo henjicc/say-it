@@ -474,14 +474,110 @@ pub(crate) fn default_key_code() -> String {
     {
         "Fn".to_string()
     }
-    #[cfg(not(target_os = "macos"))]
+    // Linux 桌面（KDE Wayland/KGlobalAccel）无法把纯 CapsLock 当全局快捷键，
+    // 按下会直接切换大写锁定；默认用不与 fcitx5/Rime 冲突的组合键。
+    #[cfg(target_os = "linux")]
+    {
+        "Space".to_string()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         "CapsLock".to_string()
     }
 }
 
+fn default_linux_primary_modifier() -> bool {
+    cfg!(target_os = "linux")
+}
+
+/// Linux 上 CapsLock 是系统大写锁定键，不能直接作为全局快捷键；
+/// 清理已保存的 CapsLock 绑定，主听写快捷键的纯 CapsLock 迁移到平台默认组合键。
+#[cfg(target_os = "linux")]
+pub(crate) fn migrate_linux_shortcuts(
+    dictation: &mut DictationSettings,
+    subtitle: &mut SubtitleShortcutSettings,
+    assistant: &mut crate::application::assistant::AssistantShortcutSettings,
+) {
+    if dictation.key_code.eq_ignore_ascii_case("CapsLock") || dictation.caps_lock {
+        if dictation.key_code.eq_ignore_ascii_case("CapsLock")
+            && !dictation.ctrl
+            && !dictation.shift
+            && !dictation.alt
+            && !dictation.meta
+            && !dictation.caps_lock
+        {
+            dictation.key_code = default_key_code();
+            dictation.ctrl = true;
+            dictation.shift = true;
+        } else {
+            dictation.key_code.clear();
+            dictation.ctrl = false;
+            dictation.shift = false;
+            dictation.alt = false;
+            dictation.meta = false;
+            dictation.caps_lock = false;
+        }
+    }
+    for extra in &mut dictation.extra_shortcuts {
+        if extra.key_code.eq_ignore_ascii_case("CapsLock") || extra.caps_lock {
+            extra.key_code.clear();
+            extra.ctrl = false;
+            extra.shift = false;
+            extra.alt = false;
+            extra.meta = false;
+            extra.caps_lock = false;
+        }
+    }
+    for profile in &mut dictation.profiles {
+        if profile.key_code.eq_ignore_ascii_case("CapsLock") || profile.caps_lock {
+            profile.key_code.clear();
+            profile.ctrl = false;
+            profile.shift = false;
+            profile.alt = false;
+            profile.meta = false;
+            profile.caps_lock = false;
+        }
+    }
+    if subtitle.key_code.eq_ignore_ascii_case("CapsLock") || subtitle.caps_lock {
+        subtitle.key_code.clear();
+        subtitle.ctrl = false;
+        subtitle.shift = false;
+        subtitle.alt = false;
+        subtitle.meta = false;
+        subtitle.caps_lock = false;
+    }
+    for shortcut in [
+        &mut assistant.translate_speech,
+        &mut assistant.edit_selection,
+        &mut assistant.ask,
+    ] {
+        if shortcut.caps_lock || shortcut.key_code.eq_ignore_ascii_case("CapsLock") {
+            if shortcut.key_code.eq_ignore_ascii_case("KeyQ") && shortcut.caps_lock {
+                shortcut.key_code = "KeyQ".into();
+                shortcut.ctrl = true;
+                shortcut.shift = false;
+                shortcut.alt = true;
+                shortcut.meta = false;
+                shortcut.caps_lock = false;
+            } else {
+                shortcut.key_code.clear();
+                shortcut.ctrl = false;
+                shortcut.shift = false;
+                shortcut.alt = false;
+                shortcut.meta = false;
+                shortcut.caps_lock = false;
+            }
+        }
+    }
+}
+
 pub(crate) fn default_inject_method() -> String {
-    "paste".to_string()
+    if cfg!(target_os = "linux") {
+        // Linux Wayland 下逐字输入不占用剪贴板，也避免部分应用粘贴快捷键不兼容。
+        "type".to_string()
+    } else {
+        "paste".to_string()
+    }
 }
 
 pub(crate) const MAX_DICTATION_PROFILES: usize = 100;
@@ -672,9 +768,9 @@ impl ExtraDictationShortcut {
 pub(crate) struct DictationSettings {
     #[serde(default = "default_key_code")]
     pub(crate) key_code: String,
-    #[serde(default)]
+    #[serde(default = "default_linux_primary_modifier")]
     pub(crate) ctrl: bool,
-    #[serde(default)]
+    #[serde(default = "default_linux_primary_modifier")]
     pub(crate) shift: bool,
     #[serde(default)]
     pub(crate) alt: bool,
@@ -694,10 +790,15 @@ pub(crate) struct DictationSettings {
 
 impl Default for DictationSettings {
     fn default() -> Self {
+        let (ctrl, shift) = if cfg!(target_os = "linux") {
+            (true, true)
+        } else {
+            (false, false)
+        };
         Self {
             key_code: default_key_code(),
-            ctrl: false,
-            shift: false,
+            ctrl,
+            shift,
             alt: false,
             meta: false,
             caps_lock: false,
@@ -797,13 +898,46 @@ mod dictation_settings_tests {
     use serde_json::json;
 
     #[test]
-    fn default_dictation_shortcut_matches_platform_without_modifiers() {
+    fn default_dictation_shortcut_matches_platform() {
         let settings = DictationSettings::default();
-        assert_eq!(
-            settings.key_code,
-            if cfg!(target_os = "macos") { "Fn" } else { "CapsLock" }
-        );
-        assert!(!settings.ctrl && !settings.shift && !settings.alt && !settings.meta);
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(settings.key_code, "Fn");
+            assert!(!settings.ctrl && !settings.shift);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(settings.key_code, "Space");
+            assert!(settings.ctrl && settings.shift);
+        }
+        #[cfg(windows)]
+        {
+            assert_eq!(settings.key_code, "CapsLock");
+            assert!(!settings.ctrl && !settings.shift);
+        }
+        assert!(!settings.alt && !settings.meta);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn capslock_dictation_shortcut_migrates_to_platform_combo() {
+        let mut settings = DictationSettings {
+            key_code: "CapsLock".into(),
+            ctrl: false,
+            shift: false,
+            ..Default::default()
+        };
+        let mut subtitle = SubtitleShortcutSettings::default();
+        let mut assistant = crate::application::assistant::AssistantShortcutSettings::default();
+        migrate_linux_shortcuts(&mut settings, &mut subtitle, &mut assistant);
+        assert_eq!(settings.key_code, "Space");
+        assert!(settings.ctrl && settings.shift);
+    }
+
+    #[test]
+    fn dictation_settings_serde_defaults_match_platform_default() {
+        let parsed: DictationSettings = serde_json::from_value(json!({})).unwrap();
+        assert_eq!(parsed, DictationSettings::default());
     }
 
     #[test]

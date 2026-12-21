@@ -25,6 +25,37 @@ jobs:
       - run: npm ci
       - run: npm run site:typecheck
 
+  linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+          cache: npm
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: './src-tauri -> target'
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev \
+            librsvg2-dev libasound2-dev libopus-dev libvulkan-dev glslc \
+            spirv-headers xvfb dbus-x11
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run sdk-runtime:typecheck
+      - run: npm run test:ui
+      - run: npm run test:scripts
+      - run: npm run verify:ime
+      - run: npm run ui:build
+      - name: Run Rust tests
+        run: xvfb-run -a dbus-run-session -- npm run test:rust
+      - name: Build and test local LLM engine
+        run: npm run llm-engine:build && cargo test --release --manifest-path src-tauri/Cargo.toml -p sayit-llm-engine
+
   verify:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     strategy:

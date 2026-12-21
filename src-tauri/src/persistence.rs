@@ -831,6 +831,12 @@ fn load_normalized_persisted_data(
 ) -> Result<PersistedData, String> {
     let mut data = load_persisted_data_from_path(source)?;
     migrate_persisted_data(&mut data);
+    #[cfg(target_os = "linux")]
+    crate::state::migrate_linux_shortcuts(
+        &mut data.dictation,
+        &mut data.subtitle_shortcut,
+        &mut data.assistant_shortcuts,
+    );
     migrate_credentials_and_ids(source, &mut data, store)?;
     migrate_post_credential_persisted_data(&mut data);
     crate::application::settings::migrate_loaded_settings(&mut data.app_settings);

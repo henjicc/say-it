@@ -421,6 +421,15 @@ pub(crate) fn validate_shortcut_settings(
     subtitle: &SubtitleShortcutSettings,
     state: &RuntimeState,
 ) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    if dictation.key_code.trim().eq_ignore_ascii_case("CapsLock") {
+        return Err(crate::i18n::tr3(
+            "Linux 下 Caps Lock 是系统大写锁定键，不能作为全局快捷键，请改用带 Ctrl/Alt 的组合键（如 Ctrl+Shift+Space）",
+            "Linux 下 Caps Lock 是系統大寫鎖定鍵，不能作為全域快捷鍵，請改用帶 Ctrl/Alt 的組合鍵（如 Ctrl+Shift+Space）",
+            "On Linux Caps Lock is the system lock key and cannot be a global shortcut; use a Ctrl/Alt combination such as Ctrl+Shift+Space",
+        )
+        .to_string());
+    }
     if dictation.extra_shortcuts.len() > MAX_DICTATION_EXTRA_SHORTCUTS {
         return Err(format!(
             "备用语音输入快捷键不能超过 {MAX_DICTATION_EXTRA_SHORTCUTS} 条"
@@ -1128,6 +1137,7 @@ mod tests {
         let dictation = DictationSettings {
             key_code: "F9".into(),
             ctrl: true,
+            shift: false,
             profiles: vec![profile("智能方案", "F9", ShortcutTriggerMode::Toggle)],
             ..Default::default()
         };
@@ -1294,18 +1304,21 @@ mod tests {
             .contains("Ctrl+Alt+Delete"));
         }
 
-        let double_caps = DictationSettings {
-            key_code: "CapsLock".into(),
-            caps_lock: true,
-            ..Default::default()
-        };
-        assert!(validate_shortcut_settings(
-            &double_caps,
-            &SubtitleShortcutSettings::default(),
-            &state,
-        )
-        .unwrap_err()
-        .contains("Caps Lock"));
+        #[cfg(not(target_os = "linux"))]
+        {
+            let double_caps = DictationSettings {
+                key_code: "CapsLock".into(),
+                caps_lock: true,
+                ..Default::default()
+            };
+            assert!(validate_shortcut_settings(
+                &double_caps,
+                &SubtitleShortcutSettings::default(),
+                &state,
+            )
+            .unwrap_err()
+            .contains("Caps Lock"));
+        }
 
         #[cfg(windows)]
         {
@@ -1328,6 +1341,7 @@ mod tests {
         let dictation = DictationSettings {
             key_code: "F9".into(),
             ctrl: true,
+            shift: false,
             ..Default::default()
         };
         let mut assistant = crate::application::assistant::AssistantShortcutSettings::default();
@@ -1443,6 +1457,8 @@ mod tests {
         assert!(item.trigger_mode_editable);
     }
 
+    /// 鼠标侧键只有 Windows 低级钩子与 macOS 原生事件 tap 能捕获；Linux KGlobalAccel 无鼠标键接口。
+    #[cfg(not(target_os = "linux"))]
     #[test]
     fn extra_dictation_shortcuts_support_mouse_side_buttons_and_detect_conflicts() {
         let state = RuntimeState::default();
