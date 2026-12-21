@@ -98,11 +98,11 @@ const linuxVulkan = (() => {
   return true;
 })();
 const variant = process.platform === "linux" ? (linuxVulkan ? "vulkan" : "cpu") : null;
-const stampVariant = variant ? `-${variant}` : "";
+// CPU 与 Vulkan 共用同一个输出文件，只保留一份带 variant 的指纹；切换变体必须重建。
 const stampPath = path.join(
   targetRoot,
   "sidecar-stamps",
-  `llm-engine-${process.platform}${stampArch}${stampVariant}.json`,
+  `llm-engine-${process.platform}${stampArch}.json`,
 );
 const reuse = canReuseSidecar({
   name: "llm-engine",

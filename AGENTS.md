@@ -208,7 +208,7 @@
   - `/.local-data/`：不可当缓存删的本机持久数据（`release-keys/` 私钥、`plugin-work/<插件 ID>/`、`release-packs/`、`native-overlay-snapshots/`、`smart-text-ft/`、`llama.cpp/`、`intent-data/` 等；`sign_plugin.py --work-root` 指向 `.local-data/`）。macOS 开发签名钥匙串与开发壳放在仓库外用户目录 `~/.config/sayit-dev-signing/`，避免切换 worktree 或整理仓库目录时换指纹。
   - `/.local/`：可随时通过 `npm run clean:local` 清空的一次性临时产物与缓存（`tmp/`、`bench/`、`scratch/`、`sdk-runtime-build/` 等）。
   - 模型权重仍按 `model-packs/*.json` 的 `sources` 落在 `model-packs/files/`（已 gitignore），缺失时构建器会按 `download.url` 自动补下载。
-- 技术栈与运行环境：Tauri 2 + Rust 2021 后端，React 19 + TypeScript + Vite 6 + Tailwind CSS 4 前端；支持平台仅限 Windows x64（NSIS）与 macOS Apple Silicon（`arm64`，最低 macOS 15.5），已彻底放弃 macOS Intel（`x64` / `x86_64`）支持。
+- 技术栈与运行环境：Tauri 2 + Rust 2021 后端，React 19 + TypeScript + Vite 6 + Tailwind CSS 4 前端；支持平台为 Windows x64（NSIS）、macOS Apple Silicon（`arm64`，最低 macOS 15.5）与 Linux x64（RPM/DEB，KDE Wayland 原生能力 + X11/portal 回退），已彻底放弃 macOS Intel（`x64` / `x86_64`）支持。
 - 包管理器：npm，锁文件为 `package-lock.json`。
 - 安装命令：`npm install`。
 - 开发命令：前端独立开发用 `npm run ui:dev`；完整桌面应用开发用 `npm run tauri:dev`。
