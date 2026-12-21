@@ -71,7 +71,6 @@ tokio-tungstenite = { version = "0.29.0", features = ["rustls-tls-native-roots"]
 url = "2.5.7"
 uuid = { version = "1.18.1", features = ["v4"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "rustls-tls-native-roots", "gzip", "json", "stream", "http2", "multipart", "system-proxy", "socks"] }
-enigo = "0.3"
 arboard = { version = "3", default-features = false }
 cpal = "0.15"
 nnnoiseless = { version = "0.5", default-features = false }
@@ -93,6 +92,7 @@ window-vibrancy = "0.6"
 sayit-overlay-core = { path = "crates/overlay-core" }
 
 [target.'cfg(windows)'.dependencies]
+enigo = "0.3"
 # 水杉与语音识别共用随应用发布的 ONNX Runtime，动态加载避免另链一套运行库。
 msime-onnx-rerank = { git = "https://github.com/metasequoiaime/msime.git", rev = "50c81f42c339d28bc2f47d1926c8e85ee04f6f06", features = ["runtime"] }
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["load-dynamic", "api-24"] }
@@ -142,10 +142,20 @@ winreg = "0.52"
 transcribe-cpp = { version = "0.6.0", default-features = false, features = ["vulkan", "dynamic-backends"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+enigo = "0.3"
 image = { version = "0.25", default-features = false, features = ["png"] }
 ocr-rs = { version = "=2.3.2", default-features = false }
 sayit-overlay-macos = { path = "crates/overlay-macos" }
 transcribe-cpp = { version = "0.6.0", default-features = false, features = ["metal"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# X11 后端用纯 Rust 的 x11rb，不依赖系统的 libxdo；Wayland 输入走 linux_native 模块的原生协议。
+enigo = { version = "0.3", default-features = false, features = ["x11rb"] }
+arboard = { version = "3", default-features = false, features = ["wayland-data-control"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+ocr-rs = { version = "=2.3.2", default-features = false }
+# Linux 与 Windows/macOS 对齐：有 Vulkan 设备时 transcribe.cpp 走 GPU，无设备自动回退 CPU。
+transcribe-cpp = { version = "0.6.0", default-features = false, features = ["vulkan"] }
 
 [features]
 default = ["custom-protocol"]

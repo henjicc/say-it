@@ -2,12 +2,12 @@
 //! 独立成进程：推理库与语音识别运行时各带一份 ggml，不能进同一个可执行文件；
 //! 显卡驱动出错也只影响这个进程，退出即释放全部显存。
 
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 mod draft;
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 mod engine;
 
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 fn main() {
     use serde_json::{json, Value};
     use std::io::{BufRead, Write};
@@ -179,8 +179,8 @@ fn main() {
     }
 }
 
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 fn main() {
-    eprintln!("本地大模型推理目前只支持 Windows 与 macOS");
+    eprintln!("本地大模型推理目前只支持 Windows、macOS 与 Linux");
     std::process::exit(1);
 }

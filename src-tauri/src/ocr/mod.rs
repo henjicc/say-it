@@ -8,7 +8,6 @@ use serde::Serialize;
 
 #[cfg(target_os = "macos")]
 pub(crate) mod macos;
-#[cfg(any(windows, target_os = "macos"))]
 pub(crate) mod ppocr;
 
 /// 折叠所有空白为单个空格。OCR 行文本与窗口正文抽取共用这一套规则，

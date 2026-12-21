@@ -341,7 +341,6 @@ fn main() {
         .plugin(tauri_plugin_opener::init())
         .manage(RuntimeState::default())
         .setup(|app| {
-            #[cfg(any(windows, target_os = "macos"))]
             crate::ocr::ppocr::configure_resources(app.handle())?;
             #[cfg(feature = "performance-acceptance")]
             application::performance_acceptance::validate(app.handle())
@@ -390,7 +389,7 @@ fn main() {
                 });
                 active_app_context::configure_native_probe_path(probe_path);
             }
-            #[cfg(any(windows, target_os = "macos"))]
+            #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
             providers::local_llm::configure_engine_path(
                 providers::local_llm::bundled_engine_path(),
             );

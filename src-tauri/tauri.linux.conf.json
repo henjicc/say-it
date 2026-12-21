@@ -1,0 +1,67 @@
+{
+  "productName": "say-it",
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "create": false,
+        "title": "说吧!",
+        "width": 1060,
+        "height": 720,
+        "minWidth": 400,
+        "minHeight": 360,
+        "center": true,
+        "resizable": true,
+        "visible": false,
+        "decorations": false,
+        "transparent": true
+      }
+    ]
+  },
+  "bundle": {
+    "targets": ["rpm", "deb"],
+    "icon": ["icons/32x32.png", "icons/128x128.png", "icons/128x128@2x.png"],
+    "externalBin": ["binaries/sayit-llm"],
+    "category": "Utility",
+    "shortDescription": "开源免费的全能 AI 语音工具",
+    "longDescription": "说吧！是一款免费开源的桌面端 AI 语音工具，支持语音听写与智能润色、选区改写、智能助手、字幕生成校对、实时双语字幕与会议记录。",
+    "linux": {
+      "deb": {
+        "depends": [
+          "libwebkit2gtk-4.1-0",
+          "libgtk-3-0",
+          "libayatana-appindicator3-1",
+          "libasound2",
+          "fontconfig",
+          "shared-mime-info",
+          "libvulkan1",
+          "pipewire-bin | pulseaudio-utils",
+          "wireplumber | pulseaudio-utils"
+        ],
+        "desktopTemplate": "linux/say-it.desktop",
+        "postInstallScript": "linux/post-install.sh",
+        "files": {
+          "/usr/lib/sayit/libsherpa-onnx-c-api.so": "target/runtime-libs/libsherpa-onnx-c-api.so",
+          "/usr/lib/sayit/libonnxruntime.so": "target/runtime-libs/libonnxruntime.so",
+          "/usr/share/mime/packages/say-it.xml": "linux/say-it.xml"
+        }
+      },
+      "rpm": {
+        "depends": [
+          "(pipewire-utils or pulseaudio-utils)",
+          "(wireplumber or pulseaudio-utils)",
+          "fontconfig",
+          "shared-mime-info",
+          "vulkan-loader"
+        ],
+        "desktopTemplate": "linux/say-it.desktop",
+        "postInstallScript": "linux/post-install.sh",
+        "files": {
+          "/usr/lib/sayit/libsherpa-onnx-c-api.so": "target/runtime-libs/libsherpa-onnx-c-api.so",
+          "/usr/lib/sayit/libonnxruntime.so": "target/runtime-libs/libonnxruntime.so",
+          "/usr/share/mime/packages/say-it.xml": "linux/say-it.xml"
+        }
+      }
+    }
+  }
+}

@@ -18,3 +18,10 @@ llama-cpp-sys-2 = { git = "https://github.com/henjicc/llama-cpp-rs.git", rev = "
 # Apple 平台上 llama.cpp 默认启用 Metal 并内嵌着色器库，不需要额外特性。
 [target.'cfg(target_os = "macos")'.dependencies]
 llama-cpp-sys-2 = { git = "https://github.com/henjicc/llama-cpp-rs.git", rev = "4bef28ede9d21b1cec66935d2639224dae9e89c0", default-features = false }
+
+# Linux 默认构建 CPU 推理版本；具备 Vulkan SDK/glslc 时脚本会启用 linux-vulkan 特性。
+[target.'cfg(target_os = "linux")'.dependencies]
+llama-cpp-sys-2 = { git = "https://github.com/henjicc/llama-cpp-rs.git", rev = "4bef28ede9d21b1cec66935d2639224dae9e89c0", default-features = false }
+
+[features]
+linux-vulkan = ["llama-cpp-sys-2/vulkan"]

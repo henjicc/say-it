@@ -3,6 +3,15 @@ fn main() {
     #[cfg(target_os = "macos")]
     build_macos_native_bridge();
     distribute_runtime_libs();
+    // sherpa-onnx 的共享运行库由 sherpa-onnx-sys 复制到可执行文件同目录；
+    // 给 Linux 二进制加上 $ORIGIN 搜索路径，免去 LD_LIBRARY_PATH。
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {
+        println!("cargo:rustc-link-arg=-Wl,-rpath,$ORIGIN");
+        println!("cargo:rustc-link-arg=-Wl,-rpath,$ORIGIN/../lib");
+        // rpm/deb 安装布局：/usr/bin/SayIt 与 /usr/lib/sayit/*.so
+        println!("cargo:rustc-link-arg=-Wl,-rpath,$ORIGIN/../lib/sayit");
+        println!("cargo:rustc-link-arg=-Wl,-rpath,$ORIGIN/../lib64/sayit");
+    }
     tauri_build::build()
 }
 
@@ -15,6 +24,7 @@ const WINDOWS_SHERPA_LIBS: [&str; 4] = [
     "sherpa-onnx-cxx-api.dll",
 ];
 const MACOS_SHERPA_LIBS: [&str; 2] = ["libsherpa-onnx-c-api.dylib", "libonnxruntime.dylib"];
+const LINUX_SHERPA_LIBS: [&str; 2] = ["libsherpa-onnx-c-api.so", "libonnxruntime.so"];
 
 fn build_sdk_runtime_bridge() {
     let out_dir = std::env::var("OUT_DIR").expect("Cargo 缺少 OUT_DIR");
@@ -76,6 +86,7 @@ fn distribute_runtime_libs() {
     let sherpa_names: &[&str] = match target_os.as_str() {
         "windows" => &WINDOWS_SHERPA_LIBS,
         "macos" => &MACOS_SHERPA_LIBS,
+        "linux" => &LINUX_SHERPA_LIBS,
         _ => return,
     };
     let out_dir = std::env::var("OUT_DIR").expect("Cargo 缺少 OUT_DIR");

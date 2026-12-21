@@ -57,6 +57,7 @@ export function canReuseSidecar({
   outputPath,
   stampPath,
   inputs,
+  variant = null,
   rootDir = process.cwd(),
   argv = process.argv.slice(2),
   env = process.env,
@@ -68,7 +69,7 @@ export function canReuseSidecar({
     argv.includes("--force") ||
     argv.includes("--clean");
   if (forced || !existsSync(outputPath)) {
-    return { skip: false, fingerprint };
+    return { skip: false, fingerprint, variant };
   }
 
   let stored = null;
@@ -79,17 +80,18 @@ export function canReuseSidecar({
       stored = null;
     }
   }
-  if (stored?.fingerprint === fingerprint) {
-    return { skip: true, fingerprint, reason: "stamp" };
+  if (stored?.fingerprint === fingerprint && (stored.variant ?? null) === variant) {
+    return { skip: true, fingerprint, variant, reason: "stamp" };
   }
 
   // 尚无历史指纹（首次迁移）且已有产物比所有源码更新，直接认可并补落指纹。
-  if (!stored && statSync(outputPath).mtimeMs >= latestMtimeMs) {
+  // 带变体（如 CPU/Vulkan）的产物不能用 mtime 猜，必须按变体重建。
+  if (!stored && variant === null && statSync(outputPath).mtimeMs >= latestMtimeMs) {
     writeSidecarStamp(stampPath, { name, fingerprint });
     return { skip: true, fingerprint, reason: "mtime-bootstrap" };
   }
 
-  return { skip: false, fingerprint };
+  return { skip: false, fingerprint, variant };
 }
 
 export function writeSidecarStamp(stampPath, data) {
