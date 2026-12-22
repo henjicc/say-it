@@ -2,7 +2,8 @@ use crate::application::{Preferences, Recognition};
 use serde_json::{Map, Value};
 use std::path::PathBuf;
 
-const MARKER: &str = "formal_preferences_import_v8";
+const MARKER: &str = "formal_preferences_import_v9";
+const BASE_IMPORTED: &str = "formal_preferences_import_v8";
 const PREVIOUS_MARKER: &str = "formal_preferences_import_v7";
 
 pub(crate) fn import_once(
@@ -20,8 +21,11 @@ pub(crate) fn import_once(
         serde_json::to_value(&current).map_err(|e| format!("当前偏好编码失败：{e}"))?;
     let fresh_value = serde_json::to_value(fresh).map_err(|e| format!("默认偏好编码失败：{e}"))?;
     let mut target = current_value.clone();
-    apply_mapping(&mut target, &current_value, &fresh_value, &state);
-    repair_v7_cloud_asr(&mut target, &fresh_value, &state);
+    if nsh_core::storage::Storage::get_item(BASE_IMPORTED).is_none() {
+        apply_mapping(&mut target, &current_value, &fresh_value, &state);
+        repair_v7_cloud_asr(&mut target, &fresh_value, &state);
+    }
+    copy_transcription_model(&mut target, &current_value, &fresh_value, &state);
     let imported: Preferences =
         serde_json::from_value(target).map_err(|e| format!("正式版偏好迁移失败：{e}"))?;
     if imported == current {
@@ -33,7 +37,7 @@ pub(crate) fn import_once(
 }
 
 pub(crate) fn mark_imported() -> Result<(), String> {
-    nsh_core::storage::Storage::set_item(MARKER, "v8").map_err(|e| format!("迁移标记写入失败：{e}"))
+    nsh_core::storage::Storage::set_item(MARKER, "v9").map_err(|e| format!("迁移标记写入失败：{e}"))
 }
 
 fn repair_v7_cloud_asr(target: &mut Value, fresh: &Value, state: &Value) {
@@ -532,6 +536,40 @@ fn copy_local_model_modes(target: &mut Value, current: &Value, fresh: &Value, st
             Value::Object(modes),
         );
     }
+}
+
+// 正式版「录音转写」由默认识别供应商保存，和会议录音的自动转写分别处理。
+fn copy_transcription_model(target: &mut Value, current: &Value, fresh: &Value, state: &Value) {
+    if current.pointer("/recognition/File").is_some()
+        || current.pointer("/online_asr/File").is_some()
+    {
+        return;
+    }
+    let Some(id) = state
+        .pointer("/providers/defaults/asr")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+    else {
+        return;
+    };
+    let model = state
+        .pointer("/providers/profiles")
+        .and_then(Value::as_array)
+        .and_then(|profiles| {
+            profiles
+                .iter()
+                .find(|profile| profile.get("id").and_then(Value::as_str) == Some(id))
+        })
+        .and_then(|profile| profile.pointer("/config/transcription/model"));
+    if let Some(id) = model.and_then(Value::as_str) {
+        let local = native_speech_model(id.trim()).is_some();
+        match target.get("execution").and_then(Value::as_str) {
+            Some("Local") if !local => return,
+            Some("Cloud") if local => return,
+            _ => {}
+        }
+    }
+    copy_speech_model(target, current, fresh, "File", Recognition::File, model);
 }
 
 fn copy_speech_model(
@@ -1294,6 +1332,43 @@ mod tests {
         apply_mapping(&mut target, &current, &current, &state);
         let imported: Preferences = serde_json::from_value(target).unwrap();
         assert_eq!(imported.assistant.reasoning, crate::services::Thinking::Off);
+    }
+
+    #[test]
+    fn transfer_transcription_only_uses_default_provider_and_preserves_explicit_routes() {
+        let fresh = serde_json::to_value(crate::settings::fresh_install_preferences(true)).unwrap();
+        let state = serde_json::json!({"providers":{
+            "defaults":{"asr":"example"},
+            "profiles":[
+                {"id":"other","config":{"transcription":{"model":"local-sensevoice-small-int8"}}},
+                {"id":"example","config":{"transcription":{"model":"fun-asr-flash-2026-06-15"}}}
+            ]
+        }});
+        let mut target = fresh.clone();
+        copy_transcription_model(&mut target, &fresh, &fresh, &state);
+        let imported: Preferences = serde_json::from_value(target).unwrap();
+        assert_eq!(
+            imported.selection.online_asr[&Recognition::File],
+            "fun-asr-flash-2026-06-15"
+        );
+        assert!(imported.online_asr(Recognition::File).is_err());
+        assert!(
+            !imported
+                .selection
+                .online_asr
+                .contains_key(&Recognition::Recording)
+        );
+        for path in ["recognition", "online_asr"] {
+            let mut current = fresh.clone();
+            set_value(
+                &mut current,
+                &[path, "File"],
+                Value::String("existing".into()),
+            );
+            let mut target = current.clone();
+            copy_transcription_model(&mut target, &current, &fresh, &state);
+            assert_eq!(target, current);
+        }
     }
 
     #[test]

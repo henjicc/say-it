@@ -403,7 +403,7 @@ fn execution_mode(s: Studio) -> View {
             let notice = match mode.get() {
                 Custom => return view(),
                 Local => {
-                    let models = s.available.get();
+                    let models = s.available();
                     let mut missing = Vec::new();
                     if !models.speech.contains(&true) {
                         missing.push("本地语音识别");
@@ -415,7 +415,7 @@ fn execution_mode(s: Studio) -> View {
                         "纯本地已生效，数据不上传云端。".to_owned()
                     } else {
                         format!(
-                            "纯本地已生效，但尚未安装{}，对应能力已暂停且不会回落在线。",
+                            "纯本地已生效，但未安装或未启用{}，对应能力已暂停且不会回落在线。",
                             missing.join("、")
                         )
                     }
@@ -446,7 +446,6 @@ fn uses(s: Studio, pro: bool) -> View {
                 Recognition::Dictation,
                 Recognition::Captions,
                 Recognition::File,
-                Recognition::Recording,
             ]
             .map(|usage| dropdown(s, Picker::Asr(usage))),
         )
@@ -482,21 +481,6 @@ fn uses(s: Studio, pro: bool) -> View {
                 ))
             },
         ))
-        .when(pro, |v| {
-            v.child(group("手动处理")).children(
-                [Task::Polish, Task::Summary].map(|task| dropdown(s, Picker::Usage(task))),
-            )
-        })
-        .child(when(
-            move || s.prefs.with(|p| p.execution == ExecutionMode::Custom),
-            move || {
-                line(
-                    "使用云端识别会发送音频和模型支持的热词或上下文，可能收费。",
-                    12.,
-                    theme().muted,
-                )
-            },
-        ))
 }
 pub fn model_actions(s: Studio) -> View {
     view()
@@ -504,7 +488,7 @@ pub fn model_actions(s: Studio) -> View {
         .items_center()
         .gap(px(8.))
         .child(button("重新扫描", false, move || {
-            s.available
+            s.installed
                 .set(engine::Models::detect(&s.prefs.get_untracked()));
             s.message.set("已重新扫描本地模型".into());
         }))
@@ -1010,7 +994,7 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
                         }) {
                             return view();
                         }
-                        if !s.available.get().punctuation {
+                        if !s.available().punctuation {
                             return row(
                                 "自动加标点",
                                 button("管理标点模型包", false, move || {

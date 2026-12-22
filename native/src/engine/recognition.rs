@@ -45,12 +45,25 @@ pub struct Models {
 impl Models {
     pub fn detect(p: &Preferences) -> Self {
         Self {
-            speech: SpeechModel::ALL.map(|model| Pack::speech(p, model).is_ok()),
-            punctuation: Pack::punctuation(p).is_ok(),
+            speech: SpeechModel::ALL
+                .map(|model| Pack::installed(p, Package::Speech(model)).is_ok()),
+            punctuation: Pack::installed(p, Package::Punctuation).is_ok(),
             polish: Polish::ALL
-                .map(|model| llm_model(p, model).map_or(Model::Missing, |(_, kind)| kind)),
+                .map(|model| installed_llm(p, model).map_or(Model::Missing, |(_, kind)| kind)),
             text_engine: engine_path().is_ok(),
         }
+    }
+    pub fn enabled(mut self, p: &Preferences) -> Self {
+        for pack in Package::ALL {
+            if pack.mode(p) == crate::application::LocalModelMode::Off {
+                match pack {
+                    Package::Speech(m) => self.speech[m as usize] = false,
+                    Package::Text(m) => self.polish[m as usize] = Model::Missing,
+                    Package::Punctuation => self.punctuation = false,
+                }
+            }
+        }
+        self
     }
     pub fn local(self, model: Polish) -> Model {
         if self.text_engine {
@@ -77,6 +90,10 @@ impl Pack {
         Self::load(p, Package::Punctuation)
     }
     fn load(p: &Preferences, package: Package) -> Result<Self, String> {
+        package.ensure_enabled(p)?;
+        Self::installed(p, package)
+    }
+    fn installed(p: &Preferences, package: Package) -> Result<Self, String> {
         let manifest = package.manifest_for(p);
         let params = manifest.data.params.clone();
         let dir = package.dir(p);
@@ -116,18 +133,21 @@ enum Weights {
     Gguf(Arc<transcribe::TranscribeRecognizer>),
 }
 
-static SPEECH: residency::Slot<Weights> = residency::Slot::new();
+static SPEECH: [residency::Slot<Weights>; SpeechModel::ALL.len()] =
+    [const { residency::Slot::new() }; SpeechModel::ALL.len()];
 static PUNCT: residency::Slot<Arc<Mutex<OfflinePunctuation>>> = residency::Slot::new();
 
-pub(super) fn select(speech: Option<&Path>, punct: Option<&Path>) {
-    SPEECH.select(speech);
-    PUNCT.select(punct);
+pub(super) fn select(path: impl Fn(Package) -> Option<PathBuf>) {
+    for model in SpeechModel::ALL {
+        SPEECH[model as usize].select(path(Package::Speech(model)).as_deref());
+    }
+    PUNCT.select(path(Package::Punctuation).as_deref());
 }
 
 pub(super) fn loaded(pack: Package, path: &Path) -> bool {
     match pack {
         Package::Punctuation => PUNCT.loaded(path).is_some(),
-        Package::Speech(_) => SPEECH.loaded(path).is_some(),
+        Package::Speech(model) => SPEECH[model as usize].loaded(path).is_some(),
         _ => false,
     }
 }
@@ -142,7 +162,7 @@ pub(super) fn warm(package: Package, p: &Preferences) -> Result<(), String> {
 }
 
 fn weights(pack: &Pack, model: SpeechModel) -> Result<Weights, String> {
-    SPEECH.get(&pack.dir, || {
+    SPEECH[model as usize].get(&pack.dir, || {
         let params = &pack.params;
         let manifest = &pack.manifest;
         if model == SpeechModel::Paraformer {
@@ -186,7 +206,9 @@ fn punctuation(pack: &Pack) -> Result<Arc<Mutex<OfflinePunctuation>>, String> {
 }
 
 pub(super) fn punctuate(p: &Preferences, text: &str) -> Result<String, String> {
-    if !Package::Punctuation.dir(p).exists() {
+    if Package::Punctuation.mode(p) == crate::application::LocalModelMode::Off
+        || !Package::Punctuation.dir(p).exists()
+    {
         return Ok(text.to_owned());
     }
     let pack = Pack::punctuation(p)?;

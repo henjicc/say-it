@@ -3878,7 +3878,7 @@ pub fn reset_data_dialog(s: Studio) -> View {
                                     // 无论偏好落盘是否成功，都必须先刷新内存态再恢复 MCP，避免旧内存偏好/过滤规则回写已清空目录。
                                     s.prefs.set(fresh);
                                     crate::lexicon_panel::invalidate_binding(s, true);
-                                    s.available.set(models);
+                                    s.installed.set(models);
                                     s.developer.set(false);
                                     s.diag_log.set(Vec::new());
                                     s.content_diag_until.set(None);

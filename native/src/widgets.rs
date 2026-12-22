@@ -632,6 +632,24 @@ pub fn segmented(
     read: impl Fn() -> usize + 'static,
     set: impl Fn(usize) + 'static,
 ) -> View {
+    segment_strip(names, paths, None, read, set)
+}
+
+pub fn model_modes(
+    hints: [&str; 3],
+    read: impl Fn() -> usize + 'static,
+    set: impl Fn(usize) + 'static,
+) -> View {
+    segment_strip(&["停用", "按需", "常驻"], &[], Some(hints), read, set).w(px(144.))
+}
+
+fn segment_strip(
+    names: &[&str],
+    paths: &[&'static str],
+    mode_hints: Option<[&str; 3]>,
+    read: impl Fn() -> usize + 'static,
+    set: impl Fn(usize) + 'static,
+) -> View {
     let t = theme();
     let active_color = if dark() { t.fg } else { t.accent };
     let selected = computed(read);
@@ -639,14 +657,21 @@ pub fn segmented(
     let set = std::rc::Rc::new(set);
     let refs = std::rc::Rc::new((0..count).map(|_| element_ref()).collect::<Vec<_>>());
     let tabs = !paths.is_empty();
-    let ms = duration(if tabs { 200. } else { FAST });
+    let modes = mode_hints.is_some();
+    let ms = duration(if tabs || modes { 200. } else { FAST });
     view()
         .bg(rgb(t.well))
         .border_1()
         .border_color(rgb(t.line))
         .rounded(px(7.))
         .p(px(2.))
-        .h(px(if paths.is_empty() { 30. } else { 32. }))
+        .h(px(if modes {
+            28.
+        } else if tabs {
+            32.
+        } else {
+            30.
+        }))
         .flex_none()
         .role(if tabs {
             AccessibilityRole::Tablist
@@ -657,12 +682,43 @@ pub fn segmented(
             view()
                 .flex_row()
                 .flex_1()
-                .gap(px(2.))
+                .relative()
+                .gap(px(if modes { 0. } else { 2. }))
+                .when(modes, |v| {
+                    v.child(
+                        view()
+                            .absolute()
+                            .top(px(0.))
+                            .left(px(0.))
+                            .w(px(46.))
+                            .h(px(22.))
+                            .rounded(px(5.))
+                            .shadow_2xs()
+                            .pointer_events(PointerEvents::None)
+                            .transition()
+                            .duration(ms)
+                            .ease_out()
+                            .translate_x(move || {
+                                DefiniteLength::from(px(46. * selected.get() as f32))
+                            })
+                            .bg(move || -> AdaptiveColor {
+                                rgb(if selected.get() == 2 {
+                                    t.control.bg
+                                } else {
+                                    t.selected
+                                })
+                                .into()
+                            }),
+                    )
+                })
                 .children(names.iter().enumerate().map(|(i, name)| {
                     let refs = refs.clone();
                     let change = set.clone();
                     let keyboard = set.clone();
                     action(name, move || change(i))
+                        .when_some(mode_hints.map(|h| h[i]), |v, hint| {
+                            v.tooltip(line(hint, 12., t.fg))
+                        })
                         .element_ref(&refs[i])
                         .focusable(move || selected.get() == i)
                         .role(if tabs {
@@ -695,7 +751,8 @@ pub fn segmented(
                             refs[to].focus();
                         })
                         .when(tabs, |v| v.flex_1())
-                        .when(!tabs, |v| v.flex_grow(1.).flex_shrink(1.))
+                        .when(modes, |v| v.w(px(46.)).flex_none())
+                        .when(!tabs && !modes, |v| v.flex_grow(1.).flex_shrink(1.))
                         .min_w(px(0.))
                         .h_full()
                         .px(px(5.))
@@ -703,23 +760,25 @@ pub fn segmented(
                         .relative()
                         .duration(ms)
                         .hover(|v| v.bg(rgba(0)))
-                        .child(
-                            view()
-                                .absolute()
-                                .left(px(0.))
-                                .top(px(0.))
-                                .w_full()
-                                .h_full()
-                                .rounded(px(5.))
-                                .border_1()
-                                .border_color(rgb(t.edge))
-                                .bg(rgb(t.selected))
-                                .shadow_2xs()
-                                .pointer_events(PointerEvents::None)
-                                .transition()
-                                .duration(ms)
-                                .opacity(move || if selected.get() == i { 1_f32 } else { 0. }),
-                        )
+                        .when(!modes, |v| {
+                            v.child(
+                                view()
+                                    .absolute()
+                                    .left(px(0.))
+                                    .top(px(0.))
+                                    .w_full()
+                                    .h_full()
+                                    .rounded(px(5.))
+                                    .border_1()
+                                    .border_color(rgb(t.edge))
+                                    .bg(rgb(t.selected))
+                                    .shadow_2xs()
+                                    .pointer_events(PointerEvents::None)
+                                    .transition()
+                                    .duration(ms)
+                                    .opacity(move || if selected.get() == i { 1_f32 } else { 0. }),
+                            )
+                        })
                         .when_some(paths.get(i).copied(), |v, path| {
                             v.child(dynamic(move || {
                                 glyph(
@@ -734,7 +793,7 @@ pub fn segmented(
                             }))
                         })
                         .child(
-                            line(*name, if tabs { 12. } else { 12.5 }, t.fg)
+                            line(*name, if tabs || modes { 12. } else { 12.5 }, t.fg)
                                 .flex_shrink(1.)
                                 .min_w(px(0.))
                                 .truncate()
@@ -746,7 +805,13 @@ pub fn segmented(
                                 .transition_colors()
                                 .duration(ms)
                                 .text_color(move || -> AdaptiveColor {
-                                    rgb(if selected.get() == i {
+                                    rgb(if modes {
+                                        if selected.get() != i {
+                                            t.subtle
+                                        } else {
+                                            [t.muted, t.fg, t.control.fg][i]
+                                        }
+                                    } else if selected.get() == i {
                                         active_color
                                     } else {
                                         t.muted

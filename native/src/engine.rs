@@ -498,6 +498,11 @@ impl Preferences {
     }
 }
 fn llm_model(p: &Preferences, model: Polish) -> Result<(PathBuf, Model), String> {
+    Package::Text(model).ensure_enabled(p)?;
+    installed_llm(p, model)
+}
+
+fn installed_llm(p: &Preferences, model: Polish) -> Result<(PathBuf, Model), String> {
     let pack = Package::Text(model);
     let dir = pack.dir(p);
     let manifest = pack.manifest_for(p);

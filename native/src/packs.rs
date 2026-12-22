@@ -1,5 +1,5 @@
 use crate::{
-    application::{Polish, Preferences, SpeechModel},
+    application::{LocalModelMode, Polish, Preferences, SpeechModel},
     engine::{self, Model},
 };
 use nsh_core::prelude::*;
@@ -78,6 +78,23 @@ struct Download {
 }
 
 impl Pack {
+    pub fn mode(self, p: &Preferences) -> LocalModelMode {
+        p.local_model_modes
+            .get(&self.manifest().id)
+            .copied()
+            .unwrap_or_default()
+    }
+
+    pub fn ensure_enabled(self, p: &Preferences) -> Result<(), String> {
+        if self.mode(p) == LocalModelMode::Off {
+            return Err(format!(
+                "{} 已停用，请在本地模型页启用",
+                self.manifest().name
+            ));
+        }
+        Ok(())
+    }
+
     pub const ALL: [Self; 11] = [
         Self::Speech(SpeechModel::Cohere),
         Self::Speech(SpeechModel::Qwen17),

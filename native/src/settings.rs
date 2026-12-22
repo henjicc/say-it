@@ -550,7 +550,7 @@ pub fn preferences(persist: bool, message: Signal<String>) -> (Signal<Preference
         .and_then(|v| v.clone())
         .unwrap_or_else(|| fresh_install_preferences(persist && loaded.is_ok()));
     #[cfg(any(windows, target_os = "macos"))]
-    if persist {
+    if persist && loaded.is_ok() {
         let fresh = fresh_install_preferences(true);
         match crate::formal_migration::import_once(
             loaded.as_ref().ok().and_then(|v| v.as_ref()),

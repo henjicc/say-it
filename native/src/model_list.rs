@@ -1,6 +1,6 @@
 use crate::{
     application::{LocalModelMode, Polish, SpeechModel},
-    engine::Model,
+    engine::{Model, residency},
     packs::{Command, Pack},
     state::Studio,
     widgets::*,
@@ -68,14 +68,6 @@ pub(crate) fn bytes(n: u64) -> String {
         format!("{mb:.1} MB")
     }
 }
-fn mode(s: Studio, pack: Pack) -> LocalModelMode {
-    s.prefs.with(|p| {
-        p.local_model_modes
-            .get(pack.manifest().id.as_str())
-            .copied()
-            .unwrap_or_default()
-    })
-}
 
 fn mode_index(value: LocalModelMode) -> usize {
     match value {
@@ -85,7 +77,104 @@ fn mode_index(value: LocalModelMode) -> usize {
     }
 }
 
-pub fn item(s: Studio, pack: Pack, recommended: bool) -> View {
+fn mode_control(s: Studio, pack: Pack) -> View {
+    let t = theme();
+    let pending = signal(None::<LocalModelMode>);
+    #[cfg(windows)]
+    if s.preview
+        && pack == Pack::Speech(SpeechModel::Qwen17)
+        && std::env::args().nth(11).as_deref() == Some("unpin")
+    {
+        pending.set(Some(LocalModelMode::OnDemand));
+    }
+    let selected = computed(move || s.prefs.with(|p| pack.mode(p)));
+    let apply = move |next, release| {
+        pending.set(None);
+        s.prefs.update(|p| {
+            p.local_model_modes.insert(pack.manifest().id.clone(), next);
+        });
+        if !s.preview {
+            residency::mode_changed(pack, next, release);
+        }
+    };
+    let pinned_hint = if pack == Pack::Punctuation {
+        "始终常驻：标点模型一直留在内存中，不因其他程序吃紧而主动释放。"
+    } else {
+        "始终常驻：模型一直留在显存/内存中，不因其他程序吃紧而主动释放。"
+    };
+    let hints = [
+        "停用该模型，不出现在可用模型列表中",
+        "智能按需：显存与内存充裕时后台自动待命以秒出字；玩游戏或其他软件吃紧时自动释放让路，空闲后自动恢复。",
+        pinned_hint,
+    ];
+    let modes = model_modes(
+        hints,
+        move || mode_index(selected.get()),
+        move |id| {
+            let next = [
+                LocalModelMode::Off,
+                LocalModelMode::OnDemand,
+                LocalModelMode::Pinned,
+            ][id];
+            if selected.get_untracked() == next {
+                return;
+            }
+            if selected.get_untracked() == LocalModelMode::Pinned {
+                pending.set(Some(next));
+            } else {
+                apply(next, false);
+            }
+        },
+    );
+    view().flex_none().child(modes).child(dynamic(move || {
+        let Some(next) = pending.get() else { return view().into_element(); };
+        let off = next == LocalModelMode::Off;
+        let close = move || pending.set(None);
+        let title = if off {"停用并取消常驻"} else {"取消常驻"};
+        let prompt = format!(
+            "要立即释放“{}”占用的内存和显存吗？模型文件会保留，下次使用时重新加载。正在使用的识别模型会在任务结束后释放。",
+            pack.manifest().name
+        );
+        overlay().on_cancel(close).absolute().inset(px(0.)).items_center().justify_center()
+            .child(view().absolute().inset(px(0.)).bg(rgba(0x00000048)).on_press(close))
+            .child(view().w(px(440.)).max_w(relative(0.9)).rounded(px(10.)).p(px(18.)).gap(px(15.)).bg(rgb(t.overlay)).shadow(menu_shadow())
+                .child(line(title,15.,t.fg).font_weight(FontWeight::SEMIBOLD))
+                .child(line(prompt,13.,t.fg))
+                .child(view().flex_row().flex_wrap().justify_end().gap(px(8.))
+                    .child(secondary("取消",close))
+                    .child(secondary(if off {"仅停用"} else {"仅取消常驻"},move || apply(next,false)))
+                    .child(button(if off {"停用并释放"} else {"立即释放"},true,move || apply(next,true)))
+                )
+            ).into_element()
+    }))
+}
+
+fn status_line(s: Studio, pack: Pack) -> View {
+    use residency::Status::*;
+    let mode = s.prefs.with(|p| pack.mode(p));
+    let status = s.residency.with(|items| {
+        items
+            .iter()
+            .find(|(kind, _)| *kind == pack)
+            .map(|(_, state)| *state)
+    });
+    let muted = theme().muted;
+    let (text, color) = match (mode, status) {
+        (LocalModelMode::Off, _) => return view(),
+        (_, Some(Failed)) => ("常驻加载失败，请检查模型文件和可用内存。", RED),
+        (LocalModelMode::Pinned, None) => ("没有功能在用这个模型，暂不加载", muted),
+        (LocalModelMode::OnDemand, Some(Ready)) => {
+            ("已自动待命，其他软件显存吃紧时会自动释放", muted)
+        }
+        (LocalModelMode::OnDemand, Some(Yielded)) => {
+            ("已为其他应用暂让显存，空闲后将自动恢复", muted)
+        }
+        _ => return view(),
+    };
+    view().child(line(text, 12., color))
+}
+
+pub fn item(s: Studio, pack: Pack, plan: residency::Recommendation, compact: bool) -> View {
     let t = theme();
     let manager = s.downloads;
     let prefs = s.prefs.get_untracked();
@@ -94,7 +183,7 @@ pub fn item(s: Studio, pack: Pack, recommended: bool) -> View {
     let size = pack.size_for(&prefs);
     let progress = computed(move || manager.progress.get().filter(|p| p.pack == pack));
     let active = computed(move || progress.get().map(|p| p.command));
-    let status = computed(move || pack.status(s.available.get()));
+    let status = computed(move || pack.status(s.installed.get()));
     let present = computed(move || s.prefs.with(|p| pack.directory_present(p)));
     view()
         .flex_col()
@@ -109,6 +198,15 @@ pub fn item(s: Studio, pack: Pack, recommended: bool) -> View {
                     view()
                         .flex_1()
                         .min_w(px(0.))
+                        .transition()
+                        .duration(duration(FAST))
+                        .opacity(move || {
+                            if s.prefs.with(|p| pack.mode(p)) == LocalModelMode::Off {
+                                0.55_f32
+                            } else {
+                                1.
+                            }
+                        })
                         .gap(px(4.))
                         .child(
                             view()
@@ -117,16 +215,32 @@ pub fn item(s: Studio, pack: Pack, recommended: bool) -> View {
                                 .flex_wrap()
                                 .gap(px(8.))
                                 .child(
-                                    line(&manifest.name, 13., t.fg).font_weight(FontWeight::MEDIUM),
+                                    line(&manifest.name, 13.5, t.fg)
+                                        .font_weight(FontWeight::MEDIUM),
                                 )
                                 .child(line(format!("v{}", manifest.version), 12., t.muted))
                                 .child(line(bytes(size), 12., t.muted))
                                 .child(when(
-                                    move || recommended,
-                                    move || line("推荐", 11., t.accent),
+                                    move || plan.picks.contains(&Some(pack)),
+                                    move || {
+                                        view()
+                                            .rounded(px(4.))
+                                            .bg(rgb(t.soft))
+                                            .px(px(8.))
+                                            .py(px(1.))
+                                            .child(line("推荐", 11., t.accent))
+                                    },
                                 )),
                         )
-                        .child(line(describe(pack).1, 12., t.muted))
+                        .when(!compact, |v| v.child(line(describe(pack).1, 12., t.muted)))
+                        .when_some(plan.insufficient(pack), |v, gb| {
+                            let text = if matches!(pack, Pack::Text(_)) {
+                                format!("这台电脑的显卡不够，建议至少 {gb} GB 显存")
+                            } else {
+                                "这台电脑的显存偏小，能用，但可能比较慢".to_owned()
+                            };
+                            v.child(line(text, 12., t.muted))
+                        })
                         .child(when(
                             move || status.get() == Model::Legacy,
                             move || line("已安装旧版，仅支持润色", 12., t.muted),
@@ -162,18 +276,12 @@ pub fn item(s: Studio, pack: Pack, recommended: bool) -> View {
                     }
                     if status.get() == Model::Current {
                         let missing =
-                            matches!(pack, Pack::Text(_)) && !s.available.get().text_engine;
-                        return view().child(line(
-                            if missing {
-                                "缺少整理引擎"
-                            } else if present.get() {
-                                "已下载"
-                            } else {
-                                "已就绪"
-                            },
-                            12.,
-                            if missing { RED } else { t.success },
-                        ));
+                            matches!(pack, Pack::Text(_)) && !s.installed.get().text_engine;
+                        return if missing {
+                            view().child(line("缺少整理引擎", 12., RED))
+                        } else {
+                            mode_control(s, pack)
+                        };
                     }
                     if present.get() {
                         return view().child(line("已下载，版本待校验", 12., t.muted));
@@ -203,45 +311,13 @@ pub fn item(s: Studio, pack: Pack, recommended: bool) -> View {
                         })
                 })),
         )
-        .child(when(
-            move || status.get() == Model::Current,
-            move || {
-                let selected = computed(move || mode(s, pack));
+        .child(dynamic(move || {
+            if status.get() == Model::Current {
+                status_line(s, pack)
+            } else {
                 view()
-                    .mt(px(6.))
-                    .child(segments(
-                        &["关闭", "按需", "常驻"],
-                        move || mode_index(selected.get()),
-                        move |id| {
-                            let next = match id {
-                                0 => LocalModelMode::Off,
-                                2 => LocalModelMode::Pinned,
-                                _ => LocalModelMode::OnDemand,
-                            };
-                            s.prefs.update(|p| {
-                                p.local_model_modes.insert(pack.manifest().id.clone(), next);
-                            });
-                        },
-                    ))
-                    .w(px(210.))
-                    .child(dynamic(move || {
-                        let _ = s.residency_rev.get();
-                        let mode = selected.get();
-                        if mode == LocalModelMode::Off {
-                            return view().into_element();
-                        }
-                        let ready = crate::engine::residency::is_ready(pack);
-                        let Some(text) = (match (mode, ready) {
-                            (LocalModelMode::Pinned, true) => Some("已常驻内存"),
-                            (LocalModelMode::OnDemand, true) => Some("已加载待命"),
-                            _ => None,
-                        }) else {
-                            return view().into_element();
-                        };
-                        line(text, 11., theme().muted).mt(px(4.)).into_element()
-                    }))
-            },
-        ))
+            }
+        }))
         .child(when(
             move || active.get().is_some(),
             move || {
@@ -289,52 +365,70 @@ pub fn item(s: Studio, pack: Pack, recommended: bool) -> View {
 
 pub fn list(s: Studio, pro: bool) -> View {
     let t = theme();
+    let plan = residency::recommend();
     if !pro {
-        let (speech, polish, hint) = crate::engine::residency::recommend();
-        let recommended = [speech, polish].into_iter().flatten().collect::<Vec<_>>();
-        let has_recommendation = { recommended.iter().any(|pack| Pack::ALL.contains(pack)) };
-        let mut recommendation = view();
-        if !recommended.is_empty() {
-            let prefs = s.prefs.get_untracked();
-            let footprint = recommended
-                .iter()
-                .map(|pack| pack.size_for(&prefs))
-                .sum::<u64>();
-            let mut card = group("推荐给这台电脑").child(line(hint, 12., t.muted));
-            for pack in recommended.iter().copied() {
-                card = card
-                    .child(line(TYPES[describe(pack).0], 12., t.muted))
-                    .child(item(s, pack, true));
+        let mut body = view();
+        if plan.picks[0].is_some() {
+            body = body.child(group("为这台电脑推荐"));
+            for pack in plan.picks.into_iter().flatten() {
+                body = body
+                    .child(line(TYPES[describe(pack).0], 12., t.muted).mt(px(4.)))
+                    .child(item(s, pack, plan, true));
             }
-            recommendation =
-                card.child(line(format!("合计约占 {}", bytes(footprint)), 12., t.muted));
+            let mb = plan.footprint_mb;
+            let size = if mb >= 1024 {
+                format!("{:.1} GB", mb as f32 / 1024.)
+            } else {
+                format!("{mb} MB")
+            };
+            let memory = if plan.unified { "内存" } else { "显存" };
+            let eased = if plan.eased {
+                " · 当前空闲偏少，已选更轻的组合"
+            } else {
+                ""
+            };
+            body = body
+                .child(line(format!("合计约占 {size} {memory}{eased}"), 12., t.muted).mt(px(4.)));
         }
-        return view()
-            .child(recommendation)
+        return body
             .child(group("全部模型"))
             .children(TYPES.into_iter().enumerate().map(move |(i, name)| {
-                let open = signal(!has_recommendation);
+                let open = signal(plan.picks[0].is_none());
                 view()
-                    .child(row(
-                        name,
-                        dynamic(move || {
-                            tool(
-                                if open.get() { "收起" } else { "展开" },
-                                if open.get() { DOWN } else { NEXT },
-                                move || open.update(|b| *b = !*b),
+                    .border_t_1()
+                    .border_color(rgb(t.line))
+                    .child(
+                        action(name, move || open.update(|b| *b = !*b))
+                            .w_full()
+                            .h(px(44.))
+                            .px(px(0.))
+                            .gap(px(8.))
+                            .child(line(name, 13.5, t.fg).font_weight(FontWeight::MEDIUM))
+                            .child(
+                                view()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .overflow_hidden()
+                                    .child(line(HINTS[i], 12., t.muted)),
                             )
-                        }),
-                    ))
+                            .child(
+                                view()
+                                    .flex_none()
+                                    .transition_transform()
+                                    .duration(duration(200.))
+                                    .rotate(move || deg(if open.get() { 180. } else { 0. }))
+                                    .child(glyph(DOWN, t.muted, 16.)),
+                            ),
+                    )
                     .child(when(
                         move || open.get(),
                         move || {
-                            let content = view().child(line(HINTS[i], 12., t.muted));
                             entrance(
-                                content.children(
+                                view().pb(px(8.)).children(
                                     Pack::ALL
                                         .into_iter()
                                         .filter(|p| describe(*p).0 == i)
-                                        .map(|p| item(s, p, false)),
+                                        .map(|p| item(s, p, plan, false)),
                                 ),
                                 0.,
                             )
@@ -382,7 +476,7 @@ pub fn list(s: Studio, pro: bool) -> View {
             },
         ))
         .child(dynamic(move || {
-            let models = s.available.get();
+            let models = s.installed.get();
             let category = kind.get();
             let items = Pack::ALL
                 .into_iter()
@@ -422,7 +516,7 @@ pub fn list(s: Studio, pro: bool) -> View {
                 if !group_items.is_empty() {
                     body = body
                         .child(group(label))
-                        .children(group_items.into_iter().map(|p| item(s, p, false)))
+                        .children(group_items.into_iter().map(|p| item(s, p, plan, false)))
                 }
             }
             entrance(body, 0.)

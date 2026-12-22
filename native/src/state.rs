@@ -434,7 +434,7 @@ pub struct Studio {
     pub tools: crate::developer::Tools,
     pub mic_status: Signal<Option<Result<(), String>>>,
     pub recheck: Signal<u32>,
-    pub residency_rev: Signal<u64>,
+    pub residency: Signal<Vec<(crate::packs::Pack, crate::engine::residency::Status)>>,
     pub checking: Signal<bool>,
     pub preview: bool,
     pub foreground: Signal<bool>,
@@ -483,7 +483,7 @@ pub struct Studio {
 
     pub plugins: crate::plugins::Manager,
     pub downloads: crate::packs::Manager,
-    pub available: Signal<crate::engine::Models>,
+    pub installed: Signal<crate::engine::Models>,
     pub exiting: Stored<bool>,
     pub global_key: Signal<bool>,
     pub global_caption: Signal<bool>,
@@ -669,7 +669,8 @@ impl Studio {
             return;
         }
         let prev = self.prefs.with_untracked(|p| p.execution);
-        self.update_models(|p| p.switch_execution(mode, self.available.get_untracked()));
+        let models = untracked(|| self.available());
+        self.update_models(|p| p.switch_execution(mode, models));
         if (prev == crate::application::ExecutionMode::Local)
             != (mode == crate::application::ExecutionMode::Local)
         {
@@ -704,33 +705,32 @@ impl Studio {
         self.prefs
             .with(|p| match p.online_asr(Recognition::Dictation) {
                 Ok(Some(_)) => true,
-                Ok(None) => self
-                    .available
-                    .get()
-                    .has(p.speech_model(Recognition::Dictation)),
+                Ok(None) => self.available().has(p.speech_model(Recognition::Dictation)),
                 Err(_) => false,
             })
             && Task::assistant(index).is_some_and(|task| self.assistant_ready(task))
+    }
+    pub fn available(self) -> crate::engine::Models {
+        self.prefs.with(|p| self.installed.get().enabled(p))
     }
     pub fn local_status(self, task: Option<Task>) -> crate::engine::Model {
         if self.cloud_only() {
             return crate::engine::Model::Missing;
         }
-        self.available
-            .get()
+        self.available()
             .local(self.prefs.with(|p| p.local_model(task)))
     }
     pub fn new(persist: bool) -> Self {
         let message = signal(String::new());
         let (prefs, can_save) = crate::settings::preferences(persist, message);
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let available = signal(crate::engine::Models {
+        let installed = signal(crate::engine::Models {
             speech: [false; crate::application::SpeechModel::ALL.len()],
             punctuation: false,
             polish: [crate::engine::Model::Missing; 3],
             text_engine: false,
         });
-        let downloads = crate::packs::Manager::new(persist, available, prefs);
+        let downloads = crate::packs::Manager::new(persist, installed, prefs);
         let s = Self {
             width: signal(1060.),
             layout: signal(Layout::default().resolve(
@@ -790,7 +790,7 @@ impl Studio {
             tools: crate::developer::Tools::new(),
             mic_status: signal(None),
             recheck: signal(0),
-            residency_rev: signal(0),
+            residency: signal(Vec::new()),
             checking: signal(false),
             preview: !persist,
             foreground: signal(false),
@@ -867,7 +867,7 @@ impl Studio {
             #[cfg(windows)]
             auto_enter: signal(false),
             recording_key: signal(None),
-            available,
+            installed,
             downloads,
             plugins: crate::plugins::Manager::new(),
             tx: stored(tx),
@@ -932,7 +932,7 @@ impl Studio {
                     models: models.get(),
                     ..Default::default()
                 };
-                s.available.set(crate::engine::Models::detect(&p));
+                s.installed.set(crate::engine::Models::detect(&p));
             });
         }
         #[cfg(windows)]

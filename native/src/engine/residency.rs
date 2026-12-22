@@ -32,6 +32,48 @@ fn snapshot() -> ResourceSnapshot {
 }
 
 #[cfg(target_os = "macos")]
+fn mac_capacity_mb() -> (u64, u64) {
+    use std::ffi::{c_char, c_void};
+    #[link(name = "Metal", kind = "framework")]
+    unsafe extern "C" {
+        fn MTLCreateSystemDefaultDevice() -> *mut c_void;
+    }
+    #[link(name = "objc")]
+    unsafe extern "C" {
+        fn sel_registerName(name: *const c_char) -> *const c_void;
+        // Apple Silicon 上 recommendedMaxWorkingSetSize 返回 NSUInteger。
+        fn objc_msgSend(device: *mut c_void, sel: *const c_void) -> usize;
+        fn objc_release(object: *mut c_void);
+    }
+    let mut memory = 0u64;
+    let mut len = std::mem::size_of_val(&memory);
+    unsafe {
+        if libc::sysctlbyname(
+            c"hw.memsize".as_ptr(),
+            (&mut memory as *mut u64).cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        ) != 0
+        {
+            memory = 0;
+        }
+        let device = MTLCreateSystemDefaultDevice();
+        let working_set = if device.is_null() {
+            0
+        } else {
+            let bytes = objc_msgSend(
+                device,
+                sel_registerName(c"recommendedMaxWorkingSetSize".as_ptr()),
+            );
+            objc_release(device);
+            bytes as u64
+        };
+        (memory / (1024 * 1024), working_set / (1024 * 1024))
+    }
+}
+
+#[cfg(target_os = "macos")]
 fn snapshot() -> ResourceSnapshot {
     static HOST: OnceLock<libc::mach_port_t> = OnceLock::new();
     // Apple Silicon 采用统一内存。每次采样都回查压力，避免错过恢复事件。
@@ -69,13 +111,17 @@ fn snapshot() -> ResourceSnapshot {
                 + stat.speculative_count as u64;
             pages * page as u64 / (1024 * 1024)
         });
+        static CAPACITY: OnceLock<(u64, u64)> = OnceLock::new();
+        let (memory_mb, gpu_memory_mb) = *CAPACITY.get_or_init(mac_capacity_mb);
         ResourceSnapshot {
+            memory_mb,
             memory_available_mb: available,
-            gpu_available_mb: available,
-            gpu_memory_mb: available.unwrap_or_default(),
+            gpu_available_mb: available
+                .filter(|_| gpu_memory_mb > 0)
+                .map(|v| v.min(gpu_memory_mb)),
+            gpu_memory_mb,
             unified_memory: true,
             pressure_level,
-            ..Default::default()
         }
     }
 }
@@ -147,6 +193,19 @@ static STOP: LazyLock<crate::cancellation::CancellationFlag> =
 
 static STUDIO_OPEN: AtomicBool = AtomicBool::new(false);
 static READY: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+static RELEASE: Mutex<Vec<Package>> = Mutex::new(Vec::new());
+static WAKE: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+pub(crate) fn mode_changed(pack: Package, next: LocalModelMode, release: bool) {
+    // 仅停用由下一轮常规清理回收；立即释放即使有下载也应唤醒调度器。
+    if next == LocalModelMode::Off && !release {
+        return;
+    }
+    if release {
+        RELEASE.lock().expect("释放队列锁").push(pack);
+    }
+    WAKE.notify_one();
+}
 
 pub(crate) fn studio_opened() {
     STUDIO_OPEN.store(true, Ordering::Release);
@@ -157,108 +216,156 @@ pub(crate) fn ready_models() -> String {
     READY.lock().expect("驻留诊断锁").join(", ")
 }
 
-pub(crate) fn is_ready(pack: Package) -> bool {
-    READY
-        .lock()
-        .expect("驻留诊断锁")
-        .iter()
-        .any(|id| *id == pack.manifest().id)
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Status {
+    Ready,
+    Failed,
+    Yielded,
+    Waiting,
 }
 
-pub(crate) fn recommend() -> (Option<Package>, Option<Package>, String) {
-    let resources = snapshot();
-    let fit = |pack: Package| {
-        resources.can_fit(
-            model_footprint(&pack.manifest().id, &pack.manifest().data.engine),
-            0,
-            0,
-            true,
-        )
-    };
-    let speech = [
-        Package::Speech(SpeechModel::Qwen17),
-        Package::Speech(SpeechModel::Cohere),
-        Package::Speech(SpeechModel::Qwen06),
-        Package::Speech(SpeechModel::CohereNano),
-        Package::Speech(SpeechModel::FunAsr),
-        Package::Speech(SpeechModel::SenseVoice),
-        Package::Speech(SpeechModel::Paraformer),
-    ];
-    let polish = [
-        Package::Text(Polish::Large),
-        Package::Text(Polish::Balanced),
-        Package::Text(Polish::Light),
-    ];
-    let choose = |packs: &[Package]| {
-        packs
+impl Plan {
+    fn statuses(&self) -> Vec<(Package, Status)> {
+        let ready = READY.lock().expect("驻留诊断锁");
+        self.selected
             .iter()
-            .copied()
-            .find(|pack| fit(*pack))
-            .or_else(|| packs.first().copied())
-    };
-    let hint = if resources.gpu_memory_mb > 0 {
-        format!(
-            "{} · 显存 {} · 内存 {}",
-            if resources.gpu_memory_mb >= 6_000 {
-                "高性能显卡"
-            } else {
-                "独立显卡"
-            },
-            crate::model_list::bytes(resources.gpu_memory_mb.saturating_mul(1024 * 1024)),
-            crate::model_list::bytes(resources.memory_mb.saturating_mul(1024 * 1024)),
-        )
-    } else {
-        format!(
-            "处理器模式 · 内存 {}",
-            crate::model_list::bytes(resources.memory_mb.saturating_mul(1024 * 1024))
-        )
-    };
-    (choose(&speech), choose(&polish), hint)
+            .map(|(pack, _)| {
+                let id = &pack.manifest().id;
+                let status = if ready.contains(&id.as_str()) {
+                    Status::Ready
+                } else if self.failed.contains(id) {
+                    Status::Failed
+                } else if self.controller.is_yielded(id) {
+                    Status::Yielded
+                } else {
+                    Status::Waiting
+                };
+                (*pack, status)
+            })
+            .collect()
+    }
 }
 
-fn targets(p: &Preferences, available: Models) -> Vec<Package> {
+#[derive(Clone, Copy, Default, Debug)]
+pub(crate) struct Recommendation {
+    pub picks: [Option<Package>; 2],
+    pub footprint_mb: u64,
+    pub unified: bool,
+    pub eased: bool,
+    gpu_mb: u64,
+}
+
+fn minimum_gpu(pack: Package) -> u64 {
+    match pack {
+        Package::Speech(SpeechModel::Cohere | SpeechModel::Qwen17)
+        | Package::Text(Polish::Light) => 4096,
+        Package::Speech(SpeechModel::Qwen06) => 2048,
+        Package::Text(Polish::Balanced) => 6144,
+        Package::Text(Polish::Large) => 8192,
+        _ => 0,
+    }
+}
+
+fn footprint(pack: Package) -> ModelFootprint {
+    let m = pack.manifest();
+    model_footprint(&m.id, &m.data.engine)
+}
+
+impl Recommendation {
+    pub fn insufficient(self, pack: Package) -> Option<u64> {
+        let minimum = minimum_gpu(pack);
+        (self.picks[0].is_some() && self.gpu_mb + 512 < minimum).then_some(minimum / 1024)
+    }
+
+    // 和 localModelNeeds.ts 一致，先为语音识别预留空间，再选能同时运行的整理模型。
+    fn for_device(r: &ResourceSnapshot) -> Self {
+        let total = r.gpu_memory_mb;
+        if total == 0 && r.memory_mb == 0 {
+            return Self::default();
+        }
+        let plan = |mb: u64| {
+            let budget = mb + 512;
+            let primary = Package::Speech(SpeechModel::Qwen17);
+            let speech = if budget >= minimum_gpu(primary) {
+                primary
+            } else {
+                Package::Speech(SpeechModel::FunAsr)
+            };
+            let fp = footprint(speech);
+            let reserve = if r.unified_memory { 1024 } else { 512 };
+            let left = budget.saturating_sub(reserve + if fp.uses_gpu { fp.mb } else { 0 });
+            let polish = [Polish::Balanced, Polish::Light]
+                .map(Package::Text)
+                .into_iter()
+                .find(|pack| budget >= minimum_gpu(*pack) && footprint(*pack).mb <= left);
+            [Some(speech), polish]
+        };
+        let live = r
+            .gpu_available_mb
+            .filter(|v| *v > 0)
+            .unwrap_or(total)
+            .clamp(total * 3 / 5, total);
+        let picks = plan(live);
+        Self {
+            picks,
+            footprint_mb: picks.into_iter().flatten().map(|p| footprint(p).mb).sum(),
+            unified: r.unified_memory
+                || !picks
+                    .into_iter()
+                    .flatten()
+                    .any(|pack| footprint(pack).uses_gpu),
+            eased: picks != plan(total),
+            gpu_mb: total,
+        }
+    }
+}
+
+pub(crate) fn recommend() -> Recommendation {
+    Recommendation::for_device(&snapshot())
+}
+
+fn targets(p: &Preferences, installed: Models, auto: bool) -> Vec<Package> {
     let mut list = vec![];
     if p.needs_setup || p.execution == crate::application::ExecutionMode::Cloud {
         return list;
     }
-    let model = p.speech_model(Recognition::Dictation);
-    if matches!(p.online_asr(Recognition::Dictation), Ok(None))
-        && available.has(model)
-        && mode(p, Package::Speech(model)) != LocalModelMode::Off
-    {
-        list.push(Package::Speech(model));
-        if !model.built_in_punctuation()
-            && !p.disable_punctuation
-            && available.punctuation
-            && mode(p, Package::Punctuation) != LocalModelMode::Off
-        {
-            list.push(Package::Punctuation);
-        }
-    }
-    let local = p.local_model(None);
-    if p.polish
-        && p.dictation_route().is_none()
-        && available.local(local) == Model::Current
-        && mode(p, Package::Text(local)) != LocalModelMode::Off
-    {
-        list.push(Package::Text(local));
-    }
-    for pack in Package::ALL {
-        if mode(p, pack) == LocalModelMode::Pinned
-            && !list.contains(&pack)
-            && pack.status(available) == Model::Current
-        {
+    let available = installed.enabled(p);
+    let mut push = |pack: Package| {
+        if (auto || pack.mode(p) == LocalModelMode::Pinned) && !list.contains(&pack) {
             list.push(pack);
         }
+    };
+    let mut include = |prefs: &Preferences, usage| {
+        let model = prefs.speech_model(usage);
+        if matches!(prefs.online_asr(usage), Ok(None)) && available.has(model) {
+            push(Package::Speech(model));
+            if !model.built_in_punctuation() && !prefs.disable_punctuation && available.punctuation
+            {
+                push(Package::Punctuation);
+            }
+        }
+        if usage == Recognition::Dictation && prefs.polish && prefs.dictation_route().is_none() {
+            let model = prefs.local_model(None);
+            if available.local(model) == Model::Current {
+                push(Package::Text(model));
+            }
+        }
+    };
+    for usage in [
+        Recognition::Dictation,
+        Recognition::Captions,
+        Recognition::File,
+        Recognition::Recording,
+    ] {
+        include(p, usage);
     }
+    for profile in p.profiles.iter().filter(|profile| profile.enabled) {
+        let mut routed = p.clone();
+        routed.apply_dictation_profile(profile);
+        include(&routed, Recognition::Dictation);
+    }
+    list.sort_by_key(|pack| pack.mode(p) != LocalModelMode::Pinned);
     list
-}
-
-fn mode(p: &Preferences, pack: Package) -> LocalModelMode {
-    p.local_model_modes
-        .get(pack.manifest().id.as_str())
-        .copied()
-        .unwrap_or_default()
 }
 
 #[derive(Default)]
@@ -266,6 +373,8 @@ struct Plan {
     controller: ResidencyController,
     selected: Vec<(Package, PathBuf)>,
     selected_modes: Vec<LocalModelMode>,
+    failed: HashSet<String>,
+    releases: Vec<Package>,
 }
 
 fn loaded(pack: Package, path: &Path) -> bool {
@@ -281,26 +390,22 @@ fn loaded(pack: Package, path: &Path) -> bool {
     }
 }
 
-fn select(active: &[(Package, PathBuf)], p: &Preferences) {
-    let speech = p.speech_model(Recognition::Dictation);
-    let polish = p.local_model(None);
-    let path = |kind: &dyn Fn(Package) -> bool| {
+fn select(active: &[(Package, PathBuf)]) {
+    recognition::select(|kind| {
         active
             .iter()
-            .find(|(pack, _)| kind(*pack))
-            .map(|(_, p)| p.as_path())
-    };
-    recognition::select(
-        path(&|p| matches!(p, Package::Speech(model) if model == speech)),
-        path(&|p| p == Package::Punctuation),
+            .find(|(pack, _)| *pack == kind)
+            .map(|(_, path)| path.clone())
+    });
+    TEXT.select(
+        active
+            .iter()
+            .find_map(|(pack, path)| matches!(pack, Package::Text(_)).then_some(path.as_path())),
     );
-    TEXT.select(path(
-        &|p| matches!(p, Package::Text(model) if model == polish),
-    ));
 }
 
 impl Plan {
-    fn tick(&mut self, p: &Preferences, wanted: Vec<Package>, prewarm: bool) {
+    fn tick(&mut self, p: &Preferences, wanted: Vec<Package>, prewarm: bool, busy: bool) {
         let selected = wanted
             .into_iter()
             .filter_map(|pack| {
@@ -311,6 +416,7 @@ impl Plan {
                 Some((pack, path))
             })
             .collect::<Vec<_>>();
+        let releases = std::mem::take(&mut self.releases);
         if selected.is_empty() {
             release();
             *self = Self::default();
@@ -325,9 +431,24 @@ impl Plan {
             .collect();
         let selected_modes = selected
             .iter()
-            .map(|(pack, _)| mode(p, *pack))
+            .map(|(pack, _)| pack.mode(p))
             .collect::<Vec<_>>();
+        for pack in releases {
+            if pack.mode(p) == LocalModelMode::OnDemand {
+                self.controller.mark_yielded(&pack.manifest().id, now);
+            }
+        }
         if selected != self.selected || selected_modes != self.selected_modes {
+            self.failed.retain(|id| {
+                selected.iter().zip(&selected_modes).any(|(pair, mode)| {
+                    pair.0.manifest().id == *id
+                        && self
+                            .selected
+                            .iter()
+                            .zip(&self.selected_modes)
+                            .any(|(prev, m)| prev == pair && m == mode)
+                })
+            });
             let specs: Vec<LocalModelSpec> = selected
                 .iter()
                 .map(|(pack, _)| {
@@ -341,7 +462,7 @@ impl Plan {
             let (pinned, auto): (Vec<_>, Vec<_>) = specs
                 .into_iter()
                 .zip(selected.iter())
-                .partition(|(_, (pack, _))| mode(p, *pack) == LocalModelMode::Pinned);
+                .partition(|(_, (pack, _))| pack.mode(p) == LocalModelMode::Pinned);
             self.controller.set_targets(
                 pinned.into_iter().map(|(spec, _)| spec).collect(),
                 auto.into_iter().map(|(spec, _)| spec).collect(),
@@ -369,36 +490,43 @@ impl Plan {
             .filter(|(pack, _)| resident_ids.contains(&pack.manifest().id))
             .cloned()
             .collect();
-        select(&active, p);
-        if STOP.load(Ordering::Acquire) || !STUDIO_OPEN.load(Ordering::Acquire) {
+        select(&active);
+        if STOP.load(Ordering::Acquire) {
             release();
             return;
         }
-        // 失焦时继续压力回收和诊断，只暂停新模型的加载。每轮最多加载一个。
-        if prewarm
-            && let Some((pack, path)) = active
-                .iter()
-                .find(|(p, _)| !loaded_ids.contains(&p.manifest().id))
+        // 自动预热随活动窗口和后台输入暂停，显式常驻的模型随用途保留。
+        if !busy
+            && let Some((pack, path)) = active.iter().find(|(pack, _)| {
+                let id = &pack.manifest().id;
+                (prewarm || pack.mode(p) == LocalModelMode::Pinned)
+                    && !loaded_ids.contains(id)
+                    && !self.failed.contains(id)
+            })
         {
             let m = pack.manifest();
-            // 错峰加载期间预算可能已经变化；不得依靠上轮的准入结果新分配权重。
-            if !snapshot.can_fit(model_footprint(&m.id, &m.data.engine), 0, 0, false) {
+            let pinned = pack.mode(p) == LocalModelMode::Pinned;
+            if !pinned && !snapshot.can_fit(footprint(*pack), 0, 0, false) {
                 self.controller.mark_yielded(&m.id, now);
-                return;
-            }
-            let result = match pack {
-                Package::Text(_) => model_runtime()
-                    .and_then(|rt| rt.block_on(LocalModel::open(path.clone(), &STOP)).map(drop)),
-                _ => recognition::warm(*pack, p),
-            };
-            if let Err(error) = result {
-                self.controller
-                    .mark_yielded(&pack.manifest().id, Instant::now());
-                crate::dlog!(
-                    "[resident] {} 预热失败：{}",
-                    pack.manifest().id,
-                    super::redact_paths(&error)
-                );
+            } else {
+                let result = match pack {
+                    Package::Text(_) => model_runtime().and_then(|rt| {
+                        rt.block_on(LocalModel::open(path.clone(), &STOP)).map(drop)
+                    }),
+                    _ => recognition::warm(*pack, p),
+                };
+                if let Err(error) = result {
+                    if pinned {
+                        self.failed.insert(m.id.clone());
+                    } else {
+                        self.controller.mark_yielded(&m.id, Instant::now());
+                    }
+                    crate::dlog!(
+                        "[resident] {} 预热失败：{}",
+                        m.id,
+                        super::redact_paths(&error)
+                    );
+                }
             }
         }
         let ready = active
@@ -414,31 +542,37 @@ pub(crate) fn watch(s: Studio) {
     spawn(async move {
         let mut plan = Plan::default();
         loop {
-            timer(Duration::from_secs(3)).await;
+            tokio::select! {
+                _ = timer(Duration::from_secs(3)) => {},
+                _ = WAKE.notified() => {},
+            }
             if STOP.load(Ordering::Acquire) {
                 break;
             }
-            if s.busy.try_get().flatten().is_some()
-                || s.downloads.progress.try_get().flatten().is_some()
+            let busy = s.busy.try_get().flatten().is_some()
+                || s.downloads.progress.try_get().flatten().is_some();
+            if busy && plan.releases.is_empty() && RELEASE.lock().expect("释放队列锁").is_empty()
             {
                 continue;
             }
-            let Some(available) = s.available.try_get() else {
+            let Some(installed) = s.installed.try_get() else {
                 break;
             };
-            let (prefs, wanted) = if STUDIO_OPEN.load(Ordering::Acquire) {
-                s.prefs
-                    .with_untracked(|p| (p.clone(), targets(p, available)))
-            } else {
-                (Preferences::default(), vec![])
-            };
+            let background = untracked(|| s.background_input());
+            let auto = STUDIO_OPEN.load(Ordering::Acquire) || background;
+            let (prefs, wanted) = s
+                .prefs
+                .with_untracked(|p| (p.clone(), targets(p, installed, auto)));
             if wanted.is_empty() && plan.selected.is_empty() {
+                RELEASE.lock().expect("释放队列锁").clear();
                 continue;
             }
-            let prewarm = s.foreground.get_untracked() || untracked(|| s.background_input());
+            let prewarm = s.foreground.get_untracked() || background;
+            plan.releases
+                .append(&mut RELEASE.lock().expect("释放队列锁"));
             let result = nsh_core::element::blocking(move || {
                 if let Ok(_guard) = crate::settings_ext::try_enter_data_write() {
-                    plan.tick(&prefs, wanted, prewarm);
+                    plan.tick(&prefs, wanted, prewarm, busy);
                 }
                 plan
             })
@@ -446,7 +580,10 @@ pub(crate) fn watch(s: Studio) {
             match result {
                 Ok(next) => {
                     plan = next;
-                    s.residency_rev.update(|v| *v = v.wrapping_add(1));
+                    if s.residency.try_get().is_none() {
+                        break;
+                    }
+                    s.residency.set(plan.statuses());
                 }
                 Err(e) => {
                     crate::dlog!("[resident] 调度退出：{e}");
@@ -458,7 +595,7 @@ pub(crate) fn watch(s: Studio) {
 }
 
 pub(crate) fn release() {
-    select(&[], &Preferences::default());
+    select(&[]);
     READY.lock().expect("驻留诊断锁").clear();
 }
 pub(crate) fn shutdown() {
@@ -495,6 +632,35 @@ mod tests {
     }
 
     #[test]
+    fn recommendation_uses_the_combined_budget_and_limits_the_effect_of_pressure() {
+        let mut r = ResourceSnapshot::default();
+        assert_eq!(Recommendation::for_device(&r).picks, [None, None]);
+        r.memory_mb = 16384;
+        let cpu = Recommendation::for_device(&r);
+        assert_eq!(
+            cpu.picks,
+            [Some(Package::Speech(SpeechModel::FunAsr)), None]
+        );
+        assert_eq!(cpu.footprint_mb, 550);
+        r.gpu_memory_mb = 512;
+        assert!(Recommendation::for_device(&r).unified);
+        r.gpu_memory_mb = 8192;
+        let full = Recommendation::for_device(&r);
+        assert_eq!(
+            full.picks,
+            [
+                Some(Package::Speech(SpeechModel::Qwen17)),
+                Some(Package::Text(Polish::Balanced))
+            ]
+        );
+        assert_eq!(full.footprint_mb, 5300);
+        r.gpu_available_mb = Some(300);
+        let tight = Recommendation::for_device(&r);
+        assert!(tight.eased);
+        assert_eq!(tight.picks[1], Some(Package::Text(Polish::Light)));
+    }
+
+    #[test]
     fn residency_follows_local_routes_and_punctuation() {
         let mut p = Preferences::default();
         p.needs_setup = false;
@@ -509,14 +675,30 @@ mod tests {
             text_engine: true,
         };
         assert_eq!(
-            targets(&p, available),
+            targets(&p, available, true),
             vec![
                 Package::Speech(SpeechModel::Paraformer),
                 Package::Punctuation,
                 Package::Text(p.selection.local_polish)
             ]
         );
+        let captions = Package::Speech(SpeechModel::Qwen17);
+        let unused = Package::Speech(SpeechModel::Cohere);
+        p.select_local_asr(Recognition::Captions, SpeechModel::Qwen17);
+        for pack in [captions, unused] {
+            p.local_model_modes
+                .insert(pack.manifest().id.clone(), LocalModelMode::Pinned);
+        }
+        assert_eq!(targets(&p, available, false), vec![captions]);
+        let enabled = targets(&p, available, true);
+        assert!(enabled.contains(&captions) && !enabled.contains(&unused));
+        p.local_model_modes
+            .insert(captions.manifest().id.clone(), LocalModelMode::Off);
+        assert!(!available.enabled(&p).has(SpeechModel::Qwen17));
+        assert!(available.has(SpeechModel::Qwen17));
+        assert!(captions.ensure_enabled(&p).is_err());
+        assert!(!targets(&p, available, true).contains(&captions));
         p.execution = crate::application::ExecutionMode::Cloud;
-        assert!(targets(&p, available).is_empty());
+        assert!(targets(&p, available, true).is_empty());
     }
 }

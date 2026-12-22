@@ -610,7 +610,7 @@ impl Manager {
                 if file.is_some() && s.modal.get_untracked().is_none() && self.on_page(s) {
                     match crate::packs::Pack::from_official_manifest(&id, &version, &files) {
                         Ok(pack)
-                            if pack.status(s.available.get_untracked())
+                            if pack.status(s.installed.get_untracked())
                                 == engine::Model::Current =>
                         {
                             s.message.set(format!("{} 已安装", pack.manifest().name))

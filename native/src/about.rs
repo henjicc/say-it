@@ -293,7 +293,7 @@ pub fn observe_environment(s: Studio) {
             match result {
                 Ok((mic, models)) => {
                     if let Some(models) = models {
-                        s.available.set(models);
+                        s.installed.set(models);
                     }
                     s.mic_status.set(Some(mic));
                 }
@@ -310,7 +310,7 @@ fn checks(s: Studio, orb_trigger: bool) -> Vec<Check> {
             p.polish,
         )
     });
-    let models = s.available.get();
+    let models = s.available();
     let cloud = s.prefs.with(|p| {
         p.execution == crate::application::ExecutionMode::Cloud || p.dictation_route().is_some()
     });
@@ -353,6 +353,8 @@ fn checks(s: Studio, orb_trigger: bool) -> Vec<Check> {
                     model.title(Recognition::Dictation),
                     if ready {
                         "模型文件已就绪"
+                    } else if s.installed.get().has(model) {
+                        "已停用，请在本地模型中启用"
                     } else {
                         "请在本地模型中检查模型目录"
                     }

@@ -595,7 +595,8 @@ impl Guide {
     fn mode(self) -> View {
         let s = self.s;
         let t = theme();
-        let local_recommended = s.available.with_untracked(|m| {
+        let local_recommended = untracked(|| {
+            let m = s.available();
             m.text_engine && m.polish.iter().any(|v| *v != Model::Missing)
         });
         let cards = [
@@ -708,7 +709,7 @@ impl Guide {
         if req.is_empty() {
             return true;
         }
-        let models = self.s.available.get();
+        let models = self.s.available();
         req.into_iter().all(|pack| match pack {
             Pack::Text(model) => models.local(model) != Model::Missing,
             _ => pack.status(models) == Model::Current,
@@ -745,7 +746,7 @@ impl Guide {
             .child(row(
                 heading_idle,
                 dynamic(move || {
-                    let models = s.available.get();
+                    let models = s.installed.get();
                     let needed = self
                         .required()
                         .into_iter()
@@ -774,7 +775,7 @@ impl Guide {
                         packs.push(pack);
                     }
                 }
-                view().children(packs.into_iter().map(|p| model_list::item(s, p, false)))
+                view().children(packs.into_iter().map(|p| model_list::item(s, p, Default::default(), false)))
             }))
     }
 

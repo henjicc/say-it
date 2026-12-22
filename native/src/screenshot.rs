@@ -179,12 +179,14 @@ fn Preview() -> impl IntoElement {
         return mobile::home(false, expanded());
     }
     let s = Studio::new(false);
-    if std::env::var_os("SAYIT_SCREENSHOT_PREFERENCES").is_some() {
+    if std::env::var("SAYIT_SCREENSHOT_PREFERENCES").as_deref() == Ok("1") {
         if let Some(mut persisted) = crate::settings::persisted_for_preview() {
             persisted.needs_setup = false;
-            s.available.set(crate::engine::Models::detect(&persisted));
+            s.installed.set(crate::engine::Models::detect(&persisted));
             s.prefs.set(persisted);
         }
+    } else {
+        s.installed.update(|m| m.speech[application::SpeechModel::Paraformer as usize] = true);
     }
     if std::env::args_os().nth(3).is_some_and(|v| v == "recorder") {
         s.elapsed.set(75200);
@@ -349,6 +351,15 @@ fn Preview() -> impl IntoElement {
                     s.comparison.receive(model, engine::Compared::Done);
                 }
             }
+        }
+        Some("unpin") if page == Page::Models => {
+            let model = application::SpeechModel::Qwen17;
+            let pack = packs::Pack::Speech(model);
+            s.installed.update(|m| m.speech[model as usize] = true);
+            s.prefs.update(|p| {
+                p.local_model_modes.insert(pack.manifest().id.clone(), application::LocalModelMode::Pinned);
+            });
+            s.residency.set(vec![(pack, engine::residency::Status::Ready)]);
         }
         Some("download") if page == Page::Models => {
             let pack = packs::Pack::Speech(application::SpeechModel::SenseVoice);
@@ -651,7 +662,7 @@ fn Preview() -> impl IntoElement {
                 }
             });
             effect(move || {
-                s.available.update(|models| {
+                s.installed.update(|models| {
                     models.text_engine = true;
                     models.polish[application::Polish::Balanced as usize] = engine::Model::Current;
                 })
@@ -947,7 +958,7 @@ fn Preview() -> impl IntoElement {
                 ]
             });
             effect(move || {
-                s.available.update(|models| {
+                s.installed.update(|models| {
                     models.speech[0] = true;
                     models.text_engine = true;
                     models.polish[application::Polish::Balanced as usize] = engine::Model::Current;

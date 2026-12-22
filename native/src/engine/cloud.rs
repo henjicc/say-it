@@ -288,6 +288,33 @@ impl Preferences {
         }
         out
     }
+    /// 展示已保存的选择不需要凭据。任务执行仍必须通过 online_asr 校验。
+    pub(crate) fn asr_label(&self, usage: Recognition) -> String {
+        match self.online_asr(usage) {
+            Ok(Some(choice)) => choice.label,
+            Ok(None) => self.speech_model(usage).title(usage).into(),
+            Err(_) => {
+                let Some(id) = self.selection.online_asr.get(&usage) else {
+                    return String::new();
+                };
+                if let Some(m) = models().find(|m| m.id == *id) {
+                    return m.label.clone();
+                }
+                self.extensions
+                    .iter()
+                    .find_map(|ext| {
+                        let model =
+                            id.strip_prefix(&format!("plugin:{}:{}:", ext.id, ext.digest))?;
+                        ext.models
+                            .iter()
+                            .find(|m| m.id == model)
+                            .map(|m| m.label.clone())
+                    })
+                    .unwrap_or_else(|| "模型已停用，请重新选择".into())
+            }
+        }
+    }
+
     pub(crate) fn online_asr(&self, usage: Recognition) -> Result<Option<Choice>, &'static str> {
         if self.execution == ExecutionMode::Local {
             return Ok(None);
@@ -1722,6 +1749,7 @@ mod tests {
         let model = models().find(|m| m.id == "seed-asr-realtime-2.0").unwrap();
         p.selection.online_asr.insert(usage, model.id.clone());
         assert!(p.online_asr(usage).is_err());
+        assert_eq!(p.asr_label(usage), model.label);
         p.asr_keys.insert(model.provider_id.clone());
         assert_eq!(p.online_asr(usage).unwrap().unwrap().id, model.id);
         assert!(!p.offers_asr(model, Recognition::Recording));
