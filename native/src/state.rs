@@ -1589,6 +1589,10 @@ impl Studio {
         #[cfg(windows)]
         let output = self.output.get_untracked();
         #[cfg(windows)]
+        if output.is_some() && !self.preview {
+            crate::indicator::begin(&job);
+        }
+        #[cfg(windows)]
         let remember = untracked(|| crate::delivery::Origin::Assistant(1).enabled(self));
         #[cfg(windows)]
         let previous =
@@ -1817,6 +1821,22 @@ impl Studio {
         } else {
             event
         };
+        #[cfg(windows)]
+        let external = !self.preview && self.output.get_untracked().is_some();
+        #[cfg(windows)]
+        if external {
+            match &event {
+                Update::Complete(result) => crate::indicator::finish(
+                    (result.is_err() && !self.cancelled()).then_some(crate::i18n::tr3(
+                        "语音输入失败，请查看主窗口",
+                        "語音輸入失敗，請查看主視窗",
+                        "Voice input failed. Check the main window.",
+                    )),
+                ),
+                Update::Assistant(_) => crate::indicator::finish(None),
+                _ => crate::indicator::update(page, &event),
+            }
+        }
         let doc = if page == Page::Assistant {
             self.responses[self.job_tab.get()]
         } else if page == Page::Captions {
@@ -2042,6 +2062,15 @@ impl Studio {
             }
             Update::Partial(text) => {
                 #[cfg(windows)]
+                if external {
+                    // 当本次还没有落定的句子时，草稿仍可能是上次的试说内容。
+                    if page == Page::Dictation && self.cues.with(|items| !items.is_empty()) {
+                        doc.text.with_untracked(|confirmed| crate::indicator::text(confirmed, &text));
+                    } else {
+                        crate::indicator::text("", &text);
+                    }
+                }
+                #[cfg(windows)]
                 if page == Page::Assistant {
                     self.answer.with(|c| c.partial(&text));
                 }
@@ -2051,6 +2080,10 @@ impl Studio {
                 self.partial.set(text)
             }
             Update::Sentence(cue, _) if page == Page::Assistant => {
+                #[cfg(windows)]
+                if external {
+                    crate::indicator::text(&cue.text, "");
+                }
                 #[cfg(windows)]
                 self.answer.with(|c| c.partial(&cue.text));
                 self.partial.set(cue.text)
@@ -2075,6 +2108,10 @@ impl Studio {
                 });
                 if page == Page::Captions && activity == Activity::File {
                     doc.recording.update(|r| r.words.push(words));
+                }
+                #[cfg(windows)]
+                if external {
+                    doc.text.with_untracked(|confirmed| crate::indicator::text(confirmed, ""));
                 }
                 self.cues.with(|v| v.push(cue));
             }

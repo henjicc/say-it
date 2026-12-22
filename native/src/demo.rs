@@ -641,7 +641,10 @@ pub fn live_capsule(s: Studio) -> View {
                     .enumerate()
                     .map(move |(i, label)| {
                         dynamic(move || {
-                            let step = s.stage.get() as usize;
+                            let step = match s.stage.get() {
+                                engine::Stage::Smart => engine::Stage::Process as usize,
+                                stage => stage as usize,
+                            };
                             view()
                                 .label(label)
                                 .rounded_full()

@@ -108,6 +108,12 @@ fn hide_dock() {
 }
 pub(crate) fn look(dark: bool, colors: crate::application::Colors) -> Look {
     let mut look = Look::WINDOWS_LEGACY;
+    use sayit_overlay_core::look::Locale;
+    look.locale = match crate::i18n::current() {
+        crate::i18n::Locale::ZhHans => Locale::ZhHans,
+        crate::i18n::Locale::ZhHant => Locale::ZhHant,
+        crate::i18n::Locale::En => Locale::En,
+    };
     let rgb = |v: u32| [(v >> 16) as u8, (v >> 8) as u8, v as u8];
     look.theme.tone = if dark { Tone::Dark } else { Tone::Light };
     look.theme.accent = rgb(colors.accent);
@@ -1375,7 +1381,11 @@ pub fn attach(s: Studio) {
             })
         })
     });
-    effect(move || host::set_look(look(dark(), s.prefs.with(|p| p.colors))));
+    effect(move || {
+        let (colors, locale) = s.prefs.with(|p| (p.colors, crate::i18n::resolve(&p.ui_locale)));
+        crate::i18n::set_active(locale);
+        host::set_look(look(dark(), colors));
+    });
     spawn(async move {
         while let Some(action) = rx.recv().await {
             if s.exiting.get() {
@@ -1423,6 +1433,7 @@ pub fn attach(s: Studio) {
 
 // 用虚拟帧时钟和内存 DC 驱动与桌面相同的模型，不创建 HWND、不派发用户操作。
 pub fn snapshot(
+    indicator: bool,
     dark: bool,
     popup: Option<&str>,
     busy: bool,
@@ -1514,6 +1525,29 @@ pub fn snapshot(
         Ok((pixels, w as u32, h as u32))
     }
     let settled = Duration::from_millis(720);
+    if indicator {
+        use sayit_overlay_core::indicator::{Command as Input, IndicatorPosition, IndicatorState};
+        let mut model = crate::indicator::Capsule::model::<DWriteText>(cx.dpi, &look);
+        model.apply(Input::SetStyle {
+            position: IndicatorPosition::Bottom, show_waveform: popup != Some("textonly")
+        }, &cx);
+        model.apply(Input::Prepare, &cx);
+        model.apply(Input::SetState(if busy {
+            IndicatorState::SmartProcessing
+        } else {
+            IndicatorState::Recording
+        }), &cx);
+        if matches!(popup, Some("textonly" | "result")) {
+            model.apply(Input::SetText {
+                text: "下午三点开会，记得带周报".into(),
+                fade: false, preview_from: Some(7)
+            }, &cx);
+        }
+        model.apply(Input::SetWaveform {
+            level:0.56, peaks:vec![0.12,0.3,0.62,0.85,0.33,0.16,0.66,0.57]
+        }, &cx);
+        return paint(&mut model, &mut cx, &graphics, sample.unwrap_or(settled));
+    }
     let question = "怎样让会议纪要更清楚？";
     if popup == Some("answerdock") {
         let mut dock = Dock::model::<DWriteText>(cx.dpi, &look);

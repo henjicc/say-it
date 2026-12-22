@@ -101,7 +101,7 @@ pub fn workspace(s: Studio) -> View {
         }))
 }
 
-fn select_tab(s: Studio, tab: usize) {
+pub(super) fn select_tab(s: Studio, tab: usize) {
     if s.page.get_untracked() == Captions && !s.finish_caption() {
         return;
     }
@@ -274,7 +274,9 @@ fn workspace_body(s: Studio, page: Page, mode: Layout, split: Signal<f32>) -> Vi
             move || tab.get(),
             move |last, selected| {
                 let rank = |id| {
-                    if master_detail {
+                    if model_directory {
+                        crate::model_sources::rank_tab(s, id)
+                    } else if master_detail {
                         panels::sections(page)
                             .iter()
                             .position(|v| v.0 == id)
@@ -1035,7 +1037,7 @@ fn node_button(label: &str, active: bool, go: impl Fn() + 'static) -> View {
         .hover(move |v| v.bg(rgb(if active { t.soft } else { t.well })))
 }
 
-fn node(label: &str, active: bool, graphic: impl IntoElement, go: impl Fn() + 'static) -> View {
+pub(super) fn node(label: &str, active: bool, graphic: impl IntoElement, go: impl Fn() + 'static) -> View {
     let t = theme();
     node_button(label, active, go)
         .child(graphic)
@@ -1085,22 +1087,15 @@ fn nodes(s: Studio, page: Page, target: search::Target, pro: bool, open: Signal<
                 view().children(
                     panels::sections(page)
                         .into_iter()
-                        .filter(move |(id, _, _)| pro || page != Models || *id != 3)
+                        .filter(move |(id, _, _)| {
+                            page != Models || (crate::provider::provider(*id).is_none() && (pro || *id != 3))
+                        })
                         .map(move |(id, name, art)| {
                             dynamic(move || {
-                                let active = s.tab.get() == id;
-                                let source = if page == Models {
-                                    crate::provider::provider(id)
-                                } else {
-                                    None
-                                };
-                                if let Some((key, _)) = source
-                                    && id >= crate::provider::FIRST + 4
-                                    && !active
-                                    && !s.prefs.with(|p| p.asr_keys.contains(key))
-                                {
-                                    return view();
+                                if page == Models && id == 1 {
+                                    return crate::model_sources::list(s, open);
                                 }
+                                let active = s.tab.get() == id;
                                 if page == Models
                                     && id == 2
                                     && !active
@@ -1120,61 +1115,7 @@ fn nodes(s: Studio, page: Page, target: search::Target, pro: bool, open: Signal<
                                         |v| v.child(view().h(px(1.)).my(px(8.)).bg(rgb(t.line))),
                                     )
                                     .when(page == Models && id == crate::plugins::TAB, |v| {
-                                        let custom_list =
-                                            s.prefs.with(|p| p.custom_providers.clone());
-                                        let active_cid = s.active_custom_provider.get();
-                                        let on_custom = s.tab.get() == crate::provider::CUSTOM_TAB;
-                                        v.children(custom_list.into_iter().map(move |cp| {
-                                            let is_active = on_custom
-                                                && active_cid.as_deref() == Some(cp.id.as_str());
-                                            let ready = s
-                                                .prefs
-                                                .with(|p| p.provider_llm_ready(&cp.id));
-                                            let cid_go = cp.id.clone();
-                                            node(
-                                                &cp.display_name,
-                                                is_active,
-                                                crate::provider::brand(&cp.kind, 15.),
-                                                move || {
-                                                    s.active_custom_provider
-                                                        .set(Some(cid_go.clone()));
-                                                    select(crate::provider::CUSTOM_TAB);
-                                                },
-                                            )
-                                            .child(view().flex_1())
-                                            .child(
-                                                view()
-                                                    .size(px(8.))
-                                                    .rounded_full()
-                                                    .border_1()
-                                                    .border_color(rgb(if ready {
-                                                        t.success
-                                                    } else {
-                                                        t.faint
-                                                    }))
-                                                    .when(ready, |v| v.bg(rgb(t.success))),
-                                            )
-                                        }))
-                                        .child(view().h(px(1.)).my(px(8.)).bg(rgb(t.line)))
-                                    })
-                                    .when(page == Models && id == 1, |v| {
-                                        v.child(
-                                            view()
-                                                .flex_row()
-                                                .mt(px(8.))
-                                                .px(px(10.))
-                                                .items_center()
-                                                .justify_between()
-                                                .child(line("模型来源", 12., t.faint))
-                                                .child(tool(
-                                                    "添加大模型服务",
-                                                    "M12 5v14M5 12h14",
-                                                    move || {
-                                                        open.set(false);
-                                                        s.modal.set(Some((Models, 0)));
-                                                    },
-                                                )),
-                                        )
+                                        v.child(view().h(px(1.)).my(px(8.)).bg(rgb(t.line)))
                                     })
                                     .when(page == Captions && matches!(id, 0 | 1), |v| {
                                         v.child(if id == 1 {
@@ -1206,38 +1147,8 @@ fn nodes(s: Studio, page: Page, target: search::Target, pro: bool, open: Signal<
                                         node(
                                             name,
                                             active,
-                                            if let Some((key, _)) = source {
-                                                crate::provider::brand(key, 15.)
-                                            } else {
-                                                view().child(glyph(art, color, 15.))
-                                            },
+                                            glyph(art, color, 15.),
                                             move || select(id),
-                                        )
-                                        .when(
-                                            page == Models
-                                                && crate::provider::provider(id).is_some(),
-                                            |v| {
-                                                let (key, _) =
-                                                    crate::provider::provider(id).unwrap();
-                                                let ready = s.prefs.with(|p| {
-                                                    p.asr_keys.contains(key)
-                                                        || (key == "volcengine"
-                                                            && p.asr_keys
-                                                                .contains("volcengine:arkApiKey"))
-                                                });
-                                                v.child(view().flex_1()).child(
-                                                    view()
-                                                        .size(px(8.))
-                                                        .rounded_full()
-                                                        .border_1()
-                                                        .border_color(rgb(if ready {
-                                                            t.success
-                                                        } else {
-                                                            t.faint
-                                                        }))
-                                                        .when(ready, |v| v.bg(rgb(t.success))),
-                                                )
-                                            },
                                         )
                                         .when(cfg!(windows) && page == Dictation && id == 7, |v| {
                                             #[cfg(windows)]

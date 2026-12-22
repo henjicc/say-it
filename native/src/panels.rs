@@ -1054,6 +1054,23 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
                         t.fg,
                     )),
                 )
+                .child(row(
+                    "预览位置",
+                    segments(
+                        &["屏幕底部", "鼠标附近"],
+                        move || s.prefs.with(|p| usize::from(p.indicator_cursor)),
+                        move |i| s.prefs.update(|p| p.indicator_cursor = i == 1),
+                    ).w(px(160.)),
+                ).tooltip(line("唤起语音输入时，预览框停留在当前显示器底部居中，还是出现在鼠标指针附近。", 12., t.fg)))
+                .child(toggle(
+                    "显示音轨波形",
+                    move || s.prefs.with(|p| !p.indicator_hide_waveform),
+                    move || s.prefs.update(|p| p.indicator_hide_waveform = !p.indicator_hide_waveform),
+                ).tooltip(line(crate::i18n::tr3(
+                    "关闭后隐藏录音波形与处理中扫描胶囊，仅显示实时文字预览。",
+                    "關閉後隱藏錄音波形與處理中掃描膠囊，僅顯示即時文字預覽。",
+                    "Hide the recording waveform and processing animation. Live text stays visible.",
+                ), 12., t.fg)))
             }),
         (Page::Dictation, 1) => ai(s, pro),
         (Page::Dictation, 3) => crate::rule_panel::panel(s,true),

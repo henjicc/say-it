@@ -837,60 +837,10 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
         kind,
         Picker::Usage(engine::Task::Translate) | Picker::SubtitleModel
     );
-    let sources = if matches!(
-        kind,
-        Picker::Usage(_) | Picker::DefaultModel | Picker::SubtitleModel | Picker::Polish
-    ) {
-        &["全部", "本地模型", "大模型服务"][..]
-    } else {
-        &["全部", "本地模型"][..]
-    };
-    let builtin = matches!(kind, Picker::Asr(_)) || translation;
-    let plugin_source = sources.len() + engine::cloud::PROVIDERS.len();
-    let source_count = sources.len()
-        + if builtin {
-            engine::cloud::PROVIDERS.len() + 1
-        } else {
-            0
-        };
-    let source_name = move |i: usize| {
-        if i == plugin_source {
-            return "插件";
-        }
-        sources
-            .get(i)
-            .copied()
-            .unwrap_or_else(|| engine::cloud::PROVIDERS[i - sources.len()].1)
-    };
-    let source_index = move |provider: &str| {
-        sources.len()
-            + engine::cloud::PROVIDERS
-                .iter()
-                .position(|(id, _)| *id == provider)
-                .expect("模型目录供应商")
-    };
-    let source_of = move |v: &str| {
-        if plugin_category(v).is_some() {
-            return plugin_source;
-        }
-        if matches!(kind, Picker::Asr(_))
-            && let Some(m) = engine::cloud::by_label(v)
-        {
-            return source_index(&m.provider_id);
-        }
-        if translation && let Some(m) = engine::cloud::translations().find(|m| m.label == v) {
-            return source_index(m.provider);
-        }
-        if matches!(
-            kind,
-            Picker::Usage(_) | Picker::DefaultModel | Picker::SubtitleModel | Picker::Polish
-        ) && !Polish::ALL.iter().any(|m| m.label() == v)
-        {
-            2
-        } else {
-            1
-        }
-    };
+    // 每次打开时冻结来源和行号。排序只改变可见顺序，提交仍使用 options 生成的原始索引。
+    let sources = stored(Vec::<crate::model_sources::Source>::new());
+    let source_ids = stored(Vec::<usize>::new());
+    let source_name = move |i: usize| sources.with(|rows| rows[i].name.clone());
     let candidates = computed(move || {
         let query = query.get();
         entries.with(|items| {
@@ -898,24 +848,26 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                 return matches(kind, items, &query);
             }
             let needle = query.trim().to_lowercase();
-            items
+            let mut ids = items
                 .iter()
                 .enumerate()
                 .filter_map(|(i, v)| {
-                    let source = source_of(v);
+                    let source = source_ids.with(|ids| ids[i]);
                     ((filter.get() == 0 || filter.get() == category(v))
                         && (source_name(source).to_lowercase().contains(&needle)
                             || v.to_lowercase().contains(&needle)))
                     .then_some(i)
                 })
-                .collect()
+                .collect::<Vec<_>>();
+            source_ids.with(|sources| ids.sort_by_key(|&id| sources[id]));
+            ids
         })
     });
     let count = move |i: usize| {
         candidates
             .get()
             .into_iter()
-            .filter(|&id| i == 0 || entries.with(|items| source_of(&items[id]) == i))
+            .filter(|&id| i == 0 || source_ids.with(|ids| ids[id] == i))
             .collect::<Vec<_>>()
     };
     let visible = computed(move || count(provider.get()));
@@ -957,6 +909,35 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
         pending.set(None);
         filter.set(0);
         provider.set(0);
+        if model {
+            let (rows, ids) = s.prefs.with_untracked(|p| {
+                let rows = crate::model_sources::picker_sources(p);
+                let index = |tab| rows.iter().position(|src| src.tab == tab).unwrap_or(0);
+                let by_key = |key: &str| rows.iter().position(|src| src.key == key).unwrap_or_else(|| index(2));
+                let ids = items.iter().map(|name| {
+                    let v = name.as_str();
+                    if plugin_category(v).is_some() {
+                        return index(crate::plugins::TAB);
+                    }
+                    if matches!(kind, Picker::Asr(_)) && let Some(m) = engine::cloud::by_label(v) {
+                        return by_key(&m.provider_id);
+                    }
+                    if translation && let Some(m) = engine::cloud::translations().find(|m| m.label == v) {
+                        return by_key(m.provider);
+                    }
+                    if v == services::FOLLOW || v == "不选择模型" {
+                        return 0;
+                    }
+                    if let Some(svc) = p.services.iter().find(|svc| svc.title() == v) {
+                        return svc.provider_id.as_deref().map_or_else(|| index(2), by_key);
+                    }
+                    index(1)
+                }).collect();
+                (rows, ids)
+            });
+            sources.replace(rows);
+            source_ids.replace(ids);
+        }
         entries.set(items);
         query.set(String::new());
         opened.set(true);
@@ -1541,7 +1522,7 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                                     .items_center()
                                     .flex_row()
                                     .child(icon(Page::Models, t.subtle, 14.))
-                                    .child(line(source_name(provider.get()), 12., t.subtle)),
+                                    .child(line(&source_name(provider.get()), 12., t.subtle)),
                             )
                         })
                         .when(ids.is_empty(), |v| {
@@ -1714,22 +1695,19 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                 panel.child(list)
             } else {
                 let compact = pos.width < 500.;
+                let ordered = sources.get();
                 let source_list = scroll()
                     .flex_none()
                     .w(px(if compact { 116. } else { 160. }))
                     .border_r_1()
                     .border_color(rgb(t.line))
-                    .child(view().p(px(8.)).children((0..source_count).map(|i| {
-                        let title = source_name(i);
+                    .child(view().p(px(8.)).children(ordered.into_iter().enumerate().map(|(i, source)| {
                         dynamic(move || {
-                            if builtin
-                                && i > 0
-                                && !entries.with(|items| items.iter().any(|v| source_of(v) == i))
-                            {
+                            if i != 0 && !source_ids.with(|ids| ids.contains(&i)) {
                                 return view();
                             }
                             let active = i == provider.get();
-                            action(title, move || {
+                            action(&source.name, move || {
                                 pending.set(None);
                                 provider.set(i)
                             })
@@ -1737,14 +1715,11 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                             .h(px(32.))
                             .when(active, |v| v.bg(rgb(t.hover)))
                             .when(!compact, |v| {
-                                if i == plugin_source {
+                                if source.tab == crate::plugins::TAB {
                                     return v.child(glyph(crate::plugins::ICON, t.muted, 14.));
                                 }
-                                if i >= sources.len() {
-                                    return v.child(crate::provider::brand(
-                                        engine::cloud::PROVIDERS[i - sources.len()].0,
-                                        14.,
-                                    ));
+                                if !source.brand.is_empty() && source.tab != 1 {
+                                    return v.child(crate::provider::brand(&source.brand, 14.));
                                 }
                                 v.child(glyph(
                                     if i == 0 {
@@ -1756,7 +1731,7 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                                     14.,
                                 ))
                             })
-                            .child(line(title, 13., if active { t.fg } else { t.muted }).flex_1())
+                            .child(line(&source.name, 13., if active { t.fg } else { t.muted }).flex_1().min_w(px(0.)).truncate())
                             .child(
                                 text(move || count(i).len().to_string())
                                     .font_family(FONT)
@@ -1859,28 +1834,20 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                                 s.modal.get_untracked() != Some(crate::onboarding::DIALOG),
                                 |v| {
                                     v.child(button("管理模型", false, move || {
+                                        let source = sources.with(|rows| rows[provider.get_untracked()].clone());
                                         close();
                                         if s.try_go(Page::Models) {
-                                            let source = provider.get_untracked();
-                                            let tab = if source == 1 || compare {
-                                                1
-                                            } else if source == plugin_source {
-                                                crate::plugins::TAB
-                                            } else if source >= sources.len() {
-                                                crate::provider::FIRST + source - sources.len()
-                                            } else if source == 2 {
-                                                2
-                                            } else {
-                                                0
-                                            };
-                                            s.tab.set(tab)
+                                            if source.tab == crate::provider::CUSTOM_TAB {
+                                                s.active_custom_provider.set(Some(source.key));
+                                            }
+                                            s.tab.set(if compare { 1 } else { source.tab })
                                         }
                                     }))
                                 },
                             )
                             .when(
                                 (matches!(kind, Picker::Asr(_) | Picker::Polish) || translation)
-                                    && entries.with(|v| v.iter().any(|name| source_of(name) > 1)),
+                                    && sources.with(|rows| source_ids.with(|ids| ids.iter().any(|&i| rows[i].tab > 1))),
                                 |v| {
                                     v.items_center().child(view().flex_1()).child(
                                         line(

@@ -350,12 +350,13 @@ pub enum Stage {
     Process,
     Rules,
     Output,
+    Smart,
 }
 impl Stage {
     pub fn status(self) -> &'static str {
         match self {
             Self::Recognize => "正在识别",
-            Self::Process => "正在处理",
+            Self::Process | Self::Smart => "正在处理",
             Self::Rules => "正在应用规则",
             Self::Output => "正在输出",
         }
@@ -418,9 +419,14 @@ pub enum Event {
 #[derive(Default)]
 pub(crate) struct Stop {
     capture: AtomicBool,
+    skip: crate::cancellation::CancellationFlag,
     translation: Arc<crate::cancellation::CancellationFlag>,
 }
 impl Stop {
+    #[cfg(windows)]
+    pub(crate) fn skip_smart(&self) {
+        self.skip.store(true, Ordering::Release);
+    }
     // 识别需要收完最后一段音频，翻译不能继续提交队列里的文本。
     pub(crate) fn request(&self) {
         self.translation.store(true, Ordering::Release);
@@ -896,7 +902,7 @@ impl Job {
             || (automatic
                 && focus
                     .as_ref()
-                    .is_some_and(|f| f.bypass_min(&self.settings.intent_scope)));
+                    .is_some_and(|f| f.bypass_min(&self.settings.intent_scope, &raw)));
         let unsupported = polish && !self.settings.supports_polish_template();
         if unsupported {
             self.send(Event::Notice(
@@ -1186,7 +1192,7 @@ impl Job {
                 return Ok(review);
             }
             if self.page == Page::Dictation {
-                self.send(Event::Processing(Stage::Process))?;
+                self.send(Event::Processing(Stage::Smart))?;
             }
             self.send(Event::Status("正在请求模型"))?;
             let response = if task == Task::Ask && self.page == Page::Assistant {
@@ -1197,18 +1203,22 @@ impl Job {
                     tokio::select! {
                         biased;
                         _ = self.cancel.cancelled() => Err("已取消处理".into()),
+                        _ = self.stop.skip.cancelled() => self.with_punctuation(text).map(Output::Text),
                         response = async {
                             if self.page == Page::Dictation {
                                 let prompt = p.render_dictation(text, service, screen)?;
                                 let (system, prompt) =
                                     route.online_prompt(prompt, p.dictation_scene.unwrap_or("通用"));
+                                // 放弃本次请求时也通知阻塞的 ACP 工作线程，不能以取消整段听写代替跳过。
+                                let request_cancel = Arc::new(crate::cancellation::CancellationFlag::default());
+                                let _request = request_cancel.cancel_on_drop();
                                 let raw = crate::services::complete_for_dictation(
                                     service,
                                     self.credentials.clone(),
                                     &system,
                                     &prompt,
                                     p,
-                                    &self.cancel,
+                                    &request_cancel,
                                 )
                                 .await?;
                                 route.online(raw, text)
@@ -1233,6 +1243,7 @@ impl Job {
                 Err(e)
                     if self.page == Page::Dictation
                         && !self.cancel.load(Ordering::Acquire)
+                        && !self.stop.skip.load(Ordering::Acquire)
                         && !focus.is_some_and(|f| !f.selection.is_empty()) =>
                 {
                     self.send(Event::Notice(format!("在线润色失败，已使用识别结果：{e}")))?;
@@ -1568,9 +1579,14 @@ impl Job {
         if kind == Model::Legacy && task != Task::Polish {
             return Err("翻译、选区编辑和纪要需要 SayIt Polish v2.2 模型".into());
         }
-        self.send(Event::Processing(Stage::Process))?;
+        let stage = if self.page == Page::Dictation && task == Task::Polish {
+            Stage::Smart
+        } else {
+            Stage::Process
+        };
+        self.send(Event::Processing(stage))?;
         let runtime = local_runtime()?;
-        runtime.block_on(async {
+        let generate = async {
             let mut client = LocalModel::open(model, &self.cancel).await?;
             if automatic {
                 let response = client.generate(text, &head, &body, &tail).await?;
@@ -1600,6 +1616,13 @@ impl Job {
                 output.push(self.translated_line(part, &translated));
             }
             Ok(Output::Text(output.join("\n")))
+        };
+        runtime.block_on(async {
+            tokio::select! {
+                biased;
+                _ = self.stop.skip.cancelled() => self.with_punctuation(text).map(Output::Text),
+                output = generate => output,
+            }
         })
     }
 
@@ -1930,6 +1953,15 @@ mod tests {
         assert_eq!(response.unwrap(), "processed");
         worker.join().unwrap();
         assert_eq!(job.transform(Task::Polish, "original").unwrap(), "original");
+        #[cfg(windows)]
+        let job = {
+            let mut job = job;
+            job.settings.rules = true;
+            job.settings.substitutions = "示列 → 示例".into();
+            job.stop.skip_smart();
+            assert_eq!(job.transform(Task::Polish, "示列").unwrap(), "示例");
+            job
+        };
         job.cancel.store(true, Ordering::Release);
         assert!(job.transform(Task::Polish, "cancelled").is_err());
         std::fs::remove_dir_all(dir).unwrap();

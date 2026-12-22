@@ -1115,34 +1115,6 @@ fn trigger_with_profile(s: Studio, target: Option<Target>, profile_id: Option<St
     }
 }
 
-pub fn capsule(s: Studio) -> View {
-    view()
-        .flex_1()
-        .justify_center()
-        .items_center()
-        .window_drag(true)
-        .child(dynamic(move || {
-            let processing = matches!(s.busy.get(), Some((_, Activity::Processing)));
-            let label = if processing {
-                "取消处理"
-            } else {
-                "结束听写"
-            };
-            action(label, move || {
-                if s.output.get_untracked().is_some() {
-                    s.stop()
-                }
-            })
-            .window_drag(true)
-            .focusable(false)
-            .tooltip(line(label, 12., theme().fg))
-            .h(px(32.))
-            .px(px(0.))
-            .rounded_full()
-            .child(demo::live_capsule(s))
-        }))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

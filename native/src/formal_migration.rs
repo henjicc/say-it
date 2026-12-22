@@ -2,7 +2,8 @@ use crate::application::{Preferences, Recognition};
 use serde_json::{Map, Value};
 use std::path::PathBuf;
 
-const MARKER: &str = "formal_preferences_import_v9";
+const MARKER: &str = "formal_preferences_import_v10";
+const ROUTES_IMPORTED: &str = "formal_preferences_import_v9";
 const BASE_IMPORTED: &str = "formal_preferences_import_v8";
 const PREVIOUS_MARKER: &str = "formal_preferences_import_v7";
 
@@ -21,11 +22,14 @@ pub(crate) fn import_once(
         serde_json::to_value(&current).map_err(|e| format!("当前偏好编码失败：{e}"))?;
     let fresh_value = serde_json::to_value(fresh).map_err(|e| format!("默认偏好编码失败：{e}"))?;
     let mut target = current_value.clone();
-    if nsh_core::storage::Storage::get_item(BASE_IMPORTED).is_none() {
-        apply_mapping(&mut target, &current_value, &fresh_value, &state);
-        repair_v7_cloud_asr(&mut target, &fresh_value, &state);
+    if nsh_core::storage::Storage::get_item(ROUTES_IMPORTED).is_none() {
+        if nsh_core::storage::Storage::get_item(BASE_IMPORTED).is_none() {
+            apply_mapping(&mut target, &current_value, &fresh_value, &state);
+            repair_v7_cloud_asr(&mut target, &fresh_value, &state);
+        }
+        copy_transcription_model(&mut target, &current_value, &fresh_value, &state);
     }
-    copy_transcription_model(&mut target, &current_value, &fresh_value, &state);
+    copy_indicator(&mut target, &current_value, &fresh_value, &state);
     let imported: Preferences =
         serde_json::from_value(target).map_err(|e| format!("正式版偏好迁移失败：{e}"))?;
     if imported == current {
@@ -37,7 +41,32 @@ pub(crate) fn import_once(
 }
 
 pub(crate) fn mark_imported() -> Result<(), String> {
-    nsh_core::storage::Storage::set_item(MARKER, "v9").map_err(|e| format!("迁移标记写入失败：{e}"))
+    nsh_core::storage::Storage::set_item(MARKER, "v10")
+        .map_err(|e| format!("迁移标记写入失败：{e}"))
+}
+
+fn copy_indicator(target: &mut Value, current: &Value, fresh: &Value, state: &Value) {
+    let Some(dict) = state.pointer("/app_settings/dictationPrefs") else {
+        return;
+    };
+    if let Some(position @ ("bottom" | "cursor")) = dict["indicatorPosition"].as_str() {
+        set_if_default(
+            target,
+            current,
+            fresh,
+            &["indicator_cursor"],
+            Value::Bool(position == "cursor"),
+        );
+    }
+    if let Some(visible) = dict["indicatorShowWaveform"].as_bool() {
+        set_if_default(
+            target,
+            current,
+            fresh,
+            &["indicator_hide_waveform"],
+            Value::Bool(!visible),
+        );
+    }
 }
 
 fn repair_v7_cloud_asr(target: &mut Value, fresh: &Value, state: &Value) {
@@ -1317,6 +1346,22 @@ mod tests {
             imported.local_model_modes["official.llama-polish-1.7b"],
             crate::application::LocalModelMode::Off
         );
+    }
+
+    #[test]
+    fn indicator_preferences_import_cursor_and_hidden_waveform() {
+        let prefs = serde_json::to_value(Preferences::default()).unwrap();
+        let mut target = prefs.clone();
+        copy_indicator(
+            &mut target,
+            &prefs,
+            &prefs,
+            &serde_json::json!({"app_settings":{
+                "dictationPrefs":{"indicatorPosition":"cursor","indicatorShowWaveform":false}
+            }}),
+        );
+        let imported: Preferences = serde_json::from_value(target).unwrap();
+        assert!(imported.indicator_cursor && imported.indicator_hide_waveform);
     }
 
     #[test]

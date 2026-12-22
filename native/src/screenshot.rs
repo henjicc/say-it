@@ -1024,13 +1024,6 @@ fn Preview() -> impl IntoElement {
         }
         _ => {}
     }
-    if std::env::args_os().nth(3).is_some_and(|v| v == "indicator") {
-        return view()
-            .flex_1()
-            .bg(rgb(theme().stage))
-            .child(delivery::capsule(s))
-            .into_element();
-    }
     if scenario_tag.as_deref() == Some("orbmenu") {
         return view()
             .flex_1()
@@ -1053,8 +1046,8 @@ pub fn render_snapshot(entry: Instant) -> Result<(), Box<dyn Error>> {
     let size = match std::env::args().nth(3).as_deref() {
         Some("phone" | "narrow") => (390, 844),
         Some("pro" | "simple") | None => (1060, 720),
-        Some("answer") => (0, 0),
-        Some("recorder" | "indicator") => (260, 160),
+        Some("answer" | "indicator") => (0, 0),
+        Some("recorder") => (260, 160),
         Some("compact") => (720, 600),
         _ => return Err("无效的预览模式".into()),
     };
@@ -1073,8 +1066,9 @@ pub fn render_snapshot(entry: Instant) -> Result<(), Box<dyn Error>> {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         OleInitialize(None)?;
     }
-    let result = if std::env::args_os().nth(3).is_some_and(|v| v == "answer") {
+    let result = if matches!(std::env::args().nth(3).as_deref(), Some("answer" | "indicator")) {
         crate::answer::snapshot(
+            std::env::args_os().nth(3).is_some_and(|v| v == "indicator"),
             std::env::args_os().nth(5).is_some_and(|v| v == "dark"),
             std::env::args().nth(11).as_deref(),
             std::env::args_os().nth(10).is_some_and(|v| v == "busy"),

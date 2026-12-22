@@ -184,7 +184,9 @@ pub fn item(s: Studio, pack: Pack, plan: residency::Recommendation, compact: boo
     let progress = computed(move || manager.progress.get().filter(|p| p.pack == pack));
     let active = computed(move || progress.get().map(|p| p.command));
     let status = computed(move || pack.status(s.installed.get()));
-    let present = computed(move || s.prefs.with(|p| pack.directory_present(p)));
+    let present = computed(move || {
+        status.get() != Model::Current && s.prefs.with_untracked(|p| pack.directory_present(p))
+    });
     view()
         .flex_col()
         .py(px(12.))
@@ -455,6 +457,8 @@ pub fn list(s: Studio, pro: bool) -> View {
         .map_or(initial, |p| describe(p.pack).0);
     let kind = signal(initial);
     let filter = signal(0usize);
+    let previous_filter = stored(None);
+    let root = computed(move || s.prefs.with(|prefs| prefs.models.clone()));
     view()
         .flex_col()
         .items_start()
@@ -477,13 +481,17 @@ pub fn list(s: Studio, pro: bool) -> View {
         ))
         .child(dynamic(move || {
             let models = s.installed.get();
+            let _ = root.get();
             let category = kind.get();
+            let selected = (category, if category == 0 { filter.get() } else { 0 });
+            let changed = previous_filter.get().is_some_and(|last| last != selected);
+            previous_filter.replace(Some(selected));
             let items = Pack::ALL
                 .into_iter()
                 .filter(|&p| {
                     describe(p).0 == category
                         && (category != 0
-                            || match filter.get() {
+                            || match selected.1 {
                                 1 => p.manifest().word_timing(),
                                 2 => p.manifest().hotwords(),
                                 3 => matches!(
@@ -509,7 +517,7 @@ pub fn list(s: Studio, pro: bool) -> View {
                     .copied()
                     .filter(|p| {
                         let downloaded = p.status(models) == Model::Current
-                            || s.prefs.with(|prefs| p.directory_present(prefs));
+                            || s.prefs.with_untracked(|prefs| p.directory_present(prefs));
                         downloaded == ready
                     })
                     .collect::<Vec<_>>();
@@ -519,6 +527,7 @@ pub fn list(s: Studio, pro: bool) -> View {
                         .children(group_items.into_iter().map(|p| item(s, p, plan, false)))
                 }
             }
-            entrance(body, 0.)
+            // 首屏随检查器一起显示，只有切换筛选条件时才单独淡入。
+            if changed { entrance(body, 0.) } else { body }
         }))
 }

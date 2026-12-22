@@ -8,6 +8,9 @@ use crate::application::Preferences;
 mod online_intent;
 use online_intent::*;
 
+#[path = "../../../src-tauri/src/application/dictation/spoken_translation.rs"]
+mod spoken_translation;
+
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct Scope {
@@ -62,8 +65,10 @@ pub(crate) struct Focus {
 }
 
 impl Focus {
-    pub(super) fn bypass_min(&self, scope: &Scope) -> bool {
-        !self.selection.is_empty() || (!self.editable && scope.ask)
+    pub(super) fn bypass_min(&self, scope: &Scope, text: &str) -> bool {
+        !self.selection.is_empty()
+            || (!self.editable && scope.ask)
+            || (scope.translate && spoken_translation::looks_like_spoken_translate_instruction(text))
     }
 }
 
@@ -336,20 +341,23 @@ mod tests {
     }
 
     #[test]
-    fn intent_short_commands_require_selection_or_readonly_question() {
+    fn intent_short_commands_respect_scope_selection_and_focus() {
         let mut f = Focus {
             editable: true,
             screen: String::new(),
             selection: "保留原文".into(),
         };
         let mut scope = Scope::default();
-        assert!(f.bypass_min(&scope));
+        assert!(f.bypass_min(&scope, "你好"));
         f.selection.clear();
-        assert!(!f.bypass_min(&scope));
+        assert!(!f.bypass_min(&scope, "你好"));
+        assert!(f.bypass_min(&scope, "用日语说谢谢"));
+        scope.translate = false;
+        assert!(!f.bypass_min(&scope, "用日语说谢谢"));
         f.editable = false;
-        assert!(!f.bypass_min(&scope));
+        assert!(!f.bypass_min(&scope, "你好"));
         scope.ask = true;
-        assert!(f.bypass_min(&scope));
+        assert!(f.bypass_min(&scope, "你好"));
     }
 
     #[test]

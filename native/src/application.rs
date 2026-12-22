@@ -112,6 +112,8 @@ pub struct Preferences {
     pub intent_scope: crate::engine::intent::Scope,
     pub mute_system_audio: bool,
     pub paste: bool,
+    pub indicator_cursor: bool,
+    pub indicator_hide_waveform: bool,
     pub cues: CueSettings,
     pub mic_hold: MicHold,
     pub orb: OrbAppearance,
@@ -158,6 +160,8 @@ pub struct Preferences {
     #[cfg(any(windows, target_os = "macos"))]
     #[serde(default)]
     pub custom_providers: Vec<CustomProvider>,
+    #[cfg(any(windows, target_os = "macos"))]
+    pub model_source_order: Vec<String>,
     #[cfg(any(windows, target_os = "macos"))]
     #[serde(default)]
     pub provider_models: std::collections::BTreeMap<String, Vec<String>>,
