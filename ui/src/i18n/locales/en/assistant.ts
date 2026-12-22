@@ -210,7 +210,7 @@ export const enAssistant: Record<keyof typeof zhAssistant, string> = {
   "assistant.orb.phase.recording": "Listening…",
   "assistant.orb.phase.processing": "Transcribing…",
   "assistant.orb.phase.smartProcessing": "Processing…",
-  "assistant.orb.phase.success": "Done and copied",
+  "assistant.orb.phase.success": "Done",
   "assistant.orb.phase.fallback": "Copied — press Paste",
   "assistant.orb.phase.error": "Voice input failed",
   "assistant.orb.phase.cancelled": "Cancelled",

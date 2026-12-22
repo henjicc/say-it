@@ -9,7 +9,7 @@ resolver = "2"
 
 [package]
 name = "say-it"
-version = "2.2.10"
+version = "2.2.12"
 description = "说吧!"
 authors = ["痕继痕迹"]
 license = "GPL-3.0-only"

@@ -292,14 +292,6 @@ static bool SayItPostPasteShortcut(char **error) {
     return true;
 }
 
-bool sayit_macos_paste_current_clipboard(char **error) {
-    if (!AXIsProcessTrusted()) {
-        SayItSetError(error, @"模拟粘贴需要辅助功能权限");
-        return false;
-    }
-    return SayItPostPasteShortcut(error);
-}
-
 bool sayit_macos_press_return(uint32_t processId, char **error) {
     if (!AXIsProcessTrusted()) {
         SayItSetError(error, @"模拟回车需要辅助功能权限");

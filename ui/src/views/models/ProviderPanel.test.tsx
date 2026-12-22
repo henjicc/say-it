@@ -8,6 +8,7 @@ import { AddProviderModal } from "./AddProviderModal";
 
 const invoke = vi.fn();
 const updateConfig = vi.fn();
+const renameProvider = vi.fn();
 const refreshLlmModels = vi.fn();
 const addLlmProvider = vi.fn();
 const detectAcpPresets = vi.fn();
@@ -48,6 +49,7 @@ vi.mock("@/store/useProviderStore", () => {
     defaults: { asr: "bailian", llm: "", translation: "", ocr: "" },
     load: vi.fn(),
     updateConfig,
+    renameProvider,
     refreshLlmModels,
     addLlmProvider,
     detectAcpPresets,
@@ -361,6 +363,73 @@ describe("AddProviderModal", () => {
     fireEvent.click(within(dialog).getByRole("button", { name: "添加并连接" }));
     await waitFor(() => expect(addAcpProvider).toHaveBeenCalledWith(expect.objectContaining({ preset: "codex", keepLoaded: true })));
     expect(onAdded).toHaveBeenCalledWith("acp-codex-99");
+  });
+
+  it("添加自定义 OpenAI 服务时支持自定义显示名称", async () => {
+    addLlmProvider.mockReset().mockResolvedValue({ id: "llm-custom-1" });
+    const onAdded = vi.fn();
+    render(<AddProviderModal open onClose={vi.fn()} onAdded={onAdded} />);
+    const dialog = screen.getByRole("dialog", { name: "添加大模型服务" });
+
+    fireEvent.click(within(dialog).getByRole("combobox"));
+    fireEvent.click(screen.getByRole("option", { name: "自定义 OpenAI 兼容接口" }));
+
+    fireEvent.change(within(dialog).getByLabelText("显示名称"), { target: { value: "本机 Ollama" } });
+    fireEvent.change(within(dialog).getByPlaceholderText("https://example.com/v1/"), { target: { value: "http://192.168.1.5:8000/v1" } });
+    fireEvent.change(within(dialog).getByLabelText("API Key"), { target: { value: "sk-lan" } });
+    fireEvent.click(within(dialog).getByRole("button", { name: "添加" }));
+
+    await waitFor(() => expect(addLlmProvider).toHaveBeenCalledWith(expect.objectContaining({
+      adapter: "custom",
+      displayName: "本机 Ollama",
+      endpoint: "http://192.168.1.5:8000/v1",
+      apiKey: "sk-lan",
+    })));
+    expect(onAdded).toHaveBeenCalledWith("llm-custom-1");
+  });
+});
+
+describe("ProviderPanel (Custom LLM)", () => {
+  afterEach(cleanup);
+
+  it.each(["Ollama LAN", "自定义 OpenAI 兼容接口"])("自定义服务清空失焦恢复原名，保存中改为 %s 时保留最后输入", async (nextName) => {
+    let resolveFirst!: (value: { id: string; displayName: string }) => void;
+    renameProvider
+      .mockReset()
+      .mockImplementationOnce(() => new Promise((resolve) => { resolveFirst = resolve; }))
+      .mockResolvedValueOnce({ id: "llm-custom-1", displayName: nextName });
+    const customProfile: ProviderProfile = {
+      id: "llm-custom-1",
+      kind: "llm:custom",
+      displayName: "自定义 OpenAI 兼容接口",
+      authKind: "api-key",
+      capabilities: ["llm"],
+      enabled: true,
+      status: { configured: true, hasApiKey: true, configuredSecrets: ["apiKey"] },
+      config: { endpoint: "http://192.168.1.5:8000/v1", model: "qwen", models: [] },
+      configFields: [{ key: "apiKey", label: "API Key", fieldType: "password", secret: true }],
+    };
+    profiles = [customProfile];
+    render(<ProviderPanel profile={customProfile} />);
+
+    const nameInput = screen.getByLabelText("显示名称") as HTMLInputElement;
+    // 清空并失焦应直接恢复当前已保存名称，不发起冲突重命名请求。
+    fireEvent.change(nameInput, { target: { value: "   " } });
+    fireEvent.blur(nameInput);
+    expect(nameInput.value).toBe("自定义 OpenAI 兼容接口");
+    expect(renameProvider).not.toHaveBeenCalled();
+
+    // 第一次保存未返回前继续输入，旧回包不得覆盖新输入并应串行提交最新名称。
+    fireEvent.change(nameInput, { target: { value: "Ollama" } });
+    fireEvent.blur(nameInput);
+    await waitFor(() => expect(renameProvider).toHaveBeenCalledWith("llm-custom-1", "Ollama"));
+
+    fireEvent.change(nameInput, { target: { value: nextName } });
+    fireEvent.blur(nameInput);
+    profiles = [{ ...customProfile, displayName: "Ollama" }];
+    resolveFirst({ id: "llm-custom-1", displayName: "Ollama" });
+    await waitFor(() => expect(renameProvider).toHaveBeenLastCalledWith("llm-custom-1", nextName));
+    expect(nameInput.value).toBe(nextName);
   });
 });
 

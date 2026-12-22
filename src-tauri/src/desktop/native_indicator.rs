@@ -9,14 +9,24 @@
 //! 视觉规格以 ui/src/indicator/indicator.css 的 dictation-mode 为准。
 //! 状态与绘制位于 sayit-overlay-core::indicator；两个平台的宿主由 native_common 分发。
 
-use super::native_common::{post, post_if_started, run_action};
+use super::native_common::{native_cursor_anchor, post, post_if_started, run_action};
 use sayit_overlay_core::canvas::TextEngine;
-use sayit_overlay_core::indicator::{Command, Indicator, IndicatorAction, IndicatorState};
+use sayit_overlay_core::indicator::{
+    Command, Indicator, IndicatorAction, IndicatorPosition, IndicatorState,
+};
 use sayit_overlay_core::look::Look;
 use sayit_overlay_core::spec::{OverlaySpec, Placement};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 static APP: OnceLock<tauri::AppHandle> = OnceLock::new();
+static STYLE: Mutex<(IndicatorPosition, bool)> = Mutex::new((IndicatorPosition::Bottom, true));
+
+fn current_style() -> (IndicatorPosition, bool) {
+    STYLE
+        .lock()
+        .map(|guard| *guard)
+        .unwrap_or((IndicatorPosition::Bottom, true))
+}
 
 pub(crate) struct IndicatorWindow;
 impl OverlaySpec for IndicatorWindow {
@@ -28,7 +38,10 @@ impl OverlaySpec for IndicatorWindow {
     type Action = IndicatorAction;
     type Model<T: TextEngine + 'static> = Indicator<T::Layout>;
     fn model<T: TextEngine + 'static>(_: u32, look: &Look) -> Indicator<T::Layout> {
-        Indicator::new(look).clickable()
+        let mut model = Indicator::new(look).clickable();
+        let (position, show_waveform) = current_style();
+        model.set_initial_style(position, show_waveform);
+        model
     }
     fn dispatch(action: IndicatorAction) {
         // 测试中点击只有胶囊自己的反馈，不跳过真实的智能处理。
@@ -60,7 +73,29 @@ pub(crate) fn native_dictation_indicator_enabled() -> bool {
     *ENABLED.get_or_init(|| super::native_common::native_window_enabled("SAYIT_NATIVE_INDICATOR"))
 }
 
+pub(crate) fn native_indicator_set_style(position: &str, show_waveform: bool) {
+    let position = IndicatorPosition::from_str(position);
+    if let Ok(mut guard) = STYLE.lock() {
+        *guard = (position, show_waveform);
+    }
+    post_if_started::<IndicatorWindow>(Command::SetStyle {
+        position,
+        show_waveform,
+    });
+}
+
 pub(crate) fn native_indicator_prepare() {
+    let (position, show_waveform) = current_style();
+    post::<IndicatorWindow>(Command::SetStyle {
+        position,
+        show_waveform,
+    });
+    let anchor = if position == IndicatorPosition::Cursor {
+        native_cursor_anchor()
+    } else {
+        None
+    };
+    post::<IndicatorWindow>(Command::SetCursorAnchor(anchor));
     post::<IndicatorWindow>(Command::Prepare);
 }
 

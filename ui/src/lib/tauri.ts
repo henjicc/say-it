@@ -76,6 +76,7 @@ export const CMD = {
   listProviders: "list_providers",
   setDefaultProvider: "set_default_provider",
   updateProviderConfig: "update_provider_config",
+  renameProvider: "rename_provider",
   addLlmProvider: "add_llm_provider",
   detectAcpPresets: "detect_acp_presets",
   addAcpProvider: "add_acp_provider",

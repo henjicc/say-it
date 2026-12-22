@@ -715,6 +715,25 @@ pub(crate) struct AssistantCapabilities {
     pub(crate) vision_fallback: String,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct PluginAssistantCapabilities {
+    reasoning: bool,
+    web_search: bool,
+    vision: bool,
+}
+
+/// 插件 LLM 的能力只来自清单：`features` 声明推理与联网（`web-search` 表示连接器自行实现搜索），
+/// `acceptedInputKinds` 声明图片输入。
+fn plugin_assistant_capabilities(
+    capability: &crate::providers::plugin_capability::PluginCapabilityManifest,
+) -> PluginAssistantCapabilities {
+    PluginAssistantCapabilities {
+        reasoning: capability.features.iter().any(|feature| feature == "reasoning"),
+        web_search: capability.features.iter().any(|feature| feature == "web-search"),
+        vision: capability.accepted_input_kinds.iter().any(|kind| kind == "image"),
+    }
+}
+
 pub(crate) fn resolve_assistant_capabilities(
     state: &RuntimeState,
     provider_id: Option<&str>,
@@ -754,6 +773,32 @@ pub(crate) fn resolve_assistant_capabilities(
             reasoning,
             web_search: true,
             vision,
+            tts: false,
+            vision_fallback: crate::i18n::tr3(
+                "本地文字与 OCR 上下文",
+                "本機文字與 OCR 脈絡",
+                "Local text & OCR context",
+            )
+            .into(),
+        };
+    }
+    if crate::application::smart_text::is_plugin_llm(&profile) {
+        let (ready, capability) =
+            match crate::application::smart_text::resolve_plugin_llm(state, &profile) {
+                Ok((_, capability)) => (true, plugin_assistant_capabilities(&capability)),
+                Err(_) => (false, PluginAssistantCapabilities::default()),
+            };
+        return AssistantCapabilities {
+            provider_id: profile.id,
+            provider_name: profile.display_name,
+            provider_kind: profile.kind,
+            model_name,
+            is_deepseek: false,
+            is_acp: false,
+            llm_ready: ready,
+            reasoning: capability.reasoning,
+            web_search: capability.web_search,
+            vision: capability.vision,
             tts: false,
             vision_fallback: crate::i18n::tr3(
                 "本地文字与 OCR 上下文",
@@ -5527,6 +5572,37 @@ mod tests {
         assert!(prefs.screen_vision_enabled);
         assert!(!prefs.auto_speak_answer);
         assert_eq!(prefs.reasoning_effort, "low");
+    }
+
+    #[test]
+    fn plugin_assistant_capabilities_follow_llm_manifest() {
+        use crate::providers::plugin_capability::PluginCapabilityManifest;
+
+        let mut capability = PluginCapabilityManifest {
+            module_id: "demo.llm.vision".into(),
+            kind: "llm".into(),
+            provider_ids: vec!["demo".into()],
+            model_id: "vision".into(),
+            operations: vec!["chat".into()],
+            features: vec!["reasoning".into(), "web-search".into()],
+            tags: vec![],
+            execution_modes: vec!["request-response".into()],
+            accepted_input_kinds: vec!["text".into(), "image".into()],
+            model_discovery: false,
+            context_window: None,
+            max_output_tokens: None,
+            pricing: None,
+        };
+        assert_eq!(
+            plugin_assistant_capabilities(&capability),
+            PluginAssistantCapabilities { reasoning: true, web_search: true, vision: true }
+        );
+        capability.features.clear();
+        capability.accepted_input_kinds = vec!["text".into()];
+        assert_eq!(
+            plugin_assistant_capabilities(&capability),
+            PluginAssistantCapabilities::default()
+        );
     }
 
     #[test]

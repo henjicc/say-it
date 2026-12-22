@@ -2320,7 +2320,7 @@ pub(crate) fn arm_floating_orb_submit_enter(
             if let Some(ui) = OrbUi::current(&timeout_app) {
                 let _ = ui.set_interactive(orb_accepts_pointer_events("success", false));
             }
-            emit_state(&timeout_app, "success", Some("已完成并复制"));
+            emit_state(&timeout_app, "success", Some("已完成"));
         }
     });
 }

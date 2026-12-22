@@ -3,9 +3,7 @@ use crate::application::contract::{next_revision, DomainEventEnvelope};
 use crate::commands::asr::{
     asr_stream_finish_inner, prepare_asr_stream_inner, stop_asr_stream_inner,
 };
-use crate::commands::dictation::{
-    inject_text_inner, inject_text_with_policy, write_clipboard_text_inner, ClipboardDisposition,
-};
+use crate::commands::dictation::{inject_text_inner, write_clipboard_text_inner};
 use crate::commands::transcription::{transcription_cancel_inner, transcription_start_with_recording};
 use crate::desktop::{
     attach_backend_mic_raw_with_preroll, attach_backend_mic_to_asr_inner, pause_backend_mic_inner,
@@ -320,6 +318,10 @@ fn default_true_bool() -> bool {
     true
 }
 
+fn default_indicator_position() -> String {
+    "bottom".into()
+}
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 struct DictationPrefs {
@@ -373,6 +375,12 @@ struct DictationPrefs {
     /// 忽略自动意图识别的软件名单（进程名或应用名），命中时仅做听写。
     #[serde(default)]
     smart_auto_intent_blocked_apps: Vec<String>,
+    /// 听写预览窗位置：`"bottom"`（默认）或 `"cursor"`（鼠标附近）。
+    #[serde(default = "default_indicator_position")]
+    indicator_position: String,
+    /// 是否显示底部录音波形/处理中胶囊；关闭后仅保留实时文字预览。
+    #[serde(default = "default_true_bool")]
+    indicator_show_waveform: bool,
     #[serde(flatten)]
     dsp: DspParams,
 }
@@ -415,6 +423,8 @@ impl Default for DictationPrefs {
             smart_auto_intent: false,
             smart_auto_intent_disabled: default_smart_auto_intent_disabled(),
             smart_auto_intent_blocked_apps: vec![],
+            indicator_position: default_indicator_position(),
+            indicator_show_waveform: true,
             dsp: DspParams::default(),
         }
     }
@@ -507,16 +517,52 @@ fn smart_text_char_count(text: &str) -> usize {
 }
 
 fn should_run_smart_processing(effective: &EffectivePostProcessing, text: &str) -> bool {
-    should_run_smart_processing_with_intent(effective, text, None, false)
+    should_run_smart_processing_with_intent(effective, text, None, false, false)
 }
 
-/// 开启自动意图识别且有选区或焦点不可输入（且允许智能助手）时，短指令（如“翻译一下”）
-/// 应豁免最少文本长度限制，避免被当成普通短听写直接覆盖选区。
+/// 识别无选区时明显的口述翻译短指令（如“翻译成英文：今天下雨了”“用日语说谢谢”“英语怎么说你好”），
+/// 避免默认最少整理字数门槛把短口述翻译误当普通短句跳过。
+fn looks_like_spoken_translate_instruction(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    const DIRECT_MARKERS: &[&str] = &["翻译", "翻譯", "译成", "譯成", "译为", "譯為"];
+    if DIRECT_MARKERS.iter().any(|marker| trimmed.contains(marker)) {
+        return true;
+    }
+    let ascii_lower = trimmed.to_ascii_lowercase();
+    if ascii_lower.contains("translate")
+        || ascii_lower.contains("in english")
+        || ascii_lower.contains("to english")
+    {
+        return true;
+    }
+    const ACTION_MARKERS: &[&str] = &[
+        "怎么说", "怎麼說", "用", "换成", "換成", "改成", "转成", "轉成", "转为", "轉為",
+    ];
+    const LANG_MARKERS: &[&str] = &[
+        "英文", "英语", "英語", "日文", "日语", "日語", "韩文", "韩语", "韓文", "韓語",
+        "法文", "法语", "法語", "德文", "德语", "德語", "中文", "西班牙文", "西班牙语",
+        "西班牙語", "俄文", "俄语", "俄語", "粤语", "粵語",
+    ];
+    ACTION_MARKERS.iter().any(|marker| trimmed.contains(marker))
+        && LANG_MARKERS.iter().any(|lang| trimmed.contains(lang))
+}
+
+/// 开启自动意图识别且有选区、焦点不可输入（且允许智能助手）或口述明确翻译指令（且允许翻译）时，
+/// 豁免最少文本长度限制，避免被当成普通短听写直接覆盖选区或跳过意图识别。
 fn intent_bypasses_min_chars(
+    text: &str,
     intent: Option<&crate::application::assistant::IntentContext>,
     allow_ask: bool,
+    allow_translate: bool,
 ) -> bool {
-    intent.is_some_and(|ctx| ctx.selection.is_some() || (!ctx.editable && allow_ask))
+    intent.is_some_and(|ctx| {
+        ctx.selection.is_some()
+            || (!ctx.editable && allow_ask)
+            || (allow_translate && looks_like_spoken_translate_instruction(text))
+    })
 }
 
 fn should_run_smart_processing_with_intent(
@@ -524,13 +570,14 @@ fn should_run_smart_processing_with_intent(
     text: &str,
     intent: Option<&crate::application::assistant::IntentContext>,
     allow_ask: bool,
+    allow_translate: bool,
 ) -> bool {
     let char_count = smart_text_char_count(text);
     effective.smart_processing_enabled
         && char_count > 0
         && (effective.smart_processing_min_chars == 0
             || char_count >= effective.smart_processing_min_chars as usize
-            || intent_bypasses_min_chars(intent, allow_ask))
+            || intent_bypasses_min_chars(text, intent, allow_ask, allow_translate))
 }
 
 /// 本地 OCR 不花钱，按下时就和录音并行识别，松开后不用再等；插件 OCR 可能按次计费，
@@ -2396,12 +2443,16 @@ async fn stop(app: AppHandle) -> Result<(), String> {
                 .intent_context
                 .as_ref()
                 .and_then(|rx| rx.borrow().clone());
-            let allow_ask = !s.inline_demo;
+            let allow_ask =
+                !s.inline_demo && !intent_disabled_in_list(&s.prefs.smart_auto_intent_disabled, "ask");
+            let allow_translate = !s.inline_demo
+                && !intent_disabled_in_list(&s.prefs.smart_auto_intent_disabled, "translate");
             let text_meets_threshold = should_run_smart_processing_with_intent(
                 effective,
                 &text,
                 intent.as_ref(),
                 allow_ask,
+                allow_translate,
             );
             (effective.smart_processing_min_chars, text_meets_threshold)
         });
@@ -3115,7 +3166,7 @@ async fn finalize(app: AppHandle, epoch: u64) {
         history_allowed,
         trigger,
         inline_demo,
-        intent_receiver,
+        mut intent_receiver,
         ime_bridge_ctrl,
     ) = {
         let state = app.state::<RuntimeState>();
@@ -3187,9 +3238,6 @@ async fn finalize(app: AppHandle, epoch: u64) {
         epoch,
         ctrl: ime_bridge_ctrl,
     };
-    let ready_intent_context = intent_receiver
-        .as_ref()
-        .and_then(|receiver| receiver.borrow().clone());
     // 快捷短语（定型文）纯内存整句预匹配（同时兼容 ITN 前原文与 ITN 后数字形式）：
     // 提前到 smart_processing 判定、历史写入与胶囊切态之前，命中时避免误切 smartProcessing 态与残留 smart_skip。
     let matched_snippet = if assistant_request.is_none() {
@@ -3219,13 +3267,31 @@ async fn finalize(app: AppHandle, epoch: u64) {
         None
     };
     let snippet_matched = matched_snippet.is_some();
-    let should_process_smart_text = !snippet_matched
+    let allow_ask = auto_intent_allows(&state, crate::providers::local_llm::Intent::Ask);
+    let allow_translate = auto_intent_allows(&state, crate::providers::local_llm::Intent::Translate);
+    // 先仅取已就绪的意图上下文（绝不在持 operation 锁时等待异步采集，避免阻塞取消/新会话或延迟 ASR 释放与原文落盘）。
+    let mut prefetched_intent_context = intent_receiver
+        .as_ref()
+        .and_then(|receiver| receiver.borrow().clone());
+    let mut should_process_smart_text = !snippet_matched
         && should_run_smart_processing_with_intent(
             &effective,
             &text,
-            ready_intent_context.as_ref(),
-            auto_intent_allows(&state, crate::providers::local_llm::Intent::Ask),
+            prefetched_intent_context.as_ref(),
+            allow_ask,
+            allow_translate,
         );
+    // 开启自动意图识别且文本短于最少整理字数，但异步选区/可编辑性采集尚未完成时，
+    // 需在释放 operation 锁与 ASR 流后等待其就绪再最终决定是否走智能处理。
+    let pending_intent_decision = !snippet_matched
+        && !should_process_smart_text
+        && assistant_request.is_none()
+        && effective.smart_processing_enabled
+        && effective.smart_processing_min_chars > 0
+        && smart_text_char_count(&text) > 0
+        && smart_text_char_count(&text) < effective.smart_processing_min_chars as usize
+        && prefetched_intent_context.is_none()
+        && intent_receiver.is_some();
     if !history_allowed {
         crate::application::dev_trace::mark_sensitive();
     }
@@ -3338,7 +3404,8 @@ async fn finalize(app: AppHandle, epoch: u64) {
             cleanup_stale_finalize(&state, lease, temp_path);
             return;
         }
-        let skippable = assistant_request.is_none() && should_process_smart_text;
+        let skippable =
+            assistant_request.is_none() && (should_process_smart_text || pending_intent_decision);
         if skippable {
             if let Ok(mut session) = state.dictation_runtime.session.lock() {
                 if session.is_current(epoch) {
@@ -3362,7 +3429,9 @@ async fn finalize(app: AppHandle, epoch: u64) {
                 sayit_overlay_core::answer::CapsulePhase::Thinking,
                 label,
             );
-        } else if (assistant_request.is_some() || should_process_smart_text)
+        } else if (assistant_request.is_some()
+            || should_process_smart_text
+            || pending_intent_decision)
             && !assistant_request
                 .as_ref()
                 .is_some_and(|request| request.follow_up)
@@ -3391,6 +3460,36 @@ async fn finalize(app: AppHandle, epoch: u64) {
         return;
     }
     crate::application::dev_trace::mark("trace.historySaved", serde_json::json!({}));
+    // 已释放 operation 锁并停止 ASR 流，此处可安全等待异步辅助功能选区/可编辑性探测完成并支持随时取消。
+    if pending_intent_decision {
+        if let Some(mut receiver) = intent_receiver.take() {
+            let Some(waited) = processing::until_cancelled(
+                &processing_cancellation,
+                tokio::time::timeout(INTENT_CONTEXT_WAIT, receiver.wait_for(Option::is_some)),
+            )
+            .await
+            else {
+                cleanup_stale_finalize(&state, lease, temp_path);
+                return;
+            };
+            prefetched_intent_context =
+                waited.ok().and_then(Result::ok).and_then(|ctx| ctx.clone());
+        }
+        should_process_smart_text = should_run_smart_processing_with_intent(
+            &effective,
+            &text,
+            prefetched_intent_context.as_ref(),
+            allow_ask,
+            allow_translate,
+        );
+        if !should_process_smart_text {
+            if let Ok(mut session) = state.dictation_runtime.session.lock() {
+                if session.is_current(epoch) {
+                    session.smart_skip = None;
+                }
+            }
+        }
+    }
     // 历史里保留识别原文，标点只加在交给后续处理和输出的文本上；
     // 是否做智能处理已在上面按原文字数判断。这次真会做智能处理时由大模型整理标点，不再先补。
     let text = if prefs.local_itn_enabled
@@ -3650,16 +3749,19 @@ async fn finalize(app: AppHandle, epoch: u64) {
                 cleanup_stale_finalize(&state, lease, temp_path);
                 return;
             }
-            let mut intent_context = match intent_receiver {
-                Some(mut receiver) => tokio::time::timeout(
-                    INTENT_CONTEXT_WAIT,
-                    receiver.wait_for(Option::is_some),
-                )
-                .await
-                .ok()
-                .and_then(Result::ok)
-                .and_then(|context| context.clone()),
-                None => None,
+            let mut intent_context = match prefetched_intent_context.take() {
+                Some(context) => Some(context),
+                None => match intent_receiver {
+                    Some(mut receiver) => tokio::time::timeout(
+                        INTENT_CONTEXT_WAIT,
+                        receiver.wait_for(Option::is_some),
+                    )
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .and_then(|context| context.clone()),
+                    None => None,
+                },
             };
             if let Some(context) = intent_context.as_mut() {
                 crate::application::assistant::recheck_editable_if_needed(context, activation_target)
@@ -3971,17 +4073,15 @@ async fn finalize(app: AppHandle, epoch: u64) {
     let injection_result = if acceptance_delivery || processed.is_empty() {
         Ok(())
     } else if trigger.is_floating_orb() {
-        match write_clipboard_text_inner(processed.clone()).await {
-            Err(error) => Err(error),
-            Ok(()) if !trigger.target_confirmed() => {
-                Err(crate::i18n::tr3(
-                    "未能确认底层目标窗口，结果已复制到剪贴板",
-                    "未能確認目標視窗，結果已複製到剪貼簿",
-                    "Could not verify target window; result copied to clipboard",
-                )
-                .into())
-            }
-            Ok(()) => match activation_target {
+        if !trigger.target_confirmed() {
+            Err(crate::i18n::tr3(
+                "未能确认底层目标窗口",
+                "未能確認目標視窗",
+                "Could not verify target window",
+            )
+            .into())
+        } else {
+            match activation_target {
                 Some(target) => match prepare_target_for_injection(target).await {
                     Ok(()) => {
                         let identity = app_identity
@@ -3992,23 +4092,19 @@ async fn finalize(app: AppHandle, epoch: u64) {
                             && !snippet_matched
                             && mode != Some(DictationMode::File)
                         {
-                                crate::application::final_draft::prepare(
-                                    &app,
-                                    history_id.as_deref(),
-                                    target,
-                                    &identity,
-                                    &processed,
-                                )
-                                .await
-                            } else {
-                                None
-                            };
-                        let injection_result = inject_text_with_policy(
-                            processed.clone(),
-                            Some(method.clone()),
-                            ClipboardDisposition::KeepResult,
-                        )
-                        .await;
+                            crate::application::final_draft::prepare(
+                                &app,
+                                history_id.as_deref(),
+                                target,
+                                &identity,
+                                &processed,
+                            )
+                            .await
+                        } else {
+                            None
+                        };
+                        let injection_result =
+                            inject_text_inner(processed.clone(), Some(method.clone())).await;
                         if injection_result.is_ok() {
                             crate::application::assistant::record_delivery(
                                 &state, target, &processed,
@@ -4030,12 +4126,12 @@ async fn finalize(app: AppHandle, epoch: u64) {
                     Err(error) => Err(error),
                 },
                 None => Err(crate::i18n::tr3(
-                    "语音输入开始时的目标窗口已丢失，结果已复制到剪贴板",
-                    "開始語音輸入時的目標視窗已遺失，結果已複製到剪貼簿",
-                    "Original target window was lost; result copied to clipboard",
+                    "语音输入开始时的目标窗口已丢失",
+                    "開始語音輸入時的目標視窗已遺失",
+                    "Original target window was lost",
                 )
                 .into()),
-            },
+            }
         }
     } else if let (Some(request), Some(assistant)) =
         (assistant_request.as_ref(), assistant_processed.as_ref())
@@ -4442,9 +4538,9 @@ async fn finalize(app: AppHandle, epoch: u64) {
                 (crate::i18n::tr3("未识别到内容", "未辨識到內容", "No speech detected"), 2000)
             } else if submit_enter_target.is_some() {
                 // 悬浮球需要保持展示到快捷回车窗口结束，用户才有机会点击。
-                (crate::i18n::tr3("已完成并复制", "已完成並複製", "Done & copied"), crate::desktop::ORB_SUBMIT_ENTER_WINDOW_MS)
+                (crate::i18n::tr3("已完成", "已完成", "Done"), crate::desktop::ORB_SUBMIT_ENTER_WINDOW_MS)
             } else {
-                (crate::i18n::tr3("已完成并复制", "已完成並複製", "Done & copied"), 1200)
+                (crate::i18n::tr3("已完成", "已完成", "Done"), 1200)
             };
             crate::desktop::complete_floating_orb(
                 app.clone(),
@@ -5185,6 +5281,9 @@ pub(crate) fn validate_dictation_settings_value(value: &Value) -> Result<(), Str
     if prefs.asr_model.trim().is_empty() {
         return Err("语音输入模型不能为空".into());
     }
+    if !matches!(prefs.indicator_position.as_str(), "bottom" | "cursor") {
+        return Err(format!("无效的听写预览位置：{}", prefs.indicator_position));
+    }
     validate_rules(&prefs)?;
     crate::application::snippets::validate_snippets(&prefs.snippets)?;
     validate_smart_processing(&prefs)?;
@@ -5334,6 +5433,23 @@ pub(crate) fn apply_cue_output(app: &AppHandle) {
         (true, minutes) => crate::desktop::CueHold::For(Duration::from_secs(minutes * 60)),
     };
     crate::desktop::configure_cue_output(prefs.cue_enabled, hold);
+}
+
+/// 将已保存的听写预览位置与波形胶囊开关同步到原生听写指示器。
+pub(crate) fn apply_indicator_style(app: &AppHandle) {
+    let prefs = app
+        .state::<RuntimeState>()
+        .app_settings
+        .lock()
+        .ok()
+        .and_then(|settings| {
+            serde_json::from_value::<DictationPrefs>(settings.dictation_prefs.clone()).ok()
+        });
+    let Some(prefs) = prefs else { return };
+    crate::desktop::native_indicator_set_style(
+        &prefs.indicator_position,
+        prefs.indicator_show_waveform,
+    );
 }
 
 /// 按麦克风保活设置同步空闲采集流：
@@ -6350,24 +6466,77 @@ mod tests {
             &effective,
             "翻译",
             Some(&with_selection),
+            false,
             false
         ));
         assert!(should_run_smart_processing_with_intent(
             &effective,
             "这是啥",
             Some(&non_editable),
-            true
+            true,
+            false
         ));
         assert!(!should_run_smart_processing_with_intent(
             &effective,
             "这是啥",
             Some(&non_editable),
+            false,
             false
         ));
         assert!(!should_run_smart_processing_with_intent(
             &effective,
             "好的",
             Some(&editable_empty),
+            true,
+            true
+        ));
+        // 无选区、可编辑且允许翻译时，短口述翻译指令豁免最少字数门槛，普通短句仍跳过。
+        let high_min = DictationPrefs {
+            smart_processing_enabled: true,
+            smart_processing_min_chars: 140,
+            ..Default::default()
+        }
+        .resolve_effective(None);
+        assert!(should_run_smart_processing_with_intent(
+            &high_min,
+            "翻译成英文：今天下雨了",
+            Some(&editable_empty),
+            false,
+            true
+        ));
+        assert!(should_run_smart_processing_with_intent(
+            &high_min,
+            "用日语说一下谢谢",
+            Some(&editable_empty),
+            false,
+            true
+        ));
+        assert!(should_run_smart_processing_with_intent(
+            &high_min,
+            "英语怎么说谢谢",
+            Some(&editable_empty),
+            false,
+            true
+        ));
+        assert!(should_run_smart_processing_with_intent(
+            &high_min,
+            "in English hello",
+            Some(&editable_empty),
+            false,
+            true
+        ));
+        assert!(!should_run_smart_processing_with_intent(
+            &high_min,
+            "翻译成英文：今天下雨了",
+            Some(&editable_empty),
+            false,
+            false
+        ));
+        assert!(!should_run_smart_processing_with_intent(
+            &high_min,
+            "今天下雨了",
+            Some(&editable_empty),
+            false,
             true
         ));
     }
@@ -6585,6 +6754,26 @@ mod tests {
         let enabled: DictationPrefs =
             serde_json::from_value(serde_json::json!({ "muteSystemAudio": true })).unwrap();
         assert!(enabled.mute_system_audio);
+    }
+
+    #[test]
+    fn indicator_style_defaults_backward_compatibly_and_validates_position() {
+        let legacy: DictationPrefs = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!(legacy.indicator_position, "bottom");
+        assert!(legacy.indicator_show_waveform);
+
+        let custom = serde_json::json!({
+            "asrModel": "qwen-audio-3.1-asr-flash-streaming",
+            "indicatorPosition": "cursor",
+            "indicatorShowWaveform": false
+        });
+        assert!(validate_dictation_settings_value(&custom).is_ok());
+
+        let invalid = serde_json::json!({
+            "asrModel": "qwen-audio-3.1-asr-flash-streaming",
+            "indicatorPosition": "floating-corner"
+        });
+        assert!(validate_dictation_settings_value(&invalid).is_err());
     }
 
     #[tokio::test]

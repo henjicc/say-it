@@ -498,11 +498,11 @@ where
     })
 }
 
-fn is_plugin_llm(profile: &ProviderProfile) -> bool {
+pub(crate) fn is_plugin_llm(profile: &ProviderProfile) -> bool {
     profile.kind.starts_with("plugin:") && profile.capabilities.iter().any(|value| value == "llm")
 }
 
-fn resolve_plugin_llm(
+pub(crate) fn resolve_plugin_llm(
     state: &RuntimeState,
     profile: &ProviderProfile,
 ) -> Result<
@@ -538,6 +538,7 @@ fn plugin_llm_request(
     messages: Vec<Value>,
     structured_json: bool,
     supports_reasoning: bool,
+    web_search: bool,
 ) -> Result<Value, String> {
     let model_name = profile_value(profile, "model");
     let model = llm_models_from_config(&profile.config)
@@ -558,7 +559,14 @@ fn plugin_llm_request(
         request["capabilities"]["reasoning"] = Value::Bool(true);
         request["reasoning"] = reasoning;
     }
+    if web_search {
+        request["webSearch"] = Value::Bool(true);
+    }
     Ok(request)
+}
+
+fn plugin_web_search_enabled(requested: bool, features: &[String]) -> bool {
+    requested && features.iter().any(|feature| feature == "web-search")
 }
 
 async fn run_plugin_llm(
@@ -566,6 +574,7 @@ async fn run_plugin_llm(
     profile: ProviderProfile,
     messages: Vec<Value>,
     structured_json: bool,
+    web_search: bool,
     request_id: String,
 ) -> Result<LlmOutput, String> {
     let (spec, capability) = resolve_plugin_llm(state, &profile)?;
@@ -574,6 +583,7 @@ async fn run_plugin_llm(
         messages,
         structured_json,
         capability.features.iter().any(|feature| feature == "reasoning"),
+        plugin_web_search_enabled(web_search, &capability.features),
     )?;
     let cancelled = Arc::new(CancellationFlag::new(false));
     let _cancel_on_drop = cancelled.cancel_on_drop();
@@ -607,6 +617,7 @@ async fn run_plugin_llm_stream<F>(
     profile: ProviderProfile,
     messages: Vec<Value>,
     request_id: String,
+    web_search: bool,
     cancellation: CancellationToken,
     mut on_update: F,
 ) -> Result<LlmOutput, String>
@@ -614,11 +625,13 @@ where
     F: FnMut(&str, &str),
 {
     let (spec, capability) = resolve_plugin_llm(state, &profile)?;
+    let web_search = plugin_web_search_enabled(web_search, &capability.features);
     let request = plugin_llm_request(
         &profile,
         messages,
         false,
         capability.features.iter().any(|feature| feature == "reasoning"),
+        web_search,
     )?;
     if !capability
         .execution_modes
@@ -630,6 +643,7 @@ where
             profile,
             request["messages"].as_array().cloned().unwrap_or_default(),
             false,
+            web_search,
             request_id,
         )
         .await;
@@ -1664,7 +1678,15 @@ async fn process_prompt_with_profile(
     let response = if is_acp_llm(&profile) {
         run_acp_llm(state, profile, system_prompt, user_prompt).await
     } else if is_plugin_llm(&profile) {
-        run_plugin_llm(state, profile, messages, structured_json, request_id).await
+        run_plugin_llm(
+            state,
+            profile,
+            messages,
+            structured_json,
+            enable_web_search,
+            request_id,
+        )
+        .await
     } else {
         let request = sdk_llm_request(&profile, messages, enable_web_search)?;
         crate::development_debug_log(
@@ -2011,7 +2033,16 @@ where
         messages.push(json!({ "role": "user", "content": parts }));
     }
     let response = if is_plugin_llm(&profile) {
-        run_plugin_llm_stream(state, profile, messages, request_id, cancellation, on_update).await?
+        run_plugin_llm_stream(
+            state,
+            profile,
+            messages,
+            request_id,
+            enable_web_search,
+            cancellation,
+            on_update,
+        )
+        .await?
     } else {
         let request = sdk_llm_request(&profile, messages, enable_web_search)?;
         crate::development_debug_log(
@@ -2360,10 +2391,24 @@ mod tests {
     #[test]
     fn thinking_off_is_sent_to_reasoning_plugins_only() {
         let plugin = llm_profile("plugin:test", "zero");
-        let request = plugin_llm_request(&plugin, messages(), false, true).unwrap();
+        let request = plugin_llm_request(&plugin, messages(), false, true, false).unwrap();
         assert_eq!(request["reasoning"], json!({ "enabled": false }));
-        let request = plugin_llm_request(&plugin, messages(), false, false).unwrap();
+        let request = plugin_llm_request(&plugin, messages(), false, false, false).unwrap();
         assert!(request.get("reasoning").is_none(), "没声明思考能力的插件不收思考参数");
+    }
+
+    #[test]
+    fn web_search_flag_is_forwarded_to_plugin_requests() {
+        let plugin = llm_profile("plugin:test", "zero");
+        let declared = vec!["web-search".to_string()];
+        let undeclared = vec!["reasoning".to_string()];
+        assert!(plugin_web_search_enabled(true, &declared));
+        assert!(!plugin_web_search_enabled(false, &declared));
+        assert!(!plugin_web_search_enabled(true, &undeclared));
+        let request = plugin_llm_request(&plugin, messages(), false, false, true).unwrap();
+        assert_eq!(request["webSearch"], json!(true));
+        let request = plugin_llm_request(&plugin, messages(), false, false, false).unwrap();
+        assert!(request.get("webSearch").is_none(), "未开启联网时不向插件发送 webSearch");
     }
 
     #[test]

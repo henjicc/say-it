@@ -211,6 +211,8 @@ pub struct PluginRuntimeSpec {
     pub trust: String,
     pub credential_provider_id: Option<String>,
     pub official_signed: bool,
+    /// 仅由宿主为“用户显式填写的私有局域网自定义接口地址”开启；第三方插件恒为 false。
+    pub allow_private_lan: bool,
 }
 
 impl PluginRuntimeSpec {
@@ -1716,6 +1718,7 @@ impl PluginRegistry {
             trust: plugin.trust.clone(),
             credential_provider_id,
             official_signed,
+            allow_private_lan: false,
         }))
     }
 

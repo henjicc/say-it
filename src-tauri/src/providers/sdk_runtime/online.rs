@@ -33,8 +33,10 @@ pub struct BuiltinSdkScope {
     allowed_hosts: Vec<String>,
     /// 预连接的地址（协议、主机、端口）；通配主机事先不知道具体域名，不在其中。
     prewarm_origins: Vec<String>,
-    /// 用户自己填的本机 http 地址（如本地模型服务）。
+    /// 用户自己填的本机回环 http 地址（如本地模型服务）。
     local_network: bool,
+    /// 用户自己填的私有局域网 IP 自定义地址（HTTP/HTTPS 均直连无代理，HTTP 放行同主机明文）。
+    allow_private_lan: bool,
 }
 
 impl BuiltinSdkScope {
@@ -57,7 +59,19 @@ impl BuiltinSdkScope {
                 .map(|host| format!("https://{host}/"))
                 .collect(),
             local_network: false,
+            allow_private_lan: false,
         }
+    }
+
+    fn apply_custom_base_url(&mut self, base_url: &str) -> Result<(), String> {
+        let url = crate::providers::plugin_runtime::validate_custom_http_endpoint(base_url)?;
+        let host = url.host_str().unwrap_or_default();
+        self.allowed_hosts = vec![host.to_string()];
+        self.prewarm_origins = vec![format!("{}/", url.origin().ascii_serialization())];
+        self.local_network =
+            url.scheme() == "http" && crate::providers::plugin_runtime::is_loopback_host(host);
+        self.allow_private_lan = crate::providers::plugin_runtime::is_private_lan_ip_host(host);
+        Ok(())
     }
 
     pub fn bailian_translation() -> Self {
@@ -150,13 +164,7 @@ impl BuiltinSdkScope {
                     &["api.deepseek.com"],
                 );
                 if let Some(base_url) = custom_base_url {
-                    let url = url::Url::parse(base_url)
-                        .ok()
-                        .filter(|url| url.host_str().is_some())
-                        .ok_or_else(|| format!("{} 的接口地址无效", profile.display_name))?;
-                    scope.allowed_hosts = vec![url.host_str().unwrap_or_default().to_string()];
-                    scope.prewarm_origins = vec![format!("{}/", url.origin().ascii_serialization())];
-                    scope.local_network = url.scheme() == "http";
+                    scope.apply_custom_base_url(base_url)?;
                 }
                 Ok(scope)
             }
@@ -182,7 +190,7 @@ impl BuiltinSdkScope {
     }
 
     /// 大模型请求：`provider_id` 是 SDK 供应商 ID。SDK 登记过的供应商只能访问 SDK 为它解析出的主机；
-    /// 给了地址的（自定义地址等）只能访问这个地址的主机，明文 http 只放行本机。
+    /// 给了地址的（自定义地址等）只能访问这个地址的主机，明文 http 放行本机与私有局域网 IP。
     pub fn llm(
         profile: &ProviderProfile,
         provider_id: &str,
@@ -192,13 +200,7 @@ impl BuiltinSdkScope {
         scope.credential_field = crate::providers::llm_api_key_field(profile);
         match (base_url, super::SDK_LLM_HOSTS.get(provider_id)) {
             (Some(base_url), _) => {
-                let url = url::Url::parse(base_url)
-                    .ok()
-                    .filter(|url| url.host_str().is_some())
-                    .ok_or_else(|| format!("{} 的接口地址无效", profile.display_name))?;
-                scope.allowed_hosts = vec![url.host_str().unwrap_or_default().to_string()];
-                scope.prewarm_origins = vec![format!("{}/", url.origin().ascii_serialization())];
-                scope.local_network = url.scheme() == "http";
+                scope.apply_custom_base_url(base_url)?;
             }
             (None, Some(hosts)) => {
                 scope.prewarm_origins = hosts.iter().map(|host| format!("https://{host}/")).collect();
@@ -1076,6 +1078,7 @@ fn runtime_spec(scope: &BuiltinSdkScope) -> Result<PluginRuntimeSpec, String> {
         trust: "builtin".into(),
         credential_provider_id: None,
         official_signed: false,
+        allow_private_lan: scope.allow_private_lan,
     })
 }
 
@@ -1123,6 +1126,21 @@ mod tests {
 
         let local = BuiltinSdkScope::llm(&groq, "custom", Some("http://127.0.0.1:11434/v1")).unwrap();
         assert!(local.local_network, "本机模型服务用明文 http");
+        assert!(!local.allow_private_lan);
+
+        let lan = BuiltinSdkScope::llm(&groq, "custom", Some("http://192.168.1.20:8317/v1")).unwrap();
+        assert!(!lan.local_network);
+        assert!(lan.allow_private_lan, "局域网网关放行同主机直连与明文 http");
+        assert_eq!(lan.allowed_hosts(), ["192.168.1.20"]);
+
+        let lan_https = BuiltinSdkScope::llm(&groq, "custom", Some("https://192.168.1.20:8443/v1")).unwrap();
+        assert!(!lan_https.local_network);
+        assert!(lan_https.allow_private_lan, "局域网 HTTPS 同样走直连与同主机重定向");
+
+        assert!(
+            BuiltinSdkScope::llm(&groq, "custom", Some("http://api.example.com/v1")).is_err(),
+            "公网明文 http 必须被拒绝"
+        );
     }
 
     #[test]

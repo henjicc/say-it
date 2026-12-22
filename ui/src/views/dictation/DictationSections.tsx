@@ -308,6 +308,51 @@ export function InjectMethodRow() {
   );
 }
 
+/** 听写预览位置：屏幕底部或跟随鼠标附近，两种模式共用。 */
+export function IndicatorPositionRow() {
+  const t = useT();
+  const position = useDictPrefs((s) => s.prefs.indicatorPosition);
+  const patch = useDictPrefs((s) => s.patch);
+  return (
+    <Row
+      label={t("dictation.sections.indicatorPosition")}
+      hint={t("dictation.sections.indicatorPositionHint")}
+    >
+      <Tabs<"bottom" | "cursor">
+        variant="view"
+        ariaLabel={t("dictation.sections.indicatorPosition")}
+        tabs={[
+          { key: "bottom", label: t("dictation.sections.indicatorPositionBottom") },
+          { key: "cursor", label: t("dictation.sections.indicatorPositionCursor") },
+        ]}
+        active={position}
+        onChange={(next) => { void patch({ indicatorPosition: next }).catch(() => {}); }}
+      />
+    </Row>
+  );
+}
+
+/** 控制是否显示录音波形/处理胶囊，关闭后仅显示实时文字预览。 */
+export function IndicatorWaveformRow() {
+  const t = useT();
+  const showWaveform = useDictPrefs((s) => s.prefs.indicatorShowWaveform);
+  const patch = useDictPrefs((s) => s.patch);
+  return (
+    <Row
+      label={t("dictation.sections.indicatorShowWaveform")}
+      hint={t("dictation.sections.indicatorShowWaveformHint")}
+      controlId="dictation-indicator-waveform"
+    >
+      <Switch
+        id="dictation-indicator-waveform"
+        checked={showWaveform}
+        onChange={(checked) => { void patch({ indicatorShowWaveform: checked }).catch(() => {}); }}
+        label={t("dictation.sections.indicatorShowWaveform")}
+      />
+    </Row>
+  );
+}
+
 /** 基础设置按听写的先后顺序分组：触发 → 识别 → 输出。 */
 /** 主快捷键的听写示意，按一下与按住两种触发方式演示不同。 */
 function DictateDemo() {
@@ -342,6 +387,8 @@ export function BasicsSection() {
       </Group>
       <Group title={t("dictation.sections.groupOutput")}>
         <InjectMethodRow />
+        <IndicatorPositionRow />
+        <IndicatorWaveformRow />
       </Group>
     </>
   );

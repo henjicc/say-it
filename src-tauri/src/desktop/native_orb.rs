@@ -151,31 +151,11 @@ pub(crate) fn native_orb_is_visible() -> bool {
 /// 是否落在当前可见的悬浮球矩形内。
 pub(crate) fn native_orb_cursor_over() -> bool {
     let (Some((x, y, size)), true, Some((cx, cy))) =
-        (MIRRORS.rect(), MIRRORS.is_visible(), cursor_px())
+        (MIRRORS.rect(), MIRRORS.is_visible(), super::native_common::native_cursor_px())
     else {
         return false;
     };
     cx >= x && cx < x + size && cy >= y && cy < y + size
-}
-
-/// 指针的 DesktopPx 坐标。
-fn cursor_px() -> Option<(i32, i32)> {
-    #[cfg(windows)]
-    {
-        use windows::Win32::Foundation::POINT;
-        use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
-        let mut cursor = POINT::default();
-        unsafe { GetCursorPos(&mut cursor) }.ok()?;
-        Some((cursor.x, cursor.y))
-    }
-    #[cfg(target_os = "macos")]
-    {
-        sayit_overlay_macos::cursor_px()
-    }
-    #[cfg(not(any(windows, target_os = "macos")))]
-    {
-        None
-    }
 }
 
 fn run_orb_action(action: OrbAction) {

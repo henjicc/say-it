@@ -187,9 +187,18 @@ pub(super) fn is_local_permitted_url(spec: &PluginRuntimeSpec, url: &Url) -> boo
     let Some(host) = url.host_str() else {
         return false;
     };
+    is_loopback_host(host) && spec.permissions.iter().any(|value| value == "localNetwork")
+}
+
+/// 宿主显式授权的同主机私有局域网自定义地址（无论 HTTP 还是 HTTPS，均直连不走系统代理）。
+pub(super) fn is_lan_permitted_url(spec: &PluginRuntimeSpec, url: &Url) -> bool {
+    let Some(host) = url.host_str() else {
+        return false;
+    };
     let host = host.to_ascii_lowercase();
-    LOOPBACK_HOSTS.contains(&host.as_str())
-        && spec.permissions.iter().any(|value| value == "localNetwork")
+    spec.allow_private_lan
+        && is_private_lan_ip_host(&host)
+        && host_matches_allowlist(&spec.allowed_hosts, &host)
 }
 
 fn system_proxy_intercepts(url: &Url) -> bool {
@@ -202,7 +211,7 @@ fn system_proxy_intercepts(url: &Url) -> bool {
 }
 
 pub(super) fn plugin_http_client(spec: &PluginRuntimeSpec, url: &Url) -> (reqwest::Client, bool) {
-    if is_local_permitted_url(spec, url) {
+    if is_local_permitted_url(spec, url) || is_lan_permitted_url(spec, url) {
         return (LOCAL_HTTP_CLIENT.clone(), false);
     }
     if system_proxy_intercepts(url) {
@@ -2465,12 +2474,74 @@ fn take_input_handle(
 /// `localhost` 是系统保留名，视作唯一例外。IPv6 回环经 Url 解析后带方括号。
 const LOOPBACK_HOSTS: &[&str] = &["127.0.0.1", "localhost", "[::1]"];
 
+pub(crate) fn is_loopback_host(host: &str) -> bool {
+    let lower = host.to_ascii_lowercase();
+    LOOPBACK_HOSTS.contains(&lower.as_str())
+}
+
+/// 字面私有局域网 IP 判定（不做 DNS 解析）：仅接受 RFC1918 IPv4、CGNAT/Tailscale（100.64.0.0/10）
+/// 与 IPv6 ULA（fc00::/7），明确拒绝未指定地址（0.0.0.0）、链路本地（169.254.x.x / fe80::）与公网地址。
+pub(crate) fn is_private_lan_ip_host(host: &str) -> bool {
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    let Ok(ip) = bare.parse::<std::net::IpAddr>() else {
+        return false;
+    };
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let octets = v4.octets();
+            let is_cgnat = octets[0] == 100 && (octets[1] & 0b1100_0000) == 64;
+            v4.is_private() || is_cgnat
+        }
+        std::net::IpAddr::V6(v6) => {
+            if v6.to_ipv4_mapped().is_some() {
+                return false;
+            }
+            (v6.segments()[0] & 0xfe00) == 0xfc00
+        }
+    }
+}
+
+/// 校验用户填写的自定义 OpenAI 兼容接口地址：
+/// - `https://` 始终允许；
+/// - 明文 `http://` 仅放行本机回环（127.0.0.1 / localhost / [::1]）或私有局域网 IP（10.x / 172.16-31.x / 192.168.x / 100.64-127.x / fc00::/7）。
+pub(crate) fn validate_custom_http_endpoint(raw: &str) -> Result<Url, String> {
+    let trimmed = raw.trim();
+    let url = Url::parse(trimmed).map_err(|_| "自定义供应商必须填写有效的 http 或 https 接口地址".to_string())?;
+    let scheme = url.scheme();
+    if scheme != "https" && scheme != "http" {
+        return Err("自定义供应商必须填写有效的 http 或 https 接口地址".to_string());
+    }
+    let host = url
+        .host_str()
+        .filter(|h| !h.is_empty())
+        .ok_or_else(|| "自定义供应商接口地址缺少主机名".to_string())?;
+    if scheme == "http" && !is_loopback_host(host) && !is_private_lan_ip_host(host) {
+        return Err(
+            "明文 HTTP 接口地址仅支持本机（127.0.0.1 / localhost）或局域网 IP（如 192.168.x.x、10.x.x.x），公网地址请使用 HTTPS"
+                .to_string(),
+        );
+    }
+    Ok(url)
+}
+
 fn plaintext_scheme(secure: &str) -> Option<&'static str> {
     match secure {
         "https" => Some("http"),
         "wss" => Some("ws"),
         _ => None,
     }
+}
+
+fn host_matches_allowlist(allowed_hosts: &[String], host: &str) -> bool {
+    allowed_hosts.iter().any(|rule| {
+        let rule = rule.to_ascii_lowercase();
+        rule.strip_prefix("*.")
+            .map(|suffix| host.ends_with(&format!(".{suffix}")) && host != suffix)
+            .unwrap_or(host == rule)
+    })
 }
 
 fn parse_allowed_url(spec: &PluginRuntimeSpec, raw: &str, schemes: &[&str]) -> Result<Url, String> {
@@ -2486,10 +2557,15 @@ fn parse_allowed_url(spec: &PluginRuntimeSpec, raw: &str, schemes: &[&str]) -> R
         .host_str()
         .ok_or("网络地址缺少主机名")?
         .to_ascii_lowercase();
-    let local_permitted = LOOPBACK_HOSTS.contains(&host.as_str())
+    let local_permitted = is_loopback_host(&host)
         && spec.permissions.iter().any(|value| value == "localNetwork");
-    if !schemes.contains(&scheme) && !local_permitted {
-        // 明文 http/ws 只对声明 localNetwork 权限的插件的回环地址放行。
+    // 私有局域网明文仅放行 HTTP（不放行 ws://），且限定为用户配置的同主机 IP。
+    let lan_http_permitted = scheme == "http"
+        && spec.allow_private_lan
+        && is_private_lan_ip_host(&host)
+        && host_matches_allowlist(&spec.allowed_hosts, &host);
+    if !schemes.contains(&scheme) && !local_permitted && !lan_http_permitted {
+        // 明文 http/ws 仅对本机回环（声明 localNetwork）或宿主显式授权的同主机私有局域网 HTTP 放行。
         return Err(format!("不允许的网络协议：{scheme}"));
     }
     if local_permitted {
@@ -2502,13 +2578,7 @@ fn parse_allowed_url(spec: &PluginRuntimeSpec, raw: &str, schemes: &[&str]) -> R
         // 本机端口由用户自己掌控，回环主机不要求出现在 allowedHosts。
         return Ok(url);
     }
-    let allowed = spec.allowed_hosts.iter().any(|rule| {
-        let rule = rule.to_ascii_lowercase();
-        rule.strip_prefix("*.")
-            .map(|suffix| host.ends_with(&format!(".{suffix}")) && host != suffix)
-            .unwrap_or(host == rule)
-    });
-    if !allowed {
+    if !host_matches_allowlist(&spec.allowed_hosts, &host) {
         return Err(format!("插件无权访问主机：{host}"));
     }
     Ok(url)
@@ -2646,15 +2716,21 @@ fn prepare_fetch_redirect(
         .map_err(|error| error.to_string())?;
     // 每一跳都重新经过协议、回环权限与 allowedHosts 校验，不能信任 Location。
     let next_url = parse_allowed_url(spec, joined.as_str(), &["https"])?;
-    // 禁止外部 HTTPS 重定向降级到明文 HTTP 或回环地址（防止 SSRF / 协议降级）。
-    let current_is_loopback = current_url
-        .host_str()
-        .is_some_and(|h| LOOPBACK_HOSTS.contains(&h.to_ascii_lowercase().as_str()));
-    let next_is_loopback = next_url
-        .host_str()
-        .is_some_and(|h| LOOPBACK_HOSTS.contains(&h.to_ascii_lowercase().as_str()));
-    if !current_is_loopback && (next_url.scheme() != "https" || next_is_loopback) {
-        return Err("不允许从外部地址重定向到明文或回环地址".into());
+    // 禁止外部 HTTPS 重定向降级到明文 HTTP 或跳转到本机/内网地址；
+    // 局域网 HTTPS 同样禁止降级到明文 HTTP；非回环地址禁止跳转到本机回环（防止 SSRF / 协议降级）。
+    let current_is_loopback = current_url.host_str().is_some_and(is_loopback_host);
+    let current_is_lan =
+        spec.allow_private_lan && current_url.host_str().is_some_and(is_private_lan_ip_host);
+    let next_is_loopback = next_url.host_str().is_some_and(is_loopback_host);
+    let next_is_lan = next_url.host_str().is_some_and(is_private_lan_ip_host);
+    let public_to_insecure_or_private = !current_is_loopback
+        && !current_is_lan
+        && (next_url.scheme() != "https" || next_is_loopback || next_is_lan);
+    let lan_https_downgrade =
+        current_is_lan && current_url.scheme() == "https" && next_url.scheme() != "https";
+    let non_loopback_to_loopback = !current_is_loopback && next_is_loopback;
+    if public_to_insecure_or_private || lan_https_downgrade || non_loopback_to_loopback {
+        return Err("不允许从外部地址重定向到明文或内网地址".into());
     }
 
     let switches_to_get = ((status == reqwest::StatusCode::MOVED_PERMANENTLY
@@ -3179,6 +3255,7 @@ mod tests {
             trust: "unsigned".into(),
             credential_provider_id: None,
             official_signed: false,
+            allow_private_lan: false,
         };
         let profile = ProviderProfile {
             keep_loaded: false,
@@ -3212,6 +3289,7 @@ mod tests {
             trust: "unsigned".into(),
             credential_provider_id: None,
             official_signed: false,
+            allow_private_lan: false,
         };
         assert!(parse_allowed_url(&spec, "https://api.example.com/v1", &["https"]).is_ok());
         assert!(parse_allowed_url(&spec, "wss://live.vendor.test/ws", &["wss"]).is_ok());
@@ -3238,6 +3316,7 @@ mod tests {
             trust: "unsigned".into(),
             credential_provider_id: None,
             official_signed: false,
+            allow_private_lan: false,
         }
     }
 
@@ -3413,6 +3492,7 @@ mod tests {
             trust: "unsigned".into(),
             credential_provider_id: None,
             official_signed: false,
+            allow_private_lan: false,
         };
         // 回环地址放行明文与加密协议，且无需出现在 allowedHosts。
         assert!(parse_allowed_url(&spec, "ws://127.0.0.1:8000/v1/ws", &["wss"]).is_ok());
@@ -3427,6 +3507,114 @@ mod tests {
         assert!(parse_allowed_url(&spec, "https://api.example.com", &["https"]).is_err());
         // 与 https/wss 无关的协议依旧拒绝。
         assert!(parse_allowed_url(&spec, "ftp://127.0.0.1", &["https"]).is_err());
+    }
+
+    #[test]
+    fn custom_private_lan_http_allows_only_configured_rfc1918_host_and_blocks_ssrf() {
+        assert!(validate_custom_http_endpoint("http://192.168.1.5:8000/v1").is_ok());
+        assert!(validate_custom_http_endpoint("http://10.0.0.8:3000/v1").is_ok());
+        assert!(validate_custom_http_endpoint("http://172.16.0.2:8080/v1").is_ok());
+        assert!(validate_custom_http_endpoint("http://100.64.0.9:8000/v1").is_ok());
+        assert!(validate_custom_http_endpoint("http://[fd12:3456::1]:8000/v1").is_ok());
+        assert!(validate_custom_http_endpoint("http://127.0.0.1:11434/v1").is_ok());
+        assert!(validate_custom_http_endpoint("https://api.example.com/v1").is_ok());
+        // 公网明文 HTTP、云元数据链路本地与未指定地址均拦截。
+        assert!(validate_custom_http_endpoint("http://api.example.com/v1").is_err());
+        assert!(validate_custom_http_endpoint("http://8.8.8.8/v1").is_err());
+        assert!(validate_custom_http_endpoint("http://169.254.169.254/latest").is_err());
+        assert!(validate_custom_http_endpoint("http://0.0.0.0:8000/v1").is_err());
+        assert!(validate_custom_http_endpoint("http://[::ffff:192.168.1.5]:8000/v1").is_err());
+
+        let lan_spec = PluginRuntimeSpec {
+            plugin_id: "builtin-sdk-custom".into(),
+            source_namespace: "@henjicc/ai-sdk".into(),
+            capabilities: vec![],
+            secret_fields: vec![],
+            credentials: None,
+            root: PathBuf::new(),
+            entrypoint: PathBuf::new(),
+            permissions: vec!["network".into()],
+            allowed_hosts: vec!["192.168.1.5".into()],
+            browser_session: None,
+            data_dir: PathBuf::new(),
+            trust: "builtin".into(),
+            credential_provider_id: None,
+            official_signed: false,
+            allow_private_lan: true,
+        };
+        assert!(parse_allowed_url(&lan_spec, "http://192.168.1.5:8000/v1/chat", &["https"]).is_ok());
+        assert!(
+            parse_allowed_url(&lan_spec, "ws://192.168.1.5:8000/v1/ws", &["wss"]).is_err(),
+            "私有局域网明文仅放行 HTTP，不放行明文 WebSocket"
+        );
+        assert!(
+            parse_allowed_url(&lan_spec, "http://192.168.1.6:8000/v1/chat", &["https"]).is_err(),
+            "只放行用户配置的同主机局域网 IP"
+        );
+        assert!(
+            parse_allowed_url(&lan_spec, "http://127.0.0.1:8000/v1", &["https"]).is_err(),
+            "局域网配置不得访问本机回环"
+        );
+        // 私有局域网 HTTP / HTTPS 均走直连无代理，不落入代理 SSRF 拦截。
+        let (_, http_proxied) =
+            plugin_http_client(&lan_spec, &Url::parse("http://192.168.1.5:8000/v1").unwrap());
+        let (_, https_proxied) =
+            plugin_http_client(&lan_spec, &Url::parse("https://192.168.1.5:8443/v1").unwrap());
+        assert!(!http_proxied);
+        assert!(!https_proxied);
+
+        // 重定向边界：放行同主机内网 HTTPS 重定向，拦截 HTTPS->HTTP 降级、外部->内网及内网->回环。
+        let mut method = reqwest::Method::GET;
+        let mut headers = serde_json::Map::new();
+        let mut body = None;
+        let lan_https_url = Url::parse("https://192.168.1.5:8443/v1").unwrap();
+        let same_host_next = prepare_fetch_redirect(
+            &lan_spec,
+            reqwest::StatusCode::PERMANENT_REDIRECT,
+            &lan_https_url,
+            Some(&redirect_location("https://192.168.1.5:8443/v1/")),
+            &mut method,
+            &mut headers,
+            &mut body,
+        )
+        .unwrap();
+        assert_eq!(
+            same_host_next.as_ref().map(Url::as_str),
+            Some("https://192.168.1.5:8443/v1/")
+        );
+        assert!(prepare_fetch_redirect(
+            &lan_spec,
+            reqwest::StatusCode::MOVED_PERMANENTLY,
+            &lan_https_url,
+            Some(&redirect_location("http://192.168.1.5:8000/v1/")),
+            &mut method,
+            &mut headers,
+            &mut body,
+        )
+        .is_err());
+        let mut mixed_spec = lan_spec.clone();
+        mixed_spec.allowed_hosts.push("api.example.com".into());
+        mixed_spec.permissions.push("localNetwork".into());
+        assert!(prepare_fetch_redirect(
+            &mixed_spec,
+            reqwest::StatusCode::FOUND,
+            &Url::parse("https://api.example.com/v1").unwrap(),
+            Some(&redirect_location("https://192.168.1.5:8443/v1")),
+            &mut method,
+            &mut headers,
+            &mut body,
+        )
+        .is_err());
+        assert!(prepare_fetch_redirect(
+            &mixed_spec,
+            reqwest::StatusCode::FOUND,
+            &Url::parse("http://192.168.1.5:8000/v1").unwrap(),
+            Some(&redirect_location("http://127.0.0.1:8000/v1")),
+            &mut method,
+            &mut headers,
+            &mut body,
+        )
+        .is_err());
     }
 
     /// host.emit 失败不得弄失败整次请求。

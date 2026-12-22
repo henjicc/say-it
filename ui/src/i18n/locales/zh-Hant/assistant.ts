@@ -210,7 +210,7 @@ export const zhHantAssistant: Record<keyof typeof zhAssistant, string> = {
   "assistant.orb.phase.recording": "聆聽中…",
   "assistant.orb.phase.processing": "辨識中…",
   "assistant.orb.phase.smartProcessing": "處理中…",
-  "assistant.orb.phase.success": "已完成並複製",
+  "assistant.orb.phase.success": "已完成",
   "assistant.orb.phase.fallback": "已複製，請貼上",
   "assistant.orb.phase.error": "語音輸入失敗",
   "assistant.orb.phase.cancelled": "已取消",

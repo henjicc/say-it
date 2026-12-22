@@ -162,4 +162,19 @@ describe("内置模板升级", () => {
     hydrateDictPrefs({ muteSystemAudio: "yes" });
     expect(useDictPrefs.getState().prefs.muteSystemAudio).toBe(false);
   });
+
+  it("预览位置与音轨波形开关保持向后兼容默认值并正确水合", async () => {
+    const { hydrateDictPrefs } = await import("./useDictPrefs");
+    hydrateDictPrefs({});
+    expect(useDictPrefs.getState().prefs.indicatorPosition).toBe("bottom");
+    expect(useDictPrefs.getState().prefs.indicatorShowWaveform).toBe(true);
+
+    hydrateDictPrefs({ indicatorPosition: "cursor", indicatorShowWaveform: false });
+    expect(useDictPrefs.getState().prefs.indicatorPosition).toBe("cursor");
+    expect(useDictPrefs.getState().prefs.indicatorShowWaveform).toBe(false);
+
+    hydrateDictPrefs({ indicatorPosition: "invalid", indicatorShowWaveform: "no" });
+    expect(useDictPrefs.getState().prefs.indicatorPosition).toBe("bottom");
+    expect(useDictPrefs.getState().prefs.indicatorShowWaveform).toBe(true);
+  });
 });

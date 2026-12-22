@@ -120,6 +120,7 @@ interface ProviderState {
   load: () => Promise<void>;
   setDefault: (capability: ProviderCapability, providerId: string) => Promise<void>;
   updateConfig: (providerId: string, config: Record<string, unknown>) => Promise<ProviderProfile>;
+  renameProvider: (providerId: string, displayName: string) => Promise<ProviderProfile>;
   addLlmProvider: (request: {
     adapter: string;
     displayName: string;
@@ -232,6 +233,14 @@ export const useProviderStore = create<ProviderState>((set, get) => ({
 
   setKeepLoaded: async (providerId, keepLoaded) => {
     const response = await cmd<ProviderResponse>(CMD.setProviderKeepLoaded, { providerId, keepLoaded });
+    set({ ...normalize(response), statusText: t("models.providerStore.saved"), statusTone: "ok" });
+    const profile = response.profiles?.find((item) => item.id === providerId);
+    if (!profile) throw new Error(t("models.providerStore.notFoundWithId", { id: providerId }));
+    return profile;
+  },
+
+  renameProvider: async (providerId, displayName) => {
+    const response = await cmd<ProviderResponse>(CMD.renameProvider, { providerId, displayName });
     set({ ...normalize(response), statusText: t("models.providerStore.saved"), statusTone: "ok" });
     const profile = response.profiles?.find((item) => item.id === providerId);
     if (!profile) throw new Error(t("models.providerStore.notFoundWithId", { id: providerId }));

@@ -1597,6 +1597,15 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
 unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 {
         let msg = wparam.0 as u32;
+        if matches!(
+            msg,
+            WM_MBUTTONDOWN | WM_MBUTTONUP | WM_XBUTTONDOWN | WM_XBUTTONUP
+        ) {
+            let ms = &*(lparam.0 as *const MSLLHOOKSTRUCT);
+            if ms.dwExtraInfo & 0xFFFF_FFFF == INTERNAL_EXTRA_INFO {
+                return CallNextHookEx(None, code, wparam, lparam);
+            }
+        }
         let parsed = match msg {
             WM_MBUTTONDOWN => Some((VK_MBUTTON, true, false)),
             WM_MBUTTONUP => Some((VK_MBUTTON, false, true)),
@@ -2276,5 +2285,10 @@ mod tests {
             press_hold_delay_ms(VK_RMENU.0, 0, true),
             PRESS_HOLD_START_MS.load(Ordering::SeqCst)
         );
+    }
+
+    #[test]
+    fn internal_extra_info_fits_low_level_mouse_hook_bits() {
+        assert!(INTERNAL_EXTRA_INFO <= u32::MAX as usize);
     }
 }
