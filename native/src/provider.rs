@@ -169,6 +169,7 @@ pub(crate) fn secret_field(
                 .justify_center()
                 .min_w(px(110.))
                 .w(px(256.))
+                .max_w(relative(0.56))
                 .child(
                     editor(
                         &label_for_editor,
@@ -388,6 +389,7 @@ pub(crate) fn config_field(
             move |v| draft.set(v.to_owned()),
         )
         .w(px(256.))
+        .max_w(relative(0.56))
         .text_size(px(13.))
         .readonly(move || s.mode_locked())
         .on_blur(commit)
@@ -1054,6 +1056,7 @@ pub fn panel(s: Studio, tab: usize, all: bool) -> View {
         .child(
             view()
                 .flex_row()
+                .flex_wrap()
                 .gap(px(10.))
                 .items_center()
                 .mt(px(if all { 0. } else { 24. }))
@@ -1090,7 +1093,7 @@ pub fn panel(s: Studio, tab: usize, all: bool) -> View {
                         }
                         let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
                         let width = (refs.len() as f32 * 64. + 12.).min(290.);
-                        view().w(px(width)).max_w(relative(0.62)).child(segments(
+                        view().w(px(width)).max_w(relative(1.)).child(segments(
                             &refs,
                             move || category.get(),
                             move |i| category.set(i),
@@ -1115,7 +1118,7 @@ pub fn panel(s: Studio, tab: usize, all: bool) -> View {
                     view()
                         .relative()
                         .justify_center()
-                        .min_w(px(0.))
+                        .min_w(px(122.))
                         .flex_1()
                         .child(
                             editor(

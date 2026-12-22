@@ -231,7 +231,9 @@ fn Preview() -> impl IntoElement {
         .next()
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(0);
-    let tab = if pro {
+    let tab = if !pro && page == Page::Models && tab == 3 {
+        crate::plugins::TAB
+    } else if pro || page == Page::Models {
         panels::sections(page)
             .get(tab)
             .map(|v| v.0)

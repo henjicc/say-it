@@ -1862,18 +1862,16 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                                         close();
                                         if s.try_go(Page::Models) {
                                             let source = provider.get_untracked();
-                                            let pro = s.layout.get_untracked()
-                                                == application::Layout::Pro;
                                             let tab = if source == 1 || compare {
                                                 1
-                                            } else if source == plugin_source && !pro {
-                                                3
-                                            } else if pro && source >= sources.len() {
+                                            } else if source == plugin_source {
+                                                crate::plugins::TAB
+                                            } else if source >= sources.len() {
                                                 crate::provider::FIRST + source - sources.len()
-                                            } else if pro && matches!(kind, Picker::Asr(_)) {
-                                                crate::provider::FIRST
-                                            } else {
+                                            } else if source == 2 {
                                                 2
+                                            } else {
+                                                0
                                             };
                                             s.tab.set(tab)
                                         }

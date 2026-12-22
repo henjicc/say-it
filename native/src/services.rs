@@ -1602,8 +1602,7 @@ pub fn form(s: Studio) -> View {
 
     let select_added = move |builtin_tab: Option<usize>, custom_id: Option<String>| {
         s.modal.set(None);
-        if s.layout.get_untracked() == application::Layout::Pro {
-            s.go(Page::Models);
+        if s.try_go(Page::Models) {
             if let Some(tab_id) = builtin_tab {
                 s.active_custom_provider.set(None);
                 s.tab.set(tab_id);
@@ -2012,14 +2011,7 @@ pub fn form(s: Studio) -> View {
                                 action("前往插件", move || {
                                     s.modal.set(None);
                                     if s.try_go(Page::Models) {
-                                        let dest = if s.layout.get_untracked()
-                                            == application::Layout::Pro
-                                        {
-                                            crate::plugins::TAB
-                                        } else {
-                                            3
-                                        };
-                                        s.tab.set(dest);
+                                        s.tab.set(crate::plugins::TAB);
                                     }
                                 })
                                 .px(px(2.))

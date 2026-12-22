@@ -581,13 +581,16 @@ fn visit(
     current: usize,
     to: (Page, bool),
 ) -> usize {
-    memory.insert(from, current);
+    // 两种模式的模型目录使用相同的来源 ID，模型对比仅在专业模式可见。
+    let key = |(page, pro)| (page, pro && page != Page::Models);
+    memory.insert(key(from), current);
     if from.0 == to.0 && to.0 == Page::Assistant {
         return current;
     }
     memory
-        .get(&to)
+        .get(&key(to))
         .copied()
+        .filter(|&tab| to != (Page::Models, false) || tab != 3)
         .unwrap_or_else(|| usize::from(to == (Page::Captions, true)))
 }
 enum McpSyncJob {
@@ -2955,6 +2958,15 @@ mod tests {
             ),
             5
         );
+    }
+    #[test]
+    fn model_directory_keeps_sources_but_hides_comparison_in_simple_mode() {
+        let mut memory = Default::default();
+        let simple = (Page::Models, false);
+        let pro = (Page::Models, true);
+        assert_eq!(visit(&mut memory, simple, crate::plugins::TAB, pro), crate::plugins::TAB);
+        assert_eq!(visit(&mut memory, pro, crate::provider::FIRST, simple), crate::provider::FIRST);
+        assert_eq!(visit(&mut memory, pro, 3, simple), 0);
     }
     #[test]
     fn switching_modes_restores_each_directory_instead_of_reusing_an_index() {

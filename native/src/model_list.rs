@@ -369,7 +369,7 @@ pub fn list(s: Studio, pro: bool) -> View {
     if !pro {
         let mut body = view();
         if plan.picks[0].is_some() {
-            body = body.child(group("为这台电脑推荐"));
+            body = body.child(group("为这台电脑推荐").pt(px(0.)));
             for pack in plan.picks.into_iter().flatten() {
                 body = body
                     .child(line(TYPES[describe(pack).0], 12., t.muted).mt(px(4.)))
@@ -391,7 +391,7 @@ pub fn list(s: Studio, pro: bool) -> View {
                 .child(line(format!("合计约占 {size} {memory}{eased}"), 12., t.muted).mt(px(4.)));
         }
         return body
-            .child(group("全部模型"))
+            .child(group("全部模型").pt(px(if plan.picks[0].is_none() { 0. } else { 22. })))
             .children(TYPES.into_iter().enumerate().map(move |(i, name)| {
                 let open = signal(plan.picks[0].is_none());
                 view()

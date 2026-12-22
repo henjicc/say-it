@@ -136,12 +136,14 @@ fn workspace_body(s: Studio, page: Page, mode: Layout, split: Signal<f32>) -> Vi
     let work = matches!(page, Dictation | Captions | Transcript | Assistant);
     let dual = mode == Layout::Split && work;
     let directory = mode == Layout::Split && !work;
-    let model_directory = directory && page == Models;
+    let model_directory = page == Models;
+    let master_detail = pro || model_directory;
+    let show_directory = signal(s.preview && std::env::args().nth(11).as_deref() == Some("sources"));
     let last_tab = stored(s.tab.get_untracked());
     let tab = computed(move || {
         if s.page.get() == page && s.layout.get() == mode {
             let selected = s.tab.get();
-            last_tab.replace(if !pro && selected >= tabs(page).len() {
+            last_tab.replace(if !master_detail && selected >= tabs(page).len() {
                 0
             } else {
                 selected
@@ -149,13 +151,15 @@ fn workspace_body(s: Studio, page: Page, mode: Layout, split: Signal<f32>) -> Vi
         }
         last_tab.get()
     });
-    if pro || directory {
+    if master_detail || directory {
         effect(move || {
             let _ = tab.get();
             target.scroll.scroll_to(point(px(0.), px(0.)), false);
         });
     }
-    let pad = if directory {
+    let pad = if model_directory && !compact {
+        40.
+    } else if directory {
         36.
     } else if compact {
         18.
@@ -173,7 +177,7 @@ fn workspace_body(s: Studio, page: Page, mode: Layout, split: Signal<f32>) -> Vi
         .when(!dual, |v| {
             v.max_w(px(if matches!(page, History | Developer) {
                 920. + 2. * pad
-            } else if directory {
+            } else if directory && !model_directory {
                 632.
             } else {
                 820.
@@ -181,14 +185,8 @@ fn workspace_body(s: Studio, page: Page, mode: Layout, split: Signal<f32>) -> Vi
         })
         .flex_col()
         .px(px(pad))
-        .pt(px(if pro {
-            20.
-        } else if directory {
-            24.
-        } else {
-            20.
-        }))
-        .pb(px(if pro { 40. } else { 24. }))
+        .pt(px(if directory && !model_directory { 24. } else { 20. }))
+        .pb(px(if master_detail { 40. } else { 24. }))
         .when(directory && !model_directory, |v| {
             v.child(dynamic(move || {
                 heading(if page == Settings {
@@ -198,9 +196,6 @@ fn workspace_body(s: Studio, page: Page, mode: Layout, split: Signal<f32>) -> Vi
                 })
             }))
         })
-        .when(model_directory, |v| {
-            v.child(dynamic(move || heading(panels::title(Models, tab.get(), false))))
-        })
         .when(compact && !work, |v| {
             v.child(
                 view()
@@ -208,17 +203,22 @@ fn workspace_body(s: Studio, page: Page, mode: Layout, split: Signal<f32>) -> Vi
                     .items_center()
                     .justify_between()
                     .mb(px(18.))
-                    .child(heading(page.name()))
+                    .child(if model_directory {
+                        button(page.name(), false, move || show_directory.set(true))
+                            .child(glyph(DOWN, t.muted, 14.))
+                    } else {
+                        view().child(heading(page.name()))
+                    })
                     .when(compact && matches!(page, Lexicon | Models), |v| {
                         v.child(button("返回设置", false, move || s.go(Settings)))
                     }),
             )
         })
         .when(
-            !pro
+            !master_detail
                 && page != Assistant
                 && tabs(page).len() > 1
-                && !(directory && matches!(page, Settings | Models)),
+                && !(directory && page == Settings),
             |v| {
                 v.child(
                     segmented(
@@ -274,7 +274,7 @@ fn workspace_body(s: Studio, page: Page, mode: Layout, split: Signal<f32>) -> Vi
             move || tab.get(),
             move |last, selected| {
                 let rank = |id| {
-                    if pro {
+                    if master_detail {
                         panels::sections(page)
                             .iter()
                             .position(|v| v.0 == id)
@@ -285,14 +285,14 @@ fn workspace_body(s: Studio, page: Page, mode: Layout, split: Signal<f32>) -> Vi
                 };
 
                 let next = rank(selected) > rank(last);
-                if pro || directory {
+                if master_detail || directory {
                     SlideMotion::Vertical(next)
                 } else {
                     SlideMotion::Horizontal(next)
                 }
             },
             move |selected| {
-                let content = if pro {
+                let content = if master_detail {
                     target.section(page, selected);
                     view()
                         .child(
@@ -531,7 +531,7 @@ fn workspace_body(s: Studio, page: Page, mode: Layout, split: Signal<f32>) -> Vi
             target.scroll,
             target.offset,
             s.preview,
-            view().w_full().when(pro, |v| v.items_center()).child(form),
+            view().w_full().when(master_detail, |v| v.items_center()).child(form),
         ))
         .when(dual, |v| {
             v.child(
@@ -568,9 +568,21 @@ fn workspace_body(s: Studio, page: Page, mode: Layout, split: Signal<f32>) -> Vi
         .flex_row()
         .min_h(px(0.))
         .overflow_hidden()
-        .when(pro && page != History, |v| v.child(nodes(s, page, target)))
         .when(directory, |v| v.child(settings_nav(s, page)))
-        .when(model_directory, |v| v.child(model_categories(s)))
+        .when(master_detail && !compact && page != History, |v| {
+            v.child(nodes(s, page, target, pro, show_directory))
+        })
+        .when(compact && model_directory, |v| {
+            v.child(when(move || show_directory.get(), move || {
+                overlay()
+                    .absolute()
+                    .inset(px(0.))
+                    .on_cancel(move || show_directory.set(false))
+                    .child(view().absolute().inset(px(0.)).bg(rgba(0x0f172a4d))
+                        .on_press(move || show_directory.set(false)))
+                    .child(nodes(s, page, target, false, show_directory).h_full().bg(rgb(t.bg)))
+            }))
+        })
         .child(inspector)
         .when(dual, |v| {
             v.child(divider(s, split)).child(if page == Dictation {
@@ -1010,7 +1022,7 @@ fn rail(s: Studio, page: Page) -> View {
         )
 }
 
-fn node(label: &str, active: bool, graphic: impl IntoElement, go: impl Fn() + 'static) -> View {
+fn node_button(label: &str, active: bool, go: impl Fn() + 'static) -> View {
     let t = theme();
     action(label, go)
         .justify_start()
@@ -1021,6 +1033,11 @@ fn node(label: &str, active: bool, graphic: impl IntoElement, go: impl Fn() + 's
         .border_color(rgb(if active { t.soft_border } else { t.bg }))
         .bg(rgb(if active { t.soft } else { t.bg }))
         .hover(move |v| v.bg(rgb(if active { t.soft } else { t.well })))
+}
+
+fn node(label: &str, active: bool, graphic: impl IntoElement, go: impl Fn() + 'static) -> View {
+    let t = theme();
+    node_button(label, active, go)
         .child(graphic)
         .child(
             line(label, 13., if active { t.accent } else { t.fg })
@@ -1047,8 +1064,12 @@ fn catalog(title: &str) -> View {
                 .child(line(title, 14.5, t.fg).font_weight(FontWeight::SEMIBOLD)),
         )
 }
-fn nodes(s: Studio, page: Page, target: search::Target) -> View {
+fn nodes(s: Studio, page: Page, target: search::Target, pro: bool, open: Signal<bool>) -> View {
     let t = theme();
+    let select = move |id| {
+        open.set(false);
+        select_tab(s, id);
+    };
     catalog(match page {
         Captions => "字幕",
         Transcript => "转写",
@@ -1064,6 +1085,7 @@ fn nodes(s: Studio, page: Page, target: search::Target) -> View {
                 view().children(
                     panels::sections(page)
                         .into_iter()
+                        .filter(move |(id, _, _)| pro || page != Models || *id != 3)
                         .map(move |(id, name, art)| {
                             dynamic(move || {
                                 let active = s.tab.get() == id;
@@ -1116,7 +1138,7 @@ fn nodes(s: Studio, page: Page, target: search::Target) -> View {
                                                 move || {
                                                     s.active_custom_provider
                                                         .set(Some(cid_go.clone()));
-                                                    select_tab(s, crate::provider::CUSTOM_TAB);
+                                                    select(crate::provider::CUSTOM_TAB);
                                                 },
                                             )
                                             .child(view().flex_1())
@@ -1147,7 +1169,10 @@ fn nodes(s: Studio, page: Page, target: search::Target) -> View {
                                                 .child(tool(
                                                     "添加大模型服务",
                                                     "M12 5v14M5 12h14",
-                                                    move || s.modal.set(Some((Models, 0))),
+                                                    move || {
+                                                        open.set(false);
+                                                        s.modal.set(Some((Models, 0)));
+                                                    },
                                                 )),
                                         )
                                     })
@@ -1186,7 +1211,7 @@ fn nodes(s: Studio, page: Page, target: search::Target) -> View {
                                             } else {
                                                 view().child(glyph(art, color, 15.))
                                             },
-                                            move || select_tab(s, id),
+                                            move || select(id),
                                         )
                                         .when(
                                             page == Models
@@ -1276,73 +1301,12 @@ fn nodes(s: Studio, page: Page, target: search::Target) -> View {
     })
 }
 
-fn model_categories(s: Studio) -> View {
-    let t = theme();
-    catalog("模型与服务")
-        .child(
-            scroll().flex_1().child(
-                view()
-                    .child(dynamic(move || {
-                        node(
-                            "用途",
-                            s.tab.get() == 0,
-                            glyph(GRID, if s.tab.get() == 0 { t.accent } else { t.muted }, 15.),
-                            move || select_tab(s, 0),
-                        )
-                    }))
-                    .child(
-                        view()
-                            .flex_row()
-                            .mt(px(10.))
-                            .mb(px(4.))
-                            .px(px(10.))
-                            .child(line("模型来源", 12., t.faint)),
-                    )
-                    .child(dynamic(move || {
-                        node(
-                            "本地模型",
-                            s.tab.get() == 1,
-                            glyph(
-                                "M3 4h18v6H3zM3 14h18v6H3zM6 7h1M6 17h1",
-                                if s.tab.get() == 1 { t.accent } else { t.muted },
-                                15.,
-                            ),
-                            move || select_tab(s, 1),
-                        )
-                    }))
-                    .child(dynamic(move || {
-                        node(
-                            "供应商",
-                            s.tab.get() == 2,
-                            glyph(
-                                icon_path(Models),
-                                if s.tab.get() == 2 { t.accent } else { t.muted },
-                                15.,
-                            ),
-                            move || select_tab(s, 2),
-                        )
-                    }))
-                    .child(view().h(px(1.)).my(px(8.)).bg(rgb(t.line)))
-                    .child(dynamic(move || {
-                        node(
-                            "插件",
-                            s.tab.get() == 3,
-                            glyph(
-                                crate::plugins::ICON,
-                                if s.tab.get() == 3 { t.accent } else { t.muted },
-                                15.,
-                            ),
-                            move || select_tab(s, 3),
-                        )
-                    })),
-            ),
-        )
-}
-
 fn settings_nav(s: Studio, page: Page) -> View {
     let t = theme();
+    // 三栏并排时给右侧表单留出可用宽度，保留完整的模型来源列表。
+    let icons = computed(move || page == Models && s.width.get() < 900.);
     view()
-        .w(px(196.))
+        .w(move || Length::from(px(if icons.get() { 62. } else { 196. })))
         .flex_none()
         .border_r_1()
         .border_color(rgb(t.line))
@@ -1360,16 +1324,20 @@ fn settings_nav(s: Studio, page: Page) -> View {
                     .map(|(to, i, name, art)| {
                         dynamic(move || {
                             let active = page == to && (page != Settings || s.tab.get() == i);
-                            node(
-                                name,
-                                active,
-                                glyph(art, if active { t.accent } else { t.muted }, 16.),
-                                move || {
-                                    if s.try_go(to) {
-                                        select_tab(s, i)
-                                    }
-                                },
-                            )
+                            let go = move || {
+                                if s.try_go(to) && to != Models {
+                                    select_tab(s, i)
+                                }
+                            };
+                            let icon = glyph(art, if active { t.accent } else { t.muted }, 16.);
+                            if icons.get() {
+                                node_button(name, active, go)
+                                    .justify_center()
+                                    .child(icon)
+                                    .tooltip(line(name, 12., t.fg))
+                            } else {
+                                node(name, active, icon, go)
+                            }
                         })
                     }),
                 ),

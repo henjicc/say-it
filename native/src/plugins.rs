@@ -481,11 +481,9 @@ impl Manager {
         {
             self.dispatch(Packages::Scan);
         }
-        let section = computed(move || match (s.page.get(), s.tab.get(), s.layout.get()) {
-            (Page::Models, tab, layout) if tab == if layout == Layout::Pro { TAB } else { 3 } => {
-                Some(Page::Models)
-            }
-            (Page::Assistant, 3, _) => Some(Page::Assistant),
+        let section = computed(move || match (s.page.get(), s.tab.get()) {
+            (Page::Models, TAB) => Some(Page::Models),
+            (Page::Assistant, 3) => Some(Page::Assistant),
             _ => None,
         });
         effect(move || {
@@ -644,13 +642,7 @@ impl Manager {
     }
 
     fn on_page(self, s: Studio) -> bool {
-        s.page.get_untracked() == Page::Models
-            && s.tab.get_untracked()
-                == if s.layout.get_untracked() == Layout::Pro {
-                    TAB
-                } else {
-                    3
-                }
+        s.page.get_untracked() == Page::Models && s.tab.get_untracked() == TAB
     }
     pub fn interpret_status(self) -> &'static str {
         if self.busy.get() {
@@ -995,7 +987,7 @@ fn item(s: Studio, plugin: Connector, installed: bool, update: Option<Connector>
         }))
 }
 
-pub fn panel(s: Studio, pro: bool) -> View {
+pub fn panel(s: Studio) -> View {
     let manager = s.plugins;
     let t = theme();
     let drag = signal(false);
@@ -1018,7 +1010,6 @@ pub fn panel(s: Studio, pro: bool) -> View {
                 s.message.set("请一次选择一个 .sayit 包".into());
             }
         })
-        .when(!pro, |v| v.child(actions(s)))
         .child(when(
             move || drag.get(),
             move || line("松开以预览 .sayit 包", 12., t.accent),
@@ -1036,7 +1027,7 @@ pub fn panel(s: Studio, pro: bool) -> View {
             let loading = manager.busy.get() && manager.active.with(String::is_empty);
             view()
                 .when(!list.is_empty(), |v| {
-                    v.child(group("已安装").pt(px(if pro { 4. } else { 22. })))
+                    v.child(group("已安装").pt(px(4.)))
                         .children(list.into_iter().map(|p| {
                             let update = catalog
                                 .iter()
@@ -1050,7 +1041,7 @@ pub fn panel(s: Studio, pro: bool) -> View {
                 })
                 .when(!available.is_empty(), |v| {
                     v.child(group("官方插件").pt(px(
-                        if !pro || !manager.installed.with(Vec::is_empty) {
+                        if !manager.installed.with(Vec::is_empty) {
                             32.
                         } else {
                             4.

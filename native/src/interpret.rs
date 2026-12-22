@@ -303,11 +303,7 @@ pub fn header(s: Studio) -> View {
 
 fn plugin_manager(s: Studio) {
     if s.try_go(Page::Models) {
-        s.tab.set(if s.layout.get_untracked() == Layout::Pro {
-            crate::plugins::TAB
-        } else {
-            3
-        })
+        s.tab.set(crate::plugins::TAB)
     }
 }
 

@@ -31,7 +31,7 @@ pub fn tabs(page: Page) -> &'static [&'static str] {
             "智能润色",
             "会议纪要",
         ],
-        Page::Models => &["用途", "本地模型", "供应商", "插件"],
+        Page::Models => &["用途"],
         Page::Lexicon => &["热词与上下文", "本地规则"],
         Page::History => &["本次运行"],
         Page::Developer => &[
@@ -1594,20 +1594,14 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
                 ))
         }
         (Page::Models, 0) => uses(s, pro),
-        (Page::Models, 1) => body
-            .when(!pro, |v| v.child(model_actions(s)))
-            .child(crate::model_list::list(s, pro)),
+        (Page::Models, 1) => body.child(crate::model_list::list(s, pro)),
         (Page::Models, 3) if pro => crate::comparison::panel(s),
-        (Page::Models, 3 | crate::plugins::TAB) => crate::plugins::panel(s, pro),
-        (Page::Models, crate::provider::CUSTOM_TAB) if pro => {
-            crate::provider::custom_panel(s, false)
-        }
-        (Page::Models, id) if pro && crate::provider::provider(id).is_some() => {
+        (Page::Models, crate::plugins::TAB) => crate::plugins::panel(s),
+        (Page::Models, crate::provider::CUSTOM_TAB) => crate::provider::custom_panel(s, !pro),
+        (Page::Models, id) if crate::provider::provider(id).is_some() => {
             crate::provider::panel(s, id, false)
         }
-        (Page::Models, _) => view()
-            .when(!pro, |v| v.child(crate::provider::directory(s)))
-            .child(crate::services::list(s)),
+        (Page::Models, _) => crate::services::list(s),
         (Page::Lexicon, 1) => crate::rule_panel::panel(s, s.page.get_untracked() == Page::Dictation),
         (Page::Lexicon, 0) if pro => crate::lexicon_panel::hotwords_tab(s),
         (Page::Lexicon, 2) if pro => crate::lexicon_panel::context_tab(s),
