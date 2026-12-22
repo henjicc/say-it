@@ -302,6 +302,7 @@ fn ime_settings_decode_defaults_normalize_and_roundtrip() {
 fn settings_ext_defaults_clamp_and_roundtrip() {
     let empty = decode("{}").unwrap();
     assert_eq!(empty.ui_locale, "system");
+    assert_eq!(empty.orb.size, 25);
     assert!(!empty.orb.glass_enabled);
     assert_eq!(empty.orb.glass_tint, 8);
     assert_eq!(empty.orb.glass_border, 0);
@@ -318,7 +319,7 @@ fn settings_ext_defaults_clamp_and_roundtrip() {
     )
     .unwrap();
     assert_eq!(clamped.ui_locale, "system");
-    assert_eq!(clamped.orb.size, 25);
+    assert_eq!(clamped.orb.size, 15);
     assert_eq!(clamped.orb.opacity, 100);
     assert!(clamped.orb.glass_enabled);
     assert_eq!(clamped.orb.glass_tint, 40);
@@ -492,6 +493,10 @@ fn normalize_preferences(prefs: &mut Preferences) {
     prefs.level = prefs.level.min(2);
     prefs.polish_min_chars = prefs.polish_min_chars.min(Preferences::MAX_POLISH_MIN);
     prefs.ime.normalize();
+    let history_enabled = prefs.history && prefs.save_history;
+    prefs.history = history_enabled;
+    prefs.save_history = history_enabled;
+    prefs.history_prefs.normalize();
     prefs.normalize_settings_ext();
     prefs.upgrade_profiles();
     if let Some(old) = prefs.legacy_size.take() {
@@ -528,6 +533,7 @@ pub(crate) fn fresh_install_preferences(_needs_setup: bool) -> Preferences {
         digits: true,
         paste: cfg!(windows),
         history: true,
+        save_history: true,
         snippets_enabled: true,
         snippets_homophone_match: true,
         ..Default::default()
@@ -592,6 +598,10 @@ pub(crate) fn persisted_for_preview() -> Option<Preferences> {
         .get("preferences")
         .and_then(serde_json::Value::as_str)
         .and_then(|value| decode(value).ok())
+        .map(|mut prefs| {
+            normalize_preferences(&mut prefs);
+            prefs
+        })
 }
 
 #[cfg(any(windows, target_os = "macos"))]

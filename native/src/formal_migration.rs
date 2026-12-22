@@ -2,7 +2,8 @@ use crate::application::{Preferences, Recognition};
 use serde_json::{Map, Value};
 use std::path::PathBuf;
 
-const MARKER: &str = "formal_preferences_import_v12";
+const MARKER: &str = "formal_preferences_import_v13";
+const HISTORY_PREFS_IMPORTED: &str = "formal_preferences_import_history_prefs_v13";
 const DEFAULT_LLM_IMPORTED: &str = "formal_preferences_import_v11";
 const INDICATOR_IMPORTED: &str = "formal_preferences_import_v10";
 const ROUTES_IMPORTED: &str = "formal_preferences_import_v9";
@@ -24,6 +25,8 @@ pub(crate) fn import_once(
         serde_json::to_value(&current).map_err(|e| format!("当前偏好编码失败：{e}"))?;
     let fresh_value = serde_json::to_value(fresh).map_err(|e| format!("默认偏好编码失败：{e}"))?;
     let mut target = current_value.clone();
+    let import_history_prefs =
+        nsh_core::storage::Storage::get_item(HISTORY_PREFS_IMPORTED).is_none();
     let import_llm = nsh_core::storage::Storage::get_item(DEFAULT_LLM_IMPORTED).is_none();
     if import_llm && nsh_core::storage::Storage::get_item(INDICATOR_IMPORTED).is_none() {
         if nsh_core::storage::Storage::get_item(ROUTES_IMPORTED).is_none() {
@@ -34,6 +37,9 @@ pub(crate) fn import_once(
             copy_transcription_model(&mut target, &current_value, &fresh_value, &state);
         }
         copy_indicator(&mut target, &current_value, &fresh_value, &state);
+    }
+    if import_history_prefs {
+        copy_history_prefs(&mut target, &current_value, &fresh_value, &state);
     }
     let mut imported: Preferences =
         serde_json::from_value(target).map_err(|e| format!("正式版偏好迁移失败：{e}"))?;
@@ -48,6 +54,7 @@ pub(crate) fn import_once(
         imported.extend_context_blocks(apps.iter().filter_map(Value::as_str));
     }
     if imported == current {
+        let _ = nsh_core::storage::Storage::set_item(HISTORY_PREFS_IMPORTED, "v13");
         nsh_core::storage::Storage::set_item(MARKER, "no-compatible-settings")
             .map_err(|e| format!("迁移标记写入失败：{e}"))?;
         return Ok(None);
@@ -56,8 +63,110 @@ pub(crate) fn import_once(
 }
 
 pub(crate) fn mark_imported() -> Result<(), String> {
-    nsh_core::storage::Storage::set_item(MARKER, "v12")
+    let _ = nsh_core::storage::Storage::set_item(HISTORY_PREFS_IMPORTED, "v13");
+    nsh_core::storage::Storage::set_item(MARKER, "v13")
         .map_err(|e| format!("迁移标记写入失败：{e}"))
+}
+
+fn copy_history_prefs(target: &mut Value, current: &Value, fresh: &Value, state: &Value) {
+    let Some(history) = state.pointer("/app_settings/historyPrefs") else {
+        return;
+    };
+    copy_bool(
+        target,
+        current,
+        fresh,
+        &["history_prefs", "save_audio"],
+        history,
+        &["saveAudioEnabled"],
+    );
+    copy_bool(
+        target,
+        current,
+        fresh,
+        &["history_prefs", "save_smart_input"],
+        history,
+        &["smartInputRecordingEnabled"],
+    );
+    copy_u32(
+        target,
+        current,
+        fresh,
+        &["history_prefs", "retention_days"],
+        history,
+        &["retentionDays"],
+    );
+    let legacy_learning = history
+        .get("finalDraftLearningEnabled")
+        .and_then(Value::as_bool);
+    if history.get("finalDraftObservationEnabled").is_some() {
+        copy_bool(
+            target,
+            current,
+            fresh,
+            &["history_prefs", "observe_edits"],
+            history,
+            &["finalDraftObservationEnabled"],
+        );
+    } else if let Some(enabled) = legacy_learning {
+        set_if_default(
+            target,
+            current,
+            fresh,
+            &["history_prefs", "observe_edits"],
+            Value::Bool(enabled),
+        );
+    }
+    if history.get("correctionLearningEnabled").is_some() {
+        copy_bool(
+            target,
+            current,
+            fresh,
+            &["history_prefs", "correction_learning"],
+            history,
+            &["correctionLearningEnabled"],
+        );
+    } else if let Some(enabled) = legacy_learning {
+        set_if_default(
+            target,
+            current,
+            fresh,
+            &["history_prefs", "correction_learning"],
+            Value::Bool(enabled),
+        );
+    }
+    copy_bool(
+        target,
+        current,
+        fresh,
+        &["history_prefs", "cloud_learning"],
+        history,
+        &["cloudLearningContextEnabled"],
+    );
+    copy_u32(
+        target,
+        current,
+        fresh,
+        &["history_prefs", "learning_retention_days"],
+        history,
+        &["learningMemoryRetentionDays"],
+    );
+    if let Some(excluded) = history.get("excludedApps").and_then(Value::as_array) {
+        let apps: Vec<Value> = excluded
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| Value::String(s.to_owned()))
+            .collect();
+        set_if_default(
+            target,
+            current,
+            fresh,
+            &["history_prefs", "excluded_apps"],
+            Value::Array(apps),
+        );
+    }
 }
 
 fn copy_indicator(target: &mut Value, current: &Value, fresh: &Value, state: &Value) {
@@ -357,6 +466,7 @@ fn apply_mapping(target: &mut Value, current: &Value, fresh: &Value, state: &Val
         history,
         &["enabled"],
     );
+    copy_history_prefs(target, current, fresh, state);
     copy_string(target, current, fresh, &["ui_locale"], ui, &["locale"]);
     copy_bool(
         target,
@@ -1605,5 +1715,33 @@ mod tests {
         assert_eq!(imported.shortcuts.0[0].key, "capslock");
         assert!(imported.assistant_keys.iter().all(String::is_empty));
         assert!(!imported.assistant.auto_fold);
+    }
+
+    #[test]
+    fn history_prefs_step_migrates_independently_and_falls_back_to_legacy_learning_flag() {
+        let fresh = crate::settings::fresh_install_preferences(true);
+        let fresh_val = serde_json::to_value(&fresh).unwrap();
+        let state = serde_json::json!({
+            "app_settings": {
+                "historyPrefs": {
+                    "saveAudioEnabled": true,
+                    "smartInputRecordingEnabled": true,
+                    "retentionDays": 60,
+                    "finalDraftLearningEnabled": true,
+                    "learningMemoryRetentionDays": 90,
+                    "excludedApps": [" 1Password.exe "]
+                }
+            }
+        });
+        let mut target = fresh_val.clone();
+        copy_history_prefs(&mut target, &fresh_val, &fresh_val, &state);
+        let imported: Preferences = serde_json::from_value(target).unwrap();
+        assert!(imported.history_prefs.save_audio);
+        assert!(imported.history_prefs.save_smart_input);
+        assert_eq!(imported.history_prefs.retention_days, 60);
+        assert!(imported.history_prefs.observe_edits);
+        assert!(imported.history_prefs.correction_learning);
+        assert_eq!(imported.history_prefs.learning_retention_days, 90);
+        assert_eq!(imported.history_prefs.excluded_apps, vec!["1Password.exe"]);
     }
 }

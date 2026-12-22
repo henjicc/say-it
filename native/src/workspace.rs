@@ -255,7 +255,7 @@ fn workspace_body(s: Studio, page: Page, mode: Layout, split: Signal<f32>) -> Vi
                                 [
                                     panels::TRANSLATE,
                                     panels::EDIT,
-                                    icon_path(Assistant),
+                                    panels::QUESTION,
                                     panels::AUDIO,
                                     icon_path(Assistant),
                                     icon_path(Transcript),
@@ -550,15 +550,7 @@ fn workspace_body(s: Studio, page: Page, mode: Layout, split: Signal<f32>) -> Vi
                             && tab.get() < 3
                             && !s.composing.get()
                             && s.busy.get().is_none()
-                        {
-                            view()
-                                .flex_row()
-                                .gap(px(8.))
-                                .items_center()
-                                .child(about::readiness(s).flex_1())
-                                .child(panels::compose_button(s))
-                                .into_element()
-                        } else if page == Dictation && s.busy.get().is_none()
+                            || page == Dictation && s.busy.get().is_none()
                             || page == Assistant && tab.get() == 3
                         {
                             about::readiness(s).into_element()
@@ -838,7 +830,7 @@ fn show_history(s: Studio) {
 fn tab_icons(page: Page) -> Vec<&'static str> {
     match page {
         Dictation => vec![icon_path(Dictation), icon_path(Assistant), ORB],
-        Transcript => vec![panels::UPLOAD, icon_path(Dictation)],
+        Transcript => vec![IMPORT, icon_path(Dictation)],
         Captions => vec![
             icon_path(Assistant),
             "M8 8a6 6 0 0 0 0 8m8-8a6 6 0 0 1 0 8M5 5a10 10 0 0 0 0 14M19 5a10 10 0 0 1 0 14M14 12a2 2 0 1 0-4 0 2 2 0 1 0 4 0",
@@ -851,9 +843,15 @@ fn tab_icons(page: Page) -> Vec<&'static str> {
 fn nav(s: Studio, p: Page, label: &str, active: bool, vertical: bool, small: bool) -> View {
     let t = theme();
     let en = crate::i18n::current() == crate::i18n::Locale::En;
-    let color = if active { t.accent } else { t.muted };
+    let color = if active {
+        t.accent
+    } else if vertical {
+        t.subtle
+    } else {
+        t.muted
+    };
     action(p.name(), move || s.go(p))
-        .hover(move |v| v.bg(rgb(if active { t.soft } else { t.well })))
+        .hover(move |v| v.bg(rgb(if active { t.soft } else { t.hover })))
         .border_1()
         .px(px(if vertical { 2. } else if small { 5. } else { 12. }))
         .gap(px(if vertical { 2. } else { 6. }))
@@ -908,7 +906,7 @@ fn toolbar(s: Studio, page: Page, mode: Layout, short: bool) -> View {
     } else {
         bar.right.0
     };
-    let navigation = || {
+    let navigation = move || {
         view()
             .disabled(move || s.modal.get() == Some(crate::onboarding::DIALOG))
             .flex_row()
@@ -935,7 +933,7 @@ fn toolbar(s: Studio, page: Page, mode: Layout, short: bool) -> View {
                 }),
             )
     };
-    let history = || {
+    let history = move || {
         action("听写历史", move || show_history(s))
             .disabled(move || s.modal.get() == Some(crate::onboarding::DIALOG))
             .tooltip(line("听写历史", 12., t.fg))
@@ -966,17 +964,31 @@ fn toolbar(s: Studio, page: Page, mode: Layout, short: bool) -> View {
                                 .gap(px(8.))
                                 .min_w(px(104.))
                                 .child(app_mark())
-                                .child(line("说吧!", 13., t.fg).font_weight(FontWeight::SEMIBOLD))
-                                .child(line("测试版", 11., t.subtle)),
+                                .child(line("说吧!", 13., t.fg).font_weight(FontWeight::SEMIBOLD)),
                         )
                     })
                     .child(view().flex_1())
-                    .when(!pro && !narrow, |v| v.child(navigation()))
+                    .when(!pro && !narrow, |v| {
+                        v.child(when(
+                            move || s.modal.get() != Some(crate::onboarding::DIALOG),
+                            navigation,
+                        ))
+                    })
                     .child(view().flex_1())
-                    .when(!pro, |v| v.child(history())),
+                    .when(!pro, |v| {
+                        v.child(when(
+                            move || s.modal.get() != Some(crate::onboarding::DIALOG),
+                            history,
+                        ))
+                    }),
             )
         })
-        .when(narrow, |v| v.child(navigation().h(px(40.))))
+        .when(narrow, |v| {
+            v.child(when(
+                move || s.modal.get() != Some(crate::onboarding::DIALOG),
+                move || navigation().h(px(40.)),
+            ))
+        })
 }
 
 fn rail(s: Studio, page: Page) -> View {
@@ -1031,13 +1043,13 @@ fn node_button(label: &str, active: bool, go: impl Fn() + 'static) -> View {
     let t = theme();
     action(label, go)
         .justify_start()
-        .gap(px(8.))
+        .gap(px(10.))
         .h(px(34.))
         .mb(px(2.))
         .border_1()
         .border_color(rgb(if active { t.soft_border } else { t.bg }))
         .bg(rgb(if active { t.soft } else { t.bg }))
-        .hover(move |v| v.bg(rgb(if active { t.soft } else { t.well })))
+        .hover(move |v| v.bg(rgb(if active { t.soft } else { t.hover })))
 }
 
 pub(super) fn node(label: &str, active: bool, graphic: impl IntoElement, go: impl Fn() + 'static) -> View {
@@ -1045,7 +1057,8 @@ pub(super) fn node(label: &str, active: bool, graphic: impl IntoElement, go: imp
     node_button(label, active, go)
         .child(graphic)
         .child(
-            line(label, 13., if active { t.accent } else { t.fg })
+            line(label, 13., if active { t.fg } else { t.muted })
+                .when(active, |v| v.font_weight(FontWeight::MEDIUM))
                 .min_w(px(0.))
                 .truncate(),
         )
@@ -1108,7 +1121,7 @@ fn nodes(s: Studio, page: Page, target: search::Target, pro: bool, open: Signal<
                                 {
                                     return view();
                                 }
-                                let color = if active { t.accent } else { t.muted };
+                                let color = if active { t.accent } else { t.subtle };
                                 view()
                                     .when(
                                         page == Dictation
@@ -1250,7 +1263,14 @@ fn settings_nav(s: Studio, page: Page) -> View {
                                     .child(icon)
                                     .tooltip(line(name, 12., t.fg))
                             } else {
-                                node(name, active, icon, go)
+                                node_button(name, active, go)
+                                    .child(icon)
+                                    .child(
+                                        line(name, 13., if active { t.accent } else { t.muted })
+                                            .when(active, |v| v.font_weight(FontWeight::MEDIUM))
+                                            .min_w(px(0.))
+                                            .truncate(),
+                                    )
                             }
                         })
                     }),
@@ -1847,6 +1867,10 @@ pub fn dialog(s: Studio) -> AnyElement {
         let clear_logs_modal = (page, tab) == crate::settings_ext::CLEAR_LOGS_DIALOG;
         let reset_data_modal = (page, tab) == crate::settings_ext::RESET_DATA_DIALOG;
         let delete_profile_modal = (page, tab) == crate::profile_panel::DELETE_DIALOG;
+        #[cfg(windows)]
+        let ocr_confirm_modal = (page, tab) == crate::picker::OCR_CONFIRM_DIALOG;
+        #[cfg(not(windows))]
+        let ocr_confirm_modal = false;
         let title = match (page, tab) {
             (Settings, 1) => "环境状态",
             (Settings, 2) => "选择提示音",
@@ -1857,6 +1881,8 @@ pub fn dialog(s: Studio) -> AnyElement {
             crate::settings_ext::CLEAR_LOGS_DIALOG => "确认清空诊断日志",
             crate::settings_ext::RESET_DATA_DIALOG => "确认重置全部数据",
             crate::profile_panel::DELETE_DIALOG => "确认删除听写方案",
+            #[cfg(windows)]
+            crate::picker::OCR_CONFIRM_DIALOG => "确认使用第三方 OCR",
             (Captions, 6) => "请在 OBS 中调整字幕位置",
             (Captions, 4) => "实时字幕词语过滤",
             (Captions, _) => "文稿对齐",
@@ -2089,6 +2115,15 @@ pub fn dialog(s: Studio) -> AnyElement {
                                         crate::settings_ext::reset_data_dialog(s)
                                     } else if delete_profile_modal {
                                         crate::profile_panel::delete_dialog(s)
+                                    } else if ocr_confirm_modal {
+                                        #[cfg(windows)]
+                                        {
+                                            crate::picker::ocr_confirm_dialog(s)
+                                        }
+                                        #[cfg(not(windows))]
+                                        {
+                                            view()
+                                        }
                                     } else if page == Settings {
                                         about::environment(s)
                                     } else if guide {

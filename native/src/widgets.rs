@@ -970,10 +970,10 @@ pub fn icon_path(page: Page) -> &'static str {
         }
         Page::History => "M3 4v6h6M3 10a9 9 0 1 1 1 7M12 7v6l3 2",
         Page::Developer => {
-            "M8 4l2 2h4l2-2M6 12a6 6 0 0 1 12 0v3a6 6 0 0 1-12 0zM6 13H2m20 0h-4M7 9 3 6m14 3 4-3M7 17l-4 3m14-3 4 3m-9 1v-8"
+            "M12 20v-9 M14 7a4 4 0 0 1 4 4v3a6 6 0 0 1-12 0v-3a4 4 0 0 1 4-4z M14.12 3.88L16 2 M21 21a4 4 0 0 0-3.81-4 M21 5a4 4 0 0 1-3.55 3.97 M22 13h-4 M3 21a4 4 0 0 1 3.81-4 M3 5a4 4 0 0 0 3.55 3.97 M6 13H2 M8 2l1.88 1.88 M9 7.13V6a3 3 0 1 1 6 0v1.13"
         }
         Page::Settings => {
-            "M3 6h4m4 0h10M3 12h11m4 0h3M3 18h6m4 0h8M7 4h4v4H7zM14 10h4v4h-4zM9 16h4v4H9z"
+            "M10 5H3 M12 19H3 M14 3v4 M16 17v4 M21 12h-9 M21 19h-5 M21 5h-7 M8 10v4 M8 12H3"
         }
     }
 }
@@ -1033,6 +1033,11 @@ pub fn menu_shadow() -> Vec<nsh_core::BoxShadow> {
 pub const GRID: &str = "M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z";
 pub const VOLUME: &str = "M3 9v6h4l5 5V4L7 9zm13-1a6 6 0 0 1 0 8m3-11a10 10 0 0 1 0 14";
 pub const INFO: &str = "M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0M12 11v5m0-9v.1";
+pub const IMPORT: &str = "M12 15V3 M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4 M7 10l5 5 5-5";
+pub const EXTERNAL_LINK: &str =
+    "M15 3h6v6 M10 14L21 3 M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6";
+pub const KEYBOARD: &str =
+    "M4 4h16a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2z M6 8h.01 M10 8h.01 M14 8h.01 M18 8h.01 M8 12h.01 M12 12h.01 M16 12h.01 M7 16h10";
 
 #[cfg(any(windows, target_os = "macos"))]
 pub fn scroll_fade(_preview: bool, content: impl IntoElement + 'static) -> View {

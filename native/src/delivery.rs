@@ -61,6 +61,20 @@ fn inspect(target: Target) -> Option<(IUIAutomation2, IUIAutomationElement, Apar
         Some((client, field, apartment))
     }
 }
+fn field_value(field: &IUIAutomationElement, max_chars: usize) -> Option<String> {
+    unsafe {
+        let value = field
+            .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+            .and_then(|p| p.CurrentValue())
+            .ok()?;
+        let wide = value.as_wide();
+        if wide.len() > max_chars {
+            return None;
+        }
+        String::from_utf16(wide).ok()
+    }
+}
+
 fn field_is(field: &IUIAutomationElement, expected: &str) -> bool {
     unsafe {
         field
@@ -68,6 +82,77 @@ fn field_is(field: &IUIAutomationElement, expected: &str) -> bool {
             .and_then(|p| p.CurrentValue())
             .is_ok_and(|value| value.as_wide().iter().copied().eq(expected.encode_utf16()))
     }
+}
+
+pub(crate) fn spawn_draft_observer(
+    epoch: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    expected_epoch: u64,
+    record_id: uuid::Uuid,
+    target: Target,
+    field_runtime_id: Vec<i32>,
+    prefix: String,
+    suffix: String,
+    injected: String,
+    tx: tokio::sync::mpsc::UnboundedSender<Event>,
+) {
+    let baseline = format!("{prefix}{injected}{suffix}");
+    let _ = std::thread::Builder::new()
+        .name("sayit-draft-observe".into())
+        .spawn(move || {
+            let Some((client, _, _apt)) = inspect(target) else {
+                return;
+            };
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+            let mut last_edited: Option<String> = None;
+            while std::time::Instant::now() < deadline
+                && epoch.load(Ordering::Acquire) == expected_epoch
+            {
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                if epoch.load(Ordering::Acquire) != expected_epoch {
+                    return;
+                }
+                if Target::foreground() != Some(target) {
+                    break;
+                }
+                let Some(field) = editable(&client, target) else {
+                    break;
+                };
+                if runtime_id(&field).as_ref() != Some(&field_runtime_id) {
+                    break;
+                }
+                let Some(current) = field_value(&field, 6000) else {
+                    break;
+                };
+                if current.trim().is_empty() {
+                    // 输入框在编辑后被清空（如回车/点击发送），提交最后一次非空修改草稿。
+                    if last_edited.is_some() {
+                        break;
+                    }
+                    return;
+                }
+                if current != baseline {
+                    last_edited = Some(current);
+                }
+            }
+            if epoch.load(Ordering::Acquire) != expected_epoch {
+                return;
+            }
+            if let Some(full) = last_edited {
+                let trimmed = full
+                    .strip_prefix(prefix.as_str())
+                    .unwrap_or(&full);
+                let segment = trimmed
+                    .strip_suffix(suffix.as_str())
+                    .unwrap_or(trimmed)
+                    .trim();
+                if !segment.is_empty() && segment != injected.trim() {
+                    let _ = tx.send(Event::ObservedDraftEdit {
+                        record_id,
+                        final_text: segment.to_owned(),
+                    });
+                }
+            }
+        });
 }
 // UIA 范围和 COM 对象只在录音线程使用。只读取主动触发时的一段选区。
 struct Selection {
@@ -413,18 +498,23 @@ fn visible_text(field: &IUIAutomationElement, budget: usize) -> Option<String> {
 // 只传递窗口和控件身份，UIA 接口始终留在创建它的线程。
 // 目标程序不响应 PrintWindow 时，下一次听写跳过 OCR，避免堆积等待线程。
 struct WindowRead {
-    result: std::sync::mpsc::Receiver<Result<Option<String>, &'static str>>,
+    result: std::sync::mpsc::Receiver<Result<crate::context::WindowOcrStage, &'static str>>,
+    plugin_ocr: Option<crate::engine::cloud::PluginOcrSpec>,
     deadline: std::time::Instant,
     _active: std::sync::Arc<()>,
 }
 
 impl WindowRead {
-    fn start(job: &Job, expected: VerifiedInputTarget) -> Result<Self, &'static str> {
+    fn start(job: &Job, expected: VerifiedInputTarget) -> Result<Self, String> {
         static BUSY: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let (tx, result) = std::sync::mpsc::channel();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         let active = std::sync::Arc::new(());
         let session = std::sync::Arc::downgrade(&active);
+        let plugin_ocr = job
+            .settings
+            .selected_plugin_ocr(job.credentials.as_deref())?;
+        let defer_plugin = plugin_ocr.is_some();
         let cancel = job.cancel.clone();
         std::thread::Builder::new()
             .name("sayit-window-text".into())
@@ -447,9 +537,10 @@ impl WindowRead {
                         && pending()
                 };
                 let read = match BUSY.try_lock() {
-                    Ok(_guard) => crate::context::recognize_window(
+                    Ok(_guard) => crate::context::capture_or_recognize_window(
                         expected.target.window as isize,
                         &expected.app_name,
+                        defer_plugin,
                         valid,
                     ),
                     Err(_) => Err("文字识别仍忙，已跳过本次看屏识词"),
@@ -458,15 +549,16 @@ impl WindowRead {
                     let _ = tx.send(read);
                 }
             })
-            .map_err(|_| "无法启动看屏识词")?;
+            .map_err(|_| "无法启动看屏识词".to_owned())?;
         Ok(Self {
             result,
+            plugin_ocr,
             deadline,
             _active: active,
         })
     }
 
-    fn collect(&self, job: &Job) -> Result<Option<String>, &'static str> {
+    fn collect(&self, job: &Job) -> Result<Option<String>, String> {
         while !job.cancel.load(Ordering::Acquire) {
             let remaining = self
                 .deadline
@@ -475,9 +567,24 @@ impl WindowRead {
                 .result
                 .recv_timeout(remaining.min(std::time::Duration::from_millis(50)))
             {
-                Ok(result) => return result,
+                Ok(Ok(crate::context::WindowOcrStage::Ready(text))) => return Ok(text),
+                Ok(Ok(crate::context::WindowOcrStage::DeferredPlugin(image))) => {
+                    let Some(spec) = self.plugin_ocr.as_ref() else {
+                        return Ok(None);
+                    };
+                    return crate::context::finalize_plugin_window_ocr(
+                        spec,
+                        &image,
+                        &job.cancel,
+                        |notice| {
+                            let _ = job.tx.send(Event::Notice(notice));
+                        },
+                    )
+                    .map_err(String::from);
+                }
+                Ok(Err(err)) => return Err(err.into()),
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) if !remaining.is_zero() => continue,
-                Err(_) => return Err("窗口文字识别未及时完成，已跳过看屏识词"),
+                Err(_) => return Err("窗口文字识别未及时完成，已跳过看屏识词".into()),
             }
         }
         Ok(None)
@@ -590,7 +697,7 @@ pub fn run(
                     if let Some(read) = pending.get() {
                         match read
                             .as_ref()
-                            .map_err(|e| *e)
+                            .map_err(Clone::clone)
                             .and_then(|task| task.collect(job))
                         {
                             Ok(Some(text)) => {
@@ -599,7 +706,7 @@ pub fn run(
                             }
                             Ok(None) => {}
                             Err(e) => {
-                                let _ = job.tx.send(Event::Notice(e.into()));
+                                let _ = job.tx.send(Event::Notice(e));
                             }
                         }
                     }
@@ -656,6 +763,31 @@ pub fn run(
     if job.cancel.load(Ordering::Acquire) {
         return Err("已取消处理".into());
     }
+    let observe_snapshot = (!auto_enter
+        && job.settings.history
+        && job.settings.history_prefs.observe_edits
+        && !app
+            .as_deref()
+            .is_some_and(|a| job.settings.history_prefs.is_app_excluded(a)))
+    .then(|| {
+        let field = matched()?;
+        let rid = runtime_id(&field)?;
+        let before = field_value(&field, 6000)?;
+        let sel = selection.as_ref().map(|s| s.text.as_str()).unwrap_or("");
+        let (prefix, suffix) = if sel.is_empty() {
+            if before.is_empty() {
+                (String::new(), String::new())
+            } else {
+                (before, String::new())
+            }
+        } else if let Some((p, sfx)) = before.split_once(sel) {
+            (p.to_owned(), sfx.to_owned())
+        } else {
+            (String::new(), String::new())
+        };
+        Some((rid, prefix, suffix))
+    })
+    .flatten();
     let result = target.insert(job, &text, || {
         matched().is_some_and(|field| selection.as_ref().is_some_and(|v| v.unchanged(&field)))
             && matched().is_some()
@@ -683,6 +815,17 @@ pub fn run(
         }
     } else {
         remember(job, anchor, &text)?;
+        if let Some((field_runtime_id, prefix, suffix)) = observe_snapshot
+            && !text.trim().is_empty()
+        {
+            let _ = job.tx.send(Event::ObserveDraft {
+                target,
+                field_runtime_id,
+                prefix,
+                suffix,
+                injected: text.clone(),
+            });
+        }
     }
     Ok(Event::Complete(Ok(text)))
 }

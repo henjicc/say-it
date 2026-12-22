@@ -54,20 +54,38 @@ fn collect(s: Studio) -> View {
             .tooltip(line(format!("{hint} 仅本次运行，限试说区。"), 12., t.fg).max_w(px(280.))),
         );
     }
+    let dir_display = if s.preview {
+        r"C:\Users\example\AppData\Roaming\com.henjicc.sayit.nshbeta\dev-traces".to_owned()
+    } else {
+        directory()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "dev-traces".into())
+    };
     body.child(when(active, move || {
+        line(
+            "仅本次运行，采集主窗口按钮发起的听写，文件保存在本机。麦克风保活时包含最多 300 毫秒预录。",
+            12.,
+            t.muted,
+        )
+    }))
+    .child(group("数据位置"))
+    .child(row(
+        "记录目录",
         view()
-            .child(line(
-                "仅本次运行，采集主窗口按钮发起的听写，文件保存在本机。麦克风保活时包含最多 300 毫秒预录。",
-                12.,
-                t.muted,
-            ))
-            .child(group("数据位置"))
-            .child(row(
-                "记录目录",
-                secondary("打开文件夹", move || {
-                    if s.preview {
-                        return;
-                    }
+            .flex_row()
+            .items_center()
+            .gap(px(8.))
+            .min_w(px(0.))
+            .child(
+                text(dir_display)
+                    .font_family("Consolas, monospace")
+                    .text_size(px(12.))
+                    .text_color(rgb(t.muted))
+                    .min_w(px(0.))
+                    .truncate(),
+            )
+            .when(!s.preview, |v| {
+                v.child(secondary("打开文件夹", move || {
                     let Some(path) = directory() else {
                         s.message.set("找不到测试版数据目录".into());
                         return;
@@ -81,9 +99,16 @@ fn collect(s: Studio) -> View {
                             s.message.set(e)
                         }
                     });
-                }),
-            ))
-    }))
+                }))
+            }),
+    ))
+    .child(row(
+        "本地接口",
+        text("127.0.0.1（试说区直连）")
+            .font_family("Consolas, monospace")
+            .text_size(px(12.))
+            .text_color(rgb(t.muted)),
+    ))
 }
 
 #[derive(Clone, PartialEq)]

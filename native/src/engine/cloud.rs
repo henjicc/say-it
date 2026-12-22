@@ -105,7 +105,7 @@ pub(crate) struct Choice {
     pub label: String,
     pub category: String,
     pub supports_alignment_timestamps: bool,
-    provider: String,
+    pub(crate) provider: String,
     model: String,
     extension: Option<(String, String)>,
     credential_provider: Option<String>,
@@ -129,41 +129,62 @@ impl Choice {
             browser_session_account: None,
         }
     }
-    fn key(&self, job: &Job) -> Result<wire::SecretString, String> {
+    pub(crate) fn ocr_approval_key(&self) -> String {
+        match &self.extension {
+            Some((id, digest)) => format!("plugin:{id}:{digest}:{}", self.provider),
+            None => self.provider.clone(),
+        }
+    }
+    fn key_in(&self, credentials_dir: Option<&std::path::Path>) -> Result<wire::SecretString, String> {
         let Some(id) = &self.account else {
             return Ok(wire::SecretString::default());
         };
-        crate::services::credential(job.credentials.clone(), id)?
+        crate::services::credential(credentials_dir.map(PathBuf::from), id)?
             .filter(|s| !s.trim().is_empty())
             .map(wire::SecretString::new)
             .ok_or_else(|| "无法读取该供应商的 API Key".into())
     }
-    fn extra_secrets(
+    fn key(&self, job: &Job) -> Result<wire::SecretString, String> {
+        self.key_in(job.credentials.as_deref())
+    }
+    fn extra_secrets_in(
         &self,
-        job: &Job,
+        credentials_dir: Option<&std::path::Path>,
     ) -> Result<std::collections::BTreeMap<String, wire::SecretString>, String> {
         let mut map = std::collections::BTreeMap::new();
         for (field, acc) in &self.extra_accounts {
-            let value = crate::services::credential(job.credentials.clone(), acc)?
+            let value = crate::services::credential(credentials_dir.map(PathBuf::from), acc)?
                 .filter(|s| !s.trim().is_empty())
                 .ok_or_else(|| format!("无法读取插件密钥字段：{field}"))?;
             map.insert(field.clone(), wire::SecretString::new(value));
         }
         Ok(map)
     }
-    fn browser_session(&self, job: &Job) -> Result<Option<wire::SecretString>, String> {
+    fn extra_secrets(
+        &self,
+        job: &Job,
+    ) -> Result<std::collections::BTreeMap<String, wire::SecretString>, String> {
+        self.extra_secrets_in(job.credentials.as_deref())
+    }
+    fn browser_session_in(
+        &self,
+        credentials_dir: Option<&std::path::Path>,
+    ) -> Result<Option<wire::SecretString>, String> {
         let Some(acc) = &self.browser_session_account else {
             return Ok(None);
         };
-        let value = crate::services::credential(job.credentials.clone(), acc)?
+        let value = crate::services::credential(credentials_dir.map(PathBuf::from), acc)?
             .filter(|s| !s.trim().is_empty())
             .ok_or_else(|| "插件登录会话未配置或已清除，请在插件页重新获取登录会话".to_owned())?;
         Ok(Some(wire::SecretString::new(value)))
     }
-    fn provider_config(&self, job: &Job) -> serde_json::Map<String, serde_json::Value> {
+    fn browser_session(&self, job: &Job) -> Result<Option<wire::SecretString>, String> {
+        self.browser_session_in(job.credentials.as_deref())
+    }
+    fn provider_config_in(&self, prefs: &Preferences) -> serde_json::Map<String, serde_json::Value> {
         let mut merged = serde_json::Map::new();
         if let Some(base) = &self.credential_provider
-            && let Some(map) = job.settings.provider_config.get(base)
+            && let Some(map) = prefs.provider_config.get(base)
         {
             merged.extend(map.clone());
         }
@@ -172,10 +193,13 @@ impl Choice {
             .as_ref()
             .map(|(id, _)| format!("plugin:{id}"))
             .unwrap_or_else(|| self.provider.clone());
-        if let Some(map) = job.settings.provider_config.get(&key) {
+        if let Some(map) = prefs.provider_config.get(&key) {
             merged.extend(map.clone());
         }
         merged
+    }
+    fn provider_config(&self, job: &Job) -> serde_json::Map<String, serde_json::Value> {
+        self.provider_config_in(&job.settings)
     }
 }
 pub(crate) fn scene_matches(scenes: &[String], usage: Recognition) -> bool {
@@ -200,6 +224,13 @@ impl Preferences {
     }
     pub(crate) fn interpreters(&self) -> impl Iterator<Item = Choice> + '_ {
         self.available_plugins(|m| m.category == "liveInterpret")
+    }
+    #[cfg(windows)]
+    pub(crate) fn ocr_plugins(&self) -> impl Iterator<Item = Choice> + '_ {
+        self.available_plugins(|m| {
+            m.category == "ocr"
+                && (m.scenes.is_empty() || m.scenes.iter().any(|s| s == "activeAppContext"))
+        })
     }
     fn available_plugins(
         &self,
@@ -723,6 +754,120 @@ pub(crate) fn send_acp_permission(
     let bytes = serde_json::to_vec(&wire::AcpPermissionDecision { request_id, allow })
         .map_err(|_| "无法编码权限回复")?;
     tx.try_send(bytes).map_err(|_| "ACP 权限通道已关闭".into())
+}
+
+#[cfg(windows)]
+#[derive(Clone)]
+pub(crate) struct PluginOcrSpec {
+    pub plugin_id: String,
+    pub digest: String,
+    pub provider: String,
+    pub model: String,
+    pub key: Zeroizing<String>,
+    pub extra_secrets: std::collections::BTreeMap<String, Zeroizing<String>>,
+    pub browser_session: Option<Zeroizing<String>>,
+    pub provider_config: serde_json::Map<String, serde_json::Value>,
+}
+
+#[cfg(windows)]
+impl Preferences {
+    pub(crate) fn selected_plugin_ocr(
+        &self,
+        credentials_dir: Option<&std::path::Path>,
+    ) -> Result<Option<PluginOcrSpec>, String> {
+        if self.execution == ExecutionMode::Local || self.ocr_model.trim().is_empty() {
+            return Ok(None);
+        }
+        let Some(choice) = self.ocr_plugins().find(|c| c.id == self.ocr_model) else {
+            return Err("所选屏幕文字插件不可用，请检查模型与服务中的屏幕文字".into());
+        };
+        let approval_key = choice.ocr_approval_key();
+        if !self
+            .ocr_approved_providers
+            .iter()
+            .any(|p| p == &approval_key)
+        {
+            return Err("尚未确认向第三方屏幕文字插件发送窗口截图".into());
+        }
+        let Some((plugin_id, digest)) = choice.extension.clone() else {
+            return Ok(None);
+        };
+        let key = choice.key_in(credentials_dir)?.into_zeroizing();
+        let extra_secrets = choice
+            .extra_secrets_in(credentials_dir)?
+            .into_iter()
+            .map(|(k, v)| (k, v.into_zeroizing()))
+            .collect();
+        let browser_session = choice
+            .browser_session_in(credentials_dir)?
+            .map(wire::SecretString::into_zeroizing);
+        let provider_config = choice.provider_config_in(self);
+        Ok(Some(PluginOcrSpec {
+            plugin_id,
+            digest,
+            provider: choice.provider,
+            model: choice.model,
+            key,
+            extra_secrets,
+            browser_session,
+            provider_config,
+        }))
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn recognize_plugin_ocr(
+    spec: &PluginOcrSpec,
+    image: &image::DynamicImage,
+    cancel: &crate::cancellation::CancellationFlag,
+) -> Result<Vec<crate::ocr::OcrTextBlock>, String> {
+    let mut png = Vec::new();
+    image
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .map_err(|e| format!("编码 OCR 截图失败：{e}"))?;
+    let extra_secrets = spec
+        .extra_secrets
+        .iter()
+        .map(|(k, v)| (k.clone(), wire::SecretString::new(v.as_str().to_owned())))
+        .collect();
+    let header = Process::encode(&wire::OcrRequest::OcrRecognize {
+        plugin_id: spec.plugin_id.clone(),
+        digest: spec.digest.clone(),
+        provider: spec.provider.clone(),
+        model: spec.model.clone(),
+        key: wire::SecretString::new(spec.key.as_str().to_owned()),
+        extra_secrets,
+        browser_session: spec
+            .browser_session
+            .as_ref()
+            .map(|s| wire::SecretString::new(s.as_str().to_owned())),
+        provider_config: spec.provider_config.clone(),
+        image_bytes: u32::try_from(png.len()).map_err(|_| "OCR 截图过大")?,
+    })?;
+    let mut process = Process::launch("屏幕文字识别", header)?;
+    process
+        .input
+        .take()
+        .ok_or("OCR 插件输入管道不可用")?
+        .send(png)
+        .map_err(|_| "发送 OCR 截图失败".to_owned())?;
+    match process.next(cancel, Instant::now() + Duration::from_secs(15))? {
+        Reply::OcrBlocks(blocks) => Ok(blocks
+            .into_iter()
+            .map(|b| crate::ocr::OcrTextBlock {
+                text: b.text,
+                confidence: b.confidence,
+                bounds: crate::ocr::NormalizedRegion {
+                    left: b.left,
+                    top: b.top,
+                    right: b.right,
+                    bottom: b.bottom,
+                }
+                .clamped(),
+            })
+            .collect()),
+        _ => Err("无法读取 OCR 插件返回结果".into()),
+    }
 }
 
 pub(crate) const NSH_PRODUCT_ID: &str = wire::NSH_PRODUCT_ID;
@@ -1833,5 +1978,47 @@ mod tests {
         // 重新安装同名但 digest 不同的包不得沿用旧会话凭据。
         p.extensions[0].digest = "newdigest".into();
         assert!(p.plugin_choices(Some(Recognition::Dictation)).next().is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn plugin_ocr_requires_non_local_mode_and_provider_approval() {
+        let mut p = Preferences::default();
+        let ext = wire::Extension {
+            id: "demo-ocr".into(),
+            provider: "demo-ocr".into(),
+            digest: "digest-ocr".into(),
+            models: vec![wire::ExtensionModel {
+                id: "ocr-v1".into(),
+                label: "Demo OCR".into(),
+                category: "ocr".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        p.extensions.push(ext);
+        let choice = p.ocr_plugins().next().expect("ocr plugin discovered");
+        p.ocr_model = choice.id.clone();
+
+        assert!(p.selected_plugin_ocr(None).is_err());
+
+        p.execution = ExecutionMode::Local;
+        assert!(p.selected_plugin_ocr(None).unwrap().is_none());
+
+        p.execution = ExecutionMode::Custom;
+        let approval_key = choice.ocr_approval_key();
+        p.ocr_approved_providers.push(approval_key);
+        let spec = p
+            .selected_plugin_ocr(None)
+            .unwrap()
+            .expect("approved ocr plugin spec");
+        assert_eq!(spec.plugin_id, "demo-ocr");
+        assert_eq!(spec.model, "ocr-v1");
+
+        // 重装同名但 digest 不同的包必须重新确认截图授权。
+        p.extensions[0].digest = "digest-ocr-v2".into();
+        let new_choice = p.ocr_plugins().next().unwrap();
+        p.ocr_model = new_choice.id;
+        assert!(p.selected_plugin_ocr(None).is_err());
     }
 }

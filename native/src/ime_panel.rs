@@ -8,7 +8,7 @@ use picker::{Picker, dropdown};
 use std::sync::{Arc, Mutex};
 
 pub const TAB: usize = 7;
-pub const ICON: &str = "M2 5h20v14H2zM6 9h1m2 0h1m2 0h1m2 0h1m-9 5h10";
+pub const ICON: &str = crate::widgets::KEYBOARD;
 const MSIME_REPO: &str = "https://github.com/metasequoiaime/msime";
 
 pub(crate) struct PinyinScheme {

@@ -328,7 +328,7 @@ fn welcome(s: Studio) -> View {
             view()
                 .flex_row()
                 .justify_end()
-                .child(view().w(px(152.)).child(dropdown(s, Picker::UiLocale))),
+                .child(view().w(px(144.)).child(dropdown(s, Picker::UiLocale))),
         )
         .child(
             view()
@@ -2263,7 +2263,7 @@ impl Guide {
 pub fn show(s: Studio) -> AnyElement {
     let t = theme();
     let p = s.prefs.get_untracked();
-    let required = p.needs_setup;
+    let mut required = p.needs_setup;
     let step = signal(0usize);
     let initial_mode = match p.execution {
         ExecutionMode::Local => GuideMode::Local,
@@ -2307,6 +2307,7 @@ pub fn show(s: Studio) -> AnyElement {
             .strip_prefix("guide")
             .and_then(|s| s.parse::<usize>().ok())
         {
+            required = true;
             step.set(n.min(STEPS.len() - 1));
         }
     }

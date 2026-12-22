@@ -410,6 +410,8 @@ pub struct Studio {
     pub trials: [crate::template_panel::Trial; 3],
     pub trial: Signal<Option<usize>>,
     pub pending_vision_switch: Signal<Option<(String, String, String)>>,
+    #[cfg(windows)]
+    pub pending_ocr_switch: Signal<Option<(String, String, String)>>,
     pub renaming_speaker: Signal<Option<String>>,
     pub active_custom_provider: Signal<Option<String>>,
     pub pending_remove_provider: Signal<Option<String>>,
@@ -467,6 +469,13 @@ pub struct Studio {
     pub cues: Stored<Vec<Cue>>,
     pub history: crate::history::History,
     save_record: Stored<bool>,
+    pending_dictation_audio: Stored<Vec<i16>>,
+    pending_smart_trace: Stored<Option<(String, String)>>,
+    #[cfg(windows)]
+    pending_draft_observe:
+        Stored<Option<(crate::delivery::Target, Vec<i32>, String, String, String)>>,
+    draft_observe_epoch: Stored<Arc<std::sync::atomic::AtomicU64>>,
+    draft_event_tx: Stored<tokio::sync::mpsc::UnboundedSender<Update>>,
     pub history_kind: Signal<usize>,
     pub history_status: Signal<usize>,
     task_name: Stored<&'static str>,
@@ -770,6 +779,8 @@ impl Studio {
             trials: std::array::from_fn(crate::template_panel::Trial::new),
             trial: signal(None),
             pending_vision_switch: signal(None),
+            #[cfg(windows)]
+            pending_ocr_switch: signal(None),
             renaming_speaker: signal(None),
             active_custom_provider: signal(None),
             pending_remove_provider: signal(None),
@@ -831,8 +842,14 @@ impl Studio {
             peaks: signal([0.; 32]),
             meters: signal([Some([0.; 4]); 2]),
             cues: stored(Vec::new()),
-            history: crate::history::History::new(persist, message),
+            history: crate::history::History::new(persist, prefs, message),
             save_record: stored(false),
+            pending_dictation_audio: stored(Vec::new()),
+            pending_smart_trace: stored(None),
+            #[cfg(windows)]
+            pending_draft_observe: stored(None),
+            draft_observe_epoch: stored(Arc::new(std::sync::atomic::AtomicU64::new(0))),
+            draft_event_tx: stored(tx.clone()),
             history_kind: signal(0),
             history_status: signal(0),
             task_name: stored(""),
@@ -1493,6 +1510,13 @@ impl Studio {
             });
         self.waveform.replace(Vec::new());
         self.recent.replace(CaptionBuffer::default());
+        self.pending_dictation_audio.replace(Vec::new());
+        self.pending_smart_trace.replace(None);
+        #[cfg(windows)]
+        self.pending_draft_observe.replace(None);
+        if page == Page::Dictation {
+            self.cancel_draft_observer();
+        }
         self.save_record.replace(
             page == Page::Dictation && self.prefs.with_untracked(|p| p.history && p.save_history),
         );
@@ -1555,8 +1579,15 @@ impl Studio {
             }
         };
         let job = Job {
-            corrections: if page == Page::Dictation && self.prefs.with_untracked(|p| p.history) {
-                self.history.active()
+            corrections: if page == Page::Dictation
+                && self
+                    .prefs
+                    .with_untracked(|p| p.history && p.history_prefs.correction_learning)
+            {
+                self.history.active_within(
+                    self.prefs
+                        .with_untracked(|p| p.history_prefs.learning_retention_days),
+                )
             } else {
                 Vec::new()
             },
@@ -1794,7 +1825,34 @@ impl Studio {
         self.live_caption.set(source);
         self.translated.set(translation)
     }
+    pub(crate) fn cancel_draft_observer(self) {
+        self.draft_observe_epoch
+            .with(|e| e.fetch_add(1, Ordering::AcqRel));
+    }
+
     fn receive(self, event: Update) {
+        #[cfg(windows)]
+        if let Update::ObservedDraftEdit {
+            record_id,
+            final_text,
+        } = event
+        {
+            let allow_learning = self.prefs.with_untracked(|p| {
+                p.history && p.history_prefs.observe_edits && p.history_prefs.correction_learning
+            });
+            if self
+                .prefs
+                .with_untracked(|p| p.history && p.history_prefs.observe_edits)
+            {
+                self.history.apply_observed_edit(
+                    record_id,
+                    final_text,
+                    allow_learning,
+                    self.message,
+                );
+            }
+            return;
+        }
         let Some((page, activity)) = self.busy.get_untracked() else {
             return;
         };
@@ -1974,6 +2032,25 @@ impl Studio {
                 })
             }
             Update::Notice(message) => self.message.set(message),
+            Update::DictationAudio(pcm) => {
+                self.pending_dictation_audio.replace(pcm);
+            }
+            Update::SmartTrace { input, raw_output } => {
+                self.pending_smart_trace.replace(Some((input, raw_output)));
+            }
+            #[cfg(windows)]
+            Update::ObserveDraft {
+                target,
+                field_runtime_id,
+                prefix,
+                suffix,
+                injected,
+            } => {
+                self.pending_draft_observe
+                    .replace(Some((target, field_runtime_id, prefix, suffix, injected)));
+            }
+            #[cfg(windows)]
+            Update::ObservedDraftEdit { .. } => {}
             Update::CompareDuration(ms) => self.comparison.duration.set(ms),
             Update::Compared(model, event) => self.comparison.receive(model, event),
             Update::Measured(row, round, sample) => self.tools.measure(row, round, sample),
@@ -2128,7 +2205,12 @@ impl Studio {
                 {
                     self.tab.set(0);
                 }
-                self.start(page, Source::File(path, Recognition::Recording));
+                let usage = if self.layout.get_untracked() == Layout::Pro {
+                    Recognition::File
+                } else {
+                    Recognition::Recording
+                };
+                self.start(page, Source::File(path, usage));
                 if !warning.is_empty() {
                     self.message.set(warning)
                 }
@@ -2272,7 +2354,11 @@ impl Studio {
                     match result {
                         Ok(script) => self.run_alignment(script, Alignment::Model),
                         Err(e) => {
-                            self.remember(if cancelled { "已取消" } else { "失败" }, String::new());
+                            self.remember_with_app(
+                                if cancelled { "已取消" } else { "失败" },
+                                String::new(),
+                                target_app,
+                            );
                             self.message.set(e)
                         }
                     }
@@ -2324,7 +2410,7 @@ impl Studio {
                             &format!("end page={} status={status_kind} err={e}", page.name()),
                             None,
                         );
-                        self.remember(status_kind, String::new());
+                        self.remember_with_app(status_kind, String::new(), target_app);
                         self.message.set(e)
                     }
                 }
@@ -2357,10 +2443,31 @@ impl Studio {
     }
 
     fn remember_with_app(self, status: &'static str, text: String, app_name: String) {
-        if self.prefs.with_untracked(|p| p.history) {
-            let kind = self.task_name.get();
-            let dictation = kind == Page::Dictation.name();
-            let persisted = self.save_record.get() && self.prefs.with_untracked(|p| p.save_history);
+        let kind = self.task_name.get();
+        let dictation = kind == Page::Dictation.name();
+        let audio_pcm = self.pending_dictation_audio.replace(Vec::new());
+        let smart_trace = self.pending_smart_trace.replace(None);
+        #[cfg(windows)]
+        let draft_obs = self.pending_draft_observe.replace(None);
+        if dictation && status == "已完成" {
+            let raw = self.draft.original.get_untracked();
+            let counted = if !raw.is_empty() { &raw } else { &text };
+            self.history
+                .record_usage(counted, self.elapsed.get_untracked(), self.can_save);
+        }
+        if self.prefs.with_untracked(|p| {
+            p.history && p.save_history && !p.history_prefs.is_app_excluded(&app_name)
+        }) {
+            let (persisted, retention_days, save_audio, save_smart, observe_edits) =
+                self.prefs.with_untracked(|p| {
+                    (
+                        self.save_record.get() && p.save_history,
+                        p.history_prefs.retention_days,
+                        p.history_prefs.save_audio,
+                        p.history_prefs.save_smart_input,
+                        p.history_prefs.observe_edits,
+                    )
+                });
             let mut record = crate::history::Record::new(kind, status, text);
             if dictation && status == "已完成" {
                 record.spoken_ms = self.elapsed.get_untracked();
@@ -2369,8 +2476,43 @@ impl Studio {
                 if raw != record.text {
                     record.source = raw
                 }
+                if persisted && save_audio && !audio_pcm.is_empty() {
+                    if let Some(wav) = crate::history::save_history_wav(record.id, &audio_pcm) {
+                        record.audio_file = wav;
+                    }
+                }
+                if save_smart
+                    && let Some((input, raw_out)) = smart_trace
+                {
+                    record.smart_input = input;
+                    record.smart_output = raw_out;
+                }
             }
-            self.history.insert(record, persisted, self.message)
+            let record_id = self.history.insert_with_retention(
+                record,
+                persisted,
+                retention_days,
+                self.message,
+            );
+            #[cfg(windows)]
+            if dictation && status == "已完成" && observe_edits {
+                if let Some((target, field_runtime_id, prefix, suffix, injected)) = draft_obs {
+                    let epoch_arc = self.draft_observe_epoch.get();
+                    let next_epoch = epoch_arc.fetch_add(1, Ordering::AcqRel) + 1;
+                    let tx = self.draft_event_tx.get();
+                    crate::delivery::spawn_draft_observer(
+                        epoch_arc,
+                        next_epoch,
+                        record_id,
+                        target,
+                        field_runtime_id,
+                        prefix,
+                        suffix,
+                        injected,
+                        tx,
+                    );
+                }
+            }
         }
     }
 

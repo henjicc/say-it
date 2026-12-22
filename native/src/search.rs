@@ -691,7 +691,8 @@ pub fn field(s: Studio, target: Target) -> View {
                 },
             )
             .element_ref(&input)
-            .px(px(44.))
+            .pl(px(30.))
+            .pr(px(10.))
             .text_size(px(13.))
             .on_focus(move || open.set(!query.with_untracked(|q| q.trim().is_empty())))
             .on_key_down(move |e: &KeyEvent| {
@@ -727,10 +728,10 @@ pub fn field(s: Studio, target: Target) -> View {
                 }
             }),
         )
-        .child(view().absolute().left(px(16.)).child(glyph(
+        .child(view().absolute().left(px(10.)).child(glyph(
             "M17 17l5 5M18 10a8 8 0 1 0-16 0 8 8 0 1 0 16 0",
             t.faint,
-            16.,
+            14.,
         )))
         .child(when(
             move || !query.with(String::is_empty),

@@ -11,12 +11,43 @@ pub(super) struct Evidence {
     pub(super) samples: usize,
 }
 impl Evidence {
+    #[cfg(test)]
     pub(super) fn collect(records: &[Record]) -> Self {
+        Self::collect_from(records, &[], 3650)
+    }
+    pub(super) fn collect_from(
+        records: &[Record],
+        learned: &[LearnedRule],
+        retention_days: u32,
+    ) -> Self {
+        let cutoff = super::cutoff_ts(retention_days);
         let mut result = Self::default();
+        let mut seen_records = std::collections::HashSet::new();
+        for rule in learned
+            .iter()
+            .filter(|r| r.active && (r.created_at <= 0 || r.created_at >= cutoff))
+        {
+            if let Some(rid) = rule.record_id {
+                seen_records.insert(rid);
+            }
+            let start = result.samples;
+            for pair in &rule.pairs {
+                if has_sensitive_content(&pair.0) || has_sensitive_content(&pair.1) {
+                    continue;
+                }
+                result.samples += 1;
+                if result.pairs.len() < MAX_SUMMARY_SAMPLES {
+                    result.pairs.push(pair.clone())
+                }
+            }
+            result.entries += usize::from(result.samples > start);
+        }
         for item in records.iter().filter(|e| {
-            e.learning == Learning::Active
+            !seen_records.contains(&e.id)
+                && e.learning == Learning::Active
                 && e.kind == Page::Dictation.name()
                 && e.status == "已完成"
+                && (e.created_at <= 0 || e.created_at >= cutoff)
         }) {
             let start = result.samples;
             for pair in &item.pairs {
@@ -51,7 +82,12 @@ pub(super) struct Profile {
     sender: Stored<tokio::sync::mpsc::UnboundedSender<(Evidence, Result<String, String>)>>,
 }
 impl Profile {
-    pub(super) fn new(items: Signal<Vec<Record>>, message: Signal<String>) -> Self {
+    pub(super) fn new(
+        items: Signal<Vec<Record>>,
+        learned: Signal<Vec<LearnedRule>>,
+        prefs: Signal<crate::application::Preferences>,
+        message: Signal<String>,
+    ) -> Self {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let profile = Self {
             sender: stored(tx),
@@ -61,7 +97,11 @@ impl Profile {
         spawn(async move {
             while let Some((evidence, result)) = rx.recv().await {
                 profile.running.set(false);
-                if items.with_untracked(|v| Evidence::collect(v)) != evidence {
+                let days = prefs.with_untracked(|p| p.history_prefs.learning_retention_days);
+                let current = items.with_untracked(|v| {
+                    learned.with_untracked(|l| Evidence::collect_from(v, l, days))
+                });
+                if current != evidence {
                     message.set("学习样本已变化，请重新生成偏好。".into());
                     continue;
                 }
@@ -77,10 +117,13 @@ impl Profile {
         if s.preview || self.running.get_untracked() {
             return;
         }
+        let days = s
+            .prefs
+            .with_untracked(|p| p.history_prefs.learning_retention_days);
         if !s
             .prefs
             .with_untracked(|p| p.history && p.default_service() == Some(&service))
-            || s.history.items.with_untracked(|v| Evidence::collect(v)) != evidence
+            || s.history.evidence_untracked(days) != evidence
         {
             s.message.set("模型或学习样本已变化，请重新确认。".into());
             return;
@@ -140,7 +183,10 @@ pub(super) fn panel(s: Studio) -> View {
     let ask = false;
     let confirm = signal(ask);
     let clearing = signal(false);
-    let evidence = computed(move || s.history.items.with(|v| Evidence::collect(v)));
+    let evidence = computed(move || {
+        let days = s.prefs.with(|p| p.history_prefs.learning_retention_days);
+        s.history.evidence_tracked(days)
+    });
     let active_panel = dynamic(move || {
         let active = s.prefs.with(|p| p.expression.clone());
         if active.is_empty() {
@@ -218,13 +264,12 @@ pub(super) fn panel(s: Studio) -> View {
         let enabled = !local && s.prefs.with(|p| p.history) && (s.can_save || s.preview);
         let model = s.prefs.with(|p| p.default_service().cloned());
         let preparing = confirm.get();
-        let request = button(
+        let request = secondary(
             if running {
-                "生成中…"
+                "正在生成…"
             } else {
                 "生成表达偏好"
             },
-            false,
             move || {
                 if s.prefs.with_untracked(|p| p.default_service().is_none()) {
                     if s.try_go(Page::Models) {

@@ -1203,6 +1203,177 @@ pub fn rows(s: Studio) -> View {
         }))
 }
 
+pub fn overview(s: Studio) -> View {
+    let t = theme();
+    let count = computed(move || s.prefs.with(|p| p.shortcuts.0.len()));
+    let profiles = computed(move || {
+        s.prefs.with(|p| {
+            p.profiles
+                .iter()
+                .enumerate()
+                .filter(|(_, prof)| !prof.shortcut_key.trim().is_empty())
+                .map(|(idx, prof)| {
+                    let title = if prof.name.trim().is_empty() {
+                        format!("听写方案 {}", idx + 1)
+                    } else {
+                        prof.name.clone()
+                    };
+                    (prof.id.clone(), idx, title)
+                })
+                .collect::<Vec<_>>()
+        })
+    });
+    let desc = if cfg!(windows) {
+        "支持单键、组合键、鼠标中键/侧键（X1 / X2）、媒体与功能键（含 F13–F24、罗技 Logi Options+ 等外设映射）、右 Alt/Ctrl/Shift/Win、小键盘以及 Caps Lock + 任意键；点击录入，Esc 取消，Delete 清除。"
+    } else {
+        "支持单键、组合键与 Fn，语音输入还支持鼠标中键与多侧键；点击录入，Esc 取消，Delete 清除。"
+    };
+    let toggle_badge = move |has_key: bool| {
+        if has_key {
+            line("按一下", 12., t.subtle).flex_none().into_element()
+        } else {
+            view().into_element()
+        }
+    };
+    view()
+        .child(group("语音输入"))
+        .child(line(desc, 12., t.subtle).pb(px(6.)))
+        .child(row(
+            "语音输入",
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(8.))
+                .child(when(
+                    move || {
+                        s.prefs.with(|p| !p.shortcuts.0[0].key.is_empty())
+                            && (cfg!(windows) || s.prefs.with(|p| p.shortcuts.0[0].hold))
+                    },
+                    move || mode(s, 0, false),
+                ))
+                .child(recorder(s, 0, false)),
+        ))
+        .child(dynamic(move || {
+            view().children((1..count.get()).map(move |i| {
+                row(
+                    &format!("备用 {i}"),
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(when(
+                            move || {
+                                s.prefs
+                                    .with(|p| p.shortcuts.0.get(i).is_some_and(|b| !b.key.is_empty()))
+                                    && (cfg!(windows)
+                                        || s.prefs.with(|p| {
+                                            p.shortcuts.0.get(i).is_some_and(|b| b.hold)
+                                        }))
+                            },
+                            move || mode(s, i, false),
+                        ))
+                        .child(recorder(s, i, false)),
+                )
+            }))
+        }))
+        .child(dynamic(move || {
+            view().children(profiles.get().into_iter().map(move |(pid, idx, title)| {
+                let id_for_read = stored(pid.clone());
+                let id_for_mode = stored(pid.clone());
+                let id_for_save = stored(pid);
+                row(
+                    &title,
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.))
+                        .when(cfg!(windows), |v| {
+                            v.child(
+                                segments(
+                                    &["按一下", "按住"],
+                                    move || {
+                                        s.prefs.with(|p| {
+                                            usize::from(
+                                                p.profiles
+                                                    .iter()
+                                                    .find(|v| v.id == id_for_mode.get())
+                                                    .is_some_and(|v| v.shortcut_hold),
+                                            )
+                                        })
+                                    },
+                                    move |val| {
+                                        s.prefs.update(|p| {
+                                            if let Some(prof) =
+                                                p.profiles.iter_mut().find(|v| v.id == id_for_mode.get())
+                                            {
+                                                prof.shortcut_hold = val == 1;
+                                            }
+                                        });
+                                    },
+                                )
+                                .w(px(130.)),
+                            )
+                        })
+                        .child(profile_recorder(
+                            s,
+                            1000 + idx,
+                            move || {
+                                s.prefs.with(|p| {
+                                    p.profiles
+                                        .iter()
+                                        .find(|v| v.id == id_for_read.get())
+                                        .map(|v| v.shortcut_key.clone())
+                                        .unwrap_or_default()
+                                })
+                            },
+                            || false,
+                            move |key| {
+                                let target = id_for_save.get();
+                                if let Err(err) =
+                                    s.prefs.with_untracked(|p| validate_profile_key(p, &target, &key))
+                                {
+                                    s.message.set(err);
+                                    return;
+                                }
+                                s.prefs.update(|p| {
+                                    if let Some(prof) = p.profiles.iter_mut().find(|v| v.id == target) {
+                                        prof.shortcut_key = key;
+                                    }
+                                });
+                            },
+                        )),
+                )
+            }))
+        }))
+        .child(group("助手"))
+        .children((0..3).map(move |i| {
+            let title = crate::panels::tabs(Page::Assistant)[i];
+            row(
+                title,
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(dynamic(move || {
+                        toggle_badge(s.prefs.with(|p| !p.assistant_keys[i].is_empty()))
+                    }))
+                    .child(recorder(s, Shortcuts::LIMIT + i, false)),
+            )
+        }))
+        .child(group("字幕"))
+        .child(row(
+            "实时字幕",
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(8.))
+                .child(dynamic(move || {
+                    toggle_badge(s.prefs.with(|p| !p.caption_key.is_empty()))
+                }))
+                .child(recorder(s, CAPTION_KEY, false)),
+        ))
+}
+
 pub fn global(s: Studio) -> View {
     let label = "全局听写";
     row(

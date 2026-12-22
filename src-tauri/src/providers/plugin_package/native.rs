@@ -136,7 +136,7 @@ fn extension(registry: &plugin::PluginRegistry, id: &str) -> Result<Option<Exten
             m.provider_id == provider
                 && matches!(
                     m.category.as_str(),
-                    "realtime" | "file" | "translation" | "liveInterpret"
+                    "realtime" | "file" | "translation" | "liveInterpret" | "ocr"
                 )
         })
         .map(|m| ExtensionModel {

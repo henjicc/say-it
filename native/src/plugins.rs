@@ -1073,7 +1073,16 @@ pub fn panel(s: Studio) -> View {
                 })
                 .when(
                     empty && !loading && !manager.refreshing.get() && error.is_empty(),
-                    |v| v.child(line("将 .sayit 文件拖进窗口也能安装", 12., t.faint)),
+                    |v| {
+                        v.child(
+                            view()
+                                .w_full()
+                                .px(px(14.))
+                                .py(px(28.))
+                                .items_center()
+                                .child(line("把 .sayit 文件拖进窗口也能安装", 13., t.subtle)),
+                        )
+                    },
                 )
                 .children(manager.errors.get().into_iter().map(|e| line(e, 12., RED)))
         }))

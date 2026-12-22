@@ -41,7 +41,7 @@ import {
   VOLCENGINE_MT_LANGUAGES,
   VOLCENGINE_MT_PRESET,
 } from '@henjicc/ai-sdk/capabilities/translation/volcengine'
-import { findProviderIcon, renderBrandIconSvg } from '@henjicc/ai-sdk/icons'
+import { findModelIcon, findProviderIcon, renderBrandIconSvg } from '@henjicc/ai-sdk/icons'
 import { LLM_PROVIDER_PRESETS } from '@henjicc/ai-sdk/llm'
 import { estimateAudioDurationCost } from '@henjicc/ai-sdk/pricing'
 import { readFileSync, writeFileSync } from 'node:fs'
@@ -76,9 +76,11 @@ function formatAudioPrice(pricing) {
 // 1. 品牌图标（覆盖所有内置 ASR + 可添加云端 LLM + ACP 对应品牌）
 const asrModels = JSON.parse(readFileSync('../shared/asr-models.json', 'utf8'))
 const icons = {}
-const addIcon = (id, sdkKey) => {
+const addIcon = (id, sdkKey, useModelIcon = false) => {
   if (icons[id]) return
-  const asset = findProviderIcon(sdkKey)
+  const asset = useModelIcon
+    ? (findModelIcon(sdkKey) || findProviderIcon(sdkKey))
+    : (findProviderIcon(sdkKey) || findModelIcon(sdkKey))
   if (asset) {
     icons[id] = ['light', 'dark'].map((theme) =>
       renderBrandIconSvg(asset, { theme, variant: 'color', idPrefix: `brand-${id.replace(/[^a-z0-9]/gi, '-')}` })
@@ -88,26 +90,41 @@ const addIcon = (id, sdkKey) => {
 
 for (const { providerId: id, sdkCapabilitySource } of asrModels) {
   if (!sdkCapabilitySource) continue
-  const key = id === 'llm-gemini' ? 'google-ai-studio' : id.replace(/^llm-/, '')
-  addIcon(id, key)
+  if (id === 'llm-gemini') {
+    addIcon(id, 'gemini', true)
+  } else {
+    addIcon(id, id.replace(/^llm-/, ''))
+  }
 }
 
-for (const [id, sdkKey] of [
-  ['bailian', 'bailian'],
-  ['volcengine', 'volcengine'],
-  ['siliconflow', 'siliconflow'],
-  ['llm-groq', 'groq'],
-  ['llm-deepseek', 'deepseek'],
-  ['llm-mimo', 'mimo'],
-  ['llm-bigmodel', 'bigmodel'],
-  ['llm-minimax', 'minimax'],
-  ['llm-gemini', 'google-ai-studio'],
-  ['llm-anthropic', 'anthropic'],
-  ['llm-kimi', 'kimi'],
-  ['llm-ppio', 'ppio'],
-  ['acp:claude', 'anthropic'],
+for (const [id, sdkKey, useModelIcon] of [
+  ['bailian', 'bailian', false],
+  ['volcengine', 'volcengine', false],
+  ['siliconflow', 'siliconflow', false],
+  ['llm-groq', 'groq', false],
+  ['groq', 'groq', false],
+  ['llm-deepseek', 'deepseek', false],
+  ['deepseek', 'deepseek', false],
+  ['llm-mimo', 'mimo', false],
+  ['mimo', 'mimo', false],
+  ['llm-bigmodel', 'bigmodel', false],
+  ['bigmodel', 'bigmodel', false],
+  ['llm-minimax', 'minimax', false],
+  ['minimax', 'minimax', false],
+  ['llm-gemini', 'gemini', true],
+  ['gemini', 'gemini', true],
+  ['llm-openai', 'openai', true],
+  ['openai', 'openai', true],
+  ['acp:codex', 'openai', true],
+  ['llm-anthropic', 'anthropic', false],
+  ['anthropic', 'anthropic', false],
+  ['llm-kimi', 'kimi', false],
+  ['kimi', 'kimi', false],
+  ['llm-ppio', 'ppio', false],
+  ['ppio', 'ppio', false],
+  ['acp:claude', 'anthropic', false],
 ]) {
-  addIcon(id, sdkKey)
+  addIcon(id, sdkKey, useModelIcon)
 }
 
 writeFileSync(path.join(outDir, 'providers.json'), JSON.stringify(icons))

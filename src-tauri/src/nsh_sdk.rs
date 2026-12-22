@@ -1598,6 +1598,152 @@ fn browser_login_op(req: crate::nsh_wire::BrowserLoginRequest) -> Result<(), Str
     Ok(())
 }
 
+fn bind_plugin_credentials(
+    spec: providers::plugin::PluginRuntimeSpec,
+    provider: &str,
+    key: Zeroizing<String>,
+    extra_secrets: std::collections::BTreeMap<String, Zeroizing<String>>,
+    browser_session: Option<Zeroizing<String>>,
+) -> Result<(CredentialStoreHandle, providers::plugin::PluginRuntimeSpec), String> {
+    let primary_field = spec
+        .secret_fields
+        .first()
+        .map(String::as_str)
+        .unwrap_or("apiKey");
+    if !spec.secret_fields.is_empty()
+        && key.trim().is_empty()
+        && !extra_secrets
+            .get(primary_field)
+            .is_some_and(|v| !v.trim().is_empty())
+    {
+        return Err("请先配置插件密钥".into());
+    }
+    for field in spec.secret_fields.iter().skip(1) {
+        if !extra_secrets
+            .get(field)
+            .is_some_and(|v| !v.trim().is_empty())
+        {
+            return Err(format!("请先配置插件密钥字段：{field}"));
+        }
+    }
+    if spec.browser_session.is_some()
+        && !browser_session
+            .as_ref()
+            .is_some_and(|s| !s.trim().is_empty())
+    {
+        return Err("请先在插件页完成浏览器登录会话".into());
+    }
+    let mut scoped = Vec::new();
+    let make_key = |field: &str| -> Result<CredentialKey, String> {
+        match &spec.credential_provider_id {
+            Some(shared) if spec.official_signed => CredentialKey::provider(shared, field),
+            Some(_) => Err("插件不能使用内置供应商密钥".into()),
+            None => CredentialKey::plugin(&spec.plugin_id, provider, field),
+        }
+    };
+    if !key.trim().is_empty() {
+        scoped.push((make_key(primary_field)?, key));
+    }
+    for (field, secret) in extra_secrets {
+        if secret.trim().is_empty() || !spec.secret_fields.iter().any(|f| f == &field) {
+            continue;
+        }
+        let ck = make_key(&field)?;
+        if !scoped.iter().any(|(existing, _)| existing == &ck) {
+            scoped.push((ck, secret));
+        }
+    }
+    if let Some(session_json) = browser_session.filter(|s| !s.trim().is_empty()) {
+        let ck = CredentialKey::plugin_session(&spec.plugin_id)?;
+        scoped.push((ck, session_json));
+    }
+    let keys = CredentialStoreHandle::from_store(Arc::new(ScopedKeys(scoped)));
+    let bound_spec = spec.bind_credentials(keys.clone());
+    Ok((keys, bound_spec))
+}
+
+fn ocr_op(req: crate::nsh_wire::OcrRequest) -> Result<(), String> {
+    let crate::nsh_wire::OcrRequest::OcrRecognize {
+        plugin_id,
+        digest,
+        provider,
+        model,
+        key,
+        extra_secrets,
+        browser_session,
+        provider_config,
+        image_bytes,
+    } = req;
+    let key = key.into_zeroizing();
+    let extra_secrets: std::collections::BTreeMap<String, Zeroizing<String>> = extra_secrets
+        .into_iter()
+        .map(|(k, v)| (k, v.into_zeroizing()))
+        .collect();
+    let browser_session = browser_session.map(crate::nsh_wire::SecretString::into_zeroizing);
+    const MAX_OCR_IMAGE_BYTES: usize = 8 * 1024 * 1024;
+    let len = image_bytes as usize;
+    if len == 0 || len > MAX_OCR_IMAGE_BYTES {
+        return Err("OCR 截图数据大小无效".into());
+    }
+    let mut png = vec![0u8; len];
+    {
+        let mut stdin = io::stdin().lock();
+        let mut frame_hdr = [0u8; 4];
+        stdin
+            .read_exact(&mut frame_hdr)
+            .map_err(|_| "读取 OCR 截图帧头失败")?;
+        if u32::from_le_bytes(frame_hdr) != image_bytes {
+            return Err("OCR 截图帧长度不匹配".into());
+        }
+        stdin
+            .read_exact(&mut png)
+            .map_err(|_| "读取 OCR 截图数据失败")?;
+    }
+
+    let plugin = providers::plugin_package::native::open(&plugin_id, &digest, &provider, &model)?;
+    if plugin.model.category != "ocr" {
+        return Err("插件模型用途不是屏幕文字识别".into());
+    }
+    plugin.spec.capability_id(&model, "ocr", false)?;
+    let mut profile = plugin.profile;
+    let (_keys, bound_spec) = bind_plugin_credentials(
+        plugin.spec,
+        &provider,
+        key,
+        extra_secrets,
+        browser_session,
+    )?;
+    merge_non_sensitive_config(&mut profile.config, provider_config);
+    profile
+        .config
+        .as_object_mut()
+        .map(|m| m.insert("model".into(), serde_json::Value::String(model)));
+    let ocr_provider = providers::capabilities::OcrProvider::Plugin {
+        spec: bound_spec,
+        profile,
+    };
+    let blocks = tauri::async_runtime::block_on(async {
+        tokio::time::timeout(
+            Duration::from_secs(15),
+            ocr_provider.recognize(&png, "activeAppContext"),
+        )
+        .await
+        .map_err(|_| "OCR 插件识别超时".to_owned())?
+    })?;
+    let wire_blocks = blocks
+        .into_iter()
+        .map(|b| crate::nsh_wire::WireOcrBlock {
+            text: b.text,
+            confidence: b.confidence,
+            left: b.bounds.left,
+            top: b.bounds.top,
+            right: b.bounds.right,
+            bottom: b.bounds.bottom,
+        })
+        .collect();
+    send(Reply::OcrBlocks(wire_blocks))
+}
+
 fn dispatch() -> Result<(), String> {
     let mut header = Zeroizing::new(Vec::new());
     io::stdin()
@@ -1609,6 +1755,7 @@ fn dispatch() -> Result<(), String> {
     #[serde(untagged)]
     enum Command {
         BrowserLogin(crate::nsh_wire::BrowserLoginRequest),
+        Ocr(crate::nsh_wire::OcrRequest),
         SdkLlm(crate::nsh_wire::SdkLlmRequest),
         Ime(crate::nsh_wire::ImeRequest),
         Updater(crate::nsh_wire::UpdaterRequest),
@@ -1622,6 +1769,10 @@ fn dispatch() -> Result<(), String> {
         Command::BrowserLogin(req) => {
             drop(header);
             return browser_login_op(req);
+        }
+        Command::Ocr(req) => {
+            drop(header);
+            return ocr_op(req);
         }
         Command::SdkLlm(task) => {
             drop(header);
@@ -1706,46 +1857,14 @@ fn dispatch() -> Result<(), String> {
         (p, Some(route))
     };
     let (keys, spec) = if let Some(plugin) = &active {
-        let spec = plugin.spec.clone();
-        let primary_field = spec
-            .secret_fields
-            .first()
-            .map(String::as_str)
-            .unwrap_or("apiKey");
-        if !spec.secret_fields.is_empty()
-            && key.trim().is_empty()
-            && !extra_secrets
-                .get(primary_field)
-                .is_some_and(|v| !v.trim().is_empty())
-        {
-            return Err("请先配置插件密钥".into());
-        }
-        let mut scoped = Vec::new();
-        let make_key = |field: &str| -> Result<CredentialKey, String> {
-            match &spec.credential_provider_id {
-                Some(shared) if spec.official_signed => CredentialKey::provider(shared, field),
-                Some(_) => Err("插件不能使用内置供应商密钥".into()),
-                None => CredentialKey::plugin(&spec.plugin_id, &request.provider, field),
-            }
-        };
-        if !key.trim().is_empty() {
-            scoped.push((make_key(primary_field)?, key));
-        }
-        for (field, secret) in extra_secrets {
-            if secret.trim().is_empty() || !spec.secret_fields.iter().any(|f| f == &field) {
-                continue;
-            }
-            let ck = make_key(&field)?;
-            if !scoped.iter().any(|(existing, _)| existing == &ck) {
-                scoped.push((ck, secret));
-            }
-        }
-        if let Some(session_json) = browser_session.filter(|s| !s.trim().is_empty()) {
-            let ck = CredentialKey::plugin_session(&spec.plugin_id)?;
-            scoped.push((ck, session_json));
-        }
-        let keys = CredentialStoreHandle::from_store(Arc::new(ScopedKeys(scoped)));
-        (keys.clone(), Some(spec.bind_credentials(keys)))
+        let (keys, bound) = bind_plugin_credentials(
+            plugin.spec.clone(),
+            &request.provider,
+            key,
+            extra_secrets,
+            browser_session,
+        )?;
+        (keys, Some(bound))
     } else {
         (credentials(&profile.id, key)?, None)
     };

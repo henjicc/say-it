@@ -409,6 +409,24 @@ pub enum Event {
     Translation(u64, String),
     TranslationError(String),
     Notice(String),
+    DictationAudio(Vec<i16>),
+    SmartTrace {
+        input: String,
+        raw_output: String,
+    },
+    #[cfg(windows)]
+    ObserveDraft {
+        target: crate::delivery::Target,
+        field_runtime_id: Vec<i32>,
+        prefix: String,
+        suffix: String,
+        injected: String,
+    },
+    #[cfg(windows)]
+    ObservedDraftEdit {
+        record_id: uuid::Uuid,
+        final_text: String,
+    },
     Recording,
     Saving,
     MeetingLevel([Option<f32>; 2], u64),
@@ -865,6 +883,12 @@ impl Job {
             Ok(())
         };
         let mut prepare = context.as_ref().map(|ctx| ctx.prepare);
+        let save_audio = self.page == Page::Dictation
+            && matches!(self.source, Source::Live)
+            && self.settings.history
+            && self.settings.history_prefs.save_audio;
+        const MAX_HISTORY_AUDIO_SAMPLES: usize = TARGET_SAMPLE_RATE as usize * 300;
+        let mut history_pcm: Vec<i16> = Vec::new();
         let session = self.audio(
             open,
             |session, pcm| {
@@ -872,6 +896,14 @@ impl Job {
                     && let Some(start) = prepare.take()
                 {
                     start();
+                }
+                if save_audio && history_pcm.len() < MAX_HISTORY_AUDIO_SAMPLES {
+                    let room = MAX_HISTORY_AUDIO_SAMPLES - history_pcm.len();
+                    history_pcm.extend(
+                        pcm.iter()
+                            .take(room)
+                            .map(|&v| (v.clamp(-1.0, 1.0) * 32767.0) as i16),
+                    );
                 }
                 samples += pcm.len() as u64;
                 let elapsed = samples * 1000 / TARGET_SAMPLE_RATE as u64;
@@ -888,6 +920,9 @@ impl Job {
         self.check_file_cancelled()?;
         if lines.is_empty() {
             return Err("没有识别到语音".into());
+        }
+        if save_audio && !history_pcm.is_empty() {
+            let _ = self.send(Event::DictationAudio(history_pcm));
         }
         if self.page != Page::Dictation {
             return Ok(Output::Text(lines.join("\n")));
@@ -1214,7 +1249,12 @@ impl Job {
                         _ = self.stop.skip.cancelled() => self.with_punctuation(text).map(Output::Text),
                         response = async {
                             if self.page == Page::Dictation {
-                                let prompt = p.render_dictation(text, service, screen)?;
+                                let prompt = p.render_dictation_with_learning(
+                                    text,
+                                    service,
+                                    screen,
+                                    &self.corrections,
+                                )?;
                                 let (system, prompt) =
                                     route.online_prompt(prompt, p.dictation_scene.unwrap_or("通用"));
                                 // 放弃本次请求时也通知阻塞的 ACP 工作线程，不能以取消整段听写代替跳过。
@@ -1229,6 +1269,12 @@ impl Job {
                                     &request_cancel,
                                 )
                                 .await?;
+                                if p.history && p.history_prefs.save_smart_input {
+                                    let _ = self.send(Event::SmartTrace {
+                                        input: format!("[System]\n{system}\n\n[User]\n{prompt}"),
+                                        raw_output: raw.clone(),
+                                    });
+                                }
                                 route.online(raw, text)
                             } else {
                                 crate::services::request_with_cancel(
@@ -1544,7 +1590,11 @@ impl Job {
                     scene: crate::scene_apps::scene_tag(p.dictation_scene.unwrap_or("通用")),
                     level: p.polish_level().tag(),
                     hotwords,
-                    note: if self.page == Page::Dictation && p.history && !p.expression.is_empty() {
+                    note: if self.page == Page::Dictation
+                        && p.history
+                        && p.history_prefs.correction_learning
+                        && !p.expression.is_empty()
+                    {
                         if rendered_ctx.is_empty() {
                             format!("表达偏好：{}", p.expression)
                         } else {
@@ -1594,29 +1644,45 @@ impl Job {
         };
         self.send(Event::Processing(stage))?;
         let runtime = local_runtime()?;
+        let save_smart = self.page == Page::Dictation
+            && task == Task::Polish
+            && p.history
+            && p.history_prefs.save_smart_input;
         let generate = async {
             let mut client = LocalModel::open(model, &self.cancel).await?;
             if automatic {
                 let response = client.generate(text, &head, &body, &tail).await?;
                 if let Some(output) = route.local(&response, text) {
+                    if save_smart {
+                        let _ = self.send(Event::SmartTrace {
+                            input: format!("{head}{body}{tail}"),
+                            raw_output: response,
+                        });
+                    }
                     return Ok(output);
                 }
                 // 标签不完整或超出本次允许的范围时，使用固定听写重新生成。
-                return client
-                    .generate(
-                        text,
-                        &head,
-                        &body,
-                        &format!("{V12_FORCED_TAIL}{}", Intent::Dictate.tag()),
-                    )
-                    .await
-                    .map(Output::Text);
+                let forced_tail = format!("{V12_FORCED_TAIL}{}", Intent::Dictate.tag());
+                let raw = client
+                    .generate(text, &head, &body, &forced_tail)
+                    .await?;
+                if save_smart {
+                    let _ = self.send(Event::SmartTrace {
+                        input: format!("{head}{body}{forced_tail}"),
+                        raw_output: raw.clone(),
+                    });
+                }
+                return Ok(Output::Text(raw));
             }
             if self.page != Page::Captions || task != Task::Translate {
-                return client
-                    .generate(text, &head, &body, &tail)
-                    .await
-                    .map(Output::Text);
+                let raw = client.generate(text, &head, &body, &tail).await?;
+                if save_smart {
+                    let _ = self.send(Event::SmartTrace {
+                        input: format!("{head}{body}{tail}"),
+                        raw_output: raw.clone(),
+                    });
+                }
+                return Ok(Output::Text(raw));
             }
             let mut output = Vec::new();
             for part in text.lines() {

@@ -562,14 +562,6 @@ pub fn environment(s: Studio) -> View {
 pub fn guide(s: Studio, pro: bool) -> View {
     let t = theme();
     let launch = move || s.modal.set(Some((Page::Settings, 1)));
-    let guide = move || {
-        row(
-            "使用引导",
-            secondary("重新运行", move || {
-                s.modal.set(Some(crate::onboarding::DIALOG))
-            }),
-        )
-    };
     if pro {
         return view().mt(px(24.)).child(row(
             "使用引导",
@@ -592,6 +584,11 @@ pub fn guide(s: Studio, pro: bool) -> View {
             let list = checks(s, false);
             let ready = list.iter().all(|item| item.ok);
             let color = if ready { t.success } else { 0xd97706 };
+            let detail = if ready {
+                "麦克风、快捷键与运行环境均正常".to_owned()
+            } else {
+                summary(&list)
+            };
             view()
                 .child(row(
                     "运行环境状态",
@@ -609,7 +606,12 @@ pub fn guide(s: Studio, pro: bool) -> View {
                         )
                         .child(secondary("查看详情", launch)),
                 ))
-                .child(line(summary(&list), 12., t.muted))
+                .child(line(detail, 12., t.muted))
         }))
-        .child(guide())
+        .child(row(
+            "新手引导",
+            secondary("重新运行使用引导", move || {
+                s.modal.set(Some(crate::onboarding::DIALOG))
+            }),
+        ))
 }

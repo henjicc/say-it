@@ -501,10 +501,14 @@ pub fn header_actions(s: Studio) -> View {
                 })),
         )
         .child(
-            button("新建方案", true, move || {
+            primary_face(action("新建方案", move || {
                 add_profile(s, Profile::default(), Some(s.editing_profile));
-            })
-            .disabled(at_limit),
+            }))
+            .h(px(28.))
+            .gap(px(5.))
+            .disabled(at_limit)
+            .child(glyph("M12 5v14M5 12h14", on_accent(), 14.))
+            .child(line("新建方案", 12.5, on_accent())),
         )
 }
 
@@ -536,38 +540,65 @@ pub fn panel(s: Studio) -> View {
         let list = ids.get();
         if list.is_empty() {
             return view()
-                .gap(px(10.))
+                .gap(px(16.))
                 .child(line(
                     "当前还没有听写方案。可点击右上角「新建方案」自定义，或试试以下预设模板：",
-                    12.5,
-                    t.muted,
+                    13.,
+                    t.subtle,
                 ))
-                .children(PRESETS.into_iter().map(move |preset| {
+                .child(
                     view()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(12.))
-                        .rounded(px(8.))
-                        .border_1()
-                        .border_color(rgb(t.line))
-                        .bg(rgb(t.surface))
-                        .px(px(14.))
-                        .py(px(11.))
-                        .child(
-                            view()
-                                .flex_1()
-                                .min_w(px(0.))
-                                .gap(px(2.))
-                                .child(
-                                    line(preset.title, 13.5, t.fg).font_weight(FontWeight::MEDIUM),
-                                )
-                                .child(line(preset.desc, 12., t.subtle)),
-                        )
-                        .child(secondary("添加预设", move || {
-                            add_profile(s, (preset.build)(), Some(editing));
-                        }))
-                }))
+                        .gap(px(8.))
+                        .children(PRESETS.into_iter().map(move |preset| {
+                            action(preset.title, move || {
+                                add_profile(s, (preset.build)(), Some(editing));
+                            })
+                            .w_full()
+                            .h(Length::Auto)
+                            .px(px(14.))
+                            .py(px(10.))
+                            .gap(px(16.))
+                            .justify_between()
+                            .rounded(px(8.))
+                            .border_1()
+                            .border_dashed()
+                            .border_color(rgb(t.edge))
+                            .hover(move |v| {
+                                v.border_color(rgb(blend(t.bg, t.accent, 42)))
+                                    .bg(rgb(t.hover))
+                            })
+                            .child(
+                                view()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(10.))
+                                    .child(
+                                        line(preset.title, 13.5, t.fg)
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .flex_none(),
+                                    )
+                                    .child(
+                                        line(preset.desc, 12., t.subtle)
+                                            .min_w(px(0.))
+                                            .truncate(),
+                                    ),
+                            )
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .flex_none()
+                                    .items_center()
+                                    .gap(px(4.))
+                                    .child(glyph("M12 5v14M5 12h14", t.muted, 13.5))
+                                    .child(
+                                        line("添加预设", 12., t.muted)
+                                            .font_weight(FontWeight::MEDIUM),
+                                    ),
+                            )
+                        })),
+                )
                 .into_element();
         }
         let total = list.len();

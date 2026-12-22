@@ -51,10 +51,12 @@ pub fn tabs(page: Page) -> &'static [&'static str] {
 
 pub const TRANSLATE: &str = "M3 5h12M9 3v2M6 9l6 6M13 5Q11 13 3 17M13 21l4-10 4 10m-6-4h4";
 pub const EDIT: &str = "m15 5 4 4M4 20l1-5L17 3a3 3 0 0 1 4 4L9 19zM13 21h8";
-pub const UPLOAD: &str = "M12 16V3m-5 5 5-5 5 5M4 15v5h16v-5";
+pub const UPLOAD: &str = "M12 3v12 M17 8l-5-5-5 5 M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4";
 pub const QUESTION: &str =
-    "M21 12a9 9 0 1 0-16.7 4.7L3 21l4.4-1.2A9 9 0 0 0 21 12M9 9a3 3 0 0 1 6 0c0 2-3 2-3 4m0 3v.1";
-pub const AUDIO: &str = "M2 10v4m4-8v12m4-15v18m4-14v10m4-12v14m4-10v6";
+    "M2.992 16.342a2 2 0 0 1 .094 1.167l-1.065 3.29a1 1 0 0 0 1.236 1.168l3.413-.998a2 2 0 0 1 1.099.092 10 10 0 1 0-4.777-4.719 M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3 M12 17h.01";
+pub const AUDIO: &str = "M2 10v3 M6 6v11 M10 3v18 M14 8v7 M18 5v13 M22 10v3";
+const POINTER: &str =
+    "M4.037 4.688a.495.495 0 0 1 .651-.651l16 6.5a.5.5 0 0 1-.063.947l-6.124 1.58a2 2 0 0 0-1.438 1.435l-1.579 6.126a.5.5 0 0 1-.947.063z";
 
 // 页签标识沿用功能语义，专业目录独立排序，切换模式不会把同一序号解释为另一个动作。
 pub fn sections(page: Page) -> Vec<(usize, &'static str, &'static str)> {
@@ -64,11 +66,15 @@ pub fn sections(page: Page) -> Vec<(usize, &'static str, &'static str)> {
             (0, "基础", icon_path(Settings)),
             (2, "悬浮球", ORB),
             #[cfg(windows)]
-            (6, "鼠标手势", "M4 3l16 7-7 3-3 7z"),
+            (6, "鼠标手势", POINTER),
             (1, "智能处理", icon_path(Assistant)),
-            (3, "本地规则", icon_path(Lexicon)),
+            (3, "本地规则", "M13 5h8 M13 12h8 M13 19h8 M3 17l2 2 4-4 M3 7l2 2 4-4"),
             (4, "快捷短语", "M19 21l-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"),
-            (5, "听写方案", GRID),
+            (
+                5,
+                "听写方案",
+                "M12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83z M2 12a1 1 0 0 0 .58.91l8.6 3.91a2 2 0 0 0 1.65 0l8.58-3.9A1 1 0 0 0 22 12 M2 17a1 1 0 0 0 .58.91l8.6 3.91a2 2 0 0 0 1.65 0l8.58-3.9A1 1 0 0 0 22 17",
+            ),
             #[cfg(windows)]
             (crate::ime_panel::TAB, "输入法", crate::ime_panel::ICON),
         ],
@@ -77,23 +83,31 @@ pub fn sections(page: Page) -> Vec<(usize, &'static str, &'static str)> {
             (3, "翻译", TRANSLATE),
             (4, "过滤", "M12 2 3 6v6q1 6 9 10 8-4 9-10V6zM6 6l12 11"),
             (5, "样式", "M4 7V4h16v3M12 4v16m-4 0h8"),
-            (6, "输出", VOLUME),
+            (
+                6,
+                "输出",
+                "M4.9 16.1C1 12.2 1 5.8 4.9 1.9 M7.8 4.7a6.14 6.14 0 0 0-.8 7.5 M14 9a2 2 0 1 1-4 0 2 2 0 0 1 4 0 M16.2 4.8c2 2 2.26 5.11.8 7.47 M19.1 1.9a9.96 9.96 0 0 1 0 14.1 M9.5 18h5 M8 22l4-11 4 11",
+            ),
             (0, "从录音识别", icon_path(Transcript)),
             (7, "按文稿对齐", "M3 5h18M3 10h11M3 15h18M3 20h9"),
         ],
         Transcript => vec![
-            (1, "会议", icon_path(Dictation)),
+            (
+                1,
+                "会议",
+                "M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2 M16 3.128a4 4 0 0 1 0 7.744 M22 21v-2a4 4 0 0 0-3-3.87 M13 7a4 4 0 1 1-8 0 4 4 0 0 1 8 0",
+            ),
             (0, "文件", icon_path(Transcript)),
             (2, "识别", icon_path(Settings)),
         ],
-        Assistant => [TRANSLATE, EDIT, icon_path(Assistant), AUDIO]
+        Assistant => [TRANSLATE, EDIT, QUESTION, AUDIO]
             .into_iter()
             .enumerate()
             .map(|(i, path)| (i, tabs(page)[i], path))
             .collect(),
         Models => {
             let mut sources = vec![
-                (0, "用途", GRID),
+                (0, "用途", icon_path(Settings)),
                 (1, "本地模型", "M3 4h18v6H3zM3 14h18v6H3zM6 7h1M6 17h1"),
             ];
             sources.extend(
@@ -119,10 +133,18 @@ pub fn sections(page: Page) -> Vec<(usize, &'static str, &'static str)> {
         ],
         Settings => vec![
             (0, "通用", GRID),
-            (1, "音频", AUDIO),
-            (3, "快捷键", "M2 5h20v14H2zM6 9h1m2 0h1m2 0h1m2 0h1m-9 5h10"),
+            (
+                1,
+                "音频",
+                "M2 13a2 2 0 0 0 2-2V7a2 2 0 0 1 4 0v13a2 2 0 0 0 4 0V4a2 2 0 0 1 4 0v13a2 2 0 0 0 4 0v-4a2 2 0 0 1 2-2",
+            ),
+            (3, "快捷键", KEYBOARD),
             (4, "历史与学习", icon_path(History)),
-            (2, "诊断与数据", INFO),
+            (
+                2,
+                "诊断与数据",
+                "M22 12h-2.48a2 2 0 0 0-1.93 1.46l-2.35 8.36a.25.25 0 0 1-.48 0L9.24 2.18a.25.25 0 0 0-.48 0l-2.35 8.36A2 2 0 0 1 4.49 12H2",
+            ),
         ],
         Developer => [
             "M4 6a8 3 0 1 0 16 0 8 3 0 1 0-16 0m0 0v12a8 3 0 0 0 16 0V6M4 12a8 3 0 0 0 16 0",
@@ -132,7 +154,7 @@ pub fn sections(page: Page) -> Vec<(usize, &'static str, &'static str)> {
             "M2 17a10 10 0 1 1 20 0M12 14l5-6",
             "M3 5h18v14H3zM3 10h18M6 7h1m2 0h1",
             #[cfg(windows)]
-            "M3 3l7 18 3-8 8-3zM13 13l7 7",
+            POINTER,
             "M5 5h14v14H5zM9 9h6v6H9zM9 2v3m6-3v3M9 19v3m6-3v3M2 9h3m-3 6h3m14-6h3m-3 6h3",
         ]
         .into_iter()
@@ -310,15 +332,20 @@ fn ai(s: Studio, pro: bool) -> View {
         .child(row(
             "本地规则",
             dynamic(move || {
-                value(
-                    if s.prefs.with(|p| p.rules) {
-                        "已开启"
-                    } else {
-                        "已关闭"
-                    },
-                    NEXT,
-                    move || s.modal.set(Some((Page::Lexicon, 1))),
-                )
+                let t = theme();
+                let enabled = s.prefs.with(|p| p.rules);
+                let (label, color) = if enabled {
+                    ("已开启", t.accent)
+                } else {
+                    ("已关闭", t.muted)
+                };
+                action(label, move || s.modal.set(Some((Page::Lexicon, 1))))
+                    .px(px(6.))
+                    .mr(px(-6.))
+                    .gap(px(6.))
+                    .hover(move |v| v.bg(rgb(t.surface)))
+                    .child(line(label, 13., color).min_w(px(0.)).truncate())
+                    .child(glyph(NEXT, t.muted, 14.))
             }),
         ))
         .child(
@@ -822,8 +849,8 @@ pub fn dropzone(s: Studio, page: Page, edit: bool) -> View {
                                 .mb(px(6.))
                         })
                         .child(glyph(
-                            if edit {
-                                "M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5"
+                            if s.layout.get_untracked() != Layout::Pro {
+                                IMPORT
                             } else {
                                 UPLOAD
                             },
@@ -1417,11 +1444,13 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
                         t.fg,
                     )),
                 )
-                .child(group("会议与纪要"))
-                .child(dropdown(s, Picker::Asr(Recognition::Recording)))
-                .child(dropdown(s, Picker::Microphone))
-                .child(dropdown(s, Picker::Usage(Task::Summary)))
-                .child(summary_style(s))
+                .when(!pro, |v| {
+                    v.child(group("会议与纪要"))
+                        .child(dropdown(s, Picker::Asr(Recognition::Recording)))
+                        .child(dropdown(s, Picker::Microphone))
+                        .child(dropdown(s, Picker::Usage(Task::Summary)))
+                        .child(summary_style(s))
+                })
         }
         (Page::Transcript, _) => body
             .when(!pro, |v| {
@@ -1466,8 +1495,14 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
                             .h(px(28.))
                             .disabled(
                                 busy.is_some()
-                                    || s.prefs
-                                        .with(|p| p.online_asr(Recognition::Recording).is_err()),
+                                    || s.prefs.with(|p| {
+                                        p.online_asr(if pro {
+                                            Recognition::File
+                                        } else {
+                                            Recognition::Recording
+                                        })
+                                        .is_err()
+                                    }),
                             ),
                         }),
                     )
@@ -1762,7 +1797,6 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
             })
             .when(pro, |v| {
                 v.child(crate::settings_ext::glass_section(s))
-                    .child(crate::settings_ext::mcp_section(s))
                     .child(crate::settings_ext::update_section(s))
                     .child(crate::about::guide(s, true))
             })
@@ -1780,6 +1814,7 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
         (Page::Settings, 1) => body
             .child(crate::cues::panel(s, pro))
             .when(pro, |v| v.child(crate::lab::panel(s))),
+        (Page::Settings, 3) if pro => body.child(crate::shortcuts::overview(s)),
         (Page::Settings, 3) => body
             .child(group("语音输入"))
             .child(crate::shortcuts::rows(s))
@@ -1791,10 +1826,7 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
                 (0..3)
                     .map(move |i| crate::shortcuts::assistant_row(s, i, tabs(Page::Assistant)[i])),
             ),
-        (Page::Settings, 4) => body.child(crate::history::settings(s, true)).child(row(
-            "听写历史",
-            value("查看", NEXT, move || s.go(Page::History)),
-        )),
+        (Page::Settings, 4) => body.child(crate::history::settings(s, true)),
         (Page::Settings, _) if pro => crate::settings_ext::diagnostics_panel(s),
         (Page::Settings, _) => crate::about::guide(s, false)
             .child(crate::settings_ext::update_section(s))
@@ -1852,7 +1884,7 @@ pub fn primary(s: Studio, page: Page, tab: usize) -> AnyElement {
             return stop_button(label, height, move || s.stop());
         }
         if page == Page::Assistant && tab < 3 && !s.composing.get() {
-            return compose_button(s);
+            return view();
         }
         let task = Task::assistant(tab);
         if page == Page::Assistant && task.is_none() || page == Page::Transcript && tab == 2 {
@@ -2038,7 +2070,7 @@ pub fn more(s: Studio) -> View {
                         .child(card(
                             0,
                             "翻译输入",
-                            "说出内容，翻译后自动输入到当前位置。",
+                            "说出内容，翻译后自动输入到当前光标位置。",
                             TRANSLATE,
                         ))
                         .child(card(
@@ -2695,7 +2727,8 @@ fn color_picker(s: Studio, name: &'static str, key: ColorSetting, small: bool) -
         .tooltip(line(name, 12., t.fg))
         .w(px(size))
         .h(px(size))
-        .p(px(if small { 2. } else { 4. }))
+        .px(px(if small { 2. } else { 4. }))
+        .py(px(if small { 2. } else { 6. }))
         .rounded(px(6.))
         .border_1()
         .border_color(rgb(t.edge))

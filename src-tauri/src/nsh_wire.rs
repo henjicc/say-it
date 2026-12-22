@@ -564,6 +564,34 @@ pub(crate) struct Request {
     #[serde(default)]
     pub speaker_count: Option<u32>,
 }
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct WireOcrBlock {
+    pub text: String,
+    pub confidence: f32,
+    pub left: f32,
+    pub top: f32,
+    pub right: f32,
+    pub bottom: f32,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) enum OcrRequest {
+    OcrRecognize {
+        plugin_id: String,
+        digest: String,
+        provider: String,
+        model: String,
+        key: SecretString,
+        #[serde(default)]
+        extra_secrets: std::collections::BTreeMap<String, SecretString>,
+        #[serde(default)]
+        browser_session: Option<SecretString>,
+        #[serde(default)]
+        provider_config: serde_json::Map<String, serde_json::Value>,
+        image_bytes: u32,
+    },
+}
+
 #[derive(Serialize, Deserialize)]
 pub(crate) enum Reply {
     Packages(PackageResult),
@@ -571,6 +599,7 @@ pub(crate) enum Reply {
     Acp(AcpReply),
     Ime(ImeEvent),
     Updater(UpdaterReply),
+    OcrBlocks(Vec<WireOcrBlock>),
     BrowserSession {
         cookie_count: usize,
         session_json: SecretString,

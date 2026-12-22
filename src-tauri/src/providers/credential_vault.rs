@@ -804,12 +804,18 @@ mod tests {
             uuid::Uuid::new_v4()
         ));
         let executable = std::env::current_exe().unwrap();
+        let worker_test = format!(
+            "{}::cross_process_worker",
+            module_path!()
+                .split_once("::")
+                .map_or(module_path!(), |(_, rest)| rest)
+        );
         let mut children = (0..8)
             .map(|index| {
                 std::process::Command::new(&executable)
                     .args([
                         "--exact",
-                        "providers::credential_vault::tests::cross_process_worker",
+                        &worker_test,
                         "--nocapture",
                     ])
                     .env("SAY_IT_VAULT_PROCESS_TEST_DIR", &root)

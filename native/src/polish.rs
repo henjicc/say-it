@@ -149,6 +149,16 @@ impl Preferences {
         service: &Service,
         screen: &str,
     ) -> Result<String, String> {
+        self.render_dictation_with_learning(text, service, screen, &[])
+    }
+
+    pub fn render_dictation_with_learning(
+        &self,
+        text: &str,
+        service: &Service,
+        screen: &str,
+        corrections: &[(String, String)],
+    ) -> Result<String, String> {
         let item = self.polish_templates.current();
         let share = self.share_vocabulary()
             && self
@@ -181,6 +191,39 @@ impl Preferences {
         {
             prompt.push_str("\n\n");
             prompt.push_str(rules)
+        }
+        if self.history
+            && self.history_prefs.correction_learning
+            && self.history_prefs.cloud_learning
+        {
+            let exact: Vec<serde_json::Value> = corrections
+                .iter()
+                .filter(|(before, after)| {
+                    !before.is_empty()
+                        && text.contains(before.as_str())
+                        && !crate::correction::has_sensitive_content(before)
+                        && !crate::correction::has_sensitive_content(after)
+                })
+                .take(3)
+                .map(|(before, after)| {
+                    serde_json::json!({
+                        "before": before,
+                        "after": after,
+                        "scope": "global",
+                    })
+                })
+                .collect();
+            let summary = (!self.expression.trim().is_empty()
+                && !crate::correction::has_sensitive_content(&self.expression))
+            .then(|| self.expression.trim());
+            if !exact.is_empty() || summary.is_some() {
+                let ctx = serde_json::json!({
+                    "exactCorrections": exact,
+                    "preferenceSummary": summary,
+                });
+                prompt.push_str("\n\n已确认的个性化学习上下文（仅在当前内容相关时采用，JSON）：\n");
+                prompt.push_str(&ctx.to_string());
+            }
         }
         Ok(prompt)
     }
@@ -242,5 +285,46 @@ mod tests {
         assert!(!stored.share_vocabulary());
         p.services[0].model = "changed".into();
         assert!(!render(&p).contains("背景示例"));
+    }
+
+    #[test]
+    fn cloud_learning_context_is_opt_in_desensitized_and_capped_at_three() {
+        let service = Service {
+            id: "demo".into(),
+            model: "test".into(),
+            endpoint: "https://example.invalid/v1".into(),
+            ..Default::default()
+        };
+        let mut p = Preferences {
+            history: true,
+            expression: "简洁口语".into(),
+            ..Default::default()
+        };
+        p.polish_templates.items[0].prompt = "{{text}}".into();
+        let rules = vec![
+            ("侧试".into(), "测试".into()),
+            ("秘钥".into(), "https://secret.example".into()),
+            ("甲".into(), "乙".into()),
+            ("丙".into(), "丁".into()),
+            ("戊".into(), "己".into()),
+            ("未命中".into(), "跳过".into()),
+        ];
+        let text = "请侧试秘钥甲丙戊";
+        assert!(!p
+            .render_dictation_with_learning(text, &service, "", &rules)
+            .unwrap()
+            .contains("exactCorrections"));
+
+        p.history_prefs.observe_edits = true;
+        p.history_prefs.correction_learning = true;
+        p.history_prefs.cloud_learning = true;
+        let out = p
+            .render_dictation_with_learning(text, &service, "", &rules)
+            .unwrap();
+        assert!(out.contains("\"before\":\"侧试\""));
+        assert!(!out.contains("secret.example"));
+        assert!(!out.contains("\"before\":\"戊\""));
+        assert!(!out.contains("\"before\":\"未命中\""));
+        assert!(out.contains("\"preferenceSummary\":\"简洁口语\""));
     }
 }

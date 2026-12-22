@@ -1549,7 +1549,11 @@ impl CaptionFrame {
 
     fn block(&self, s: Studio, phrase: Signal<String>, translated: bool) -> View {
         let style = caption_style(s);
-        let family = style.font;
+        let family = if style.font.trim().is_empty() {
+            FONT.to_owned()
+        } else {
+            style.font
+        };
         let size = self.font_size;
         let font = format!("600 {size}px {family}");
         let width = self.width;
@@ -1601,20 +1605,25 @@ impl CaptionFrame {
             .child(caption_motion(
                 s,
                 phrase,
-                view().overflow_hidden().justify_end().child(
-                    text(move || phrase.get())
-                        .flex_none()
-                        .when(count > 1., |v| v.w_full().text_center())
-                        .when(count == 1., |v| {
-                            v.w(move || Length::from(px(measured.get().ceil() + 2.)))
-                        })
-                        .font_family(family)
-                        .text_size(px(size))
-                        .line_height(nsh_core::LineHeight::Multiple(1.38))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(ink))
-                        .bind_translate_x(&offset),
-                ),
+                view()
+                    .overflow_hidden()
+                    .justify_end()
+                    .when(count == 1., |v| v.items_start())
+                    .child(
+                        text(move || phrase.get())
+                            .flex_none()
+                            .when(count > 1., |v| v.w_full().text_center())
+                            .when(count == 1., |v| {
+                                v.whitespace_nowrap()
+                                    .w(move || Length::from(px(measured.get().ceil() + 6.)))
+                            })
+                            .font_family(family)
+                            .text_size(px(size))
+                            .line_height(nsh_core::LineHeight::Multiple(1.38))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(ink))
+                            .bind_translate_x(&offset),
+                    ),
             ))
     }
 }
@@ -1827,7 +1836,7 @@ fn assistant_scene(s: Studio, id: usize, key: &str, external: bool, automatic: b
                 "提交后查看改写"
             },
         ],
-        2 => [press.as_str(), "说出问题，再按一下结束", "提交后查看回答"],
+        2 => [press.as_str(), "说出问题，再按一下结束", "回答浮在旁边"],
         _ => [
             press.as_str(),
             "说话，再按一下结束",

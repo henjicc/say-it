@@ -158,8 +158,10 @@ pub(crate) fn secret_field(
                         }
                     });
                 })
-                .px(px(3.))
-                .child(line("获取密钥 ↗", 12., t.accent)),
+                .px(px(4.))
+                .gap(px(4.))
+                .child(line("获取密钥", 12., t.accent))
+                .child(glyph(EXTERNAL_LINK, t.accent, 12.)),
             )
         })
         .child(view().flex_1())
@@ -2327,47 +2329,114 @@ pub fn brand(id: &str, size: f32) -> View {
         serde_json::from_str(include_str!(concat!(env!("OUT_DIR"), "/providers.json")))
             .expect("SDK 供应商图标")
     });
-    let lookup = if let Some(rest) = id.strip_prefix("llm:") {
-        format!("llm-{rest}")
-    } else if id.starts_with("acp:claude") {
-        "acp:claude".into()
-    } else {
-        id.to_owned()
-    };
+    let raw = id.trim().to_ascii_lowercase();
+    let stripped = raw
+        .strip_prefix("plugin:")
+        .or_else(|| raw.strip_prefix("builtin:"))
+        .or_else(|| raw.strip_prefix("sdk:"))
+        .unwrap_or(&raw);
+    let stripped = stripped.strip_prefix("official.").unwrap_or(stripped);
+    let is_dark = dark();
     let v = view().size(px(size)).flex_none();
-    if let Some(pair) = ICONS.get(&lookup) {
+
+    if stripped == "local"
+        || stripped.starts_with("local-")
+        || stripped.starts_with("model-pack:")
+        || stripped == "paraformer"
+        || stripped == "sensevoice"
+        || stripped == "apple"
+        || stripped == "apple-speech"
+    {
+        let (top, bottom, slot, led) = if is_dark {
+            ("#71717A", "#52525B", "#27272A", "#34D399")
+        } else {
+            ("#334155", "#1E293B", "#64748B", "#10B981")
+        };
+        let markup = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none"><rect x="2.5" y="4" width="19" height="7" rx="2.3" fill="{top}"/><rect x="5.4" y="6.6" width="5.2" height="1.8" rx="0.9" fill="{slot}"/><circle cx="17.5" cy="7.5" r="1.35" fill="{led}"/><rect x="2.5" y="13" width="19" height="7" rx="2.3" fill="{bottom}"/><rect x="5.4" y="15.6" width="5.2" height="1.8" rx="0.9" fill="{slot}"/><circle cx="17.5" cy="16.5" r="1.35" fill="{led}"/></svg>"#
+        );
+        return v.child(svg(nsh_core::element::ImageSrc::svg_markup(&markup)).size(px(size)));
+    }
+
+    let lookup = if let Some(rest) = stripped.strip_prefix("llm:") {
+        format!("llm-{}", rest.split('-').next().unwrap_or(rest))
+    } else if let Some(rest) = stripped.strip_prefix("llm-") {
+        let base = if rest.starts_with("open_router") {
+            "open_router"
+        } else {
+            rest.split('-').next().unwrap_or(rest)
+        };
+        format!("llm-{base}")
+    } else if let Some(rest) = stripped.strip_prefix("acp:").or_else(|| stripped.strip_prefix("acp-")) {
+        let head = rest.split('-').next().unwrap_or(rest);
+        match head {
+            "codex" => "acp:codex".into(),
+            "claude" => "acp:claude".into(),
+            "antigravity" | "agy" => "acp:antigravity".into(),
+            _ => "acp:custom".into(),
+        }
+    } else {
+        stripped.to_owned()
+    };
+
+    if let Some(pair) = ICONS
+        .get(&lookup)
+        .or_else(|| lookup.strip_prefix("llm-").and_then(|k| ICONS.get(k)))
+    {
         v.child(
             svg(nsh_core::element::ImageSrc::svg_markup(
-                &pair[usize::from(dark())],
+                &pair[usize::from(is_dark)],
             ))
             .size(px(size)),
         )
-    } else if lookup.starts_with("acp:antigravity") {
+    } else if lookup.starts_with("teleai") || lookup.starts_with("xingchen") {
+        let (wing, stem, star, fold) = if is_dark {
+            ("#3061EC", "#3164F0", "#5856F5", "#549DFF")
+        } else {
+            ("#224ED6", "#2350DA", "#4042E2", "#3983FA")
+        };
+        let markup = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none"><path d="M14.34 2.19C11.07 2.19 8.43 4.78 8.43 7.99C8.43 8.69 8.55 9.37 8.79 9.99C8.75 9.89 8.73 9.79 8.73 9.68C8.73 9.19 9.14 8.79 9.64 8.79C9.76 8.79 9.88 8.82 9.98 8.86C11.83 9.7 13.82 10.12 15.82 10.12C17.54 10.12 19.09 9.55 20.21 8.62C21.31 7.71 22 6.44 22 5.05C22 3.47 20.69 2.19 19.08 2.19H14.34Z" fill="{wing}"/><path d="M2.9 2.19C2.4 2.19 2 2.58 2 3.07V18.95C2 20.53 3.31 21.81 4.92 21.81C6.35 21.81 7.64 21.13 8.57 20.04C9.51 18.94 10.09 17.42 10.09 15.75C10.09 13.98 9.74 12.2 9.03 10.54C8.97 10.38 8.89 10.22 8.82 10.06C8.81 10.04 8.8 10.02 8.79 10C8.56 9.37 8.43 8.69 8.43 7.98C8.43 4.78 11.07 2.19 14.34 2.19H2.9Z" fill="{stem}"/><path d="M10.59 10.84C12.41 13.44 12.65 16.75 11.27 19.52C11.08 19.9 10.86 20.28 10.61 20.63C10.51 20.77 10.69 20.95 10.83 20.85C11.65 20.3 12.54 19.9 13.46 19.65C13.91 19.53 14.36 19.45 14.82 19.4C17.1 18.73 18.89 16.95 19.56 14.71C19.61 14.28 19.69 13.87 19.8 13.45C20.05 12.54 20.45 11.66 21.01 10.86C21.11 10.72 20.94 10.55 20.79 10.64C20.43 10.88 20.05 11.1 19.67 11.28C16.85 12.61 13.47 12.39 10.81 10.62C10.78 10.6 10.75 10.59 10.72 10.59C10.61 10.59 10.51 10.73 10.59 10.84Z" fill="{star}"/><path d="M14.81 19.4C16.88 19.17 19.02 19.66 20.82 20.88C20.96 20.97 21.14 20.8 21.04 20.66C19.81 18.87 19.31 16.76 19.55 14.71C18.89 16.96 17.1 18.73 14.81 19.4Z" fill="{fold}"/></svg>"#
+        );
+        v.child(svg(nsh_core::element::ImageSrc::svg_markup(&markup)).size(px(size)))
+    } else if lookup.starts_with("xfyun") || lookup.starts_with("iflytek") || lookup.starts_with("xunfei") {
+        let fill = if is_dark { "#458DFF" } else { "#3580FF" };
+        let markup = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none"><g transform="translate(1.5 1.5) scale(0.875)"><path fill-rule="evenodd" clip-rule="evenodd" d="M20.713 6.655c-.414-1.426-1.748-2.472-3.357-2.472a3.62 3.62 0 00-1.7.423C14.62 3.046 12.804 2 10.735 2 7.77 2 5.31 4.16 4.943 6.944 2.138 7.39 0 9.728 0 12.58c0 3.14 2.62 5.68 5.862 5.68 1.61 0 3.08-.646 4.138-1.671.276-.267.529-.557.736-.89a5.02 5.02 0 01-.713.845 8.998 8.998 0 00-1.77 5.39V22a16.682 16.682 0 018.666-2.717h.046c3.035 0 5.633-1.871 6.621-4.499A6.599 6.599 0 0024 12.445c0-2.427-1.31-4.565-3.287-5.79zM6.966 12.869a.836.836 0 01-.851.824.81.81 0 01-.805-.824v-2.183a.81.81 0 01.805-.824c.46 0 .85.379.85.824v2.183zm3.011 1.069a.86.86 0 01-.874.846.86.86 0 01-.873-.846v-4.9a.86.86 0 01.873-.846.86.86 0 01.874.846v4.9zm3.104-1.047c0 .445-.414.824-.874.824s-.85-.379-.85-.824v-2.227c0-.446.367-.824.85-.824.46 0 .873.378.873.824v2.227zm3.149 1.069a.86.86 0 01-.874.846.86.86 0 01-.873-.846v-4.9a.86.86 0 01.873-.846.86.86 0 01.874.846v4.9zm3.08-1.091a.836.836 0 01-.85.824.81.81 0 01-.805-.824v-2.183a.81.81 0 01.805-.824c.46 0 .85.379.85.824v2.183z" fill="{fill}"/></g></svg>"#
+        );
+        v.child(svg(nsh_core::element::ImageSrc::svg_markup(&markup)).size(px(size)))
+    } else if lookup.starts_with("acp:antigravity") || lookup == "antigravity" || lookup == "agy" {
+        let blue = if is_dark { "#4C96FF" } else { "#3186FF" };
+        let markup = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none"><g transform="translate(1.8 1.8) scale(0.85)"><path d="M21.751 22.607c1.34 1.005 3.35.335 1.508-1.508C17.73 15.74 18.904 1 12.037 1 5.17 1 6.342 15.74.815 21.1c-2.01 2.009.167 2.511 1.507 1.506 5.192-3.517 4.857-9.714 9.715-9.714 4.857 0 4.522 6.197 9.714 9.715z" fill="{blue}"/></g></svg>"#
+        );
+        v.child(svg(nsh_core::element::ImageSrc::svg_markup(&markup)).size(px(size)))
+    } else if lookup.starts_with("acp:") || lookup == "acp-agent" {
+        let (bg, stroke) = if is_dark {
+            ("#52525B", "#F4F4F5")
+        } else {
+            ("#1E293B", "#F8FAFC")
+        };
+        let markup = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none"><rect x="2.5" y="3.5" width="19" height="17" rx="3.2" fill="{bg}"/><path d="M7.2 9.3l3.1 2.7-3.1 2.7M12.5 14.8h4.3" stroke="{stroke}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>"#
+        );
+        v.child(svg(nsh_core::element::ImageSrc::svg_markup(&markup)).size(px(size)))
+    } else if lookup.starts_with("llm-open_router")
+        || lookup.starts_with("llm-custom")
+        || lookup == "open_router"
+        || lookup == "custom"
+    {
         v.child(glyph(
-            "M12 2L4 20h3.5l1.6-4h5.8l1.6 4H20L12 2zm-1.6 11L12 8.5 13.6 13h-3.2z",
-            theme().accent,
-            size,
-        ))
-    } else if lookup.starts_with("acp:codex") || lookup.starts_with("llm-openai") {
-        v.child(glyph(
-            "M12 3a4.5 4.5 0 0 1 4.1 2.6A4.5 4.5 0 0 1 19 12a4.5 4.5 0 0 1-2.9 6.4A4.5 4.5 0 0 1 7.9 18.4 4.5 4.5 0 0 1 5 12a4.5 4.5 0 0 1 2.9-6.4A4.5 4.5 0 0 1 12 3z",
-            theme().fg,
-            size,
-        ))
-    } else if lookup.starts_with("acp:") {
-        v.child(glyph(
-            "M5 7h14v10H5zM9 11h.01M15 11h.01M9 15h6M12 3v4",
-            theme().accent,
-            size,
-        ))
-    } else if lookup.starts_with("llm-open_router") || lookup.starts_with("llm-custom") {
-        v.child(glyph(
-            "M18 10h-1.26A8 8 0 1 0 9 20h9a5 5 0 0 0 0-10z",
-            theme().muted,
+            "M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z",
+            theme().subtle,
             size,
         ))
     } else {
-        v.child(icon(Page::Models, theme().muted, size))
+        v.child(glyph(
+            "M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z",
+            theme().subtle,
+            size,
+        ))
     }
 }
 

@@ -138,6 +138,14 @@ pub struct Preferences {
     pub speaker_count: Option<u32>,
     pub history: bool,
     pub save_history: bool,
+    #[serde(default)]
+    pub history_prefs: HistoryPrefs,
+    #[cfg(windows)]
+    #[serde(default)]
+    pub ocr_model: String,
+    #[cfg(windows)]
+    #[serde(default)]
+    pub ocr_approved_providers: Vec<String>,
     #[cfg(any(windows, target_os = "macos"))]
     pub expression: String,
     pub mic: String,
@@ -743,6 +751,99 @@ pub fn normalize_hotwords(list: Vec<Hotword>) -> Vec<Hotword> {
         }
     }
     out
+}
+
+fn default_retention_days() -> u32 {
+    30
+}
+
+fn default_learning_retention_days() -> u32 {
+    180
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct HistoryPrefs {
+    pub save_audio: bool,
+    pub save_smart_input: bool,
+    #[serde(default = "default_retention_days")]
+    pub retention_days: u32,
+    pub excluded_apps: Vec<String>,
+    pub observe_edits: bool,
+    pub correction_learning: bool,
+    pub cloud_learning: bool,
+    #[serde(default = "default_learning_retention_days")]
+    pub learning_retention_days: u32,
+}
+
+impl Default for HistoryPrefs {
+    fn default() -> Self {
+        Self {
+            save_audio: false,
+            save_smart_input: false,
+            retention_days: 30,
+            excluded_apps: Vec::new(),
+            observe_edits: false,
+            correction_learning: false,
+            cloud_learning: false,
+            learning_retention_days: 180,
+        }
+    }
+}
+
+impl HistoryPrefs {
+    pub fn normalize(&mut self) {
+        self.retention_days = if self.retention_days == 0 {
+            30
+        } else {
+            self.retention_days.clamp(1, 3650)
+        };
+        self.learning_retention_days = if self.learning_retention_days == 0 {
+            180
+        } else {
+            self.learning_retention_days.clamp(1, 3650)
+        };
+        if !self.observe_edits {
+            self.correction_learning = false;
+        }
+        if !self.correction_learning {
+            self.cloud_learning = false;
+        }
+        let mut clean = Vec::new();
+        for app in &self.excluded_apps {
+            let trimmed = app.trim();
+            if !trimmed.is_empty()
+                && !clean
+                    .iter()
+                    .any(|item: &String| item.eq_ignore_ascii_case(trimmed))
+            {
+                clean.push(trimmed.to_owned());
+            }
+        }
+        self.excluded_apps = clean;
+    }
+
+    pub fn is_app_excluded(&self, app_name: &str) -> bool {
+        fn stem(raw: &str) -> &str {
+            let base = raw.trim().rsplit(['\\', '/']).next().unwrap_or("").trim();
+            if base.len() > 4
+                && (base[base.len() - 4..].eq_ignore_ascii_case(".exe")
+                    || base[base.len() - 4..].eq_ignore_ascii_case(".app"))
+            {
+                &base[..base.len() - 4]
+            } else {
+                base
+            }
+        }
+        let needle = stem(app_name);
+        if needle.is_empty() {
+            return false;
+        }
+        self.excluded_apps.iter().any(|entry| {
+            let candidate = stem(entry);
+            !candidate.is_empty() && candidate.eq_ignore_ascii_case(needle)
+        })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

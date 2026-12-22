@@ -516,6 +516,8 @@ impl Preferences {
         self.assistant
             .vision_consented_scopes
             .retain(|s| s.account_key != account_key);
+        #[cfg(windows)]
+        self.revoke_ocr_approval_for_account(account_key);
         self.sync_vision_enabled_state();
     }
     pub(crate) fn revoke_vision_consent_for_provider(&mut self, provider_id: &str) {
@@ -529,7 +531,34 @@ impl Preferences {
         self.assistant
             .vision_consented_scopes
             .retain(|s| s.provider_id != provider_id);
+        #[cfg(windows)]
+        self.revoke_ocr_approval_for_provider(provider_id);
         self.sync_vision_enabled_state();
+    }
+    #[cfg(windows)]
+    fn revoke_ocr_approval_for_account(&mut self, account_key: &str) {
+        if let Some(rest) = account_key.strip_prefix("credential:v1:plugin:") {
+            if let Some((scope, _field)) = rest.rsplit_once(':') {
+                let prefix = format!("plugin:{scope}");
+                self.ocr_approved_providers.retain(|k| k != &prefix);
+            }
+        } else if let Some(rest) = account_key.strip_prefix("credential:v1:plugin-session:")
+            && let Some((id_digest, _)) = rest.rsplit_once(':')
+        {
+            let prefix = format!("plugin:{id_digest}:");
+            self.ocr_approved_providers
+                .retain(|k| !k.starts_with(&prefix));
+        } else if let Some(rest) = account_key.strip_prefix("credential:v1:")
+            && let Some((provider, _)) = rest.split_once(':')
+        {
+            self.revoke_ocr_approval_for_provider(provider);
+        }
+    }
+    #[cfg(windows)]
+    fn revoke_ocr_approval_for_provider(&mut self, provider_id: &str) {
+        let suffix = format!(":{provider_id}");
+        self.ocr_approved_providers
+            .retain(|k| k != provider_id && !k.ends_with(&suffix));
     }
     pub(crate) fn revoke_vision_consent_for_bailian_workspace(&mut self) {
         if self
@@ -1858,7 +1887,7 @@ pub fn form(s: Studio, height: Signal<f32>) -> View {
                     .child(
                         view()
                             .gap(px(6.))
-                            .child(line("服务", 13., t.fg))
+                            .child(line("服务", 12., t.muted).font_weight(FontWeight::MEDIUM))
                             .child(
                                 action("选择服务", move || menu_open.update(|v| *v = !*v))
                                     .element_ref(&menu_anchor)
@@ -1951,7 +1980,7 @@ pub fn form(s: Studio, height: Signal<f32>) -> View {
                         v.child(
                             view()
                                 .gap(px(6.))
-                                .child(line("显示名称", 13., t.fg))
+                                .child(line("显示名称", 12., t.muted).font_weight(FontWeight::MEDIUM))
                                 .child(editor(
                                     "显示名称",
                                     "如本机 Ollama、公司网关（留空使用默认名）",
@@ -1966,7 +1995,7 @@ pub fn form(s: Studio, height: Signal<f32>) -> View {
                         .child(
                             view()
                                 .gap(px(6.))
-                                .child(line("接口地址", 13., t.fg))
+                                .child(line("接口地址", 12., t.muted).font_weight(FontWeight::MEDIUM))
                                 .child(editor(
                                     "接口地址",
                                     "https://example.com/v1/",
@@ -1984,12 +2013,39 @@ pub fn form(s: Studio, height: Signal<f32>) -> View {
                     .child(
                         view()
                             .gap(px(6.))
+                            .child(line("API Key", 12., t.muted).font_weight(FontWeight::MEDIUM))
                             .child(
                                 view()
                                     .flex_row()
                                     .items_center()
-                                    .justify_between()
-                                    .child(line("API Key", 13., t.fg))
+                                    .gap(px(8.))
+                                    .child(
+                                        view()
+                                            .relative()
+                                            .flex_1()
+                                            .min_w(px(0.))
+                                            .justify_center()
+                                            .child(
+                                                editor(
+                                                    "API Key",
+                                                    "",
+                                                    34.,
+                                                    move || secret.get(),
+                                                    move |val| secret.set(val.into()),
+                                                )
+                                                .masked(move || !show_secret.get())
+                                                .pr(px(38.)),
+                                            )
+                                            .child(
+                                                tool(
+                                                    "显示或隐藏密钥",
+                                                    "M2 12Q6 4 12 4T22 12Q18 20 12 20T2 12ZM15 12a3 3 0 1 1-6 0 3 3 0 1 1 6 0",
+                                                    move || show_secret.update(|v| *v = !*v),
+                                                )
+                                                .absolute()
+                                                .right(px(5.)),
+                                            ),
+                                    )
                                     .when_some(preset.key_url, |v, link| {
                                         let label = format!("获取 {} API Key", preset.name);
                                         v.child(
@@ -2000,35 +2056,14 @@ pub fn form(s: Studio, height: Signal<f32>) -> View {
                                                     }
                                                 });
                                             })
-                                            .px(px(3.))
-                                            .child(line(format!("{label} ↗"), 12., t.accent)),
+                                            .flex_none()
+                                            .h(px(34.))
+                                            .px(px(4.))
+                                            .gap(px(4.))
+                                            .child(line(label, 13., t.accent))
+                                            .child(glyph(EXTERNAL_LINK, t.accent, 14.)),
                                         )
                                     }),
-                            )
-                            .child(
-                                view()
-                                    .relative()
-                                    .justify_center()
-                                    .child(
-                                        editor(
-                                            "API Key",
-                                            "输入 API Key",
-                                            34.,
-                                            move || secret.get(),
-                                            move |val| secret.set(val.into()),
-                                        )
-                                        .masked(move || !show_secret.get())
-                                        .pr(px(38.)),
-                                    )
-                                    .child(
-                                        tool(
-                                            "显示或隐藏密钥",
-                                            "M2 12Q6 4 12 4T22 12Q18 20 12 20T2 12ZM15 12a3 3 0 1 1-6 0 3 3 0 1 1 6 0",
-                                            move || show_secret.update(|v| *v = !*v),
-                                        )
-                                        .absolute()
-                                        .right(px(5.)),
-                                    ),
                             ),
                     )
                     .child(

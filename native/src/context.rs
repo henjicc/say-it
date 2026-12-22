@@ -584,24 +584,13 @@ pub(crate) fn capture_screen_data_url(
 }
 
 #[cfg(windows)]
-pub(crate) fn recognize_window(
-    hwnd: isize,
-    app: &str,
-    valid: impl Fn() -> bool,
-) -> Result<Option<String>, &'static str> {
-    let Some(target) = screen_target_from_hwnd(hwnd, None) else {
-        return Ok(None);
-    };
-    if !target.app_name.eq_ignore_ascii_case(app) || !valid() {
-        return Ok(None);
-    }
-    let captured = screen_capture::capture_window_with_policy(hwnd, None, None, true)
-        .map_err(|_| "无法读取当前窗口，已跳过看屏识词")?;
-    if !valid() || screen_target_from_hwnd(hwnd, None).as_ref() != Some(&target) {
-        return Ok(None);
-    }
-    let blocks = crate::ocr::recognize(&captured.image)
-        .map_err(|_| "内置文字识别失败，请检查模型与服务中的屏幕文字")?;
+pub(crate) enum WindowOcrStage {
+    Ready(Option<String>),
+    DeferredPlugin(image::DynamicImage),
+}
+
+#[cfg(windows)]
+fn blocks_to_window_text(blocks: Vec<crate::ocr::OcrTextBlock>) -> Option<String> {
     let lines = ocr_layout::finalize_blocks(blocks);
     let mut text = String::new();
     // 与正式版 active_app_context::ocr 的图片文字预算一致，按整行保留以免拆断脱敏字段。
@@ -619,7 +608,56 @@ pub(crate) fn recognize_window(
         text.push_str(&block.text);
         used += next;
     }
-    Ok((!text.is_empty() && valid()).then_some(text))
+    (!text.is_empty()).then_some(text)
+}
+
+#[cfg(windows)]
+pub(crate) fn capture_or_recognize_window(
+    hwnd: isize,
+    app: &str,
+    defer_plugin: bool,
+    valid: impl Fn() -> bool,
+) -> Result<WindowOcrStage, &'static str> {
+    let Some(target) = screen_target_from_hwnd(hwnd, None) else {
+        return Ok(WindowOcrStage::Ready(None));
+    };
+    if !target.app_name.eq_ignore_ascii_case(app) || !valid() {
+        return Ok(WindowOcrStage::Ready(None));
+    }
+    let captured = screen_capture::capture_window_with_policy(hwnd, None, None, true)
+        .map_err(|_| "无法读取当前窗口，已跳过看屏识词")?;
+    if !valid() || screen_target_from_hwnd(hwnd, None).as_ref() != Some(&target) {
+        return Ok(WindowOcrStage::Ready(None));
+    }
+    if defer_plugin {
+        return Ok(WindowOcrStage::DeferredPlugin(captured.image));
+    }
+    let blocks = crate::ocr::recognize(&captured.image)
+        .map_err(|_| "内置文字识别失败，请检查模型与服务中的屏幕文字")?;
+    Ok(WindowOcrStage::Ready(
+        blocks_to_window_text(blocks).filter(|_| valid()),
+    ))
+}
+
+#[cfg(windows)]
+pub(crate) fn finalize_plugin_window_ocr(
+    spec: &crate::engine::cloud::PluginOcrSpec,
+    image: &image::DynamicImage,
+    cancel: &crate::cancellation::CancellationFlag,
+    mut on_notice: impl FnMut(String),
+) -> Result<Option<String>, &'static str> {
+    match crate::engine::cloud::recognize_plugin_ocr(spec, image, cancel) {
+        Ok(blocks) => Ok(blocks_to_window_text(blocks)),
+        Err(err) => {
+            if cancel.load(std::sync::atomic::Ordering::Acquire) {
+                return Ok(None);
+            }
+            on_notice(format!("屏幕文字插件识别失败（{err}），已降级为内置文字识别"));
+            let blocks = crate::ocr::recognize(image)
+                .map_err(|_| "内置文字识别失败，请检查模型与服务中的屏幕文字")?;
+            Ok(blocks_to_window_text(blocks))
+        }
+    }
 }
 
 #[cfg(windows)]

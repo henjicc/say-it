@@ -268,7 +268,16 @@ impl Picker {
             }),
             Self::MicHold => s.prefs.with(|p| p.mic_hold.label().into()),
             #[cfg(windows)]
-            Self::ScreenText => crate::ocr::LABEL.to_owned(),
+            Self::ScreenText => s.prefs.with(|p| {
+                if p.execution != crate::application::ExecutionMode::Local
+                    && !p.ocr_model.is_empty()
+                    && let Some(c) = p.ocr_plugins().find(|c| c.id == p.ocr_model)
+                {
+                    c.label
+                } else {
+                    crate::ocr::LABEL.to_owned()
+                }
+            }),
             Self::Microphone => s.prefs.with(|p| p.mic.clone()),
             Self::CaptionSource => s
                 .prefs
@@ -341,7 +350,7 @@ impl Picker {
             Self::Usage(task) => s
                 .prefs
                 .with(|p| {
-                    if p.route(task) == Some(services::FOLLOW) && p.default_service().is_some() {
+                    if p.route(task) == Some(services::FOLLOW) {
                         Some(services::FOLLOW.to_string())
                     } else {
                         p.online_label(task)
@@ -355,33 +364,44 @@ impl Picker {
                     local_options(s, task)
                         .into_iter()
                         .find(|name| name == selected)
-                        .unwrap_or_default()
+                        .unwrap_or_else(|| {
+                            if s.prefs.with(|p| p.execution != ExecutionMode::Local) {
+                                services::FOLLOW.to_string()
+                            } else {
+                                String::new()
+                            }
+                        })
                 }),
             Self::SubtitleModel => {
                 if s.prefs.with(|p| p.cloud_captions()) {
                     return Self::Usage(engine::Task::Translate).current(s);
                 }
                 if s.cloud_only() {
-                    return String::new();
+                    return services::FOLLOW.into();
                 }
                 let model = s.prefs.with(|p| p.subtitle_model());
-                model.label().into()
+                if s.available().local(model) == engine::Model::Current {
+                    model.label().into()
+                } else if s.prefs.with(|p| p.execution != ExecutionMode::Local) {
+                    services::FOLLOW.into()
+                } else {
+                    model.label().into()
+                }
             }
             Self::Polish => s.prefs.with(|p| {
                 if let Some(route) = p.dictation_route() {
+                    if route == services::FOLLOW {
+                        return services::FOLLOW.into();
+                    }
                     return p
                         .dictation_service()
-                        .map(|service| {
-                            if route == services::FOLLOW {
-                                services::FOLLOW.into()
-                            } else {
-                                service.title()
-                            }
-                        })
+                        .map(application::Service::title)
                         .unwrap_or_default();
                 }
                 if s.local_status(None) != engine::Model::Missing {
                     p.selection.local_polish.label().into()
+                } else if p.execution != ExecutionMode::Local {
+                    services::FOLLOW.into()
                 } else {
                     String::new()
                 }
@@ -404,7 +424,13 @@ impl Picker {
                 .map(|v| v.label().to_owned())
                 .to_vec()),
             #[cfg(windows)]
-            Self::ScreenText => Ok(vec![crate::ocr::LABEL.to_owned()]),
+            Self::ScreenText => Ok(s.prefs.with(|p| {
+                let mut opts = vec![crate::ocr::LABEL.to_owned()];
+                if p.execution != crate::application::ExecutionMode::Local {
+                    opts.extend(p.ocr_plugins().map(|c| c.label));
+                }
+                opts
+            })),
             Self::Microphone | Self::CaptionSource | Self::Font => {
                 unreachable!("系统设备和字体由后台加载")
             }
@@ -469,9 +495,7 @@ impl Picker {
                 {
                     return Ok(list);
                 }
-                if s.prefs.with_untracked(|p| p.default_service().is_some()) {
-                    list.insert(0, services::FOLLOW.into())
-                }
+                list.insert(0, services::FOLLOW.into());
                 list.extend(s.prefs.with(|p| {
                     p.services
                         .iter()
@@ -520,13 +544,37 @@ impl Picker {
             Self::Interpret(field) => field.choose(s, index, devices),
             #[cfg(windows)]
             Self::ScreenText => {
-                spawn(async move {
-                    match nsh_core::element::blocking(crate::ocr::verify).await {
-                        Ok(Ok(())) => {}
-                        Ok(Err(e)) => s.message.set(e),
-                        Err(e) => s.message.set(e.to_string()),
+                if index == 0 {
+                    s.prefs.update(|p| p.ocr_model.clear());
+                    spawn(async move {
+                        match nsh_core::element::blocking(crate::ocr::verify).await {
+                            Ok(Ok(())) => {}
+                            Ok(Err(e)) => s.message.set(e),
+                            Err(e) => s.message.set(e.to_string()),
+                        }
+                    });
+                } else {
+                    let chosen = entries.with_untracked(|items| items.get(index).cloned());
+                    if let Some(label) = chosen {
+                        let pending = s.prefs.with_untracked(|p| {
+                            let choice = p.ocr_plugins().find(|c| c.label == label)?;
+                            let approval_key = choice.ocr_approval_key();
+                            let needs_confirm = !p
+                                .ocr_approved_providers
+                                .iter()
+                                .any(|id| id == &approval_key);
+                            Some((choice.id, approval_key, choice.label, needs_confirm))
+                        });
+                        if let Some((id, provider, lbl, needs_confirm)) = pending {
+                            if needs_confirm {
+                                s.pending_ocr_switch.set(Some((id, provider, lbl)));
+                                s.modal.set(Some(OCR_CONFIRM_DIALOG));
+                            } else {
+                                s.prefs.update(|p| p.ocr_model = id);
+                            }
+                        }
                     }
-                });
+                }
             }
             Self::Microphone | Self::CaptionSource => devices.with(|items| {
                 let choice = &items[index];
@@ -735,6 +783,56 @@ impl Picker {
     }
 }
 
+#[cfg(windows)]
+pub const OCR_CONFIRM_DIALOG: (Page, usize) = (Page::Models, 19);
+
+#[cfg(windows)]
+pub fn ocr_confirm_dialog(s: Studio) -> View {
+    let t = theme();
+    let close = move || {
+        s.pending_ocr_switch.set(None);
+        s.modal.set(None);
+    };
+    let (model_id, provider_id, label) = s
+        .pending_ocr_switch
+        .get_untracked()
+        .unwrap_or_default();
+    let mid = stored(model_id);
+    let pid = stored(provider_id);
+    view()
+        .gap(px(16.))
+        .child(
+            line(
+                format!(
+                    "选择“{label}”后，场景感知会把当前窗口截图发送给该第三方供应商进行识别。确认后才会保存选择并发送截图。"
+                ),
+                13.5,
+                t.subtle,
+            )
+            .line_height(nsh_core::LineHeight::Multiple(1.6)),
+        )
+        .child(
+            view()
+                .flex_row()
+                .justify_end()
+                .gap(px(8.))
+                .child(secondary("取消", close))
+                .child(button("确认并使用", true, move || {
+                    let chosen_id = mid.get();
+                    let chosen_provider = pid.get();
+                    s.prefs.update(|p| {
+                        p.ocr_model = chosen_id;
+                        if !chosen_provider.is_empty()
+                            && !p.ocr_approved_providers.iter().any(|x| x == &chosen_provider)
+                        {
+                            p.ocr_approved_providers.push(chosen_provider);
+                        }
+                    });
+                    close();
+                })),
+        )
+}
+
 pub fn dropdown(s: Studio, kind: Picker) -> View {
     selector(s, kind, false)
 }
@@ -756,12 +854,8 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
             "AI 优化模型"
         }
         Picker::Polish if s.page.get_untracked() == Page::Models => services::DICTATION_POLISH,
+        Picker::Polish if s.layout.get_untracked() == Layout::Pro => "智能模型",
         Picker::Usage(engine::Task::Translate) if s.page.get_untracked() == Page::Models => "翻译",
-        Picker::Asr(Recognition::File)
-            if s.page.get_untracked() == Page::Transcript && s.tab.get_untracked() == 2 =>
-        {
-            "文件识别"
-        }
         Picker::Usage(task) if s.page.get_untracked() == Page::Assistant => {
             if task == engine::Task::Translate {
                 "翻译模型"
@@ -806,6 +900,7 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
     let inline = inline || kind == Picker::ClickCount;
     let compare = matches!(kind, Picker::Compare(_));
     let standalone = compare
+        || (kind == Picker::UiLocale && s.modal.get_untracked() == Some(crate::onboarding::DIALOG))
         || matches!(
             kind,
             Picker::HistoryType | Picker::HistoryStatus | Picker::Run | Picker::Ignored(..)
@@ -882,7 +977,15 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                     .then_some(i)
                 })
                 .collect::<Vec<_>>();
-            source_ids.with(|sources| ids.sort_by_key(|&id| sources[id]));
+            source_ids.with(|srcs| {
+                sources.with(|rows| {
+                    ids.sort_by_key(|&id| {
+                        let s_idx = srcs[id];
+                        let is_default = rows.get(s_idx).is_some_and(|r| r.tab == usize::MAX);
+                        (usize::from(!is_default), s_idx)
+                    });
+                });
+            });
             ids
         })
     });
@@ -949,7 +1052,7 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                         return by_key(m.provider);
                     }
                     if v == services::FOLLOW || v == "不选择模型" {
-                        return 0;
+                        return index(usize::MAX);
                     }
                     if let Some(svc) = p.services.iter().find(|svc| svc.title() == v) {
                         return svc.provider_id.as_deref().map_or_else(|| index(2), by_key);
@@ -1288,21 +1391,92 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
         })
         .hover(move |v| v.bg(rgb(t.well)).border_color(rgb(t.line)))
         .when(screen_text, |v| {
-            v.child(crate::provider::brand("local", 15.))
+            v.child(dynamic(move || {
+                let id = selected.with(|name| {
+                    #[cfg(windows)]
+                    if name != crate::ocr::LABEL
+                        && let Some(c) =
+                            s.prefs.with(|p| p.ocr_plugins().find(|c| &c.label == name))
+                    {
+                        return c.provider;
+                    }
+                    "local".to_owned()
+                });
+                crate::provider::brand(&id, 15.)
+            }))
         })
         .when(model && !compare && !toolbar, |v| {
             v.child(dynamic(move || {
-                if matches!(kind, Picker::Asr(_))
-                    && let Some(m) = selected.with(|name| engine::cloud::by_label(name))
-                {
-                    crate::provider::brand(&m.provider_id, 15.)
-                } else if translation
-                    && let Some(m) =
-                        engine::cloud::translations().find(|m| selected.with(|v| v == m.label))
-                {
-                    crate::provider::brand(m.provider, 15.)
+                let brand_id = selected.with(|name| {
+                    if name.is_empty()
+                        || name == services::FOLLOW
+                        || name == "不选择模型"
+                        || name == "请选择模型"
+                    {
+                        return None;
+                    }
+                    if matches!(kind, Picker::Asr(_))
+                        && let Some(m) = engine::cloud::by_label(name)
+                    {
+                        return Some(m.provider_id.clone());
+                    }
+                    if translation
+                        && let Some(m) = engine::cloud::translations().find(|m| name == m.label)
+                    {
+                        return Some(m.provider.to_owned());
+                    }
+                    let usage = match kind {
+                        Picker::Asr(u) => Some(u),
+                        _ => None,
+                    };
+                    if let Some(choice) = s.prefs.with(|p| {
+                        if matches!(kind, Picker::Asr(_)) || translation {
+                            p.plugin_choices(usage).find(|m| &m.label == name)
+                        } else {
+                            None
+                        }
+                    }) {
+                        return Some(choice.provider);
+                    }
+                    if let Some(brand) = s.prefs.with(|p| {
+                        if let Some((pid, lbl)) = p.pending_default()
+                            && name == lbl
+                        {
+                            return Some(pid.to_owned());
+                        }
+                        let svc = p.services.iter().find(|svc| &svc.title() == name)?;
+                        if svc.endpoint.starts_with("acp:") {
+                            return Some(
+                                p.find_acp_provider(svc)
+                                    .map(|cp| cp.kind.clone())
+                                    .unwrap_or_else(|| svc.endpoint.clone()),
+                            );
+                        }
+                        if let Some(pid) = svc.provider_id.as_deref() {
+                            return Some(
+                                p.custom_providers
+                                    .iter()
+                                    .find(|cp| cp.id == pid)
+                                    .map(|cp| cp.kind.clone())
+                                    .unwrap_or_else(|| pid.to_owned()),
+                            );
+                        }
+                        Some(services::service_adapter(svc).to_owned())
+                    }) {
+                        return Some(brand);
+                    }
+                    if SpeechModel::ALL
+                        .into_iter()
+                        .any(|m| name == m.title(Recognition::Dictation) || name == m.title(Recognition::File))
+                        || Polish::ALL.into_iter().any(|m| name == m.label())
+                    {
+                        return Some("local".to_owned());
+                    }
+                    None
+                });
+                if let Some(id) = brand_id {
+                    crate::provider::brand(&id, 15.)
                 } else {
-                    // 供应商无法解析时不显示通用图标，占位文字保持与其他值控件相同的起始位置。
                     view()
                 }
             }))
@@ -1410,9 +1584,16 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
         } else if inline {
             trigger.max_w(relative(1.))
         } else if standalone {
+            let w = if kind == Picker::Run {
+                280.
+            } else if kind == Picker::UiLocale {
+                144.
+            } else {
+                160.
+            };
             trigger
-                .w(px(if kind == Picker::Run { 280. } else { 160. }))
-                .max_w(px(if kind == Picker::Run { 280. } else { 160. }))
+                .w(px(w))
+                .max_w(px(w))
                 .h(px(28.))
                 .justify_between()
         } else {
@@ -1537,37 +1718,119 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                     let items = entries.get();
                     let current = selected.get();
                     let highlighted = cursor.get();
-                    view()
-                        .flex_col()
-                        .when(model && !ids.is_empty(), |v| {
-                            v.child(
-                                view()
-                                    .h(px(30.))
-                                    .px(px(12.))
-                                    .gap(px(6.))
-                                    .items_center()
-                                    .flex_row()
-                                    .child(icon(Page::Models, t.subtle, 14.))
-                                    .child(line(&source_name(provider.get()), 12., t.subtle)),
-                            )
-                        })
-                        .when(ids.is_empty(), |v| {
-                            v.child(view().px(px(12.)).py(px(8.)).child(line(
-                                if loading.get() {
-                                    "加载中…"
-                                } else if model {
-                                    "没有符合条件的模型"
+                    let mut rows_out = Vec::<AnyElement>::new();
+                    let mut last_group = None::<usize>;
+                    for &i in &ids {
+                        if model {
+                            let grp = source_ids.with(|s_ids| s_ids[i]);
+                            if last_group != Some(grp) {
+                                let is_first = last_group.is_none();
+                                last_group = Some(grp);
+                                let (grp_tab, grp_brand, grp_name) = sources.with(|rows| {
+                                    let r = &rows[grp];
+                                    (r.tab, r.brand.clone(), r.name.clone())
+                                });
+                                let has_token_price = !matches!(kind, Picker::Asr(_))
+                                    && ids.iter().any(|&idx| {
+                                        source_ids.with(|s_ids| s_ids[idx] == grp)
+                                            && s.prefs.with(|p| {
+                                                p.services
+                                                    .iter()
+                                                    .find(|svc| svc.title() == items[idx])
+                                                    .and_then(|svc| {
+                                                        crate::provider::llm_price(
+                                                            services::service_adapter(svc),
+                                                            &svc.model,
+                                                        )
+                                                    })
+                                                    .is_some()
+                                            })
+                                    });
+                                let header_icon = if grp_tab == usize::MAX {
+                                    view().child(glyph(icon_path(Page::Assistant), t.subtle, 14.))
+                                } else if grp_tab == crate::plugins::TAB {
+                                    view().child(glyph(crate::plugins::ICON, t.subtle, 14.))
+                                } else if !grp_brand.is_empty() {
+                                    crate::provider::brand(&grp_brand, 14.)
                                 } else {
-                                    "无匹配结果"
-                                },
-                                13.,
-                                t.muted,
-                            )))
-                        })
-                        .children(ids.into_iter().map(|i| {
-                            let active = highlighted == Some(i);
-                            let title = label(&items[i]);
-                            let option = element_ref();
+                                    view().child(icon(Page::Models, t.subtle, 14.))
+                                };
+                                rows_out.push(
+                                    view()
+                                        .when(!is_first, |v| {
+                                            v.mt(px(4.)).pt(px(4.)).border_t_1().border_color(rgb(t.line))
+                                        })
+                                        .child(
+                                            view()
+                                                .h(px(30.))
+                                                .px(px(12.))
+                                                .gap(px(6.))
+                                                .items_center()
+                                                .justify_between()
+                                                .flex_row()
+                                                .child(
+                                                    view()
+                                                        .flex_row()
+                                                        .items_center()
+                                                        .gap(px(6.))
+                                                        .min_w(px(0.))
+                                                        .child(header_icon)
+                                                        .child(line(&grp_name, 12., t.subtle).truncate()),
+                                                )
+                                                .when(has_token_price, |v| {
+                                                    v.child(line("每百万 token 输入 / 输出", 11.5, t.subtle))
+                                                }),
+                                        )
+                                        .into_element(),
+                                );
+                            }
+                        }
+                        let active = highlighted == Some(i);
+                        let title = label(&items[i]);
+                        let option = element_ref();
+                        let (price_text, is_acp_badge) = if model {
+                            let item_name = items[i].as_str();
+                            if matches!(kind, Picker::Asr(_)) {
+                                if let Some(m) = engine::cloud::by_label(item_name) {
+                                    (crate::provider::asr_price(&m.id), false)
+                                } else if SpeechModel::ALL.into_iter().any(|m| {
+                                    item_name == m.title(Recognition::Dictation)
+                                        || item_name == m.title(Recognition::File)
+                                }) {
+                                    (Some("免费"), false)
+                                } else {
+                                    (None, false)
+                                }
+                            } else if translation
+                                && let Some(m) =
+                                    engine::cloud::translations().find(|m| m.label == item_name)
+                            {
+                                (crate::provider::translation_price(m.id), false)
+                            } else {
+                                s.prefs.with(|p| {
+                                    if let Some(svc) =
+                                        p.services.iter().find(|svc| svc.title() == item_name)
+                                    {
+                                        if svc.endpoint.starts_with("acp:") {
+                                            (None, true)
+                                        } else {
+                                            (
+                                                crate::provider::llm_price(
+                                                    services::service_adapter(svc),
+                                                    &svc.model,
+                                                ),
+                                                false,
+                                            )
+                                        }
+                                    } else {
+                                        (None, false)
+                                    }
+                                })
+                            }
+                        } else {
+                            (None, false)
+                        };
+                        rows_out.push(
                             action(title, move || commit(i))
                                 .disabled(!selectable(i))
                                 .when(model, |v| v.tooltip(line(title, 12., t.fg)))
@@ -1593,7 +1856,7 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                                 .when(active, |v| {
                                     v.bg(rgb(accent())).hover(|v| v.bg(rgb(accent())))
                                 })
-                                .when(!active, |v| v.hover(move |v| v.bg(rgb(t.soft))))
+                                .when(!active, |v| v.hover(move |v| v.bg(rgb(t.hover))))
                                 .when(screen_text, |v| {
                                     v.child(crate::provider::brand("local", 15.))
                                 })
@@ -1603,6 +1866,13 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                                         .truncate()
                                         .flex_1(),
                                 )
+                                .when_some(price_text, |v, price| {
+                                    v.child(line(
+                                        price,
+                                        12.,
+                                        if active { on_accent() } else { t.subtle },
+                                    ))
+                                })
                                 .when(matches!(kind, Picker::Asr(_)), |v| {
                                     v.child(
                                         view()
@@ -1611,7 +1881,7 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                                             .border_color(rgb(if active {
                                                 on_accent()
                                             } else {
-                                                t.edge
+                                                t.line
                                             }))
                                             .px(px(6.))
                                             .py(px(2.))
@@ -1622,7 +1892,26 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                                                     "实时"
                                                 },
                                                 11.,
-                                                if active { on_accent() } else { t.muted },
+                                                if active { on_accent() } else { t.subtle },
+                                            )),
+                                    )
+                                })
+                                .when(is_acp_badge, |v| {
+                                    v.child(
+                                        view()
+                                            .rounded(px(4.))
+                                            .border_1()
+                                            .border_color(rgb(if active {
+                                                on_accent()
+                                            } else {
+                                                t.line
+                                            }))
+                                            .px(px(6.))
+                                            .py(px(2.))
+                                            .child(line(
+                                                "ACP",
+                                                10.,
+                                                if active { on_accent() } else { t.subtle },
                                             )),
                                     )
                                 })
@@ -1635,7 +1924,25 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                                             .bg(rgb(on_accent())),
                                     )
                                 })
-                        }))
+                                .into_element(),
+                        );
+                    }
+                    view()
+                        .flex_col()
+                        .when(ids.is_empty(), |v| {
+                            v.child(view().px(px(12.)).py(px(8.)).child(line(
+                                if loading.get() {
+                                    "加载中…"
+                                } else if model {
+                                    "没有符合条件的模型"
+                                } else {
+                                    "无匹配结果"
+                                },
+                                13.,
+                                t.muted,
+                            )))
+                        })
+                        .children(rows_out)
                 }));
             let panel = view()
                 .flex_col()
@@ -1744,10 +2051,13 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                             .h(px(32.))
                             .when(active, |v| v.bg(rgb(t.hover)))
                             .when(!compact, |v| {
+                                if source.tab == usize::MAX {
+                                    return v.child(glyph(icon_path(Page::Assistant), t.subtle, 14.));
+                                }
                                 if source.tab == crate::plugins::TAB {
                                     return v.child(glyph(crate::plugins::ICON, t.muted, 14.));
                                 }
-                                if !source.brand.is_empty() && source.tab != 1 {
+                                if !source.brand.is_empty() {
                                     return v.child(crate::provider::brand(&source.brand, 14.));
                                 }
                                 v.child(glyph(

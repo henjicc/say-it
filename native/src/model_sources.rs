@@ -17,24 +17,141 @@ pub(super) struct Source {
     ready: Option<bool>,
 }
 
+fn pinyin_sort_key(raw_name: &str) -> (u8, u8, String) {
+    let stripped = raw_name
+        .strip_prefix("专用翻译模型 · ")
+        .or_else(|| raw_name.strip_prefix("Dedicated Translation · "))
+        .unwrap_or(raw_name)
+        .trim();
+    let Some(first) = stripped.chars().next() else {
+        return (b'~', 2, String::new());
+    };
+    if first.is_ascii_alphabetic() {
+        return (
+            first.to_ascii_uppercase() as u8,
+            1,
+            stripped.to_lowercase(),
+        );
+    }
+    if first.is_ascii_digit() {
+        return (b'0', first as u8, stripped.to_lowercase());
+    }
+    let known = match stripped {
+        s if s.starts_with("阿") => Some((b'A', "aliyun")),
+        s if s.starts_with("百") | s.starts_with("本") => Some((b'B', "ben")),
+        s if s.starts_with("豆") => Some((b'D', "dou")),
+        s if s.starts_with("硅") => Some((b'G', "guiji")),
+        s if s.starts_with("火") | s.starts_with("华") => Some((b'H', "huoshan")),
+        s if s.starts_with("阶") | s.starts_with("京") => Some((b'J', "jie")),
+        s if s.starts_with("扣") | s.starts_with("快") => Some((b'K', "kuai")),
+        s if s.starts_with("零") => Some((b'L', "ling")),
+        s if s.starts_with("魔") | s.starts_with("秘") => Some((b'M', "mo")),
+        s if s.starts_with("七") | s.starts_with("千") => Some((b'Q', "qian")),
+        s if s.starts_with("商") | s.starts_with("深") => Some((b'S', "shen")),
+        s if s.starts_with("天") | s.starts_with("腾") | s.starts_with("通") => Some((b'T', "teng")),
+        s if s.starts_with("网") | s.starts_with("文") | s.starts_with("无") => Some((b'W', "wen")),
+        s if s.starts_with("小") | s.starts_with("星") | s.starts_with("讯") => Some((b'X', "xiao")),
+        s if s.starts_with("月") | s.starts_with("云") => Some((b'Y', "yue")),
+        s if s.starts_with("智") | s.starts_with("字") | s.starts_with("自") => Some((b'Z', "zhipu")),
+        _ => None,
+    };
+    if let Some((initial, py)) = known {
+        return (initial, 0, format!("{py}:{stripped}"));
+    }
+    #[cfg(windows)]
+    if ('\u{4e00}'..='\u{9fff}').contains(&first) {
+        if let Some(initial) = win_pinyin_initial(first) {
+            return (initial, 0, stripped.to_owned());
+        }
+    }
+    if ('\u{4e00}'..='\u{9fff}').contains(&first) {
+        return (b'Z', 0, stripped.to_owned());
+    }
+    (b'~', 2, stripped.to_lowercase())
+}
+
+#[cfg(windows)]
+fn win_pinyin_initial(ch: char) -> Option<u8> {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CompareStringEx(
+            locale_name: *const u16,
+            cmp_flags: u32,
+            string1: *const u16,
+            cch_count1: i32,
+            string2: *const u16,
+            cch_count2: i32,
+            version_information: *const core::ffi::c_void,
+            reserved: *const core::ffi::c_void,
+            lparam: isize,
+        ) -> i32;
+    }
+    const CSTR_EQUAL: i32 = 2;
+    const CSTR_GREATER_THAN: i32 = 3;
+    // "zh-CN_pronnl\0" UTF-16
+    const LOCALE: &[u16] = &[
+        b'z' as u16, b'h' as u16, b'-' as u16, b'C' as u16, b'N' as u16,
+        b'_' as u16, b'p' as u16, b'r' as u16, b'o' as u16, b'n' as u16,
+        b'n' as u16, b'l' as u16, 0,
+    ];
+    const BOUNDARIES: &[(u8, u16)] = &[
+        (b'A', '阿' as u16),
+        (b'B', '八' as u16),
+        (b'C', '擦' as u16),
+        (b'D', '哒' as u16),
+        (b'E', '妸' as u16),
+        (b'F', '发' as u16),
+        (b'G', '旮' as u16),
+        (b'H', '哈' as u16),
+        (b'J', '击' as u16),
+        (b'K', '咔' as u16),
+        (b'L', '拉' as u16),
+        (b'M', '妈' as u16),
+        (b'N', '拿' as u16),
+        (b'O', '哦' as u16),
+        (b'P', '趴' as u16),
+        (b'Q', '七' as u16),
+        (b'R', '然' as u16),
+        (b'S', '仨' as u16),
+        (b'T', '他' as u16),
+        (b'W', '挖' as u16),
+        (b'X', '夕' as u16),
+        (b'Y', '丫' as u16),
+        (b'Z', '匝' as u16),
+    ];
+    let target = [ch as u16];
+    for &(letter, boundary) in BOUNDARIES.iter().rev() {
+        let bound = [boundary];
+        let cmp = unsafe {
+            CompareStringEx(
+                LOCALE.as_ptr(),
+                0,
+                target.as_ptr(),
+                1,
+                bound.as_ptr(),
+                1,
+                core::ptr::null(),
+                core::ptr::null(),
+                0,
+            )
+        };
+        if cmp == CSTR_GREATER_THAN || cmp == CSTR_EQUAL {
+            return Some(letter);
+        }
+    }
+    Some(b'A')
+}
+
 // 来源顺序按稳定 ID 保存，增删服务或切换语言都不能改变路由 ID。
-fn rank(order: &[String], key: &str, name: &str) -> (usize, String) {
+fn rank(order: &[String], key: &str, name: &str) -> (usize, (u8, u8, String), String) {
     if let Some(i) = order.iter().position(|saved| saved == key) {
-        return (i + 1, String::new());
+        return (i + 1, (0, 0, String::new()), String::new());
     }
     if key == LOCAL {
-        return (0, String::new());
+        return (0, (0, 0, String::new()), String::new());
     }
     let title = crate::i18n::t(name);
-    let sort = match title.as_ref() {
-        "阿里云百炼" => "aliyun",
-        "硅基流动" => "guiji",
-        "火山引擎" => "huoshan",
-        "小米 MiMo" => "xiaomi",
-        "智谱 AI" => "zhipu",
-        _ => title.as_ref(),
-    };
-    (usize::MAX, sort.to_lowercase())
+    (usize::MAX, pinyin_sort_key(title.as_ref()), key.to_owned())
 }
 
 pub(super) fn picker_sources(p: &Preferences) -> Vec<Source> {
@@ -46,7 +163,13 @@ pub(super) fn picker_sources(p: &Preferences) -> Vec<Source> {
         ready: None,
     };
     let mut rows = vec![fixed(0, "全部")];
-    rows.extend(sources(p, 0));
+    rows.extend(sources(p, 0).into_iter().map(|mut src| {
+        if src.tab == 1 {
+            src.name = "本地".into();
+        }
+        src
+    }));
+    rows.push(fixed(usize::MAX, "默认"));
     rows.push(fixed(2, "大模型服务"));
     rows.push(fixed(crate::plugins::TAB, "插件"));
     rows
@@ -194,15 +317,7 @@ pub(super) fn list(s: Studio, open: Signal<bool>) -> View {
                                 || s.active_custom_provider.get().as_deref()
                                     == Some(src.key.as_str()));
                         let key = src.key.clone();
-                        let graphic = if tab == 1 {
-                            view().child(glyph(
-                                "M3 4h18v6H3zM3 14h18v6H3zM6 7h1M6 17h1",
-                                if selected { t.accent } else { t.muted },
-                                15.,
-                            ))
-                        } else {
-                            crate::provider::brand(&src.brand, 15.)
-                        };
+                        let graphic = crate::provider::brand(&src.brand, 15.);
                         workspace::node(&src.name, selected, graphic, move || {
                             if tab == CUSTOM_TAB {
                                 s.active_custom_provider.set(Some(key.clone()));
