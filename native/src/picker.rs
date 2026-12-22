@@ -329,6 +329,7 @@ impl Picker {
             Self::DefaultModel => s.prefs.with(|p| {
                 p.default_service()
                     .map(application::Service::title)
+                    .or_else(|| p.pending_default().map(|(_, label)| label.to_owned()))
                     .unwrap_or_default()
             }),
             Self::Usage(task) => s

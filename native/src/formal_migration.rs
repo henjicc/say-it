@@ -2,7 +2,8 @@ use crate::application::{Preferences, Recognition};
 use serde_json::{Map, Value};
 use std::path::PathBuf;
 
-const MARKER: &str = "formal_preferences_import_v10";
+const MARKER: &str = "formal_preferences_import_v11";
+const INDICATOR_IMPORTED: &str = "formal_preferences_import_v10";
 const ROUTES_IMPORTED: &str = "formal_preferences_import_v9";
 const BASE_IMPORTED: &str = "formal_preferences_import_v8";
 const PREVIOUS_MARKER: &str = "formal_preferences_import_v7";
@@ -22,16 +23,19 @@ pub(crate) fn import_once(
         serde_json::to_value(&current).map_err(|e| format!("当前偏好编码失败：{e}"))?;
     let fresh_value = serde_json::to_value(fresh).map_err(|e| format!("默认偏好编码失败：{e}"))?;
     let mut target = current_value.clone();
-    if nsh_core::storage::Storage::get_item(ROUTES_IMPORTED).is_none() {
-        if nsh_core::storage::Storage::get_item(BASE_IMPORTED).is_none() {
-            apply_mapping(&mut target, &current_value, &fresh_value, &state);
-            repair_v7_cloud_asr(&mut target, &fresh_value, &state);
+    if nsh_core::storage::Storage::get_item(INDICATOR_IMPORTED).is_none() {
+        if nsh_core::storage::Storage::get_item(ROUTES_IMPORTED).is_none() {
+            if nsh_core::storage::Storage::get_item(BASE_IMPORTED).is_none() {
+                apply_mapping(&mut target, &current_value, &fresh_value, &state);
+                repair_v7_cloud_asr(&mut target, &fresh_value, &state);
+            }
+            copy_transcription_model(&mut target, &current_value, &fresh_value, &state);
         }
-        copy_transcription_model(&mut target, &current_value, &fresh_value, &state);
+        copy_indicator(&mut target, &current_value, &fresh_value, &state);
     }
-    copy_indicator(&mut target, &current_value, &fresh_value, &state);
-    let imported: Preferences =
+    let mut imported: Preferences =
         serde_json::from_value(target).map_err(|e| format!("正式版偏好迁移失败：{e}"))?;
+    copy_default_llm(&mut imported, &state);
     if imported == current {
         nsh_core::storage::Storage::set_item(MARKER, "no-compatible-settings")
             .map_err(|e| format!("迁移标记写入失败：{e}"))?;
@@ -41,7 +45,7 @@ pub(crate) fn import_once(
 }
 
 pub(crate) fn mark_imported() -> Result<(), String> {
-    nsh_core::storage::Storage::set_item(MARKER, "v10")
+    nsh_core::storage::Storage::set_item(MARKER, "v11")
         .map_err(|e| format!("迁移标记写入失败：{e}"))
 }
 
@@ -567,6 +571,73 @@ fn copy_local_model_modes(target: &mut Value, current: &Value, fresh: &Value, st
     }
 }
 
+fn default_profile<'a>(state: &'a Value, usage: &str) -> Option<&'a Value> {
+    let id = state.pointer("/providers/defaults")?.get(usage)?.as_str()?;
+    if id.is_empty() {
+        return None;
+    }
+    state
+        .pointer("/providers/profiles")?
+        .as_array()?
+        .iter()
+        .find(|profile| profile.get("id").and_then(Value::as_str) == Some(id))
+}
+
+// 正式版为用户添加的服务分配独立 ID，原生内置服务按适配器定位。
+// 只记住官方目录内的选择，不导入地址、凭据，也不替已登录的测试版账号指定默认服务。
+fn copy_default_llm(p: &mut Preferences, state: &Value) {
+    use crate::services::{self, DEFAULT_MODEL};
+    if p.execution == crate::application::ExecutionMode::Local
+        || p.selection.routes.contains_key(DEFAULT_MODEL)
+    {
+        return;
+    }
+    let Some(profile) = default_profile(state, "llm") else {
+        return;
+    };
+    if profile["enabled"] == false {
+        return;
+    }
+    let kind = profile["kind"].as_str().unwrap_or_default();
+    let adapter = kind.strip_prefix("llm:").unwrap_or(kind);
+    let Some((pid, _)) = crate::engine::cloud::PROVIDERS
+        .into_iter()
+        .find(|(pid, _)| services::provider_adapter(pid) == Some(adapter))
+    else {
+        return;
+    };
+    if p.provider_llm_ready(pid) || p.custom_providers.iter().any(|cp| cp.id == pid) {
+        return;
+    }
+    let config = &profile["config"];
+    if let Some(raw) = config["endpoint"].as_str().filter(|s| !s.trim().is_empty())
+        && services::endpoint_url(raw).ok().as_deref() != services::official_llm_endpoint(adapter)
+    {
+        return;
+    }
+    let Some(model) = config["model"].as_str().map(str::trim) else {
+        return;
+    };
+    let Some(rec) = crate::provider::recommended_llm_models(adapter)
+        .iter()
+        .find(|m| m.id == model)
+    else {
+        return;
+    };
+    let key = Preferences::llm_visibility_key(pid, model);
+    if !p
+        .asr_visibility
+        .get(&key)
+        .copied()
+        .unwrap_or(rec.shown_by_default.unwrap_or(true))
+    {
+        return;
+    }
+    p.selection
+        .routes
+        .insert(DEFAULT_MODEL.into(), format!("provider:{pid}:{model}"));
+}
+
 // 正式版「录音转写」由默认识别供应商保存，和会议录音的自动转写分别处理。
 fn copy_transcription_model(target: &mut Value, current: &Value, fresh: &Value, state: &Value) {
     if current.pointer("/recognition/File").is_some()
@@ -574,21 +645,7 @@ fn copy_transcription_model(target: &mut Value, current: &Value, fresh: &Value, 
     {
         return;
     }
-    let Some(id) = state
-        .pointer("/providers/defaults/asr")
-        .and_then(Value::as_str)
-        .filter(|id| !id.is_empty())
-    else {
-        return;
-    };
-    let model = state
-        .pointer("/providers/profiles")
-        .and_then(Value::as_array)
-        .and_then(|profiles| {
-            profiles
-                .iter()
-                .find(|profile| profile.get("id").and_then(Value::as_str) == Some(id))
-        })
+    let model = default_profile(state, "asr")
         .and_then(|profile| profile.pointer("/config/transcription/model"));
     if let Some(id) = model.and_then(Value::as_str) {
         let local = native_speech_model(id.trim()).is_some();
@@ -1377,6 +1434,41 @@ mod tests {
         apply_mapping(&mut target, &current, &current, &state);
         let imported: Preferences = serde_json::from_value(target).unwrap();
         assert_eq!(imported.assistant.reasoning, crate::services::Thinking::Off);
+    }
+
+    #[test]
+    fn default_llm_uses_the_builtin_adapter_without_importing_access() {
+        use crate::services::{DEFAULT_MODEL, DICTATION_POLISH, FOLLOW};
+        let mut p = Preferences::default();
+        let state = serde_json::json!({"providers":{
+            "defaults":{"llm":"llm-example"},
+            "profiles":[{"id":"llm-example","kind":"llm:deepseek","enabled":true,
+                "config":{"model":"deepseek-flash"}}]
+        }});
+        copy_default_llm(&mut p, &state);
+        assert_eq!(p.pending_default().unwrap().0, "llm-deepseek");
+        assert!(p.default_service().is_none());
+        assert!(p.asr_keys.is_empty());
+        p.selection
+            .routes
+            .insert(DICTATION_POLISH.into(), FOLLOW.into());
+        p.polish = true;
+        p.style.translate = true;
+        p.selection.shared_translation = true;
+        p.selection
+            .routes
+            .insert(crate::engine::Task::Translate.usage().into(), FOLLOW.into());
+        crate::provider::apply_secret_saved(&mut p, "llm-deepseek");
+        assert_eq!(p.default_service().unwrap().model, "deepseek-flash");
+        assert!(!p.polish);
+        assert!(!p.style.translate);
+        let mut existing = Preferences::default();
+        existing
+            .selection
+            .routes
+            .insert(DEFAULT_MODEL.into(), "existing".into());
+        copy_default_llm(&mut existing, &state);
+        assert_eq!(existing.selection.routes[DEFAULT_MODEL], "existing");
     }
 
     #[test]

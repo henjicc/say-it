@@ -452,6 +452,20 @@ fn uses(s: Studio, pro: bool) -> View {
         .child(group("文本处理"))
         .child(dropdown(s, Picker::DefaultModel))
         .child(when(
+            move || s.prefs.with(|p| p.pending_default().is_some()),
+            move || {
+                view().child(line(
+                    crate::i18n::tr3(
+                        "所选大模型不可用，请检查密钥和模型显示设置",
+                        "所選大模型無法使用，請檢查金鑰和模型顯示設定",
+                        "Selected model unavailable. Check its API key and visibility.",
+                    ),
+                    12.,
+                    theme().subtle,
+                ))
+            },
+        ))
+        .child(when(
             move || s.prefs.with(|p| p.execution == ExecutionMode::Local),
             move || {
                 slide(

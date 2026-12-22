@@ -60,11 +60,12 @@ fn sources(p: &Preferences, selected: usize) -> Vec<Source> {
         brand: LOCAL.into(),
         ready: None,
     }];
+    let pending = p.pending_default().map(|(id, _)| id);
     for (index, (key, name)) in PROVIDERS.into_iter().enumerate() {
         let ready = p.asr_keys.contains(key)
             || (key == "volcengine" && p.asr_keys.contains("volcengine:arkApiKey"));
         let tab = FIRST + index;
-        if index < 4 || ready || tab == selected {
+        if index < 4 || ready || tab == selected || pending == Some(key) {
             rows.push(Source {
                 key: key.into(),
                 tab,

@@ -650,7 +650,7 @@ impl Preferences {
         match target {
             ExecutionMode::Custom => {}
             ExecutionMode::Cloud => {
-                if self.default_service().is_none()
+                if !self.selection.routes.contains_key(DEFAULT_MODEL)
                     && let Some(service) = self.services.first()
                 {
                     self.selection
@@ -761,6 +761,18 @@ impl Preferences {
                 .map(String::as_str)
                 .unwrap_or(FOLLOW),
         )
+    }
+
+    pub(crate) fn pending_default(&self) -> Option<(&str, &'static str)> {
+        if self.execution == ExecutionMode::Local || self.default_service().is_some() {
+            return None;
+        }
+        let route = self.selection.routes.get(DEFAULT_MODEL)?;
+        let (pid, model) = route.strip_prefix("provider:")?.split_once(':')?;
+        let entry = crate::provider::recommended_llm_models(provider_adapter(pid)?)
+            .iter()
+            .find(|m| m.id == model)?;
+        Some((pid, entry.label.as_str()))
     }
 
     pub fn default_service(&self) -> Option<&Service> {
@@ -975,7 +987,12 @@ impl Preferences {
         }
         let mut next_services = manual_legacy;
         next_services.extend(generated);
-        self.services = next_services;
+        if self.pending_default().is_some() {
+            // 补填密钥会令跟随默认模型的用途首次可用，沿用手动切换模型时的授权检查。
+            self.change_models(|p| p.services = next_services);
+        } else {
+            self.services = next_services;
+        }
     }
 }
 
