@@ -438,8 +438,8 @@ fn Preview() -> impl IntoElement {
             | "pluginkey" | "pluginactions"),
         ) => crate::plugins::sample(s, mode),
         Some(
-            mode @ ("volckeys" | "addcloud" | "addcustom" | "addagent" | "addagentclaude"
-            | "acpready" | "acpclaude" | "llmpicker"),
+            mode @ ("volckeys" | "addcloud" | "addcustom" | "addagent" | "addagentclaude" | "addagentcustom"
+            | "acpready" | "acpclaude" | "llmpicker" | "customllm"),
         ) => {
             s.prefs.update(|p| {
                 p.asr_keys.insert("bailian".into());
@@ -509,10 +509,23 @@ fn Preview() -> impl IntoElement {
                         ..Default::default()
                     }),
                 });
+                if mode == "customllm" {
+                    p.custom_providers.push(application::CustomProvider {
+                        id: "llm-custom-demo".into(),
+                        kind: "llm:custom".into(),
+                        display_name: "本机 Ollama".into(),
+                        endpoint: "http://localhost:11434/v1/chat/completions".into(),
+                        ..Default::default()
+                    });
+                }
                 p.sync_provider_services();
             });
             match mode {
-                "addcloud" | "addcustom" | "addagent" | "addagentclaude" => {
+                "customllm" => {
+                    s.active_custom_provider.set(Some("llm-custom-demo".into()));
+                    s.tab.set(crate::provider::CUSTOM_TAB);
+                }
+                "addcloud" | "addcustom" | "addagent" | "addagentclaude" | "addagentcustom" => {
                     s.modal.set(Some((Page::Models, 0)));
                 }
                 "acpready" => {

@@ -585,49 +585,20 @@ pub(crate) fn set_provider_keep_loaded(
     ))
 }
 
-const DEFAULT_CUSTOM_LLM_NAMES: &[&str] = &[
-    "自定义 OpenAI 兼容接口",
-    "自訂 OpenAI 相容介面",
-    "Custom OpenAI-Compatible API",
-];
-
-fn has_provider_display_name(
+fn provider_names(
     settings: &crate::providers::ProviderSettings,
-    name: &str,
-    skip_idx: Option<usize>,
-) -> bool {
-    settings.profiles.iter().enumerate().any(|(idx, item)| {
-        skip_idx != Some(idx) && item.display_name.trim().eq_ignore_ascii_case(name)
-    })
+) -> impl Iterator<Item = (&str, &str)> + Clone {
+    settings
+        .profiles
+        .iter()
+        .map(|p| (p.id.as_str(), p.display_name.as_str()))
 }
 
 fn resolve_new_custom_provider_name(
     settings: &crate::providers::ProviderSettings,
     raw_name: &str,
 ) -> Result<String, String> {
-    let trimmed = raw_name.trim();
-    if trimmed.is_empty() {
-        return Err("供应商名称不能为空".to_string());
-    }
-    if trimmed.chars().count() > 80 {
-        return Err("供应商名称不能超过 80 个字符".to_string());
-    }
-    if !has_provider_display_name(settings, trimmed, None) {
-        return Ok(trimmed.to_string());
-    }
-    // 用户未自定义名称（保持预设默认名）时自动追加序号避免同名无法区分；显式填了重名则拒绝提示。
-    if DEFAULT_CUSTOM_LLM_NAMES
-        .iter()
-        .any(|default_name| default_name.eq_ignore_ascii_case(trimmed))
-    {
-        for index in 2..=999 {
-            let candidate = format!("{trimmed} {index}");
-            if !has_provider_display_name(settings, &candidate, None) {
-                return Ok(candidate);
-            }
-        }
-    }
-    Err(format!("已存在同名服务「{trimmed}」，请换一个名称"))
+    crate::providers::custom_llm::resolve_display_name(raw_name, None, provider_names(settings))
 }
 
 fn apply_provider_rename(
@@ -635,23 +606,18 @@ fn apply_provider_rename(
     provider_id: &str,
     raw_name: &str,
 ) -> Result<(), String> {
-    let trimmed = raw_name.trim();
-    if trimmed.is_empty() {
-        return Err("服务名称不能为空".to_string());
-    }
-    if trimmed.chars().count() > 80 {
-        return Err("服务名称不能超过 80 个字符".to_string());
-    }
     let Some(target_idx) = settings.profiles.iter().position(|p| p.id == provider_id) else {
         return Err(format!("供应商 {provider_id} 不存在"));
     };
     if settings.profiles[target_idx].kind != "llm:custom" {
         return Err("当前服务不支持重命名".to_string());
     }
-    if has_provider_display_name(settings, trimmed, Some(target_idx)) {
-        return Err(format!("已存在同名服务「{trimmed}」，请换一个名称"));
-    }
-    settings.profiles[target_idx].display_name = trimmed.to_string();
+    let name = crate::providers::custom_llm::resolve_display_name(
+        raw_name,
+        Some(provider_id),
+        provider_names(settings),
+    )?;
+    settings.profiles[target_idx].display_name = name;
     Ok(())
 }
 

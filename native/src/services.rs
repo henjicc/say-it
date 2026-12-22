@@ -1,5 +1,7 @@
 #[path = "../../src-tauri/src/providers/credential_vault.rs"]
 mod credential_vault;
+#[path = "../../src-tauri/src/providers/custom_llm.rs"]
+mod custom_llm;
 pub(crate) use credential_vault::write_private_file_atomically;
 
 use super::*;
@@ -73,18 +75,25 @@ fn change_service(
     Ok(())
 }
 
+pub(crate) fn custom_provider_name(
+    p: &Preferences,
+    raw: &str,
+    editing: Option<&str>,
+) -> Result<String, String> {
+    let names = engine::cloud::PROVIDERS.into_iter().chain(
+        p.custom_providers.iter().map(|cp| (cp.id.as_str(), cp.display_name.as_str())),
+    );
+    custom_llm::resolve_display_name(raw, editing, names)
+}
+
 fn endpoint(value: &str) -> Result<Url, String> {
-    let mut url = Url::parse(value.trim()).map_err(|_| "请填写完整的服务地址")?;
+    let mut url = custom_llm::validate_custom_http_endpoint(value)?;
     if !url.username().is_empty()
         || url.password().is_some()
         || url.query().is_some()
         || url.fragment().is_some()
     {
         return Err("地址中不能包含账号、密码、查询参数或片段".into());
-    }
-    let local = matches!(url.host_str(), Some("127.0.0.1" | "[::1]" | "localhost"));
-    if !(url.scheme() == "https" || local && url.scheme() == "http") || url.host().is_none() {
-        return Err("远程服务必须使用 HTTPS".into());
     }
     let host_lower = url
         .host_str()
@@ -1548,7 +1557,7 @@ fn fallback_acp_presets(preview: bool) -> Vec<engine::cloud::wire::AcpPresetInfo
     ]
 }
 
-pub fn form(s: Studio) -> View {
+pub fn form(s: Studio, height: Signal<f32>) -> View {
     use nsh_core::overlay::{Align, Placement};
     let t = theme();
     let initial_agent = s.preview
@@ -1567,7 +1576,7 @@ pub fn form(s: Studio) -> View {
     let menu_open = signal(false);
     let menu_anchor = element_ref();
     let addr = signal(String::new());
-    let custom_model = signal(String::new());
+    let llm_name = signal(String::new());
     let secret = signal(String::new());
     let show_secret = signal(false);
 
@@ -1638,33 +1647,29 @@ pub fn form(s: Studio) -> View {
         let (endpoint_str, account_key, display_name) = if preset.adapter == "custom" {
             let url = endpoint(&addr.get_untracked())?;
             let url_str: String = url.into();
-            let host = Url::parse(&url_str)
-                .ok()
-                .and_then(|u| u.host_str().map(str::to_owned))
-                .unwrap_or_else(|| "自定义接口".into());
             let id = format!(
                 "llm-custom-{}",
                 &uuid::Uuid::new_v4().simple().to_string()[..8]
             );
             let acc = custom_endpoint_account(&id, &url_str);
             let mut next = s.prefs.get_untracked();
+            let draft = llm_name.get_untracked();
+            let raw = if draft.trim().is_empty() {
+                crate::i18n::t(preset.name)
+            } else {
+                draft.as_str().into()
+            };
+            let display_name = custom_provider_name(&next, &raw, None)?;
             next.custom_providers.push(application::CustomProvider {
                 id: id.clone(),
                 kind: "llm:custom".into(),
-                display_name: host,
+                display_name,
                 endpoint: url_str,
                 keep_loaded: false,
                 command: String::new(),
                 args: Vec::new(),
                 acp: None,
             });
-            let init_model = custom_model.get_untracked().trim().to_owned();
-            if !init_model.is_empty() {
-                next.provider_models
-                    .entry(id.clone())
-                    .or_default()
-                    .push(init_model);
-            }
             next.asr_keys.insert(id.clone());
             next.sync_provider_services();
             save_credential(s, next, &acc, key.trim())?;
@@ -1808,8 +1813,13 @@ pub fn form(s: Studio) -> View {
         }
     };
 
-    view()
-        .gap(px(14.))
+    let fields = view()
+        .p(px(20.))
+        .gap(px(16.))
+        .on_layout(move |bounds: &Bounds<Points>| {
+            // 两侧边框各 1，标题与固定操作栏各 55。仅内容区随表单长度滚动。
+            height.set(bounds.size.height.0.ceil() + 112.);
+        })
         .child(
             view().w(px(184.)).child(segments(
                 &["云端 API", "Agent"],
@@ -1886,6 +1896,7 @@ pub fn form(s: Studio) -> View {
                                                                     format!("llm-{}", item.adapter);
                                                                 action(item.name, move || {
                                                                     preset_idx.set(i);
+                                                                    llm_name.set(String::new());
                                                                     addr.set(String::new());
                                                                     error.set(String::new());
                                                                     menu_open.set(false);
@@ -1923,6 +1934,21 @@ pub fn form(s: Studio) -> View {
                         v.child(
                             view()
                                 .gap(px(6.))
+                                .child(line("显示名称", 13., t.fg))
+                                .child(editor(
+                                    "显示名称",
+                                    "如本机 Ollama、公司网关（留空使用默认名）",
+                                    34.,
+                                    move || llm_name.get(),
+                                    move |val| {
+                                        llm_name.set(val.to_owned());
+                                        error.set(String::new());
+                                    },
+                                )),
+                        )
+                        .child(
+                            view()
+                                .gap(px(6.))
                                 .child(line("接口地址", 13., t.fg))
                                 .child(editor(
                                     "接口地址",
@@ -1932,21 +1958,9 @@ pub fn form(s: Studio) -> View {
                                     move |val| addr.set(val.into()),
                                 ))
                                 .child(line(
-                                    "填写服务商提供的服务地址（需支持 OpenAI 格式）",
+                                    "填写 OpenAI 兼容服务地址（公网用 HTTPS，本机与局域网 IP 支持 HTTP）",
                                     11.5,
                                     t.subtle,
-                                )),
-                        )
-                        .child(
-                            view()
-                                .gap(px(6.))
-                                .child(line("初始模型 ID（可选）", 13., t.fg))
-                                .child(editor(
-                                    "初始模型 ID",
-                                    "例如：gpt-4o-mini（添加后也可在模型列表新增）",
-                                    34.,
-                                    move || custom_model.get(),
-                                    move |val| custom_model.set(val.into()),
                                 )),
                         )
                     })
@@ -2175,14 +2189,23 @@ pub fn form(s: Studio) -> View {
                     .text_size(px(12.))
                     .text_color(rgb(RED))
             },
-        ))
+        ));
+    view()
+        .flex_1()
+        .min_h(px(0.))
+        .child(scroll_fade(s.preview, fields))
         .child(
             view()
                 .flex_row()
+                .flex_none()
+                .items_center()
                 .justify_end()
                 .gap(px(8.))
-                .pt(px(4.))
-                .child(button("取消", false, move || s.modal.set(None)))
+                .border_t_1()
+                .border_color(rgb(t.line))
+                .px(px(20.))
+                .py(px(12.))
+                .child(secondary("取消", move || s.modal.set(None)))
                 .child(
                     action("提交添加", move || {
                         if !untracked(can_submit) {
@@ -2444,8 +2467,14 @@ pub(crate) mod tests {
             endpoint("https://example.com/v1/").unwrap().as_str(),
             "https://example.com/v1/chat/completions"
         );
+        assert_eq!(
+            endpoint("http://192.168.1.5:8000/v1/").unwrap().as_str(),
+            "http://192.168.1.5:8000/v1/chat/completions"
+        );
         for bad in [
             "http://example.com",
+            "http://169.254.169.254/",
+            "http://192.168.1.5.example.com/v1/",
             "https://example.com/?key=x",
             "https://user@example.com",
         ] {

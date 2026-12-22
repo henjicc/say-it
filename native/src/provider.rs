@@ -1710,6 +1710,75 @@ fn acp_connection_group(s: Studio, cp_id: String, simple: bool) -> View {
         }))
 }
 
+fn custom_name_row(s: Studio, id: String) -> View {
+    let id = stored(id);
+    let current = move || s.prefs.with_untracked(|p| provider_display_name(p, &id.get()));
+    let draft = signal(current());
+    let generation = signal(0u64);
+    let error = signal(String::new());
+    let commit = move |finish: bool| {
+        generation.update(|n| *n += 1);
+        let raw = draft.get_untracked();
+        if raw.trim().is_empty() {
+            if finish {
+                draft.set(current());
+            }
+            error.set(String::new());
+            return;
+        }
+        let key = id.get();
+        let result = s.prefs.with_untracked(|p| services::custom_provider_name(p, &raw, Some(&key)));
+        match result {
+            Ok(name) => {
+                error.set(String::new());
+                if name != current() {
+                    s.prefs.update(|p| {
+                        if let Some(cp) = p.custom_providers.iter_mut().find(|cp| {
+                            cp.id == key && cp.kind == "llm:custom"
+                        }) {
+                            cp.display_name.clone_from(&name);
+                        }
+                    });
+                }
+                if finish && name != raw {
+                    draft.set(name);
+                }
+            }
+            Err(reason) => error.set(reason),
+        }
+    };
+    view()
+        .child(row(
+            "显示名称",
+            editor(
+                "显示名称",
+                "自定义 OpenAI 兼容接口",
+                32.,
+                move || draft.get(),
+                move |value| {
+                    draft.set(value.to_owned());
+                    generation.update(|n| *n += 1);
+                    let token = generation.get_untracked();
+                    spawn(async move {
+                        timer(std::time::Duration::from_millis(500)).await;
+                        if generation.try_get() == Some(token) {
+                            commit(false);
+                        }
+                    });
+                },
+            )
+            .w(px(256.))
+            .text_size(px(13.))
+            .readonly(move || s.mode_locked())
+            .on_blur(move || commit(true))
+            .on_submit(move |_: &str| commit(true)),
+        ))
+        .child(when(
+            move || !error.with(String::is_empty),
+            move || view().child(line(error.get(), 12., RED)),
+        ))
+}
+
 pub fn custom_panel(s: Studio, simple: bool) -> View {
     let t = theme();
     let query = signal(String::new());
@@ -1764,10 +1833,6 @@ pub fn custom_panel(s: Studio, simple: bool) -> View {
             match services::endpoint_url(trimmed) {
                 Ok(normalized) => {
                     let changed = normalized != old_ep;
-                    let host = reqwest::Url::parse(&normalized)
-                        .ok()
-                        .and_then(|u| u.host_str().map(str::to_owned))
-                        .unwrap_or_else(|| "自定义接口".into());
                     let old_account = changed
                         .then(|| services::custom_endpoint_account(&target_id, &old_ep));
                     if let Err(e) = services::update_models_and_delete_credential(
@@ -1778,7 +1843,6 @@ pub fn custom_panel(s: Studio, simple: bool) -> View {
                                 p.custom_providers.iter_mut().find(|c| c.id == target_id)
                             {
                                 target.endpoint = normalized.clone();
-                                target.display_name = host.clone();
                             }
                             if changed {
                                 // 更改自定义接口地址后必须清除旧密钥并撤销该供应商视觉授权，防止凭据或授权跨端点继承。
@@ -1825,6 +1889,7 @@ pub fn custom_panel(s: Studio, simple: bool) -> View {
             .when(is_acp, |v| {
                 v.child(acp_connection_group(s, cid.clone(), simple))
             })
+            .when(is_custom_llm, |v| v.child(custom_name_row(s, cid.clone())))
             .when(!is_acp, |v| {
                 v.child(secret_field(
                     s,

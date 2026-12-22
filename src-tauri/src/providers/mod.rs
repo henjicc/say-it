@@ -8,6 +8,7 @@ pub mod browser_session_capture;
 pub mod capabilities;
 pub mod credential_store;
 pub(crate) mod credential_vault;
+pub(crate) mod custom_llm;
 pub mod local_asr;
 pub(crate) mod local_llm;
 pub mod model_download;

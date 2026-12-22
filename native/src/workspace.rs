@@ -318,7 +318,9 @@ fn workspace_body(s: Studio, page: Page, mode: Layout, split: Signal<f32>) -> Vi
                                                 Some(cp) => (
                                                     cp.kind,
                                                     raw_line(cp.display_name, 18., theme().fg)
-                                                        .font_weight(FontWeight::SEMIBOLD),
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .min_w(px(0.))
+                                                        .truncate(),
                                                 ),
                                                 None => ("llm-custom".into(), heading("模型来源")),
                                             };
@@ -327,6 +329,7 @@ fn workspace_body(s: Studio, page: Page, mode: Layout, split: Signal<f32>) -> Vi
                                                 .items_center()
                                                 .gap(px(12.))
                                                 .child(crate::provider::brand(&icon_key, 18.))
+                                                .min_w(px(0.))
                                                 .child(title_el)
                                         }))
                                     } else {
@@ -1820,6 +1823,8 @@ pub fn dialog(s: Studio) -> AnyElement {
         let model_import = (page, tab) == (Models, 3) && crate::plugins::importing_model(s);
         let confirm_plugin_action =
             (page, tab) == (Models, 3) && crate::plugins::confirming_action(s);
+        let adding_service = (page, tab) == (Models, 0);
+        let service_height = signal(476_f32);
         let custom_provider_modal = (page, tab) == crate::provider::CUSTOM_DIALOG;
         let remove_provider_modal = (page, tab) == crate::provider::REMOVE_DIALOG;
         let llm_picker_modal = (page, tab) == crate::provider::LLM_PICKER_DIALOG;
@@ -1967,7 +1972,7 @@ pub fn dialog(s: Studio) -> AnyElement {
                     } else {
                         768.
                     }))
-                    .h(relative(if matches!((page,tab),(Lexicon,1)|(Lexicon,3)|(Captions,4)){0.84}else if persona{0.66}else if intent{0.90}else if templates{0.82}else if guide { 0.92 } else if script {
+                    .h(relative(if adding_service {0.85} else if matches!((page,tab),(Lexicon,1)|(Lexicon,3)|(Captions,4)){0.84}else if persona{0.66}else if intent{0.90}else if templates{0.82}else if guide { 0.92 } else if script {
                         0.68
                     } else if about || page == Settings && tab == 2 {
                         1.
@@ -1992,7 +1997,7 @@ pub fn dialog(s: Studio) -> AnyElement {
                         } else if delete_profile_modal {
                             195.
                         } else if page == Models {
-                            if model_import { 254. } else if remove_plugin || confirm_plugin_action || remove_provider_modal { 210. } else if llm_picker_modal { 580. } else if custom_provider_modal { 600. } else if tab==3 { 400. } else if tab == 1 { 246. } else if tab>=crate::provider::FIRST {600.} else if tab == 0 { 476. } else { 458. }
+                            if model_import { 254. } else if remove_plugin || confirm_plugin_action || remove_provider_modal { 210. } else if llm_picker_modal { 580. } else if custom_provider_modal { 600. } else if tab==3 { 400. } else if tab == 1 { 246. } else if tab>=crate::provider::FIRST {600.} else if adding_service { service_height.get() } else { 458. }
                         } else {
                             720.
                         }))
@@ -2054,7 +2059,8 @@ pub fn dialog(s: Studio) -> AnyElement {
                         .when(intent,|v|v.child(crate::intent_panel::dialog(s)))
                         .when(persona, |v| v.child(crate::lexicon_panel::persona_modal(s)))
                         .when(llm_picker_modal, |v| v.child(crate::provider::llm_picker_dialog(s)))
-                        .when(!script && !scenes && !templates && !intent && !persona && !llm_picker_modal, |v| {
+                        .when(adding_service, |v| v.child(services::form(s, service_height)))
+                        .when(!script && !scenes && !templates && !intent && !persona && !llm_picker_modal && !adding_service, |v| {
                             v.child(scroll_fade(
                                 s.preview,
                                 view()
@@ -2111,8 +2117,6 @@ pub fn dialog(s: Studio) -> AnyElement {
                                     } else if page == Models && tab>=crate::provider::FIRST {
                                         let all=tab>=crate::provider::FIRST+engine::cloud::PROVIDERS.len();
                                         crate::provider::panel(s,if all{tab-engine::cloud::PROVIDERS.len()}else{tab},all)
-                                    } else if page == Models {
-                                        services::form(s)
                                     } else {
                                         controls(s, page, tab, false)
                                     }),
