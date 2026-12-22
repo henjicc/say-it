@@ -75,6 +75,8 @@ pub(crate) struct Extension {
     pub id: String,
     pub digest: String,
     pub provider: String,
+    #[serde(default)]
+    pub display_name: String,
     pub credential_provider: Option<String>,
     pub secret: Option<String>,
     #[serde(default)]
@@ -86,6 +88,20 @@ pub(crate) struct Extension {
     #[serde(default)]
     pub browser_session: bool,
     pub models: Vec<ExtensionModel>,
+    #[serde(default)]
+    pub llm_models: Vec<ExtensionLlmModel>,
+}
+
+#[derive(Clone, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ExtensionLlmModel {
+    pub id: String,
+    pub label: String,
+    #[serde(default)]
+    pub reasoning: bool,
+    #[serde(default)]
+    pub web_search: bool,
+    #[serde(default)]
+    pub vision: bool,
 }
 
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
@@ -284,6 +300,34 @@ pub(crate) struct SdkLlmRequest {
     pub reasoning: String,
     #[serde(default)]
     pub web_search: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct PluginLlmRequest {
+    pub plugin_id: String,
+    pub digest: String,
+    pub provider: String,
+    pub model: String,
+    pub key: SecretString,
+    #[serde(default)]
+    pub extra_secrets: std::collections::BTreeMap<String, SecretString>,
+    #[serde(default)]
+    pub browser_session: Option<SecretString>,
+    #[serde(default)]
+    pub provider_config: serde_json::Map<String, serde_json::Value>,
+    pub system_prompt: String,
+    pub user_prompt: String,
+    #[serde(default)]
+    pub images: Vec<String>,
+    #[serde(default)]
+    pub reasoning: String,
+    #[serde(default)]
+    pub web_search: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) enum PluginLlmWire {
+    PluginLlm(PluginLlmRequest),
 }
 
 #[derive(Serialize, Deserialize)]

@@ -1404,7 +1404,7 @@ pub fn hotwords_tab(s: Studio) -> View {
                 })),
         )
         .child(when(
-            move || has_bailian_sync(s) || (s.preview && !s.lexicon.results.with(Vec::is_empty)),
+            move || s.prefs.with(|p| p.execution != ExecutionMode::Local),
             move || {
                 view()
                     .child(group("供应商同步").tooltip(line(

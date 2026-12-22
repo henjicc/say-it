@@ -676,6 +676,50 @@ pub(crate) fn sdk_llm_stream(
     }
 }
 
+pub(crate) fn plugin_llm_stream(
+    request: wire::PluginLlmRequest,
+    cancel: &crate::cancellation::CancellationFlag,
+    mut on_event: impl FnMut(AskEvent),
+) -> Result<AskStreamResult, String> {
+    let wrapped = wire::PluginLlmWire::PluginLlm(request);
+    let header = Process::encode(&wrapped);
+    drop(wrapped);
+    let process = Process::launch_with_grace("插件大模型", header?, true)?;
+    let until = Instant::now() + Duration::from_secs(195);
+    let mut saw_reasoning_delta = false;
+    loop {
+        match process.next(cancel, until)? {
+            Reply::LlmDelta { text, reasoning } => {
+                if !reasoning.is_empty() {
+                    saw_reasoning_delta = true;
+                }
+                if !text.is_empty() || !reasoning.is_empty() {
+                    on_event(AskEvent::Delta { text, reasoning });
+                }
+            }
+            Reply::LlmDone {
+                output,
+                reasoning,
+                session_id,
+                cwd,
+            } => {
+                if !saw_reasoning_delta && !reasoning.is_empty() {
+                    on_event(AskEvent::Delta {
+                        text: String::new(),
+                        reasoning,
+                    });
+                }
+                return Ok(AskStreamResult {
+                    output,
+                    acp_session_id: session_id,
+                    acp_cwd: cwd,
+                });
+            }
+            _ => return Err("无效的插件大模型响应".into()),
+        }
+    }
+}
+
 pub(crate) fn acp_prompt_stream(
     request: wire::AcpPromptRequest,
     cancel: &crate::cancellation::CancellationFlag,

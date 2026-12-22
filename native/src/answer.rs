@@ -643,7 +643,7 @@ impl Session {
     fn supports_web(&self, p: &crate::application::Preferences) -> bool {
         self.service
             .as_ref()
-            .is_some_and(|s| p.service(Task::Ask) == Some(s) && crate::services::supports_native_web_search(s))
+            .is_some_and(|s| p.service(Task::Ask) == Some(s) && p.supports_web_search_for(s))
     }
 
     pub(crate) fn stop_speech(&mut self) {

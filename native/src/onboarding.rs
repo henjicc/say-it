@@ -326,12 +326,6 @@ fn welcome(s: Studio) -> View {
         .gap(px(30.))
         .child(
             view()
-                .flex_row()
-                .justify_end()
-                .child(view().w(px(144.)).child(dropdown(s, Picker::UiLocale))),
-        )
-        .child(
-            view()
                 .items_center()
                 .gap(px(10.))
                 .child(app_mark().w(px(48.)).h(px(48.)).rounded(px(12.)).mb(px(4.)))
@@ -2444,14 +2438,14 @@ pub fn show(s: Studio) -> AnyElement {
                 .flex_row()
                 .justify_end()
                 .items_center()
-                .h(px(if cfg!(target_os = "macos") {
-                    40.
-                } else if required {
-                    0.
-                } else {
-                    36.
-                }))
+                .gap(px(10.))
+                .min_h(px(44.))
+                .pt(px(8.))
                 .px(px(24.))
+                .child(when(
+                    move || g.step.get() == 0,
+                    move || view().w(px(144.)).child(dropdown(s, Picker::UiLocale)),
+                ))
                 .when(!required, |v| v.child(button("关闭", false, close))),
         )
         .child(

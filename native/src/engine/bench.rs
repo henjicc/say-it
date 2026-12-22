@@ -330,6 +330,7 @@ impl Job {
             self.send(Event::Status("正在测试模型"))?;
             let mut tasks=tokio::task::JoinSet::new();
             let text:Arc<str>=request.text.as_str().into();
+            let settings_snapshot = self.settings.clone();
             for (index,service) in services.into_iter().enumerate(){
                 let row=index+usize::from(request.local);
                 let tx=self.tx.clone();
@@ -338,15 +339,67 @@ impl Job {
                 let rounds=request.rounds;
                 let thinking=request.thinking;
                 let (system,text)=(system.clone(),text.clone());
+                let prefs=settings_snapshot.clone();
                 tasks.spawn(async move{
                     let mut ok=false;
                     for round in 0..rounds{
                         let send=|sample|tx.send(Event::Measured(row,round,sample));
-                        let result=tokio::select!{
-                            biased;
-                            _=cancel.cancelled()=>break,
-                            result=cloud(&service,dir.clone(),&system,&text,thinking,|v,_,_|{let _=send(v);})=>result
+                        let result=if service.endpoint.starts_with("plugin:") {
+                            let effort=thinking.sdk_effort(service.thinking.as_deref());
+                            match services::plugin_llm_wire_request(
+                                &prefs,
+                                &service,
+                                dir.clone(),
+                                system.clone(),
+                                text.to_string(),
+                                Vec::new(),
+                                effort,
+                                false,
+                            ) {
+                                Ok(req) => {
+                                    let cancel_run = cancel.clone();
+                                    let tx_progress = tx.clone();
+                                    tokio::task::spawn_blocking(move || {
+                                        let start = Instant::now();
+                                        let mut sample = Measurement::default();
+                                        let mut notes = String::new();
+                                        let res = cloud::plugin_llm_stream(req, &cancel_run, |ev| {
+                                            if let cloud::AskEvent::Delta { text, reasoning } = ev {
+                                                let ms = start.elapsed().as_millis() as u64;
+                                                let delta = serde_json::json!({
+                                                    "content": text,
+                                                    "reasoning": reasoning,
+                                                });
+                                                sample.content(&delta, Some(ms), &mut notes);
+                                                let _ = tx_progress.send(Event::Measured(row, round, sample.clone()));
+                                            }
+                                        })?;
+                                        let total_ms = start.elapsed().as_millis() as u64;
+                                        if sample.output.is_empty() && !res.output.is_empty() {
+                                            let delta = serde_json::json!({ "content": res.output });
+                                            sample.content(&delta, Some(total_ms), &mut notes);
+                                        }
+                                        if sample.output.trim().is_empty() {
+                                            return Err("模型未返回文本".into());
+                                        }
+                                        sample.count(None, sample.total.unwrap_or(total_ms));
+                                        sample.finished = true;
+                                        Ok(sample)
+                                    })
+                                    .await
+                                    .map_err(|_| "模型测速线程异常退出".to_owned())
+                                    .and_then(|v| v)
+                                }
+                                Err(e) => Err(e),
+                            }
+                        } else {
+                            tokio::select!{
+                                biased;
+                                _=cancel.cancelled()=>break,
+                                result=cloud(&service,dir.clone(),&system,&text,thinking,|v,_,_|{let _=send(v);})=>result
+                            }
                         };
+                        if cancel.load(Ordering::Acquire) { break; }
                         ok|=result.is_ok();
                         let mut sample=result.unwrap_or_else(Measurement::failed);
                         if rounds>1{sample.output.clear();}

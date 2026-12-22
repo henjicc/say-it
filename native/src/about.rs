@@ -303,17 +303,10 @@ pub fn observe_environment(s: Studio) {
     });
 }
 fn checks(s: Studio, orb_trigger: bool) -> Vec<Check> {
-    let (model, device, polish) = s.prefs.with(|p| {
-        (
-            p.speech_model(Recognition::Dictation),
-            p.mic.clone(),
-            p.polish,
-        )
-    });
+    let (model, device) =
+        s.prefs
+            .with(|p| (p.speech_model(Recognition::Dictation), p.mic.clone()));
     let models = s.available();
-    let cloud = s.prefs.with(|p| {
-        p.execution == crate::application::ExecutionMode::Cloud || p.dictation_route().is_some()
-    });
     let route = s.prefs.with(|p| p.online_asr(Recognition::Dictation));
     let ready = match route {
         Ok(Some(_)) => true,
@@ -325,7 +318,7 @@ fn checks(s: Studio, orb_trigger: bool) -> Vec<Check> {
         .get()
         .unwrap_or_else(|| Err("正在检查环境…".into()));
     let key = shortcuts::key_label(s);
-    let mut list = vec![
+    vec![
         Check {
             title: "麦克风",
             ok: mic.is_ok(),
@@ -383,52 +376,7 @@ fn checks(s: Studio, orb_trigger: bool) -> Vec<Check> {
             }
             .into(),
         },
-    ];
-    if polish && !cloud && !s.prefs.with(|p| p.supports_polish_template()) {
-        list.push(Check {
-            title: "智能润色",
-            ok: false,
-            detail: "请切换为场景感知润色或通用润色".into(),
-        });
-    } else if polish
-        && cloud
-        && s.prefs.with(|p| {
-            p.dictation_service().is_some()
-                && !p
-                    .polish_templates
-                    .current()
-                    .prompt
-                    .contains(crate::smart_prompt::TEXT_PLACEHOLDER)
-        })
-    {
-        list.push(Check {
-            title: "智能润色",
-            ok: false,
-            detail: "润色模板缺少 {{text}}".into(),
-        });
-    } else if polish && cloud {
-        let service = s
-            .prefs
-            .with(|p| p.dictation_service().map(application::Service::title));
-        list.push(Check {
-            title: "智能润色",
-            ok: service.is_some(),
-            detail: service.unwrap_or_else(|| "未选择在线润色模型".into()),
-        });
-    } else if polish {
-        let ok = s.local_status(None) != engine::Model::Missing;
-        list.push(Check {
-            title: "智能润色",
-            ok,
-            detail: if ok {
-                s.prefs.with(|p| p.selection.local_polish.label())
-            } else {
-                "缺少本地润色模型"
-            }
-            .into(),
-        });
-    }
-    list
+    ]
 }
 fn summary(list: &[Check]) -> String {
     let pending = list.iter().filter(|v| !v.ok).count();

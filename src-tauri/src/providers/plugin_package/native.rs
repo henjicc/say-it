@@ -63,7 +63,7 @@ fn lock_file(root: &Path) -> Result<fs::File, String> {
         .map_err(|e| e.to_string())
 }
 
-use crate::nsh_wire::{Extension, ExtensionField, ExtensionModel};
+use crate::nsh_wire::{Extension, ExtensionField, ExtensionLlmModel, ExtensionModel};
 use crate::providers::credential_store::{CredentialKey, CredentialStore, CredentialStoreHandle};
 use std::sync::Arc;
 use zeroize::Zeroizing;
@@ -106,12 +106,20 @@ fn extension(registry: &plugin::PluginRegistry, id: &str) -> Result<Option<Exten
     let Some((provider, spec)) = connector_spec(registry, id)? else {
         return Ok(None);
     };
+    if spec.trust == "signed-untrusted" {
+        return Ok(None);
+    }
     let mut settings = crate::providers::ProviderSettings::default();
     registry.merge_provider_profiles(&mut settings);
     let profile = settings
         .profiles
         .iter()
         .find(|p| p.id == provider && p.kind == format!("plugin:{id}"));
+    let display_name = profile
+        .map(|p| p.display_name.clone())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| provider.clone());
+    let has_llm_cap = profile.is_some_and(|p| p.capabilities.iter().any(|c| c == "llm"));
     let config_fields = profile
         .map(|p| {
             crate::providers::config_fields_for(p)
@@ -147,10 +155,33 @@ fn extension(registry: &plugin::PluginRegistry, id: &str) -> Result<Option<Exten
             scenes: m.scenes.clone(),
         })
         .collect();
+    let llm_models = if has_llm_cap {
+        spec.capabilities
+            .iter()
+            .filter(|c| c.kind == "llm" && c.provider_ids.as_slice() == [provider.as_str()])
+            .map(|c| {
+                let label = registry
+                    .model(&c.model_id)
+                    .filter(|m| m.provider_id == provider && !m.label.trim().is_empty())
+                    .map(|m| m.label.clone())
+                    .unwrap_or_else(|| c.model_id.clone());
+                ExtensionLlmModel {
+                    id: c.model_id.clone(),
+                    label,
+                    reasoning: c.features.iter().any(|f| f == "reasoning"),
+                    web_search: c.features.iter().any(|f| f == "web-search"),
+                    vision: c.accepted_input_kinds.iter().any(|k| k == "image"),
+                }
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     Ok(Some(Extension {
         id: id.to_owned(),
         digest: fingerprint(&spec.root)?,
         provider,
+        display_name,
         credential_provider: spec.credential_provider_id,
         secret: secret_fields.first().cloned(),
         secret_fields,
@@ -158,6 +189,7 @@ fn extension(registry: &plugin::PluginRegistry, id: &str) -> Result<Option<Exten
         actions,
         browser_session,
         models,
+        llm_models,
     }))
 }
 
@@ -181,6 +213,13 @@ pub(crate) struct Active {
     _lock: fs::File,
 }
 
+pub(crate) struct ActiveLlm {
+    pub profile: crate::providers::ProviderProfile,
+    pub spec: plugin::PluginRuntimeSpec,
+    pub capability: crate::providers::plugin_capability::PluginCapabilityManifest,
+    _lock: fs::File,
+}
+
 pub(crate) fn open(id: &str, digest: &str, provider: &str, model: &str) -> Result<Active, String> {
     let root = home()?;
     let lock = lock_file(&root)?;
@@ -188,14 +227,44 @@ pub(crate) fn open(id: &str, digest: &str, provider: &str, model: &str) -> Resul
     resolve(&root, lock, id, digest, provider, model)
 }
 
-fn resolve(
-    root: &Path,
-    lock: fs::File,
+pub(crate) fn open_llm(
     id: &str,
     digest: &str,
     provider: &str,
     model: &str,
-) -> Result<Active, String> {
+) -> Result<ActiveLlm, String> {
+    let root = home()?;
+    let lock = lock_file(&root)?;
+    fs2::FileExt::try_lock_shared(&lock).map_err(|_| "插件正在更新，请稍后重试")?;
+    let (registry, profile, spec) = resolve_base(&root, id, digest, provider)?;
+    if !profile.capabilities.iter().any(|c| c == "llm") {
+        return Err("所选插件未声明大模型能力".into());
+    }
+    let capability = registry
+        .llm_capability(provider, model)
+        .cloned()
+        .ok_or("插件未注册该大模型能力")?;
+    Ok(ActiveLlm {
+        profile,
+        spec,
+        capability,
+        _lock: lock,
+    })
+}
+
+fn resolve_base(
+    root: &Path,
+    id: &str,
+    digest: &str,
+    provider: &str,
+) -> Result<
+    (
+        plugin::PluginRegistry,
+        crate::providers::ProviderProfile,
+        plugin::PluginRuntimeSpec,
+    ),
+    String,
+> {
     plugin::validate_id("插件", id)?;
     if root
         .join(format!("disabled-{id}"))
@@ -211,6 +280,9 @@ fn resolve(
     if actual != provider || fingerprint(&spec.root)? != digest {
         return Err("插件已变化，请重新选择模型".into());
     }
+    if spec.trust == "signed-untrusted" {
+        return Err("插件签名密钥尚未受信任，请先确认发布者".into());
+    }
     let mut settings = crate::providers::ProviderSettings::default();
     registry.merge_provider_profiles(&mut settings);
     let profile = settings
@@ -218,6 +290,18 @@ fn resolve(
         .into_iter()
         .find(|p| p.id == provider && p.kind == format!("plugin:{id}"))
         .ok_or("未找到插件服务")?;
+    Ok((registry, profile, spec))
+}
+
+fn resolve(
+    root: &Path,
+    lock: fs::File,
+    id: &str,
+    digest: &str,
+    provider: &str,
+    model: &str,
+) -> Result<Active, String> {
+    let (registry, profile, spec) = resolve_base(root, id, digest, provider)?;
     let model = registry
         .model(model)
         .filter(|m| m.provider_id == provider)
@@ -327,7 +411,9 @@ fn execute(root: &Path, op: Packages) -> Result<PackageResult, String> {
         .map(|p| {
             Ok(Connector {
                 extension: extension(&registry, &p.id)?,
-                enabled: p.enabled && !root.join(format!("disabled-{}", p.id)).exists(),
+                enabled: p.enabled
+                    && p.trust != "signed-untrusted"
+                    && !root.join(format!("disabled-{}", p.id)).exists(),
                 id: p.id,
                 name: p.name,
                 description: p.description.unwrap_or_default(),

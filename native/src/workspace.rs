@@ -1156,7 +1156,10 @@ fn nodes(s: Studio, page: Page, target: search::Target, pro: bool, open: Signal<
                                                     )
                                                 }))
                                         } else {
-                                            group("生成字幕").mb(px(6.))
+                                            view()
+                                                .pt(px(14.))
+                                                .mb(px(6.))
+                                                .child(line("生成字幕", 12., t.faint))
                                         })
                                     })
                                     .child(
@@ -2068,12 +2071,6 @@ pub fn dialog(s: Studio) -> AnyElement {
                                         .min_w(px(0.))
                                         .truncate()
                                 }))
-                                .when(page == History, |v| {
-                                    v.child(view().flex_1()).child(secondary(
-                                        "历史设置",
-                                        move || s.modal.set(Some(crate::history::SETTINGS_DIALOG)),
-                                    ))
-                                })
                                 .when(!position && !remove_plugin && !reset_data_modal,|v|v.child(tool("关闭", CLOSE, close).w(px(26.)).h(px(26.)).element_ref(&close_button)
                         .on_layout(move|_:&Bounds<Points>|{
                             if pending_focus.replace(false) && s.modal.get_untracked()==Some((page,tab)){close_button.focus()}
@@ -2152,6 +2149,24 @@ pub fn dialog(s: Studio) -> AnyElement {
                                     } else if page == Models && tab>=crate::provider::FIRST {
                                         let all=tab>=crate::provider::FIRST+engine::cloud::PROVIDERS.len();
                                         crate::provider::panel(s,if all{tab-engine::cloud::PROVIDERS.len()}else{tab},all)
+                                    } else if page == History {
+                                        view()
+                                            .gap(px(16.))
+                                            .child(
+                                                view()
+                                                    .flex_row()
+                                                    .min_h(px(32.))
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .gap(px(8.))
+                                                    .child(heading("历史"))
+                                                    .child(secondary("历史设置", move || {
+                                                        s.modal.set(Some(
+                                                            crate::history::SETTINGS_DIALOG,
+                                                        ))
+                                                    })),
+                                            )
+                                            .child(controls(s, page, tab, false))
                                     } else {
                                         controls(s, page, tab, false)
                                     }),

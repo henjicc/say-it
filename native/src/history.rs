@@ -977,16 +977,6 @@ pub fn settings(s: Studio, pro: bool) -> View {
 
     view()
         .child(group("本地历史"))
-        .when(pro, |v| {
-            v.child(
-                line(
-                    "历史记录只保存在本机，不会记录密码输入框中的内容；可按需开启录音保存以在历史页回放诊断。",
-                    12.,
-                    t.subtle,
-                )
-                .pb(px(6.)),
-            )
-        })
         .child(
             row(
                 "保存历史",

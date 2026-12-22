@@ -1223,11 +1223,6 @@ pub fn overview(s: Studio) -> View {
                 .collect::<Vec<_>>()
         })
     });
-    let desc = if cfg!(windows) {
-        "支持单键、组合键、鼠标中键/侧键（X1 / X2）、媒体与功能键（含 F13–F24、罗技 Logi Options+ 等外设映射）、右 Alt/Ctrl/Shift/Win、小键盘以及 Caps Lock + 任意键；点击录入，Esc 取消，Delete 清除。"
-    } else {
-        "支持单键、组合键与 Fn，语音输入还支持鼠标中键与多侧键；点击录入，Esc 取消，Delete 清除。"
-    };
     let toggle_badge = move |has_key: bool| {
         if has_key {
             line("按一下", 12., t.subtle).flex_none().into_element()
@@ -1235,9 +1230,77 @@ pub fn overview(s: Studio) -> View {
             view().into_element()
         }
     };
+    let mode_select = move |read_hold: Box<dyn Fn() -> bool>, set_hold: Box<dyn Fn(bool)>| {
+        let open = signal(false);
+        let anchor = element_ref();
+        let read_cur = std::rc::Rc::new(read_hold);
+        let read_menu = read_cur.clone();
+        let write_fn = std::rc::Rc::new(set_hold);
+        view()
+            .child(
+                action("触发方式", move || open.update(|b| *b = !*b))
+                    .element_ref(&anchor)
+                    .h(px(28.))
+                    .px(px(8.))
+                    .gap(px(6.))
+                    .rounded(px(6.))
+                    .hover(move |v| v.bg(rgb(t.well)))
+                    .child(dynamic(move || {
+                        line(if read_cur() { "按住" } else { "按一下" }, 13., t.fg)
+                    }))
+                    .child(glyph(DOWN, t.muted, 14.)),
+            )
+            .child(dynamic(move || {
+                if !open.get() || outgoing() {
+                    return view().h(px(0.)).into_element();
+                }
+                let cur_hold = read_menu();
+                let w1 = write_fn.clone();
+                let w2 = write_fn.clone();
+                overlay()
+                    .anchor(&anchor)
+                    .align(nsh_core::overlay::Align::End)
+                    .placement(nsh_core::overlay::Placement::Bottom)
+                    .offset(px(4.))
+                    .w(px(108.))
+                    .on_press_outside(move |_: &Point<Points>| open.set(false))
+                    .on_cancel(move || open.set(false))
+                    .child(
+                        view()
+                            .p(px(4.))
+                            .rounded(px(8.))
+                            .border_1()
+                            .border_color(rgb(t.edge))
+                            .bg(rgb(t.overlay))
+                            .shadow(menu_shadow())
+                            .children([(false, "按一下"), (true, "按住")].map(|(hold_val, lbl)| {
+                                let active = cur_hold == hold_val;
+                                let wf = if hold_val { w2.clone() } else { w1.clone() };
+                                action(lbl, move || {
+                                    if !cfg!(windows) && hold_val {
+                                        s.message.set("此平台暂不支持按住听写".into());
+                                        open.set(false);
+                                        return;
+                                    }
+                                    wf(hold_val);
+                                    open.set(false);
+                                })
+                                .h(px(30.))
+                                .px(px(10.))
+                                .rounded(px(5.))
+                                .justify_between()
+                                .when(active, |v| {
+                                    v.bg(rgb(accent())).hover(|v| v.bg(rgb(accent())))
+                                })
+                                .when(!active, |v| v.hover(move |v| v.bg(rgb(t.hover))))
+                                .child(line(lbl, 13., if active { on_accent() } else { t.fg }))
+                            })),
+                    )
+                    .into_element()
+            }))
+    };
     view()
         .child(group("语音输入"))
-        .child(line(desc, 12., t.subtle).pb(px(6.)))
         .child(row(
             "语音输入",
             view()
@@ -1249,7 +1312,14 @@ pub fn overview(s: Studio) -> View {
                         s.prefs.with(|p| !p.shortcuts.0[0].key.is_empty())
                             && (cfg!(windows) || s.prefs.with(|p| p.shortcuts.0[0].hold))
                     },
-                    move || mode(s, 0, false),
+                    move || {
+                        mode_select(
+                            Box::new(move || s.prefs.with(|p| p.shortcuts.0[0].hold)),
+                            Box::new(move |hold| {
+                                let _ = set_binding(s, 0, |b| b.hold = hold);
+                            }),
+                        )
+                    },
                 ))
                 .child(recorder(s, 0, false)),
         ))
@@ -1270,7 +1340,17 @@ pub fn overview(s: Studio) -> View {
                                             p.shortcuts.0.get(i).is_some_and(|b| b.hold)
                                         }))
                             },
-                            move || mode(s, i, false),
+                            move || {
+                                mode_select(
+                                    Box::new(move || {
+                                        s.prefs
+                                            .with(|p| p.shortcuts.0.get(i).is_some_and(|b| b.hold))
+                                    }),
+                                    Box::new(move |hold| {
+                                        let _ = set_binding(s, i, |b| b.hold = hold);
+                                    }),
+                                )
+                            },
                         ))
                         .child(recorder(s, i, false)),
                 )
@@ -1288,31 +1368,25 @@ pub fn overview(s: Studio) -> View {
                         .items_center()
                         .gap(px(8.))
                         .when(cfg!(windows), |v| {
-                            v.child(
-                                segments(
-                                    &["按一下", "按住"],
-                                    move || {
-                                        s.prefs.with(|p| {
-                                            usize::from(
-                                                p.profiles
-                                                    .iter()
-                                                    .find(|v| v.id == id_for_mode.get())
-                                                    .is_some_and(|v| v.shortcut_hold),
-                                            )
-                                        })
-                                    },
-                                    move |val| {
-                                        s.prefs.update(|p| {
-                                            if let Some(prof) =
-                                                p.profiles.iter_mut().find(|v| v.id == id_for_mode.get())
-                                            {
-                                                prof.shortcut_hold = val == 1;
-                                            }
-                                        });
-                                    },
-                                )
-                                .w(px(130.)),
-                            )
+                            v.child(mode_select(
+                                Box::new(move || {
+                                    s.prefs.with(|p| {
+                                        p.profiles
+                                            .iter()
+                                            .find(|v| v.id == id_for_mode.get())
+                                            .is_some_and(|v| v.shortcut_hold)
+                                    })
+                                }),
+                                Box::new(move |hold| {
+                                    s.prefs.update(|p| {
+                                        if let Some(prof) =
+                                            p.profiles.iter_mut().find(|v| v.id == id_for_mode.get())
+                                        {
+                                            prof.shortcut_hold = hold;
+                                        }
+                                    });
+                                }),
+                            ))
                         })
                         .child(profile_recorder(
                             s,

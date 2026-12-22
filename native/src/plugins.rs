@@ -440,32 +440,41 @@ impl Manager {
         });
     }
 
-    fn prune_removed_session_credentials(s: Studio, plugin_id: &str) {
-        let prefix = format!("plugin-session:{plugin_id}:");
+    fn prune_removed_plugin_state(s: Studio, plugin_id: &str) {
+        let session_prefix = format!("plugin-session:{plugin_id}:");
+        let secret_prefix = format!("plugin:{plugin_id}:");
+        let config_key = format!("plugin:{plugin_id}");
+        let vis_prefix = format!("llm:plugin:{plugin_id}:");
         let stale_ids: Vec<String> = s.prefs.with_untracked(|p| {
             p.asr_keys
                 .iter()
-                .filter(|k| k.starts_with(&prefix))
+                .filter(|k| k.starts_with(&session_prefix) || k.starts_with(&secret_prefix))
                 .cloned()
                 .collect()
         });
-        if stale_ids.is_empty() {
-            return;
+        let accounts: Vec<String> = stale_ids
+            .iter()
+            .map(|id| {
+                if id.starts_with(&session_prefix) {
+                    format!("credential:v1:{id}:browserSession")
+                } else {
+                    format!("credential:v1:{id}")
+                }
+            })
+            .collect();
+        if !accounts.is_empty() {
+            crate::services::delete_credential_keys(&accounts);
         }
-        let mut next = s.prefs.get_untracked();
-        for id in &stale_ids {
-            next.asr_keys.remove(id);
-        }
-        next.sync_provider_services();
-        if let Some((last, rest)) = stale_ids.split_last() {
-            let rest_accounts: Vec<String> = rest
-                .iter()
-                .map(|id| format!("credential:v1:{id}:browserSession"))
-                .collect();
-            crate::services::delete_credential_keys(&rest_accounts);
-            let last_account = format!("credential:v1:{last}:browserSession");
-            let _ = crate::services::save_credential(s, next, &last_account, "");
-        }
+        s.update_models(|p| {
+            for id in &stale_ids {
+                p.asr_keys.remove(id);
+            }
+            p.provider_config.remove(&config_key);
+            p.asr_visibility.retain(|k, _| !k.starts_with(&vis_prefix));
+            p.llm_thinking.retain(|k, _| !k.starts_with(&vis_prefix));
+            p.revoke_plugin_instance_approvals(plugin_id, None);
+            p.sync_provider_services();
+        });
     }
 
     pub fn clear_pending(self) {
@@ -591,15 +600,31 @@ impl Manager {
             Ok(PackageResult::Catalog(_)) => self.errors.set(vec!["插件管理响应格式不正确".into()]),
             Ok(PackageResult::Installed(list, errors)) => {
                 if let Some(pid) = removed_id.as_deref() {
-                    Self::prune_removed_session_credentials(s, pid);
+                    Self::prune_removed_plugin_state(s, pid);
                 }
                 let extensions: Vec<_> = list
                     .iter()
-                    .filter(|p| p.enabled)
+                    .filter(|p| p.enabled && p.trust != "signed-untrusted")
                     .filter_map(|p| p.extension.clone())
                     .collect();
                 if s.prefs.with_untracked(|p| p.extensions != extensions) {
-                    s.prefs.update(|p| p.extensions = extensions);
+                    s.update_models(|p| {
+                        let vanished: Vec<(String, String)> = p
+                            .extensions
+                            .iter()
+                            .filter(|old| {
+                                !extensions
+                                    .iter()
+                                    .any(|cur| cur.id == old.id && cur.digest == old.digest)
+                            })
+                            .map(|old| (old.id.clone(), old.digest.clone()))
+                            .collect();
+                        for (old_id, old_digest) in vanished {
+                            p.revoke_plugin_instance_approvals(&old_id, Some(&old_digest));
+                        }
+                        p.extensions = extensions;
+                        p.sync_provider_services();
+                    });
                 }
                 self.installed.set(list);
                 self.errors.set(errors);
@@ -983,6 +1008,94 @@ fn item(s: Studio, plugin: Connector, installed: bool, update: Option<Connector>
                                 _ => {}
                             })
                             .disabled(disabled)
+                        })),
+                );
+            }
+            if !ext.llm_models.is_empty() {
+                let pid = format!("plugin:{}", ext.id);
+                let ext_id = ext.id.clone();
+                let ext_digest = ext.digest.clone();
+                let row_disabled = move || manager.busy.get() || s.mode_locked();
+                section = section.child(
+                    view()
+                        .pt(px(8.))
+                        .gap(px(2.))
+                        .child(line("大模型", 12., t.muted).pb(px(2.)))
+                        .children(ext.llm_models.iter().map(|m| {
+                            let model_obj = m.clone();
+                            let pid_row = pid.clone();
+                            let svc_id = format!("plugin:{ext_id}:{ext_digest}:{}", m.id);
+                            dynamic(move || {
+                                let vis_key =
+                                    crate::application::Preferences::llm_visibility_key(
+                                        &pid_row,
+                                        &model_obj.id,
+                                    );
+                                let shown = s.prefs.with(|p| {
+                                    p.asr_visibility.get(&vis_key).copied().unwrap_or(true)
+                                });
+                                let title_str = if model_obj.label.trim().is_empty() {
+                                    model_obj.id.as_str()
+                                } else {
+                                    model_obj.label.as_str()
+                                };
+                                let switch_lbl = format!("显示 {title_str}");
+                                let svc_check = svc_id.clone();
+                                let vis_write = vis_key.clone();
+                                row(
+                                    title_str,
+                                    view()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(8.))
+                                        .when(shown && model_obj.reasoning, |v| {
+                                            v.child(crate::provider::thinking_picker(
+                                                s,
+                                                pid_row.clone(),
+                                                model_obj.id.clone(),
+                                                vec![
+                                                    ("zero".into(), "不思考".into()),
+                                                    ("low".into(), "思考：低".into()),
+                                                    ("high".into(), "思考：高".into()),
+                                                ],
+                                                "zero".into(),
+                                                row_disabled,
+                                            ))
+                                        })
+                                        .child(
+                                            switch(
+                                                &switch_lbl,
+                                                move || shown,
+                                                move || {
+                                                    if untracked(row_disabled) {
+                                                        return;
+                                                    }
+                                                    if shown {
+                                                        let is_default =
+                                                            s.prefs.with_untracked(|p| {
+                                                                p.default_service().is_some_and(
+                                                                    |svc| svc.id == svc_check,
+                                                                )
+                                                            });
+                                                        if is_default {
+                                                            s.message.set(
+                                                                "这个模型正被用作默认大模型，请先在「用途」里换掉。"
+                                                                    .into(),
+                                                            );
+                                                            return;
+                                                        }
+                                                    }
+                                                    let key = vis_write.clone();
+                                                    s.update_models(|p| {
+                                                        p.asr_visibility.insert(key, !shown);
+                                                        p.sync_provider_services();
+                                                    });
+                                                },
+                                            )
+                                            .disabled(row_disabled),
+                                        ),
+                                )
+                            })
                         })),
                 );
             }

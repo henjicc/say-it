@@ -559,7 +559,7 @@ fn thinking_label(code: &str) -> &'static str {
     }
 }
 
-fn thinking_picker(
+pub(crate) fn thinking_picker(
     s: Studio,
     provider_id: String,
     model_id: String,

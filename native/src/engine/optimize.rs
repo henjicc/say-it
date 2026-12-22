@@ -26,7 +26,19 @@ impl Job {
             let terms = terms.join("、");
             for chunk in chunks {
                 let user = subtitle::build_user_prompt(&chunk, &terms);
-                let out = if service.endpoint.starts_with("acp:") {
+                let out = if service.endpoint.starts_with("plugin:") {
+                    services::run_plugin_llm_text(
+                        p,
+                        service,
+                        self.credentials.clone(),
+                        &system,
+                        &user,
+                        "zero".into(),
+                        false,
+                        &self.cancel,
+                    )
+                    .await?
+                } else if service.endpoint.starts_with("acp:") {
                     let profile = services::acp_wire_profile(p, service)?;
                     let req = cloud::wire::AcpPromptRequest {
                         profile,

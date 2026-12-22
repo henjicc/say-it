@@ -822,6 +822,20 @@ fn sdk_llm_profile(adapter: &str) -> Result<ProviderProfile, String> {
     }
 }
 
+fn parse_sdk_reasoning(raw: &str) -> Option<serde_json::Value> {
+    match raw.trim() {
+        "zero" | "off" | "none" => Some(serde_json::json!({ "enabled": false })),
+        "minimal" | "low" => Some(serde_json::json!({ "enabled": true, "effort": "low" })),
+        "med" | "medium" => Some(serde_json::json!({ "enabled": true, "effort": "medium" })),
+        "high" => Some(serde_json::json!({ "enabled": true, "effort": "high" })),
+        "extra" | "extra_high" | "extra-high" | "xhigh" => {
+            Some(serde_json::json!({ "enabled": true, "effort": "xhigh" }))
+        }
+        "max" => Some(serde_json::json!({ "enabled": true, "effort": "max" })),
+        _ => None,
+    }
+}
+
 fn build_sdk_llm_payload(
     profile: &ProviderProfile,
     model: &str,
@@ -865,14 +879,8 @@ fn build_sdk_llm_payload(
     if let Some(url) = &base_url {
         request["baseUrl"] = serde_json::json!(url);
     }
-    match reasoning.trim() {
-        "zero" | "off" => {
-            request["reasoning"] = serde_json::json!({ "enabled": false });
-        }
-        effort @ ("low" | "medium" | "high" | "xhigh" | "max") => {
-            request["reasoning"] = serde_json::json!({ "enabled": true, "effort": effort });
-        }
-        _ => {}
+    if let Some(r) = parse_sdk_reasoning(reasoning) {
+        request["reasoning"] = r;
     }
     if web_search {
         request["webSearch"] = serde_json::json!(true);
@@ -885,7 +893,80 @@ fn build_sdk_llm_payload(
     Ok((provider_id, base_url, request))
 }
 
+fn build_plugin_llm_payload(
+    provider_id: &str,
+    capability: &providers::plugin_capability::PluginCapabilityManifest,
+    system: &str,
+    user: &str,
+    images: &[String],
+    reasoning: &str,
+    web_search: bool,
+) -> Result<(bool, serde_json::Value), String> {
+    let model = capability.model_id.trim();
+    if model.is_empty() {
+        return Err("插件模型名称为空".into());
+    }
+    let mut messages = Vec::new();
+    if !system.trim().is_empty() {
+        messages.push(serde_json::json!({ "role": "system", "content": system }));
+    }
+    let supports_vision = capability
+        .accepted_input_kinds
+        .iter()
+        .any(|k| k == "image");
+    let inline_images: Vec<&str> = if supports_vision {
+        images
+            .iter()
+            .map(String::as_str)
+            .filter(|url| url.starts_with("data:image/") && url.len() <= 12 * 1024 * 1024)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    if inline_images.is_empty() {
+        messages.push(serde_json::json!({ "role": "user", "content": user }));
+    } else {
+        let mut parts = vec![serde_json::json!({ "type": "text", "text": user })];
+        for url in inline_images {
+            parts.push(serde_json::json!({
+                "type": "image_url",
+                "imageUrl": { "url": url, "detail": "auto" }
+            }));
+        }
+        messages.push(serde_json::json!({ "role": "user", "content": parts }));
+    }
+    let supports_reasoning = capability.features.iter().any(|f| f == "reasoning");
+    let supports_web_search = capability.features.iter().any(|f| f == "web-search");
+    let streaming = capability
+        .execution_modes
+        .iter()
+        .any(|m| m == "event-stream");
+    let mut request = serde_json::json!({
+        "providerId": provider_id,
+        "modelId": model,
+        "messages": messages,
+        "policy": { "maxTokens": 4096 },
+    });
+    if supports_reasoning {
+        if let Some(r) = parse_sdk_reasoning(reasoning) {
+            request["reasoning"] = r;
+        }
+    }
+    if web_search && supports_web_search {
+        request["webSearch"] = serde_json::Value::Bool(true);
+    }
+    Ok((streaming, request))
+}
+
 fn consume_sdk_llm_event(ev: &serde_json::Value, output: &mut String, reasoning: &mut String) {
+    if ev.get("event").is_some()
+        && ev
+            .get("type")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|t| t != "llm")
+    {
+        return;
+    }
     let ev = ev.get("event").unwrap_or(ev);
     match ev
         .get("type")
@@ -1744,6 +1825,126 @@ fn ocr_op(req: crate::nsh_wire::OcrRequest) -> Result<(), String> {
     send(Reply::OcrBlocks(wire_blocks))
 }
 
+fn plugin_llm_op(wire: crate::nsh_wire::PluginLlmWire) -> Result<(), String> {
+    let crate::nsh_wire::PluginLlmWire::PluginLlm(task) = wire;
+    let key = task.key.into_zeroizing();
+    let extra_secrets: std::collections::BTreeMap<String, Zeroizing<String>> = task
+        .extra_secrets
+        .into_iter()
+        .map(|(k, v)| (k, v.into_zeroizing()))
+        .collect();
+    let browser_session = task
+        .browser_session
+        .map(crate::nsh_wire::SecretString::into_zeroizing);
+    let active = providers::plugin_package::native::open_llm(
+        &task.plugin_id,
+        &task.digest,
+        &task.provider,
+        &task.model,
+    )?;
+    let (streaming, payload) = build_plugin_llm_payload(
+        &active.profile.id,
+        &active.capability,
+        &task.system_prompt,
+        &task.user_prompt,
+        &task.images,
+        &task.reasoning,
+        task.web_search,
+    )?;
+    let mut profile = active.profile;
+    let (_keys, bound_spec) = bind_plugin_credentials(
+        active.spec,
+        &task.provider,
+        key,
+        extra_secrets,
+        browser_session,
+    )?;
+    merge_non_sensitive_config(&mut profile.config, task.provider_config);
+    if let Some(obj) = profile.config.as_object_mut() {
+        obj.insert("model".into(), serde_json::Value::String(task.model));
+    }
+
+    let cancelled = Arc::new(crate::cancellation::CancellationFlag::new(false));
+    let cancel_reader = cancelled.clone();
+    std::thread::Builder::new()
+        .name("nsh-plugin-llm-lifetime".into())
+        .spawn(move || {
+            let _ = io::stdin().read(&mut [0u8; 1]);
+            cancel_reader.store(true, std::sync::atomic::Ordering::Release);
+        })
+        .map_err(|_| "无法监听插件大模型会话")?;
+
+    let request_id = format!("nsh-plugin-llm-{}", uuid::Uuid::new_v4());
+    let (event_tx, mut event_rx) = tokio::sync::mpsc::channel(128);
+    let worker_cancelled = cancelled.clone();
+    let worker_req_id = request_id.clone();
+    let module_id = active.capability.module_id;
+    let sender = streaming.then_some(event_tx);
+    let mut task_rx = providers::plugin_runtime::spawn_js_worker("nsh-plugin-llm", move || {
+        let runtime = providers::plugin_runtime::create_plugin_llm_runtime(
+            bound_spec,
+            &profile,
+            &worker_req_id,
+            Duration::from_secs(180),
+            worker_cancelled,
+            sender,
+        )?;
+        runtime.execute_llm(
+            &module_id,
+            &payload,
+            &worker_req_id,
+            streaming,
+            Duration::from_secs(180),
+        )
+    })?;
+
+    let (output, reasoning) = tauri::async_runtime::block_on(async {
+        let mut output = String::new();
+        let mut reasoning = String::new();
+        let mut event_rx_open = streaming;
+        loop {
+            tokio::select! {
+                maybe_ev = event_rx.recv(), if event_rx_open => {
+                    match maybe_ev {
+                        Some(ev) => consume_sdk_llm_event(&ev, &mut output, &mut reasoning),
+                        None => event_rx_open = false,
+                    }
+                }
+                res = &mut task_rx => {
+                    while let Ok(ev) = event_rx.try_recv() {
+                        consume_sdk_llm_event(&ev, &mut output, &mut reasoning);
+                    }
+                    let value = res
+                        .map_err(|_| "插件大语言模型工作线程退出".to_owned())??;
+                    if output.is_empty() {
+                        if let Some(text) = value.get("output").and_then(serde_json::Value::as_str) {
+                            output.push_str(text);
+                        }
+                    }
+                    if reasoning.is_empty() {
+                        if let Some(r) = value.get("reasoningOutput").and_then(serde_json::Value::as_str) {
+                            reasoning.push_str(r);
+                        }
+                    }
+                    return Ok::<_, String>((output, reasoning));
+                }
+            }
+        }
+    })?;
+    if cancelled.load(std::sync::atomic::Ordering::Acquire) {
+        return Err("已取消处理".into());
+    }
+    if output.trim().is_empty() {
+        return Err("模型未返回文本".into());
+    }
+    send(Reply::LlmDone {
+        output,
+        reasoning,
+        session_id: None,
+        cwd: None,
+    })
+}
+
 fn dispatch() -> Result<(), String> {
     let mut header = Zeroizing::new(Vec::new());
     io::stdin()
@@ -1756,6 +1957,7 @@ fn dispatch() -> Result<(), String> {
     enum Command {
         BrowserLogin(crate::nsh_wire::BrowserLoginRequest),
         Ocr(crate::nsh_wire::OcrRequest),
+        PluginLlm(crate::nsh_wire::PluginLlmWire),
         SdkLlm(crate::nsh_wire::SdkLlmRequest),
         Ime(crate::nsh_wire::ImeRequest),
         Updater(crate::nsh_wire::UpdaterRequest),
@@ -1773,6 +1975,10 @@ fn dispatch() -> Result<(), String> {
         Command::Ocr(req) => {
             drop(header);
             return ocr_op(req);
+        }
+        Command::PluginLlm(req) => {
+            drop(header);
+            return plugin_llm_op(req);
         }
         Command::SdkLlm(task) => {
             drop(header);
@@ -2846,5 +3052,84 @@ mod tests {
             op: CustomizationOp::Pull,
         })
         .is_err());
+    }
+
+    #[test]
+    fn plugin_llm_payload_gates_vision_reasoning_and_web_search_by_manifest() {
+        use providers::plugin_capability::PluginCapabilityManifest;
+
+        let plain_cap = PluginCapabilityManifest {
+            module_id: "demo.chat-basic".into(),
+            kind: "llm".into(),
+            provider_ids: vec!["demo".into()],
+            model_id: "demo-text".into(),
+            operations: vec!["chat".into()],
+            features: Vec::new(),
+            tags: Vec::new(),
+            execution_modes: vec!["request-response".into()],
+            accepted_input_kinds: vec!["text".into()],
+            model_discovery: false,
+            context_window: None,
+            max_output_tokens: None,
+            pricing: None,
+        };
+        let images = vec!["data:image/png;base64,iVBORw0KGgo=".to_owned()];
+
+        // 未声明 image / reasoning / web-search 时：忽略截图、任何思考档位（含默认 low）与 webSearch 均不下发。
+        for effort in ["zero", "low", "high"] {
+            let (stream, req) = build_plugin_llm_payload(
+                "demo",
+                &plain_cap,
+                "sys",
+                "hello",
+                &images,
+                effort,
+                true,
+            )
+            .unwrap();
+            assert!(!stream);
+            assert_eq!(req["messages"][1]["content"], serde_json::json!("hello"));
+            assert!(req.get("reasoning").is_none());
+            assert!(req.get("webSearch").is_none());
+        }
+
+        // 声明 image / reasoning / web-search / event-stream 时：开启多模态、思考关闭下发、webSearch=true 与流式。
+        let rich_cap = PluginCapabilityManifest {
+            module_id: "demo.chat-pro".into(),
+            features: vec!["reasoning".into(), "web-search".into()],
+            execution_modes: vec!["request-response".into(), "event-stream".into()],
+            accepted_input_kinds: vec!["text".into(), "image".into()],
+            ..plain_cap
+        };
+        let (stream, req) = build_plugin_llm_payload(
+            "demo",
+            &rich_cap,
+            "sys",
+            "hello",
+            &images,
+            "zero",
+            true,
+        )
+        .unwrap();
+        assert!(stream);
+        assert!(req["messages"][1]["content"].is_array());
+        assert_eq!(req["reasoning"], serde_json::json!({ "enabled": false }));
+        assert_eq!(req["webSearch"], serde_json::json!(true));
+
+        let (_, req_no_web) = build_plugin_llm_payload(
+            "demo",
+            &rich_cap,
+            "sys",
+            "hello",
+            &[],
+            "high",
+            false,
+        )
+        .unwrap();
+        assert!(req_no_web.get("webSearch").is_none());
+        assert_eq!(
+            req_no_web["reasoning"],
+            serde_json::json!({ "enabled": true, "effort": "high" })
+        );
     }
 }

@@ -212,6 +212,9 @@ impl Service {
             .as_deref()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or(&self.model);
+        if self.endpoint.starts_with("plugin:") {
+            return display.to_owned();
+        }
         if let Some(agent) = self.endpoint.strip_prefix("acp:") {
             let label = if agent.is_empty() { "ACP" } else { agent };
             return format!("{display} · {label}");
@@ -248,6 +251,9 @@ fn host_matches(host: &str, domain: &str) -> bool {
 }
 
 pub(crate) fn service_adapter(service: &Service) -> &'static str {
+    if service.endpoint.starts_with("plugin:") {
+        return "plugin";
+    }
     if service.endpoint.starts_with("acp:") {
         return "acp";
     }
@@ -349,24 +355,28 @@ pub(crate) fn service_ask_capabilities(service: &Service, tts: bool) -> AskCapab
     let adapter = service_adapter(service);
     let lower_model = service.model.trim().to_ascii_lowercase();
     let is_acp = adapter == "acp";
+    let is_plugin = adapter == "plugin";
     let is_deepseek = adapter == "deepseek";
     let reasoning = is_acp
-        || matches!(
-            adapter,
-            "deepseek"
-                | "openai"
-                | "anthropic"
-                | "gemini"
-                | "bailian"
-                | "volcengine"
-                | "kimi"
-                | "bigmodel"
-                | "mimo"
-                | "minimax"
-        );
+        || (!is_plugin
+            && matches!(
+                adapter,
+                "deepseek"
+                    | "openai"
+                    | "anthropic"
+                    | "gemini"
+                    | "bailian"
+                    | "volcengine"
+                    | "kimi"
+                    | "bigmodel"
+                    | "mimo"
+                    | "minimax"
+            ));
     let web_search = supports_native_web_search(service);
     let vision = if is_acp {
         true
+    } else if is_plugin {
+        false
     } else if is_deepseek {
         lower_model.contains("flash")
     } else {
@@ -422,6 +432,30 @@ impl Preferences {
                 })
             })
     }
+    pub(crate) fn find_plugin_llm(
+        &self,
+        service: &Service,
+    ) -> Option<(
+        &engine::cloud::wire::Extension,
+        &engine::cloud::wire::ExtensionLlmModel,
+    )> {
+        let rest = service.endpoint.strip_prefix("plugin:")?;
+        let (id, digest) = rest.split_once(':')?;
+        let ext = self
+            .extensions
+            .iter()
+            .find(|e| e.id == id && e.digest == digest)?;
+        let model = ext.llm_models.iter().find(|m| m.id == service.model)?;
+        Some((ext, model))
+    }
+    pub(crate) fn supports_web_search_for(&self, service: &Service) -> bool {
+        if service.endpoint.starts_with("plugin:") {
+            return self
+                .find_plugin_llm(service)
+                .is_some_and(|(_, m)| m.web_search);
+        }
+        supports_native_web_search(service)
+    }
     pub(crate) fn ask_capabilities_for(&self, service: &Service) -> AskCapabilities {
         #[cfg(windows)]
         let tts = self.service(Task::Ask) == Some(service) && self.voice().is_some();
@@ -432,6 +466,10 @@ impl Preferences {
             && let Some(cp) = self.find_acp_provider(service)
         {
             caps.vision = cp.acp.as_ref().is_some_and(|acp| acp.supports_image);
+        } else if let Some((_, m)) = self.find_plugin_llm(service) {
+            caps.reasoning = m.reasoning;
+            caps.web_search = m.web_search;
+            caps.vision = m.vision;
         }
         caps
     }
@@ -446,11 +484,18 @@ impl Preferences {
         let adapter = service_adapter(service);
         let is_acp = adapter == "acp";
         let matched_acp = is_acp.then(|| self.find_acp_provider(service)).flatten();
+        let matched_plugin = (adapter == "plugin")
+            .then(|| self.find_plugin_llm(service))
+            .flatten()
+            .map(|(ext, _)| ext);
         let provider_id = matched_acp
             .map(|c| c.id.clone())
+            .or_else(|| matched_plugin.map(|e| format!("plugin:{}", e.id)))
             .or_else(|| service.provider_id.clone())
             .unwrap_or_else(|| service.id.clone());
-        let workspace_id = if adapter == "bailian" {
+        let uses_bailian_workspace = adapter == "bailian"
+            || matched_plugin.is_some_and(|e| e.credential_provider.as_deref() == Some("bailian"));
+        let workspace_id = if uses_bailian_workspace {
             self.bailian_workspace_id().unwrap_or_default().to_owned()
         } else {
             String::new()
@@ -458,13 +503,16 @@ impl Preferences {
         let acp_command = matched_acp
             .map(|c| format!("{}|{}", c.command.trim(), c.args.join("\u{1f}")))
             .unwrap_or_default();
+        let account_key = matched_plugin
+            .map(|ext| ext.account().unwrap_or_else(|| ext.session_account()))
+            .unwrap_or_else(|| service.account());
         crate::templates::VisionConsentScope {
             provider_id,
             adapter: adapter.to_owned(),
             endpoint: service.endpoint.trim().to_owned(),
             model: service.model.trim().to_owned(),
             workspace_id,
-            account_key: service.account(),
+            account_key,
             is_acp,
             acp_command,
         }
@@ -506,16 +554,32 @@ impl Preferences {
         }
     }
     pub(crate) fn revoke_vision_consent_for_account(&mut self, account_key: &str) {
+        let plugin_endpoint = account_key
+            .strip_prefix("credential:v1:plugin:")
+            .and_then(|rest| {
+                let (scope, _) = rest.rsplit_once(':')?;
+                let (id_digest, _) = scope.rsplit_once(':')?;
+                Some(format!("plugin:{id_digest}"))
+            })
+            .or_else(|| {
+                let rest = account_key.strip_prefix("credential:v1:plugin-session:")?;
+                let (id_digest, _) = rest.rsplit_once(':')?;
+                Some(format!("plugin:{id_digest}"))
+            });
+        let matches_scope = |s: &crate::templates::VisionConsentScope| {
+            s.account_key == account_key
+                || plugin_endpoint.as_deref().is_some_and(|ep| s.endpoint == ep)
+        };
         if self
             .session_vision_consent
             .as_ref()
-            .is_some_and(|s| s.account_key == account_key)
+            .is_some_and(matches_scope)
         {
             self.session_vision_consent = None;
         }
         self.assistant
             .vision_consented_scopes
-            .retain(|s| s.account_key != account_key);
+            .retain(|s| !matches_scope(s));
         #[cfg(windows)]
         self.revoke_ocr_approval_for_account(account_key);
         self.sync_vision_enabled_state();
@@ -561,26 +625,74 @@ impl Preferences {
             .retain(|k| k != provider_id && !k.ends_with(&suffix));
     }
     pub(crate) fn revoke_vision_consent_for_bailian_workspace(&mut self) {
+        let touches_bailian_ws = |s: &crate::templates::VisionConsentScope| {
+            s.adapter == "bailian" || !s.workspace_id.is_empty()
+        };
         if self
             .session_vision_consent
             .as_ref()
-            .is_some_and(|s| s.adapter == "bailian")
+            .is_some_and(touches_bailian_ws)
         {
             self.session_vision_consent = None;
         }
         self.assistant
             .vision_consented_scopes
-            .retain(|s| s.adapter != "bailian");
+            .retain(|s| !touches_bailian_ws(s));
         self.sync_vision_enabled_state();
     }
     pub(crate) fn revoke_vision_consent_for_service(&mut self, service: &Service) {
         let scope = self.vision_consent_scope(service);
-        if self.session_vision_consent.as_ref() == Some(&scope) {
+        let ep = service.endpoint.trim();
+        let model = service.model.trim();
+        let is_plugin = ep.starts_with("plugin:");
+        let matches_service = |s: &crate::templates::VisionConsentScope| {
+            s == &scope || (is_plugin && s.endpoint == ep && s.model == model)
+        };
+        if self
+            .session_vision_consent
+            .as_ref()
+            .is_some_and(matches_service)
+        {
             self.session_vision_consent = None;
         }
         self.assistant
             .vision_consented_scopes
-            .retain(|s| s != &scope);
+            .retain(|s| !matches_service(s));
+        self.sync_vision_enabled_state();
+    }
+    pub(crate) fn revoke_plugin_instance_approvals(
+        &mut self,
+        plugin_id: &str,
+        digest: Option<&str>,
+    ) {
+        let exact_ep = digest.map(|d| format!("plugin:{plugin_id}:{d}"));
+        let prefix_ep = format!("plugin:{plugin_id}:");
+        let matches_plugin = |s: &crate::templates::VisionConsentScope| match &exact_ep {
+            Some(ep) => s.endpoint == *ep,
+            None => s.endpoint.starts_with(&prefix_ep),
+        };
+        if self
+            .session_vision_consent
+            .as_ref()
+            .is_some_and(matches_plugin)
+        {
+            self.session_vision_consent = None;
+        }
+        self.assistant
+            .vision_consented_scopes
+            .retain(|s| !matches_plugin(s));
+        #[cfg(windows)]
+        {
+            let ocr_prefix = match digest {
+                Some(d) => format!("plugin:{plugin_id}:{d}:"),
+                None => format!("plugin:{plugin_id}:"),
+            };
+            self.ocr_approved_providers
+                .retain(|k| !k.starts_with(&ocr_prefix));
+            if self.ocr_model.starts_with(&ocr_prefix) {
+                self.ocr_model.clear();
+            }
+        }
         self.sync_vision_enabled_state();
     }
     #[cfg(windows)]
@@ -994,6 +1106,45 @@ impl Preferences {
             }
         }
 
+        let ext_snapshot = self.extensions.clone();
+        for ext in &ext_snapshot {
+            if ext.llm_models.is_empty() || !ext.all_keys_saved(&self.asr_keys) {
+                continue;
+            }
+            let pid = format!("plugin:{}", ext.id);
+            let ep = format!("plugin:{}:{}", ext.id, ext.digest);
+            let ext_title = if ext.display_name.trim().is_empty() {
+                ext.id.as_str()
+            } else {
+                ext.display_name.trim()
+            };
+            let mut seen = std::collections::HashSet::new();
+            for m in &ext.llm_models {
+                if !seen.insert(m.id.clone()) {
+                    continue;
+                }
+                let vis_key = Self::llm_visibility_key(&pid, &m.id);
+                if !self.asr_visibility.get(&vis_key).copied().unwrap_or(true) {
+                    continue;
+                }
+                let label = if m.label.trim().is_empty() {
+                    format!("{ext_title} · {}", m.id)
+                } else if m.label.starts_with(ext_title) {
+                    m.label.clone()
+                } else {
+                    format!("{ext_title} · {}", m.label)
+                };
+                generated.push(Service {
+                    id: format!("plugin:{}:{}:{}", ext.id, ext.digest, m.id),
+                    endpoint: ep.clone(),
+                    model: m.id.clone(),
+                    provider_id: Some(pid.clone()),
+                    thinking: self.llm_thinking.get(&vis_key).cloned(),
+                    label: Some(label),
+                });
+            }
+        }
+
         let manual_legacy: Vec<Service> = self
             .services
             .iter()
@@ -1158,7 +1309,7 @@ pub async fn request_with_cancel(
     cancel: &std::sync::Arc<crate::cancellation::CancellationFlag>,
 ) -> Result<String, String> {
     let web_search =
-        task == Task::Ask && p.assistant.web_search_enabled && supports_native_web_search(service);
+        task == Task::Ask && p.assistant.web_search_enabled && p.supports_web_search_for(service);
     let system = match task {
         Task::Ask => p.assistant.system_with_web(task, command, web_search),
         Task::Edit | Task::Translate => p.assistant.system(task, command),
@@ -1169,6 +1320,24 @@ pub async fn request_with_cancel(
         Task::Polish => polish_prompt(p),
         Task::Optimize => return Err("请从字幕编辑器启动 AI 优化".into()),
     };
+    if service.endpoint.starts_with("plugin:") {
+        let reasoning_effort = if task == Task::Ask {
+            p.assistant.reasoning.sdk_effort(service.thinking.as_deref())
+        } else {
+            service.thinking.clone().unwrap_or_default()
+        };
+        return run_plugin_llm_text(
+            p,
+            service,
+            dir,
+            &system,
+            text,
+            reasoning_effort,
+            web_search,
+            cancel,
+        )
+        .await;
+    }
     if service.endpoint.starts_with("acp:") {
         let profile = acp_wire_profile(p, service)?;
         let reasoning_effort = if task == Task::Ask {
@@ -1211,6 +1380,20 @@ pub(crate) async fn complete_for_dictation(
     p: &Preferences,
     cancel: &std::sync::Arc<crate::cancellation::CancellationFlag>,
 ) -> Result<String, String> {
+    if service.endpoint.starts_with("plugin:") {
+        let reasoning_effort = service.thinking.clone().unwrap_or_default();
+        return run_plugin_llm_text(
+            p,
+            service,
+            dir,
+            system,
+            text,
+            reasoning_effort,
+            false,
+            cancel,
+        )
+        .await;
+    }
     if service.endpoint.starts_with("acp:") {
         let profile = acp_wire_profile(p, service)?;
         let req = engine::cloud::wire::AcpPromptRequest {
@@ -1238,6 +1421,99 @@ pub(crate) async fn complete_for_dictation(
         .map(|res| res.output.trim().to_owned());
     }
     complete_with_workspace(service, dir, system, text, bailian_workspace(p)).await
+}
+
+pub(crate) fn plugin_llm_wire_request(
+    p: &Preferences,
+    service: &Service,
+    dir: Option<PathBuf>,
+    system_prompt: String,
+    user_prompt: String,
+    images: Vec<String>,
+    reasoning: String,
+    web_search: bool,
+) -> Result<engine::cloud::wire::PluginLlmRequest, String> {
+    let (ext, model_meta) = p
+        .find_plugin_llm(service)
+        .ok_or("所选插件大模型不可用，请在插件页检查启用状态")?;
+    let key = match ext.account() {
+        Some(acc) => credential(dir.clone(), &acc)?
+            .filter(|s| !s.trim().is_empty())
+            .map(engine::cloud::wire::SecretString::new)
+            .ok_or("请先配置插件密钥")?,
+        None => engine::cloud::wire::SecretString::default(),
+    };
+    let mut extra_secrets = std::collections::BTreeMap::new();
+    for field in ext.secret_field_keys().into_iter().skip(1) {
+        let acc = ext.account_for(&field);
+        let value = credential(dir.clone(), &acc)?
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| format!("请先配置插件密钥字段：{field}"))?;
+        extra_secrets.insert(field, engine::cloud::wire::SecretString::new(value));
+    }
+    let browser_session = if ext.browser_session {
+        let value = credential(dir, &ext.session_account())?
+            .filter(|s| !s.trim().is_empty())
+            .ok_or("插件登录会话未配置或已清除，请在插件页重新获取登录会话")?;
+        Some(engine::cloud::wire::SecretString::new(value))
+    } else {
+        None
+    };
+    let mut provider_config = serde_json::Map::new();
+    if let Some(base) = &ext.credential_provider
+        && let Some(map) = p.provider_config.get(base)
+    {
+        provider_config.extend(map.clone());
+    }
+    if let Some(map) = p.provider_config.get(&format!("plugin:{}", ext.id)) {
+        provider_config.extend(map.clone());
+    }
+    Ok(engine::cloud::wire::PluginLlmRequest {
+        plugin_id: ext.id.clone(),
+        digest: ext.digest.clone(),
+        provider: ext.provider.clone(),
+        model: service.model.clone(),
+        key,
+        extra_secrets,
+        browser_session,
+        provider_config,
+        system_prompt,
+        user_prompt,
+        images: if model_meta.vision { images } else { Vec::new() },
+        reasoning: if model_meta.reasoning {
+            reasoning
+        } else {
+            String::new()
+        },
+        web_search: web_search && model_meta.web_search,
+    })
+}
+
+pub(crate) async fn run_plugin_llm_text(
+    p: &Preferences,
+    service: &Service,
+    dir: Option<PathBuf>,
+    system: &str,
+    user: &str,
+    reasoning: String,
+    web_search: bool,
+    cancel: &std::sync::Arc<crate::cancellation::CancellationFlag>,
+) -> Result<String, String> {
+    let req = plugin_llm_wire_request(
+        p,
+        service,
+        dir,
+        system.to_owned(),
+        user.to_owned(),
+        Vec::new(),
+        reasoning,
+        web_search,
+    )?;
+    let cancel = cancel.clone();
+    tokio::task::spawn_blocking(move || engine::cloud::plugin_llm_stream(req, &cancel, |_| {}))
+        .await
+        .map_err(|_| "插件大模型线程异常退出".to_owned())?
+        .map(|res| res.output.trim().to_owned())
 }
 
 pub async fn complete(
@@ -3009,5 +3285,113 @@ pub(crate) mod tests {
                 .map(String::as_str),
             Some("deepseek-asr")
         );
+    }
+
+    #[test]
+    fn plugin_llm_services_sync_capabilities_and_consent_revocation() {
+        let mut p = Preferences::default();
+        let ext = engine::cloud::wire::Extension {
+            id: "demo-llm-plugin".into(),
+            digest: "digest-v1".into(),
+            provider: "demo-provider".into(),
+            display_name: "Demo Plugin".into(),
+            secret_fields: vec!["apiKey".into(), "appSecret".into()],
+            browser_session: true,
+            llm_models: vec![
+                engine::cloud::wire::ExtensionLlmModel {
+                    id: "demo-vision-search".into(),
+                    label: "Vision Search Pro".into(),
+                    reasoning: true,
+                    web_search: true,
+                    vision: true,
+                },
+                engine::cloud::wire::ExtensionLlmModel {
+                    id: "demo-basic".into(),
+                    label: "Basic Text".into(),
+                    reasoning: false,
+                    web_search: false,
+                    vision: false,
+                },
+            ],
+            ..Default::default()
+        };
+        p.extensions = vec![ext.clone()];
+
+        // 缺少任一密钥或浏览器会话时不生成服务，避免假可用。
+        p.asr_keys.insert(ext.credential_id_for("apiKey"));
+        p.sync_provider_services();
+        assert!(p.services.is_empty());
+
+        p.asr_keys.insert(ext.credential_id_for("appSecret"));
+        p.asr_keys.insert(ext.session_credential_id());
+        p.sync_provider_services();
+        assert_eq!(p.services.len(), 2);
+
+        let pro_svc = p
+            .services
+            .iter()
+            .find(|s| s.model == "demo-vision-search")
+            .unwrap()
+            .clone();
+        assert_eq!(pro_svc.title(), "Demo Plugin · Vision Search Pro");
+        assert!(p.supports_web_search_for(&pro_svc));
+        let pro_caps = p.ask_capabilities_for(&pro_svc);
+        assert!(pro_caps.vision);
+        assert!(pro_caps.reasoning);
+        assert!(pro_caps.web_search);
+
+        let basic_svc = p
+            .services
+            .iter()
+            .find(|s| s.model == "demo-basic")
+            .unwrap()
+            .clone();
+        assert!(!p.supports_web_search_for(&basic_svc));
+        let basic_caps = p.ask_capabilities_for(&basic_svc);
+        assert!(!basic_caps.vision);
+        assert!(!basic_caps.reasoning);
+        assert!(!basic_caps.web_search);
+
+        // 视觉授权在任意插件密钥或浏览器会话变更、或插件 digest 升级时均自动撤销。
+        p.selection
+            .routes
+            .insert(Task::Ask.usage().into(), pro_svc.id.clone());
+        p.grant_vision_consent(&pro_svc, true);
+        p.assistant.screen_vision_enabled = true;
+        assert!(p.screen_vision_authorized(&pro_svc));
+
+        p.revoke_vision_consent_for_account(&ext.account_for("appSecret"));
+        assert!(!p.has_vision_consent_for(&pro_svc));
+        assert!(!p.assistant.screen_vision_enabled);
+
+        p.grant_vision_consent(&pro_svc, true);
+        p.assistant.screen_vision_enabled = true;
+        assert!(p.screen_vision_authorized(&pro_svc));
+        p.revoke_vision_consent_for_account(&ext.session_account());
+        assert!(!p.has_vision_consent_for(&pro_svc));
+        assert!(!p.assistant.screen_vision_enabled);
+
+        // 插件停用或 digest 升级替换 extensions 后，sync_provider_services 与实例撤销均能清除旧视觉与 OCR 授权。
+        p.grant_vision_consent(&pro_svc, true);
+        p.assistant.screen_vision_enabled = true;
+        #[cfg(windows)]
+        {
+            p.ocr_approved_providers
+                .push("plugin:demo-llm-plugin:digest-v1:demo-provider".into());
+            p.ocr_model = "plugin:demo-llm-plugin:digest-v1:ocr-v1".into();
+        }
+        let mut upgraded = ext.clone();
+        upgraded.digest = "digest-v2".into();
+        p.revoke_plugin_instance_approvals(&ext.id, Some(&ext.digest));
+        p.extensions = vec![upgraded];
+        p.sync_provider_services();
+        assert!(!p.has_vision_consent_for(&pro_svc));
+        assert!(p.assistant.vision_consented_scopes.is_empty());
+        assert!(!p.assistant.screen_vision_enabled);
+        #[cfg(windows)]
+        {
+            assert!(p.ocr_approved_providers.is_empty());
+            assert!(p.ocr_model.is_empty());
+        }
     }
 }

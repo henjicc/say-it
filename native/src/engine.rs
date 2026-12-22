@@ -1327,7 +1327,7 @@ impl Job {
         let p = &self.settings;
         let caps = p.ask_capabilities_for(service);
         let web_search =
-            p.assistant.web_search_enabled && crate::services::supports_native_web_search(service);
+            p.assistant.web_search_enabled && p.supports_web_search_for(service);
         let mut system = p.assistant.system_with_web(Task::Ask, &self.command, web_search);
         let mut images = Vec::new();
 
@@ -1488,6 +1488,28 @@ impl Job {
                     allow_web: web_search,
                 });
             }
+            return Ok(Output::Text(res.output.trim().to_owned()));
+        }
+
+        if service.endpoint.starts_with("plugin:") {
+            let req = crate::services::plugin_llm_wire_request(
+                p,
+                service,
+                self.credentials.clone(),
+                system,
+                text.to_owned(),
+                images,
+                p.assistant.reasoning.sdk_effort(service.thinking.as_deref()),
+                web_search,
+            )?;
+            let res = cloud::plugin_llm_stream(req, &self.cancel, |ev| {
+                if let cloud::AskEvent::Delta { text, reasoning } = ev {
+                    let _ = self.tx.send(Event::AnswerDelta {
+                        delta: text,
+                        notes: reasoning,
+                    });
+                }
+            })?;
             return Ok(Output::Text(res.output.trim().to_owned()));
         }
 

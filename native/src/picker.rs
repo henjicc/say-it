@@ -1055,6 +1055,9 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                         return index(usize::MAX);
                     }
                     if let Some(svc) = p.services.iter().find(|svc| svc.title() == v) {
+                        if svc.endpoint.starts_with("plugin:") {
+                            return index(crate::plugins::TAB);
+                        }
                         return svc.provider_id.as_deref().map_or_else(|| index(2), by_key);
                     }
                     index(1)
@@ -1445,6 +1448,17 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                             return Some(pid.to_owned());
                         }
                         let svc = p.services.iter().find(|svc| &svc.title() == name)?;
+                        if svc.endpoint.starts_with("plugin:") {
+                            return Some(
+                                p.find_plugin_llm(svc)
+                                    .map(|(ext, _)| {
+                                        ext.credential_provider
+                                            .clone()
+                                            .unwrap_or_else(|| ext.provider.clone())
+                                    })
+                                    .unwrap_or_else(|| format!("plugin:{}", svc.id)),
+                            );
+                        }
                         if svc.endpoint.starts_with("acp:") {
                             return Some(
                                 p.find_acp_provider(svc)
