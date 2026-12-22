@@ -11,11 +11,15 @@ mod blocked;
 mod redact;
 #[cfg(windows)]
 mod model {
+    pub(super) use crate::ocr::OcrTextBlock;
     pub(crate) const DEFAULT_MAX_CAPTURE_SIDE: u32 = 1_600;
 }
 #[cfg(windows)]
 #[path = "../../src-tauri/src/active_app_context/cursor_overlay.rs"]
 mod cursor_overlay;
+#[cfg(windows)]
+#[path = "../../src-tauri/src/active_app_context/ocr_layout.rs"]
+mod ocr_layout;
 #[cfg(windows)]
 #[path = "../../src-tauri/src/active_app_context/screen_capture.rs"]
 #[allow(dead_code)]
@@ -27,6 +31,7 @@ pub enum Permission {
     #[default]
     Off,
     Local,
+    WindowLocal,
     Online(Service),
 }
 
@@ -34,7 +39,7 @@ impl Preferences {
     pub fn context_enabled(&self) -> bool {
         match &self.read_context {
             Permission::Off => false,
-            Permission::Local => {
+            Permission::Local | Permission::WindowLocal => {
                 self.execution != ExecutionMode::Cloud && self.dictation_route().is_none()
             }
             Permission::Online(service) => self
@@ -42,6 +47,29 @@ impl Preferences {
                 .is_some_and(|current| current.same_target(service)),
         }
     }
+    #[cfg(windows)]
+    pub fn extend_context_blocks<'a>(&mut self, apps: impl Iterator<Item = &'a str>) {
+        for name in apps.map(blocked::normalized_app_stem) {
+            if !self.context_blocked(&name) {
+                self.context_blocked_apps.push(name);
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn context_blocked(&self, app: &str) -> bool {
+        app.trim().is_empty() || blocked::is_blocked_app_name(app, &self.context_blocked_apps)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn permits_window_ocr(&self, app: &str) -> bool {
+        matches!(
+            self.read_context,
+            Permission::WindowLocal | Permission::Online(_)
+        ) && self.wants_window_text()
+            && !self.context_blocked(app)
+    }
+
     pub fn clear_context_access(&mut self) {
         self.read_context = Permission::Off;
         self.allow_unredacted = false;
@@ -556,12 +584,51 @@ pub(crate) fn capture_screen_data_url(
 }
 
 #[cfg(windows)]
+pub(crate) fn recognize_window(
+    hwnd: isize,
+    app: &str,
+    valid: impl Fn() -> bool,
+) -> Result<Option<String>, &'static str> {
+    let Some(target) = screen_target_from_hwnd(hwnd, None) else {
+        return Ok(None);
+    };
+    if !target.app_name.eq_ignore_ascii_case(app) || !valid() {
+        return Ok(None);
+    }
+    let captured = screen_capture::capture_window_with_policy(hwnd, None, None, true)
+        .map_err(|_| "无法读取当前窗口，已跳过看屏识词")?;
+    if !valid() || screen_target_from_hwnd(hwnd, None).as_ref() != Some(&target) {
+        return Ok(None);
+    }
+    let blocks = crate::ocr::recognize(&captured.image)
+        .map_err(|_| "内置文字识别失败，请检查模型与服务中的屏幕文字")?;
+    let lines = ocr_layout::finalize_blocks(blocks);
+    let mut text = String::new();
+    // 与正式版 active_app_context::ocr 的图片文字预算一致，按整行保留以免拆断脱敏字段。
+    const OCR_TEXT_LIMIT: usize = 2_000;
+    let limit = OCR_TEXT_LIMIT.min(blocked::DEFAULT_MAX_CHARS);
+    let mut used = 0;
+    for block in lines {
+        let next = block.text.encode_utf16().count() + usize::from(!text.is_empty());
+        if used + next > limit {
+            break;
+        }
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        text.push_str(&block.text);
+        used += next;
+    }
+    Ok((!text.is_empty() && valid()).then_some(text))
+}
+
+#[cfg(windows)]
 pub(crate) fn window_text(
     p: &Preferences,
     app: &str,
     read: impl FnOnce(usize) -> Option<String>,
 ) -> String {
-    if !p.wants_window_text() || sensitive(app) {
+    if !p.wants_window_text() || p.context_blocked(app) {
         return String::new();
     }
     let Some(text) = read(blocked::DEFAULT_MAX_CHARS) else {
@@ -580,6 +647,28 @@ pub(crate) fn window_text(
 #[cfg(all(windows, test))]
 mod tests {
     use super::*;
+    #[test]
+    fn only_explicit_window_consent_may_read_non_blocked_apps() {
+        let mut p = Preferences {
+            polish: true,
+            read_context: Permission::Local,
+            ..Default::default()
+        };
+        assert!(p.wants_window_text());
+        assert!(!p.permits_window_ocr("Editor.exe"));
+        p.read_context = Permission::WindowLocal;
+        p.extend_context_blocks([r"C:\example\Editor.exe", "EDITOR", ""].into_iter());
+        assert_eq!(p.context_blocked_apps, ["editor"]);
+        assert!(!p.permits_window_ocr("Editor.exe"));
+        assert!(window_text(&p, "Editor.exe", |_| panic!("禁止访问")).is_empty());
+        assert!(p.permits_window_ocr("NewEditor.exe"));
+        assert!(!p.permits_window_ocr("1Password.exe"));
+        let restored: Preferences =
+            serde_json::from_value(serde_json::to_value(&p).unwrap()).unwrap();
+        assert!(restored.context_blocked("editor"));
+        assert!(!restored.permits_window_ocr("NewEditor.exe"));
+    }
+
     #[test]
     fn context_skips_sensitive_targets_and_masks_before_processing() {
         let mut p = Preferences {

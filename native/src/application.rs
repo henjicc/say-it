@@ -67,6 +67,8 @@ pub struct Preferences {
     #[cfg(any(windows, target_os = "macos"))]
     #[serde(skip)]
     pub read_context: crate::context::Permission,
+    #[cfg(windows)]
+    pub context_blocked_apps: Vec<String>,
     #[cfg(any(windows, target_os = "macos"))]
     #[serde(skip)]
     pub allow_unredacted: bool,
@@ -1485,8 +1487,11 @@ impl Preferences {
         match profile.screen_context {
             Some(false) => self.clear_context_access(),
             Some(true) => {
-                // 仅本地润色可直接开启本地读屏；在线润色严禁绕过显式在线读屏授权。
-                if self.execution != ExecutionMode::Cloud && self.dictation_route().is_none() {
+                // 方案只允许读取输入框，窗口识别和在线发送需要独立的会话授权。
+                if !self.context_enabled()
+                    && self.execution != ExecutionMode::Cloud
+                    && self.dictation_route().is_none()
+                {
                     self.read_context = crate::context::Permission::Local;
                 }
             }

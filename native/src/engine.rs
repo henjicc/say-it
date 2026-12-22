@@ -456,6 +456,11 @@ pub struct AskRuntime {
     pub acp_permission_tx: Option<Arc<Mutex<Option<mpsc::SyncSender<Vec<u8>>>>>>,
 }
 
+pub(crate) struct DictationContext<'a> {
+    pub prepare: &'a dyn Fn(),
+    pub collect: &'a dyn Fn(bool) -> Result<Focus, String>,
+}
+
 pub struct Job {
     pub(crate) corrections: Vec<(String, String)>,
     pub page: Page,
@@ -764,10 +769,7 @@ impl Job {
     }
 
     #[cfg(windows)]
-    pub(crate) fn external(
-        &self,
-        context: &dyn Fn(bool) -> Result<Focus, String>,
-    ) -> Result<Output, String> {
+    pub(crate) fn external(&self, context: DictationContext<'_>) -> Result<Output, String> {
         self.settings.check_source(self.page, &self.source)?;
         self.recognize(None, None, None, Some(context))
     }
@@ -777,7 +779,7 @@ impl Job {
         mut translate: Option<tokio::sync::mpsc::Sender<(u64, String)>>,
         recording: Option<&mut trace::Recording>,
         original: Option<&mut String>,
-        context: Option<&dyn Fn(bool) -> Result<Focus, String>>,
+        context: Option<DictationContext<'_>>,
     ) -> Result<Output, String> {
         let usage = match &self.source {
             Source::File(_, usage) => *usage,
@@ -862,9 +864,15 @@ impl Job {
             }
             Ok(())
         };
+        let mut prepare = context.as_ref().map(|ctx| ctx.prepare);
         let session = self.audio(
             open,
             |session, pcm| {
+                if !pcm.is_empty()
+                    && let Some(start) = prepare.take()
+                {
+                    start();
+                }
                 samples += pcm.len() as u64;
                 let elapsed = samples * 1000 / TARGET_SAMPLE_RATE as u64;
                 receive(session.accept(pcm, elapsed, &self.stop.capture)?)
@@ -894,7 +902,7 @@ impl Job {
         let normal = self.settings.should_polish(&raw);
         let automatic = self.settings.auto_intent && self.settings.polish && !raw.trim().is_empty();
         let focus = if (normal || automatic) && !self.cancel.load(Ordering::Acquire) {
-            context.map(|capture| capture(normal)).transpose()?
+            context.map(|ctx| (ctx.collect)(normal)).transpose()?
         } else {
             None
         };

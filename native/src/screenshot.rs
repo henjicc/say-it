@@ -55,6 +55,7 @@ pub fn popup(s: Studio, kind: picker::Picker) -> bool {
     let key = match kind {
         Interpret(crate::interpret::Field::Target) => "livelanguage",
         Interpret(_) => return false,
+        ScreenText => "ocr",
         Microphone | CaptionSource => "microphone",
         PolishTiming => "timing",
         FilterMask => "filtermask",
@@ -584,6 +585,14 @@ fn Preview() -> impl IntoElement {
                     .insert(services::DEFAULT_MODEL.into(), "preview".into());
             });
             history::preview_learning(s, mode)
+        }
+        Some("localcontextnotice") => {
+            s.prefs.update(|p| {
+                p.polish = true;
+                p.selection.routes.remove(services::DICTATION_POLISH);
+                p.clear_context_access();
+            });
+            s.modal.set(Some(crate::context_panel::NOTICE));
         }
         Some(op @ ("onlinepolish" | "contextnotice" | "redactnotice" | "contextallowed")) => {
             s.prefs.update(|p| {

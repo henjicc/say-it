@@ -71,7 +71,6 @@ mod windows {
 
 mod dynamic_monitor {
     use super::*;
-    use crate::ocr::engine;
     use ::windows::Win32::{
         Foundation::{HWND, POINT, RECT},
         Graphics::Gdi::*,
@@ -199,10 +198,7 @@ mod dynamic_monitor {
             if !valid() {
                 return Err("控件已切换".into());
             }
-            let root =
-                std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../src-tauri/resources/ocr");
-            let model = engine::build_engine_at(&root)?;
-            let blocks = engine::recognize_full_window(&model.engine, &image)?;
+            let blocks = crate::ocr::recognize(&image)?;
             Ok(dynamic::pointed_block(
                 &blocks,
                 at,

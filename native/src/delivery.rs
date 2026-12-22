@@ -410,6 +410,80 @@ fn visible_text(field: &IUIAutomationElement, budget: usize) -> Option<String> {
     }
 }
 
+// 只传递窗口和控件身份，UIA 接口始终留在创建它的线程。
+// 目标程序不响应 PrintWindow 时，下一次听写跳过 OCR，避免堆积等待线程。
+struct WindowRead {
+    result: std::sync::mpsc::Receiver<Result<Option<String>, &'static str>>,
+    deadline: std::time::Instant,
+    _active: std::sync::Arc<()>,
+}
+
+impl WindowRead {
+    fn start(job: &Job, expected: VerifiedInputTarget) -> Result<Self, &'static str> {
+        static BUSY: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let (tx, result) = std::sync::mpsc::channel();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let active = std::sync::Arc::new(());
+        let session = std::sync::Arc::downgrade(&active);
+        let cancel = job.cancel.clone();
+        std::thread::Builder::new()
+            .name("sayit-window-text".into())
+            .spawn(move || {
+                let pending = || {
+                    session.strong_count() != 0
+                        && !cancel.load(Ordering::Acquire)
+                        && std::time::Instant::now() < deadline
+                };
+                let valid = || {
+                    pending()
+                        && verify_live_target(
+                            &expected,
+                            &probe_live_target(&expected),
+                            false,
+                            false,
+                        )
+                        .is_ok()
+                        && Target::foreground() == Some(expected.target)
+                        && pending()
+                };
+                let read = match BUSY.try_lock() {
+                    Ok(_guard) => crate::context::recognize_window(
+                        expected.target.window as isize,
+                        &expected.app_name,
+                        valid,
+                    ),
+                    Err(_) => Err("文字识别仍忙，已跳过本次看屏识词"),
+                };
+                if pending() {
+                    let _ = tx.send(read);
+                }
+            })
+            .map_err(|_| "无法启动看屏识词")?;
+        Ok(Self {
+            result,
+            deadline,
+            _active: active,
+        })
+    }
+
+    fn collect(&self, job: &Job) -> Result<Option<String>, &'static str> {
+        while !job.cancel.load(Ordering::Acquire) {
+            let remaining = self
+                .deadline
+                .saturating_duration_since(std::time::Instant::now());
+            match self
+                .result
+                .recv_timeout(remaining.min(std::time::Duration::from_millis(50)))
+            {
+                Ok(result) => return result,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) if !remaining.is_zero() => continue,
+                Err(_) => return Err("窗口文字识别未及时完成，已跳过看屏识词"),
+            }
+        }
+        Ok(None)
+    }
+}
+
 pub fn run(
     mut job: Job,
     target: Target,
@@ -475,17 +549,34 @@ pub fn run(
     if job.cancel.load(Ordering::Acquire) {
         return Err("已取消处理".into());
     }
-    let context = |normal: bool| {
-        let valid = || {
-            let field = matched()?;
-            (Target::foreground() == Some(target)
-                && selection.as_ref()?.unchanged(&field)
-                && !job.cancel.load(Ordering::Acquire))
-            .then_some(field)
+    let valid = || {
+        let field = matched()?;
+        (Target::foreground() == Some(target)
+            && selection.as_ref()?.unchanged(&field)
+            && !job.cancel.load(Ordering::Acquire))
+        .then_some(field)
+    };
+    let selected = selection
+        .as_ref()
+        .filter(|s| job.settings.auto_intent && !s.text.trim().is_empty());
+    let pending = std::cell::OnceCell::new();
+    let prepare = || {
+        let Some(name) = app.as_deref() else { return };
+        if !job.settings.permits_window_ocr(name)
+            || !selection.as_ref().is_some_and(|sel| sel.text.is_empty())
+        {
+            return;
+        }
+        let Some(expected) = valid()
+            .and_then(|field| capture_verified_from_field(target, &field, selection.as_ref()))
+        else {
+            return;
         };
-        let selected = selection
-            .as_ref()
-            .filter(|s| job.settings.auto_intent && !s.text.trim().is_empty());
+        if expected.app_name.eq_ignore_ascii_case(name) {
+            pending.get_or_init(|| WindowRead::start(job, expected));
+        }
+    };
+    let context = |normal: bool| {
         if selected.is_some() && valid().is_none() {
             return Err("输入焦点或选区已改变，已保留原文。".into());
         }
@@ -495,6 +586,23 @@ pub fn run(
                 &job.settings,
                 app.as_deref().unwrap_or_default(),
                 |budget| {
+                    valid()?;
+                    if let Some(read) = pending.get() {
+                        match read
+                            .as_ref()
+                            .map_err(|e| *e)
+                            .and_then(|task| task.collect(job))
+                        {
+                            Ok(Some(text)) => {
+                                valid()?;
+                                return Some(text);
+                            }
+                            Ok(None) => {}
+                            Err(e) => {
+                                let _ = job.tx.send(Event::Notice(e.into()));
+                            }
+                        }
+                    }
                     let text = visible_text(&valid()?, budget)?;
                     valid()?;
                     Some(text)
@@ -509,7 +617,12 @@ pub fn run(
             editable: initial.is_some(),
         })
     };
-    let text = match job.external(&context)? {
+    let output = job.external(engine::DictationContext {
+        prepare: &prepare,
+        collect: &context,
+    })?;
+    drop(pending);
+    let text = match output {
         engine::intent::Output::Text(text) => text,
         engine::intent::Output::Assistant(result) => {
             if job.cancel.load(Ordering::Acquire)

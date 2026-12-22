@@ -2,7 +2,8 @@ use crate::application::{Preferences, Recognition};
 use serde_json::{Map, Value};
 use std::path::PathBuf;
 
-const MARKER: &str = "formal_preferences_import_v11";
+const MARKER: &str = "formal_preferences_import_v12";
+const DEFAULT_LLM_IMPORTED: &str = "formal_preferences_import_v11";
 const INDICATOR_IMPORTED: &str = "formal_preferences_import_v10";
 const ROUTES_IMPORTED: &str = "formal_preferences_import_v9";
 const BASE_IMPORTED: &str = "formal_preferences_import_v8";
@@ -23,7 +24,8 @@ pub(crate) fn import_once(
         serde_json::to_value(&current).map_err(|e| format!("当前偏好编码失败：{e}"))?;
     let fresh_value = serde_json::to_value(fresh).map_err(|e| format!("默认偏好编码失败：{e}"))?;
     let mut target = current_value.clone();
-    if nsh_core::storage::Storage::get_item(INDICATOR_IMPORTED).is_none() {
+    let import_llm = nsh_core::storage::Storage::get_item(DEFAULT_LLM_IMPORTED).is_none();
+    if import_llm && nsh_core::storage::Storage::get_item(INDICATOR_IMPORTED).is_none() {
         if nsh_core::storage::Storage::get_item(ROUTES_IMPORTED).is_none() {
             if nsh_core::storage::Storage::get_item(BASE_IMPORTED).is_none() {
                 apply_mapping(&mut target, &current_value, &fresh_value, &state);
@@ -35,7 +37,16 @@ pub(crate) fn import_once(
     }
     let mut imported: Preferences =
         serde_json::from_value(target).map_err(|e| format!("正式版偏好迁移失败：{e}"))?;
-    copy_default_llm(&mut imported, &state);
+    if import_llm {
+        copy_default_llm(&mut imported, &state);
+    }
+    #[cfg(windows)]
+    if let Some(apps) = state
+        .pointer("/app_settings/dictationPrefs/activeAppContextBlockedApps")
+        .and_then(Value::as_array)
+    {
+        imported.extend_context_blocks(apps.iter().filter_map(Value::as_str));
+    }
     if imported == current {
         nsh_core::storage::Storage::set_item(MARKER, "no-compatible-settings")
             .map_err(|e| format!("迁移标记写入失败：{e}"))?;
@@ -45,7 +56,7 @@ pub(crate) fn import_once(
 }
 
 pub(crate) fn mark_imported() -> Result<(), String> {
-    nsh_core::storage::Storage::set_item(MARKER, "v11")
+    nsh_core::storage::Storage::set_item(MARKER, "v12")
         .map_err(|e| format!("迁移标记写入失败：{e}"))
 }
 

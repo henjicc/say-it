@@ -78,6 +78,8 @@ pub enum Picker {
     PolishTiming,
     PolishTemplate,
     FilterMask,
+    #[cfg(windows)]
+    ScreenText,
     Microphone,
     CueHold,
     MicHold,
@@ -187,6 +189,8 @@ impl Picker {
     fn title(self) -> &'static str {
         match self {
             Self::Interpret(field) => field.title(),
+            #[cfg(windows)]
+            Self::ScreenText => "屏幕文字",
             Self::Microphone => "麦克风",
             Self::Ignored(..) => "从运行中或本地软件添加",
             Self::PolishTiming => "处理时机",
@@ -263,6 +267,8 @@ impl Picker {
                 }
             }),
             Self::MicHold => s.prefs.with(|p| p.mic_hold.label().into()),
+            #[cfg(windows)]
+            Self::ScreenText => crate::ocr::LABEL.to_owned(),
             Self::Microphone => s.prefs.with(|p| p.mic.clone()),
             Self::CaptionSource => s
                 .prefs
@@ -397,6 +403,8 @@ impl Picker {
             Self::MicHold => Ok(application::MicHold::ALL
                 .map(|v| v.label().to_owned())
                 .to_vec()),
+            #[cfg(windows)]
+            Self::ScreenText => Ok(vec![crate::ocr::LABEL.to_owned()]),
             Self::Microphone | Self::CaptionSource | Self::Font => {
                 unreachable!("系统设备和字体由后台加载")
             }
@@ -510,6 +518,16 @@ impl Picker {
     ) {
         match self {
             Self::Interpret(field) => field.choose(s, index, devices),
+            #[cfg(windows)]
+            Self::ScreenText => {
+                spawn(async move {
+                    match nsh_core::element::blocking(crate::ocr::verify).await {
+                        Ok(Ok(())) => {}
+                        Ok(Err(e)) => s.message.set(e),
+                        Err(e) => s.message.set(e.to_string()),
+                    }
+                });
+            }
             Self::Microphone | Self::CaptionSource => devices.with(|items| {
                 let choice = &items[index];
                 match choice.check_choice(items) {
@@ -779,6 +797,10 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
         }
         1
     };
+    #[cfg(windows)]
+    let screen_text = kind == Picker::ScreenText;
+    #[cfg(not(windows))]
+    let screen_text = false;
     let inline = matches!(kind, Picker::Template(_) | Picker::PolishTemplate);
     #[cfg(windows)]
     let inline = inline || kind == Picker::ClickCount;
@@ -1265,6 +1287,9 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
             }
         })
         .hover(move |v| v.bg(rgb(t.well)).border_color(rgb(t.line)))
+        .when(screen_text, |v| {
+            v.child(crate::provider::brand("local", 15.))
+        })
         .when(model && !compare && !toolbar, |v| {
             v.child(dynamic(move || {
                 if matches!(kind, Picker::Asr(_))
@@ -1569,6 +1594,9 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                                     v.bg(rgb(accent())).hover(|v| v.bg(rgb(accent())))
                                 })
                                 .when(!active, |v| v.hover(move |v| v.bg(rgb(t.soft))))
+                                .when(screen_text, |v| {
+                                    v.child(crate::provider::brand("local", 15.))
+                                })
                                 .child(
                                     line(title, 13., if active { on_accent() } else { t.muted })
                                         .min_w(px(0.))

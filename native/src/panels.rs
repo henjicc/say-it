@@ -449,6 +449,15 @@ fn uses(s: Studio, pro: bool) -> View {
             ]
             .map(|usage| dropdown(s, Picker::Asr(usage))),
         )
+        .when(pro && cfg!(windows), |v| {
+            #[cfg(windows)]
+            let v = v.child(dropdown(s, Picker::ScreenText).tooltip(line(
+                "使用内置 PP-OCRv6 Tiny 本地模型，模型仅在识别期间加载。",
+                12.,
+                theme().fg,
+            )));
+            v
+        })
         .child(group("文本处理"))
         .child(dropdown(s, Picker::DefaultModel))
         .child(when(

@@ -968,24 +968,24 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
     }
     if let Some(m) = strip_surround(
         s,
-        "关闭后，听写时当前输入框中可见的文字将直接发送至 ",
+        "关闭后，当前窗口中的文字会直接发送至 ",
         "，其中可能包含密钥、手机号等敏感信息。",
     ) {
         return Some(pick(
             locale,
-            format!("關閉後，聽寫時目前輸入框中可見的文字將直接傳送至 {m}，其中可能包含金鑰、手機號等敏感資訊。"),
-            format!("When disabled, visible input box text is sent directly to {m} without redaction, which may include keys or phone numbers."),
+            format!("關閉後，目前視窗中的文字會直接傳送至 {m}，其中可能包含金鑰、手機號等敏感資訊。"),
+            format!("When disabled, text from the active window is sent directly to {m} without redaction, which may include keys or phone numbers."),
         ));
     }
     if let Some(m) = strip_surround(
         s,
-        "当前使用的是在线模型 ",
-        "。开启后，听写时输入框中可见的文字会随请求发送，让专有名词和指代更准确。",
+        "听写时会截取当前输入窗口，在本机识别文字并发送给 ",
+        " 润色。截图不会保存或上传。",
     ) {
         return Some(pick(
             locale,
-            format!("目前使用的是線上模型 {m}。開啟後，聽寫時輸入框中可見的文字會隨請求傳送，讓專有名詞和指代更準確。"),
-            format!("Using cloud model {m}. Enabling sends visible input box text to improve proper nouns and references."),
+            format!("聽寫時會擷取目前輸入視窗，在本機辨識文字並傳送給 {m} 潤飾。截圖不會儲存或上傳。"),
+            format!("Captures the active input window during dictation, runs OCR locally, and sends recognized text to {m} for polishing. Screenshots are never saved or uploaded."),
         ));
     }
 

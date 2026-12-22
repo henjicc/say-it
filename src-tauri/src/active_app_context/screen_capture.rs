@@ -75,6 +75,21 @@ pub(crate) fn capture_window(
     occluding_window_handle: Option<isize>,
     max_capture_side_override: Option<u32>,
 ) -> Result<CapturedWindowImage, String> {
+    capture_window_with_policy(
+        window_handle,
+        occluding_window_handle,
+        max_capture_side_override,
+        false,
+    )
+}
+
+/// 仅授权单窗口时强制离屏渲染，避免检查遮挡后切换窗口导致其他应用进入画面。
+pub(crate) fn capture_window_with_policy(
+    window_handle: isize,
+    occluding_window_handle: Option<isize>,
+    max_capture_side_override: Option<u32>,
+    offscreen_only: bool,
+) -> Result<CapturedWindowImage, String> {
     let started = Instant::now();
     let window = HWND(window_handle as *mut c_void);
     if window.0.is_null()
@@ -106,8 +121,9 @@ pub(crate) fn capture_window(
     let include_layered =
         (unsafe { GetWindowLongPtrW(window, GWL_EXSTYLE) } as u32 & WS_EX_LAYERED.0) != 0;
     let quality = Quality::Ocr { include_layered };
-    let occluded = is_occluded_by_other_window(window, bounds, occluding_window_handle);
-    let mut pixels = if occluded {
+    let offscreen = offscreen_only
+        || is_occluded_by_other_window(window, bounds, occluding_window_handle);
+    let mut pixels = if offscreen {
         // 目标窗口被其他可见顶层窗口遮挡时，绝不回退桌面 BitBlt，避免将上方其他窗口内容截入画面。
         let pw_pixels = capture_via_print_window(
             window,
