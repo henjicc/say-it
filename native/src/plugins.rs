@@ -683,7 +683,7 @@ impl Manager {
 pub fn install_package_button(s: Studio, primary: bool) -> View {
     let manager = s.plugins;
     let disabled = move || manager.busy.get() || s.busy.get().is_some();
-    button("安装 .sayit 包", primary, move || {
+    let install = move || {
         spawn(async move {
             let dialog = OpenDialog::files().filter(FileFilter::new("说吧包", ["sayit"]));
             match pick_paths(dialog).await {
@@ -696,7 +696,13 @@ pub fn install_package_button(s: Studio, primary: bool) -> View {
                 Err(e) => s.message.set(e),
             }
         });
-    })
+    };
+    let label = "安装 .sayit 包";
+    if primary {
+        button(label, true, install)
+    } else {
+        secondary(label, install)
+    }
     .h(px(26.))
     .disabled(disabled)
 }
