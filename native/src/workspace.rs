@@ -67,9 +67,14 @@ pub fn workspace(s: Studio) -> View {
                 timer(std::time::Duration::from_millis(3200)).await;
                 if toast_gen.get() == gen_now {
                     let _ = s.message.try_set(String::new());
+                    let _ = s.toast_undo.try_set(None);
                 }
             });
         }
+    });
+    let glass = computed(move || {
+        s.prefs
+            .with(|p| (p.orb.glass_enabled, p.orb.glass_tint, p.orb.glass_material.clone()))
     });
     view()
         .flex_1()
@@ -77,6 +82,27 @@ pub fn workspace(s: Studio) -> View {
         .relative()
         .p_safe_area()
         .font_family(FONT)
+        .windows_backdrop(move || {
+            glass
+                .get()
+                .0
+                .then(nsh_core::WindowsBackdrop::default)
+        })
+        .macos_backdrop(move || {
+            let (enabled, _, mat) = glass.get();
+            enabled.then(|| {
+                let mut b = nsh_core::MacOsBackdrop::default();
+                b.material = match mat.as_str() {
+                    "hudWindow" => nsh_core::MacOsBackdropMaterial::HudWindow,
+                    "popover" => nsh_core::MacOsBackdropMaterial::Popover,
+                    "underWindowBackground" => nsh_core::MacOsBackdropMaterial::WindowBackground,
+                    _ => nsh_core::MacOsBackdropMaterial::Sidebar,
+                };
+                b.blending = nsh_core::MacOsBackdropBlending::BehindWindow;
+                b.state = nsh_core::MacOsBackdropState::Active;
+                b
+            })
+        })
         .on_layout(move |b: &Bounds<Points>| s.width.set(b.size.width.0))
         .on_file_drag_enter(move |e: &FileDragEvent| {
             let has_sayit = e.uris.iter().any(|u| u.to_ascii_lowercase().ends_with(".sayit"));
@@ -110,16 +136,22 @@ pub fn workspace(s: Studio) -> View {
             crate::i18n::set_active(locale.get());
             nsh_core::element::provide_context(Theme::resolve(palette.get(), dark()));
             let t = theme();
+            let (glass_on, glass_tint, _) = glass.get();
+            let root_bg = if glass_on {
+                let alpha = ((glass_tint.clamp(0, 40) as u32 * 255) / 100).max(0x52);
+                rgba((t.bg << 8) | alpha)
+            } else {
+                rgb(t.bg)
+            };
             view()
                 .flex_1()
                 .flex_col()
                 .relative()
-                .bg(rgb(t.bg))
+                .bg(root_bg)
                 .child(dynamic(move || {
                     toolbar(s, s.page.get(), s.layout.get(), short.get())
                 }))
                 .child(notice(s))
-                .child(dialog(s))
                 .child(
                     view()
                         .flex_1()
@@ -147,36 +179,45 @@ pub fn workspace(s: Studio) -> View {
                                 } else {
                                     workspace_body(s, page, mode, split)
                                 };
-                                body.bg(rgb(t.bg))
+                                if glass_on {
+                                    body.bg(rgba(0))
+                                } else {
+                                    body.bg(rgb(t.bg))
+                                }
                             },
                         )),
                 )
-                .child(toast_host(s))
-                .child(update_floating_card(s, update_card_dismissed))
-                .child(when(
-                    move || drag_sayit.get(),
-                    move || {
-                        view()
-                            .absolute()
-                            .inset(px(12.))
-                            .z_index(80)
-                            .rounded(px(12.))
-                            .border_2()
-                            .border_color(rgb(t.accent))
-                            .bg(rgba((t.bg << 8) | 0xe6))
-                            .items_center()
-                            .justify_center()
-                            .gap(px(8.))
-                            .pointer_events(PointerEvents::None)
-                            .child(glyph(crate::plugins::ICON, t.accent, 32.))
-                            .child(
-                                line("松开以安装 .sayit 插件或模型包", 15., t.fg)
-                                    .font_weight(FontWeight::SEMIBOLD),
-                            )
-                            .child(line("支持一次拖入多个 .sayit 安装包", 12.5, t.muted))
-                    },
-                ))
         }))
+        // 弹窗、轻提示、更新浮卡与拖放遮罩独立挂载在调色板重建边界之外，避免调色时销毁已打开弹窗与提示。
+        .child(dialog(s))
+        .child(shortcut_conflict_overlay(s))
+        .child(pro_mode_tip(s))
+        .child(toast_host(s))
+        .child(update_floating_card(s, update_card_dismissed))
+        .child(when(
+            move || drag_sayit.get(),
+            move || {
+                let t = Theme::resolve(palette.get_untracked(), dark());
+                view()
+                    .absolute()
+                    .inset(px(12.))
+                    .z_index(80)
+                    .rounded(px(12.))
+                    .border_2()
+                    .border_color(rgb(t.accent))
+                    .bg(rgba((t.bg << 8) | 0xe6))
+                    .items_center()
+                    .justify_center()
+                    .gap(px(8.))
+                    .pointer_events(PointerEvents::None)
+                    .child(glyph(crate::plugins::ICON, t.accent, 32.))
+                    .child(
+                        line("松开以安装 .sayit 插件或模型包", 15., t.fg)
+                            .font_weight(FontWeight::SEMIBOLD),
+                    )
+                    .child(line("支持一次拖入多个 .sayit 安装包", 12.5, t.muted))
+            },
+        ))
 }
 
 pub(super) fn select_tab(s: Studio, tab: usize) {
@@ -424,7 +465,31 @@ fn workspace_body(s: Studio, page: Page, mode: Layout, split: Signal<f32>) -> Vi
                                                     v
                                                 }
                                             })
-                                            .child(heading(panels::title(page, selected, true)))
+                                            .child(
+                                                view()
+                                                    .flex_col()
+                                                    .gap(px(2.))
+                                                    .child(
+                                                        heading(panels::title(page, selected, true))
+                                                            .when(
+                                                                page == Dictation && selected == 5,
+                                                                |v| {
+                                                                    v.tooltip(line(
+                                                                        "生效顺序：专属快捷键 > 前台软件匹配（自上而下）> 全局默认。方案内未修改的项自动跟随全局设置。",
+                                                                        12.,
+                                                                        theme().fg,
+                                                                    ))
+                                                                },
+                                                            ),
+                                                    )
+                                                    .when(page == History, |v| {
+                                                        v.child(line(
+                                                            "记录识别结果与修改，用于追溯历史与学习你的表达习惯。",
+                                                            12.,
+                                                            theme().muted,
+                                                        ))
+                                                    }),
+                                            )
                                             .when(
                                                 cfg!(windows) && page == Dictation && selected == 7,
                                                 |v| {
@@ -869,8 +934,9 @@ fn toast_host(s: Studio) -> AnyElement {
         if msg.is_empty() {
             return view().into_element();
         }
-        let t = theme();
+        let t = Theme::resolve(s.prefs.with_untracked(|p| p.colors), dark());
         let err = is_error_toast(&msg);
+        let undo = s.toast_undo.get();
         view()
             .absolute()
             .bottom(px(20.))
@@ -897,9 +963,133 @@ fn toast_host(s: Studio) -> AnyElement {
                     .bg(rgb(t.overlay))
                     .shadow(menu_shadow())
                     .child(line(msg, 13., if err { t.err } else { t.fg }).flex_1().min_w(px(0.)))
+                    .when_some(undo, |v, (vis_key, _label)| {
+                        v.child(link_button("撤销", move || {
+                            let key = vis_key.clone();
+                            s.update_models(|p| {
+                                p.asr_visibility.insert(key, true);
+                                p.sync_provider_services();
+                            });
+                            s.toast_undo.set(None);
+                            s.message.set(String::new());
+                        }))
+                    })
                     .when(err, |v| {
-                        v.child(tool("关闭", CLOSE, move || s.message.set(String::new())))
+                        v.child(tool("关闭", CLOSE, move || {
+                            s.toast_undo.set(None);
+                            s.message.set(String::new());
+                        }))
                     }),
+            )
+            .into_element()
+    })
+}
+
+fn shortcut_conflict_overlay(s: Studio) -> AnyElement {
+    dynamic(move || {
+        let Some(reason) = s.shortcut_conflict.get() else {
+            return view().into_element();
+        };
+        let t = Theme::resolve(s.prefs.with_untracked(|p| p.colors), dark());
+        let close = move || s.shortcut_conflict.set(None);
+        overlay()
+            .on_cancel(close)
+            .absolute()
+            .inset(px(0.))
+            .z_index(92)
+            .items_center()
+            .justify_center()
+            .p(px(20.))
+            .child(
+                view()
+                    .absolute()
+                    .inset(px(0.))
+                    .bg(rgba(if dark() { 0x000000ad } else { 0x0f172a4d }))
+                    .on_press(close),
+            )
+            .child(
+                view()
+                    .w_full()
+                    .max_w(px(400.))
+                    .rounded(px(10.))
+                    .border_1()
+                    .border_color(rgb(t.edge))
+                    .bg(rgb(t.overlay))
+                    .shadow(menu_shadow())
+                    .p(px(20.))
+                    .gap(px(14.))
+                    .child(line("快捷键冲突", 15., t.fg).font_weight(FontWeight::SEMIBOLD))
+                    .child(
+                        line(reason, 13., t.muted)
+                            .line_height(nsh_core::LineHeight::Multiple(1.6)),
+                    )
+                    .child(
+                        view()
+                            .flex_row()
+                            .justify_end()
+                            .child(button("知道了", true, close)),
+                    ),
+            )
+            .into_element()
+    })
+}
+
+fn pro_mode_tip(s: Studio) -> AnyElement {
+    dynamic(move || {
+        if s.preview
+            || s.layout.get() == Layout::Pro
+            || s.modal.get().is_some()
+            || s.prefs
+                .with(|p| p.needs_setup || p.pro_mode_tip_dismissed || p.pro)
+        {
+            return view().into_element();
+        }
+        let t = Theme::resolve(s.prefs.with_untracked(|p| p.colors), dark());
+        view()
+            .absolute()
+            .top(px(48.))
+            .right(px(16.))
+            .z_index(62)
+            .w(px(268.))
+            .p(px(12.))
+            .gap(px(8.))
+            .rounded(px(10.))
+            .border_1()
+            .border_color(rgb(t.soft_border))
+            .bg(rgb(t.overlay))
+            .shadow(menu_shadow())
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(line("想解锁更多精细设置？", 13., t.fg).font_weight(FontWeight::SEMIBOLD))
+                    .child(tool("关闭", CLOSE, move || {
+                        s.prefs.update(|p| p.pro_mode_tip_dismissed = true);
+                    })),
+            )
+            .child(
+                line(
+                    "切换到「专业模式」可管理听写方案、词库、OBS 推流、模型对比与详细历史。",
+                    12.,
+                    t.muted,
+                )
+                .line_height(nsh_core::LineHeight::Multiple(1.5)),
+            )
+            .child(
+                view()
+                    .flex_row()
+                    .justify_end()
+                    .gap(px(6.))
+                    .child(secondary("稍后再说", move || {
+                        s.prefs.update(|p| p.pro_mode_tip_dismissed = true);
+                    }))
+                    .child(button("切换专业模式", true, move || {
+                        s.prefs.update(|p| {
+                            p.pro_mode_tip_dismissed = true;
+                            p.pro = true;
+                        });
+                    })),
             )
             .into_element()
     })
@@ -914,7 +1104,7 @@ fn update_floating_card(s: Studio, dismissed: Signal<bool>) -> AnyElement {
         if !app_avail && model_n == 0 && plugin_n == 0 {
             return view().into_element();
         }
-        let t = theme();
+        let t = Theme::resolve(s.prefs.with_untracked(|p| p.colors), dark());
         let mut parts = Vec::new();
         if app_avail {
             parts.push("新版本客户端".to_owned());
@@ -981,6 +1171,30 @@ fn notice(s: Studio) -> AnyElement {
         view()
             .flex_none()
             .flex_col()
+            .when(!s.preview && !s.can_save, |v| {
+                v.child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(12.))
+                        .px(px(16.))
+                        .py(px(8.))
+                        .bg(rgb(blend(t.bg, t.err, 14)))
+                        .border_b_1()
+                        .border_color(rgb(blend(t.bg, t.err, 30)))
+                        .child(
+                            line(
+                                "配置文件读取失败，已暂停自动保存，请重启应用以恢复正常。",
+                                12.5,
+                                t.err,
+                            )
+                            .flex_1()
+                            .min_w(px(0.)),
+                        )
+                        .child(button("立即重启", true, move || s.relaunch()).h(px(26.))),
+                )
+            })
             .when(s.page.get() == Dictation, |v| {
                 v.when_some(s.tools.collection(), |v, label| {
                     v.child(line(label, 12., t.muted).px(px(16.)).py(px(4.)))
@@ -1105,12 +1319,12 @@ fn nav(s: Studio, p: Page, label: &str, active: bool, vertical: bool, small: boo
         )
 }
 
-fn toolbar(s: Studio, page: Page, mode: Layout, short: bool) -> View {
+fn toolbar(s: Studio, page: Page, mode: Layout, _short: bool) -> View {
     let t = theme();
     let bar = desk::title_bar();
     let narrow = mode == Layout::Single;
     let pro = mode == Layout::Pro;
-    let compact = narrow || short;
+    let compact = narrow;
     let right = if cfg!(windows) {
         bar.right.0.max(138.)
     } else {
@@ -1125,17 +1339,17 @@ fn toolbar(s: Studio, page: Page, mode: Layout, short: bool) -> View {
             .justify_center()
             .children(
                 [
-                    (Dictation, "语音输入", "听写"),
-                    (Captions, "字幕工具", "字幕"),
-                    (Transcript, "录音转写", "转写"),
-                    (Assistant, "更多功能", "更多"),
-                    (Settings, "设置", "设置"),
+                    (Dictation, "语音输入"),
+                    (Captions, "字幕工具"),
+                    (Transcript, "录音转写"),
+                    (Assistant, "更多功能"),
+                    (Settings, "设置"),
                 ]
-                .map(|(p, long, short)| {
+                .map(|(p, label)| {
                     nav(
                         s,
                         p,
-                        if compact { short } else { long },
+                        label,
                         p == page || p == Settings && matches!(page, Lexicon | Models),
                         false,
                         compact,
@@ -1460,6 +1674,9 @@ fn nodes(s: Studio, page: Page, target: search::Target, pro: bool, open: Signal<
                                                 } else if (page, id) == (Dictation, 4) {
                                                     let n = p.snippets.iter().filter(|v| v.enabled).count();
                                                     (n > 0).then(|| n.to_string())
+                                                } else if (page, id) == (Dictation, 5) {
+                                                    let n = p.profiles.iter().filter(|v| v.enabled).count();
+                                                    (n > 0).then(|| n.to_string())
                                                 } else {
                                                     None
                                                 }
@@ -1690,7 +1907,7 @@ fn meeting_bar(s: Studio) -> View {
         )
         .child(
             text(move || application::short_clock(s.elapsed.get()))
-                .font_family("Consolas, monospace")
+                .font_family(MONO_FONT)
                 .text_size(px(13.))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(rgb(t.fg)),
@@ -2080,6 +2297,10 @@ pub fn dialog(s: Studio) -> AnyElement {
         let Some((page, tab)) = shown.get() else {
             return view().h(px(0.)).into_element();
         };
+        nsh_core::element::provide_context(Theme::resolve(
+            s.prefs.with_untracked(|p| p.colors),
+            dark(),
+        ));
         if (page, tab) == crate::onboarding::DIALOG {
             return crate::onboarding::show(s);
         }
@@ -2090,7 +2311,6 @@ pub fn dialog(s: Studio) -> AnyElement {
             }
             s.clear_modal_state();
             s.modal.set(match (page, tab) {
-                (Settings, 2) if s.layout.get_untracked() != Layout::Pro => Some((Settings, 3)),
                 crate::history::SETTINGS_DIALOG => Some((History, 0)),
                 _ => None,
             });
@@ -2116,10 +2336,7 @@ pub fn dialog(s: Studio) -> AnyElement {
         let detailed = intent && s.layout.get_untracked() == Layout::Pro;
         let scenes = (page, tab) == crate::scenes::DIALOG;
         let templates = (page, tab) == crate::polish_panel::DIALOG;
-        let notice = matches!(
-            (page, tab),
-            crate::context_panel::NOTICE | crate::context_panel::REDACTION
-        );
+        let notice = (page, tab) == crate::context_panel::NOTICE;
         let vision_notice = (page, tab) == crate::template_panel::VISION_NOTICE;
         let acp_bypass = (page, tab) == crate::template_panel::ACP_BYPASS;
         let rename_speaker = (page, tab) == crate::transcript::RENAME_SPEAKER;
@@ -2173,14 +2390,7 @@ pub fn dialog(s: Studio) -> AnyElement {
             }
             crate::scenes::DIALOG => "软件场景名单",
             crate::polish_panel::DIALOG => "管理模板",
-            crate::context_panel::NOTICE => {
-                if s.layout.get_untracked() == Layout::Pro {
-                    "开启软件上下文"
-                } else {
-                    "开启看屏识词"
-                }
-            }
-            crate::context_panel::REDACTION => "关闭屏幕内容脱敏",
+            crate::context_panel::NOTICE => crate::context_panel::dialog_title(s),
             (History, _) => "听写历史",
             (Assistant, 5) => {
                 if s.pending_vision_switch.with_untracked(Option::is_some) {
@@ -2267,7 +2477,7 @@ pub fn dialog(s: Studio) -> AnyElement {
                         0.8
                     }))
                     .max_h(move || {
-                        Length::from(px(if matches!((page,tab),(Lexicon,1)|(Lexicon,3)|(Captions,4)){680.}else if persona{560.}else if page==Assistant && tab>=7{crate::interpret::dialog_height(s,tab)}else if intent {if detailed{542.+s.prefs.with(|p|p.intent_scope.ignored.len().min(6)) as f32*34.}else{352.}}else if notice{if (page,tab)==crate::context_panel::REDACTION {212.} else {238.}}else if vision_notice{268.}else if acp_bypass{228.}else if rename_speaker{248.}else if position{216.}else if script {
+                        Length::from(px(if matches!((page,tab),(Lexicon,1)|(Lexicon,3)|(Captions,4)){680.}else if persona{560.}else if page==Assistant && tab>=7{crate::interpret::dialog_height(s,tab)}else if intent {if detailed{542.+s.prefs.with(|p|p.intent_scope.ignored.len().min(6)) as f32*34.}else{352.}}else if notice{276.}else if vision_notice{268.}else if acp_bypass{228.}else if rename_speaker{248.}else if position{216.}else if script {
                             580.
                         } else if about {
                             if s.developer.get() { 504. } else { 462. }
@@ -2351,7 +2561,7 @@ pub fn dialog(s: Studio) -> AnyElement {
                                         (Settings, t) if t < 10 => 4.,
                                         _ => 20.,
                                     }))
-                                    .child(if notice{crate::context_panel::dialog(s,(page,tab)==crate::context_panel::REDACTION)}else if position{
+                                    .child(if notice { crate::context_panel::dialog(s) } else if position {
                                         view().gap(px(22.)).child(line("当前字幕输出目标为 OBS，因此“位置”和“位置偏移”由 OBS 画布控制。请在 OBS 中选中字幕源后，通过拖动、缩放或变换设置调整位置。", 14., t.muted).line_height(nsh_core::LineHeight::Multiple(1.7)))
                                         .child(view().flex_row().justify_end().child(button("关闭",true,close)))
                                     }else if page == Settings && tab == 2 {
@@ -2409,15 +2619,11 @@ pub fn dialog(s: Studio) -> AnyElement {
                                         crate::provider::panel(s,if all{tab-engine::cloud::PROVIDERS.len()}else{tab},all)
                                     } else if page == History {
                                         view()
-                                            .gap(px(16.))
+                                            .gap(px(12.))
                                             .child(
                                                 view()
                                                     .flex_row()
-                                                    .min_h(px(32.))
-                                                    .items_center()
-                                                    .justify_between()
-                                                    .gap(px(8.))
-                                                    .child(heading("历史"))
+                                                    .justify_end()
                                                     .child(secondary("历史设置", move || {
                                                         s.modal.set(Some(
                                                             crate::history::SETTINGS_DIALOG,

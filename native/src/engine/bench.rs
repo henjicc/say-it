@@ -421,6 +421,137 @@ impl Job {
                                 }
                                 Err(e) => Err(e),
                             }
+                        } else if service.endpoint.starts_with("acp:") {
+                            if cancel.load(Ordering::Acquire) {
+                                break;
+                            }
+                            let effort = thinking.sdk_effort(service.thinking.as_deref());
+                            match services::acp_wire_profile(&prefs, &service) {
+                                Ok(profile) => {
+                                    let req = cloud::wire::AcpPromptRequest {
+                                        profile,
+                                        system_prompt: system.clone(),
+                                        user_prompt: text.to_string(),
+                                        images: Vec::new(),
+                                        history_prefix: String::new(),
+                                        model: service.model.clone(),
+                                        reasoning_effort: effort,
+                                        permission_mode: "noTools".into(),
+                                        allow_web: false,
+                                        workspace_dir: None,
+                                        resume_session_id: None,
+                                        resume_cwd: None,
+                                        resume_permission_mode: None,
+                                        resume_allow_web: None,
+                                        reuse_session_key: None,
+                                    };
+                                    let cancel_run = cancel.clone();
+                                    let tx_progress = tx.clone();
+                                    tokio::task::spawn_blocking(move || {
+                                        if cancel_run.load(Ordering::Acquire) {
+                                            return Err("已取消处理".into());
+                                        }
+                                        let mut start = Instant::now();
+                                        let mut sample = Measurement::default();
+                                        let mut notes = String::new();
+                                        let res = cloud::acp_prompt_stream(req, &cancel_run, None, |ev| match ev {
+                                            cloud::AskEvent::Started => {
+                                                // 拿到独占通道并准备发送时才开始计时，避免并发排队等锁污染 TTFT 与总耗时。
+                                                start = Instant::now();
+                                            }
+                                            cloud::AskEvent::Delta { text, reasoning } => {
+                                                let ms = start.elapsed().as_millis() as u64;
+                                                let delta = serde_json::json!({
+                                                    "content": text,
+                                                    "reasoning": reasoning,
+                                                });
+                                                sample.content(&delta, Some(ms), &mut notes);
+                                                let _ = tx_progress.send(Event::Measured(row, round, sample.clone()));
+                                            }
+                                            _ => {}
+                                        })?;
+                                        let total_ms = start.elapsed().as_millis() as u64;
+                                        if sample.output.is_empty() && !res.output.is_empty() {
+                                            let delta = serde_json::json!({ "content": res.output });
+                                            sample.content(&delta, Some(total_ms), &mut notes);
+                                        }
+                                        if sample.output.trim().is_empty() {
+                                            return Err("模型未返回文本".into());
+                                        }
+                                        sample.count(None, sample.total.unwrap_or(total_ms));
+                                        sample.finished = true;
+                                        Ok(sample)
+                                    })
+                                    .await
+                                    .map_err(|_| "模型测速线程异常退出".to_owned())
+                                    .and_then(|v| v)
+                                }
+                                Err(e) => Err(e),
+                            }
+                        } else if services::supports_sdk_llm(&service)
+                            && !(services::service_adapter(&service) == "bailian"
+                                && services::bailian_workspace(&prefs).is_some())
+                        {
+                            if cancel.load(Ordering::Acquire) {
+                                break;
+                            }
+                            let effort = thinking.sdk_effort(service.thinking.as_deref());
+                            let account = service.account();
+                            match services::credential(dir.clone(), &account).and_then(|k| {
+                                k.filter(|s| !s.trim().is_empty())
+                                    .ok_or_else(|| "请先在模型与服务中填写 API Key".to_owned())
+                            }) {
+                                Ok(key) => {
+                                    let req = cloud::wire::SdkLlmRequest {
+                                        sdk_llm: true,
+                                        adapter: services::service_adapter(&service).to_owned(),
+                                        model: service.model.clone(),
+                                        key,
+                                        workspace_id: None,
+                                        system: system.clone(),
+                                        user: text.to_string(),
+                                        images: Vec::new(),
+                                        reasoning: effort,
+                                        web_search: false,
+                                    };
+                                    let cancel_run = cancel.clone();
+                                    let tx_progress = tx.clone();
+                                    tokio::task::spawn_blocking(move || {
+                                        if cancel_run.load(Ordering::Acquire) {
+                                            return Err("已取消处理".into());
+                                        }
+                                        let start = Instant::now();
+                                        let mut sample = Measurement::default();
+                                        let mut notes = String::new();
+                                        let res = cloud::sdk_llm_stream(req, &cancel_run, |ev| {
+                                            if let cloud::AskEvent::Delta { text, reasoning } = ev {
+                                                let ms = start.elapsed().as_millis() as u64;
+                                                let delta = serde_json::json!({
+                                                    "content": text,
+                                                    "reasoning": reasoning,
+                                                });
+                                                sample.content(&delta, Some(ms), &mut notes);
+                                                let _ = tx_progress.send(Event::Measured(row, round, sample.clone()));
+                                            }
+                                        })?;
+                                        let total_ms = start.elapsed().as_millis() as u64;
+                                        if sample.output.is_empty() && !res.output.is_empty() {
+                                            let delta = serde_json::json!({ "content": res.output });
+                                            sample.content(&delta, Some(total_ms), &mut notes);
+                                        }
+                                        if sample.output.trim().is_empty() {
+                                            return Err("模型未返回文本".into());
+                                        }
+                                        sample.count(None, sample.total.unwrap_or(total_ms));
+                                        sample.finished = true;
+                                        Ok(sample)
+                                    })
+                                    .await
+                                    .map_err(|_| "模型测速线程异常退出".to_owned())
+                                    .and_then(|v| v)
+                                }
+                                Err(e) => Err(e),
+                            }
                         } else {
                             tokio::select!{
                                 biased;
@@ -524,6 +655,7 @@ mod tests {
         });
         let job = Job {
             page: Page::Developer,
+            dev_screen: String::new(),
             settings,
             ask: Default::default(),
             source: Source::Benchmark(Request {

@@ -1,27 +1,259 @@
 use super::*;
 use engine::{Source, Stage, Task};
+use std::collections::BTreeMap;
 use std::sync::{
-    Arc,
+    Arc, Mutex, OnceLock,
     atomic::{AtomicBool, Ordering},
 };
 use std::time::Instant;
+
 fn directory() -> Option<std::path::PathBuf> {
     crate::settings_ext::effective_data_dir().map(|d| d.join("dev-traces"))
 }
-fn trial_source(task: Page, visible: Page, external: bool) -> bool {
-    task == Page::Dictation && visible == Page::Dictation && !external
+
+fn runs_file() -> Option<std::path::PathBuf> {
+    directory().map(|d| d.join("runs.json"))
 }
+
+fn trial_source(task: Page, _visible: Page, _external: bool) -> bool {
+    task == Page::Dictation
+}
+
 #[cfg(test)]
 #[test]
-fn capture_is_limited_to_visible_dictation_trials() {
+fn capture_accepts_global_and_trial_dictation() {
     assert!(trial_source(Page::Dictation, Page::Dictation, false));
-    assert!(!trial_source(Page::Dictation, Page::Settings, false));
-    assert!(!trial_source(Page::Dictation, Page::Dictation, true));
+    assert!(trial_source(Page::Dictation, Page::Settings, false));
+    assert!(trial_source(Page::Dictation, Page::Dictation, true));
+    assert!(!trial_source(Page::Captions, Page::Captions, false));
 }
+
+#[derive(Clone, Default, serde::Serialize)]
+struct DevApiSnapshot {
+    runs: Vec<Run>,
+    samples_enabled: bool,
+    audio_enabled: bool,
+    data_dir: String,
+}
+
+struct DevApiHandle {
+    url: String,
+    token: String,
+}
+
+static DEV_API_STATE: OnceLock<Arc<Mutex<DevApiSnapshot>>> = OnceLock::new();
+static DEV_API_HANDLE: OnceLock<DevApiHandle> = OnceLock::new();
+static DEV_API_ENABLED: AtomicBool = AtomicBool::new(false);
+
+#[cfg(windows)]
+pub(crate) const PREVIEW_ANSWER_SESSION_ID: &str = "__sayit_dev_preview__";
+#[cfg(windows)]
+static PREVIEW_ORB: AtomicBool = AtomicBool::new(false);
+#[cfg(windows)]
+static PREVIEW_ORB_MENU: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn set_api_enabled(enabled: bool) {
+    DEV_API_ENABLED.store(enabled, Ordering::Release);
+}
+
+#[cfg(windows)]
+pub(crate) fn is_orb_preview() -> bool {
+    PREVIEW_ORB.load(Ordering::Acquire)
+}
+
+#[cfg(windows)]
+pub(crate) fn is_orb_menu_preview() -> bool {
+    PREVIEW_ORB_MENU.load(Ordering::Acquire)
+}
+
+#[cfg(windows)]
+pub(crate) fn clear_orb_menu_preview() {
+    PREVIEW_ORB_MENU.store(false, Ordering::Release);
+}
+
+fn api_snapshot() -> &'static Arc<Mutex<DevApiSnapshot>> {
+    DEV_API_STATE.get_or_init(|| Arc::new(Mutex::new(DevApiSnapshot::default())))
+}
+
+fn sync_dev_api_runs(runs: &[Run], samples: bool, audio: bool) {
+    if let Ok(mut guard) = api_snapshot().lock() {
+        guard.runs = runs.to_vec();
+        guard.samples_enabled = samples;
+        guard.audio_enabled = audio;
+        guard.data_dir = directory()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
+    }
+}
+
+fn ensure_dev_api_started() -> Option<(String, String)> {
+    if !DEV_API_ENABLED.load(Ordering::Acquire) {
+        return None;
+    }
+    if let Some(handle) = DEV_API_HANDLE.get() {
+        return Some((handle.url.clone(), handle.token.clone()));
+    }
+    let rt = engine::local_runtime().ok()?;
+    let token = uuid::Uuid::new_v4().simple().to_string();
+    let std_listener = std::net::TcpListener::bind("127.0.0.1:0").ok()?;
+    let port = std_listener.local_addr().ok()?.port();
+    std_listener.set_nonblocking(true).ok()?;
+    let tokio_listener = {
+        let _guard = rt.enter();
+        tokio::net::TcpListener::from_std(std_listener).ok()?
+    };
+    let url = format!("http://127.0.0.1:{port}");
+    let shared = api_snapshot().clone();
+    let token_srv = token.clone();
+    rt.spawn(async move {
+        use axum::{
+            Json, Router,
+            extract::State,
+            http::{HeaderMap, StatusCode},
+            routing::get,
+        };
+        #[derive(Clone)]
+        struct AppCtx {
+            state: Arc<Mutex<DevApiSnapshot>>,
+            token: String,
+        }
+        fn authorized(headers: &HeaderMap, expected: &str) -> Result<(), StatusCode> {
+            if !DEV_API_ENABLED.load(Ordering::Acquire) {
+                return Err(StatusCode::FORBIDDEN);
+            }
+            let ok = headers
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.strip_prefix("Bearer "))
+                .is_some_and(|tok| tok == expected);
+            if ok {
+                Ok(())
+            } else {
+                Err(StatusCode::UNAUTHORIZED)
+            }
+        }
+        async fn status_ep(
+            State(ctx): State<AppCtx>,
+            headers: HeaderMap,
+        ) -> Result<Json<serde_json::Value>, StatusCode> {
+            authorized(&headers, &ctx.token)?;
+            let snap = ctx.state.lock().map(|g| g.clone()).unwrap_or_default();
+            Ok(Json(serde_json::json!({
+                "app": "sayit-nsh",
+                "version": crate::settings_ext::app_version(),
+                "samplesEnabled": snap.samples_enabled,
+                "audioEnabled": snap.audio_enabled,
+                "dataDir": snap.data_dir,
+                "runCount": snap.runs.len(),
+            })))
+        }
+        async fn runs_ep(
+            State(ctx): State<AppCtx>,
+            headers: HeaderMap,
+        ) -> Result<Json<Vec<Run>>, StatusCode> {
+            authorized(&headers, &ctx.token)?;
+            let runs = ctx
+                .state
+                .lock()
+                .map(|g| g.runs.clone())
+                .unwrap_or_default();
+            Ok(Json(runs))
+        }
+        async fn stats_ep(
+            State(ctx): State<AppCtx>,
+            headers: HeaderMap,
+        ) -> Result<Json<serde_json::Value>, StatusCode> {
+            authorized(&headers, &ctx.token)?;
+            let runs = ctx
+                .state
+                .lock()
+                .map(|g| g.runs.clone())
+                .unwrap_or_default();
+            let ok: Vec<&Run> = runs
+                .iter()
+                .filter(|r| r.kind == "听写" && r.outcome == "成功")
+                .collect();
+            let [wait_p50, wait_p90] =
+                percentiles(ok.iter().filter_map(|r| r.wait).collect());
+            let [tot_p50, tot_p90] = percentiles(ok.iter().map(|r| r.total).collect());
+            Ok(Json(serde_json::json!({
+                "totalRuns": runs.len(),
+                "successfulDictations": ok.len(),
+                "waitMs": { "p50": wait_p50, "p90": wait_p90 },
+                "totalMs": { "p50": tot_p50, "p90": tot_p90 },
+            })))
+        }
+        let app = Router::new()
+            .route("/status", get(status_ep))
+            .route("/runs", get(runs_ep))
+            .route("/stats", get(stats_ep))
+            .with_state(AppCtx {
+                state: shared,
+                token: token_srv,
+            });
+        let _ = axum::serve(tokio_listener, app).await;
+    });
+    let _ = DEV_API_HANDLE.set(DevApiHandle {
+        url: url.clone(),
+        token: token.clone(),
+    });
+    Some((url, token))
+}
+
+fn load_persisted_runs() -> Vec<Run> {
+    let Some(path) = runs_file() else {
+        return Vec::new();
+    };
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    serde_json::from_str(&raw).unwrap_or_default()
+}
+
+fn save_persisted_runs(runs: Vec<Run>) {
+    let _ = std::thread::Builder::new()
+        .name("dev-runs-save".into())
+        .spawn(move || {
+            let Ok(_guard) = crate::settings_ext::try_enter_data_write() else {
+                return;
+            };
+            let Some(path) = runs_file() else {
+                return;
+            };
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            if let Ok(json) = serde_json::to_string_pretty(&runs) {
+                let tmp = path.with_extension("json.tmp");
+                if std::fs::write(&tmp, json).is_ok() {
+                    let _ = std::fs::rename(&tmp, &path);
+                }
+            }
+        });
+}
+
+fn remove_persisted_runs() {
+    let _ = std::thread::Builder::new()
+        .name("dev-runs-clear".into())
+        .spawn(|| {
+            let Ok(_guard) = crate::settings_ext::try_enter_data_write() else {
+                return;
+            };
+            if let Some(path) = runs_file() {
+                let _ = std::fs::remove_file(path);
+            }
+        });
+}
+
 fn collect(s: Studio) -> View {
     let t = theme();
     let tools = s.tools;
     let active = move || tools.collection().is_some();
+    let api_info = if s.preview {
+        Some(("http://127.0.0.1:48912".to_owned(), "dev-preview-token".to_owned()))
+    } else {
+        ensure_dev_api_started()
+    };
     let mut body = view();
     for (label, value, hint) in [
         (
@@ -48,10 +280,15 @@ fn collect(s: Studio) -> View {
                         return;
                     }
                     value.update(|v| *v = !*v);
+                    sync_dev_api_runs(
+                        &tools.runs.get_untracked(),
+                        tools.samples.get_untracked(),
+                        tools.audio.get_untracked(),
+                    );
                 },
             )
             .disabled(move || s.busy.get().is_some())
-            .tooltip(line(format!("{hint} 仅本次运行，限试说区。"), 12., t.fg).max_w(px(280.))),
+            .tooltip(line(format!("{hint} 仅本次运行生效。"), 12., t.fg).max_w(px(280.))),
         );
     }
     let dir_display = if s.preview {
@@ -61,9 +298,12 @@ fn collect(s: Studio) -> View {
             .map(|p| p.display().to_string())
             .unwrap_or_else(|| "dev-traces".into())
     };
+    let (api_url, api_token) = api_info.unwrap_or_else(|| ("未启动".into(), String::new()));
+    let api_url_copy = api_url.clone();
+    let api_tok_copy = api_token.clone();
     body.child(when(active, move || {
         line(
-            "仅本次运行，采集主窗口按钮发起的听写，文件保存在本机。麦克风保活时包含最多 300 毫秒预录。",
+            "仅本次运行生效，采集全局快捷键、悬浮球与试说区发起的语音输入，文件保存在本机。",
             12.,
             t.muted,
         )
@@ -78,7 +318,7 @@ fn collect(s: Studio) -> View {
             .min_w(px(0.))
             .child(
                 text(dir_display)
-                    .font_family("Consolas, monospace")
+                    .font_family(MONO_FONT)
                     .text_size(px(12.))
                     .text_color(rgb(t.muted))
                     .min_w(px(0.))
@@ -104,23 +344,61 @@ fn collect(s: Studio) -> View {
     ))
     .child(row(
         "本地接口",
-        text("127.0.0.1（试说区直连）")
-            .font_family("Consolas, monospace")
-            .text_size(px(12.))
-            .text_color(rgb(t.muted)),
+        view()
+            .flex_row()
+            .items_center()
+            .gap(px(6.))
+            .child(
+                text(api_url)
+                    .font_family(MONO_FONT)
+                    .text_size(px(12.))
+                    .text_color(rgb(t.muted)),
+            )
+            .child(copy_button(move || api_url_copy.clone(), s.message)),
     ))
+    .when(!api_token.is_empty(), |v| {
+        v.child(row(
+            "访问令牌",
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(6.))
+                .child(
+                    text(format!("{}…", &api_token[..api_token.len().min(12)]))
+                        .font_family(MONO_FONT)
+                        .text_size(px(12.))
+                        .text_color(rgb(t.muted)),
+                )
+                .child(copy_button(move || api_tok_copy.clone(), s.message)),
+        ))
+    })
 }
 
-#[derive(Clone, PartialEq)]
+#[derive(Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct Run {
-    id: u64,
-    time: String,
-    kind: &'static str,
-    outcome: &'static str,
-    total: u64,
-    wait: Option<u64>,
-    phases: Vec<(&'static str, u64)>,
+    pub id: u64,
+    pub time: String,
+    pub kind: String,
+    pub outcome: String,
+    pub total: u64,
+    pub wait: Option<u64>,
+    pub phases: Vec<(String, u64)>,
+    pub model: String,
+    pub provider: String,
+    pub reasoning: String,
+    pub temperature: Option<f32>,
+    pub input_chars: usize,
+    pub output_chars: usize,
+    pub system_prompt: String,
+    pub user_prompt: String,
+    pub output_text: String,
+    pub hints: Vec<String>,
+    pub timeline: Vec<(String, u64)>,
+    pub fresh_ms: Option<u64>,
+    pub reused_ms: Option<u64>,
 }
+
 impl Run {
     fn label(&self) -> String {
         format!(
@@ -129,18 +407,20 @@ impl Run {
         )
     }
 }
+
 struct Pending {
     start: Instant,
     run: Run,
 }
 impl Pending {
-    fn mark(&mut self, label: &'static str) {
+    fn mark(&mut self, label: &str) {
         let now = self.start.elapsed().as_millis() as u64;
         if let Some((_, duration)) = self.run.phases.last_mut() {
-            *duration = now - self.run.total;
+            *duration = now.saturating_sub(self.run.total);
         }
         self.run.total = now;
-        self.run.phases.push((label, 0));
+        self.run.phases.push((label.to_owned(), 0));
+        self.run.timeline.push((label.to_owned(), now));
     }
 }
 
@@ -151,6 +431,8 @@ pub struct Tools {
     permit: Stored<Arc<AtomicBool>>,
     pub active: Signal<Option<bool>>,
     pub latest: Signal<String>,
+    pub latest_app: Signal<String>,
+    pub latest_scene: Signal<String>,
     pub bench: [benchmark::Panel; 2],
     pending: Stored<Option<Pending>>,
     pub runs: Signal<Vec<Run>>,
@@ -161,17 +443,29 @@ pub struct Tools {
     custom: Signal<bool>,
     source: Signal<String>,
 }
+
 impl Tools {
-    pub fn new() -> Self {
+    pub fn new(persistent: bool, developer_enabled: bool) -> Self {
+        let initial_runs = if persistent && developer_enabled {
+            load_persisted_runs()
+        } else {
+            Vec::new()
+        };
+        if persistent {
+            set_api_enabled(developer_enabled);
+            sync_dev_api_runs(&initial_runs, false, false);
+        }
         Self {
             samples: signal(false),
             audio: signal(false),
             permit: stored(Arc::new(AtomicBool::new(true))),
             active: signal(None),
             latest: signal(String::new()),
+            latest_app: signal(String::new()),
+            latest_scene: signal(String::new()),
             bench: [benchmark::Panel::new(false), benchmark::Panel::new(true)],
             pending: stored(None),
-            runs: signal(Vec::new()),
+            runs: signal(initial_runs),
             selected: signal(String::new()),
             input: signal("嗯，我我觉得这个方案其实可以再简单一点，然后明天发给大家。".into()),
             context: signal(String::new()),
@@ -182,9 +476,9 @@ impl Tools {
     }
     pub fn collection(self) -> Option<&'static str> {
         match (self.samples.get(), self.audio.get()) {
-            (true, true) => Some("试说区正在保存训练样本和录音"),
-            (true, false) => Some("试说区正在保存训练样本"),
-            (false, true) => Some("试说区正在保存录音"),
+            (true, true) => Some("正在保存训练样本和录音"),
+            (true, false) => Some("正在保存训练样本"),
+            (false, true) => Some("正在保存录音"),
             _ => None,
         }
     }
@@ -229,6 +523,8 @@ impl Tools {
         self.pending.replace(None);
         self.active.set(None);
         self.latest.set(String::new());
+        self.latest_app.set(String::new());
+        self.latest_scene.set(String::new());
         for b in self.bench {
             b.clear()
         }
@@ -238,7 +534,9 @@ impl Tools {
         self.context.set(String::new());
         self.source.set(String::new());
         self.custom.set(false);
-        self.input.set(String::new());
+        set_api_enabled(false);
+        sync_dev_api_runs(&[], false, false);
+        remove_persisted_runs();
     }
     pub fn tracking(self) -> bool {
         self.pending.with(|v| v.is_some())
@@ -265,15 +563,42 @@ impl Tools {
             run: Run {
                 id,
                 time: chrono::Local::now().format("%H:%M:%S").to_string(),
-                kind,
-                outcome: "未结束",
-                total: 0,
-                wait: None,
-                phases: vec![],
+                kind: kind.to_owned(),
+                outcome: "未结束".to_owned(),
+                ..Default::default()
             },
         };
         current.mark(if live { "准备录音" } else { "准备模型" });
         self.pending.replace(Some(current));
+    }
+    pub fn record_llm_meta(
+        self,
+        model: String,
+        provider: String,
+        reasoning: String,
+        system_prompt: String,
+        user_prompt: String,
+        output_text: String,
+    ) {
+        self.pending.with(|p| {
+            if let Some(p) = p {
+                let is_local_or_acp =
+                    provider == "本地模型" || provider.starts_with("acp:");
+                p.run.temperature = if !is_local_or_acp && reasoning.is_empty() {
+                    Some(crate::services::DEFAULT_LLM_TEMPERATURE as f32)
+                } else {
+                    None
+                };
+                p.run.model = model;
+                p.run.provider = provider;
+                p.run.reasoning = reasoning;
+                p.run.input_chars = user_prompt.chars().count();
+                p.run.output_chars = output_text.chars().count();
+                p.run.system_prompt = system_prompt;
+                p.run.user_prompt = user_prompt;
+                p.run.output_text = output_text;
+            }
+        });
     }
     pub fn stop(self) {
         self.pending.with(|p| {
@@ -308,18 +633,46 @@ impl Tools {
         pending.mark("结束");
         let mut run = pending.run;
         run.phases.pop();
-        run.outcome = outcome;
-        run.wait = run.wait.map(|when| run.total - when);
+        run.outcome = outcome.to_owned();
+        run.wait = run.wait.map(|when| run.total.saturating_sub(when));
+        // 自动生成诊断结论与建议（对齐 DeveloperPage.tsx analysis.hints）。
+        let mut hints = Vec::new();
+        if let Some(w) = run.wait
+            && w >= 2000
+        {
+            hints.push(format!(
+                "松开后等待偏长（{}），建议检查识别与润色模型耗时占比。",
+                ms(w)
+            ));
+        }
+        if let Some((_, proc_ms)) = run
+            .phases
+            .iter()
+            .find(|(k, _)| k == Stage::Process.status())
+            && *proc_ms >= 1200
+        {
+            hints.push(format!(
+                "智能处理耗时 {}，可考虑关闭思考档位或切换更快的模型。",
+                ms(*proc_ms)
+            ));
+        }
+        if !run.model.is_empty() {
+            hints.push(format!("本次处理模型：{}", run.model));
+        }
+        run.hints = hints;
         self.runs.update(|v| {
             v.insert(0, run);
             v.truncate(100);
         });
+        let snapshot = self.runs.get_untracked();
+        sync_dev_api_runs(
+            &snapshot,
+            self.samples.get_untracked(),
+            self.audio.get_untracked(),
+        );
+        save_persisted_runs(snapshot.clone());
         let selected = self.selected.get_untracked();
-        if !selected.is_empty()
-            && !self
-                .runs
-                .with_untracked(|v| v.iter().any(|r| r.label() == selected))
-        {
+        if !selected.is_empty() && !snapshot.iter().any(|r| r.label() == selected) {
             self.selected.set(String::new());
         }
     }
@@ -337,12 +690,8 @@ impl Tools {
             .with_untracked(|v| v.iter().map(Run::label).collect())
     }
 
-    pub fn apply_context(self, p: &mut application::Preferences) {
-        let context = self.context.get_untracked();
-        if !context.trim().is_empty() {
-            p.context.push('\n');
-            p.context.push_str(&context);
-        }
+    pub fn dev_context(self) -> String {
+        self.context.get_untracked()
     }
     fn start(self, s: Studio, replay: bool) {
         let text = if !replay {
@@ -356,7 +705,6 @@ impl Tools {
             s.message.set("请先输入测试文本或完成一次语音输入。".into());
             return;
         }
-
         self.output.set(String::new());
         s.start(
             Page::Developer,
@@ -402,6 +750,7 @@ pub(crate) fn ms(n: u64) -> String {
         format!("{:.2} 秒", n as f64 / 1000.)
     }
 }
+
 fn percentiles(mut values: Vec<u64>) -> [u64; 2] {
     if values.is_empty() {
         return [0, 0];
@@ -409,6 +758,7 @@ fn percentiles(mut values: Vec<u64>) -> [u64; 2] {
     values.sort_unstable();
     [5, 9].map(|p| values[(values.len() * p).div_ceil(10) - 1])
 }
+
 fn stats(s: Studio) -> View {
     let runs = s.tools.runs.get();
     let successful = runs
@@ -442,7 +792,7 @@ fn stats(s: Studio) -> View {
             .filter_map(|r| {
                 r.phases
                     .iter()
-                    .find(|(name, _)| *name == label)
+                    .find(|(name, _)| name == label)
                     .map(|v| v.1)
             })
             .collect::<Vec<_>>();
@@ -450,8 +800,72 @@ fn stats(s: Studio) -> View {
             stats = stats.child(metric(label, values));
         }
     }
+    // 按模型耗时分布（对齐 DeveloperPage.tsx OverviewPanel stats.models）。
+    let mut by_model: BTreeMap<String, Vec<u64>> = BTreeMap::new();
+    for r in &successful {
+        if !r.model.is_empty() {
+            by_model
+                .entry(r.model.clone())
+                .or_default()
+                .push(r.wait.unwrap_or(r.total));
+        }
+    }
+    if !by_model.is_empty() {
+        stats = stats.child(group("按模型耗时分布"));
+        for (model, vals) in by_model {
+            let n = vals.len();
+            let [p50, p90] = percentiles(vals);
+            stats = stats.child(row(
+                &format!("{model}（{n} 次）"),
+                line(format!("{} / {}", ms(p50), ms(p90)), 13., theme().muted),
+            ));
+        }
+    }
     stats
 }
+
+fn expandable_block(title: &'static str, content: String) -> View {
+    let open = signal(false);
+    let t = theme();
+    view()
+        .gap(px(4.))
+        .child(
+            action(title, move || open.update(|v| *v = !*v))
+                .px(px(0.))
+                .h(px(26.))
+                .justify_start()
+                .child(
+                    view()
+                        .transition_transform()
+                        .duration(duration(FAST))
+                        .rotate(move || deg(if open.get() { 90. } else { 0. }))
+                        .child(glyph(NEXT, t.subtle, 13.)),
+                )
+                .child(line(
+                    format!("{title}（{} 字符）", content.chars().count()),
+                    12.,
+                    t.muted,
+                )),
+        )
+        .child(when(
+            move || open.get(),
+            move || {
+                view()
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(rgb(t.line))
+                    .bg(rgb(t.surface))
+                    .p(px(10.))
+                    .child(
+                        text(content.clone())
+                            .font_family(MONO_FONT)
+                            .text_size(px(11.5))
+                            .text_color(rgb(t.fg)),
+                    )
+            },
+        ))
+}
+
 fn detail(run: Run) -> View {
     let t = theme();
     let wait = run
@@ -459,6 +873,10 @@ fn detail(run: Run) -> View {
         .map(|n| format!("，松开后等待 {}", ms(n)))
         .unwrap_or_default();
     let max = run.phases.iter().map(|v| v.1).max().unwrap_or(1).max(1);
+    let has_llm = !run.model.is_empty()
+        || !run.system_prompt.is_empty()
+        || !run.user_prompt.is_empty()
+        || !run.output_text.is_empty();
     view()
         .child(group("结论").pt(px(0.)))
         .child(line(
@@ -471,8 +889,22 @@ fn detail(run: Run) -> View {
             13.,
             t.fg,
         ))
+        .when(!run.hints.is_empty(), |v| {
+            v.child(
+                view()
+                    .mt(px(8.))
+                    .gap(px(4.))
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(rgb(t.line))
+                    .bg(rgb(t.surface))
+                    .p(px(10.))
+                    .children(run.hints.iter().map(|h| line(format!("· {h}"), 12., t.muted))),
+            )
+        })
         .child(group("耗时"))
-        .children(run.phases.into_iter().map(move |(name, n)| {
+        .children(run.phases.iter().map(|(name, n)| {
+            let n = *n;
             row(
                 name,
                 view()
@@ -503,7 +935,76 @@ fn detail(run: Run) -> View {
                     ),
             )
         }))
+        .when(run.fresh_ms.is_some() || run.reused_ms.is_some(), |v| {
+            v.child(group("连接复用")).child(row(
+                "新建 / 复用",
+                line(
+                    format!(
+                        "{} / {}",
+                        run.fresh_ms.map_or_else(|| "—".into(), ms),
+                        run.reused_ms.map_or_else(|| "—".into(), ms)
+                    ),
+                    12.5,
+                    t.muted,
+                ),
+            ))
+        })
+        .when(has_llm, |v| {
+            let mut card = view()
+                .gap(px(4.))
+                .child(group("大模型调用明细"))
+                .when(!run.model.is_empty(), |c| {
+                    c.child(row(
+                        "模型",
+                        line(
+                            if run.provider.is_empty() {
+                                run.model.clone()
+                            } else {
+                                format!("{} · {}", run.provider, run.model)
+                            },
+                            12.5,
+                            t.fg,
+                        ),
+                    ))
+                })
+                .when(!run.reasoning.is_empty(), |c| {
+                    c.child(row("思考档位", line(run.reasoning.clone(), 12.5, t.muted)))
+                })
+                .when_some(run.temperature, |c, temp| {
+                    c.child(row("温度", line(format!("{temp:.2}"), 12.5, t.muted)))
+                })
+                .child(row(
+                    "输入 / 输出字符",
+                    line(
+                        format!("{} / {}", run.input_chars, run.output_chars),
+                        12.5,
+                        t.muted,
+                    ),
+                ));
+            if !run.system_prompt.is_empty() {
+                card = card.child(expandable_block("System Prompt", run.system_prompt.clone()));
+            }
+            if !run.user_prompt.is_empty() {
+                card = card.child(expandable_block("User Prompt", run.user_prompt.clone()));
+            }
+            if !run.output_text.is_empty() {
+                card = card.child(expandable_block("模型输出", run.output_text.clone()));
+            }
+            v.child(card)
+        })
+        .when(!run.timeline.is_empty(), |v| {
+            v.child(group("事件时间线")).children(run.timeline.iter().map(|(ev, at)| {
+                row(
+                    ev,
+                    text(format!("+{at} ms"))
+                        .font_family(MONO_FONT)
+                        .text_size(px(12.))
+                        .text_color(rgb(t.subtle)),
+                )
+            }))
+        })
 }
+
 fn records(s: Studio) -> View {
     let selected = s.tools.selection();
     let run = s
@@ -519,11 +1020,24 @@ fn records(s: Studio) -> View {
         )),
     }
 }
+
 fn smart(s: Studio) -> View {
     let t = theme();
     let tools = s.tools;
     let active = move || s.busy.get().is_some();
-    let field = move |label: &'static str, value: Signal<String>, read: bool| {
+    let model_ready = move || {
+        s.prefs.with(|p| p.dictation_service().is_some())
+            || (!s.cloud_only() && s.local_status(None) != engine::Model::Missing)
+    };
+    let template_uses_context = move || {
+        s.prefs.with(|p| {
+            p.polish_templates
+                .current()
+                .prompt
+                .contains(crate::smart_prompt::ACTIVE_APP_CONTEXT_PLACEHOLDER)
+        })
+    };
+    let field = move |label: &'static str, placeholder: &'static str, value: Signal<String>, read: bool| {
         view()
             .gap(px(8.))
             .p(px(14.))
@@ -531,7 +1045,7 @@ fn smart(s: Studio) -> View {
             .child(
                 editor(
                     label,
-                    "",
+                    placeholder,
                     100.,
                     move || value.get(),
                     move |v| value.set(v.into()),
@@ -554,8 +1068,7 @@ fn smart(s: Studio) -> View {
             .h(px(28.))
             .disabled(move || {
                 active()
-                    || s.cloud_only()
-                    || s.local_status(None) == engine::Model::Missing
+                    || !model_ready()
                     || repeat && !tools.custom.get() && tools.latest.with(String::is_empty)
             })
         })
@@ -570,19 +1083,29 @@ fn smart(s: Studio) -> View {
                 .child(run(false)),
         )
         .child(dynamic(move || {
-            let label = s.prefs.with(|p| p.selection.local_polish.label());
-            let message = if s.cloud_only() {
-                "纯云端模式已暂停本地处理。".to_owned()
-            } else if s.local_status(None) == engine::Model::Missing {
-                "请先在模型与服务中安装并选择本地润色模型。".to_owned()
+            let (label, is_cloud) = s.prefs.with(|p| match p.dictation_service() {
+                Some(svc) => (svc.title(), true),
+                None => (p.selection.local_polish.label().to_owned(), false),
+            });
+            let message = if !model_ready() {
+                "请先在「模型与服务」中配置在线润色模型或安装本地润色模型。".to_owned()
+            } else if is_cloud {
+                format!("用当前语音输入智能模型「{label}」试运行润色模板（云端请求可能产生费用）。")
             } else {
-                format!("用语音输入当前的智能模型「{label}」处理下面的原文，仅在本机运行。")
+                format!("用当前语音输入智能模型「{label}」处理下面的原文，仅在本机运行。")
             };
             line(message, 12., t.muted).mx(px(14.)).mt(px(12.))
         }))
-        .child(field("输入", tools.input, false))
-        .child(field("模拟当前软件上下文", tools.context, false))
-        .child(field("输出", tools.output, true))
+        .child(field("输入", "输入要润色的口语文本…", tools.input, false))
+        .child(when(template_uses_context, move || {
+            field(
+                "模拟当前软件上下文",
+                "例如：Visual Studio Code ·正在编辑 native/src/developer.rs",
+                tools.context,
+                false,
+            )
+        }))
+        .child(field("输出", "", tools.output, true))
         .child(row(
             "测试内容",
             segments(
@@ -596,9 +1119,9 @@ fn smart(s: Studio) -> View {
         ))
         .child(when(
             move || tools.custom.get(),
-            move || field("测试文本", tools.source, false),
+            move || field("测试文本", "输入自定义测试文本…", tools.source, false),
         ))
-        .child(row("向当前模型发 3 次本地请求", run(true)))
+        .child(row("向当前模型发 3 次请求", run(true)))
         .child(dynamic(move || {
             let recent = tools
                 .runs
@@ -607,31 +1130,376 @@ fn smart(s: Studio) -> View {
         }))
 }
 
+#[cfg(windows)]
+mod native_preview {
+    use super::*;
+    use crate::native_win::host;
+    use sayit_overlay_core::{
+        answer::{AnswerView, Command as AnswerCommand, MotionKind, Turn},
+        geom::PxRect,
+        indicator::{Command as IndicatorCommand, IndicatorState},
+        orb::{Command as OrbCommand, OrbPhase},
+        orb_menu::Command as OrbMenuCommand,
+        recorder::Command as RecorderCommand,
+        subtitle::{Command as SubtitleCommand, SubtitleConfig},
+    };
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    const DICTATION_TEXT: &str =
+        "今天下午三点开会，讨论下个季度的产品计划，记得把上周的数据带上。";
+    const SUBTITLE_TEXT: &str = "欢迎来到今天的分享。我们先看一下过去一年的整体情况，然后再讨论接下来的计划，最后留十分钟回答大家的问题。";
+    const SUBTITLE_TRANSLATION: &str = "Welcome to today's session. We'll first look at the past year, then discuss what comes next, and leave ten minutes for questions.";
+    const NOTICE_TEXT: &str = "这是一条测试通知，几秒后自动消失";
+    const ANSWER_SHORT: &str = "使用边界框作为 MiniMax H3 图像的放置位置。\n这个周末试试看，把你做出来的东西分享出来。";
+    const ANSWER_LONG: &str = "比如要生成「今天天气很好」：\n\n1. 小模型一口气猜出「今天 / 天气 / 很 / 好」四个词\n2. 大模型跑**一次**，发现前三个对、第四个该是「不错」\n3. 保留前三个，从第四个接着生成\n\n> 猜对得越多，提速越明显。";
+
+    static TEST_ROUND: AtomicU32 = AtomicU32::new(0);
+    static ORB_TOUCHED: AtomicBool = AtomicBool::new(false);
+
+    pub(super) fn stop_all(s: Studio) {
+        TEST_ROUND.fetch_add(1, Ordering::AcqRel);
+        PREVIEW_ORB_MENU.store(false, Ordering::Release);
+        host::post_if_started::<crate::indicator::Capsule>(IndicatorCommand::Hide);
+        host::post_if_started::<crate::subtitle_overlay::SubtitleWindow>(SubtitleCommand::Hide);
+        host::post_if_started::<crate::recorder_overlay::RecorderWindow>(RecorderCommand::Hide);
+        host::post_if_started::<crate::answer::Card>(AnswerCommand::Hide(MotionKind::Appear));
+        host::post_if_started::<crate::orb_menu::OrbMenuWindow>(OrbMenuCommand::Hide);
+        if ORB_TOUCHED.swap(false, Ordering::AcqRel) {
+            PREVIEW_ORB.store(false, Ordering::Release);
+            crate::orb::restore_after_preview(s);
+        }
+    }
+
+    pub(super) fn show(s: Studio, window: &str, scene: &str) -> Result<(), String> {
+        if s.busy.get_untracked().is_some() {
+            return Err("麦克风正在使用，结束后再测试".into());
+        }
+        stop_all(s);
+        let round = TEST_ROUND.fetch_add(1, Ordering::AcqRel) + 1;
+        let (_mon, work, dpi) = crate::orb::primary_monitor_metrics();
+        let scale = (dpi as f32 / 96.0).max(1.0);
+        match window {
+            "indicator" => {
+                if scene == "notice" {
+                    host::post::<crate::indicator::Capsule>(IndicatorCommand::ShowNotice(
+                        NOTICE_TEXT.into(),
+                    ));
+                } else {
+                    let st = IndicatorState::from_str(scene)
+                        .ok_or_else(|| format!("未知的胶囊状态：{scene}"))?;
+                    host::post::<crate::indicator::Capsule>(IndicatorCommand::Prepare);
+                    host::post::<crate::indicator::Capsule>(IndicatorCommand::SetText {
+                        text: if scene == "recording" {
+                            DICTATION_TEXT.into()
+                        } else {
+                            String::new()
+                        },
+                        fade: false,
+                        preview_from: None,
+                    });
+                    host::post::<crate::indicator::Capsule>(IndicatorCommand::SetState(st));
+                    if scene == "recording" {
+                        spawn_wave_feed(round, true, false, false);
+                    }
+                }
+            }
+            "orb" => {
+                let phase = OrbPhase::from_str(scene)
+                    .ok_or_else(|| format!("未知的悬浮球状态：{scene}"))?;
+                ORB_TOUCHED.store(true, Ordering::Release);
+                PREVIEW_ORB.store(true, Ordering::Release);
+                let sz = (56.0 * scale).round() as i32;
+                host::post::<crate::orb::OrbWindow>(OrbCommand::SetRect {
+                    x: work.x + work.width - sz - 36,
+                    y: work.y + work.height / 2 - sz / 2,
+                    size: sz,
+                });
+                host::post::<crate::orb::OrbWindow>(OrbCommand::SetOpacity(1.0));
+                host::post::<crate::orb::OrbWindow>(OrbCommand::Show);
+                host::post::<crate::orb::OrbWindow>(OrbCommand::SetState {
+                    phase,
+                    transient: false,
+                    can_submit: matches!(phase, OrbPhase::Success | OrbPhase::Submitting),
+                });
+                if phase == OrbPhase::Recording {
+                    spawn_wave_feed(round, false, true, false);
+                }
+            }
+            "subtitle" => {
+                let translated = scene == "translated";
+                let cfg = SubtitleConfig {
+                    translation_enabled: translated,
+                    window_height: if translated { 214.0 } else { 120.0 },
+                    ..SubtitleConfig::default()
+                };
+                host::post::<crate::subtitle_overlay::SubtitleWindow>(SubtitleCommand::SetLayout {
+                    width: cfg.window_width as f32,
+                    height: cfg.window_height as f32,
+                    anchor: cfg.anchor.clone(),
+                    offset_y: cfg.offset_y as f32,
+                });
+                host::post::<crate::subtitle_overlay::SubtitleWindow>(SubtitleCommand::SetConfig(
+                    Box::new(cfg),
+                ));
+                host::post::<crate::subtitle_overlay::SubtitleWindow>(SubtitleCommand::SetText {
+                    text: SUBTITLE_TEXT.into(),
+                    fade: false,
+                });
+                host::post::<crate::subtitle_overlay::SubtitleWindow>(
+                    SubtitleCommand::SetTranslation(if translated {
+                        SUBTITLE_TRANSLATION.into()
+                    } else {
+                        String::new()
+                    }),
+                );
+                host::post::<crate::subtitle_overlay::SubtitleWindow>(SubtitleCommand::Show);
+            }
+            "recorder" => {
+                let (mic_lost, sys_lost) = match scene {
+                    "micLost" => (true, false),
+                    "systemLost" => (false, true),
+                    _ => (false, false),
+                };
+                host::post::<crate::recorder_overlay::RecorderWindow>(RecorderCommand::Show {
+                    position: None,
+                });
+                host::post::<crate::recorder_overlay::RecorderWindow>(RecorderCommand::SetLost {
+                    mic: mic_lost,
+                    system: sys_lost,
+                });
+                spawn_wave_feed(round, false, false, true);
+            }
+            "answer" => {
+                let hotkey = crate::shortcuts::primary(s).map(|k| crate::shortcuts::label(&k.key));
+                let thread = || AnswerView {
+                    session_id: PREVIEW_ANSWER_SESSION_ID.into(),
+                    label: "问答 · 第 2 轮".into(),
+                    earlier: vec![Turn {
+                        question: "解释一下这段".into(),
+                        answer: "投机解码：小模型先猜几个字，大模型一次核对。".into(),
+                    }],
+                    question: Some("能举个具体的例子吗？".into()),
+                    text: ANSWER_LONG.into(),
+                    can_follow_up: true,
+                    hotkey: hotkey.clone(),
+                    ..AnswerView::default()
+                };
+                let view = match scene {
+                    "short" => AnswerView {
+                        session_id: PREVIEW_ANSWER_SESSION_ID.into(),
+                        label: "翻译".into(),
+                        text: ANSWER_SHORT.into(),
+                        can_follow_up: true,
+                        hotkey: hotkey.clone(),
+                        ..AnswerView::default()
+                    },
+                    "thread" | "voice" => thread(),
+                    "streaming" => AnswerView {
+                        reasoning: "用户想知道投机解码的具体例子，先举一个短句……".into(),
+                        text: ANSWER_LONG.chars().take(40).collect(),
+                        streaming: true,
+                        ..thread()
+                    },
+                    "error" => AnswerView {
+                        session_id: PREVIEW_ANSWER_SESSION_ID.into(),
+                        label: "问答".into(),
+                        error: Some("大语言模型请求失败：网络连接超时".into()),
+                        can_follow_up: true,
+                        hotkey: hotkey.clone(),
+                        ..AnswerView::default()
+                    },
+                    _ => return Err(format!("未知的回答窗状态：{scene}")),
+                };
+                let pointer = (work.x + work.width / 2, work.y + work.height / 2);
+                host::post::<crate::answer::Card>(AnswerCommand::Show {
+                    view,
+                    pointer,
+                    work,
+                    focus: false,
+                    motion: MotionKind::Appear,
+                    dock_rect: None,
+                    open_history: false,
+                });
+                if scene == "voice" {
+                    host::post::<crate::answer::Card>(AnswerCommand::Voice {
+                        active: true,
+                        text: "那这个小模型一般选多大的比较合适".into(),
+                        hotkey: true,
+                    });
+                }
+            }
+            "orbMenu" => {
+                let err = (scene == "error").then(|| "请先结束当前悬浮球语音输入".to_owned());
+                let sz = (56.0 * scale).round() as i32;
+                let orb_rect = PxRect::new(work.x + sz, work.y + work.height / 2 - sz / 2, sz, sz);
+                let view = crate::orb_menu::menu_view_for(s, err);
+                PREVIEW_ORB_MENU.store(true, Ordering::Release);
+                host::post::<crate::orb_menu::OrbMenuWindow>(OrbMenuCommand::Show {
+                    view,
+                    orb: orb_rect,
+                    work,
+                    focus: true,
+                });
+            }
+            _ => return Err(format!("未知的原生窗口：{window}")),
+        }
+        Ok(())
+    }
+
+    fn spawn_wave_feed(round: u32, ind: bool, orb: bool, rec: bool) {
+        spawn(async move {
+            let mut tick = 0u32;
+            while TEST_ROUND.load(Ordering::Acquire) == round && tick < 200 {
+                timer(std::time::Duration::from_millis(100)).await;
+                if TEST_ROUND.load(Ordering::Acquire) != round {
+                    break;
+                }
+                tick += 1;
+                let lvl = (((tick as f32 * 0.45).sin() * 0.5 + 0.5) * 0.72 + 0.12).clamp(0., 1.);
+                let peaks: Vec<f32> = (0..6)
+                    .map(|i| (((tick as f32 + i as f32) * 0.55).sin() * 0.5 + 0.5) * lvl)
+                    .collect();
+                if ind {
+                    host::post_if_started::<crate::indicator::Capsule>(
+                        IndicatorCommand::SetWaveform {
+                            level: lvl,
+                            peaks: peaks.clone(),
+                        },
+                    );
+                }
+                if orb {
+                    host::post_if_started::<crate::orb::OrbWindow>(OrbCommand::SetWaveform {
+                        level: lvl,
+                        peaks,
+                    });
+                }
+                if rec {
+                    host::post_if_started::<crate::recorder_overlay::RecorderWindow>(
+                        RecorderCommand::Levels {
+                            mic: lvl,
+                            system: (lvl * 0.65).clamp(0., 1.),
+                        },
+                    );
+                }
+            }
+        });
+    }
+}
+
+struct WindowGroup {
+    key: &'static str,
+    title: &'static str,
+    hint: &'static str,
+    scenes: &'static [(&'static str, &'static str)],
+}
+
+const NATIVE_WINDOW_GROUPS: &[WindowGroup] = &[
+    WindowGroup {
+        key: "indicator",
+        title: "语音输入胶囊",
+        hint: "在 Windows 上，智能处理中可以把鼠标移到胶囊上、点一下，看悬停和点击的反馈；Mac 上胶囊不响应鼠标。",
+        scenes: &[
+            ("recording", "录音"),
+            ("processing", "处理中"),
+            ("smartProcessing", "智能处理"),
+            ("fallback", "已复制，请粘贴"),
+            ("notice", "通知"),
+        ],
+    },
+    WindowGroup {
+        key: "orb",
+        title: "悬浮球",
+        hint: "可以悬停、点击、右键和拖动；收起后回到原来的位置。",
+        scenes: &[
+            ("idle", "空闲"),
+            ("armed", "待命"),
+            ("positioning", "定位中"),
+            ("moving", "移动中"),
+            ("recording", "录音"),
+            ("processing", "处理中"),
+            ("smartProcessing", "智能处理"),
+            ("success", "完成"),
+            ("fallback", "已复制"),
+            ("error", "出错"),
+            ("cancelled", "已取消"),
+            ("busy", "忙碌"),
+            ("submitting", "发送中"),
+            ("submitted", "已发送"),
+        ],
+    },
+    WindowGroup {
+        key: "subtitle",
+        title: "实时字幕条",
+        hint: "可以悬停看控制条、点锁定和重置、拖动；点关闭只收起字幕条。译文只在字幕设置里开了翻译时显示。",
+        scenes: &[("original", "原文"), ("translated", "原文和译文")],
+    },
+    WindowGroup {
+        key: "recorder",
+        title: "会议录制条",
+        hint: "可以拖动、悬停和点停止；点停止只收起录制条，拖到的位置不会保存。",
+        scenes: &[
+            ("recording", "录制中"),
+            ("micLost", "麦克风断开"),
+            ("systemLost", "电脑声音断开"),
+        ],
+    },
+    WindowGroup {
+        key: "answer",
+        title: "智能助手回答窗",
+        hint: "出现在指针附近。可以滚动、拖选和复制正文，在输入框打字，点展开前几轮和关闭；其余按钮在测试中不发请求。",
+        scenes: &[
+            ("short", "短结果"),
+            ("thread", "多轮追问"),
+            ("streaming", "生成中"),
+            ("voice", "语音追问"),
+            ("error", "出错"),
+        ],
+    },
+    WindowGroup {
+        key: "orbMenu",
+        title: "悬浮球设置面板",
+        hint: "贴着屏幕左侧中间出现。可以拖滑块、滚轮微调、点开关和按钮；测试中不改真实设置，点别处或按 Esc 收起。",
+        scenes: &[("default", "默认"), ("error", "出错")],
+    },
+];
+
 fn windows(s: Studio) -> View {
-    let showing = signal(None::<usize>);
+    let t = theme();
+    let showing = signal(None::<(&'static str, &'static str)>);
+    let err_msg = signal(String::new());
+
+    #[cfg(windows)]
+    cleanup(move || {
+        if !s.preview {
+            native_preview::stop_all(s);
+        }
+    });
+
     let mut body = view();
-    for (group_id, (title, scenes)) in [
-        ("语音输入胶囊", &["录音", "处理中", "智能处理"][..]),
-        ("悬浮球", &["空闲", "录音"][..]),
-        ("实时字幕条", &["原文", "原文和译文"][..]),
-        ("会议录制条", &["录制中", "麦克风断开", "电脑声音断开"][..]),
-    ]
-    .into_iter()
-    .enumerate()
-    {
+    for (group_id, grp) in NATIVE_WINDOW_GROUPS.iter().enumerate() {
+        let win_key = grp.key;
         body = body
-            .child(group(title).pt(px(if group_id == 0 { 0. } else { 22. })))
+            .child(group(grp.title).pt(px(if group_id == 0 { 0. } else { 22. })))
+            .child(line(grp.hint, 12., t.subtle).pb(px(8.)))
             .child(
                 view().flex_row().flex_wrap().gap(px(8.)).children(
-                    scenes
+                    grp.scenes
                         .iter()
-                        .enumerate()
-                        .filter(|(i, _)| cfg!(windows) || group_id != 3 || *i != 2)
-                        .map(move |(i, &label)| {
-                            let id = group_id * 10 + i;
+                        .filter(|(sc, _)| cfg!(windows) || win_key != "recorder" || *sc != "systemLost")
+                        .map(move |&(scene_key, label)| {
                             dynamic(move || {
-                                let select = move || showing.set(Some(id));
-                                if showing.get() == Some(id) {
+                                let select = move || {
+                                    err_msg.set(String::new());
+                                    #[cfg(windows)]
+                                    if !s.preview {
+                                        if let Err(e) = native_preview::show(s, win_key, scene_key) {
+                                            err_msg.set(e);
+                                            return;
+                                        }
+                                    }
+                                    showing.set(Some((win_key, scene_key)));
+                                };
+                                if showing.get() == Some((win_key, scene_key)) {
                                     button(label, true, select).h(px(28.))
                                 } else {
                                     secondary(label, select).h(px(28.))
@@ -641,92 +1509,100 @@ fn windows(s: Studio) -> View {
                 ),
             );
     }
-    body = body.child(
-        view()
-            .items_start()
-            .mt(px(20.))
-            .child(button("收起", false, move || showing.set(None))),
-    );
-    if s.preview {
-        return body;
+    body = body
+        .child(when(
+            move || !err_msg.with(String::is_empty),
+            move || line(err_msg.get(), 12., t.err).mt(px(12.)),
+        ))
+        .child(
+            view()
+                .items_start()
+                .mt(px(20.))
+                .child(button("收起", false, move || {
+                    err_msg.set(String::new());
+                    showing.set(None);
+                    #[cfg(windows)]
+                    if !s.preview {
+                        native_preview::stop_all(s);
+                    }
+                })),
+        );
+
+    #[cfg(windows)]
+    {
+        body
     }
-    // 独立的预览状态只用于展示，窗口按钮不会操作正在运行的任务。
-    body.child(dynamic(move || {
-        let Some(id) = showing.get() else {
-            return view().into_element();
-        };
-        let (w, h) = match id / 10 {
-            0 => (96., 32.),
-            1 => (44., 44.),
-            2 => (720., 120.),
-            _ => (208., 36.),
-        };
-        let mut attrs = WindowAttributes::default();
-        attrs.level = Some(WindowLevel::Floating);
-        attrs.activate = Some(false);
-        attrs.transparent = Some(true);
-        attrs.resizable = Some(false);
-        let mut bar = nsh_core::desktop::TitleBarOptions::default();
-        bar.style = nsh_core::desktop::TitleBarStyle::Hidden;
-        attrs.title_bar = Some(bar);
-        desk::window()
-            .id(format!("preview-{id}"))
-            .title("窗口测试")
-            .kind(WindowKind::Panel)
-            .attributes(attrs)
-            .default_size(size(px(w), px(h)))
-            .open(true)
-            .on_open_change(move |e| {
-                if !e.open && showing.get_untracked() == Some(id) {
-                    showing.set(None)
-                }
-            })
-            .content(move || {
-                let sample = Studio::new(false);
-                sample.prefs.set(s.prefs.get_untracked());
-                sample
-                    .peaks
-                    .set(std::array::from_fn(|i| (i * 7 % 11) as f32 / 14.));
-                sample.elapsed.set(75200);
-                sample.meters.set([
-                    if id == 31 {
-                        None
-                    } else {
-                        Some([0.45, 0.72, 0.3, 0.8])
-                    },
-                    if id == 32 {
-                        None
-                    } else {
-                        Some([0.22, 0.38, 0.12, 0.32])
-                    },
-                ]);
-                if id == 1 || id == 2 {
+    #[cfg(not(windows))]
+    {
+        if s.preview {
+            return body;
+        }
+        body.child(dynamic(move || {
+            let Some((win_key, scene_key)) = showing.get() else {
+                return view().into_element();
+            };
+            let (w, h) = match win_key {
+                "indicator" => (160., 36.),
+                "orb" => (48., 48.),
+                "subtitle" => (720., 120.),
+                "recorder" => (208., 36.),
+                "answer" => (420., 320.),
+                _ => (280., 320.),
+            };
+            let mut attrs = WindowAttributes::default();
+            attrs.level = Some(WindowLevel::Floating);
+            attrs.activate = Some(false);
+            attrs.transparent = Some(true);
+            attrs.resizable = Some(false);
+            let mut bar = nsh_core::desktop::TitleBarOptions::default();
+            bar.style = nsh_core::desktop::TitleBarStyle::Hidden;
+            attrs.title_bar = Some(bar);
+            desk::window()
+                .id(format!("preview-{win_key}-{scene_key}"))
+                .title(crate::i18n::t("窗口测试").into_owned())
+                .kind(WindowKind::Panel)
+                .attributes(attrs)
+                .default_size(size(px(w), px(h)))
+                .open(true)
+                .on_open_change(move |e| {
+                    if !e.open && showing.get_untracked() == Some((win_key, scene_key)) {
+                        showing.set(None)
+                    }
+                })
+                .content(move || {
+                    let sample = Studio::new(false);
+                    sample.prefs.set(s.prefs.get_untracked());
                     sample
-                        .busy
-                        .set(Some((Page::Dictation, Activity::Processing)));
-                    sample.stage.set(if id == 1 {
-                        Stage::Recognize
-                    } else {
-                        Stage::Process
-                    });
-                }
-                sample.prefs.update(|p| p.style.translate = id == 21);
-                let child = match id / 10 {
-                    0 => demo::live_capsule(sample),
-                    1 => orb_button(sample, 44., id == 11, move || showing.set(None)),
-                    2 => workspace::caption(sample),
-                    _ => workspace::recorder(sample).pointer_events(PointerEvents::None),
-                };
-                view()
-                    .flex_1()
-                    .items_center()
-                    .justify_center()
-                    .window_drag(true)
-                    .on_press(move || showing.set(None))
-                    .child(child)
-            })
-            .into_element()
-    }))
+                        .peaks
+                        .set(std::array::from_fn(|i| (i * 7 % 11) as f32 / 14.));
+                    sample.elapsed.set(75200);
+                    sample.prefs.update(|p| p.style.translate = scene_key == "translated");
+                    let child = match win_key {
+                        "indicator" => demo::live_capsule(sample),
+                        "orb" => orb_button(sample, 44., scene_key == "recording", move || {
+                            showing.set(None)
+                        }),
+                        "subtitle" => workspace::caption(sample),
+                        "recorder" => workspace::recorder(sample).pointer_events(PointerEvents::None),
+                        _ => view()
+                            .p(px(14.))
+                            .rounded(px(10.))
+                            .border_1()
+                            .border_color(rgb(theme().edge))
+                            .bg(rgb(theme().overlay))
+                            .child(line(format!("{win_key} · {scene_key}"), 13., theme().fg)),
+                    };
+                    view()
+                        .flex_1()
+                        .items_center()
+                        .justify_center()
+                        .window_drag(true)
+                        .on_press(move || showing.set(None))
+                        .child(child)
+                })
+                .into_element()
+        }))
+    }
 }
 
 pub fn page(s: Studio, tab: usize) -> View {
@@ -748,20 +1624,24 @@ pub fn sample(s: Studio) {
     s.tools.runs.set(vec![Run {
         id: 1,
         time: "10:20:30".into(),
-        kind: "听写",
-        outcome: "成功",
+        kind: "听写".into(),
+        outcome: "成功".into(),
         total: 3580,
         wait: Some(580),
         phases: vec![
-            ("准备录音", 120),
-            ("录音", 2880),
-            ("收尾", 35),
-            (Stage::Recognize.status(), 150),
-            (Stage::Process.status(), 390),
-            (Stage::Rules.status(), 5),
+            ("准备录音".into(), 120),
+            ("录音".into(), 2880),
+            ("收尾".into(), 35),
+            (Stage::Recognize.status().into(), 150),
+            (Stage::Process.status().into(), 390),
+            (Stage::Rules.status().into(), 5),
         ],
+        model: "SayIt-Polish 4B".into(),
+        provider: "本地模型".into(),
+        ..Default::default()
     }])
 }
+
 #[cfg(test)]
 #[test]
 fn timing_uses_nearest_rank_for_wait_percentiles() {

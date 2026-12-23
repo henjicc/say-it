@@ -47,7 +47,7 @@ mod native_d2d {
         }
     }
 
-    fn view_for(s: Studio, error: Option<String>) -> OrbMenuView {
+    pub(crate) fn view_for(s: Studio, error: Option<String>) -> OrbMenuView {
         s.prefs.with_untracked(|p| OrbMenuView {
             size_percent: p.orb.size.clamp(ORB_SIZE_PERCENT_MIN, ORB_SIZE_PERCENT_MAX) as u16,
             size_range: (ORB_SIZE_PERCENT_MIN as u16, ORB_SIZE_PERCENT_MAX as u16),
@@ -94,10 +94,42 @@ mod native_d2d {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let _ = ACTIONS.set(tx);
         spawn(async move {
+            let mut preview_view: Option<OrbMenuView> = None;
             while let Some(action) = rx.recv().await {
                 if s.exiting.get() {
                     continue;
                 }
+                if crate::developer::is_orb_menu_preview() {
+                    let cur = preview_view.get_or_insert_with(|| view_for(s, None));
+                    match action {
+                        OrbMenuAction::SetSize(size) => {
+                            cur.size_percent =
+                                i32::from(size).clamp(ORB_SIZE_PERCENT_MIN, ORB_SIZE_PERCENT_MAX) as u16;
+                            host::post_if_started::<OrbMenuWindow>(Command::Update(cur.clone()));
+                        }
+                        OrbMenuAction::SetOpacity(opacity) => {
+                            cur.opacity = i32::from(opacity).clamp(40, 100) as u8;
+                            host::post_if_started::<OrbMenuWindow>(Command::Update(cur.clone()));
+                        }
+                        OrbMenuAction::ResetDisplay => {
+                            cur.size_percent = DEFAULT_ORB_SIZE_PERCENT as u16;
+                            cur.opacity = 100;
+                            host::post_if_started::<OrbMenuWindow>(Command::Update(cur.clone()));
+                        }
+                        OrbMenuAction::SetAutoEnter(enabled) => {
+                            cur.auto_enter = enabled;
+                            host::post_if_started::<OrbMenuWindow>(Command::Update(cur.clone()));
+                        }
+                        OrbMenuAction::Close | OrbMenuAction::Focused(false) => {
+                            preview_view = None;
+                            crate::developer::clear_orb_menu_preview();
+                            host::post_if_started::<OrbMenuWindow>(Command::Hide);
+                        }
+                        _ => {}
+                    }
+                    continue;
+                }
+                preview_view = None;
                 match action {
                     OrbMenuAction::SetSize(size) => {
                         let clamped = i32::from(size).clamp(ORB_SIZE_PERCENT_MIN, ORB_SIZE_PERCENT_MAX);
@@ -177,6 +209,9 @@ mod native_d2d {
 }
 
 #[cfg(windows)]
+pub(crate) use native_d2d::{OrbMenuWindow, view_for as menu_view_for};
+
+#[cfg(windows)]
 pub(crate) fn attach(s: Studio) {
     native_d2d::attach(s);
 }
@@ -192,7 +227,7 @@ pub(super) fn open(s: Studio) {
 }
 
 const WIDTH: f32 = 280.;
-const HEIGHT: f32 = 412.;
+const HEIGHT: f32 = 384.;
 const GAP: f32 = 8.;
 
 #[cfg(any(not(windows), test))]
@@ -276,18 +311,27 @@ pub(super) fn open(s: Studio) {
 
 fn menu_item(
     name: &'static str,
+    hint: &'static str,
     path: &'static str,
     color: u32,
     click: impl Fn() + 'static,
 ) -> View {
+    let t = theme();
     action(name, click)
-        .h(px(36.))
+        .min_h(px(44.))
+        .py(px(6.))
         .justify_start()
-        .gap(px(9.))
-        .px(px(6.))
+        .gap(px(10.))
+        .px(px(8.))
         .mx(px(-6.))
         .child(glyph(path, color, 16.))
-        .child(line(name, 13., color))
+        .child(
+            view()
+                .flex_1()
+                .min_w(px(0.))
+                .child(line(name, 13., color).font_weight(FontWeight::MEDIUM))
+                .child(line(hint, 11., t.muted).truncate()),
+        )
 }
 
 pub(super) fn body(
@@ -302,9 +346,7 @@ pub(super) fn body(
         .flex_none()
         .flex_row()
         .justify_between()
-        .items_center();
-    #[cfg(windows)]
-    let auto = auto
+        .items_center()
         .child(view().child(line("自动回车", 13., t.fg)).child(line(
             "识别完成后自动发送",
             11.,
@@ -315,10 +357,6 @@ pub(super) fn body(
             move || s.prefs.with(|p| p.orb.auto_enter),
             move || s.prefs.update(|p| p.orb.auto_enter = !p.orb.auto_enter),
         ));
-    #[cfg(not(windows))]
-    let auto = auto
-        .child(line("自动回车", 13., t.muted))
-        .child(line("仅限 Windows", 12., t.muted));
     view()
         .w(px(WIDTH))
         .h(px(HEIGHT))
@@ -337,18 +375,6 @@ pub(super) fn body(
                 .justify_between()
                 .child(line("悬浮球设置", 14., t.fg).font_weight(FontWeight::SEMIBOLD))
                 .child(tool("关闭", CLOSE, close).w(px(26.)).h(px(26.))),
-        )
-        .child(
-            view()
-                .mt(px(12.))
-                .h(px(52.))
-                .justify_between()
-                .child(line("运行模式", 13., t.fg))
-                .child(
-                    panels::execution_segments(s)
-                        .h(px(28.))
-                        .disabled(move || s.mode_locked()),
-                ),
         )
         .child(
             panels::orb_slider(
@@ -371,12 +397,13 @@ pub(super) fn body(
             .mt(px(12.)),
         )
         .child(auto.mt(px(12.)))
-        .child(view().h(px(1.)).mt(px(12.)).mb(px(9.)).bg(rgb(t.line)))
+        .child(view().h(px(1.)).mt(px(12.)).mb(px(8.)).bg(rgb(t.line)))
         .child(
             view()
                 .gap(px(2.))
                 .child(menu_item(
                     "打开软件主界面",
+                    "管理快捷键、模型与历史记录",
                     "M4 4h16v16H4zM4 9h16M9 9v11",
                     t.fg,
                     move || {
@@ -386,6 +413,7 @@ pub(super) fn body(
                 ))
                 .child(menu_item(
                     "恢复大小与不透明度",
+                    "还原悬浮球默认尺寸和透明度",
                     "M3 5v6h6M3.5 11A9 9 0 1 1 6 18",
                     t.fg,
                     move || {
@@ -397,8 +425,9 @@ pub(super) fn body(
                 ))
                 .child(menu_item(
                     "关闭悬浮球",
+                    "可在主界面重新开启",
                     "M12 2v10M6 5a9 9 0 1 0 12 0",
-                    RED,
+                    t.err,
                     move || {
                         close();
                         hide();
@@ -420,6 +449,6 @@ mod tests {
             origin: point(px(-60.), px(660.)),
             size: size(px(60.), px(60.)),
         };
-        assert_eq!(position(orb, work), point(px(-348.), px(308.)));
+        assert_eq!(position(orb, work), point(px(-348.), px(336.)));
     }
 }

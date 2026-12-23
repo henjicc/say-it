@@ -767,9 +767,22 @@ impl Preferences {
             _ => false,
         };
         if !same_dictation {
-            self.clear_polish_access();
-            if self.dictation_service().is_some() {
-                self.polish = false;
+            let new_svc = self.dictation_service().cloned();
+            let explicitly_approved = match (&self.read_context, new_svc.as_ref()) {
+                (crate::context::Permission::Online(approved), Some(cur)) => approved.same_target(cur),
+                _ => false,
+            };
+            if !explicitly_approved {
+                if self.context_online_notice_dismissed && self.context_enabled() {
+                    if let Some(cur) = new_svc.clone() {
+                        self.read_context = crate::context::Permission::Online(cur);
+                    }
+                } else {
+                    self.clear_polish_access();
+                }
+                if new_svc.is_some() && !self.context_online_notice_dismissed {
+                    self.polish = false;
+                }
             }
         }
         if self.style.translate
@@ -1458,7 +1471,49 @@ pub(crate) async fn complete_for_dictation(
         })
         .await
         .map_err(|_| "ACP 对话线程异常退出".to_owned())?
-        .map(|res| res.output.trim().to_owned());
+        .and_then(|res| {
+            let text = res.output.trim().to_owned();
+            if text.is_empty() {
+                Err("模型未返回文本".to_owned())
+            } else {
+                Ok(text)
+            }
+        });
+    }
+    let bailian_has_workspace =
+        service_adapter(service) == "bailian" && bailian_workspace(p).is_some();
+    if supports_sdk_llm(service) && !bailian_has_workspace {
+        let account = service.account();
+        if let Some(key) = credential(dir.clone(), &account)?
+            && !key.trim().is_empty()
+        {
+            let req = engine::cloud::wire::SdkLlmRequest {
+                sdk_llm: true,
+                adapter: service_adapter(service).to_owned(),
+                model: service.model.clone(),
+                key,
+                workspace_id: None,
+                system: system.to_owned(),
+                user: text.to_owned(),
+                images: Vec::new(),
+                reasoning: service.thinking.clone().unwrap_or_default(),
+                web_search: false,
+            };
+            let cancel = cancel.clone();
+            return tokio::task::spawn_blocking(move || {
+                engine::cloud::sdk_llm_stream(req, &cancel, |_| {})
+            })
+            .await
+            .map_err(|_| "大模型线程异常退出".to_owned())?
+            .and_then(|res| {
+                let text = res.output.trim().to_owned();
+                if text.is_empty() {
+                    Err("模型未返回文本".to_owned())
+                } else {
+                    Ok(text)
+                }
+            });
+        }
     }
     complete_with_workspace(service, dir, system, text, bailian_workspace(p)).await
 }
@@ -2723,7 +2778,7 @@ pub fn form(s: Studio, height: Signal<f32>) -> View {
                         selected.compliance_warning && !selected.compliance_note.is_empty(),
                         |v| {
                             v.child(
-                                line(selected.compliance_note.clone(), 12., 0xd97706)
+                                line(selected.compliance_note.clone(), 12., t.warn)
                                     .line_height(nsh_core::LineHeight::Multiple(1.5)),
                             )
                         },
@@ -3206,6 +3261,7 @@ pub(crate) mod tests {
             settings,
             ask: Default::default(),
             command: String::new(),
+            dev_screen: String::new(),
             cue_dir: None,
             mic: Default::default(),
             credentials: Some(dir.clone()),
@@ -3292,6 +3348,7 @@ pub(crate) mod tests {
             settings,
             ask: Default::default(),
             command: String::new(),
+            dev_screen: String::new(),
             cue_dir: None,
             mic: Default::default(),
             credentials: Some(dir.clone()),

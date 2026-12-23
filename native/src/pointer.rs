@@ -325,10 +325,40 @@ fn report_view(data: &pointer_probe::ProbeReport) -> View {
     body
 }
 
+static PROBE_LAST_REPORT: std::sync::Mutex<Option<pointer_probe::ProbeReport>> =
+    std::sync::Mutex::new(None);
+static PROBE_SAVED_PATH: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+static PROBE_RUNNING: AtomicBool = AtomicBool::new(false);
+static PROBE_CANCEL: std::sync::Mutex<Option<Arc<AtomicBool>>> = std::sync::Mutex::new(None);
+static PROBE_STATUS: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+fn save_probe_report(data: &pointer_probe::ProbeReport) -> Option<String> {
+    let dir = crate::settings_ext::effective_data_dir()?.join("dev-traces");
+    let _ = std::fs::create_dir_all(&dir);
+    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+    let path = dir.join(format!("pointer-probe-{stamp}.json"));
+    let json = serde_json::to_string_pretty(data).ok()?;
+    std::fs::write(&path, json).ok()?;
+    Some(path.display().to_string())
+}
+
 pub fn page(s: Studio) -> View {
     let duration = signal(1usize);
-    let active = signal(false);
-    let status = signal(String::new());
+    let active = signal(PROBE_RUNNING.load(Ordering::Acquire));
+    let status = signal(
+        PROBE_STATUS
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default(),
+    );
+    let saved_path = signal(
+        PROBE_SAVED_PATH
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .unwrap_or_default(),
+    );
+    let rev = signal(0u64);
     let report = stored(
         if s.preview && std::env::args().nth(11).as_deref() == Some("pointing") {
             let element = uia_point::ElementInfo {
@@ -371,77 +401,171 @@ pub fn page(s: Studio) -> View {
                 }],
             })
         } else {
-            None
+            PROBE_LAST_REPORT.lock().ok().and_then(|g| g.clone())
         },
     );
-    let cancel = stored(Arc::new(AtomicBool::new(false)));
-    let available = move || {
-        s.developer.get()
-            && s.page.get() == Page::Developer
-            && s.tab.get() == 6
-            && s.layout.get() == application::Layout::Pro
-    };
-    effect(move || {
-        if !available() {
-            cancel.get().store(true, Ordering::Release);
-        }
-    });
-    cleanup(move || cancel.get().store(true, Ordering::Release));
+    if !s.preview {
+        effect(move || {
+            let _ = rev.get();
+            if !PROBE_RUNNING.load(Ordering::Acquire) {
+                return;
+            }
+            spawn(async move {
+                timer(Duration::from_millis(300)).await;
+                let running = PROBE_RUNNING.load(Ordering::Acquire);
+                let _ = active.try_set(running);
+                if let Ok(st) = PROBE_STATUS.lock() {
+                    let _ = status.try_set(st.clone());
+                }
+                if !running {
+                    if let Ok(guard) = PROBE_LAST_REPORT.lock()
+                        && guard.is_some()
+                    {
+                        report.replace(guard.clone());
+                    }
+                    if let Ok(path) = PROBE_SAVED_PATH.lock() {
+                        let _ = saved_path.try_set(path.clone().unwrap_or_default());
+                    }
+                }
+                if let Some(n) = rev.try_get() {
+                    let _ = rev.try_set(n.wrapping_add(1));
+                }
+            });
+        });
+    }
     let start = move || {
-        if s.preview || active.get_untracked() || !untracked(available) || s.exiting.get() {
+        if s.preview || active.get_untracked() || s.exiting.get() {
             return;
         }
         let seconds = SECONDS[duration.get_untracked()];
         let token = Arc::new(AtomicBool::new(false));
-        cancel.replace(token.clone());
+        if let Ok(mut g) = PROBE_CANCEL.lock() {
+            *g = Some(token.clone());
+        }
+        PROBE_RUNNING.store(true, Ordering::Release);
+        if let Ok(mut g) = PROBE_LAST_REPORT.lock() {
+            *g = None;
+        }
+        if let Ok(mut g) = PROBE_SAVED_PATH.lock() {
+            *g = None;
+        }
         report.replace(None);
+        saved_path.set(String::new());
         active.set(true);
-        status.set("3 秒后开始，请切到要测试的软件".into());
-        spawn(async move {
-            timer(Duration::from_secs(3)).await;
-            if token.load(Ordering::Acquire) {
-                return;
-            }
-            status.try_set("正在记录，晃动或停住鼠标指着要测的地方".into());
-            let worker = token.clone();
-            let result = nsh_core::element::blocking(move || {
-                pointer_probe::run(Duration::from_secs(seconds), &worker)
+        let init_msg = "3 秒后开始，请切到要测试的软件".to_owned();
+        if let Ok(mut g) = PROBE_STATUS.lock() {
+            *g = init_msg.clone();
+        }
+        status.set(init_msg);
+        rev.update(|n| *n = n.wrapping_add(1));
+        std::thread::Builder::new()
+            .name("pointer-probe".into())
+            .spawn(move || {
+                for _ in 0..30 {
+                    if token.load(Ordering::Acquire) {
+                        PROBE_RUNNING.store(false, Ordering::Release);
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                if let Ok(mut g) = PROBE_STATUS.lock() {
+                    *g = "正在记录，晃动或停住鼠标指着要测的地方".into();
+                }
+                let result = pointer_probe::run(Duration::from_secs(seconds), &token);
+                PROBE_RUNNING.store(false, Ordering::Release);
+                if token.load(Ordering::Acquire) {
+                    if let Ok(mut g) = PROBE_STATUS.lock() {
+                        g.clear();
+                    }
+                    return;
+                }
+                match result {
+                    Ok(data) => {
+                        let path = save_probe_report(&data);
+                        if let Ok(mut g) = PROBE_SAVED_PATH.lock() {
+                            *g = path;
+                        }
+                        if let Ok(mut g) = PROBE_LAST_REPORT.lock() {
+                            *g = Some(data);
+                        }
+                        if let Ok(mut g) = PROBE_STATUS.lock() {
+                            g.clear();
+                        }
+                    }
+                    Err(e) => {
+                        if let Ok(mut g) = PROBE_STATUS.lock() {
+                            *g = format!("失败：{e}");
+                        }
+                    }
+                }
             })
-            .await
-            .map_err(|e| e.to_string())
-            .and_then(|v| v);
-            if token.load(Ordering::Acquire) {
-                return;
-            }
-            active.try_set(false);
-            match result {
-                Ok(data) => {
-                    report.replace(Some(data));
-                    status.try_set(String::new());
-                }
-                Err(e) => {
-                    status.try_set(format!("失败：{e}"));
-                }
-            }
-        });
+            .ok();
     };
     let stop = move || {
-        cancel.get().store(true, Ordering::Release);
+        if let Ok(g) = PROBE_CANCEL.lock()
+            && let Some(tok) = g.as_ref()
+        {
+            tok.store(true, Ordering::Release);
+        }
+        PROBE_RUNNING.store(false, Ordering::Release);
+        if let Ok(mut g) = PROBE_STATUS.lock() {
+            g.clear();
+        }
         active.set(false);
         status.set(String::new());
     };
     let t = theme();
-    view().flex_col()
-        .child(dropdown(s,Picker::Probe(duration,active)))
-        .child(row("指向测试",dynamic(move || if active.get() {
-            button("停止",false,stop)
-        } else { button("开始",true,start) }))
-        .tooltip(line("开始后有 3 秒切换软件。测试期间读取鼠标指向的控件，并在本机识别控件附近的文字。离开页面即停止，结果不写入磁盘。",12.,t.fg)))
+    view()
+        .flex_col()
+        .child(dropdown(s, Picker::Probe(duration, active)))
+        .child(
+            row(
+                "指向测试",
+                dynamic(move || {
+                    if active.get() {
+                        button("停止", false, stop)
+                    } else {
+                        button("开始", true, start)
+                    }
+                }),
+            )
+            .tooltip(line(
+                "开始后有 3 秒切换软件。测试期间读取鼠标指向的控件，并在本机识别控件附近的文字。切换页面也会在后台继续采集，结束后写入 dev-traces。",
+                12.,
+                t.fg,
+            )),
+        )
         .child(dynamic(move || {
-            let text = status.get();
-            if !text.is_empty() {
-                return view().child(line(text,12.,if active.get() {t.muted} else {t.fg}));
+            let _ = rev.get();
+            let text_val = status.get();
+            if !text_val.is_empty() {
+                return view().child(line(
+                    text_val,
+                    12.,
+                    if active.get() { t.muted } else { t.err },
+                ));
             }
-            report.with(|v|v.as_ref().map_or_else(view, report_view))
+            let path_val = saved_path.get();
+            report.with(|v| {
+                v.as_ref().map_or_else(view, |data| {
+                    report_view(data).when(!path_val.is_empty(), |w| {
+                        w.child(
+                            view()
+                                .mt(px(12.))
+                                .pt(px(8.))
+                                .border_t_1()
+                                .border_color(rgb(t.line))
+                                .gap(px(4.))
+                                .child(line("完整 JSON 探针日志已保存：", 11.5, t.subtle))
+                                .child(
+                                    text(path_val.clone())
+                                        .font_family(MONO_FONT)
+                                        .text_size(px(11.5))
+                                        .text_color(rgb(t.muted)),
+                                ),
+                        )
+                    })
+                })
+            })
         }))
 }

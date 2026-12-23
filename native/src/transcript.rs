@@ -473,7 +473,7 @@ fn playhead_smooths_jitter_and_snaps_on_seek() {
     assert_eq!(clock.advance(20.), 220);
 }
 
-fn export_menu(s: Studio, summary: Signal<bool>, editing: Signal<bool>) -> View {
+fn export_menu(s: Studio, summary: Signal<bool>, _editing: Signal<bool>) -> View {
     let t = theme();
     let anchor = element_ref();
     let doc = s.transcript;
@@ -1101,18 +1101,35 @@ pub fn dialogue(s: Studio, inline: bool) -> View {
                 .flex_wrap()
                 .gap(px(4.))
                 .child(when(normal, move || {
-                    editor(
-                        "搜索原话或说话人",
-                        "搜索原话或说话人",
-                        28.,
-                        move || query.get(),
-                        move |v| query.set(v.into()),
-                    )
-                    .w(px(156.))
-                    .text_size(px(12.))
+                    view()
+                        .relative()
+                        .justify_center()
+                        .child(
+                            editor(
+                                "搜索原话或说话人",
+                                "搜索原话或说话人",
+                                28.,
+                                move || query.get(),
+                                move |v| query.set(v.into()),
+                            )
+                            .w(px(172.))
+                            .pl(px(28.))
+                            .text_size(px(12.)),
+                        )
+                        .child(
+                            view()
+                                .absolute()
+                                .left(px(9.))
+                                .pointer_events(PointerEvents::None)
+                                .child(glyph(
+                                    "M18 10a8 8 0 1 1-16 0 8 8 0 0 1 16 0m-2 6 6 6",
+                                    t.faint,
+                                    14.,
+                                )),
+                        )
                 }))
                 .child(when(
-                    move || !summary.get(),
+                    move || !summary.get() && s.layout.get() == Layout::Pro,
                     move || {
                         dynamic(move || {
                             let edit = editing.get();
@@ -1136,7 +1153,11 @@ pub fn dialogue(s: Studio, inline: bool) -> View {
                     },
                 ))
                 .child(when(
-                    move || doc.has_previous() && s.busy.get().is_none(),
+                    move || {
+                        s.layout.get() == Layout::Pro
+                            && doc.has_previous()
+                            && s.busy.get().is_none()
+                    },
                     move || {
                         tool("切换至上一份草稿", SWAP, move || {
                             doc.swap();

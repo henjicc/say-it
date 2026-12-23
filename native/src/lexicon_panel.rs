@@ -1773,60 +1773,11 @@ pub fn persona_modal(s: Studio) -> View {
         )
         .child(dynamic(move || {
             if tab.get() == 0 {
-                view()
+                scroll()
                     .flex_1()
                     .min_h(px(0.))
-                    .px(px(20.))
-                    .py(px(16.))
-                    .gap(px(14.))
-                    .child(add_bar(s))
-                    .child(
-                        scroll().flex_1().min_h(px(0.)).child(dynamic(move || {
-                            let _rev = s.lexicon.list_rev.get();
-                            let words = s.prefs.with(|p| p.hotwords.clone());
-                            if words.is_empty() {
-                                return view().items_center().py(px(32.)).child(line(
-                                    "还没有常用词，输入容易听错的人名、品牌名或术语后回车即可添加。",
-                                    12.,
-                                    t.subtle,
-                                ));
-                            }
-                            view()
-                                .flex_row()
-                                .flex_wrap()
-                                .gap(px(8.))
-                                .children(words.into_iter().enumerate().map(|(i, item)| {
-                                    let term = item.text;
-                                    let del_label = format!("删除 {term}");
-                                    view()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap(px(4.))
-                                        .rounded(px(6.))
-                                        .border_1()
-                                        .border_color(rgb(t.line))
-                                        .bg(rgb(t.surface))
-                                        .pl(px(10.))
-                                        .pr(px(4.))
-                                        .py(px(4.))
-                                        .child(raw_line(term, 12., t.fg))
-                                        .child(
-                                            action(&del_label, move || remove_hotword_at(s, i))
-                                                .w(px(18.))
-                                                .h(px(18.))
-                                                .px(px(0.))
-                                                .rounded(px(4.))
-                                                .disabled(move || s.lexicon.locking.get())
-                                                .child(glyph(CLOSE, t.faint, 11.)),
-                                        )
-                                }))
-                        })),
-                    )
-                    .child(line(
-                        "自动用于语音识别与润色纠错；如需调整权重或云端词表，可在专业模式「词库」管理。",
-                        12.,
-                        t.subtle,
-                    ))
+                    .child(view().px(px(20.)).py(px(16.)).child(hotwords_tab(s)))
+                    .into_element()
             } else {
                 view()
                     .flex_1()
@@ -1869,13 +1820,14 @@ pub fn persona_modal(s: Studio) -> View {
                                     format!("{len} / {MAX_CONTEXT_CHARS}"),
                                     12.,
                                     if len > MAX_CONTEXT_CHARS {
-                                        0xd97706
+                                        t.warn
                                     } else {
                                         t.subtle
                                     },
                                 )
                             })),
                     )
+                    .into_element()
             }
         }))
 }

@@ -174,13 +174,14 @@ impl Lab {
                 },
                 ["原始", "处理后"][i]
             );
-            secondary(&caption, move || {
+            button(&caption, playing, move || {
                 if !active {
                     self.position.set(0.);
                     self.track.set(Some(i));
                 }
                 self.playing.set(!playing);
             })
+            .h(px(28.))
             .disabled(move || self.recording.get() || !self.ready.get())
         })
     }
@@ -244,13 +245,6 @@ pub fn panel(s: Studio) -> View {
                 })),
         )
         .children((0..3).map(slider))
-        .when(s.can_save || s.preview, |v| {
-            v.child(
-                line("参数改动实时生效并自动保存到本机。", 12., t.muted)
-                    .mt(px(12.))
-                    .mb(px(12.)),
-            )
-        })
         .child(group("均衡器（高低频）").pt(px(30.)).pb(px(10.)))
         .children((3..5).map(slider))
         .child(
@@ -288,9 +282,20 @@ pub fn panel(s: Studio) -> View {
                 .child(lab.play(1)),
         ))
         .child(dynamic(move || {
-            view().when(!lab.info.get().is_empty(), |v| {
-                v.child(line(lab.info.get(), 12., t.muted))
-            })
+            let msg = lab.info.get();
+            if msg.is_empty() {
+                return view();
+            }
+            let is_err = msg.contains("失败") || msg.contains("错误") || msg.contains("无法");
+            let is_ok = msg.contains("完成") || msg.contains("成功") || msg.contains("已录制");
+            let color = if is_err {
+                t.err
+            } else if is_ok {
+                t.success
+            } else {
+                t.muted
+            };
+            view().py(px(4.)).child(line(msg, 12., color))
         }))
         .child(
             view()
@@ -300,25 +305,45 @@ pub fn panel(s: Studio) -> View {
                     let _ = lab.ready.get();
                     let _ = lab.revision.get();
                     let clips = lab.clips.get();
-                    let mut stats = view().flex_row().flex_wrap().gap(px(8.));
-                    for (i, name) in ["原始", "处理后"].into_iter().enumerate() {
-                        let label = clips[i]
-                            .as_ref()
-                            .map_or("LUFS —｜RMS — dB｜峰值 — dB", |c| {
-                                c.stats.as_str()
-                            });
-                        stats = stats.child(line(format!("{name}：{label}"), 12., t.muted))
-                    }
-                    stats.child(line(
-                        format!(
-                            "削波样本：{}",
+                    let card = |title: &'static str, value: String| {
+                        view()
+                            .flex_1()
+                            .min_w(px(120.))
+                            .rounded(px(6.))
+                            .border_1()
+                            .border_color(rgb(t.line))
+                            .bg(rgb(t.surface))
+                            .px(px(10.))
+                            .py(px(8.))
+                            .gap(px(2.))
+                            .child(line(title, 11.5, t.subtle))
+                            .child(
+                                line(value, 12.5, t.fg)
+                                    .font_weight(FontWeight::SEMIBOLD),
+                            )
+                    };
+                    view()
+                        .flex_row()
+                        .flex_wrap()
+                        .gap(px(8.))
+                        .child(card(
+                            "原始",
+                            clips[0]
+                                .as_ref()
+                                .map_or("LUFS —｜RMS — dB｜峰值 — dB".into(), |c| c.stats.clone()),
+                        ))
+                        .child(card(
+                            "处理后",
                             clips[1]
                                 .as_ref()
-                                .map_or("—".into(), |v| v.clipped.to_string())
-                        ),
-                        12.,
-                        t.muted,
-                    ))
+                                .map_or("LUFS —｜RMS — dB｜峰值 — dB".into(), |c| c.stats.clone()),
+                        ))
+                        .child(card(
+                            "削波样本",
+                            clips[1]
+                                .as_ref()
+                                .map_or("—".into(), |v| v.clipped.to_string()),
+                        ))
                 }))
                 .child(lab.chart(0))
                 .child(lab.chart(1)),

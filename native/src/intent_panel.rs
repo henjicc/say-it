@@ -70,15 +70,13 @@ fn ignored(s: Studio) -> View {
                     .border_color(rgb(t.line))
                     .shadow_none(),
                 )
-                .when(cfg!(windows), |v| {
-                    v.child(
-                        tool("刷新正在运行的软件", scenes::REFRESH, refresh)
-                            .border_1()
-                            .border_color(rgb(t.line))
-                            .shadow_none()
-                            .disabled(move || loading.get()),
-                    )
-                }),
+                .child(
+                    tool("刷新正在运行的软件", scenes::REFRESH, refresh)
+                        .border_1()
+                        .border_color(rgb(t.line))
+                        .shadow_none()
+                        .disabled(move || loading.get()),
+                ),
         )
         .child(
             view()

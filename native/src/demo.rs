@@ -1823,8 +1823,19 @@ pub fn subtitles(s: Studio) -> View {
                 .child(
                     fitted_segments(
                         &["快速预览", "真实预览"],
-                        move || s.floating.get() as usize,
-                        move |i| s.floating.set(i == 1),
+                        move || {
+                            if s.prefs.with(|p| p.broadcast.mode != 0) {
+                                1
+                            } else {
+                                s.floating.get() as usize
+                            }
+                        },
+                        move |i| {
+                            if s.prefs.with_untracked(|p| p.broadcast.mode != 0) && i == 0 {
+                                return;
+                            }
+                            s.floating.set(i == 1)
+                        },
                     ),
                 )
                 .child(when(

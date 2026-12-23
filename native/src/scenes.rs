@@ -149,16 +149,11 @@ impl Editor {
     }
     fn browse(self) {
         browse_app(self.studio, self.error, move |stem| {
-            let (key, label) = identity(stem);
+            let (key, _label) = identity(stem);
             if key.is_empty() {
                 return;
             }
-            self.running.update(|apps| {
-                if !apps.iter().any(|(k, _)| k == &key) {
-                    apps.insert(0, (key.clone(), label))
-                }
-            });
-            self.picker.set(key);
+            self.assign(&key, Group::Dev);
         });
     }
 
@@ -548,21 +543,7 @@ pub fn dialog(s: Studio) -> View {
                 })
                 .child(when(
                     move || s.prefs.with(|p| !p.scene_overrides.is_empty()),
-                    move || {
-                        dynamic(move || {
-                            if reset.get() {
-                                view()
-                                    .flex_row()
-                                    .child(button("取消", false, move || reset.set(false)))
-                                    .child(button("确认恢复默认", false, move || {
-                                        reset.set(false);
-                                        s.prefs.update(|p| p.scene_overrides.clear());
-                                    }))
-                            } else {
-                                button("恢复默认", false, move || reset.set(true))
-                            }
-                        })
-                    },
+                    move || button("恢复默认", false, move || reset.set(true)),
                 )),
         )
         .child(when(
@@ -587,7 +568,7 @@ pub fn dialog(s: Studio) -> View {
         ))
         .child(when(
             move || !edit.error.with(String::is_empty),
-            move || view().px(px(20.)).child(line(edit.error.get(), 12., t.fg)),
+            move || view().px(px(20.)).child(line(edit.error.get(), 12., t.err)),
         ))
         .child(
             view()
@@ -600,6 +581,23 @@ pub fn dialog(s: Studio) -> View {
                 .child(edit.column(0))
                 .child(edit.column(1)),
         )
+        .child(dynamic(move || {
+            if !reset.get() {
+                return view().into_element();
+            }
+            confirm_modal_overlay(
+                "恢复默认软件分类",
+                "将清除你对开发工具与聊天软件的自定义分类，恢复为内置默认名单。",
+                "恢复默认",
+                true,
+                move || {
+                    reset.set(false);
+                    s.prefs.update(|p| p.scene_overrides.clear());
+                },
+                move || reset.set(false),
+            )
+            .into_element()
+        }))
         .child(
             view()
                 .border_t_1()

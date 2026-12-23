@@ -181,7 +181,7 @@ fn local_options(s: Studio, task: engine::Task) -> Vec<String> {
 }
 impl Picker {
     const TIMING: [&'static str; 2] = ["每次语音输入", "达到指定长度"];
-    fn title(self) -> &'static str {
+    pub(crate) fn title(self) -> &'static str {
         match self {
             Self::Interpret(field) => field.title(),
             #[cfg(windows)]
@@ -710,6 +710,94 @@ impl Picker {
                     if let Some(item) = pending {
                         s.pending_vision_switch.set(Some(item));
                         s.modal.set(Some(crate::template_panel::VISION_NOTICE));
+                        return;
+                    }
+                }
+                if matches!(
+                    self,
+                    Self::DefaultModel | Self::Polish | Self::Usage(engine::Task::Ask)
+                ) {
+                    let notice = s.prefs.with_untracked(|p| {
+                        if p.context_online_notice_dismissed {
+                            return None;
+                        }
+                        let selected_label = entries.with_untracked(|list| list[index].clone());
+                        let chosen_service = p
+                            .services
+                            .iter()
+                            .find(|v| v.title() == selected_label);
+                        match self {
+                            Self::DefaultModel => {
+                                let svc = chosen_service?;
+                                if !p.context_enabled() && !p.assistant.screen_vision_enabled {
+                                    return None;
+                                }
+                                let prev = p.default_service().map(|v| v.id.as_str());
+                                if prev == Some(svc.id.as_str()) {
+                                    return None;
+                                }
+                                Some(crate::context_panel::PendingScreenNotice::UsageDefaultModelSwitch {
+                                    service_id: svc.id.clone(),
+                                    model_label: svc.title(),
+                                })
+                            }
+                            Self::Polish => {
+                                if !p.context_enabled() {
+                                    return None;
+                                }
+                                let (route_value, target_label) = if let Some(svc) = chosen_service {
+                                    if p.dictation_service().is_some_and(|cur| cur.id == svc.id) {
+                                        return None;
+                                    }
+                                    (Some(svc.id.clone()), svc.title())
+                                } else if selected_label == services::FOLLOW {
+                                    let def = p.default_service()?;
+                                    if p.dictation_service().is_some_and(|cur| cur.id == def.id) {
+                                        return None;
+                                    }
+                                    (Some(services::FOLLOW.to_owned()), def.title())
+                                } else {
+                                    return None;
+                                };
+                                Some(crate::context_panel::PendingScreenNotice::DictationModelSwitch {
+                                    route_value,
+                                    model_label: target_label,
+                                })
+                            }
+                            Self::Usage(engine::Task::Ask) => {
+                                if !p.context_enabled() {
+                                    return None;
+                                }
+                                let route_val = if let Some(svc) = chosen_service {
+                                    svc.id.clone()
+                                } else if selected_label == services::FOLLOW {
+                                    services::FOLLOW.to_owned()
+                                } else {
+                                    return None;
+                                };
+                                let mut candidate = p.clone();
+                                candidate
+                                    .selection
+                                    .routes
+                                    .insert(self.title().to_owned(), route_val.clone());
+                                let target = candidate.service(engine::Task::Ask)?;
+                                if p.service(engine::Task::Ask) == Some(target)
+                                    || candidate.ask_capabilities_for(target).vision
+                                {
+                                    return None;
+                                }
+                                Some(crate::context_panel::PendingScreenNotice::AssistantTextSwitch {
+                                    route_key: self.title().to_owned(),
+                                    route_value: route_val,
+                                    model_label: target.title(),
+                                })
+                            }
+                            _ => None,
+                        }
+                    });
+                    if let Some(pending) = notice
+                        && crate::context_panel::request_online_switch_notice(s, pending)
+                    {
                         return;
                     }
                 }
@@ -1649,41 +1737,14 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
         .when(kind == Picker::Polish, |v| {
             v.child(dynamic(move || {
                 s.prefs.with(|p| {
-                    if let Some(provider) = p.dictation_service() {
-                        let data = if p.share_vocabulary() {
-                            "听写文字和模板引用的热词、全局上下文"
-                        } else {
-                            "听写文字"
-                        };
-                        let action = if p.polish {
-                            format!("润色时会将{data}发送到")
-                        } else {
-                            format!("开启智能润色后，{data}会发送到")
-                        };
-                        view().child(line(
-                            format!("{action}{}，可能收费。", provider.title()),
-                            12.,
-                            t.muted,
-                        ))
-                    } else if p.execution == ExecutionMode::Cloud || p.dictation_route().is_some() {
+                    if p.dictation_service().is_none()
+                        && (p.execution == ExecutionMode::Cloud || p.dictation_route().is_some())
+                    {
                         view().child(line("请先选择在线润色模型。", 12., t.muted))
                     } else {
                         view()
                     }
                 })
-            }))
-        })
-        .when(translation, |v| {
-            v.child(dynamic(move || {
-                if s.prefs.with(|p| p.cloud_captions()) {
-                    view().child(line(
-                        "翻译输入和字幕共用此模型。翻译时会发送文本，可能收费。",
-                        12.,
-                        t.muted,
-                    ))
-                } else {
-                    view()
-                }
             }))
         })
         .when(matches!(kind, Picker::Asr(_)), |v| {
@@ -1696,12 +1757,9 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                         view().pb(px(4.)).child(line(
                             "这个模型未安装或已停用，请检查本地模型。",
                             12.,
-                            RED,
+                            t.err,
                         ))
                     }
-                    Ok(Some(_)) => view()
-                        .pb(px(4.))
-                        .child(line("音频将发往云端，可能收费。", 12., t.muted)),
                     Err(e)
                         if s.prefs
                             .with(|p| p.selection.online_asr.contains_key(&usage)) =>
@@ -2183,23 +2241,30 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                                             )),
                                     ),
                             )
-                            .when(matches!(kind, Picker::Asr(_)), |v| {
-                                v.child(
-                                    segments(
-                                        &["全部", "实时", "非实时"],
-                                        move || filter.get(),
-                                        move |i| {
-                                            pending.set(None);
-                                            filter.set(i)
-                                        },
+                            .when(
+                                matches!(kind, Picker::Asr(_))
+                                    && entries.with_untracked(|items| {
+                                        items.iter().any(|v| category(v) == 1)
+                                            && items.iter().any(|v| category(v) == 2)
+                                    }),
+                                |v| {
+                                    v.child(
+                                        segments(
+                                            &["全部", "实时", "非实时"],
+                                            move || filter.get(),
+                                            move |i| {
+                                                pending.set(None);
+                                                filter.set(i)
+                                            },
+                                        )
+                                        .w(px(if compact {
+                                            160.
+                                        } else {
+                                            184.
+                                        })),
                                     )
-                                    .w(px(if compact {
-                                        160.
-                                    } else {
-                                        184.
-                                    })),
-                                )
-                            }),
+                                },
+                            ),
                     )
                     .child(
                         view()
@@ -2209,18 +2274,19 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                             .child(source_list)
                             .child(list),
                     )
-                    .child(
-                        view()
-                            .flex_row()
-                            .px(px(10.))
-                            .py(px(8.))
-                            .border_t_1()
-                            .border_color(rgb(t.line))
-                            .when(
-                                s.modal.get_untracked() != Some(crate::onboarding::DIALOG),
-                                |v| {
-                                    v.child(button("管理模型", false, move || {
-                                        let source = sources.with(|rows| rows[provider.get_untracked()].clone());
+                    .when(
+                        s.modal.get_untracked() != Some(crate::onboarding::DIALOG),
+                        |v| {
+                            v.child(
+                                view()
+                                    .flex_row()
+                                    .px(px(10.))
+                                    .py(px(8.))
+                                    .border_t_1()
+                                    .border_color(rgb(t.line))
+                                    .child(button("管理模型", false, move || {
+                                        let source =
+                                            sources.with(|rows| rows[provider.get_untracked()].clone());
                                         close();
                                         if s.try_go(Page::Models) {
                                             if source.tab == crate::provider::CUSTOM_TAB {
@@ -2228,30 +2294,9 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                                             }
                                             s.tab.set(if compare { 1 } else { source.tab })
                                         }
-                                    }))
-                                },
+                                    })),
                             )
-                            .when(
-                                (matches!(kind, Picker::Asr(_) | Picker::Polish) || translation)
-                                    && sources.with(|rows| source_ids.with(|ids| ids.iter().any(|&i| rows[i].tab > 1))),
-                                |v| {
-                                    v.items_center().child(view().flex_1()).child(
-                                        line(
-                                            if kind == Picker::Polish {
-                                                "在线润色会发送听写文字，可能收费"
-                                            } else if translation {
-                                                "字幕和助手共用此选择。云端逐句翻译可能收费"
-                                            } else {
-                                                "云端将接收音频、热词或上下文，可能收费"
-                                            },
-                                            12.,
-                                            t.muted,
-                                        )
-                                        .min_w(px(0.))
-                                        .truncate(),
-                                    )
-                                },
-                            ),
+                        },
                     )
             };
             overlay()

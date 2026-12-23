@@ -256,7 +256,7 @@ pub fn item(s: Studio, pack: Pack, plan: residency::Recommendation, compact: boo
                         )
                         .when(!compact, |v| v.child(line(describe(pack).1, 12., t.muted)))
                         .when_some(plan.insufficient(pack), |v, gb| {
-                            let mem_word = if plan.unified { "统一内存" } else { "显存" };
+                            let mem_word = if plan.unified_memory { "统一内存" } else { "显存" };
                             let text = if matches!(pack, Pack::Text(_)) {
                                 format!("这台电脑的{mem_word}不够，建议至少 {gb} GB {mem_word}")
                             } else {

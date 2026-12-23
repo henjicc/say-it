@@ -81,10 +81,18 @@ impl Item {
             draft.set(None);
             error.set(String::new())
         };
+        let is_regex = name == "正则表达式";
         view().flex_1().min_w(px(0.)).child(
             editor(name,name.to_owned(),28.,move||draft.get().unwrap_or_else(||self.read(read)),move|v|{error.set(String::new());draft.set(Some(v.into()))})
+            .when(is_regex, |v| {
+                v.font_family(MONO_FONT).border_color(move || -> AdaptiveColor {
+                    let invalid = !error.with(String::is_empty)
+                        || self.read(|r| validate_local_rule(r).is_err());
+                    rgb(if invalid { theme().err } else { theme().edge }).into()
+                })
+            })
             .text_size(px(12.)).py(px(3.)).px(px(9.)).rounded(px(6.)).on_blur(commit).on_submit(move|_:&str|commit()))
-        .child(when(move||!error.with(String::is_empty),move||text(move||crate::i18n::t(&error.get()).into_owned()).text_size(px(12.)).text_color(rgb(RED))))
+        .child(when(move||!error.with(String::is_empty),move||text(move||crate::i18n::t(&error.get()).into_owned()).text_size(px(12.)).text_color(rgb(theme().err))))
     }
     fn flag(self,flag:char,title:&'static str)->View{
         let flip=move||self.change(|r|{
@@ -138,7 +146,7 @@ impl Item {
                 .child(dynamic(move||{
                     let active=open()||self.read(|r|!r.aliases.is_empty()||!r.blacklist.is_empty());
                     action("别名与上下文黑名单",expand).tooltip(line("别名与上下文黑名单",12.,t.fg))
-                        .px(px(0.)).w(px(30.)).child(glyph(icon_path(Page::Settings),if active{t.accent}else{t.muted},16.))
+                        .px(px(0.)).w(px(30.)).child(glyph("M21 4h-7M10 4H3M21 12h-9M8 12H3M21 20h-5M12 20H3M14 2v4M8 10v4M16 18v4",if active{t.accent}else{t.muted},16.))
                 }))
                 .child(self.remove())
         }else{
@@ -160,7 +168,6 @@ impl Item {
                     if !r.blacklist.is_empty(){summary.push(crate::i18n::t(&format!("黑名单：{}",r.blacklist.join("、"))).into_owned())}
                     summary.join("　")
                 })).ml(px(28.)).text_size(px(11.)).text_color(rgb(t.subtle)).truncate())))
-            .child(when(move||self.list.confirm.with(|c|matches!(c,Some(Confirm::Delete(id)) if self.id.with(|cur|cur==id))),move||self.list.confirmation(Confirm::Delete(self.id.get()))))
     }
 }
 impl List{
@@ -198,21 +205,49 @@ impl List{
             self.s.prefs.update(|p|self.target.rules_mut(p).swap(i,j));
         }
     }
-    fn confirmation(self,op:Confirm)->View{
-        let title=if op==Confirm::Reset{"恢复默认会清除自定义规则。"}else{"确定删除这条规则？"};
-        view().flex_row().gap(px(6.)).items_center().child(line(title,12.,RED).flex_1())
-            .child(button("取消",false,move||self.confirm.set(None)))
-            .child(button("确定",true,move||{
-                let op=op.clone();
-                self.reset();
-                self.s.prefs.update(|p|match op{
-                    Confirm::Delete(id)=>{
-                        let list=self.target.rules_mut(p);
-                        if let Some(idx)=list.iter().position(|r|r.id==id && !r.builtin) { list.remove(idx); }
-                    }
-                    Confirm::Reset=>if self.target==Target::Dictation { p.rule_table=CATALOG.defaults.clone() },
-                })
-            }))
+    fn confirm_modal(self) -> AnyElement {
+        dynamic(move || {
+            let Some(op) = self.confirm.get() else {
+                return view().into_element();
+            };
+            let (title, body, confirm_label) = match &op {
+                Confirm::Reset => (
+                    "恢复内置默认",
+                    "将恢复内置默认规则，并清除你添加或修改的自定义规则。",
+                    "恢复默认",
+                ),
+                Confirm::Delete(_) => (
+                    "删除规则",
+                    "确定要删除这条规则吗？此操作无法撤销。",
+                    "删除",
+                ),
+            };
+            confirm_modal_overlay(
+                title,
+                body,
+                confirm_label,
+                true,
+                move || {
+                    let op = op.clone();
+                    self.reset();
+                    self.s.prefs.update(|p| match op {
+                        Confirm::Delete(id) => {
+                            let list = self.target.rules_mut(p);
+                            if let Some(idx) = list.iter().position(|r| r.id == id && !r.builtin) {
+                                list.remove(idx);
+                            }
+                        }
+                        Confirm::Reset => {
+                            if self.target == Target::Dictation {
+                                p.rule_table = CATALOG.defaults.clone();
+                            }
+                        }
+                    })
+                },
+                move || self.confirm.set(None),
+            )
+            .into_element()
+        })
     }
     fn section(self,find:bool)->View{
         let t=theme();
@@ -258,8 +293,11 @@ impl List{
         .child(view().flex_row().flex_wrap().items_center().pt(px(8.)).gap(px(8.))
             .child(control(if find{"添加查找替换"}else{"添加正则规则"},"M5 12h14M12 5v14",Box::new(move||self.add(find))))
             .child(control(if find{"批量文本编辑"}else{"批量编辑正则"},"M5 2h10l4 4v16H5zM8 11h8M8 15h8M8 19h5M14 2v5h5",Box::new(move||{self.confirm.set(None);self.bulk.set(Some(find))})))
-            .when(!find && !filter_mode,|v|v.child(view().flex_1()).child(button("恢复内置默认",false,move||self.confirm.set(Some(Confirm::Reset))))))
-        .when(!find && !filter_mode,|v|v.child(when(move||self.confirm.get()==Some(Confirm::Reset),move||self.confirmation(Confirm::Reset))))
+            .when(!find && !filter_mode,|v|v.child(view().flex_1()).child(
+                view().flex_row().items_center().gap(px(6.))
+                    .child(line("会清除自定义规则", 11.5, t.subtle))
+                    .child(danger_text_button("恢复内置默认",move||self.confirm.set(Some(Confirm::Reset))))
+            )))
     }
     fn bulk_editor(self,find:bool)->AnyElement{
         let t=theme();
@@ -518,6 +556,7 @@ pub fn panel(s:Studio, dictation:bool)->View{
             };
             let list=List{s,target:Target::Dictation,expanded:signal(open),confirm:signal(None),bulk:signal((popup.as_deref()==Some("rulebulk")).then_some(true)),query:signal(String::new()),limit:signal(50)};
             view().child(list.section(true)).child(list.section(false)).child(trial(s,Target::Dictation))
+                .child(list.confirm_modal())
                 .child(dynamic(move||match list.bulk.get(){
                     Some(find)=>list.bulk_editor(find),
                     None=>view().into_element()
@@ -682,9 +721,16 @@ pub fn subtitle_filter(s: Studio, compact: bool) -> View {
                 )
             },
         ))
-        .child(list.section(true))
-        .child(list.section(false))
-        .when(!compact, |v| v.child(trial(s, Target::SubtitleFilter)))
+        .child(when(
+            move || s.prefs.with(|p| p.subtitle_filter.enabled),
+            move || {
+                view()
+                    .child(list.section(true))
+                    .child(list.section(false))
+                    .when(!compact, |v| v.child(trial(s, Target::SubtitleFilter)))
+            },
+        ))
+        .child(list.confirm_modal())
         .child(dynamic(move || match list.bulk.get() {
             Some(find) => list.bulk_editor(find),
             None => view().into_element(),

@@ -363,16 +363,13 @@ fn settings(s: Studio, pro: bool) -> View {
             }
             let available = s.prefs.with(|p| p.interpreters().next().is_some());
             if available {
-                view().child(line(
-                    "开始后将发送音频及模型支持的热词与上下文，可能产生费用。",
-                    12.,
-                    t.muted,
-                ))
+                view()
             } else {
                 view()
                     .flex_row()
                     .items_center()
                     .flex_wrap()
+                    .gap(px(6.))
                     .child(line(
                         if s.prefs
                             .with(|p| p.execution == application::ExecutionMode::Local)
@@ -382,13 +379,21 @@ fn settings(s: Studio, pro: bool) -> View {
                             "请先配置同传插件的 API Key"
                         },
                         12.,
-                        RED,
+                        t.err,
                     ))
                     .child(button("前往插件管理", false, move || plugin_manager(s)).h(px(26.)))
             }
         }))
-        .child(field(s, Input))
-        .child(field(s, Target))
+        .child(field(s, Input).tooltip(line(
+            "选择说话人使用的麦克风或需要实时同传的系统音频源。",
+            12.,
+            t.fg,
+        )))
+        .child(field(s, Target).tooltip(line(
+            "选择要实时翻译并合成输出的目标语种。",
+            12.,
+            t.fg,
+        )))
         .child(when(voice, move || {
             view()
                 .child(field(s, Voice).tooltip(line(
@@ -402,7 +407,11 @@ fn settings(s: Studio, pro: bool) -> View {
                 ))
         }))
         .child(section("译音输出"))
-        .child(field(s, OutputMode))
+        .child(field(s, OutputMode).tooltip(line(
+            "选择将译后声音送到 OBS 独立音轨、本机音频设备，或仅输出双语文字。",
+            12.,
+            t.fg,
+        )))
         .child(when(
             move || route.get().obs(),
             move || {
@@ -414,8 +423,9 @@ fn settings(s: Studio, pro: bool) -> View {
                             .items_center()
                             .gap(px(8.))
                             .child(dynamic(move || {
+                                let connected = s.broadcast.audio_connected.get();
                                 line(
-                                    if s.broadcast.audio_connected.get() {
+                                    if connected {
                                         "已接入"
                                     } else if s.prefs.with(|p| p.broadcast.audio_source.is_some()) {
                                         "已安装（等待加载）"
@@ -423,7 +433,7 @@ fn settings(s: Studio, pro: bool) -> View {
                                         "未添加"
                                     },
                                     12.,
-                                    t.muted,
+                                    if connected { t.success } else { t.muted },
                                 )
                             }))
                             .child(dynamic(move || {
@@ -449,7 +459,13 @@ fn settings(s: Studio, pro: bool) -> View {
                     ))
             },
         ))
-        .child(when(move || route.get().local(), move || field(s, Output)))
+        .child(when(move || route.get().local(), move || {
+            field(s, Output).tooltip(line(
+                "选择输出译后声音的扬声器或虚拟声卡设备。",
+                12.,
+                t.fg,
+            ))
+        }))
         .child(when(voice, move || {
             view()
                 .child(
@@ -478,25 +494,40 @@ fn settings(s: Studio, pro: bool) -> View {
                 ))
         }))
         .child(section("同步字幕"))
-        .child(row(
-            "同步输出双语字幕",
-            switch(
+        .child(
+            row(
                 "同步输出双语字幕",
-                move || s.prefs.with(|p| p.interpret.subtitles),
-                move || {
-                    reveal();
-                    s.prefs
-                        .update(|p| p.interpret.subtitles = !p.interpret.subtitles)
-                },
+                switch(
+                    "同步输出双语字幕",
+                    move || s.prefs.with(|p| p.interpret.subtitles),
+                    move || {
+                        reveal();
+                        s.prefs
+                            .update(|p| p.interpret.subtitles = !p.interpret.subtitles)
+                    },
+                )
+                .disabled(locked),
             )
-            .disabled(locked),
-        ))
+            .tooltip(line(
+                "开启后同步推送原文与译文到桌面悬浮窗或 OBS 字幕源。",
+                12.,
+                t.fg,
+            )),
+        )
         .child(when(
             move || s.prefs.with(|p| p.interpret.subtitles),
             move || {
                 view()
-                    .child(field(s, Subtitle))
-                    .child(field(s, Layout))
+                    .child(field(s, Subtitle).tooltip(line(
+                        "选择同传双语字幕的输出位置。",
+                        12.,
+                        t.fg,
+                    )))
+                    .child(field(s, Layout).tooltip(line(
+                        "选择字幕同时显示双语或仅显示译文。",
+                        12.,
+                        t.fg,
+                    )))
                     .child(row(
                         "样式与接入",
                         button("前往字幕工具设置", false, move || {
@@ -556,10 +587,18 @@ pub fn stage(s: Studio, compact: bool) -> View {
         .child(view().flex_row().items_center().gap(px(8.)).pb(px(12.)).border_b_1().border_color(rgb(t.line))
           .child(dynamic(move||{
               let active=a.active.get();
-              let status=if active{s.status.get()}else{"就绪".into()};
-              view().flex_row().items_center().gap(px(8.)).child(view().w(px(8.)).h(px(8.)).rounded_full().bg(rgb(if active{t.success}else{t.faint})))
+              let has_err = !active && !s.message.with(String::is_empty);
+              let status=if active{s.status.get()}else if has_err{"连接异常".into()}else{"就绪".into()};
+              let dot_color = if active { t.success } else if has_err { t.err } else { t.faint };
+              let ms = a.record.with(|r| r.audio_ms());
+              let dur = (ms > 0).then(|| {
+                  let secs = ms / 1000;
+                  format!("{:02}:{:02}", secs / 60, secs % 60)
+              });
+              view().flex_row().items_center().gap(px(8.)).child(view().w(px(8.)).h(px(8.)).rounded_full().bg(rgb(dot_color)))
                .child(line(status,13.,t.fg).font_weight(FontWeight::MEDIUM))
                .when(count.get()>0,|v|v.child(line(format!("·  {} 句",count.get()),12.,t.subtle)))
+               .when_some(dur, |v, d| v.child(line(format!("·  {d}"), 12., t.subtle)))
           }))
           .child(view().flex_1())
           .child(dynamic(move||view().flex_row().gap(px(6.)).items_center()

@@ -1247,32 +1247,27 @@ fn deletion(s: Studio, id: Uuid) -> View {
         .flex_row()
         .items_center()
         .gap(px(4.))
+        .child(tool(
+            "删除",
+            "M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15M10 10v7m4-7v7",
+            move || confirming.set(true),
+        ))
         .child(dynamic(move || {
-            if confirming.get() {
-                view()
-                    .flex_row()
-                    .gap(px(4.))
-                    .flex_wrap()
-                    .child(line(
-                        "将删除本条记录及对应规则，无法撤销。",
-                        12.,
-                        RED,
-                    ))
-                    .child(button("取消", false, move || confirming.set(false)))
-                    .child(
-                        action("确认删除", move || {
-                            confirming.set(false);
-                            let _ = s.history.remove_one(id, s.message);
-                        })
-                        .child(line("确认删除", 12., RED)),
-                    )
-            } else {
-                tool(
-                    "删除",
-                    "M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15M10 10v7m4-7v7",
-                    move || confirming.set(true),
-                )
+            if !confirming.get() {
+                return view().into_element();
             }
+            confirm_modal_overlay(
+                "删除记录",
+                "将删除本条记录及对应学习规则，无法撤销。",
+                "删除",
+                true,
+                move || {
+                    confirming.set(false);
+                    let _ = s.history.remove_one(id, s.message);
+                },
+                move || confirming.set(false),
+            )
+            .into_element()
         }))
 }
 
@@ -1289,37 +1284,25 @@ fn danger_confirm_action(
         .flex_row()
         .items_center()
         .gap(px(6.))
+        .child(danger_text_button(button_label, move || {
+            confirming.set(true)
+        }))
         .child(dynamic(move || {
-            if confirming.get() {
-                view()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(6.))
-                    .flex_wrap()
-                    .child(line(warning_text, 12., RED))
-                    .child(secondary("取消", move || confirming.set(false)))
-                    .child(
-                        action(confirm_label, move || {
-                            confirming.set(false);
-                            on_confirm();
-                        })
-                        .h(px(28.))
-                        .px(px(12.))
-                        .rounded(px(6.))
-                        .bg(rgb(RED))
-                        .child(line(confirm_label, 12.5, 0xffffff)),
-                    )
-            } else {
-                action(button_label, move || confirming.set(true))
-                    .h(px(28.))
-                    .px(px(12.))
-                    .rounded(px(6.))
-                    .border_1()
-                    .border_color(rgba((RED << 8) | 0x45))
-                    .bg(rgba((RED << 8) | 0x14))
-                    .hover(|v| v.bg(rgba((RED << 8) | 0x24)))
-                    .child(line(button_label, 12.5, RED).font_weight(FontWeight::MEDIUM))
+            if !confirming.get() {
+                return view().into_element();
             }
+            confirm_modal_overlay(
+                button_label,
+                warning_text,
+                confirm_label,
+                true,
+                move || {
+                    confirming.set(false);
+                    on_confirm();
+                },
+                move || confirming.set(false),
+            )
+            .into_element()
         }))
 }
 
@@ -1529,36 +1512,23 @@ pub fn settings(s: Studio, pro: bool) -> View {
                 t.fg,
             )),
         )
-        .child(when(
-            move || cloud_confirm.get(),
-            move || {
-                view()
-                    .py(px(8.))
-                    .px(px(12.))
-                    .my(px(4.))
-                    .gap(px(8.))
-                    .rounded(px(6.))
-                    .border_1()
-                    .border_color(rgb(t.edge))
-                    .bg(rgb(t.surface))
-                    .child(line(
-                        "开启后，云端智能处理会接收最多三条与当前文本直接相关、已脱敏的局部纠错，以及一条已确认的表达偏好。是否继续？",
-                        12.,
-                        t.muted,
-                    ))
-                    .child(
-                        view()
-                            .flex_row()
-                            .justify_end()
-                            .gap(px(8.))
-                            .child(secondary("取消", move || cloud_confirm.set(false)))
-                            .child(button("开启", true, move || {
-                                s.prefs.update(|p| p.history_prefs.cloud_learning = true);
-                                cloud_confirm.set(false);
-                            })),
-                    )
-            },
-        ))
+        .child(dynamic(move || {
+            if !cloud_confirm.get() {
+                return view().into_element();
+            }
+            confirm_modal_overlay(
+                "开启云端学习辅助",
+                "开启后，云端智能处理会接收最多三条与当前文本直接相关、已脱敏的局部纠错，以及一条已确认的表达偏好。是否继续？",
+                "开启",
+                false,
+                move || {
+                    s.prefs.update(|p| p.history_prefs.cloud_learning = true);
+                    cloud_confirm.set(false);
+                },
+                move || cloud_confirm.set(false),
+            )
+            .into_element()
+        }))
         .child(
             row(
                 "学习记忆保留天数",
@@ -1939,31 +1909,48 @@ fn learning(s: Studio) -> View {
                                     };
                                 });
                             }))
-                            .child(
-                                action("删除规则", move || {
-                                    let mut rules = s.history.learned.get_untracked();
-                                    let before = rules.len();
-                                    rules.retain(|r| r.id != id && r.record_id != Some(id));
-                                    if rules.len() != before {
-                                        if s.history.save_learned(
-                                            &rules,
-                                            s.history.writable,
-                                            s.message,
-                                        ) {
-                                            s.history.learned.set(rules);
-                                        } else {
-                                            return;
+                            .child({
+                                let confirming = signal(false);
+                                view()
+                                    .child(danger_text_button("删除", move || {
+                                        confirming.set(true)
+                                    }))
+                                    .child(dynamic(move || {
+                                        if !confirming.get() {
+                                            return view().into_element();
                                         }
-                                    }
-                                    let _ = s.history.update(id, s.message, |e| {
-                                        e.learning = Learning::Pending;
-                                    });
-                                })
-                                .h(px(26.))
-                                .px(px(8.))
-                                .rounded(px(6.))
-                                .child(line("删除", 12., RED)),
-                            )
+                                        confirm_modal_overlay(
+                                            "删除学习规则",
+                                            "确定要删除这条学习规则吗？删除后不再自动应用。",
+                                            "删除",
+                                            true,
+                                            move || {
+                                                confirming.set(false);
+                                                let mut rules = s.history.learned.get_untracked();
+                                                let before = rules.len();
+                                                rules.retain(|r| {
+                                                    r.id != id && r.record_id != Some(id)
+                                                });
+                                                if rules.len() != before {
+                                                    if s.history.save_learned(
+                                                        &rules,
+                                                        s.history.writable,
+                                                        s.message,
+                                                    ) {
+                                                        s.history.learned.set(rules);
+                                                    } else {
+                                                        return;
+                                                    }
+                                                }
+                                                let _ = s.history.update(id, s.message, |e| {
+                                                    e.learning = Learning::Pending;
+                                                });
+                                            },
+                                            move || confirming.set(false),
+                                        )
+                                        .into_element()
+                                    }))
+                            })
                     }),
             )
     }))
@@ -2025,7 +2012,13 @@ fn article(s: Studio, record: Record, draft: Draft) -> View {
     let timestamp = Local
         .timestamp_opt(record.created_at, 0)
         .single()
-        .map(|v| v.format("%Y/%m/%d %H:%M").to_string())
+        .map(|v| {
+            if crate::i18n::current() == crate::i18n::Locale::En {
+                v.format("%b %d, %Y %H:%M").to_string()
+            } else {
+                v.format("%Y/%m/%d %H:%M").to_string()
+            }
+        })
         .unwrap_or_default();
     let kind = record.kind.clone();
     let question = kind == crate::engine::Task::Ask.usage();
@@ -2178,10 +2171,10 @@ fn article(s: Studio, record: Record, draft: Draft) -> View {
                     source.clone(),
                 ));
             }
-            if !smart_input.is_empty() {
+            if s.developer.get_untracked() && !smart_input.is_empty() {
                 body = body.child(disclosure(s, "智能处理输入", smart_input.clone()));
             }
-            if !smart_output.is_empty() && smart_output != current {
+            if s.developer.get_untracked() && !smart_output.is_empty() && smart_output != current {
                 body = body.child(disclosure(s, "模型原始输出", smart_output.clone()));
             }
             if is_medium {
@@ -2405,8 +2398,8 @@ pub fn page(s: Studio) -> View {
                 .py(px(10.))
                 .rounded(px(6.))
                 .border_1()
-                .border_color(rgba((0xd97706u32 << 8) | 0x66))
-                .bg(rgba((0xd97706u32 << 8) | 0x1a))
+                .border_color(rgba((t.warn << 8) | 0x66))
+                .bg(rgba((t.warn << 8) | 0x1a))
                 .child(raw_line(notice, 13., t.fg).flex_1().min_w(px(0.)))
                 .child(button("知道了", false, move || {
                     if let Some(dir) = history_dir() {

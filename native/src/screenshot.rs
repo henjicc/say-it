@@ -616,10 +616,8 @@ fn Preview() -> impl IntoElement {
                         crate::context::Permission::Online(p.dictation_service().unwrap().clone())
                 }
             });
-            match op {
-                "contextnotice" => s.modal.set(Some(crate::context_panel::NOTICE)),
-                "redactnotice" => s.modal.set(Some(crate::context_panel::REDACTION)),
-                _ => {}
+            if op == "contextnotice" {
+                s.modal.set(Some(crate::context_panel::NOTICE));
             }
         }
         Some("tts" | "speaking") => s.prefs.update(|p| {

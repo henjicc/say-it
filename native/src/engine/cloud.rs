@@ -727,6 +727,8 @@ pub(crate) enum AskEvent {
         title: String,
         detail: String,
     },
+    /// 实际拿到独占执行通道、即将发起模型请求时的起始标记（供测速剔除排队等锁时间）。
+    Started,
 }
 
 pub(crate) fn sdk_llm_stream(
@@ -734,6 +736,10 @@ pub(crate) fn sdk_llm_stream(
     cancel: &crate::cancellation::CancellationFlag,
     mut on_event: impl FnMut(AskEvent),
 ) -> Result<AskStreamResult, String> {
+    if cancel.load(Ordering::Acquire) {
+        zeroize::Zeroize::zeroize(&mut request.key);
+        return Err("已取消处理".into());
+    }
     let header = Process::encode(&request);
     zeroize::Zeroize::zeroize(&mut request.key);
     let process = Process::launch_with_grace("大模型", header?, true)?;
@@ -767,6 +773,9 @@ pub(crate) fn plugin_llm_stream(
     cancel: &crate::cancellation::CancellationFlag,
     mut on_event: impl FnMut(AskEvent),
 ) -> Result<AskStreamResult, String> {
+    if cancel.load(Ordering::Acquire) {
+        return Err("已取消处理".into());
+    }
     let wrapped = wire::PluginLlmWire::PluginLlm(request);
     let header = Process::encode(&wrapped);
     drop(wrapped);
@@ -886,13 +895,23 @@ pub(crate) fn acp_prompt_stream(
     permission_slot: Option<&Arc<Mutex<Option<mpsc::SyncSender<Vec<u8>>>>>>,
     mut on_event: impl FnMut(AskEvent),
 ) -> Result<AskStreamResult, String> {
+    if cancel.load(Ordering::Acquire) {
+        return Err("已取消处理".into());
+    }
     let keep_loaded = request.profile.keep_loaded;
     let mut daemon_guard = ACP_DAEMON.lock().map_err(|_| "ACP 常驻通道锁失败")?;
+    if cancel.load(Ordering::Acquire) {
+        return Err("已取消处理".into());
+    }
     let payload = serde_json::to_vec(&wire::AcpDaemonInput::Prompt(request))
         .map_err(|_| "无法编码 ACP 对话请求")?;
     let mut sent = false;
     for _ in 0..2 {
+        if cancel.load(Ordering::Acquire) {
+            return Err("已取消处理".into());
+        }
         let proc = ensure_acp_daemon(&mut daemon_guard)?;
+        on_event(AskEvent::Started);
         if let Some(tx) = proc.input.as_ref()
             && tx.send(payload.clone()).is_ok()
         {

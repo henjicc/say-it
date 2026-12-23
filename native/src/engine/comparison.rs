@@ -303,6 +303,7 @@ mod tests {
             corrections: Vec::new(),
             page: Page::Models,
             command: String::new(),
+            dev_screen: String::new(),
             cue_dir: None,
             mic: Default::default(),
             credentials: None,

@@ -375,6 +375,7 @@ mod tests {
             tx,
             corrections: Vec::new(),
             command: String::new(),
+            dev_screen: String::new(),
             credentials: None,
             cue_dir: None,
             stop: Arc::default(),

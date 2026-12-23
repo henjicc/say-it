@@ -758,24 +758,24 @@ fn status_pill(phase: &str, enabled: bool) -> View {
     let t = theme();
     let (label, bg_color, border_color, fg_color) = match phase {
         "blocked" => {
-            let tint = blend(t.bg, 0xd97706, 14);
-            ("已隔离禁用", tint, tint, 0xd97706)
+            let tint = blend(t.bg, t.warn, 14);
+            ("已隔离禁用", tint, tint, t.warn)
         }
         "downloading" => {
-            let tint = blend(t.bg, t.accent, 14);
-            ("下载中…", tint, tint, t.accent)
+            let tint = blend(t.bg, t.warn, 14);
+            ("下载中…", tint, tint, t.warn)
         }
         "registering" => {
-            let tint = blend(t.bg, t.accent, 14);
-            ("注册中…", tint, tint, t.accent)
+            let tint = blend(t.bg, t.warn, 14);
+            ("注册中…", tint, tint, t.warn)
         }
         "unregistering" => {
-            let tint = blend(t.bg, t.accent, 14);
-            ("移除中…", tint, tint, t.accent)
+            let tint = blend(t.bg, t.warn, 14);
+            ("移除中…", tint, tint, t.warn)
         }
         "starting" => {
-            let tint = blend(t.bg, t.accent, 14);
-            ("启动中…", tint, tint, t.accent)
+            let tint = blend(t.bg, t.warn, 14);
+            ("启动中…", tint, tint, t.warn)
         }
         "ready" if enabled => {
             let tint = blend(t.bg, t.success, 14);
@@ -783,12 +783,12 @@ fn status_pill(phase: &str, enabled: bool) -> View {
             ("已就绪", tint, tint, fg)
         }
         "error" => {
-            let tint = blend(t.bg, RED, 14);
-            ("异常", tint, tint, RED)
+            let tint = blend(t.bg, t.err, 14);
+            ("异常", tint, tint, t.err)
         }
         _ if enabled => {
-            let tint = blend(t.bg, 0xd97706, 14);
-            ("待部署", tint, tint, 0xd97706)
+            let tint = blend(t.bg, t.warn, 14);
+            ("待部署", tint, tint, t.warn)
         }
         _ => ("未启用", t.surface, t.line, t.muted),
     };
@@ -808,6 +808,7 @@ fn ranking_status_note(
     ready: bool,
     neural_tier: Option<&str>,
     neural_error: &str,
+    dedicated_model: Option<&str>,
 ) -> Option<String> {
     let neural = matches!(ime.ranking_mode.as_str(), "msime" | "hybrid");
     let semantic = matches!(ime.ranking_mode.as_str(), "sayit" | "hybrid");
@@ -834,9 +835,14 @@ fn ranking_status_note(
         }
     }
     if semantic {
-        parts.push(
-            crate::i18n::t("说吧 AI 自动重排需要已加载的本地 GPU 模型。").into_owned(),
-        );
+        let semantic_msg = match dedicated_model {
+            Some(model_name) => crate::i18n::t(&format!(
+                "说吧 AI 自动重排当前使用专用模型：{model_name}。"
+            ))
+            .into_owned(),
+            None => crate::i18n::t("说吧 AI 自动重排需要已加载的本地 GPU 模型。").into_owned(),
+        };
+        parts.push(semantic_msg);
     }
     (!parts.is_empty()).then(|| parts.join(" "))
 }
@@ -898,13 +904,13 @@ pub fn panel(s: Studio) -> View {
                     v.child(dynamic(move || {
                         let prod = s.ime.host_prod_registered.get();
                         let legacy_enabled = s.prefs.with(|p| p.ime.enabled);
-                        let warn_fg = if dark() { 0xf59e0b } else { 0xb45309 };
+                        let warn_fg = t.warn;
                         view()
                             .mt(px(4.))
                             .rounded(px(6.))
                             .border_1()
-                            .border_color(rgba((0xd97706 << 8) | 0x44))
-                            .bg(rgba((0xd97706 << 8) | 0x16))
+                            .border_color(rgba((t.warn << 8) | 0x44))
+                            .bg(rgba((t.warn << 8) | 0x16))
                             .px(px(10.))
                             .py(px(8.))
                             .gap(px(6.))
@@ -1014,18 +1020,39 @@ pub fn panel(s: Studio) -> View {
                         })
                         .when(err.is_empty() && enabled && phase == "ready", |v| {
                             v.child(
-                                line("水杉引擎已就绪，按 Win + 空格切换到「说吧输入法」", 12., t.subtle)
-                                    .line_height(nsh_core::LineHeight::Multiple(1.5))
-                                    .pt(px(2.)),
+                                line(
+                                    "水杉引擎已就绪（活跃会话 0），按 Win + 空格切换到「说吧输入法」",
+                                    12.,
+                                    t.subtle,
+                                )
+                                .line_height(nsh_core::LineHeight::Multiple(1.5))
+                                .pt(px(2.)),
                             )
                         })
                         .when(
                             err.is_empty() && enabled && !reg && phase == "idle",
                             |v| {
                                 v.child(
-                                    line("系统输入法尚未注册，请点击下方「重新部署」完成系统注册。", 12., 0xd97706)
-                                        .line_height(nsh_core::LineHeight::Multiple(1.5))
-                                        .pt(px(2.)),
+                                    view()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(8.))
+                                        .pt(px(2.))
+                                        .child(
+                                            line(
+                                                "系统输入法尚未注册，请点击「重新注册」完成系统注册。",
+                                                12.,
+                                                t.warn,
+                                            )
+                                            .flex_1()
+                                            .line_height(nsh_core::LineHeight::Multiple(1.5)),
+                                        )
+                                        .child(
+                                            secondary("重新注册", move || s.ime.redeploy(s))
+                                                .disabled(move || {
+                                                    s.ime.busy.get() || isolated_blocked
+                                                }),
+                                        ),
                                 )
                             },
                         )
@@ -1148,11 +1175,16 @@ pub fn panel(s: Studio) -> View {
                                             let tier = s.ime.neural_tier.get();
                                             let nerr = s.ime.neural_error.get();
                                             let note = s.prefs.with(|p| {
+                                                let dedicated =
+                                                    (s.available().local(p.selection.local_polish)
+                                                        == crate::engine::Model::Current)
+                                                        .then(|| p.selection.local_polish.label());
                                                 ranking_status_note(
                                                     &p.ime,
                                                     ready,
                                                     tier.as_deref(),
                                                     &nerr,
+                                                    dedicated,
                                                 )
                                             });
                                             match note {
@@ -1177,6 +1209,40 @@ pub fn panel(s: Studio) -> View {
                                     )
                                     .tooltip(line(
                                         "处于拼音组合状态时按 Ctrl + Enter，针对漏字母、错序或同音专词生成整句纠错建议；非输入拼音时不拦截软件原有快捷键。",
+                                        12.,
+                                        t.fg,
+                                    )),
+                                )
+                                .child(
+                                    toggle(
+                                        "AI 智能补全",
+                                        move || s.prefs.with(|p| p.ime.ai_completion_enabled),
+                                        move || {
+                                            s.prefs.update(|p| {
+                                                p.ime.ai_completion_enabled =
+                                                    !p.ime.ai_completion_enabled
+                                            })
+                                        },
+                                    )
+                                    .tooltip(line(
+                                        "输入停顿时结合上下文预测后续短语补全。",
+                                        12.,
+                                        t.fg,
+                                    )),
+                                )
+                                .child(
+                                    toggle(
+                                        "本地语法模型增强",
+                                        move || s.prefs.with(|p| p.ime.grammar_model_enabled),
+                                        move || {
+                                            s.prefs.update(|p| {
+                                                p.ime.grammar_model_enabled =
+                                                    !p.ime.grammar_model_enabled
+                                            })
+                                        },
+                                    )
+                                    .tooltip(line(
+                                        "使用本地轻量语法模型辅助候选长句排序。",
                                         12.,
                                         t.fg,
                                     )),

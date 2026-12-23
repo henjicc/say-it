@@ -243,6 +243,21 @@ pub(crate) fn ready_models() -> String {
     READY.lock().expect("驻留诊断锁").join(", ")
 }
 
+/// 返回用于脱敏诊断摘要与 JSON 的设备显存/统一内存容量（GB）及是否统一内存。
+pub(crate) fn hardware_memory_gb() -> (Option<f64>, bool) {
+    let snap = snapshot();
+    let unified = cfg!(target_os = "macos");
+    let mb = if unified {
+        snap.memory_mb
+    } else if snap.gpu_memory_mb > 0 {
+        snap.gpu_memory_mb
+    } else {
+        snap.memory_mb
+    };
+    let gb = (mb > 0).then(|| mb as f64 / 1024.0);
+    (gb, unified)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Status {
     Ready,
@@ -282,6 +297,7 @@ pub(crate) struct Recommendation {
     pub picks: [Option<Package>; 2],
     pub footprint_mb: u64,
     pub unified: bool,
+    pub unified_memory: bool,
     pub eased: bool,
     gpu_mb: u64,
 }
@@ -345,6 +361,7 @@ impl Recommendation {
                     .into_iter()
                     .flatten()
                     .any(|pack| footprint(pack).uses_gpu),
+            unified_memory: r.unified_memory,
             eased: picks != plan(total),
             gpu_mb: total,
         }

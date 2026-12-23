@@ -624,6 +624,10 @@ pub(crate) fn show_transient_armed(
 }
 
 fn handle_action(s: Studio, action: OrbAction) {
+    // 开发者「原生窗口测试」预览悬浮球期间禁止触发真实听写、菜单或回写位置偏好。
+    if crate::developer::is_orb_preview() {
+        return;
+    }
     match action {
         OrbAction::DragStarted => {
             crate::orb_menu::hide();
@@ -830,6 +834,31 @@ pub(crate) fn shutdown() {
         ctrl.transient_visible = false;
     });
     hide_orb_window();
+}
+
+/// 开发者「原生窗口测试」收起后恢复真实悬浮球的位置、大小、透明度与显隐状态。
+pub(crate) fn restore_after_preview(s: Studio) {
+    let prefs = s.prefs.get_untracked();
+    let want_visible =
+        prefs.orb.enabled && !prefs.needs_setup && s.modal.get_untracked() != Some(crate::onboarding::DIALOG);
+    let opacity = prefs.orb.opacity.clamp(40, 100);
+    let (x, y, sz) = default_permanent_rect(prefs.orb.size, prefs.orb.position);
+    MIRRORS.set_rect(x, y, sz);
+    host::post_if_started::<OrbWindow>(Command::SetRect { x, y, size: sz });
+    host::post_if_started::<OrbWindow>(Command::SetOpacity(opacity as f32 / 100.0));
+    host::post_if_started::<OrbWindow>(Command::SetExecutionMode(execution_mode_to_orb(
+        prefs.execution,
+    )));
+    host::post_if_started::<OrbWindow>(Command::SetState {
+        phase: OrbPhase::Idle,
+        transient: false,
+        can_submit: false,
+    });
+    if want_visible {
+        host::post_if_started::<OrbWindow>(Command::Show);
+    } else {
+        host::post_if_started::<OrbWindow>(Command::Hide);
+    }
 }
 
 pub fn attach(s: Studio) {

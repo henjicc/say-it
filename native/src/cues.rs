@@ -329,8 +329,154 @@ fn message(error: Signal<String>) -> AnyElement {
         }
     })
 }
+pub fn guide_wave_meter(
+    s: Studio,
+    active_step: impl Fn() -> bool + Copy + 'static,
+    heard: Signal<bool>,
+    error_out: Signal<Option<String>>,
+) -> View {
+    let t = theme();
+    let level = signal(0.0_f32);
+    if !s.preview {
+        let active = computed(move || {
+            (active_step()
+                && s.busy.get().is_none()
+                && s.foreground.get()
+                && lifecycle() != Lifecycle::Background)
+                .then(|| s.prefs.with(|p| (p.mic.clone(), p.dsp.clone())))
+        });
+        effect(move || {
+            level.set(0.);
+            error_out.set(None);
+            let Some((device, params)) = active.get() else {
+                return;
+            };
+            let mut rx = match s.input.get().meter(device, params) {
+                Ok(v) => v,
+                Err(e) => {
+                    error_out.set(Some(e));
+                    return;
+                }
+            };
+            spawn(async move {
+                while rx.changed().await.is_ok() {
+                    match rx.borrow_and_update().clone() {
+                        Ok(v) => {
+                            if v.display > 0.08 {
+                                let _ = heard.try_set(true);
+                            }
+                            if !level.try_set(v.display) {
+                                break;
+                            }
+                        }
+                        Err(e) => {
+                            let _ = error_out.try_set(Some(e));
+                            let _ = level.try_set(0.);
+                            break;
+                        }
+                    }
+                }
+            });
+        });
+    }
+    const WEIGHTS: [f32; 7] = [0.42, 0.72, 0.92, 1.0, 0.88, 0.68, 0.45];
+    view()
+        .flex_row()
+        .items_center()
+        .gap(px(5.))
+        .h(px(26.))
+        .children(WEIGHTS.into_iter().map(move |w| {
+            view()
+                .w(px(4.))
+                .rounded_full()
+                .bg(move || {
+                    rgb(if heard.get() || level.get() > 0.08 {
+                        t.success
+                    } else {
+                        t.edge
+                    })
+                })
+                .h(move || {
+                    let h = (5. + level.get().clamp(0., 1.) * 21. * w).round();
+                    Length::from(px(h))
+                })
+                .transition()
+                .duration(duration(75.))
+        }))
+}
+
 pub fn panel(s: Studio, pro: bool) -> View {
     let rms = signal(0.);
+    let sub_rms = signal(0.);
+    if pro && !s.preview {
+        // 实时字幕静音断流电平独立绑定字幕音源（若字幕源与听写麦克风一致则复用 rms；否则另采字幕源电平）。
+        let sub_active = computed(move || {
+            let shown = s.page.get() == Page::Settings
+                && s.tab.get() == 1
+                && s.modal.get().is_none()
+                && s.busy.get().is_none()
+                && s.foreground.get()
+                && lifecycle() != Lifecycle::Background;
+            shown.then(|| {
+                s.prefs.with(|p| {
+                    let sub_dev = engine::Device::selected(p, Page::Captions);
+                    let same_mic = matches!(&sub_dev, engine::Device::Input(n) if *n == p.mic);
+                    (sub_dev, same_mic, p.dsp.clone())
+                })
+            })
+        });
+        effect(move || {
+            let Some((sub_dev, same_mic, params)) = sub_active.get() else {
+                sub_rms.set(0.);
+                return;
+            };
+            if same_mic {
+                return;
+            }
+            match sub_dev {
+                engine::Device::Input(name) => {
+                    if let Ok(mut rx) = s.input.get().meter(name, params) {
+                        spawn(async move {
+                            while rx.changed().await.is_ok() {
+                                if let Ok(v) = rx.borrow_and_update().clone() {
+                                    if !sub_rms.try_set(v.rms) {
+                                        break;
+                                    }
+                                }
+                            }
+                        });
+                    }
+                }
+                engine::Device::Output(name) => {
+                    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                    let stop_clean = stop.clone();
+                    cleanup(move || stop_clean.store(true, std::sync::atomic::Ordering::Release));
+                    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<f32>();
+                    let _ = std::thread::Builder::new()
+                        .name("subtitle-loopback-meter".into())
+                        .spawn(move || {
+                            let _ = crate::engine::meter_output_device(name, stop, tx);
+                        });
+                    spawn(async move {
+                        while let Some(v) = rx.recv().await {
+                            if !sub_rms.try_set(v) {
+                                break;
+                            }
+                        }
+                    });
+                }
+            }
+        });
+        effect(move || {
+            let v = rms.get();
+            let same_mic = s.prefs.with(|p| {
+                matches!(engine::Device::selected(p, Page::Captions), engine::Device::Input(n) if n == p.mic)
+            });
+            if same_mic {
+                sub_rms.set(v);
+            }
+        });
+    }
     view().flex_col()
         .child(group(if pro {"麦克风"} else {"输入设备"}).pt(px(if pro {4.} else {26.})).pb(px(10.)))
         .child(dropdown(s,Picker::Microphone))
@@ -340,7 +486,7 @@ pub fn panel(s: Studio, pro: bool) -> View {
             if s.prefs.with(|p|p.mic_hold==MicHold::Always){view().child(line("一直保持时，系统会持续显示麦克风使用状态；使用蓝牙耳机时可能停留在通话模式并降低播放音质。",12.,theme().muted))}else{view()}
         }))
         .child(sound(s,pro))
-        .when(pro, |v| v.child(crate::settings_ext::silence_section(s, rms)))
+        .when(pro, |v| v.child(crate::settings_ext::silence_section(s, rms, sub_rms)))
 }
 pub fn sound(s: Studio, pro: bool) -> View {
     let t = theme();
@@ -376,28 +522,10 @@ pub fn sound(s: Studio, pro: bool) -> View {
                         .min_w(px(0.))
                         .truncate()
                 }))
-                .when(!pro, |v| {
-                    v.child(
-                        action("试听", move || {
-                            preview(
-                                s.prefs.with_untracked(|p| p.cues.tones[0].clone()),
-                                0,
-                                s.message,
-                            )
-                        })
-                        .h(px(26.))
-                        .border_1()
-                        .border_color(rgb(t.edge))
-                        .bg(rgb(t.surface))
-                        .shadow_sm()
-                        .child(glyph(PLAY, t.fg, 14.))
-                        .child(line("试听", 12., t.fg)),
-                    )
-                })
                 .child(
                     secondary(
                         if pro { "选择…" } else { "更换音色…" },
-                        move || s.modal.set(Some((Page::Settings, if pro { 2 } else { 3 }))),
+                        move || s.modal.set(Some((Page::Settings, 2))),
                     )
                     .h(px(26.)),
                 );
@@ -407,27 +535,27 @@ pub fn sound(s: Studio, pro: bool) -> View {
                 row(if pro { "提示音" } else { "当前音色" }, buttons)
             }
         }))
-        .when(pro, |v| {
-            v.child(toggle(
-                "保持音频输出",
-                move || hold.get(),
-                move || s.prefs.update(|p| p.cues.hold = !p.cues.hold),
-            ))
-            .child(
-                dropdown(s, Picker::CueHold).opacity(move || if hold.get() { 1. } else { 0.5_f32 }),
-            )
-            .child(dynamic(move || {
-                if enabled.get() && hold.get() && s.prefs.with(|p| p.cues.minutes == 0) {
-                    view().child(line(
-                        "一直保持时，系统不会自动睡眠，蓝牙耳机也不会待机。",
-                        12.,
-                        t.muted,
-                    ))
-                } else {
-                    view()
-                }
-            }))
-        })
+        .child(toggle(
+            "保持音频输出",
+            move || hold.get(),
+            move || s.prefs.update(|p| p.cues.hold = !p.cues.hold),
+        ))
+        .child(
+            dropdown(s, Picker::CueHold)
+                .disabled(move || !hold.get())
+                .opacity(move || if hold.get() { 1. } else { 0.5_f32 }),
+        )
+        .child(dynamic(move || {
+            if enabled.get() && hold.get() && s.prefs.with(|p| p.cues.minutes == 0) {
+                view().child(line(
+                    "一直保持时，系统不会自动睡眠，蓝牙耳机也不会待机。",
+                    12.,
+                    t.muted,
+                ))
+            } else {
+                view()
+            }
+        }))
 }
 
 pub fn picker(s: Studio) -> View {

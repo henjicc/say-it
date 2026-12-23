@@ -52,7 +52,7 @@ fn dispatch(action: Action) {
 thread_local! {
     static ACTIVE_CARD:std::cell::RefCell<String>=const{std::cell::RefCell::new(String::new())};
 }
-struct Card;
+pub(crate) struct Card;
 impl OverlaySpec for Card {
     const NAME: &'static str = "sayit-nsh-answer";
     const TITLE: &'static str = "说吧！智能助手 · 测试版";
@@ -1593,6 +1593,22 @@ pub fn attach(s: Studio) {
                     }
                 }),
                 Action::Card(id, action) => {
+                    // 开发者「原生窗口测试」的回答浮窗预览使用哨兵 session_id = u64::MAX，
+                    // 仅允许关闭/复制/置顶，绝不触碰真实助手会话或发起付费请求。
+                    if id == crate::developer::PREVIEW_ANSWER_SESSION_ID {
+                        match action {
+                            AnswerAction::Close => {
+                                host::post_if_started::<Card>(Command::Hide(MotionKind::Appear));
+                            }
+                            AnswerAction::Copy(text) => {
+                                let _ = nsh_core::element::spawn(async move {
+                                    let _ = nsh_core::element::set_clipboard_text(text).await;
+                                });
+                            }
+                            _ => {}
+                        }
+                        continue;
+                    }
                     if s.answer.with(|c| c.view.session_id != id) {
                         if let AnswerAction::Send(text) = action {
                             s.answer.with(|c| c.save_draft(id, text))

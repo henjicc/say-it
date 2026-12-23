@@ -12,7 +12,7 @@ use nsh_core::{LineHeight, prelude::*};
 
 const PLUS: &str = "M12 5v14M5 12h14";
 const TRASH: &str = "M4 6h16M9 6V3h6v3m-9 0 1 15h10l1-15M10 10v7m4-7v7";
-const MONO: &str = "Cascadia Mono, Consolas, SF Mono, Menlo, monospace";
+const MONO: &str = MONO_FONT;
 
 const VARS: &[(&str, &str, &str)] = &[
     ("{{date}}", "日期", "当前本地日期，如 2026-12-14"),
@@ -350,29 +350,28 @@ pub fn panel(s: Studio, embedded: bool) -> View {
                                         .tooltip(line("删除", 12., t.fg))
                                         .px(px(0.))
                                         .w(px(30.))
-                                        .hover(move |v| v.bg(rgba((RED << 8) | 0x18)))
+                                        .hover(move |v| v.bg(rgba((t.err << 8) | 0x18)))
                                         .child(glyph(TRASH, t.muted, 16.)),
                                     ),
                             ),
                     )
-                    .child(when(
-                        move || confirm_delete.with(|c| c.as_deref() == Some(id_store.get().as_str())),
-                        move || {
-                            view()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(6.))
-                                .px(px(8.))
-                                .py(px(6.))
-                                .child(line("确定删除这条短语？", 12., RED).flex_1())
-                                .child(button("取消", false, move || confirm_delete.set(None)))
-                                .child(button("确定", true, move || {
-                                    let id = id_store.get();
-                                    confirm_delete.set(None);
-                                    s.prefs.update(|p| p.snippets.retain(|v| v.id != id));
-                                }))
-                        },
-                    ))
+            }))
+            .child(dynamic(move || {
+                let Some(id) = confirm_delete.get() else {
+                    return view().into_element();
+                };
+                confirm_modal_overlay(
+                    "删除快捷短语",
+                    "确定要删除这条快捷短语吗？此操作无法撤销。",
+                    "删除",
+                    true,
+                    move || {
+                        confirm_delete.set(None);
+                        s.prefs.update(|p| p.snippets.retain(|v| v.id != id));
+                    },
+                    move || confirm_delete.set(None),
+                )
+                .into_element()
             }))
             .into_element()
     });
@@ -548,10 +547,15 @@ fn editor_modal(s: Studio, mode: EditorMode, open: Signal<Option<EditorMode>>) -
             .map(|v| v.trigger.clone())
             .unwrap_or_default(),
     );
+    let alias_sep = if crate::i18n::current() == crate::i18n::Locale::En {
+        ", "
+    } else {
+        "、"
+    };
     let draft_aliases = signal(
         existing
             .as_ref()
-            .map(|v| v.aliases.join("、"))
+            .map(|v| v.aliases.join(alias_sep))
             .unwrap_or_default(),
     );
     let draft_code = signal(preserved_code.clone());
@@ -680,13 +684,9 @@ fn editor_modal(s: Studio, mode: EditorMode, open: Signal<Option<EditorMode>>) -
                 move || draft_code.get(),
                 move |v| {
                     error.set(String::new());
-                    draft_code.set(v.into());
+                    draft_code.set(normalize_shortcut_code(v));
                 },
-            )
-            .on_blur(move || {
-                let cleaned = normalize_shortcut_code(&draft_code.get_untracked());
-                draft_code.set(cleaned);
-            }),
+            ),
         );
 
     overlay()
@@ -728,10 +728,13 @@ fn editor_modal(s: Studio, mode: EditorMode, open: Signal<Option<EditorMode>>) -
                         .child(tool("关闭", CLOSE, close)),
                 )
                 .child(
-                    view()
+                    scroll()
+                        .flex_1()
                         .min_h(px(0.))
-                        .p(px(20.))
-                        .gap(px(16.))
+                        .child(
+                            view()
+                                .p(px(20.))
+                                .gap(px(16.))
                         .child(
                             view()
                                 .gap(px(6.))
@@ -808,9 +811,10 @@ fn editor_modal(s: Studio, mode: EditorMode, open: Signal<Option<EditorMode>>) -
                                 text(move || crate::i18n::t(&error.get()).into_owned())
                                     .font_family(FONT)
                                     .text_size(px(12.))
-                                    .text_color(rgb(RED))
+                                    .text_color(rgb(t.err))
                             },
                         )),
+                        ),
                 )
                 .child(
                     view()

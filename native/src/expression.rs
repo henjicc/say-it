@@ -258,26 +258,25 @@ pub(super) fn panel(s: Studio) -> View {
                     .flex_1()
                     .min_w(px(0.)),
             )
-            .when(clearing.get(), |v| {
-                v.child(button("取消", false, move || clearing.set(false)))
-            })
-            .child(button(
-                if clearing.get() {
-                    "确认移除"
-                } else {
-                    "移除"
-                },
-                false,
-                move || {
-                    if clearing.get_untracked() {
+            .child(danger_text_button("移除", move || clearing.set(true)))
+            .child(dynamic(move || {
+                if !clearing.get() {
+                    return view().into_element();
+                }
+                confirm_modal_overlay(
+                    "移除当前表达偏好",
+                    "移除后智能润色将不再附加当前表达偏好，你随时可重新生成。",
+                    "移除",
+                    true,
+                    move || {
                         if save_expression(s, String::new()) {
                             clearing.set(false)
                         }
-                    } else {
-                        clearing.set(true)
-                    }
-                },
-            ))
+                    },
+                    move || clearing.set(false),
+                )
+                .into_element()
+            }))
     });
     let draft_panel = dynamic(move || {
         let draft = profile.draft.get();
@@ -386,36 +385,25 @@ pub(super) fn panel(s: Studio) -> View {
             ),
         };
         let target_service = cloud_model.clone();
-        let actions = view()
-            .flex_row()
-            .justify_end()
-            .gap(px(6.))
-            .child(button("取消", false, move || confirm.set(false)))
-            .child(button(
-                if target_service.is_some() {
-                    "发送并生成"
-                } else {
-                    "开始生成"
-                },
-                true,
-                {
-                    let samples = samples.clone();
-                    let svc = target_service.clone();
-                    move || {
-                        confirm.set(false);
-                        profile.generate(s, svc.clone(), samples.clone())
-                    }
-                },
-            ));
-        body.child(
-            view()
-                .gap(px(8.))
-                .py(px(10.))
-                .child(line("生成表达偏好草稿", 13., t.fg).font_weight(FontWeight::SEMIBOLD))
-                .child(line(notice, 13., t.fg))
-                .child(line(pair_text(&preview_pairs), 12., t.subtle))
-                .child(actions),
-        )
+        let detail = format!("{notice}\n\n{}", pair_text(&preview_pairs));
+        let confirm_btn = if target_service.is_some() {
+            "发送并生成"
+        } else {
+            "开始生成"
+        };
+        let samples_for_run = samples.clone();
+        let svc_for_run = target_service.clone();
+        body.child(confirm_modal_overlay(
+            "生成表达偏好草稿",
+            &detail,
+            confirm_btn,
+            false,
+            move || {
+                confirm.set(false);
+                profile.generate(s, svc_for_run.clone(), samples_for_run.clone())
+            },
+            move || confirm.set(false),
+        ))
     });
     view()
         .gap(px(4.))

@@ -327,6 +327,10 @@ impl Preferences {
                 .service(*task)
                 .map(|_| ())
                 .ok_or("请先为此用途选择云端大模型"),
+            Source::Text(Task::Polish, _) | Source::Replay(_) if page == Page::Developer => self
+                .dictation_service()
+                .map(|_| ())
+                .ok_or("请为语音输入选择在线润色模型，或关闭智能润色"),
             Source::Text(..) | Source::Replay(_) => {
                 Err("纯云端模式已暂停本地处理，请在助手中选择模型并手动提交")
             }
@@ -585,6 +589,7 @@ pub struct Job {
     pub(crate) corrections: Vec<(String, String)>,
     pub page: Page,
     pub command: String,
+    pub dev_screen: String,
     pub(crate) cue_dir: Option<PathBuf>,
     pub(crate) mic: mic::Input,
     pub credentials: Option<PathBuf>,
@@ -809,6 +814,51 @@ pub fn devices(captions: bool) -> Result<Vec<Device>, String> {
         }
     }
     Ok(devices)
+}
+
+/// 采集指定系统播放设备的回环实时 RMS 电平（用于专业设置「静音断流 → 实时字幕」）。
+pub(crate) fn meter_output_device(
+    name: String,
+    stop: Arc<AtomicBool>,
+    tx: tokio::sync::mpsc::UnboundedSender<f32>,
+) -> Result<(), String> {
+    let (stream, capture) = Device::Output(name).capture()?;
+    stream.play().map_err(|e| e.to_string())?;
+    let mut last_send = std::time::Instant::now()
+        .checked_sub(Duration::from_millis(100))
+        .unwrap_or_else(std::time::Instant::now);
+    let mut peak_rms = 0.0_f32;
+    while !stop.load(Ordering::Acquire) {
+        match capture.rx.recv_timeout(Duration::from_millis(60)) {
+            Ok(Ok(chunk)) => {
+                if !chunk.samples.is_empty() {
+                    let sum_sq: f32 = chunk.samples.iter().map(|&x| x * x).sum();
+                    let rms = (sum_sq / chunk.samples.len() as f32).sqrt();
+                    peak_rms = peak_rms.max(rms);
+                }
+                if last_send.elapsed() >= Duration::from_millis(50) {
+                    if tx.send(peak_rms).is_err() {
+                        break;
+                    }
+                    peak_rms = 0.0;
+                    last_send = std::time::Instant::now();
+                }
+            }
+            Ok(Err(e)) => return Err(e),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if last_send.elapsed() >= Duration::from_millis(80) {
+                    if tx.send(0.0).is_err() {
+                        break;
+                    }
+                    peak_rms = 0.0;
+                    last_send = std::time::Instant::now();
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    drop(stream);
+    Ok(())
 }
 
 const TRANSCRIPTION_CACHE_DIR: &str = "transcription-cache";
@@ -1601,7 +1651,11 @@ impl Job {
         focus: Option<&Focus>,
     ) -> Result<Output, String> {
         let p = &self.settings;
-        let screen = focus.map_or("", |f| f.screen.as_str());
+        let screen = if self.page == Page::Developer && !self.dev_screen.trim().is_empty() {
+            self.dev_screen.as_str()
+        } else {
+            focus.map_or("", |f| f.screen.as_str())
+        };
         if text.trim().is_empty() {
             return Err("请先输入文本".into());
         }
@@ -1625,9 +1679,10 @@ impl Job {
             && matches!(self.source, Source::Live)
             && task == Task::Polish
             && p.polish;
+        let dev_polish = self.page == Page::Developer && task == Task::Polish;
         let online = if self.page == Page::Assistant && p.uses_service(task) {
             Some(p.service(task).ok_or("请重新选择模型")?)
-        } else if live {
+        } else if live || dev_polish {
             p.dictation_service()
         } else {
             None
@@ -1657,7 +1712,7 @@ impl Job {
                         _ = self.cancel.cancelled() => Err("已取消处理".into()),
                         _ = self.stop.skip.cancelled() => self.with_punctuation(text).map(Output::Text),
                         response = async {
-                            if self.page == Page::Dictation {
+                            if self.page == Page::Dictation || dev_polish {
                                 let prompt = p.render_dictation_with_learning(
                                     text,
                                     service,
@@ -2095,6 +2150,7 @@ impl Job {
                         #[cfg(not(windows))]
                         let _ = (request_id, title, detail);
                     }
+                    cloud::AskEvent::Started => {}
                 },
             )?;
             #[cfg(windows)]
@@ -2683,6 +2739,7 @@ mod tests {
             settings,
             ask: Default::default(),
             command: String::new(),
+            dev_screen: String::new(),
             cue_dir: None,
             mic: Default::default(),
             credentials: Some(dir.clone()),
@@ -2796,6 +2853,7 @@ mod tests {
             corrections: Vec::new(),
             page: Page::Captions,
             command: String::new(),
+            dev_screen: String::new(),
             cue_dir: None,
             mic: Default::default(),
             credentials: None,
@@ -2828,6 +2886,7 @@ mod tests {
             corrections: Vec::new(),
             page: Page::Transcript,
             command: String::new(),
+            dev_screen: String::new(),
             cue_dir: None,
             mic: Default::default(),
             credentials: None,

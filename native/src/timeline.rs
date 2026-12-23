@@ -1241,19 +1241,72 @@ pub fn workbench(s: Studio, doc: Document, tab: usize, inline: bool) -> View {
         .border_color(rgb(t.line))
         .when(full, |v| v.child(ctl.progress()))
         .child(dynamic(move || {
-            let align = doc.recording.with(|r| r.alignment.as_ref().map(|v| v.0));
-            if let Some(idx) = align {
-                return segments(
-                    &["完全按文稿", "识别修正"],
-                    move || idx,
-                    move |i| {
-                        doc.select_alignment(i, s.message);
-                        if doc.edit.get_untracked().is_none() {
-                            ctl.selected.set(None)
-                        }
-                    },
-                )
-                .w(px(190.));
+            let align_info = doc.recording.with(|r| {
+                r.alignment.as_ref().map(|(idx, alt, _)| {
+                    let cur = doc.track.get_untracked();
+                    let total = cur.len().max(alt.len());
+                    let replaced = cur
+                        .iter()
+                        .zip(alt.iter())
+                        .filter(|(a, b)| a.text.trim() != b.text.trim())
+                        .count()
+                        + cur.len().abs_diff(alt.len());
+                    let matched = total.saturating_sub(replaced);
+                    let ratio = if total == 0 {
+                        100
+                    } else {
+                        ((matched as f32 / total as f32) * 100.).round() as usize
+                    };
+                    (*idx, total, replaced, ratio)
+                })
+            });
+            if let Some((idx, total, replaced, ratio)) = align_info {
+                let low_match = total > 0 && ratio < 60;
+                return view()
+                    .flex_row()
+                    .items_center()
+                    .flex_wrap()
+                    .gap(px(8.))
+                    .child(
+                        segments(
+                            &["完全按文稿", "识别修正"],
+                            move || idx,
+                            move |i| {
+                                doc.select_alignment(i, s.message);
+                                if doc.edit.get_untracked().is_none() {
+                                    ctl.selected.set(None)
+                                }
+                            },
+                        )
+                        .w(px(190.)),
+                    )
+                    .when(replaced > 0, |v| {
+                        v.child(
+                            view()
+                                .rounded(px(4.))
+                                .bg(rgb(t.soft))
+                                .px(px(6.))
+                                .py(px(1.))
+                                .child(line(format!("修正 {replaced} 处"), 11., t.accent)),
+                        )
+                    })
+                    .child(line(
+                        format!("共 {total} 句 · 匹配度 {ratio}%"),
+                        11.5,
+                        if low_match { t.warn } else { t.subtle },
+                    ))
+                    .when(low_match, |v| {
+                        v.child(
+                            view()
+                                .rounded(px(4.))
+                                .border_1()
+                                .border_color(rgb(blend(t.bg, t.warn, 36)))
+                                .bg(rgb(blend(t.bg, t.warn, 12)))
+                                .px(px(6.))
+                                .py(px(1.))
+                                .child(line("匹配度偏低，请核对音频与文稿是否一致", 11., t.warn)),
+                        )
+                    });
             }
             if full {
                 return view();

@@ -1461,13 +1461,58 @@ fn redact_diag_line(line: &str) -> String {
         .map(|s| s.to_string_lossy().into_owned())
         .filter(|s| s.len() >= 4)
     {
-        out = out.replace(&home, "~");
-        let slash = home.replace('\\', "/");
-        if slash != home {
-            out = out.replace(&slash, "~");
+        for variant in [home.clone(), home.replace('\\', "/")] {
+            if variant.is_empty() {
+                continue;
+            }
+            #[cfg(windows)]
+            {
+                // Windows 路径大小写不敏感，按小写查找替换避免大小写差异漏脱敏。
+                let needle = variant.to_ascii_lowercase();
+                let mut rebuilt = String::with_capacity(out.len());
+                let lower = out.to_ascii_lowercase();
+                let mut pos = 0usize;
+                while let Some(rel) = lower[pos..].find(&needle) {
+                    let hit = pos + rel;
+                    rebuilt.push_str(&out[pos..hit]);
+                    rebuilt.push('~');
+                    pos = hit + needle.len();
+                }
+                rebuilt.push_str(&out[pos..]);
+                out = rebuilt;
+            }
+            #[cfg(not(windows))]
+            {
+                out = out.replace(&variant, "~");
+            }
         }
     }
-    out
+    // 脱敏 11 位中国大陆手机号（含可选 +86 前缀），避免意外写入元数据日志。
+    let bytes = out.as_bytes();
+    let mut masked = String::with_capacity(out.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let prev_is_plus86 = i >= 3 && &bytes[i - 3..i] == b"+86";
+        let prev_digit = i > 0 && bytes[i - 1].is_ascii_digit() && !prev_is_plus86;
+        if !prev_digit
+            && i + 11 <= bytes.len()
+            && bytes[i] == b'1'
+            && matches!(bytes[i + 1], b'3'..=b'9')
+            && bytes[i + 2..i + 11].iter().all(u8::is_ascii_digit)
+            && (i + 11 == bytes.len() || !bytes[i + 11].is_ascii_digit())
+        {
+            masked.push_str("1**********");
+            i += 11;
+            continue;
+        }
+        if let Some(ch) = out[i..].chars().next() {
+            masked.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    masked
 }
 
 fn rotate_and_prune_logs(dir: &Path, file_name: &str, max_bytes: u64, retention: Duration) {
@@ -1532,7 +1577,7 @@ pub(crate) fn record_diag(s: Studio, tag: &str, meta: &str, content: Option<&str
         return;
     }
     let stamp = chrono::Local::now().format("%H:%M:%S");
-    let entry = format!("[{stamp}] [{tag}] {meta}");
+    let entry = redact_diag_line(&format!("[{stamp}] [{tag}] {meta}"));
     let verbose = s.prefs.with_untracked(|p| p.diagnostics_verbose);
     if s.developer.get_untracked() || verbose {
         s.diag_log.update(|lines| {
@@ -1679,9 +1724,47 @@ pub(crate) fn build_diagnostic_bundle(
     meta_json: &[u8],
     include_content: bool,
 ) -> Result<Vec<u8>, String> {
+    build_diagnostic_bundle_full(root, meta_json, None, None, include_content)
+}
+
+pub(crate) fn build_diagnostic_bundle_full(
+    root: Option<&Path>,
+    meta_json: &[u8],
+    summary_json: Option<&[u8]>,
+    config_json: Option<&[u8]>,
+    include_content: bool,
+) -> Result<Vec<u8>, String> {
     let mut owned: Vec<(String, Vec<u8>)> = vec![("meta.json".into(), meta_json.to_vec())];
     let mut total_bytes = meta_json.len();
+    if let Some(summary) = summary_json {
+        total_bytes += summary.len();
+        owned.push(("summary.json".into(), summary.to_vec()));
+    }
+    if let Some(cfg) = config_json {
+        total_bytes += cfg.len();
+        owned.push(("configuration.json".into(), cfg.to_vec()));
+    }
     if let Some(root) = root {
+        // 如存在栈溢出崩溃日志则优先收入诊断包，便于排查底层原生崩溃。
+        let crash_log = root.join("say-it-stack-overflow.log");
+        if owned.len() < MAX_BUNDLE_FILES
+            && total_bytes < MAX_BUNDLE_TOTAL_BYTES
+            && let Ok(meta) = std::fs::symlink_metadata(&crash_log)
+            && !meta.file_type().is_symlink()
+            && meta.is_file()
+        {
+            let budget = (MAX_BUNDLE_TOTAL_BYTES - total_bytes).min(MAX_BUNDLE_FILE_BYTES);
+            if let Ok(bytes) = read_tail_capped(&crash_log, budget) {
+                let sanitized = redact_diag_line(&String::from_utf8_lossy(&bytes)).into_bytes();
+                let capped = if sanitized.len() > budget {
+                    sanitized[..budget].to_vec()
+                } else {
+                    sanitized
+                };
+                total_bytes += capped.len();
+                owned.push(("say-it-stack-overflow.log".into(), capped));
+            }
+        }
         let logs_dir = root.join(LOGS_DIR);
         if let Ok(entries) = std::fs::read_dir(&logs_dir) {
             let mut files: Vec<_> = entries.flatten().collect();
@@ -1744,10 +1827,17 @@ pub(crate) fn format_diagnostic_summary(
     } else {
         format!("{} (local)", prefs.selection.local_polish.label())
     };
+    let (memory_gb, unified_memory) = crate::engine::residency::hardware_memory_gb();
+    let mem_desc = match (memory_gb, unified_memory) {
+        (Some(gb), true) => format!("{gb:.1} GB unified"),
+        (Some(gb), false) => format!("{gb:.1} GB VRAM"),
+        (None, _) => "CPU / unknown VRAM".to_owned(),
+    };
     let mut lines = vec![
         "SayIt Diagnostics Summary (NSH Beta · Redacted)".to_owned(),
         format!("App: sayit-nsh (beta) v{}", app_version()),
         format!("Platform: {} / {}", std::env::consts::OS, std::env::consts::ARCH),
+        format!("Hardware: {mem_desc}"),
         format!(
             "Layout: {} · Execution: {:?}",
             if prefs.pro { "pro" } else { "simple" },
@@ -1818,8 +1908,39 @@ pub fn export_diagnostic_bundle_dialog(
     if s.preview {
         return;
     }
-    let summary = s.prefs.with_untracked(|p| {
-        format_diagnostic_summary(p, crate::engine::last_local_asr_stat().as_ref())
+    let (summary, config_bytes, summary_bytes) = s.prefs.with_untracked(|p| {
+        let summary =
+            format_diagnostic_summary(p, crate::engine::last_local_asr_stat().as_ref());
+        let (memory_gb, unified_memory) = crate::engine::residency::hardware_memory_gb();
+        let summary_json = serde_json::json!({
+            "app": "sayit-nsh",
+            "version": app_version(),
+            "os": std::env::consts::OS,
+            "arch": std::env::consts::ARCH,
+            "memoryGb": memory_gb,
+            "unifiedMemory": unified_memory,
+            "residentModels": crate::engine::residency::ready_models(),
+            "text": summary,
+        });
+        let config_json = serde_json::json!({
+            "pro": p.pro,
+            "execution": format!("{:?}", p.execution),
+            "uiLocale": p.ui_locale,
+            "polish": p.polish,
+            "polishMinChars": p.polish_min_chars,
+            "rules": p.rules,
+            "paste": p.paste,
+            "diagnosticsVerbose": p.diagnostics_verbose,
+            "customProvidersCount": p.custom_providers.len(),
+            "extensionsCount": p.extensions.len(),
+            "hotwordsCount": p.hotwords.len(),
+            "profilesCount": p.profiles.len(),
+        });
+        (
+            summary,
+            serde_json::to_vec_pretty(&config_json).unwrap_or_default(),
+            serde_json::to_vec_pretty(&summary_json).unwrap_or_default(),
+        )
     });
     let meta = serde_json::json!({
         "app": "sayit-nsh",
@@ -1856,7 +1977,13 @@ pub fn export_diagnostic_bundle_dialog(
             }
         }
         let res = nsh_core::element::blocking(move || {
-            let bytes = build_diagnostic_bundle(root.as_deref(), &meta_bytes, include_content)?;
+            let bytes = build_diagnostic_bundle_full(
+                root.as_deref(),
+                &meta_bytes,
+                Some(&summary_bytes),
+                Some(&config_bytes),
+                include_content,
+            )?;
             let mut f =
                 std::fs::File::create(&dest).map_err(|e| format!("写入诊断包失败：{e}"))?;
             f.write_all(&bytes)
@@ -2401,7 +2528,7 @@ pub fn data_dir_dialog(
                             error.set(String::new());
                         },
                     )
-                    .font_family("Consolas, monospace")
+                    .font_family(MONO_FONT)
                     .text_size(px(12.)),
                 ),
         )
@@ -2418,7 +2545,7 @@ pub fn data_dir_dialog(
                 .child(dynamic(move || {
                     let preview = status.with(|st| preview_target_root(&draft.get(), &st.default_root));
                     text(if preview.is_empty() { "—".into() } else { preview })
-                        .font_family("Consolas, monospace")
+                        .font_family(MONO_FONT)
                         .text_size(px(12.))
                         .text_color(rgb(t.fg))
                 })),
@@ -2758,20 +2885,34 @@ pub fn data_root_section(s: Studio) -> View {
                         .when(!s.preview && !path_text.is_empty(), |v| {
                             v.child(
                                 text(path_text)
-                                    .font_family("Consolas, monospace")
+                                    .font_family(MONO_FONT)
                                     .text_size(px(11.5))
                                     .text_color(rgb(t.subtle)),
                             )
                         })
                         .when_some(st.fallback_notice.clone(), |v, notice| {
                             v.child(
-                                line(notice, 12., 0xd97706)
+                                line(notice, 12., t.warn)
                                     .line_height(nsh_core::LineHeight::Multiple(1.5)),
                             )
                         })
                         .when(st.restart_required, |v| {
                             v.child(
-                                line("上一次更改尚未生效，重启测试版后才会切换到该目录；在此之前无法再次更改位置。", 12., 0xd97706),
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(8.))
+                                    .pt(px(2.))
+                                    .child(
+                                        line(
+                                            "上一次更改尚未生效，重启后才会切换到该目录；在此之前无法再次更改位置。",
+                                            12.,
+                                            t.warn,
+                                        )
+                                        .flex_1(),
+                                    )
+                                    .child(button("立即重启", true, move || s.relaunch()).h(px(26.))),
                             )
                         })
                         .when(busy, |v| {
@@ -2836,7 +2977,7 @@ pub fn glass_section(s: Studio) -> View {
                 move || s.prefs.update(|p| p.orb.glass_enabled = !p.orb.glass_enabled),
             )
             .tooltip(line(
-                "开启后，测试版悬浮球将应用半透明底色与边框强度参数；不修改系统桌面或正式版窗口特效。",
+                "开启后，主窗口与原生悬浮窗将应用系统级毛玻璃材质与边框强度参数。",
                 12.,
                 t.fg,
             )),
@@ -2846,7 +2987,34 @@ pub fn glass_section(s: Studio) -> View {
             move || {
                 slide(
                     view()
-                        .child(row("材质", line("简单材质系统", 13., t.muted)))
+                        .child(if cfg!(target_os = "macos") {
+                            row(
+                                "材质",
+                                segments(
+                                    &["侧栏", "浮层", "HUD"],
+                                    move || {
+                                        s.prefs.with(|p| match p.orb.glass_material.as_str() {
+                                            "popover" => 1,
+                                            "hud" => 2,
+                                            _ => 0,
+                                        })
+                                    },
+                                    move |i| {
+                                        s.prefs.update(|p| {
+                                            p.orb.glass_material = match i {
+                                                1 => "popover",
+                                                2 => "hud",
+                                                _ => "sidebar",
+                                            }
+                                            .into();
+                                        })
+                                    },
+                                )
+                                .w(px(184.)),
+                            )
+                        } else {
+                            row("材质", line("系统亚克力", 13., t.muted))
+                        })
                         .child(panels::slider(
                             "底色强度",
                             (0, 40, 1),
@@ -3004,7 +3172,7 @@ pub fn mcp_section(s: Studio) -> View {
         .child(dynamic(move || {
             let st = status.get();
             if st.enabled && !st.binary_ready {
-                line("尚未检测到 sayit-mcp 可执行文件，开发环境下运行 cargo build --bin sayit-mcp 后即可使用。", 12., 0xd97706)
+                line("尚未检测到 sayit-mcp 可执行文件，开发环境下运行 cargo build --bin sayit-mcp 后即可使用。", 12., t.warn)
                     .line_height(nsh_core::LineHeight::Multiple(1.5))
                     .into_element()
             } else if st.pending_proposal.is_some() {
@@ -3511,7 +3679,7 @@ pub fn update_dialog(s: Studio) -> View {
     }))
 }
 
-fn level_bar_row(level: Signal<f32>, threshold: impl Fn() -> f32 + Copy + 'static) -> View {
+fn level_bar_row(level: Signal<f32>) -> View {
     let t = theme();
     row(
         "实时电平",
@@ -3521,45 +3689,28 @@ fn level_bar_row(level: Signal<f32>, threshold: impl Fn() -> f32 + Copy + 'stati
             .gap(px(10.))
             .child(
                 view()
-                    .relative()
-                    .w(px(184.))
-                    .h(px(6.))
+                    .w(px(192.))
+                    .h(px(8.))
                     .rounded_full()
+                    .overflow_hidden()
                     .bg(rgb(t.strong))
                     .child(
                         view()
                             .h_full()
                             .w(move || {
-                                Length::from(relative((level.get() * 10.0).clamp(0.0, 1.0)))
+                                // 与 React `micLevelFraction(value)` 一致：RMS 放大 1.4 倍换算为 0~1 条长。
+                                let frac = (level.get() * 1.4).clamp(0.0, 1.0);
+                                Length::from(relative(frac))
                             })
                             .rounded_full()
-                            .bg(move || {
-                                let v = level.get();
-                                rgb(if v >= threshold() {
-                                    t.success
-                                } else {
-                                    t.accent
-                                })
-                            })
+                            .bg(rgb(t.accent))
                             .transition()
-                            .duration(duration(80.)),
-                    )
-                    .child(
-                        view()
-                            .absolute()
-                            .top(px(-2.))
-                            .left(move || {
-                                Length::from(px((threshold() * 10.0).clamp(0.0, 1.0) * 182.))
-                            })
-                            .w(px(2.))
-                            .h(px(10.))
-                            .rounded_full()
-                            .bg(rgb(t.fg)),
+                            .duration(duration(75.)),
                     ),
             )
             .child(
                 view()
-                    .w(px(62.))
+                    .w(px(68.))
                     .items_end()
                     .child(dynamic(move || {
                         line(format!("{:.4}", level.get()), 12., t.subtle)
@@ -3568,7 +3719,7 @@ fn level_bar_row(level: Signal<f32>, threshold: impl Fn() -> f32 + Copy + 'stati
     )
 }
 
-pub fn silence_section(s: Studio, level: Signal<f32>) -> View {
+pub fn silence_section(s: Studio, level: Signal<f32>, subtitle_level: Signal<f32>) -> View {
     let t = theme();
     view()
         .child(
@@ -3589,46 +3740,33 @@ pub fn silence_section(s: Studio, level: Signal<f32>) -> View {
                     .update(|p| p.silence.dictation_enabled = !p.silence.dictation_enabled)
             },
         ))
-        .child(when(
-            move || s.prefs.with(|p| p.silence.dictation_enabled),
-            move || {
-                slide(
-                    view()
-                        .child(panels::slider(
-                            "静音时间",
-                            (1000, 30_000, 500),
-                            5000,
-                            move || s.prefs.with(|p| p.silence.dictation_ms as i32),
-                            move |v| s.prefs.update(|p| p.silence.dictation_ms = v as u32),
-                            1000,
-                            |v| format!("{:.1} 秒", v as f32 / 1000.),
-                        ))
-                        .child(panels::slider(
-                            "静音阈值",
-                            (1, 1000, 1),
-                            1,
-                            move || {
-                                s.prefs
-                                    .with(|p| (p.silence.dictation_threshold * 10_000.).round() as i32)
-                            },
-                            move |v| {
-                                s.prefs
-                                    .update(|p| p.silence.dictation_threshold = v as f32 / 10_000.)
-                            },
-                            10_000,
-                            |v| format!("{:.4}", v as f32 / 10_000.),
-                        ))
-                        .child(level_bar_row(level, move || {
-                            s.prefs.with(|p| p.silence.dictation_threshold)
-                        })),
-                    -4.,
-                    true,
-                    160.,
-                )
-            },
+        .child(panels::slider(
+            "静音时间",
+            (1000, 30_000, 500),
+            5000,
+            move || s.prefs.with(|p| p.silence.dictation_ms as i32),
+            move |v| s.prefs.update(|p| p.silence.dictation_ms = v as u32),
+            1000,
+            |v| format!("{:.1} 秒", v as f32 / 1000.),
         ))
+        .child(panels::slider(
+            "静音阈值",
+            (1, 1000, 1),
+            1,
+            move || {
+                s.prefs
+                    .with(|p| (p.silence.dictation_threshold * 10_000.).round() as i32)
+            },
+            move |v| {
+                s.prefs
+                    .update(|p| p.silence.dictation_threshold = v as f32 / 10_000.)
+            },
+            10_000,
+            |v| format!("{:.4}", v as f32 / 10_000.),
+        ))
+        .child(level_bar_row(level))
         .child(
-            view().pt(px(8.)).child(toggle(
+            view().pt(px(12.)).child(toggle(
                 "实时字幕",
                 move || s.prefs.with(|p| p.silence.subtitle_enabled),
                 move || {
@@ -3637,44 +3775,31 @@ pub fn silence_section(s: Studio, level: Signal<f32>) -> View {
                 },
             )),
         )
-        .child(when(
-            move || s.prefs.with(|p| p.silence.subtitle_enabled),
-            move || {
-                slide(
-                    view()
-                        .child(panels::slider(
-                            "静音时间",
-                            (1000, 30_000, 500),
-                            5000,
-                            move || s.prefs.with(|p| p.silence.subtitle_ms as i32),
-                            move |v| s.prefs.update(|p| p.silence.subtitle_ms = v as u32),
-                            1000,
-                            |v| format!("{:.1} 秒", v as f32 / 1000.),
-                        ))
-                        .child(panels::slider(
-                            "静音阈值",
-                            (1, 1000, 1),
-                            1,
-                            move || {
-                                s.prefs
-                                    .with(|p| (p.silence.subtitle_threshold * 10_000.).round() as i32)
-                            },
-                            move |v| {
-                                s.prefs
-                                    .update(|p| p.silence.subtitle_threshold = v as f32 / 10_000.)
-                            },
-                            10_000,
-                            |v| format!("{:.4}", v as f32 / 10_000.),
-                        ))
-                        .child(level_bar_row(level, move || {
-                            s.prefs.with(|p| p.silence.subtitle_threshold)
-                        })),
-                    -4.,
-                    true,
-                    160.,
-                )
-            },
+        .child(panels::slider(
+            "静音时间",
+            (1000, 30_000, 500),
+            5000,
+            move || s.prefs.with(|p| p.silence.subtitle_ms as i32),
+            move |v| s.prefs.update(|p| p.silence.subtitle_ms = v as u32),
+            1000,
+            |v| format!("{:.1} 秒", v as f32 / 1000.),
         ))
+        .child(panels::slider(
+            "静音阈值",
+            (1, 1000, 1),
+            1,
+            move || {
+                s.prefs
+                    .with(|p| (p.silence.subtitle_threshold * 10_000.).round() as i32)
+            },
+            move |v| {
+                s.prefs
+                    .update(|p| p.silence.subtitle_threshold = v as f32 / 10_000.)
+            },
+            10_000,
+            |v| format!("{:.4}", v as f32 / 10_000.),
+        ))
+        .child(level_bar_row(subtitle_level))
 }
 
 fn danger_button(label: &'static str, click: impl Fn() + 'static) -> View {
@@ -3697,10 +3822,12 @@ pub fn diagnostics_panel(s: Studio) -> View {
     let doc = s.document(Page::Dictation);
     let include_content = signal(false);
     let tick = signal(0u64);
+    let timer_gen = stored(0u64);
 
     if !s.preview {
         effect(move || {
             let Some(deadline) = s.content_diag_until.get() else {
+                timer_gen.replace(timer_gen.get().wrapping_add(1));
                 return;
             };
             let _ = tick.get();
@@ -3708,9 +3835,12 @@ pub fn diagnostics_panel(s: Studio) -> View {
                 s.content_diag_until.set(None);
                 return;
             }
+            let gen_now = timer_gen.get().wrapping_add(1);
+            timer_gen.replace(gen_now);
             spawn(async move {
-                timer(Duration::from_secs(15)).await;
-                if s.content_diag_until.try_get().flatten().is_some()
+                timer(Duration::from_secs(1)).await;
+                if timer_gen.get() == gen_now
+                    && s.content_diag_until.try_get().flatten().is_some()
                     && let Some(n) = tick.try_get()
                 {
                     tick.try_set(n.wrapping_add(1));
@@ -3719,12 +3849,13 @@ pub fn diagnostics_panel(s: Studio) -> View {
         });
     }
 
-    let remaining_minutes = move || -> Option<u64> {
+    let remaining_secs = move || -> Option<u64> {
         let _ = tick.get();
         let deadline = s.content_diag_until.get()?;
         let left = deadline.checked_duration_since(Instant::now())?;
-        Some((left.as_secs() + 59) / 60)
+        Some(left.as_secs())
     };
+    let ctx_debug_open = signal(false);
 
     view()
         .gap(px(22.))
@@ -3746,7 +3877,7 @@ pub fn diagnostics_panel(s: Studio) -> View {
                                 "临时正文日志",
                                 switch(
                                     "临时正文日志",
-                                    move || remaining_minutes().is_some(),
+                                    move || remaining_secs().is_some(),
                                     move || {
                                         if s.content_diag_until.get_untracked().is_some() {
                                             s.content_diag_until.set(None);
@@ -3763,11 +3894,13 @@ pub fn diagnostics_panel(s: Studio) -> View {
                             )),
                         )
                         .child(dynamic(move || {
-                            if let Some(mins) = remaining_minutes() {
+                            if let Some(secs) = remaining_secs() {
+                                let mins = secs / 60;
+                                let rem = secs % 60;
                                 line(
-                                    format!("包含输入文本，将在 {mins} 分钟内自动关闭。"),
+                                    format!("包含输入文本，剩余 {mins:02}:{rem:02} 自动关闭。"),
                                     12.,
-                                    0xd97706,
+                                    t.warn,
                                 )
                                 .into_element()
                             } else {
@@ -3873,17 +4006,180 @@ pub fn diagnostics_panel(s: Studio) -> View {
                         row(
                             "当前软件上下文",
                             secondary("打开调试窗口", move || {
-                                if s.try_go(Page::Developer) {
-                                    s.tab.set(2);
-                                }
+                                ctx_debug_open.set(true);
                             }),
                         )
                         .tooltip(line(
-                            "前往开发者运行记录检查软件上下文与听写诊断信息。",
+                            "打开独立置顶的当前软件上下文调试窗，实时抓拍前台软件的 UIA / OCR 识别结果。",
                             12.,
                             t.fg,
                         )),
                     )
+                    .child(dynamic(move || {
+                        if !ctx_debug_open.get() || s.preview {
+                            return view().into_element();
+                        }
+                        let cap_text = signal(String::from("点击下方「立即抓拍」或在目标软件激活后延时抓拍前台上下文。"));
+                        let cap_meta = signal(String::new());
+                        let cap_busy = signal(false);
+                        let cap_delay = signal(true);
+                        let trigger_capture = move || {
+                            if cap_busy.get_untracked() {
+                                return;
+                            }
+                            cap_busy.set(true);
+                            let wait_ms = if cap_delay.get_untracked() { 2000 } else { 0 };
+                            if wait_ms > 0 {
+                                cap_meta.set("2 秒后抓拍前台窗口，请切换到目标软件…".into());
+                            } else {
+                                cap_meta.set("正在抓拍前台软件上下文…".into());
+                            }
+                            let prefs = s.prefs.get_untracked();
+                            spawn(async move {
+                                if wait_ms > 0 {
+                                    timer(Duration::from_millis(wait_ms)).await;
+                                }
+                                let started = Instant::now();
+                                let res = nsh_core::element::blocking(move || {
+                                    #[cfg(windows)]
+                                    {
+                                        let Some((hwnd, app)) = crate::context::top_external_window() else {
+                                            return Err("未检测到外部前台窗口".to_owned());
+                                        };
+                                        let app_name = app.unwrap_or_else(|| "未知软件".into());
+                                        if crate::context::sensitive(&app_name)
+                                            || prefs.context_blocked(&app_name)
+                                        {
+                                            return Ok((app_name, String::new()));
+                                        }
+                                        let raw = match crate::context::capture_or_recognize_window(
+                                            hwnd,
+                                            &app_name,
+                                            false,
+                                            || true,
+                                        )? {
+                                            crate::context::WindowOcrStage::Ready(t) => {
+                                                t.unwrap_or_default()
+                                            }
+                                            crate::context::WindowOcrStage::DeferredPlugin(_) => {
+                                                String::new()
+                                            }
+                                        };
+                                        let text = if prefs.allow_unredacted || raw.is_empty() {
+                                            raw
+                                        } else {
+                                            redact_diag_line(&raw)
+                                        };
+                                        Ok((app_name, text))
+                                    }
+                                    #[cfg(not(windows))]
+                                    {
+                                        let _ = prefs;
+                                        Err("当前平台暂不支持前台上下文实时抓拍".to_owned())
+                                    }
+                                })
+                                .await;
+                                cap_busy.try_set(false);
+                                let ms = started.elapsed().as_millis();
+                                match res {
+                                    Ok(Ok((app_name, body))) => {
+                                        cap_meta.try_set(format!(
+                                            "来源：{app_name} · 耗时 {ms} ms · {} 字符",
+                                            body.chars().count()
+                                        ));
+                                        cap_text.try_set(if body.trim().is_empty() {
+                                            "（未提取到可见文本或命中敏感窗口保护）".into()
+                                        } else {
+                                            body
+                                        });
+                                    }
+                                    Ok(Err(e)) => {
+                                        cap_meta.try_set(format!("抓拍失败：{e}"));
+                                    }
+                                    Err(e) => {
+                                        cap_meta.try_set(format!("抓拍任务异常：{e}"));
+                                    }
+                                }
+                            });
+                        };
+                        let mut attrs = WindowAttributes::default();
+                        attrs.level = Some(nsh_core::desktop::WindowLevel::Floating);
+                        attrs.resizable = Some(true);
+                        desk::window()
+                            .id("active-app-context-debug")
+                            .title(crate::i18n::t("当前软件上下文调试").into_owned())
+                            .attributes(attrs)
+                            .default_size(size(px(520.), px(460.)))
+                            .open(true)
+                            .on_open_change(move |e| {
+                                if !e.open {
+                                    ctx_debug_open.set(false);
+                                }
+                            })
+                            .content(move || {
+                                let wt = theme();
+                                view()
+                                    .flex_1()
+                                    .flex_col()
+                                    .p(px(16.))
+                                    .gap(px(10.))
+                                    .bg(rgb(wt.bg))
+                                    .child(
+                                        view()
+                                            .flex_row()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(8.))
+                                            .child(
+                                                line("当前软件上下文实时调试", 14., wt.fg)
+                                                    .font_weight(FontWeight::SEMIBOLD),
+                                            )
+                                            .child(
+                                                view()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap(px(8.))
+                                                    .child(
+                                                        checkbox(
+                                                            "延时 2 秒切窗",
+                                                            move || cap_delay.get(),
+                                                            move || cap_delay.update(|v| *v = !*v),
+                                                        ),
+                                                    )
+                                                    .child(line("延时 2 秒切窗", 12., wt.muted))
+                                                    .child(
+                                                        button("立即抓拍", true, trigger_capture)
+                                                            .h(px(28.))
+                                                            .disabled(move || cap_busy.get()),
+                                                    ),
+                                            ),
+                                    )
+                                    .child(dynamic(move || {
+                                        let m = cap_meta.get();
+                                        if m.is_empty() {
+                                            view().into_element()
+                                        } else {
+                                            line(m, 12., wt.muted).into_element()
+                                        }
+                                    }))
+                                    .child(
+                                        scroll()
+                                            .flex_1()
+                                            .min_h(px(0.))
+                                            .rounded(px(6.))
+                                            .border_1()
+                                            .border_color(rgb(wt.line))
+                                            .bg(rgb(wt.surface))
+                                            .child(view().p(px(12.)).child(dynamic(move || {
+                                                text(cap_text.get())
+                                                    .font_family(MONO_FONT)
+                                                    .text_size(px(12.))
+                                                    .text_color(rgb(wt.fg))
+                                            }))),
+                                    )
+                            })
+                            .into_element()
+                    }))
                     .child(dynamic(move || {
                         let busy = s.busy.get();
                         let recording = busy == Some((Page::Dictation, Activity::Mic));
@@ -3941,7 +4237,7 @@ pub fn diagnostics_panel(s: Studio) -> View {
                                             view().into_element()
                                         } else {
                                             text(lines.join("\n"))
-                                                .font_family("Consolas, monospace")
+                                                .font_family(MONO_FONT)
                                                 .text_size(px(11.5))
                                                 .text_color(rgb(t.muted))
                                                 .into_element()

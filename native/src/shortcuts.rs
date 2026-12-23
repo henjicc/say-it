@@ -775,7 +775,7 @@ fn set_binding(s: Studio, i: usize, update: impl FnOnce(&mut Binding)) -> bool {
             true
         }
         Err(message) => {
-            s.message.set(message);
+            s.shortcut_conflict.set(Some(message));
             false
         }
     }
@@ -792,7 +792,7 @@ pub fn format_key(key: &str) -> String {
     }
 }
 
-fn label(key: &str) -> String {
+pub(crate) fn label(key: &str) -> String {
     if key.trim().is_empty() {
         return "点击设置".into();
     }
@@ -2072,7 +2072,7 @@ fn recorder(s: Studio, i: usize, guide: bool) -> View {
                 validate_hotkeys(&p.shortcuts, &keys, &caption, &p.profiles, host_os())
             }) {
                 Err(e) => {
-                    s.message.set(e);
+                    s.shortcut_conflict.set(Some(e));
                     cancel();
                 }
                 Ok(()) => {
@@ -2285,34 +2285,54 @@ pub fn rows(s: Studio) -> View {
             cfg!(windows) || s.prefs.with_untracked(|p| p.shortcuts.0[0].hold),
             |v| v.child(row("触发方式", mode(s, 0, false))),
         )
-        .child(row(
-            "备用快捷键",
-            secondary("＋  添加备用快捷键", move || {
-                reveal();
-                s.prefs.update(|p| {
-                    let hold = p.shortcuts.0[0].hold;
-                    p.shortcuts.0.push(Binding {
-                        key: String::new(),
-                        hold,
+        .child(
+            row(
+                "备用快捷键",
+                secondary("＋  添加备用快捷键", move || {
+                    reveal();
+                    s.prefs.update(|p| {
+                        let hold = p.shortcuts.0[0].hold;
+                        p.shortcuts.0.push(Binding {
+                            key: String::new(),
+                            hold,
+                        })
                     })
                 })
-            })
-            .disabled(move || count.get() >= Shortcuts::LIMIT),
-        ))
+                .disabled(move || count.get() >= Shortcuts::LIMIT),
+            )
+            .tooltip(line(
+                "可添加多个备用快捷键，任一快捷键都能独立启动或停止语音输入。",
+                12.,
+                theme().fg,
+            )),
+        )
         .child(dynamic(move || {
             view().children((1..count.get()).map(move |i| {
                 view()
                     .flex_row()
                     .items_center()
                     .min_h(px(42.))
-                    .gap(px(4.))
+                    .pl(px(14.))
+                    .gap(px(8.))
                     .child(line(format!("备用 {i}"), 12., theme().muted))
-                    .when(
-                        cfg!(windows)
-                            || s.prefs
-                                .with_untracked(|p| p.shortcuts.0.get(i).is_some_and(|b| b.hold)),
-                        |v| v.child(mode(s, i, false)),
-                    )
+                    .child(when(
+                        move || {
+                            s.prefs
+                                .with(|p| p.shortcuts.0.get(i).is_some_and(|b| !b.key.trim().is_empty()))
+                        },
+                        move || {
+                            trigger_mode_dropdown(
+                                s,
+                                Box::new(move || {
+                                    s.prefs
+                                        .with(|p| p.shortcuts.0.get(i).is_some_and(|b| b.hold))
+                                }),
+                                Box::new(move |hold| {
+                                    let _ = set_binding(s, i, |b| b.hold = hold);
+                                }),
+                            )
+                        },
+                    ))
                     .child(
                         view()
                             .flex_1()
@@ -2369,6 +2389,18 @@ pub fn overview(s: Studio) -> View {
     };
     view()
         .child(group("语音输入"))
+        .child(
+            line(
+                if cfg!(target_os = "macos") {
+                    "支持修饰键组合与常用功能键；Caps Lock 在 macOS 上仅支持按一下开关。"
+                } else {
+                    "支持单键（如 Caps Lock、右 Alt、F1-F12）与修饰键组合，可分别设置按一下或按住说话。"
+                },
+                12.,
+                t.subtle,
+            )
+            .pb(px(6.)),
+        )
         .child(row(
             "语音输入",
             view()
@@ -2388,6 +2420,14 @@ pub fn overview(s: Studio) -> View {
                             }),
                         )
                     },
+                ))
+                .child(when(
+                    move || {
+                        !cfg!(windows)
+                            && s.prefs
+                                .with(|p| !p.shortcuts.0[0].key.trim().is_empty() && !p.shortcuts.0[0].hold)
+                    },
+                    move || toggle_badge(true),
                 ))
                 .child(recorder(s, 0, false)),
         ))
@@ -2422,6 +2462,18 @@ pub fn overview(s: Studio) -> View {
                                     }),
                                 )
                             },
+                        ))
+                        .child(when(
+                            move || {
+                                !cfg!(windows)
+                                    && s.prefs.with(|p| {
+                                        p.shortcuts
+                                            .0
+                                            .get(i)
+                                            .is_some_and(|b| !b.key.trim().is_empty() && !b.hold)
+                                    })
+                            },
+                            move || toggle_badge(true),
                         ))
                         .child(recorder(s, i, false)),
                 )
@@ -2467,11 +2519,12 @@ pub fn overview(s: Studio) -> View {
                                             s.message.set(String::new());
                                             s.prefs.set(next);
                                         }
-                                        Err(err) => s.message.set(err),
+                                        Err(err) => s.shortcut_conflict.set(Some(err)),
                                     }
                                 }),
                             ))
                         })
+                        .when(!cfg!(windows), |v| v.child(toggle_badge(true)))
                         .child(profile_recorder(
                             s,
                             1000 + idx,
@@ -2490,7 +2543,7 @@ pub fn overview(s: Studio) -> View {
                                 if let Err(err) =
                                     s.prefs.with_untracked(|p| validate_profile_key(p, &target, &key))
                                 {
-                                    s.message.set(err);
+                                    s.shortcut_conflict.set(Some(err));
                                     return;
                                 }
                                 s.message.set(String::new());

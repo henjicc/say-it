@@ -46,7 +46,6 @@ const ITEMS: &[Hit] = &[
         "深度思考",
         "提问 思考档位 reasoning",
     ),
-    #[cfg(windows)]
     hit(
         Page::Assistant,
         2,
@@ -79,7 +78,6 @@ const ITEMS: &[Hit] = &[
         "自动识别意图",
         "选区改写 翻译 查词 智能助手 触发范围 允许自动触发 忽略软件名单 intent",
     ),
-    #[cfg(windows)]
     hit(
         Dictation,
         1,
@@ -468,8 +466,16 @@ const ITEMS: &[Hit] = &[
         "毛玻璃 悬浮窗 底色强度 边框强度 材质 glass blur tint border",
     ),
     hit(
+        Models,
+        4,
+        "阿里云百炼",
+        "模型与服务",
+        "阿里云百炼",
+        "阿里云 百炼 DashScope bailian API Key 识别 翻译 大模型 同传",
+    ),
+    hit(
         Settings,
-        0,
+        4,
         "外部 AI 连接（MCP）",
         "外部 AI 连接（MCP）",
         "启用本地 MCP 服务",
@@ -563,7 +569,12 @@ impl Target {
         if !s.try_go(item.page) {
             return;
         }
-        s.tab.set(item.tab);
+        let tab = if item.label == "外部 AI 连接（MCP）" && s.layout.get_untracked() != Layout::Pro {
+            0
+        } else {
+            item.tab
+        };
+        s.tab.set(tab);
         self.hit.set(Some(item));
     }
     pub fn section(self, page: Page, tab: usize) {

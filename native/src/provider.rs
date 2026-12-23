@@ -198,7 +198,7 @@ pub(crate) fn secret_field(
                             generation.update(|n| *n += 1);
                             let token = generation.get_untracked();
                             spawn(async move {
-                                timer(std::time::Duration::from_millis(650)).await;
+                                timer(std::time::Duration::from_millis(500)).await;
                                 if generation.try_get() == Some(token) {
                                     commit()
                                 }
@@ -471,11 +471,24 @@ fn model_row(s: Studio, m: &'static cloud::registry::ModelInfo) -> View {
         .hover(move |v| v.bg(rgb(t.hover)))
         .opacity(move || if disabled() { 0.5_f32 } else { 1. })
         .child(
-            line(&m.label, 13.5, t.fg)
-                .truncate()
-                .min_w(px(0.))
+            view()
                 .flex_1()
-                .tooltip(line(&m.label, 13., t.fg)),
+                .min_w(px(0.))
+                .gap(px(1.))
+                .child(
+                    line(&m.label, 13.5, t.fg)
+                        .truncate()
+                        .tooltip(line(&m.label, 13., t.fg)),
+                )
+                .when(m.label != m.id, |v| {
+                    v.child(
+                        text(m.id.clone())
+                            .font_family(MONO_FONT)
+                            .text_size(px(11.))
+                            .text_color(rgb(t.faint))
+                            .truncate(),
+                    )
+                }),
         )
         .when(price.is_some(), |v| v.child(price_badge(price)))
         .child(mode_badge(m.category == "realtime"))
@@ -485,9 +498,14 @@ fn model_row(s: Studio, m: &'static cloud::registry::ModelInfo) -> View {
                 move || s.prefs.with(|p| p.visible_asr(m)),
                 move || {
                     if !untracked(disabled) {
+                        let next = !s.prefs.with_untracked(|p| p.visible_asr(m));
                         s.prefs.update(|p| {
-                            p.asr_visibility.insert(m.id.clone(), !p.visible_asr(m));
-                        })
+                            p.asr_visibility.insert(m.id.clone(), next);
+                        });
+                        if !next {
+                            s.toast_undo.set(Some((m.id.clone(), m.label.clone())));
+                            s.message.set(format!("已隐藏 {}", m.label));
+                        }
                     }
                 },
             )
@@ -1075,7 +1093,8 @@ fn llm_group(
                             .disabled(disabled),
                         )
                     })
-                    .child(
+                    .child({
+                        let label_for_cb = label_title.clone();
                         switch(
                             &label_title,
                             move || shown,
@@ -1093,17 +1112,25 @@ fn llm_group(
                                     &pid.get(),
                                     &mid_toggle,
                                 );
+                                let key_undo = key.clone();
+                                let label_undo = label_for_cb.clone();
                                 s.update_models(|p| {
                                     p.asr_visibility.insert(key, !shown);
                                     p.sync_provider_services();
                                 });
-                                if is_default {
-                                    s.message.set("已隐藏原默认模型，可在供应商列表重新开启或在「用途」重选".into());
+                                if shown {
+                                    let msg = if is_default {
+                                        format!("已隐藏原默认模型 {label_undo}")
+                                    } else {
+                                        format!("已隐藏 {label_undo}")
+                                    };
+                                    s.toast_undo.set(Some((key_undo, label_undo)));
+                                    s.message.set(msg);
                                 }
                             },
                         )
-                        .disabled(disabled),
-                    )
+                        .disabled(disabled)
+                    })
             }))
         }))
 }
@@ -1296,18 +1323,28 @@ pub fn panel(s: Studio, tab: usize, all: bool) -> View {
                     }))
                 })
                 .when(all, |v| {
-                    v.child(
-                        segments(
-                            if both {
-                                &["已隐藏", "全部", "实时", "非实时"]
-                            } else {
-                                &["已隐藏", "全部"]
-                            },
-                            move || filter.get(),
-                            move |i| filter.set(i),
-                        )
-                        .w(px(if both { 242. } else { 136. })),
-                    )
+                    v.child(dynamic(move || {
+                        let (hidden_n, all_n) = s.prefs.with(|p| {
+                            let all_n = cloud::models().filter(|m| m.provider_id == id).count();
+                            let hidden_n = cloud::models()
+                                .filter(|m| m.provider_id == id && !p.visible_asr(m))
+                                .count();
+                            (hidden_n, all_n)
+                        });
+                        let labels: Vec<String> = if both {
+                            vec![
+                                format!("未显示 {hidden_n}"),
+                                format!("全部 {all_n}"),
+                                "实时".into(),
+                                "非实时".into(),
+                            ]
+                        } else {
+                            vec![format!("未显示 {hidden_n}"), format!("全部 {all_n}")]
+                        };
+                        let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
+                        segments(&refs, move || filter.get(), move |i| filter.set(i))
+                            .w(px(if both { 276. } else { 164. }))
+                    }))
                 })
                 .child(
                     view()
@@ -1451,7 +1488,14 @@ pub fn panel(s: Studio, tab: usize, all: bool) -> View {
                                                     s.prefs.update(|p| {
                                                         p.asr_visibility
                                                             .insert(m.id.into(), value);
-                                                    })
+                                                    });
+                                                    if !value {
+                                                        s.toast_undo.set(Some((
+                                                            m.id.into(),
+                                                            m.label.into(),
+                                                        )));
+                                                        s.message.set(format!("已隐藏 {}", m.label));
+                                                    }
                                                 })
                                                 .disabled(disabled),
                                             )
@@ -1508,15 +1552,21 @@ pub fn panel(s: Studio, tab: usize, all: bool) -> View {
                                     .hover(move |v| v.bg(rgb(t.hover)))
                                     .opacity(move || if disabled() { 0.5_f32 } else { 1. })
                                     .child(line(&label, 13.5, t.fg).truncate().min_w(px(0.)).flex_1())
-                                    .child(
+                                    .child({
+                                        let lbl_for_cb = label.clone();
                                         switch(&label, checked, move || {
                                             let next = !untracked(checked);
                                             s.prefs.update(|p| {
                                                 p.asr_visibility.insert(mid_slot.get(), next);
                                             });
+                                            if !next {
+                                                let lbl = lbl_for_cb.clone();
+                                                s.toast_undo.set(Some((mid_slot.get(), lbl.clone())));
+                                                s.message.set(format!("已隐藏 {lbl}"));
+                                            }
                                         })
-                                        .disabled(disabled),
-                                    )
+                                        .disabled(disabled)
+                                    })
                             }))
                         }))
                 },
@@ -1729,7 +1779,7 @@ fn acp_connection_group(s: Studio, cp_id: String, simple: bool) -> View {
             let (status_text, status_color) = if snap.ready {
                 (format!("已就绪 · {agent_desc}"), t.success)
             } else if snap.auth_required {
-                ("需先登录".to_owned(), 0xd97706)
+                ("需先登录".to_owned(), t.warn)
             } else {
                 ("尚未连接".to_owned(), t.subtle)
             };
@@ -1987,7 +2037,7 @@ fn acp_connection_group(s: Studio, cp_id: String, simple: bool) -> View {
                 })
                 .when(is_claude, |v| {
                     v.child(
-                        line("提示：通过 Claude Code 接入时请遵守 Anthropic 相关订阅与使用政策；「说吧！」仅调用官方未修改适配器，不存储任何账号凭据。", 12., 0xd97706)
+                        line("提示：通过 Claude Code 接入时请遵守 Anthropic 相关订阅与使用政策；「说吧！」仅调用官方未修改适配器，不存储任何账号凭据。", 12., t.warn)
                             .line_height(nsh_core::LineHeight::Multiple(1.5))
                             .pt(px(8.)),
                     )
@@ -2436,22 +2486,33 @@ pub fn llm_picker_dialog(s: Studio) -> View {
                                     }),
                             )
                             .when(price.is_some(), |v| v.child(price_badge(price)))
-                            .child(switch(&entry.label, move || shown, move || {
-                                let is_default = shown
-                                    && s.prefs.with_untracked(|p| {
-                                        let svc_id = format!("provider:{pid_item}:{mid}");
-                                        p.default_service().is_some_and(|svc| svc.id == svc_id)
+                            .child({
+                                let lbl_for_cb = entry.label.clone();
+                                switch(&entry.label, move || shown, move || {
+                                    let is_default = shown
+                                        && s.prefs.with_untracked(|p| {
+                                            let svc_id = format!("provider:{pid_item}:{mid}");
+                                            p.default_service().is_some_and(|svc| svc.id == svc_id)
+                                        });
+                                    let key =
+                                        application::Preferences::llm_visibility_key(&pid_item, &mid);
+                                    let key_undo = key.clone();
+                                    let lbl_undo = lbl_for_cb.clone();
+                                    s.update_models(|p| {
+                                        p.asr_visibility.insert(key, !shown);
+                                        p.sync_provider_services();
                                     });
-                                let key =
-                                    application::Preferences::llm_visibility_key(&pid_item, &mid);
-                                s.update_models(|p| {
-                                    p.asr_visibility.insert(key, !shown);
-                                    p.sync_provider_services();
-                                });
-                                if is_default {
-                                    s.message.set("已隐藏原默认模型，可在供应商模型列表重新开启或在「用途」重选".into());
-                                }
-                            }))
+                                    if shown {
+                                        let msg = if is_default {
+                                            format!("已隐藏原默认模型 {lbl_undo}")
+                                        } else {
+                                            format!("已隐藏 {lbl_undo}")
+                                        };
+                                        s.toast_undo.set(Some((key_undo, lbl_undo)));
+                                        s.message.set(msg);
+                                    }
+                                })
+                            })
                     }))
                 }),
             ))
@@ -2781,40 +2842,48 @@ fn advanced(s: Studio) -> View {
             move || {
                 slide(
                     view()
-                        .child(row(
-                            "语种提示",
-                            view().flex_row().gap(px(12.)).children(
-                                [("zh", "中文"), ("en", "英文"), ("ja", "日文")].map(
-                                    move |(code, name)| {
-                                        view()
-                                            .flex_row()
-                                            .items_center()
-                                            .child(checkbox(
-                                                name,
-                                                move || {
-                                                    s.prefs.with(|p| {
-                                                        p.bailian
-                                                            .language_hints
-                                                            .iter()
-                                                            .any(|v| v == code)
-                                                    })
-                                                },
-                                                move || {
-                                                    s.prefs.update(|p| {
-                                                        let hints = &mut p.bailian.language_hints;
-                                                        if hints.iter().any(|v| v == code) {
-                                                            hints.retain(|v| v != code)
-                                                        } else {
-                                                            hints.push(code.into())
-                                                        }
-                                                    })
-                                                },
-                                            ))
-                                            .child(line(name, 13., t.fg))
-                                    },
+                        .child(
+                            row(
+                                "语种提示",
+                                view().flex_row().gap(px(12.)).children(
+                                    [("zh", "中文"), ("en", "英文"), ("ja", "日文")].map(
+                                        move |(code, name)| {
+                                            view()
+                                                .flex_row()
+                                                .items_center()
+                                                .child(checkbox(
+                                                    name,
+                                                    move || {
+                                                        s.prefs.with(|p| {
+                                                            p.bailian
+                                                                .language_hints
+                                                                .iter()
+                                                                .any(|v| v == code)
+                                                        })
+                                                    },
+                                                    move || {
+                                                        s.prefs.update(|p| {
+                                                            let hints =
+                                                                &mut p.bailian.language_hints;
+                                                            if hints.iter().any(|v| v == code) {
+                                                                hints.retain(|v| v != code)
+                                                            } else {
+                                                                hints.push(code.into())
+                                                            }
+                                                        })
+                                                    },
+                                                ))
+                                                .child(line(name, 13., t.fg))
+                                        },
+                                    ),
                                 ),
-                            ),
-                        ))
+                            )
+                            .tooltip(line(
+                                "勾选主要使用的语种可提升识别准确度；不选则自动检测。",
+                                12.,
+                                t.fg,
+                            )),
+                        )
                         .child(
                             toggle("语义断句", semantic, move || {
                                 s.prefs.update(|p| {
@@ -2891,18 +2960,25 @@ fn advanced(s: Studio) -> View {
                                 t.fg,
                             )),
                         )
-                        .child(row(
-                            "噪声阈值",
-                            editor(
+                        .child(
+                            row(
                                 "噪声阈值",
-                                "",
-                                32.,
-                                move || noise.get(),
-                                move |v| noise.set(v.into()),
+                                editor(
+                                    "噪声阈值",
+                                    "",
+                                    32.,
+                                    move || noise.get(),
+                                    move |v| noise.set(v.into()),
+                                )
+                                .w(px(128.))
+                                .on_blur(apply),
                             )
-                            .w(px(128.))
-                            .on_blur(apply),
-                        )),
+                            .tooltip(line(
+                                "范围 -1.0 至 1.0，数值越高越容易将低声判为静音；留空使用默认值。",
+                                12.,
+                                t.fg,
+                            )),
+                        ),
                     -6.,
                     true,
                     180.,

@@ -15,6 +15,7 @@ pub struct Theme {
     pub faint: u32,
     pub surface: u32,
     pub hover: u32,
+    pub row_hover: u32,
     pub fg: u32,
     pub muted: u32,
     pub line: u32,
@@ -144,6 +145,7 @@ impl Theme {
             stage: mix(bg, 0, if dark { 0.16 } else { 0.022 }),
             strong: mix(bg, edge, if dark { 0.12 } else { 0.085 }),
             hover: mix(bg, edge, if dark { 0.078 } else { 0.045 }),
+            row_hover: mix(bg, edge, if dark { 0.038 } else { 0.036 }),
             line: mix(bg, edge, if dark { 0.085 } else { 0.09 }),
             edge: mix(bg, edge, if dark { 0.16 } else { 0.17 }),
             soft_border: blend(soft, accent, if dark { 34 } else { 28 }),
@@ -375,13 +377,99 @@ pub fn button(label: &str, primary: bool, f: impl Fn() + 'static) -> View {
 pub fn secondary(label: &str, f: impl Fn() + 'static) -> View {
     let t = theme();
     action(label, f)
-        .h(px(28.))
+        .h(px(30.))
         .border_1()
         .border_color(rgb(t.edge))
         .bg(rgb(t.surface))
         .shadow_sm()
-        .child(line(label, 12., t.fg))
+        .child(line(label, 12.5, t.fg))
 }
+
+pub fn danger_text_button(label: &str, f: impl Fn() + 'static) -> View {
+    let t = theme();
+    action(label, f)
+        .h(px(26.))
+        .px(px(8.))
+        .hover(move |v| v.bg(rgb(blend(t.bg, t.err, 10))))
+        .child(line(label, 12., t.err))
+}
+
+pub fn link_button(label: &str, f: impl Fn() + 'static) -> View {
+    let t = theme();
+    action(label, f)
+        .h(px(26.))
+        .px(px(6.))
+        .hover(move |v| v.bg(rgb(t.soft)))
+        .child(line(label, 12., t.accent))
+}
+
+/// 统一视口居中模态确认弹层（对齐 ui/src/components/ui/Modal.tsx + useConfirm.tsx）。
+pub fn confirm_modal_overlay(
+    title: &str,
+    description: impl Into<String>,
+    confirm_label: &str,
+    danger: bool,
+    on_confirm: impl Fn() + 'static,
+    on_cancel: impl Fn() + Copy + 'static,
+) -> AnyElement {
+    let t = theme();
+    let desc = description.into();
+    let confirm_btn = if danger {
+        action(confirm_label, on_confirm)
+            .h(px(30.))
+            .px(px(14.))
+            .rounded(px(6.))
+            .bg(rgb(t.err))
+            .hover(move |v| v.bg(rgb(blend(t.err, 0, 12))))
+            .child(line(confirm_label, 13., WHITE).font_weight(FontWeight::MEDIUM))
+    } else {
+        button(confirm_label, true, on_confirm)
+    };
+    overlay()
+        .on_cancel(on_cancel)
+        .absolute()
+        .inset(px(0.))
+        .z_index(90)
+        .items_center()
+        .justify_center()
+        .p(px(20.))
+        .child(
+            view()
+                .absolute()
+                .inset(px(0.))
+                .bg(rgba(if dark() { 0x000000ad } else { 0x0f172a4d }))
+                .on_press(on_cancel),
+        )
+        .child(
+            view()
+                .w_full()
+                .max_w(px(420.))
+                .rounded(px(10.))
+                .border_1()
+                .border_color(rgb(t.edge))
+                .bg(rgb(t.overlay))
+                .shadow(menu_shadow())
+                .p(px(20.))
+                .gap(px(14.))
+                .child(line(title, 15., t.fg).font_weight(FontWeight::SEMIBOLD))
+                .child(
+                    line(desc, 13., t.muted)
+                        .line_height(LineHeight::Multiple(1.6)),
+                )
+                .child(
+                    view()
+                        .flex_row()
+                        .justify_end()
+                        .items_center()
+                        .gap(px(8.))
+                        .pt(px(4.))
+                        .child(secondary("取消", on_cancel))
+                        .child(confirm_btn),
+                ),
+        )
+        .into_element()
+}
+
 pub fn tool(label: &str, path: &str, f: impl Fn() + 'static) -> View {
     action(label, f)
         .tooltip(line(label, 12., theme().fg))
@@ -468,7 +556,7 @@ pub fn row(label: &str, control: impl IntoElement) -> View {
         .rounded(px(6.))
         .transition_colors()
         .duration(duration(FAST))
-        .hover(move |v| v.bg(rgb(t.hover)))
+        .hover(move |v| v.bg(rgb(t.row_hover)))
         .child(line(label, 13.5, t.fg).min_w(px(0.)))
         .child(control);
     #[cfg(any(windows, target_os = "macos"))]
@@ -567,9 +655,15 @@ pub fn switch(
         .left(px(inset))
         .w(px(dot))
         .h(px(dot))
-        .bg(move || -> AdaptiveColor {
-            rgb(if active.get() { t.control.fg } else { WHITE }).into()
-        })
+        .bg(move || rgb(if active.get() { t.control.fg } else { WHITE }))
+        .shadow([nsh_core::BoxShadow {
+            offset_x: px(0.),
+            offset_y: px(1.),
+            blur: px(2.),
+            spread: px(0.),
+            color: rgba(0x00000033).into(),
+            inset: false,
+        }])
         .rounded_full()
         .transition_transform()
         .duration(duration(FAST))
@@ -878,13 +972,13 @@ pub fn number_input(
     view()
         .relative()
         .w(px(128.))
-        .h(px(32.))
+        .h(px(30.))
         .justify_center()
         .child(
             editor(
                 label,
                 "",
-                32.,
+                30.,
                 move || draft.get().unwrap_or_else(|| read().to_string()),
                 move |v| draft.set(Some(v.to_string())),
             )
@@ -913,7 +1007,7 @@ pub fn number_input(
                         .px(px(0.))
                         .rounded(px(3.))
                         .focusable(false)
-                        .hover(move |v| v.bg(rgb(t.soft)))
+                        .hover(move |v| v.bg(rgb(t.hover)))
                         .child(glyph(art, t.muted, 12.))
                 }),
             ),
@@ -941,20 +1035,24 @@ pub fn editor(
         .multiline(height > 40.)
         .placeholder(placeholder)
         .font_family(FONT)
-        .text_size(px(14.))
+        .text_size(px(13.))
         .line_height(LineHeight::Multiple(1.55))
         .text_color(rgb(t.fg))
         .h(px(height))
         .bg(rgb(t.surface))
-        .rounded(px(8.))
+        .rounded(px(6.))
         .border_1()
-        .border_color(rgb(t.line))
+        .border_color(rgb(t.edge))
         .px(px(12.))
-        .py(px(if height > 40. { 12. } else { 5. }))
+        .py(px(if height > 40. { 10. } else { 4. }))
         .transition_colors()
         .duration(duration(FAST))
-        .hover(move |v| v.border_color(rgb(t.edge)))
-        .focus(move |v| v.border_color(rgb(t.accent)))
+        .hover(move |v| v.border_color(rgb(t.subtle)))
+        .focus(move |v| {
+            v.border_color(rgb(t.accent))
+                .outline(px(2.))
+                .outline_color(rgb(t.soft))
+        })
 }
 pub fn icon(page: Page, color: u32, size: f32) -> impl IntoElement {
     glyph(icon_path(page), color, size)

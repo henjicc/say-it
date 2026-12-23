@@ -68,8 +68,8 @@ pub fn detect_system_locale() -> Locale {
         let primary = lang & 0x03ff;
         let sub = (lang >> 10) & 0x3f;
         if primary == 0x04 {
-            // 0x01 = zh-TW, 0x03 = zh-HK, 0x05 = zh-MO
-            if matches!(sub, 0x01 | 0x03 | 0x05) {
+            // 0x01 = zh-TW, 0x03 = zh-HK, 0x05 = zh-MO, 0x1F = 中性 zh-Hant (0x7C04)
+            if matches!(sub, 0x01 | 0x03 | 0x05 | 0x1F) {
                 Locale::ZhHant
             } else {
                 Locale::ZhHans
@@ -78,19 +78,75 @@ pub fn detect_system_locale() -> Locale {
             Locale::En
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
     {
-        for key in ["LC_ALL", "LC_MESSAGES", "LANG"] {
-            if let Ok(val) = std::env::var(key)
-                && !val.trim().is_empty()
-                && !val.eq_ignore_ascii_case("c")
-                && !val.eq_ignore_ascii_case("posix")
-            {
-                let tag = val.split('.').next().unwrap_or(&val);
-                return resolve(tag);
-            }
+        if let Some(tag) = macos_preferred_language() {
+            return resolve(&tag);
         }
-        Locale::En
+        detect_locale_from_env()
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        detect_locale_from_env()
+    }
+}
+
+#[cfg(not(windows))]
+fn detect_locale_from_env() -> Locale {
+    for key in ["LC_ALL", "LC_MESSAGES", "LANG"] {
+        if let Ok(val) = std::env::var(key)
+            && !val.trim().is_empty()
+            && !val.eq_ignore_ascii_case("c")
+            && !val.eq_ignore_ascii_case("posix")
+        {
+            let tag = val.split('.').next().unwrap_or(&val);
+            return resolve(tag);
+        }
+    }
+    Locale::En
+}
+
+#[cfg(target_os = "macos")]
+fn macos_preferred_language() -> Option<String> {
+    use std::ffi::{CStr, c_char, c_void};
+    #[link(name = "Foundation", kind = "framework")]
+    unsafe extern "C" {}
+    #[link(name = "objc")]
+    unsafe extern "C" {
+        fn objc_getClass(name: *const c_char) -> *mut c_void;
+        fn sel_registerName(name: *const c_char) -> *mut c_void;
+        fn objc_msgSend();
+        fn objc_autoreleasePoolPush() -> *mut c_void;
+        fn objc_autoreleasePoolPop(pool: *mut c_void);
+    }
+    unsafe {
+        let pool = objc_autoreleasePoolPush();
+        let result = (|| -> Option<String> {
+            let cls = objc_getClass(c"NSLocale".as_ptr());
+            if cls.is_null() {
+                return None;
+            }
+            let send_obj: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
+                std::mem::transmute(objc_msgSend as *const ());
+            let send_str: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *const c_char =
+                std::mem::transmute(objc_msgSend as *const ());
+            let langs = send_obj(cls, sel_registerName(c"preferredLanguages".as_ptr()));
+            if langs.is_null() {
+                return None;
+            }
+            let first = send_obj(langs, sel_registerName(c"firstObject".as_ptr()));
+            if first.is_null() {
+                return None;
+            }
+            let utf8 = send_str(first, sel_registerName(c"UTF8String".as_ptr()));
+            if utf8.is_null() {
+                return None;
+            }
+            let s = CStr::from_ptr(utf8).to_str().ok()?.trim();
+            (!s.is_empty()).then(|| s.to_owned())
+        })();
+        objc_autoreleasePoolPop(pool);
+        result
     }
 }
 
@@ -180,6 +236,9 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
     }
     if let Some(n) = s.strip_suffix(" 字") && is_number_token(n) {
         return Some(pick(locale, format!("{n} 字"), format!("{n} chars")));
+    }
+    if let Some(n) = s.strip_suffix(" 毫秒") && is_number_token(n) {
+        return Some(pick(locale, format!("{n} 毫秒"), format!("{n} ms")));
     }
     if let Some(n) = s.strip_suffix(" 秒") && is_number_token(n) {
         return Some(pick(locale, format!("{n} 秒"), format!("{n}s")));
@@ -1242,6 +1301,599 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
             format!("Up to {n} subtitle filter rules"),
         ));
     }
+    if let Some((max, cur)) = split_pattern(s, "字幕过滤规则最多 ", " 条（当前 ", " 条），请删减后再保存。") {
+        return Some(pick(
+            locale,
+            format!("字幕過濾規則最多 {max} 條（目前 {cur} 條），請刪減後再儲存。"),
+            format!("Up to {max} subtitle filter rules (currently {cur}). Remove some before saving."),
+        ));
+    }
+    if let Some(n) = strip_surround(s, "规则文件体积超出上限（", " KB）") {
+        return Some(pick(
+            locale,
+            format!("規則檔案體積超出上限（{n} KB）"),
+            format!("Rule file exceeds size limit ({n} KB)"),
+        ));
+    }
+    if let Some(n) = strip_surround(s, "已达 ", " 条规则上限，未导入新规则") {
+        return Some(pick(
+            locale,
+            format!("已達 {n} 條規則上限，未匯入新規則"),
+            format!("Reached {n}-rule limit; no new rules imported"),
+        ));
+    }
+    if let Some((applied, rest)) = split_pattern(s, "已导入 ", " 条过滤规则（达 ", " 条）")
+        && let Some((max, skipped)) = rest.split_once(" 条上限，略过 ")
+    {
+        return Some(pick(
+            locale,
+            format!("已匯入 {applied} 條過濾規則（達 {max} 條上限，略過 {skipped} 條）"),
+            format!("Imported {applied} rules (limit {max}; skipped {skipped})"),
+        ));
+    }
+    if let Some((lufs, rest)) = split_pattern(s, "LUFS ", "｜RMS ", " dB")
+        && let Some((rms, peak)) = rest.split_once(" dB｜峰值 ")
+    {
+        return Some(pick(
+            locale,
+            format!("LUFS {lufs}｜RMS {rms} dB｜峰值 {peak} dB"),
+            format!("LUFS {lufs} | RMS {rms} dB | Peak {peak} dB"),
+        ));
+    }
+    if let Some(n) = strip_surround(s, "最近 ", " 次成功的语音输入") {
+        return Some(pick(
+            locale,
+            format!("最近 {n} 次成功的語音輸入"),
+            format!("Latest {n} successful dictations"),
+        ));
+    }
+    if let Some(err) = s.strip_prefix("实时翻译失败，原文字幕继续运行。") {
+        let et = sub(err);
+        return Some(pick(
+            locale,
+            format!("即時翻譯失敗，原文字幕繼續執行。{et}"),
+            format!("Live translation failed; source subtitles continue. {et}"),
+        ));
+    }
+    if let Some((model, count)) = split_pattern(
+        s,
+        "将向 ",
+        " 发送以下 ",
+        " 条局部修改，可能产生费用。请确认没有私人内容。",
+    ) {
+        return Some(pick(
+            locale,
+            format!("將向 {model} 傳送以下 {count} 條局部修改，可能產生費用。請確認沒有私人內容。"),
+            format!("Will send these {count} local edits to {model} (fees may apply). Confirm there is no private content."),
+        ));
+    }
+    if let Some(name) = strip_surround(
+        s,
+        "要立即释放“",
+        "”占用的内存和显存吗？模型文件会保留，下次使用时重新加载。正在使用的识别模型会在任务结束后释放。",
+    ) {
+        return Some(pick(
+            locale,
+            format!("要立即釋放「{name}」佔用的記憶體和顯示記憶體嗎？模型檔案會保留，下次使用時重新載入。正在使用的辨識模型會在任務結束後釋放。"),
+            format!("Release RAM/VRAM used by \"{name}\" now? Model files remain on disk and reload on next use. Active ASR models release after the task ends."),
+        ));
+    }
+    if let Some(rest) = s.strip_prefix("合计约占 ") {
+        let (main, eased) = match rest.split_once("（") {
+            Some((a, b)) => (a, Some(b.trim_end_matches('）'))),
+            None => (rest, None),
+        };
+        let (size, mem) = main.split_once(' ').unwrap_or((main, ""));
+        let mem_t = sub(mem);
+        let eased_hant = eased.map(|e| format!("（{}）", sub(e))).unwrap_or_default();
+        let eased_en = eased.map(|e| format!(" ({})", sub(e))).unwrap_or_default();
+        return Some(pick(
+            locale,
+            format!("合計約佔 {size} {mem_t}{eased_hant}"),
+            format!("Total ~{size} {mem_t}{eased_en}"),
+        ));
+    }
+    if let Some(name) = s.strip_suffix(" 已停用，请在本地模型页启用") {
+        return Some(pick(
+            locale,
+            format!("{name} 已停用，請在本機模型頁啟用"),
+            format!("{name} is disabled. Enable it under Local Models."),
+        ));
+    }
+    if let Some((total, rest)) = split_pattern(s, "采样 ", " 次，认出指向 ", " ms")
+        && let Some((hits, rest)) = rest.split_once(" 次；取控件中位 ")
+        && let Some((med, max)) = rest.split_once(" ms，最慢 ")
+    {
+        return Some(pick(
+            locale,
+            format!("取樣 {total} 次，認出指向 {hits} 次；取控制項中位 {med} ms，最慢 {max} ms"),
+            format!("Sampled {total}×, resolved {hits}×; median {med} ms, max {max} ms"),
+        ));
+    }
+    if let Some(ms_v) = strip_surround(s, "没取到（", " ms）") {
+        return Some(pick(
+            locale,
+            format!("沒取到（{ms_v} ms）"),
+            format!("Not found ({ms_v} ms)"),
+        ));
+    }
+    if let Some((n, sec)) = split_pattern(s, "第 ", " 次 · ", " 秒") {
+        return Some(pick(
+            locale,
+            format!("第 {n} 次 · {sec} 秒"),
+            format!("#{n} · {sec}s"),
+        ));
+    }
+    if let Some(err) = s.strip_prefix("取不到：") {
+        let et = sub(err);
+        return Some(pick(
+            locale,
+            format!("取不到：{et}"),
+            format!("Unavailable: {et}"),
+        ));
+    }
+    if let Some((idx, line_txt)) = split_pattern(s, "第 ", " 个字 ｜ ", "") {
+        return Some(pick(
+            locale,
+            format!("第 {idx} 個字 ｜ {line_txt}"),
+            format!("Char #{idx} | {line_txt}"),
+        ));
+    }
+    if let Some((label, pct)) = split_pattern(s, "", "（覆盖 ", "%）") {
+        return Some(pick(
+            locale,
+            format!("{label}（覆蓋 {pct}%）"),
+            format!("{label} ({pct}% coverage)"),
+        ));
+    }
+    if let Some(time) = s.strip_prefix("删除于 ") {
+        let tt = sub(time);
+        return Some(pick(
+            locale,
+            format!("刪除於 {tt}"),
+            format!("Deleted {tt}"),
+        ));
+    }
+    if let Some((name, oldest)) = split_pattern(
+        s,
+        "确定删除“",
+        "”吗？回收站已满，将永久清除最早删除的“",
+        "”。",
+    ) {
+        return Some(pick(
+            locale,
+            format!("確定刪除「{name}」嗎？回收站已滿，將永久清除最早刪除的「{oldest}」。"),
+            format!("Delete \"{name}\"? Trash is full; the oldest item \"{oldest}\" will be permanently removed."),
+        ));
+    }
+    if let Some(name) = strip_surround(s, "确定删除“", "”吗？删除后可在下方回收站找回。") {
+        return Some(pick(
+            locale,
+            format!("確定刪除「{name}」嗎？刪除後可在下方回收站找回。"),
+            format!("Delete \"{name}\"? You can restore it from Trash below."),
+        ));
+    }
+    if let Some(name) = strip_surround(s, "将把“", "”恢复为内置内容，当前改动会被覆盖。") {
+        return Some(pick(
+            locale,
+            format!("將把「{name}」恢復為內建內容，目前改動會被覆蓋。"),
+            format!("Reset \"{name}\" to built-in content? Current changes will be overwritten."),
+        ));
+    }
+    if let Some(count) = strip_surround(s, "只看重点 (", ")") {
+        return Some(pick(
+            locale,
+            format!("只看重點 ({count})"),
+            format!("Highlights ({count})"),
+        ));
+    }
+    if let Some(name) = s.strip_prefix("已隐藏原默认模型 ") {
+        return Some(pick(
+            locale,
+            format!("已隱藏原預設模型 {name}"),
+            format!("Hidden previous default model {name}"),
+        ));
+    }
+    if let Some(name) = s.strip_prefix("已隐藏 ") {
+        return Some(pick(
+            locale,
+            format!("已隱藏 {name}"),
+            format!("Hidden {name}"),
+        ));
+    }
+    if let Some(n) = s.strip_prefix("同声传译 ") {
+        return Some(pick(
+            locale,
+            format!("同步口譯 {n}"),
+            format!("Interpret {n}"),
+        ));
+    }
+    if let Some(n) = strip_surround(s, "修正 ", " 处") {
+        return Some(pick(
+            locale,
+            format!("修正 {n} 處"),
+            format!("{n} corrected"),
+        ));
+    }
+    if let Some((total, ratio)) = split_pattern(s, "共 ", " 句 · 匹配度 ", "%") {
+        return Some(pick(
+            locale,
+            format!("共 {total} 句 · 符合度 {ratio}%"),
+            format!("{total} segments · {ratio}% match"),
+        ));
+    }
+    if let Some(name) = s.strip_prefix("录音已保存：") {
+        return Some(pick(
+            locale,
+            format!("錄音已儲存：{name}"),
+            format!("Recording saved: {name}"),
+        ));
+    }
+    if let Some(n) = strip_surround(s, "已载入 ", " 行") {
+        return Some(pick(
+            locale,
+            format!("已載入 {n} 行"),
+            format!("Loaded {n} lines"),
+        ));
+    }
+    if let Some(rem) = strip_surround(s, "包含输入文本，剩余 ", " 自动关闭。") {
+        return Some(pick(
+            locale,
+            format!("包含輸入文字，剩餘 {rem} 自動關閉。"),
+            format!("Includes transcript text; auto-disables in {rem}."),
+        ));
+    }
+    if let Some(name) = strip_surround(
+        s,
+        "确定要卸载「",
+        "」吗？卸载后会立即释放内存/显存并删除本地模型文件，下次使用需重新下载。",
+    ) {
+        return Some(pick(
+            locale,
+            format!("確定要卸載「{name}」嗎？卸載後會立即釋放記憶體/顯示記憶體並刪除本機模型檔案，下次使用需重新下載。"),
+            format!("Uninstall \"{name}\"? This frees RAM/VRAM and deletes local files; re-download is required for future use."),
+        ));
+    }
+    if let Some(name) = s.strip_prefix("已卸载 ") {
+        return Some(pick(
+            locale,
+            format!("已卸載 {name}"),
+            format!("Uninstalled {name}"),
+        ));
+    }
+    if let Some(ver) = s.strip_prefix("有新版本 v") {
+        return Some(pick(
+            locale,
+            format!("有新版本 v{ver}"),
+            format!("Update available: v{ver}"),
+        ));
+    }
+    if let Some(n) = strip_surround(s, "查看 ", " 项更新") {
+        return Some(pick(
+            locale,
+            format!("檢視 {n} 項更新"),
+            format!("View {n} updates"),
+        ));
+    }
+    if let Some(detail) = s.strip_prefix("发现可更新项：") {
+        let dt = sub(detail);
+        return Some(pick(
+            locale,
+            format!("發現可更新項：{dt}"),
+            format!("Updates available: {dt}"),
+        ));
+    }
+    if let Some(n) = s.strip_suffix(" 个本地模型") && is_number_token(n) {
+        return Some(pick(
+            locale,
+            format!("{n} 個本機模型"),
+            format!("{n} local models"),
+        ));
+    }
+    if let Some(n) = s.strip_suffix(" 个插件") && is_number_token(n) {
+        return Some(pick(
+            locale,
+            format!("{n} 個外掛"),
+            format!("{n} plugins"),
+        ));
+    }
+    if let Some(n) = s.strip_suffix(" 个热词") && is_number_token(n) {
+        return Some(pick(
+            locale,
+            format!("{n} 個熱詞"),
+            format!("{n} hotwords"),
+        ));
+    }
+    if let Some(n) = strip_surround(s, "模型（已选 ", "）") {
+        return Some(pick(
+            locale,
+            format!("模型（已選 {n}）"),
+            format!("Models ({n} selected)"),
+        ));
+    }
+    if let Some(t_str) = strip_surround(s, "已预载（加载耗时 ", "）") {
+        return Some(pick(
+            locale,
+            format!("已預載（載入耗時 {t_str}）"),
+            format!("Preloaded (load time {t_str})"),
+        ));
+    }
+    if let Some(r) = strip_surround(s, "已驻留就绪（", "）") {
+        return Some(pick(
+            locale,
+            format!("已駐留就緒（{r}）"),
+            format!("Resident & ready ({r})"),
+        ));
+    }
+    if let Some(ts) = s.strip_prefix("上次同步 ") {
+        return Some(pick(
+            locale,
+            format!("上次同步 {ts}"),
+            format!("Last synced {ts}"),
+        ));
+    }
+    if let Some(n) = strip_surround(s, "已同步 ", " 个远端模型") {
+        return Some(pick(
+            locale,
+            format!("已同步 {n} 個遠端模型"),
+            format!("Synced {n} remote models"),
+        ));
+    }
+    if let Some((total, rest)) = split_pattern(s, "共 ", " / ", " 项")
+        && let Some((limit, trash)) = rest.split_once(" 个模板 · 回收站 ")
+    {
+        return Some(pick(
+            locale,
+            format!("共 {total} / {limit} 個模板 · 回收站 {trash} 項"),
+            format!("{total} / {limit} templates · {trash} in Trash"),
+        ));
+    }
+    if let Some(name) = s.strip_prefix("当前生效：") {
+        return Some(pick(
+            locale,
+            format!("目前生效：{name}"),
+            format!("Active: {name}"),
+        ));
+    }
+    if let Some((mem, rest)) = split_pattern(s, "这台电脑的", "不够，建议至少 ", "")
+        && let Some((gb, mem2)) = rest.split_once(" GB ")
+    {
+        let mt = sub(mem);
+        let mt2 = sub(mem2);
+        return Some(pick(
+            locale,
+            format!("這台電腦的{mt}不夠，建議至少 {gb} GB {mt2}"),
+            format!("Insufficient {mt} on this device; at least {gb} GB {mt2} recommended"),
+        ));
+    }
+    if let Some(mem) = strip_surround(s, "这台电脑的", "偏小，能用，但可能比较慢") {
+        let mt = sub(mem);
+        return Some(pick(
+            locale,
+            format!("這台電腦的{mt}偏小，能用，但可能比較慢"),
+            format!("Limited {mt} on this device; works but may be slow"),
+        ));
+    }
+    if let Some(m) = strip_surround(s, "纯云端已生效，但尚未配置", "，对应能力暂不可用。") {
+        let mt = sub(m);
+        return Some(pick(
+            locale,
+            format!("純雲端已生效，但尚未設定{mt}，對應能力暫不可用。"),
+            format!("Cloud-Only is active, but {mt} is not configured. That feature is unavailable."),
+        ));
+    }
+    if let Some(n) = strip_surround(
+        s,
+        "本次共记录 ",
+        " 句文字（未录到译后音频），可导出字幕与纯文本。",
+    ) {
+        return Some(pick(
+            locale,
+            format!("本次共記錄 {n} 句文字（未錄到譯後音訊），可匯出字幕與純文字。"),
+            format!("Recorded {n} text segments (no translated audio). Ready to export subtitles and plain text."),
+        ));
+    }
+    if let Some(m) = strip_surround(s, "当前使用 DeepSeek（", "），已按能力自动接入配套服务") {
+        return Some(pick(
+            locale,
+            format!("目前使用 DeepSeek（{m}），已按能力自動接入配套服務"),
+            format!("Using DeepSeek ({m}); companion services are linked automatically"),
+        ));
+    }
+    if let Some(rest) = s.strip_prefix("· ") {
+        let inner = sub(rest);
+        if inner != rest {
+            return Some(format!("· {inner}"));
+        }
+    }
+    if let Some(w) = strip_surround(s, "松开后等待偏长（", "），建议检查识别与润色模型耗时占比。") {
+        return Some(pick(
+            locale,
+            format!("放開後等待偏長（{w}），建議檢查辨識與潤飾模型耗時佔比。"),
+            format!("Long post-release wait ({w}); check ASR and polish model breakdown."),
+        ));
+    }
+    if let Some(p_ms) = strip_surround(
+        s,
+        "智能处理耗时 ",
+        "，可考虑关闭思考档位或切换更快的模型。",
+    ) {
+        return Some(pick(
+            locale,
+            format!("智慧處理耗時 {p_ms}，可考慮關閉思考檔位或切換更快的模型。"),
+            format!("Smart processing took {p_ms}; consider lowering reasoning effort or using a faster model."),
+        ));
+    }
+    if let Some(m) = s.strip_prefix("本次处理模型：") {
+        return Some(pick(
+            locale,
+            format!("本次處理模型：{m}"),
+            format!("Model used: {m}"),
+        ));
+    }
+    if let Some((head, tail)) = s.split_once("，总耗时 ") {
+        let head_t = sub(head);
+        let tail_clean = tail.trim_end_matches('。');
+        if let Some((tot, wait)) = tail_clean
+            .split_once("，松开后等待 ")
+            .or_else(|| tail_clean.split_once("，松开后等 "))
+        {
+            let tt = sub(tot);
+            let wt = sub(wait);
+            return Some(pick(
+                locale,
+                format!("{head_t}，總耗時 {tt}，放開後等待 {wt}。"),
+                format!("{head_t}, total {tt}, post-release {wt}."),
+            ));
+        }
+        let tc = sub(tail_clean);
+        return Some(pick(
+            locale,
+            format!("{head_t}，總耗時 {tc}。"),
+            format!("{head_t}, total {tc}."),
+        ));
+    }
+    if let Some(p) = s.strip_prefix("已融入补充：") {
+        return Some(pick(
+            locale,
+            format!("已融入補充：{p}"),
+            format!("Context applied: {p}"),
+        ));
+    }
+    if let Some((fmt, count)) = split_pattern(s, "", " · ", " 条字幕") {
+        return Some(pick(
+            locale,
+            format!("{fmt} · {count} 條字幕"),
+            format!("{fmt} · {count} subtitles"),
+        ));
+    }
+    if let Some(k) = s.strip_prefix("全局听写 · ") {
+        return Some(pick(
+            locale,
+            format!("全域聽寫 · {k}"),
+            format!("Global Dictation · {k}"),
+        ));
+    }
+    if let Some((a, b)) = split_pattern(s, "", "提示音：", "") {
+        let at = sub(a);
+        let bt = sub(b);
+        return Some(pick(
+            locale,
+            format!("{at}提示音：{bt}"),
+            format!("{at} cue: {bt}"),
+        ));
+    }
+    if let Some((hint, tok)) = split_pattern(s, "", "（插入 ", "）") {
+        let ht = sub(hint);
+        return Some(pick(
+            locale,
+            format!("{ht}（插入 {tok}）"),
+            format!("{ht} (insert {tok})"),
+        ));
+    }
+    if let Some((first, extra)) = split_pattern(s, "", "  (+", " 行)") {
+        return Some(pick(
+            locale,
+            format!("{first}  (+{extra} 行)"),
+            format!("{first}  (+{extra} lines)"),
+        ));
+    }
+    if let Some(name) = s.strip_prefix("显示 ") {
+        return Some(pick(
+            locale,
+            format!("顯示 {name}"),
+            format!("Show {name}"),
+        ));
+    }
+    if let Some(name) = s.strip_prefix("移除 ") {
+        return Some(pick(
+            locale,
+            format!("移除 {name}"),
+            format!("Remove {name}"),
+        ));
+    }
+    if let Some(err) = strip_surround(s, "屏幕文字插件识别失败（", "），已降级为内置文字识别") {
+        return Some(pick(
+            locale,
+            format!("螢幕文字外掛辨識失敗（{err}），已降級為內建文字辨識"),
+            format!("Screen Text plugin failed ({err}); fell back to built-in OCR"),
+        ));
+    }
+    if let Some(code) = strip_surround(s, "拉取远端模型列表失败（HTTP ", "）") {
+        return Some(pick(
+            locale,
+            format!("拉取遠端模型列表失敗（HTTP {code}）"),
+            format!("Failed to fetch remote models (HTTP {code})"),
+        ));
+    }
+    if let Some(pct) = strip_surround(s, "已暂停 ", "%") {
+        return Some(pick(
+            locale,
+            format!("已暫停 {pct}%"),
+            format!("Paused {pct}%"),
+        ));
+    }
+    if let Some(name) = s.strip_prefix("无法安全迁移 ") {
+        return Some(pick(
+            locale,
+            format!("無法安全遷移 {name}"),
+            format!("Unable to safely migrate {name}"),
+        ));
+    }
+    if let Some((name, err)) = split_pattern(s, "备份目标目录已有文件失败（", "）：", "") {
+        return Some(pick(
+            locale,
+            format!("備份目標目錄已有檔案失敗（{name}）：{err}"),
+            format!("Failed to back up existing target file ({name}): {err}"),
+        ));
+    }
+    if let Some(name) = s.strip_suffix(" 校验和不一致，请重新下载") {
+        return Some(pick(
+            locale,
+            format!("{name} 校驗和不一致，請重新下載"),
+            format!("{name} checksum mismatch; please download again"),
+        ));
+    }
+    if let Some((name, err)) = split_pattern(s, "校验 ", " 失败：", "") {
+        return Some(pick(
+            locale,
+            format!("校驗 {name} 失敗：{err}"),
+            format!("Failed to verify {name}: {err}"),
+        ));
+    }
+    if let Some(code) = strip_surround(s, "读取官方模型目录失败（HTTP ", "）") {
+        return Some(pick(
+            locale,
+            format!("讀取官方模型目錄失敗（HTTP {code}）"),
+            format!("Failed to fetch official model catalog (HTTP {code})"),
+        ));
+    }
+    if let Some(hint) = s.strip_suffix(" 仅本次运行，限试说区。") {
+        let ht = sub(hint);
+        return Some(pick(
+            locale,
+            format!("{ht} 僅本次執行，限試說區。"),
+            format!("{ht} This session only (trial box)."),
+        ));
+    }
+    if let Some(hint) = s
+        .strip_suffix(" 仅本次运行生效。")
+        .or_else(|| s.strip_suffix(" 仅本次运行。"))
+    {
+        let ht = sub(hint);
+        return Some(pick(
+            locale,
+            format!("{ht} 僅本次執行生效。"),
+            format!("{ht} This session only."),
+        ));
+    }
+    if let Some((w, h)) = split_pattern(s, "已就绪 · ", " × ", "") {
+        return Some(pick(
+            locale,
+            format!("已就緒 · {w} × {h}"),
+            format!("Ready · {w} × {h}"),
+        ));
+    }
 
     // 常见前缀错误 / 状态消息（"<中文前缀>：<详情>"）
     const ERROR_PREFIXES: &[(&str, &str, &str)] = &[
@@ -1253,6 +1905,7 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
         ("导出失败：", "匯出失敗：", "Export failed: "),
         ("迁移失败：", "遷移失敗：", "Migration failed: "),
         ("重置失败：", "重設失敗：", "Reset failed: "),
+        ("偏好读取失败，已暂停自动保存：", "偏好讀取失敗，已暫停自動儲存：", "Failed to load preferences; auto-save paused: "),
         ("偏好保存失败：", "偏好儲存失敗：", "Failed to save preferences: "),
         ("偏好编码失败：", "偏好編碼失敗：", "Failed to encode preferences: "),
         ("检测连接失败：", "偵測連線失敗：", "Connection check failed: "),
@@ -1265,12 +1918,19 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
         ("处理失败：", "處理失敗：", "Processing failed: "),
         ("播放失败：", "播放失敗：", "Playback failed: "),
         ("无法播放音频：", "無法播放音訊：", "Unable to play audio: "),
+        ("播放历史录音失败：", "播放歷史錄音失敗：", "Failed to play history audio: "),
+        ("启动录音回放失败：", "啟動錄音回放失敗：", "Failed to start audio playback: "),
+        ("读取音频输出配置失败：", "讀取音訊輸出設定失敗：", "Failed to read audio output config: "),
         ("检查麦克风失败：", "檢查麥克風失敗：", "Microphone check failed: "),
         ("无法读取自定义提示音：", "無法讀取自訂提示音：", "Failed to read custom cue: "),
         ("无法使用麦克风：", "無法使用麥克風：", "Unable to use microphone: "),
         ("鼠标手势不可用：", "滑鼠手勢不可用：", "Mouse gestures unavailable: "),
         ("无法读取听写历史，已暂停保存：", "無法讀取聽寫歷史，已暫停儲存：", "Failed to load history; saving paused: "),
         ("历史保存失败：", "歷史儲存失敗：", "Failed to save history: "),
+        ("打开历史数据库失败：", "開啟歷史資料庫失敗：", "Failed to open history database: "),
+        ("保存历史记录失败：", "儲存歷史紀錄失敗：", "Failed to save history entry: "),
+        ("删除历史记录失败：", "刪除歷史紀錄失敗：", "Failed to delete history entry: "),
+        ("保存使用统计失败：", "儲存使用統計失敗：", "Failed to save usage stats: "),
         ("读取文件失败：", "讀取檔案失敗：", "Failed to read file: "),
         ("导入规则失败：", "匯入規則失敗：", "Failed to import rules: "),
         ("导出规则失败：", "匯出規則失敗：", "Failed to export rules: "),
@@ -1281,6 +1941,8 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
         ("不支持的服务类型：", "不支援的服務類型：", "Unsupported service type: "),
         ("读取启动设置失败：", "讀取啟動設定失敗：", "Failed to read startup setting: "),
         ("保存启动设置失败：", "儲存啟動設定失敗：", "Failed to save startup setting: "),
+        ("保存字幕过滤配置失败：", "儲存字幕過濾設定失敗：", "Failed to save subtitle filter settings: "),
+        ("重启应用失败：", "重新啟動應用失敗：", "Failed to restart app: "),
         ("试运行失败：", "試執行失敗：", "Test run failed: "),
         ("关联音视频失败：", "關聯音視訊失敗：", "Failed to link media: "),
         ("读取字幕失败：", "讀取字幕失敗：", "Failed to load subtitles: "),
@@ -1289,9 +1951,21 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
         ("写入诊断包失败：", "寫入診斷包失敗：", "Failed to write diagnostic archive: "),
         ("无法打开录音文件夹：", "無法開啟錄音資料夾：", "Failed to open recordings folder: "),
         ("在线润色失败，已使用识别结果：", "線上潤飾失敗，已使用辨識結果：", "Cloud polish failed; raw transcript used: "),
+        ("本地整理失败，已使用识别结果：", "本機整理失敗，已使用辨識結果：", "Local polish failed; raw transcript used: "),
+        ("本地规则处理失败，已使用识别结果：", "本機規則處理失敗，已使用辨識結果：", "Local rules failed; raw transcript used: "),
+        ("意图执行失败，已按普通听写处理：", "意圖執行失敗，已按普通聽寫處理：", "Intent action failed; fell back to dictation: "),
         ("已保留无标点识别结果：", "已保留無標點辨識結果：", "Kept unpunctuated transcript: "),
+        ("常驻加载失败：", "常駐載入失敗：", "Failed to preload resident model: "),
+        ("重新扫描失败：", "重新掃描失敗：", "Rescan failed: "),
+        ("卸载模型失败（请确认模型未在使用中）：", "卸載模型失敗（請確認模型未在使用中）：", "Failed to uninstall model (make sure it is not in use): "),
+        ("请先配置插件密钥字段：", "請先設定外掛金鑰欄位：", "Please configure plugin secret field: "),
+        ("测试版数据目录不可写：", "測試版資料目錄不可寫入：", "Beta data directory is not writable: "),
+        ("测试版数据目录写入校验失败：", "測試版資料目錄寫入驗證失敗：", "Beta data directory write check failed: "),
+        ("安装包文件名非法：", "安裝套件檔案名稱非法：", "Invalid installer filename: "),
+        ("安装包扩展名与当前平台不匹配：", "安裝套件副檔名與目前平台不相符：", "Installer extension does not match current platform: "),
         ("本地字幕服务已中断：", "本機字幕服務已中斷：", "Local subtitle server interrupted: "),
         ("JSON 格式无效：", "JSON 格式無效：", "Invalid JSON: "),
+        ("失败：", "失敗：", "Failed: "),
     ];
     for &(zh_p, hant_p, en_p) in ERROR_PREFIXES {
         if let Some(detail) = s.strip_prefix(zh_p) {
@@ -1366,6 +2040,34 @@ mod tests {
         assert_eq!(
             t_for(Locale::En, "版本 0.1.0-nsh-beta"),
             "Version 0.1.0-nsh-beta"
+        );
+        assert_eq!(
+            t_for(Locale::En, "只看重点 (3)"),
+            "Highlights (3)"
+        );
+        assert_eq!(
+            t_for(Locale::En, "修正 5 处"),
+            "5 corrected"
+        );
+        assert_eq!(
+            t_for(Locale::En, "共 20 句 · 匹配度 85%"),
+            "20 segments · 85% match"
+        );
+        assert_eq!(
+            t_for(Locale::En, "LUFS -18.2｜RMS -21.0 dB｜峰值 -3.4 dB"),
+            "LUFS -18.2 | RMS -21.0 dB | Peak -3.4 dB"
+        );
+        assert_eq!(
+            t_for(Locale::En, "· 本次处理模型：deepseek-chat"),
+            "· Model used: deepseek-chat"
+        );
+        assert_eq!(
+            t_for(Locale::En, "成功，总耗时 1.2 秒，松开后等待 300 毫秒。"),
+            "Success, total 1.2s, post-release 300 ms."
+        );
+        assert_eq!(
+            t_for(Locale::En, "正在保存录音 仅本次运行生效。"),
+            "Saving audio This session only."
         );
         // 未知用户内容原样保留
         assert_eq!(

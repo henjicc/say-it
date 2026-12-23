@@ -636,10 +636,6 @@ impl Output {
             self.error.set("偏好不可保存，无法更改 OBS 配置。".into());
             return;
         }
-        if action == Action::Remove && self.confirm.get_untracked() != Some(audio) {
-            self.confirm.set(Some(audio));
-            return;
-        }
         if action != Action::Resize {
             self.confirm.set(None)
         }
@@ -746,24 +742,23 @@ pub(super) fn copy_row(s: Studio, label: &str, read: impl Fn() -> String + Copy 
         view()
             .flex_row()
             .items_center()
+            .gap(px(6.))
             .w(px(256.))
-            .h(px(30.))
-            .bg(rgb(t.surface))
-            .rounded(px(7.))
-            .border_1()
-            .border_color(rgb(t.line))
-            .pl(px(12.))
-            .pr(px(4.))
             .child(
-                text(read)
-                    .font_family(FONT)
-                    .text_size(px(13.))
-                    .text_color(rgb(t.fg))
+                editor(label, "正在启动本地服务…", 30., read, |_| {})
+                    .readonly(true)
+                    .font_family(MONO_FONT)
+                    .text_size(px(12.))
                     .flex_1()
-                    .min_w(px(0.))
-                    .truncate(),
+                    .min_w(px(0.)),
             )
-            .child(copy_button(read, s.message).disabled(move || read().is_empty())),
+            .child(
+                copy_button(read, s.message)
+                    .border_1()
+                    .border_color(rgb(t.edge))
+                    .rounded(px(6.))
+                    .disabled(move || read().is_empty()),
+            ),
     )
 }
 
@@ -826,18 +821,10 @@ fn source_actions(s: Studio, audio: bool) -> View {
             }
             let t = theme();
             action(remove, move || o.send(s, Action::Remove, audio))
-                .child(line(
-                    if o.confirm.get() == Some(audio) {
-                        "确认卸载"
-                    } else {
-                        remove
-                    },
-                    12.,
-                    RED,
-                ))
-                .bg(rgb(blend(t.surface, RED, 10)))
+                .child(line(remove, 12., t.err))
+                .bg(rgb(blend(t.surface, t.err, 10)))
                 .border_1()
-                .border_color(rgb(blend(t.surface, RED, 18)))
+                .border_color(rgb(blend(t.surface, t.err, 18)))
                 .h(px(26.))
                 .disabled(move || o.busy.get() || !installed.get())
         }))

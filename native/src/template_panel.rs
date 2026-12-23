@@ -140,15 +140,17 @@ fn picker_row(s: Studio, tab: usize, confirm: Option<Signal<Option<Confirm>>>) -
                     action("删除当前模板", move || {
                         confirm.set(Some(Confirm::Delete))
                     })
+                    .tooltip(line("删除当前模板", 12., theme().fg))
                     .flex_none()
+                    .w(px(28.))
                     .h(px(28.))
+                    .px(px(0.))
                     .disabled(move || c() <= 1)
                     .child(glyph(
                         "M3 6H21M9 6V3H15V6M5 6L6 21H18L19 6M10 10V17M14 10V17",
                         theme().muted,
                         14.,
                     ))
-                    .child(line("删除", 12., theme().muted))
                 } else {
                     button("管理", false, move || {
                         s.modal.set(Some((Page::Assistant, tab)))
@@ -240,32 +242,33 @@ pub fn manage(s: Studio, tab: usize, modal: bool) -> View {
         .child(picker_row(s, tab, Some(confirm)))
         .child(dynamic(move || {
             let Some(op) = confirm.get() else {
-                return view();
+                return view().into_element();
             };
             let name = s.prefs.with(|p| {
                 let c = &p.assistant.templates[tab];
                 c.label(c.active)
             });
-            let (detail, label) = match op {
+            let (title, detail, label, danger) = match op {
                 Confirm::Delete => (
+                    "删除模板",
                     s.prefs
                         .with(|p| p.assistant.templates[tab].delete_message()),
                     "确认删除",
+                    true,
                 ),
                 Confirm::Reset => (
+                    "恢复默认模板",
                     format!("将把“{name}”恢复为内置内容，当前改动会被覆盖。"),
-                    "恢复",
+                    "恢复默认",
+                    false,
                 ),
             };
-            view()
-                .flex_row()
-                .flex_wrap()
-                .items_center()
-                .gap(px(8.))
-                .py(px(8.))
-                .child(line(detail, 12., t.fg).min_w(px(0.)))
-                .child(button("取消", false, move || confirm.set(None)))
-                .child(button(label, true, move || {
+            confirm_modal_overlay(
+                title,
+                &detail,
+                label,
+                danger,
+                move || {
                     confirm.set(None);
                     s.prefs.update(|p| {
                         let c = &mut p.assistant.templates[tab];
@@ -278,7 +281,10 @@ pub fn manage(s: Studio, tab: usize, modal: bool) -> View {
                             }
                         }
                     })
-                }))
+                },
+                move || confirm.set(None),
+            )
+            .into_element()
         }))
         .child(row(
             "模板名称",
@@ -333,7 +339,22 @@ pub fn manage(s: Studio, tab: usize, modal: bool) -> View {
         .child(dynamic(move || {
             let deleted = trash.get();
             view()
-                .when(!deleted.is_empty(), |v| v.child(group("模板回收站")))
+                .when(!deleted.is_empty(), |v| {
+                    v.child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.))
+                            .pt(px(20.))
+                            .pb(px(8.))
+                            .child(glyph(
+                                "M3 6H21M9 6V3H15V6M5 6L6 21H18L19 6M10 10V17M14 10V17",
+                                theme().subtle,
+                                13.,
+                            ))
+                            .child(line("模板回收站", 12., theme().muted)),
+                    )
+                })
                 .children(deleted.into_iter().enumerate().map(move |(i, name)| {
                     row(
                         &name,
@@ -829,16 +850,20 @@ pub fn controls(s: Studio, tab: usize, pro: bool) -> View {
         });
     let body = body.when(tab == 2, |v| {
         #[cfg(windows)]
-        let v = v.child(
-            crate::panels::pref(s, "自动折叠为桌面挂起气泡", |p| {
+        let v = v.child({
+            let row_view = crate::panels::pref(s, "自动折叠为桌面挂起气泡", |p| {
                 &mut p.assistant.auto_fold
-            })
-            .tooltip(line(
-                "移开焦点后自动收起为屏幕右侧气泡，后台继续思考与检索。",
-                12.,
-                theme().fg,
-            )),
-        );
+            });
+            if pro {
+                row_view.tooltip(line(
+                    "移开焦点后自动收起为屏幕右侧气泡，后台继续思考与检索。",
+                    12.,
+                    theme().fg,
+                ))
+            } else {
+                row_view
+            }
+        });
         let v = v
             .child(when(
                 move || {
@@ -910,26 +935,27 @@ pub fn controls(s: Studio, tab: usize, pro: bool) -> View {
                 move || s.prefs.with(|p| p.voice().is_some()),
                 move || {
                     let t = theme();
-                    view()
-                        .child(
-                            toggle(
-                                "回答完成后自动语音播报",
-                                move || s.prefs.with(|p| p.auto_speak()),
-                                move || {
-                                    s.prefs.update(|p| {
-                                        let next = !p.auto_speak();
-                                        p.assistant.auto_speak_enabled = next;
-                                        p.assistant.auto_speak =
-                                            next.then(|| p.service(Task::Ask).map(|v| v.id.clone())).flatten();
-                                    })
-                                },
-                            )
-                            .tooltip(line(
-                                "所选模型配套支持语音合成时，回答生成完毕自动朗读。",
-                                12.,
-                                t.fg,
-                            )),
-                        )
+                    let row_view = toggle(
+                        "回答完成后自动语音播报",
+                        move || s.prefs.with(|p| p.auto_speak()),
+                        move || {
+                            s.prefs.update(|p| {
+                                let next = !p.auto_speak();
+                                p.assistant.auto_speak_enabled = next;
+                                p.assistant.auto_speak =
+                                    next.then(|| p.service(Task::Ask).map(|v| v.id.clone())).flatten();
+                            })
+                        },
+                    );
+                    view().child(if pro {
+                        row_view.tooltip(line(
+                            "所选模型配套支持语音合成时，回答生成完毕自动朗读。",
+                            12.,
+                            t.fg,
+                        ))
+                    } else {
+                        row_view
+                    })
                 },
             ))
             .child(row(

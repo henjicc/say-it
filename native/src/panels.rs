@@ -43,6 +43,7 @@ pub fn tabs(page: Page) -> &'static [&'static str] {
             "原生窗口测试",
             #[cfg(windows)]
             "指向测试",
+            #[cfg(debug_assertions)]
             "本地模型对比",
         ],
         Page::Settings => &["通用与外观", "麦克风与提示音", "引导与关于"],
@@ -155,6 +156,7 @@ pub fn sections(page: Page) -> Vec<(usize, &'static str, &'static str)> {
             "M3 5h18v14H3zM3 10h18M6 7h1m2 0h1",
             #[cfg(windows)]
             POINTER,
+            #[cfg(debug_assertions)]
             "M5 5h14v14H5zM9 9h6v6H9zM9 2v3m6-3v3M9 19v3m6-3v3M2 9h3m-3 6h3m14-6h3m-3 6h3",
         ]
         .into_iter()
@@ -307,11 +309,7 @@ fn ai(s: Studio, pro: bool) -> View {
     view()
         .child(row("启用智能润色", polish_switch(s)))
         .child(when(
-            move || {
-                s.prefs.with(|p| {
-                    p.polish || p.execution == ExecutionMode::Cloud || p.dictation_route().is_some()
-                })
-            },
+            move || s.prefs.with(|p| p.polish),
             move || view().child(dropdown(s, Picker::Polish)),
         ))
         .child(when(
@@ -853,10 +851,63 @@ pub fn dropzone(s: Studio, page: Page, edit: bool) -> View {
                         );
                 }
             } else if let Some(file) = path.get() {
-                return row(
-                    &file.file_name().unwrap_or_default().to_string_lossy(),
-                    secondary("更换", pick),
-                );
+                let fname = file
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned();
+                let size_text = std::fs::metadata(&file)
+                    .ok()
+                    .map(|m| crate::model_list::bytes(m.len()))
+                    .unwrap_or_default();
+                let ext = file
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.to_ascii_uppercase())
+                    .unwrap_or_default();
+                let meta = match (ext.is_empty(), size_text.is_empty()) {
+                    (false, false) => format!("{ext} · {size_text}"),
+                    (false, true) => ext,
+                    (true, false) => size_text,
+                    (true, true) => String::new(),
+                };
+                return view()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(10.))
+                    .p(px(10.))
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(rgb(t.line))
+                    .bg(rgb(t.surface))
+                    .child(
+                        view()
+                            .w(px(32.))
+                            .h(px(32.))
+                            .flex_none()
+                            .rounded(px(6.))
+                            .bg(rgb(t.soft))
+                            .items_center()
+                            .justify_center()
+                            .child(glyph(
+                                "M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Zm0 0v6h6",
+                                t.accent,
+                                16.,
+                            )),
+                    )
+                    .child(
+                        view()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .gap(px(2.))
+                            .child(
+                                raw_line(fname, 13., t.fg)
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .truncate(),
+                            )
+                            .when(!meta.is_empty(), |v| v.child(line(meta, 11.5, t.subtle))),
+                    )
+                    .child(secondary("更换", pick).disabled(move || s.busy.get().is_some()));
             }
             let title = if edit {
                 "导入已有字幕文件"
@@ -978,8 +1029,6 @@ fn trigger(s: Studio, pro: bool) -> View {
                         .px(px(0.))
                         .child(line(label, 12., t.accent)),
                     )
-            } else if s.prefs.with(|p| p.auto_intent && p.dictation_service().is_some()) {
-                view().pb(px(6.)).child(line("选区指令不受最少字数限制。仅使用已授权的可见文字，在线处理可能收费。",12.,t.muted))
             } else {
                 view()
             }
@@ -1114,7 +1163,13 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
                             theme().fg,
                         ))
                     }))
-                    .child(pref(s, "数字规范化（ITN）", |p| &mut p.digits))
+                    .child(when(
+                        move || {
+                            s.prefs
+                                .with(|p| matches!(p.online_asr(Recognition::Dictation), Ok(None)))
+                        },
+                        move || pref(s, "数字规范化（ITN）", |p| &mut p.digits),
+                    ))
                     .child(row(
                         "热词与上下文",
                         dynamic(move || {
@@ -1173,10 +1228,7 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
         (Page::Dictation, 4) => crate::snippet_panel::panel(s, false),
         (Page::Dictation, 5) => crate::profile_panel::panel(s),
         #[cfg(windows)]
-        (Page::Dictation, 6) => crate::gestures::controls(s, true).child(when(
-            move || s.prefs.with(|p| p.mouse_gesture.active() || p.orb.auto_enter),
-            move || auto_enter(s, true),
-        )),
+        (Page::Dictation, 6) => crate::gestures::controls(s, true),
         #[cfg(windows)]
         (Page::Dictation, crate::ime_panel::TAB) => crate::ime_panel::panel(s),
         (Page::Dictation, _) => orb_options(s, pro),
@@ -1240,19 +1292,28 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
                         ))
                     })
             })
-            .child(row(
-                "本地规则",
-                view()
-                    .flex_row()
-                    .items_center()
-                    .child(button("管理", false, move || {
-                        s.modal.set(Some((Page::Lexicon, 1)))
-                    }))
-                    .child(switch(
+            .child(when(
+                move || {
+                    !(page == Page::Captions
+                        && !pro
+                        && s.script.with(|v| !v.trim().is_empty()))
+                },
+                move || {
+                    row(
                         "本地规则",
-                        move || s.prefs.with(|p| p.media_rules),
-                        move || s.prefs.update(|p| p.media_rules = !p.media_rules),
-                    )),
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .child(button("管理", false, move || {
+                                s.modal.set(Some((Page::Lexicon, 1)))
+                            }))
+                            .child(switch(
+                                "本地规则",
+                                move || s.prefs.with(|p| p.media_rules),
+                                move || s.prefs.update(|p| p.media_rules = !p.media_rules),
+                            )),
+                    )
+                },
             ))
             .when(pro, |v| {
                 v.child(view().mt(px(30.)).child(dropzone(s, page, false)))
@@ -1269,7 +1330,37 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
                 v.child(group("触发").pt(px(12.)))
                     .child(crate::shortcuts::caption_row(s))
             })
-            .child(group("识别").pt(px(if pro { 30. } else { 0. })))
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .pt(px(if pro { 30. } else { 0. }))
+                    .pb(px(10.))
+                    .child(line("识别", 12., t.muted))
+                    .when(!pro, |v| {
+                        v.child(dynamic(move || {
+                            let raw = s.prefs.with(|p| p.caption_key.clone());
+                            if raw.trim().is_empty() {
+                                return view();
+                            }
+                            let label = crate::shortcuts::label(&raw);
+                            view()
+                                .rounded(px(4.))
+                                .border_1()
+                                .border_color(rgb(t.line))
+                                .bg(rgb(t.surface))
+                                .px(px(6.))
+                                .py(px(1.))
+                                .child(
+                                    text(label)
+                                        .font_family(MONO_FONT)
+                                        .text_size(px(11.))
+                                        .text_color(rgb(t.muted)),
+                                )
+                        }))
+                    }),
+            )
             .child(dropdown(s, Picker::CaptionSource))
             .child(dropdown(s, Picker::Asr(Recognition::Captions)))
             .when(!pro, |v| {
@@ -1492,7 +1583,7 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
                 )
                 .when(!pro, |v| {
                     v.child(group("会议与纪要"))
-                        .child(dropdown(s, Picker::Asr(Recognition::Recording)))
+                        .child(dropdown(s, Picker::Asr(Recognition::File)))
                         .child(dropdown(s, Picker::Microphone))
                         .child(dropdown(s, Picker::Usage(Task::Summary)))
                         .child(summary_style(s))
@@ -1508,7 +1599,7 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
                             t.fg,
                         )),
                     )
-                    .child(dropdown(s, Picker::Asr(Recognition::Recording)))
+                    .child(dropdown(s, Picker::Asr(Recognition::File)))
                     .child(
                         pref(s, "录后区分说话人", |p| &mut p.diarization_enabled).tooltip(line(
                             "停止录制后自动以文件模式转写并区分发言人。",
@@ -1542,12 +1633,7 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
                             .disabled(
                                 busy.is_some()
                                     || s.prefs.with(|p| {
-                                        p.online_asr(if pro {
-                                            Recognition::File
-                                        } else {
-                                            Recognition::Recording
-                                        })
-                                        .is_err()
+                                        p.online_asr(Recognition::File).is_err()
                                     }),
                             ),
                         }),
@@ -1571,6 +1657,27 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
                         })),
                 ))
             })
+            .child(dynamic(move || {
+                let err = s.meeting_error.get();
+                let warn = s.meeting_warning.get();
+                let saved = s.meeting_saved_path.get();
+                if err.is_empty() && warn.is_empty() && saved.is_none() {
+                    return view();
+                }
+                view()
+                    .gap(px(4.))
+                    .py(px(6.))
+                    .when(!err.is_empty(), |v| v.child(line(err, 12., t.err)))
+                    .when(!warn.is_empty(), |v| v.child(line(warn, 12., t.warn)))
+                    .when_some(saved, |v, p| {
+                        let name = p
+                            .file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                            .into_owned();
+                        v.child(line(format!("录音已保存：{name}"), 12., t.muted))
+                    })
+            }))
             .child(row(
                 if pro {
                     "会议录音"
@@ -1759,7 +1866,7 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
                     &["跟随系统", "浅色", "深色"]
                 },
                 |p| &mut p.theme,
-            ))
+            ).tooltip(line("跟随系统自动切换，或固定使用浅色/深色界面。", 12., t.fg)))
             .when(!pro, |v| {
                 v.child(row(
                     "主题色",
@@ -1776,10 +1883,14 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
                                 .bg(rgb(c))
                                 .hover(move |v| v.bg(rgb(c)).scale(1.1))
                                 .tooltip(line(name, 12., t.fg))
-                                .when(s.prefs.with_untracked(|p| p.colors.accent == c), |v| {
-                                    v.outline(px(2.))
-                                        .outline_offset(px(2.))
-                                        .outline_color(rgb(t.fg))
+                                .outline(px(2.))
+                                .outline_offset(px(2.))
+                                .outline_color(move || -> AdaptiveColor {
+                                    if s.prefs.with(|p| p.colors.accent == c) {
+                                        rgb(t.fg).into()
+                                    } else {
+                                        rgba(0).into()
+                                    }
                                 })
                         }))
                         .items_center()
@@ -1789,25 +1900,35 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
                 ))
             })
             .when(pro, |v| {
-                v.child(row(
-                    "强调色",
-                    color_picker(s, "强调色", ColorSetting::Accent, false),
-                ))
-                .child(row(
-                    "背景色",
-                    segments(
-                        &["柔和背景", "自定义"],
-                        move || s.prefs.with(|p| (!p.colors.soft) as usize),
-                        move |i| s.prefs.update(|p| p.colors.soft = i == 0),
+                v.child(
+                    row(
+                        "强调色",
+                        color_picker(s, "强调色", ColorSetting::Accent, false),
                     )
-                    .w(px(152.)),
+                    .tooltip(line("按钮、选中项、焦点与滑块颜色", 12., t.fg)),
+                )
+                .child(
+                    row(
+                        "背景色",
+                        segments(
+                            &["柔和背景", "自定义"],
+                            move || s.prefs.with(|p| (!p.colors.soft) as usize),
+                            move |i| s.prefs.update(|p| p.colors.soft = i == 0),
+                        )
+                        .w(px(152.)),
+                    )
+                    .tooltip(line("使用柔和背景，或自选背景颜色。", 12., t.fg)),
+                )
+                .child(when(
+                    move || !s.prefs.with(|p| p.colors.soft),
+                    move || {
+                        row(
+                            "背景基色",
+                            color_picker(s, "背景基色", ColorSetting::Background, false),
+                        )
+                        .tooltip(line("用于主窗口、侧栏与悬浮窗口的基础背景", 12., t.fg))
+                    },
                 ))
-                .when(!s.prefs.with_untracked(|p| p.colors.soft), |v| {
-                    v.child(row(
-                        "背景基色",
-                        color_picker(s, "背景基色", ColorSetting::Background, false),
-                    ))
-                })
                 .child(
                     view()
                         .flex_row()
@@ -1828,7 +1949,9 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
                                         .rounded_full()
                                         .h_full()
                                         .w(relative(0.667))
-                                        .bg(rgb(s.prefs.with_untracked(|p| p.colors.accent))),
+                                        .bg(move || -> AdaptiveColor {
+                                            rgb(s.prefs.with(|p| p.colors.accent)).into()
+                                        }),
                                 ),
                         )
                         .child(
@@ -1881,15 +2004,22 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
 
 pub fn mode_switch(s: Studio) -> View {
     view()
-        .child(row(
-            "界面模式",
-            fitted_segments(
-                &["简易模式", "专业模式"],
-                move || s.prefs.with(|p| p.pro as usize),
-                move |i| s.prefs.update(|p| p.pro = i == 1),
+        .child(
+            row(
+                "界面模式",
+                fitted_segments(
+                    &["简易模式", "专业模式"],
+                    move || s.prefs.with(|p| p.pro as usize),
+                    move |i| s.prefs.update(|p| p.pro = i == 1),
+                )
+                .max_w(relative(0.74)),
             )
-            .max_w(relative(0.74)),
-        ))
+            .tooltip(line(
+                "简易模式聚焦常用听写、字幕与转写，专业模式展示全部高级能力。",
+                12.,
+                theme().fg,
+            )),
+        )
         .child(when(
             move || s.prefs.with(|p| p.pro) && s.layout.get() != Layout::Pro,
             move || line("加宽至 800 后恢复专业模式", 12., theme().muted),
@@ -2176,7 +2306,7 @@ fn style(s: Studio) -> View {
         )
     };
     let placement = move || {
-        let locked = computed(move || s.prefs.with(|p| p.broadcast.mode != 0));
+        let locked = computed(move || pro && s.prefs.with(|p| p.broadcast.mode != 0));
         let guard = move |v: View| {
             view().relative().child(v).child(when(
                 move || locked.get(),
@@ -2546,7 +2676,7 @@ fn slider_parts(
             .justify_end()
             .tooltip(line("点击输入数值", 12., t.fg))
             .child(
-                text(move || format(current.get()))
+                text(move || crate::i18n::t(&format(current.get())).into_owned())
                     .font_family(FONT)
                     .text_size(px(12.))
                     .text_color(rgb(t.muted))
@@ -2722,43 +2852,48 @@ fn color_picker(s: Studio, name: &'static str, key: ColorSetting, small: bool) -
             }
         };
         let bad = move || parse_color(&code.get()).is_none_or(|c| !key.valid(c));
-        editor(
-            name,
-            "#FFFFFF",
-            if changing_theme { 28. } else { 30. },
-            move || code.get(),
-            move |v| {
-                code.set(v.into());
-                if let Some(c) = parse_color(v)
-                    && v.trim().trim_start_matches('#').len() == 6
-                    && (in_popup || !changing_theme)
-                {
-                    color.set(c);
-                    if !changing_theme {
-                        s.prefs.update(|p| key.write(p, c))
-                    }
-                }
-            },
-        )
-        .w(px(if changing_theme { 128. } else { 112. }))
-        .py(px(2.))
-        .text_size(px(13.))
-        .border_color(move || -> AdaptiveColor { rgb(if bad() { RED } else { t.edge }).into() })
-        .on_blur(commit)
-        .on_submit(move |_: &str| commit())
-        .tooltip(line(
-            if matches!(key, ColorSetting::Background) {
-                if dark() {
-                    "暗色调需要足够深的背景"
-                } else {
-                    "亮色调需要足够浅的背景"
-                }
-            } else {
+        let err_msg = move || -> &'static str {
+            if parse_color(&code.get()).is_none() {
                 "请输入 3 位或 6 位颜色代码，例如 #369 或 #336699。"
-            },
-            12.,
-            t.fg,
-        ))
+            } else if dark() {
+                "暗色调需要足够深的背景，这个颜色下文字会看不清。"
+            } else {
+                "亮色调需要足够浅的背景，这个颜色下文字会看不清。"
+            }
+        };
+        view()
+            .flex_col()
+            .items_end()
+            .gap(px(2.))
+            .child(
+                editor(
+                    name,
+                    "#FFFFFF",
+                    if changing_theme { 28. } else { 30. },
+                    move || code.get(),
+                    move |v| {
+                        code.set(v.into());
+                        if let Some(c) = parse_color(v)
+                            && v.trim().trim_start_matches('#').len() == 6
+                            && (in_popup || !changing_theme)
+                        {
+                            color.set(c);
+                            if !changing_theme {
+                                s.prefs.update(|p| key.write(p, c))
+                            }
+                        }
+                    },
+                )
+                .w(px(if changing_theme { 128. } else { 112. }))
+                .py(px(2.))
+                .text_size(px(13.))
+                .border_color(move || -> AdaptiveColor {
+                    rgb(if bad() { t.err } else { t.edge }).into()
+                })
+                .on_blur(commit)
+                .on_submit(move |_: &str| commit()),
+            )
+            .child(when(bad, move || line(err_msg(), 11.5, t.err)))
     };
     let size = if small {
         24.

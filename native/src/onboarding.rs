@@ -2,7 +2,6 @@ use crate::{
     application::{CustomProvider, ExecutionMode, Layout, Page, Polish, Recognition, SpeechModel},
     demo,
     engine::{self, Model, Task},
-    model_list,
     packs::Pack,
     picker::{Picker, dropdown},
     provider,
@@ -19,6 +18,56 @@ const STEPS: [&str; 7] = ["欢迎", "准备", "模式", "方案", "偏好", "快
 pub const DIALOG: (Page, usize) = (Page::Settings, 4);
 
 const FOLDER_ICON: &str = "M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z";
+const PAUSE_ICON: &str = "M10 5H7v14h3zM17 5h-3v14h3z";
+const PLAY_ICON: &str = "M6 4v16l14-8z";
+
+pub(crate) fn microphone_permission_denied() -> bool {
+    #[cfg(windows)]
+    {
+        use winreg::RegKey;
+        use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
+        const STORE: &str = r"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone";
+        let denied = |hive, path: &str| {
+            RegKey::predef(hive)
+                .open_subkey(path)
+                .and_then(|key| key.get_value::<String, _>("Value"))
+                .is_ok_and(|value| value.eq_ignore_ascii_case("Deny"))
+        };
+        denied(HKEY_LOCAL_MACHINE, STORE)
+            || denied(HKEY_CURRENT_USER, &format!(r"{STORE}\NonPackaged"))
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+fn open_mic_privacy_settings() {
+    let url = if cfg!(target_os = "macos") {
+        "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone"
+    } else {
+        "ms-settings:privacy-microphone"
+    };
+    spawn(async move {
+        let _ = nsh_core::element::open_url(url).await;
+    });
+}
+
+fn local_polish_vram_hint(rec: engine::residency::Recommendation) -> String {
+    if rec.unified_memory {
+        "本地 AI 润色建议至少 6 GB 可用统一内存；当前设备建议选择轻量极速或改用在线服务。".into()
+    } else {
+        "本地 AI 润色建议至少 6 GB 独立显存；当前显卡不足，建议选择轻量极速或改用在线服务。".into()
+    }
+}
+
+fn format_pack_bytes(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 * 1024 {
+        format!("{:.1} GB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
+    } else {
+        format!("{} MB", (bytes / (1024 * 1024)).max(1))
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum GuideMode {
@@ -204,6 +253,9 @@ struct Guide {
     context: Signal<String>,
     level: Signal<Option<usize>>,
     step_error: Signal<String>,
+    mic_heard: Signal<bool>,
+    mic_error: Signal<Option<String>>,
+    mic_denied: Signal<bool>,
 }
 
 fn title(heading: &str, detail: &str) -> View {
@@ -280,7 +332,7 @@ fn choice(
                 .outline_color(rgb(t.accent))
                 .outline_offset(px(2.))
         })
-        .label(name.to_owned())
+        .label(crate::i18n::t(name).into_owned())
         .on_press(click)
         .child(
             view()
@@ -323,7 +375,13 @@ fn choice(
 fn welcome(s: Studio) -> View {
     let t = theme();
     view()
-        .gap(px(30.))
+        .gap(px(24.))
+        .child(
+            view()
+                .flex_row()
+                .justify_end()
+                .child(view().w(px(144.)).child(dropdown(s, Picker::UiLocale))),
+        )
         .child(
             view()
                 .items_center()
@@ -433,7 +491,6 @@ impl Guide {
     fn prepare(self) -> View {
         let s = self.s;
         let t = theme();
-        let listen = signal(false);
         view()
             .child(title(
                 "收音与目录准备",
@@ -458,9 +515,17 @@ impl Guide {
                                                 .font_weight(FontWeight::SEMIBOLD),
                                         )
                                         .child(dynamic(move || {
-                                            if listen.get() && self.step.get() == 1 {
+                                            if self.mic_denied.get() {
                                                 badge(
-                                                    "测音中",
+                                                    "无麦克风权限",
+                                                    blend(t.bg, t.err, 14),
+                                                    t.err,
+                                                )
+                                            } else if self.mic_heard.get()
+                                                && self.mic_error.with(Option::is_none)
+                                            {
+                                                badge(
+                                                    "收音正常",
                                                     blend(t.bg, t.success, 14),
                                                     t.success,
                                                 )
@@ -471,20 +536,47 @@ impl Guide {
                                 )
                                 .child(dropdown(s, Picker::Microphone))
                                 .child(dynamic(move || {
-                                    if listen.get() && self.step.get() == 1 {
-                                        view().gap(px(6.)).child(crate::cues::meter(s)).child(
-                                            secondary("停止收音测试", move || listen.set(false)),
+                                    if self.mic_denied.get() {
+                                        view()
+                                            .flex_row()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(8.))
+                                            .child(
+                                                line("系统已拒绝麦克风权限", 12., t.err)
+                                                    .flex_1()
+                                                    .min_w(px(0.))
+                                                    .truncate(),
+                                            )
+                                            .child(link_button(
+                                                "打开系统设置",
+                                                open_mic_privacy_settings,
+                                            ))
+                                    } else if let Some(err) = self.mic_error.get() {
+                                        view().child(
+                                            line(format!("无法使用麦克风：{err}"), 12., t.err)
+                                                .truncate(),
                                         )
                                     } else {
                                         view()
                                             .flex_row()
                                             .items_center()
                                             .justify_between()
-                                            .child(line("试着说句话确认设备正常", 12., t.subtle))
-                                            .child(
-                                                secondary("测试收音", move || listen.set(true))
-                                                    .disabled(move || s.busy.get().is_some()),
-                                            )
+                                            .gap(px(10.))
+                                            .child(crate::cues::guide_wave_meter(
+                                                s,
+                                                move || self.step.get() == 1,
+                                                self.mic_heard,
+                                                self.mic_error,
+                                            ))
+                                            .child(dynamic(move || {
+                                                if self.mic_heard.get() {
+                                                    line("已检测到声音", 12., t.success)
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                } else {
+                                                    line("试着说句话确认设备正常", 12., t.muted)
+                                                }
+                                            }))
                                     }
                                 })),
                         ),
@@ -509,8 +601,8 @@ impl Guide {
                                             if st.restart_required {
                                                 badge(
                                                     "需重启生效",
-                                                    blend(t.bg, 0xd97706, 16),
-                                                    0xd97706,
+                                                    blend(t.bg, t.warn, 16),
+                                                    t.warn,
                                                 )
                                             } else if st.is_custom {
                                                 badge("自定义", t.soft, t.accent)
@@ -545,7 +637,7 @@ impl Guide {
                                                             .into_owned()
                                                     });
                                                     text(path)
-                                                        .font_family("Consolas, monospace")
+                                                        .font_family(MONO_FONT)
                                                         .text_size(px(11.5))
                                                         .text_color(rgb(t.muted))
                                                         .flex_1()
@@ -553,26 +645,24 @@ impl Guide {
                                                         .truncate()
                                                 })),
                                         )
-                                        .child(
-                                            secondary("更改", move || {
-                                                self.data_dir_open.set(true);
-                                            })
-                                            .disabled(move || {
-                                                self.data_root.with(|st| st.restart_required)
-                                            }),
-                                        ),
+                                        .child(dynamic(move || {
+                                            if self.data_root.with(|st| st.restart_required) {
+                                                button("立即重启", true, move || s.relaunch())
+                                                    .h(px(30.))
+                                            } else {
+                                                secondary("更改", move || {
+                                                    self.data_dir_open.set(true);
+                                                })
+                                            }
+                                        })),
                                 )
                                 .child(dynamic(move || {
                                     if let Some(notice) =
                                         self.data_root.with(|st| st.fallback_notice.clone())
                                     {
-                                        line(notice, 12., 0xd97706)
+                                        line(notice, 12., t.warn)
                                     } else if self.data_root.with(|st| st.restart_required) {
-                                        line(
-                                            "目录已迁移，重启测试版后生效",
-                                            12.,
-                                            0xd97706,
-                                        )
+                                        line("目录已迁移，重启测试版后生效", 12., t.warn)
                                     } else {
                                         line(
                                             "存放测试版模型权重、日志与录音（与正式版隔离）",
@@ -589,10 +679,11 @@ impl Guide {
     fn mode(self) -> View {
         let s = self.s;
         let t = theme();
-        let local_recommended = untracked(|| {
-            let m = s.available();
-            m.text_engine && m.polish.iter().any(|v| *v != Model::Missing)
-        });
+        let rec = engine::residency::recommend();
+        let local_recommended = rec.picks[0].is_some()
+            && rec
+                .insufficient(crate::packs::Pack::Text(Polish::Balanced))
+                .is_none();
         let cards = [
             (
                 GuideMode::Local,
@@ -643,7 +734,7 @@ impl Guide {
                             .child(line(sub, 12., t.muted))
                             .child(
                                 text(code)
-                                    .font_family("Consolas, monospace")
+                                    .font_family(MONO_FONT)
                                     .text_size(px(10.5))
                                     .text_color(rgb(t.faint)),
                             )
@@ -713,69 +804,273 @@ impl Guide {
     fn pack_download_section(self, heading_idle: &'static str) -> View {
         let s = self.s;
         let t = theme();
-        let current = computed(move || s.downloads.progress.get().map(|v| v.pack));
         let restart_locked = computed(move || self.data_root.with(|st| st.restart_required));
         view()
             .border_t_1()
             .border_color(rgb(t.line))
-            .mt(px(8.))
+            .mt(px(10.))
+            .pt(px(12.))
+            .gap(px(10.))
             .child(when(
                 move || restart_locked.get(),
                 move || {
                     view()
-                        .mt(px(8.))
                         .rounded(px(8.))
                         .border_1()
-                        .border_color(rgb(0xd97706))
-                        .bg(rgb(blend(t.surface, 0xd97706, 10)))
+                        .border_color(rgb(t.warn))
+                        .bg(rgb(blend(t.surface, t.warn, 10)))
                         .px(px(12.))
                         .py(px(8.))
                         .child(line(
-                            "数据目录已变更，需重启测试版生效。为避免模型落入旧目录，请先点「跳过下载」完成引导，重启后再下载。",
+                            "数据目录已变更，需重启测试版生效。为避免模型落入旧目录，请先完成引导并在重启后再下载。",
                             12.,
-                            0xd97706,
+                            t.warn,
                         ))
                 },
             ))
-            .child(row(
-                heading_idle,
-                dynamic(move || {
-                    let models = s.installed.get();
-                    let needed = self
-                        .required()
-                        .into_iter()
-                        .filter(|p| p.status(models) != Model::Current)
-                        .collect::<Vec<_>>();
-                    let nothing = needed.is_empty();
-                    let locked = restart_locked.get();
-                    button(
-                        if nothing {
-                            "已下载"
-                        } else if locked {
-                            "重启后下载"
-                        } else {
-                            "开始下载"
-                        },
-                        true,
-                        move || s.downloads.download(&needed),
+            .child(dynamic(move || {
+                let models = s.installed.get();
+                let req = self.required();
+                let needed = req
+                    .iter()
+                    .copied()
+                    .filter(|p| p.status(models) != Model::Current)
+                    .collect::<Vec<_>>();
+                let all_ready = needed.is_empty();
+                let prog = s.downloads.progress.get();
+                let downloading = prog.is_some();
+                let paused = prog
+                    .as_ref()
+                    .is_some_and(|p| p.command == crate::packs::Command::Pause);
+                let locked = restart_locked.get();
+                let has_err = s
+                    .downloads
+                    .error
+                    .with(|e| e.as_ref().is_some_and(|(p, _)| req.contains(p)));
+                view()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.))
+                    .child(
+                        line(
+                            if all_ready {
+                                "所需模型已就绪"
+                            } else if downloading {
+                                if paused { "下载已暂停" } else { "正在下载模型" }
+                            } else {
+                                heading_idle
+                            },
+                            13.,
+                            t.fg,
+                        )
+                        .font_weight(FontWeight::MEDIUM),
                     )
-                    .disabled(move || nothing || locked || s.downloads.progress.get().is_some())
-                }),
+                    .child(if all_ready {
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(4.))
+                            .child(glyph(CHECK, t.success, 14.))
+                            .child(line("已就绪", 12., t.success).font_weight(FontWeight::MEDIUM))
+                    } else if downloading {
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(4.))
+                            .child(
+                                line(if paused { "已暂停" } else { "下载中" }, 12., t.accent)
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .mr(px(4.)),
+                            )
+                            .child(
+                                tool(
+                                    if paused { "继续下载" } else { "暂停下载" },
+                                    if paused { PLAY_ICON } else { PAUSE_ICON },
+                                    move || {
+                                        s.downloads.command(if paused {
+                                            crate::packs::Command::Run
+                                        } else {
+                                            crate::packs::Command::Pause
+                                        });
+                                    },
+                                )
+                                .w(px(26.))
+                                .h(px(26.)),
+                            )
+                            .child(
+                                tool("取消下载", CLOSE, move || {
+                                    s.downloads.command(crate::packs::Command::Cancel);
+                                })
+                                .w(px(26.))
+                                .h(px(26.)),
+                            )
+                    } else {
+                        button(
+                            if locked {
+                                "重启后下载"
+                            } else if has_err {
+                                "重新下载"
+                            } else {
+                                "开始下载"
+                            },
+                            true,
+                            move || s.downloads.download(&needed),
+                        )
+                        .h(px(28.))
+                        .disabled(move || locked)
+                    })
+            }))
+            .child(dynamic(move || {
+                let models = s.installed.get();
+                let prog = s.downloads.progress.get();
+                let packs = self.required();
+                let mut rows = view().gap(px(8.));
+                for chunk in packs.chunks(2) {
+                    let mut row_view = columns(s).gap(px(10.));
+                    for &pack in chunk {
+                        let manifest = pack.manifest();
+                        let total_bytes: u64 =
+                            manifest.data.files.iter().map(|f| f.size_bytes).sum();
+                        let ready = pack.status(models) == Model::Current;
+                        let active = prog.as_ref().filter(|p| p.pack == pack);
+                        let pct: u64 = if ready {
+                            100
+                        } else if let Some(p) = active {
+                            if total_bytes > 0 {
+                                ((p.bytes as f64 / total_bytes as f64) * 100.0)
+                                    .round()
+                                    .clamp(0.0, 99.0) as u64
+                            } else {
+                                0
+                            }
+                        } else {
+                            0
+                        };
+                        let paused = active
+                            .is_some_and(|p| p.command == crate::packs::Command::Pause);
+                        let status_text = if ready {
+                            "已完成".to_owned()
+                        } else if active.is_some() {
+                            if paused {
+                                format!("已暂停 {pct}%")
+                            } else {
+                                format!("{pct}%")
+                            }
+                        } else {
+                            format_pack_bytes(total_bytes)
+                        };
+                        row_view = row_view.child(
+                            cell(s)
+                                .rounded(px(6.))
+                                .border_1()
+                                .border_color(rgb(t.line))
+                                .bg(rgb(t.surface))
+                                .px(px(12.))
+                                .py(px(10.))
+                                .gap(px(6.))
+                                .child(
+                                    view()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(8.))
+                                        .child(
+                                            line(manifest.name.clone(), 12., t.fg)
+                                                .flex_1()
+                                                .min_w(px(0.))
+                                                .truncate(),
+                                        )
+                                        .child(
+                                            text(crate::i18n::t(&status_text).into_owned())
+                                                .font_family(MONO_FONT)
+                                                .text_size(px(11.5))
+                                                .text_color(rgb(if ready {
+                                                    t.success
+                                                } else {
+                                                    t.muted
+                                                })),
+                                        ),
+                                )
+                                .child(
+                                    view()
+                                        .h(px(4.))
+                                        .w_full()
+                                        .rounded_full()
+                                        .overflow_hidden()
+                                        .bg(rgb(t.line))
+                                        .child(
+                                            view()
+                                                .h_full()
+                                                .w(relative((pct as f32) / 100.0))
+                                                .rounded_full()
+                                                .bg(rgb(if ready {
+                                                    t.success
+                                                } else {
+                                                    t.accent
+                                                })),
+                                        ),
+                                ),
+                        );
+                    }
+                    rows = rows.child(row_view);
+                }
+                rows
+            }))
+            .child(when(
+                move || !self.ready(),
+                move || {
+                    line(
+                        "已有离线安装包？可直接将 .sayit 文件拖入窗口导入",
+                        12.,
+                        t.faint,
+                    )
+                },
             ))
             .child(dynamic(move || {
-                let mut packs = self.required();
-                for pack in current.get().into_iter().chain(s.downloads.queued.get()) {
-                    if !packs.contains(&pack) {
-                        packs.push(pack);
-                    }
+                let req = self.required();
+                if let Some((_, err)) = s
+                    .downloads
+                    .error
+                    .with(|e| e.as_ref().filter(|(p, _)| req.contains(p)).cloned())
+                {
+                    view().child(line(err, 12., t.err))
+                } else {
+                    view()
                 }
-                view().children(packs.into_iter().map(|p| model_list::item(s, p, Default::default(), false)))
             }))
     }
 
     fn local_plan(self) -> View {
         let s = self.s;
         let t = theme();
+        let rec = engine::residency::recommend();
+        let gpu_fits = rec.picks[0].is_some()
+            && rec
+                .insufficient(crate::packs::Pack::Text(Polish::Balanced))
+                .is_none();
+        let full_disabled = rec
+            .insufficient(crate::packs::Pack::Text(Polish::Balanced))
+            .is_some();
+        let full_badge = if gpu_fits {
+            ("推荐", true)
+        } else if full_disabled {
+            (
+                if rec.unified_memory {
+                    "内存偏紧"
+                } else {
+                    "显存不足"
+                },
+                false,
+            )
+        } else {
+            ("高配推荐", false)
+        };
+        let lite_badge = if full_disabled {
+            ("适合本机", true)
+        } else {
+            ("极省资源", true)
+        };
         view()
             .child(
                 view()
@@ -808,7 +1103,7 @@ impl Guide {
                                     .max_w(px(320.))
                                     .child(
                                         text(path)
-                                            .font_family("Consolas, monospace")
+                                            .font_family(MONO_FONT)
                                             .text_size(px(11.5))
                                             .text_color(rgb(t.fg))
                                             .truncate(),
@@ -826,13 +1121,37 @@ impl Guide {
                             ),
                     ),
             )
+            .when(full_disabled, |v| {
+                v.child(
+                    view()
+                        .mb(px(14.))
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.))
+                        .rounded(px(6.))
+                        .bg(rgb(blend(t.surface, t.warn, 12)))
+                        .px(px(14.))
+                        .py(px(10.))
+                        .child(
+                            line(local_polish_vram_hint(rec), 12., t.warn)
+                                .flex_1()
+                                .min_w(px(0.)),
+                        )
+                        .child(link_button("改用在线服务", move || {
+                            self.mode.set(GuideMode::Cloud);
+                            self.step_error.set(String::new());
+                        })),
+                )
+            })
             .child(
                 columns(s)
                     .child(
                         choice(
                             s,
                             "轻量极速",
-                            Some(("极省资源", true)),
+                            Some(lite_badge),
                             move || !self.full.get(),
                             move || self.full.set(false),
                         )
@@ -852,6 +1171,7 @@ impl Guide {
                                 .flex_row()
                                 .items_center()
                                 .justify_between()
+                                .h(px(36.))
                                 .pt(px(10.))
                                 .border_t_1()
                                 .border_color(rgb(t.line))
@@ -863,10 +1183,15 @@ impl Guide {
                         choice(
                             s,
                             "全能本地",
-                            Some(("高配推荐", false)),
-                            move || self.full.get(),
-                            move || self.full.set(true),
+                            Some(full_badge),
+                            move || !full_disabled && self.full.get(),
+                            move || {
+                                if !full_disabled {
+                                    self.full.set(true);
+                                }
+                            },
                         )
+                        .when(full_disabled, |v| v.opacity(0.5))
                         .justify_between()
                         .child(
                             view()
@@ -884,54 +1209,37 @@ impl Guide {
                         )
                         .child(
                             view()
-                                .gap(px(8.))
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .h(px(36.))
                                 .pt(px(10.))
                                 .border_t_1()
                                 .border_color(rgb(t.line))
-                                .child(
-                                    view()
-                                        .flex_row()
-                                        .items_center()
-                                        .justify_between()
-                                        .child(line("听写底座", 12., t.muted))
-                                        .child(
-                                            segments(
-                                                &["0.6B 轻快", "1.7B 高准"],
-                                                move || usize::from(self.asr_tier_17b.get()),
-                                                move |i| {
-                                                    self.full.set(true);
-                                                    self.asr_tier_17b.set(i == 1);
-                                                },
-                                            )
-                                            .w(px(152.)),
-                                        ),
-                                )
-                                .child(
-                                    view()
-                                        .flex_row()
-                                        .items_center()
-                                        .justify_between()
-                                        .child(line("润色档位", 12., t.muted))
-                                        .child(
-                                            segments(
-                                                &["1.7B", "4B", "9B"],
-                                                move || match self.polish.get() {
-                                                    Polish::Light => 0,
-                                                    Polish::Balanced => 1,
-                                                    Polish::Large => 2,
-                                                },
-                                                move |i| {
-                                                    self.full.set(true);
-                                                    self.polish.set(match i {
-                                                        0 => Polish::Light,
-                                                        2 => Polish::Large,
-                                                        _ => Polish::Balanced,
-                                                    });
-                                                },
-                                            )
-                                            .w(px(152.)),
-                                        ),
-                                ),
+                                .child(line("听写底座", 12., t.muted))
+                                .child(if full_disabled {
+                                    line(
+                                        if rec.unified_memory {
+                                            "需 6 GB+ 可用统一内存"
+                                        } else {
+                                            "需 6 GB+ 独立显存"
+                                        },
+                                        12.,
+                                        t.faint,
+                                    )
+                                    .into_element()
+                                } else {
+                                    segments(
+                                        &["0.6B 轻快", "1.7B 高准"],
+                                        move || usize::from(self.asr_tier_17b.get()),
+                                        move |i| {
+                                            self.full.set(true);
+                                            self.asr_tier_17b.set(i == 1);
+                                        },
+                                    )
+                                    .w(px(152.))
+                                    .into_element()
+                                }),
                         ),
                     ),
             )
@@ -1132,6 +1440,10 @@ impl Guide {
     fn hybrid_plan(self) -> View {
         let s = self.s;
         let t = theme();
+        let rec = engine::residency::recommend();
+        let local_polish_blocked = rec
+            .insufficient(crate::packs::Pack::Text(Polish::Balanced))
+            .is_some();
         view()
             .gap(px(12.))
             .child(title(
@@ -1140,17 +1452,84 @@ impl Guide {
             ))
             .child(
                 view().items_center().child(
-                    segments(
-                        &["在线识别 + 本地润色", "本地识别 + 在线润色"],
-                        move || usize::from(!self.hybrid_online_asr.get()),
-                        move |i| {
-                            self.hybrid_online_asr.set(i == 0);
-                            self.hybrid_idx.set(0);
-                            self.hybrid_key.set(String::new());
-                            self.step_error.set(String::new());
-                        },
-                    )
-                    .w(px(320.)),
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(2.))
+                        .h(px(30.))
+                        .p(px(2.))
+                        .rounded(px(7.))
+                        .border_1()
+                        .border_color(rgb(t.line))
+                        .bg(rgb(t.track))
+                        .child(
+                            action("在线识别 + 本地润色", move || {
+                                if !local_polish_blocked {
+                                    self.hybrid_online_asr.set(true);
+                                    self.hybrid_idx.set(0);
+                                    self.hybrid_key.set(String::new());
+                                    self.step_error.set(String::new());
+                                }
+                            })
+                            .h_full()
+                            .px(px(12.))
+                            .rounded(px(5.))
+                            .border_1()
+                            .border_color(move || -> AdaptiveColor {
+                                if self.hybrid_online_asr.get() && !local_polish_blocked {
+                                    rgb(t.edge).into()
+                                } else {
+                                    rgba(0).into()
+                                }
+                            })
+                            .bg(move || -> AdaptiveColor {
+                                if self.hybrid_online_asr.get() && !local_polish_blocked {
+                                    rgb(t.surface).into()
+                                } else {
+                                    rgba(0).into()
+                                }
+                            })
+                            .disabled(move || local_polish_blocked)
+                            .when(local_polish_blocked, |v| {
+                                v.tooltip(line(local_polish_vram_hint(rec), 12., t.fg))
+                            })
+                            .child(line(
+                                "在线识别 + 本地润色",
+                                12.,
+                                if self.hybrid_online_asr.get_untracked() && !local_polish_blocked {
+                                    t.fg
+                                } else {
+                                    t.muted
+                                },
+                            )),
+                        )
+                        .child(
+                            action("本地识别 + 在线润色", move || {
+                                self.hybrid_online_asr.set(false);
+                                self.hybrid_idx.set(0);
+                                self.hybrid_key.set(String::new());
+                                self.step_error.set(String::new());
+                            })
+                            .h_full()
+                            .px(px(12.))
+                            .rounded(px(5.))
+                            .border_1()
+                            .border_color(move || -> AdaptiveColor {
+                                if !self.hybrid_online_asr.get() {
+                                    rgb(t.edge).into()
+                                } else {
+                                    rgba(0).into()
+                                }
+                            })
+                            .bg(move || -> AdaptiveColor {
+                                if !self.hybrid_online_asr.get() {
+                                    rgb(t.surface).into()
+                                } else {
+                                    rgba(0).into()
+                                }
+                            })
+                            .child(line("本地识别 + 在线润色", 12., t.fg)),
+                        ),
                 ),
             )
             .child(dynamic(move || {
@@ -1163,16 +1542,19 @@ impl Guide {
                 let key_ready = s.prefs.with(|p| p.asr_keys.contains(h_owner));
                 let key_url = provider::key_url_for(h_url_key);
 
-                view()
-                    .gap(px(12.))
-                    .child(columns(s).children(indices.iter().enumerate().map(
-                        move |(pos, &spec_idx)| {
-                            let spec = CLOUD_BUNDLES[spec_idx];
-                            let (card_owner, ..) = hybrid_key_spec(spec, online_asr);
-                            let active = pos == sel;
-                            let configured = s.prefs.with(|p| p.asr_keys.contains(card_owner));
+                let mut grid = view().gap(px(10.));
+                for (row_idx, chunk) in indices.chunks(2).enumerate() {
+                    let mut row_view = columns(s).gap(px(10.));
+                    for (offset, &spec_idx) in chunk.iter().enumerate() {
+                        let pos = row_idx * 2 + offset;
+                        let spec = CLOUD_BUNDLES[spec_idx];
+                        let (card_owner, ..) = hybrid_key_spec(spec, online_asr);
+                        let active = pos == sel;
+                        let configured = s.prefs.with(|p| p.asr_keys.contains(card_owner));
+                        row_view = row_view.child(
                             cell(s)
-                                .p(px(12.))
+                                .px(px(14.))
+                                .py(px(10.))
                                 .gap(px(4.))
                                 .rounded(px(8.))
                                 .border_1()
@@ -1198,24 +1580,36 @@ impl Guide {
                                             view()
                                                 .flex_row()
                                                 .items_center()
-                                                .gap(px(6.))
-                                                .child(provider::brand(spec.brand_id, 16.))
+                                                .gap(px(8.))
+                                                .child(provider::brand(spec.brand_id, 17.))
                                                 .child(
-                                                    line(spec.name, 13.5, t.fg)
+                                                    line(spec.name, 14., t.fg)
                                                         .font_weight(FontWeight::SEMIBOLD),
                                                 ),
                                         )
-                                        .when(configured, |v| {
-                                            v.child(badge(
+                                        .child(if configured {
+                                            badge(
                                                 "已配置",
                                                 blend(t.bg, t.success, 14),
                                                 t.success,
-                                            ))
+                                            )
+                                        } else {
+                                            badge(
+                                                spec.tag,
+                                                if spec.accent { t.soft } else { t.line },
+                                                if spec.accent { t.accent } else { t.muted },
+                                            )
                                         }),
                                 )
-                                .child(line(spec.desc, 11.5, t.muted).truncate())
-                        },
-                    )))
+                                .child(line(spec.desc, 12., t.muted).truncate()),
+                        );
+                    }
+                    grid = grid.child(row_view);
+                }
+
+                view()
+                    .gap(px(12.))
+                    .child(grid)
                     .child(
                         card()
                             .gap(px(8.))
@@ -1266,33 +1660,6 @@ impl Guide {
                                 .masked(true),
                             ),
                     )
-                    .when(online_asr, |v| {
-                        v.child(
-                            view()
-                                .flex_row()
-                                .items_center()
-                                .justify_between()
-                                .child(line("本地润色档位", 12.5, t.muted))
-                                .child(
-                                    segments(
-                                        &["轻快 1.7B", "均衡 4B", "高准 9B"],
-                                        move || match self.polish.get() {
-                                            Polish::Light => 0,
-                                            Polish::Balanced => 1,
-                                            Polish::Large => 2,
-                                        },
-                                        move |i| {
-                                            self.polish.set(match i {
-                                                0 => Polish::Light,
-                                                2 => Polish::Large,
-                                                _ => Polish::Balanced,
-                                            });
-                                        },
-                                    )
-                                    .w(px(228.)),
-                                ),
-                        )
-                    })
                     .child(self.pack_download_section(if online_asr {
                         "下载本地润色模型"
                     } else {
@@ -1349,9 +1716,7 @@ impl Guide {
                     .max_w(px(592.))
                     .w_full()
                     .when(has_polish(), |v| {
-                        v.when(cfg!(windows), |v| {
-                            v.child(crate::context_panel::guide(self.s, card().mx(px(-4.))))
-                        })
+                        v.child(crate::context_panel::guide(self.nested, card().mx(px(-4.))))
                         .child(
                             view()
                                 .flex_row()
@@ -1546,18 +1911,25 @@ impl Guide {
                                                 .iter()
                                                 .find(|p| p.id == spec.id)
                                                 .is_some_and(|p| p.detected);
-                                            let is_ready = s.prefs.with(|p| {
-                                                p.custom_providers.iter().any(|c| {
-                                                    c.kind == format!("acp:{}", spec.id)
-                                                        && c.acp.as_ref().is_some_and(|a| a.ready)
-                                                })
+                                            let (is_ready, is_need_login) = s.prefs.with(|p| {
+                                                let snap = p
+                                                    .custom_providers
+                                                    .iter()
+                                                    .find(|c| c.kind == format!("acp:{}", spec.id))
+                                                    .and_then(|c| c.acp.as_ref());
+                                                (
+                                                    snap.is_some_and(|a| a.ready),
+                                                    snap.is_some_and(|a| a.auth_required),
+                                                )
                                             });
-                                            let (status_lbl, status_color) = if is_ready {
-                                                ("已就绪", t.success)
+                                            let (status_lbl, status_color, show_dot) = if is_ready {
+                                                ("已就绪", t.success, true)
+                                            } else if is_need_login {
+                                                ("需登录", t.warn, true)
                                             } else if detected {
-                                                ("已安装", t.success)
+                                                ("已安装", t.success, true)
                                             } else {
-                                                ("未安装", t.faint)
+                                                ("未安装", t.faint, false)
                                             };
                                             cell(s)
                                                 .flex_row()
@@ -1593,7 +1965,22 @@ impl Guide {
                                                                 .font_weight(FontWeight::MEDIUM),
                                                         ),
                                                 )
-                                                .child(line(status_lbl, 11., status_color))
+                                                .child(
+                                                    view()
+                                                        .flex_row()
+                                                        .items_center()
+                                                        .gap(px(4.))
+                                                        .when(show_dot, |v| {
+                                                            v.child(
+                                                                view()
+                                                                    .w(px(6.))
+                                                                    .h(px(6.))
+                                                                    .rounded_full()
+                                                                    .bg(rgb(status_color)),
+                                                            )
+                                                        })
+                                                        .child(line(status_lbl, 11., status_color)),
+                                                )
                                         },
                                     ),
                                 ))
@@ -1783,7 +2170,73 @@ impl Guide {
                                 })
                         }
                     }))
-                    .child(shortcuts::assistant_row(self.assistant, 2, "快捷键")),
+                    .child({
+                        let ask_presets: [(&'static str, &'static str); 2] =
+                            if cfg!(target_os = "macos") {
+                                [("⌥ + Q", "alt+q"), ("⌃ + Q", "ctrl+q")]
+                            } else {
+                                [("CapsLock + Q", "capslock+q"), ("Alt + Q", "alt+q")]
+                            };
+                        view()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(10.))
+                            .py(px(6.))
+                            .child(line("快捷键", 13., t.fg).font_weight(FontWeight::MEDIUM))
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .children(ask_presets.into_iter().map(move |(cap, key)| {
+                                        let active = computed(move || {
+                                            self.assistant.prefs.with(|p| {
+                                                p.assistant_keys[2].eq_ignore_ascii_case(key)
+                                            })
+                                        });
+                                        action(cap, move || {
+                                            self.assistant.recording_key.set(None);
+                                            self.assistant.prefs.update(|p| {
+                                                p.assistant_keys[2] = key.to_owned();
+                                            });
+                                        })
+                                        .h(px(28.))
+                                        .px(px(10.))
+                                        .rounded(px(5.))
+                                        .border_1()
+                                        .border_color(move || {
+                                            rgb(if active.get() {
+                                                t.control.bg
+                                            } else {
+                                                t.edge
+                                            })
+                                        })
+                                        .bg(move || {
+                                            rgb(if active.get() {
+                                                t.control.bg
+                                            } else {
+                                                t.surface
+                                            })
+                                        })
+                                        .child(
+                                            text(cap)
+                                                .font_family(MONO_FONT)
+                                                .text_size(px(12.))
+                                                .text_color(move || {
+                                                    rgb(if active.get() {
+                                                        t.control.fg
+                                                    } else {
+                                                        t.muted
+                                                    })
+                                                }),
+                                        )
+                                    }))
+                                    .child(shortcuts::assistant_row(self.assistant, 2, "")),
+                            )
+                    }),
             )
             .child(when(
                 move || !self.step_error.with(String::is_empty),
@@ -2116,6 +2569,9 @@ impl Guide {
         let missing = computed(move || {
             step.get() == 3 && self.mode.get() != GuideMode::Cloud && !self.ready()
         });
+        let can_skip_local = computed(move || {
+            step.get() == 3 && self.mode.get() == GuideMode::Local && !self.ready()
+        });
         let dots = || {
             view()
                 .flex_row()
@@ -2195,7 +2651,7 @@ impl Guide {
                             .flex_wrap()
                             .gap(px(8.))
                             .child(when(
-                                move || missing.get(),
+                                move || can_skip_local.get(),
                                 move || {
                                     button("跳过下载", false, move || self.next())
                                         .disabled(move || s.downloads.progress.get().is_some())
@@ -2206,7 +2662,8 @@ impl Guide {
                                 move || button("暂不启用", false, move || self.finish(false)),
                             ))
                             .child(dynamic(move || {
-                                let finish = step.get() == 6;
+                                let cur = step.get();
+                                let finish = cur == 6;
                                 let agent_ready = if finish && self.assistant_source.get() == 0 {
                                     let spec = ASSISTANT_AGENTS
                                         [self.agent_idx.get().min(ASSISTANT_AGENTS.len() - 1)];
@@ -2232,22 +2689,43 @@ impl Guide {
                                 } else {
                                     true
                                 };
-                                button(
-                                    if finish {
-                                        "启用并开始使用"
-                                    } else {
-                                        "下一步 →"
-                                    },
-                                    true,
-                                    move || self.next(),
-                                )
-                                .h(px(36.))
-                                .px(px(if compact { 10. } else { 20. }))
-                                .disabled(move || {
-                                    missing.get()
-                                        || s.recording_key.get().is_some()
-                                        || (finish && (!agent_ready || !cloud_ready))
-                                })
+                                let mic_blocked = cur == 1 && self.mic_denied.get();
+                                let blocked = mic_blocked
+                                    || missing.get()
+                                    || s.recording_key.get().is_some()
+                                    || (finish && (!agent_ready || !cloud_ready));
+                                let hint_text = if mic_blocked {
+                                    Some("请先开启系统麦克风权限")
+                                } else if missing.get() && !can_skip_local.get() {
+                                    Some("请先下载所需本地模型")
+                                } else if finish && !agent_ready {
+                                    Some("请先安装或检测选中的 Agent")
+                                } else if finish && !cloud_ready {
+                                    Some("请先填写云端 API Key")
+                                } else {
+                                    None
+                                };
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .when_some(hint_text, |v, hint| {
+                                        v.child(line(hint, 12., t.faint).truncate())
+                                    })
+                                    .child(
+                                        button(
+                                            if finish {
+                                                "启用并开始使用"
+                                            } else {
+                                                "下一步 →"
+                                            },
+                                            true,
+                                            move || self.next(),
+                                        )
+                                        .h(px(36.))
+                                        .px(px(if compact { 10. } else { 20. }))
+                                        .disabled(move || blocked),
+                                    )
                             })),
                     ),
             )
@@ -2259,15 +2737,25 @@ pub fn show(s: Studio) -> AnyElement {
     let p = s.prefs.get_untracked();
     let mut required = p.needs_setup;
     let step = signal(0usize);
-    let initial_mode = match p.execution {
-        ExecutionMode::Local => GuideMode::Local,
-        ExecutionMode::Cloud => GuideMode::Cloud,
-        ExecutionMode::Custom => {
-            if !p.needs_setup || !p.services.is_empty() {
-                GuideMode::Hybrid
-            } else {
-                GuideMode::Local
-            }
+    let hw_rec = engine::residency::recommend();
+    let hw_local_polish_ok = hw_rec.picks[0].is_some()
+        && hw_rec
+            .insufficient(crate::packs::Pack::Text(Polish::Balanced))
+            .is_none();
+    let hw_local_polish_blocked = hw_rec
+        .insufficient(crate::packs::Pack::Text(Polish::Balanced))
+        .is_some();
+    let initial_mode = if p.needs_setup {
+        if hw_local_polish_ok {
+            GuideMode::Local
+        } else {
+            GuideMode::Cloud
+        }
+    } else {
+        match p.execution {
+            ExecutionMode::Local => GuideMode::Local,
+            ExecutionMode::Cloud => GuideMode::Cloud,
+            ExecutionMode::Custom => GuideMode::Hybrid,
         }
     };
     let mode = signal(initial_mode);
@@ -2380,19 +2868,44 @@ pub fn show(s: Studio) -> AnyElement {
             }
         });
     }
+    let mic_heard = signal(false);
+    let mic_error = signal(None::<String>);
+    let mic_denied = signal(if s.preview {
+        false
+    } else {
+        microphone_permission_denied()
+    });
+    if !s.preview {
+        let selected_mic = computed(move || s.prefs.with(|p| p.mic.clone()));
+        effect(move || {
+            let _ = selected_mic.get();
+            mic_heard.set(false);
+        });
+        effect(move || {
+            let _ = s.foreground.get();
+            let _ = mic_error.get();
+            if step.get() == 1 {
+                mic_denied.set(microphone_permission_denied());
+            }
+        });
+    }
     let g = Guide {
         s,
         nested,
         assistant,
         step,
         mode,
-        full: signal(p.polish),
-        polish: signal(p.selection.local_polish),
+        full: signal(if hw_local_polish_blocked {
+            false
+        } else {
+            p.polish || (p.needs_setup && hw_local_polish_ok)
+        }),
+        polish: signal(Polish::Balanced),
         asr_tier_17b: signal(p.speech_model(Recognition::Dictation) == SpeechModel::Qwen17),
         cloud_idx: signal(0),
         cloud_key1: signal(String::new()),
         cloud_key2: signal(String::new()),
-        hybrid_online_asr: signal(true),
+        hybrid_online_asr: signal(!hw_local_polish_blocked),
         hybrid_idx: signal(0),
         hybrid_key: signal(String::new()),
         data_root: data_root_sig,
@@ -2407,6 +2920,9 @@ pub fn show(s: Studio) -> AnyElement {
         level: signal(None),
         context: signal(p.context),
         step_error: signal(String::new()),
+        mic_heard,
+        mic_error,
+        mic_denied,
     };
 
     let compact = computed(move || s.width.get() < 552.);
@@ -2433,21 +2949,19 @@ pub fn show(s: Studio) -> AnyElement {
         .bg(rgb(t.bg))
         .on_cancel(close)
         .closing(move || s.modal.get().is_none())
-        .child(
-            view()
-                .flex_row()
-                .justify_end()
-                .items_center()
-                .gap(px(10.))
-                .min_h(px(44.))
-                .pt(px(8.))
-                .px(px(24.))
-                .child(when(
-                    move || g.step.get() == 0,
-                    move || view().w(px(144.)).child(dropdown(s, Picker::UiLocale)),
-                ))
-                .when(!required, |v| v.child(button("关闭", false, close))),
-        )
+        .when(cfg!(target_os = "macos") || !required, |v| {
+            v.child(
+                view()
+                    .flex_row()
+                    .justify_end()
+                    .items_center()
+                    .gap(px(10.))
+                    .min_h(px(36.))
+                    .pt(px(6.))
+                    .px(px(24.))
+                    .when(!required, |v| v.child(button("关闭", false, close))),
+            )
+        })
         .child(
             view()
                 .flex_1()

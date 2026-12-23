@@ -9,7 +9,9 @@ use services::Thinking;
 pub struct Panel {
     compare: bool,
     selected: Signal<Vec<String>>,
+    initialized: Signal<bool>,
     local: Signal<bool>,
+    preload_ms: Signal<Option<u64>>,
     source: Signal<usize>,
     format: Signal<usize>,
     effort: Signal<usize>,
@@ -22,6 +24,7 @@ pub struct Panel {
 
 #[derive(Clone, PartialEq)]
 struct ResultRow {
+    provider: String,
     title: String,
     samples: Vec<Measurement>,
 }
@@ -61,7 +64,9 @@ impl Panel {
         Self {
             compare,
             selected: signal(vec![]),
+            initialized: signal(false),
             local: signal(true),
+            preload_ms: signal(None),
             source: signal(if compare { 1 } else { 0 }),
             format: signal(0),
             effort: signal(0),
@@ -75,6 +80,8 @@ impl Panel {
     pub fn clear(self) {
         self.rows.set(Vec::new());
         self.selected.set(vec![]);
+        self.initialized.set(false);
+        self.preload_ms.set(None);
         self.input.set(String::new());
         self.text.set(String::new());
     }
@@ -150,12 +157,19 @@ impl Panel {
         self.rows.set(
             local
                 .then(|| {
-                    s.prefs
-                        .with_untracked(|p| p.selection.local_polish.label().to_owned())
+                    (
+                        "本地模型".to_owned(),
+                        s.prefs
+                            .with_untracked(|p| p.selection.local_polish.label().to_owned()),
+                    )
                 })
                 .into_iter()
-                .chain(services.iter().map(|m| m.title()))
-                .map(|title| ResultRow {
+                .chain(services.iter().map(|m| {
+                    let pname = s.prefs.with_untracked(|p| service_provider_name(p, m));
+                    (pname, m.title())
+                }))
+                .map(|(provider, title)| ResultRow {
+                    provider,
                     title,
                     samples: vec![Measurement::default(); rounds],
                 })
@@ -188,8 +202,22 @@ impl Panel {
     fn models(self, s: Studio) -> View {
         let t = theme();
         let options = self.services(s);
+        let default_id = s.prefs.with(|p| {
+            p.dictation_service()
+                .or_else(|| p.default_service())
+                .map(|v| v.id.clone())
+        });
+        if !self.initialized.get_untracked() && !options.is_empty() {
+            self.initialized.set(true);
+            if self.selected.with_untracked(Vec::is_empty)
+                && let Some(ref def_id) = default_id
+                && options.iter().any(|m| &m.id == def_id)
+            {
+                self.selected.set(vec![def_id.clone()]);
+            }
+        }
         let count = self.selected(s).len();
-        let all = count == options.len();
+        let all = !options.is_empty() && count == options.len();
         let title = if self.compare || count == 0 {
             "模型".to_owned()
         } else {
@@ -213,6 +241,20 @@ impl Panel {
         if self.compare {
             let available = s.local_status(None) != engine::Model::Missing;
             let model = s.prefs.with(|p| p.selection.local_polish.label());
+            let load_note = if s.cloud_only() {
+                "纯云端模式已暂停本地处理。".to_owned()
+            } else if available {
+                let resident = crate::engine::residency::ready_models();
+                if let Some(ms_val) = self.preload_ms.get() {
+                    format!("已预载（加载耗时 {}）", ms(ms_val))
+                } else if !resident.is_empty() {
+                    format!("已驻留就绪（{resident}）")
+                } else {
+                    "已安装，对比时将自动加载（加载时间不计入速度）".to_owned()
+                }
+            } else {
+                "请先安装本地润色模型。".to_owned()
+            };
             body = body
                 .child(row(
                     model,
@@ -223,17 +265,28 @@ impl Panel {
                     )
                     .disabled(!available),
                 ))
-                .child(line(
-                    if s.cloud_only() {
-                        "纯云端模式已暂停本地处理。"
-                    } else if available {
-                        "已就绪"
-                    } else {
-                        "请先安装本地润色模型。"
-                    },
-                    12.,
-                    t.muted,
+                .child(line(load_note, 12., t.muted));
+            let last_app = s.tools.latest_app.get();
+            let last_scene = s.tools.latest_scene.get();
+            if !last_app.is_empty() || !last_scene.is_empty() {
+                body = body.child(line(
+                    format!(
+                        "最近听写来源：{}{}",
+                        if last_app.is_empty() {
+                            "本机".to_owned()
+                        } else {
+                            last_app
+                        },
+                        if last_scene.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" · 场景：{last_scene}")
+                        }
+                    ),
+                    11.5,
+                    t.subtle,
                 ));
+            }
         } else if options.is_empty() {
             body = body.child(
                 line(
@@ -248,25 +301,88 @@ impl Panel {
                 .p(px(14.)),
             );
         }
+        // 按供应商分组展示，附带品牌图标、参考价格与「当前」徽章。
+        let mut groups: Vec<(String, String, Vec<application::Service>)> = Vec::new();
         for service in options {
-            let title = service.title();
-            let id = service.id.clone();
-            body = body.child(row(
-                &title,
-                checkbox(
-                    &title,
-                    move || self.selected.with(|ids| ids.contains(&id)),
-                    move || {
-                        self.selected.update(|ids| {
-                            if ids.contains(&service.id) {
-                                ids.retain(|v| v != &service.id)
-                            } else {
-                                ids.push(service.id.clone())
-                            }
+            let (brand_key, pname) = s.prefs.with(|p| {
+                (
+                    service_brand_key(p, &service),
+                    service_provider_name(p, &service),
+                )
+            });
+            if let Some(entry) = groups.iter_mut().find(|(_, name, _)| *name == pname) {
+                entry.2.push(service);
+            } else {
+                groups.push((brand_key, pname, vec![service]));
+            }
+        }
+        for (brand_key, pname, svcs) in groups {
+            body = body.child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.))
+                    .pt(px(12.))
+                    .pb(px(4.))
+                    .child(crate::provider::brand(&brand_key, 15.))
+                    .child(line(&pname, 12., t.muted).font_weight(FontWeight::MEDIUM)),
+            );
+            for service in svcs {
+                let title = service.title();
+                let id = service.id.clone();
+                let is_current = default_id.as_deref() == Some(service.id.as_str());
+                let price = crate::provider::llm_price(
+                    services::service_adapter(&service),
+                    &service.model,
+                );
+                let id_for_toggle = service.id.clone();
+                body = body.child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .min_h(px(36.))
+                        .gap(px(8.))
+                        .px(px(6.))
+                        .rounded(px(6.))
+                        .hover(move |v| v.bg(rgb(t.row_hover)))
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.))
+                                .flex_1()
+                                .min_w(px(0.))
+                                .child(line(&title, 13., t.fg).truncate())
+                                .when(is_current, |v| {
+                                    v.child(
+                                        view()
+                                            .flex_none()
+                                            .rounded(px(4.))
+                                            .bg(rgb(t.soft))
+                                            .px(px(5.))
+                                            .py(px(1.))
+                                            .child(line("当前", 10.5, t.accent)),
+                                    )
+                                }),
+                        )
+                        .when_some(price, |v, p_str| {
+                            v.child(line(p_str, 11.5, t.subtle).flex_none())
                         })
-                    },
-                ),
-            ));
+                        .child(checkbox(
+                            &title,
+                            move || self.selected.with(|ids| ids.contains(&id)),
+                            move || {
+                                self.selected.update(|ids| {
+                                    if ids.contains(&id_for_toggle) {
+                                        ids.retain(|v| v != &id_for_toggle)
+                                    } else {
+                                        ids.push(id_for_toggle.clone())
+                                    }
+                                })
+                            },
+                        )),
+                );
+            }
         }
         body
     }
@@ -471,9 +587,19 @@ impl Panel {
                     )),
             );
         }
+        let best = BestMetrics {
+            first: summaries.iter().filter_map(|v| v.first).min(),
+            visible: summaries.iter().filter_map(|v| v.visible).min(),
+            rate: summaries
+                .iter()
+                .filter_map(|v| v.rate)
+                .max_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal)),
+            total: summaries.iter().filter_map(|v| v.total).min(),
+            max_total: summaries.iter().filter_map(|v| v.total).max().unwrap_or(1).max(1),
+        };
         let mut grid = view()
             .child(title)
-            .child(metric_line("模型", None, self.compare));
+            .child(metric_line("模型", None, None, self.compare));
         for (row, summary) in rows.iter().zip(summaries.iter()) {
             let done = row.samples.iter().filter(|v| v.finished).count();
             let label = if running && done < row.samples.len() {
@@ -481,11 +607,11 @@ impl Panel {
             } else {
                 row.title.clone()
             };
-            grid = grid.child(metric_line(&label, Some(summary), self.compare));
+            grid = grid.child(metric_line(&label, Some(summary), Some(&best), self.compare));
             if !self.compare
                 && let Some(error) = row.samples.iter().rev().find_map(|v| v.error.as_ref())
             {
-                grid = grid.child(line(error, 12., RED));
+                grid = grid.child(line(error, 12., t.err));
             }
         }
         body = body.child(grid);
@@ -495,7 +621,7 @@ impl Panel {
                 body = body
                     .child(group(&row.title))
                     .child(if let Some(error) = &result.error {
-                        line(error, 13., RED)
+                        line(error, 13., t.err)
                     } else {
                         line(&result.output, 13., t.fg)
                     });
@@ -514,9 +640,9 @@ impl Panel {
                     for (i, v) in row.samples.iter().enumerate() {
                         let label = format!("{} · {}", row.title, i + 1);
                         body = body.child(if let Some(error) = &v.error {
-                            widgets::row(&label, line(error, 12., RED).max_w(relative(0.6)))
+                            widgets::row(&label, line(error, 12., t.err).max_w(relative(0.6)))
                         } else {
-                            metric_line(&label, Some(v), false)
+                            metric_line(&label, Some(v), None, false)
                         });
                     }
                 }
@@ -526,7 +652,68 @@ impl Panel {
     }
 }
 
-fn metric_line(label: &str, sample: Option<&Measurement>, compare: bool) -> View {
+struct BestMetrics {
+    first: Option<u64>,
+    visible: Option<u64>,
+    rate: Option<f64>,
+    total: Option<u64>,
+    max_total: u64,
+}
+
+fn service_brand_key(p: &application::Preferences, svc: &application::Service) -> String {
+    if svc.endpoint.starts_with("plugin:") {
+        return p
+            .find_plugin_llm(svc)
+            .map(|(ext, _)| {
+                ext.credential_provider
+                    .clone()
+                    .unwrap_or_else(|| ext.provider.clone())
+            })
+            .unwrap_or_else(|| "plugin".into());
+    }
+    if svc.endpoint.starts_with("acp:") {
+        return p
+            .find_acp_provider(svc)
+            .map(|cp| cp.kind.clone())
+            .unwrap_or_else(|| svc.endpoint.clone());
+    }
+    if let Some(pid) = svc.provider_id.as_deref() {
+        return p
+            .custom_providers
+            .iter()
+            .find(|cp| cp.id == pid)
+            .map(|cp| cp.kind.clone())
+            .unwrap_or_else(|| pid.to_owned());
+    }
+    services::service_adapter(svc).to_owned()
+}
+
+fn service_provider_name(p: &application::Preferences, svc: &application::Service) -> String {
+    if let Some(pid) = svc.provider_id.as_deref() {
+        if let Some((_, name)) = engine::cloud::PROVIDERS.iter().find(|(id, _)| *id == pid) {
+            return (*name).to_owned();
+        }
+        if let Some(cp) = p.custom_providers.iter().find(|c| c.id == pid) {
+            return cp.display_name.clone();
+        }
+        if let Some((ext, _)) = p.find_plugin_llm(svc) {
+            return ext.display_name.clone();
+        }
+    }
+    let adapter = services::service_adapter(svc);
+    engine::cloud::PROVIDERS
+        .iter()
+        .find(|(id, _)| services::provider_adapter(id) == Some(adapter) || *id == adapter)
+        .map(|(_, name)| (*name).to_owned())
+        .unwrap_or_else(|| adapter.to_owned())
+}
+
+fn metric_line(
+    label: &str,
+    sample: Option<&Measurement>,
+    best: Option<&BestMetrics>,
+    compare: bool,
+) -> View {
     let t = theme();
     let values = if let Some(v) = sample {
         let time = |n: Option<u64>| n.map_or_else(|| "—".to_owned(), ms);
@@ -546,6 +733,10 @@ fn metric_line(label: &str, sample: Option<&Measurement>, compare: bool) -> View
     } else {
         ["首字", "正文首字", "token/秒", "总耗时", "输出 token"].map(str::to_string)
     };
+    let ratio = sample
+        .and_then(|v| v.total)
+        .zip(best.map(|b| b.max_total))
+        .map(|(tot, max)| (tot as f32 / max as f32).clamp(0.05, 1.0));
     let mut grid = view()
         .flex_row()
         .items_center()
@@ -554,33 +745,71 @@ fn metric_line(label: &str, sample: Option<&Measurement>, compare: bool) -> View
         .py(px(5.))
         .border_b_1()
         .border_color(rgb(t.line))
-        .child(view().flex_1().min_w(px(0.)).child(line(label, 13., t.fg)));
+        .child(
+            view()
+                .flex_1()
+                .min_w(px(0.))
+                .gap(px(4.))
+                .child(line(label, 13., t.fg).truncate())
+                .when_some(ratio, |v, r| {
+                    v.child(
+                        view()
+                            .h(px(4.))
+                            .w_full()
+                            .rounded_full()
+                            .bg(rgb(t.strong))
+                            .child(
+                                view()
+                                    .h_full()
+                                    .w(relative(r))
+                                    .rounded_full()
+                                    .bg(rgb(t.accent)),
+                            ),
+                    )
+                }),
+        );
     for (i, v) in values.into_iter().enumerate() {
         if compare && (i == 1 || i == 4) {
             continue;
         }
+        let is_best = sample.zip(best).is_some_and(|(m, b)| match i {
+            0 => m.first.is_some() && m.first == b.first,
+            1 => m.visible.is_some() && m.visible == b.visible,
+            2 => m.rate.zip(b.rate).is_some_and(|(a, bm)| (a - bm).abs() < 0.01),
+            3 => m.total.is_some() && m.total == b.total,
+            _ => false,
+        });
         grid = grid.child(
             view()
                 .items_end()
                 .w(relative(if compare { 0.17 } else { 0.133 }))
-                .child(line(v, 12., t.muted)),
+                .child(
+                    line(v, 12., if is_best { t.accent } else { t.muted })
+                        .when(is_best, |el| el.font_weight(FontWeight::SEMIBOLD)),
+                ),
         )
     }
     grid
 }
 fn table(rows: &[ResultRow]) -> String {
-    let mut result = String::from(
-        "模型\t首字(毫秒)\t正文首字(毫秒)\ttoken/秒\t总耗时(毫秒)\t输出token\t失败轮数",
-    );
+    let mut result = crate::i18n::t(
+        "供应商\t模型\t首字(毫秒)\t正文首字(毫秒)\ttoken/秒\t总耗时(毫秒)\t输出token\t失败轮数",
+    )
+    .into_owned();
+    let sanitize = |raw: &str| {
+        let mut s = raw.replace(['\t', '\r', '\n'], " ");
+        if s.trim_start().starts_with(['=', '+', '-', '@']) {
+            s.insert(0, '\'');
+        }
+        s
+    };
     for row in rows {
         let s = row.summary();
         let cell = |v: Option<u64>| v.map(|n| n.to_string()).unwrap_or_default();
-        let mut title = row.title.replace(['\t', '\r', '\n'], " ");
-        if title.trim_start().starts_with(['=', '+', '-', '@']) {
-            title.insert(0, '\'');
-        }
+        let prov = sanitize(&row.provider);
+        let title = sanitize(&row.title);
         result.push_str(&format!(
-            "\n{title}\t{}\t{}\t{}\t{}\t{}\t{}",
+            "\n{prov}\t{title}\t{}\t{}\t{}\t{}\t{}\t{}",
             cell(s.first),
             cell(s.visible),
             cell(s.rate.map(|n| n.round() as u64)),
@@ -613,6 +842,7 @@ pub fn sample(s: Studio, compare: bool) {
     panel.rows.set(
         [("测试模型 A", 218), ("测试模型 B", 350)]
             .map(|(title, first)| ResultRow {
+                provider: "自定义".into(),
                 title: title.into(),
                 samples: vec![
                     Measurement {
@@ -635,6 +865,7 @@ pub fn sample(s: Studio, compare: bool) {
 #[test]
 fn benchmark_excludes_failures_and_incomplete_rounds() {
     let row = ResultRow {
+        provider: "测试供应商".into(),
         title: "=demo".into(),
         samples: vec![
             Measurement {
@@ -655,5 +886,5 @@ fn benchmark_excludes_failures_and_incomplete_rounds() {
         ],
     };
     assert_eq!(row.summary().first, Some(45));
-    assert!(table(&[row]).contains("\n'=demo\t45\t"));
+    assert!(table(&[row]).contains("\n测试供应商\t'=demo\t45\t"));
 }

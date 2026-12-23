@@ -130,6 +130,7 @@ fn tap_developer_icon(s: Studio, last: Stored<Option<(Instant, u8)>>, info: Sign
         _ => {
             last.replace(None);
             s.developer.set(true);
+            crate::developer::set_api_enabled(true);
             s.prefs.update(|p| p.developer_mode = true);
             info.set("已开启开发者模式，可在专业模式中查看运行记录".into())
         }
@@ -175,12 +176,24 @@ pub fn about(s: Studio) -> View {
                 .mt(px(16.)),
         )
         .child(
-            line(
-                format!("版本 {} · 测试版", crate::settings_ext::app_version()),
-                13.,
-                t.muted,
-            )
-            .mt(px(4.)),
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(6.))
+                .mt(px(4.))
+                .child(line(
+                    format!("版本 {}", crate::settings_ext::app_version()),
+                    13.,
+                    t.muted,
+                ))
+                .child(
+                    view()
+                        .rounded(px(999.))
+                        .bg(rgb(t.hover))
+                        .px(px(6.))
+                        .py(px(1.))
+                        .child(line("测试版", 11., t.muted)),
+                ),
         )
         .child(
             view()
@@ -267,6 +280,7 @@ struct Check {
     title: &'static str,
     ok: bool,
     detail: String,
+    settings_url: Option<&'static str>,
 }
 
 pub fn observe_environment(s: Studio) {
@@ -335,20 +349,46 @@ fn checks(s: Studio, orb_trigger: bool) -> Vec<Check> {
         .get()
         .unwrap_or_else(|| Err("正在检查环境…".into()));
     let key = shortcuts::key_label(s);
-    vec![
+    let mic_denied = {
+        #[cfg(windows)]
+        {
+            crate::onboarding::microphone_permission_denied()
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    };
+    let mic_ok = mic.is_ok() && !mic_denied;
+    let mic_url = if !mic_ok {
+        Some(if cfg!(windows) {
+            "ms-settings:privacy-microphone"
+        } else {
+            "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone"
+        })
+    } else {
+        None
+    };
+    #[allow(unused_mut)]
+    let mut items = vec![
         Check {
             title: "麦克风",
-            ok: mic.is_ok(),
-            detail: match mic {
-                Ok(()) => {
-                    if device.is_empty() {
-                        "系统默认".into()
-                    } else {
-                        device
+            ok: mic_ok,
+            detail: if mic_denied {
+                "系统麦克风权限未开启，请在系统隐私设置中允许桌面应用访问麦克风。".into()
+            } else {
+                match mic {
+                    Ok(()) => {
+                        if device.is_empty() {
+                            "系统默认".into()
+                        } else {
+                            device
+                        }
                     }
+                    Err(e) => e,
                 }
-                Err(e) => e,
             },
+            settings_url: mic_url,
         },
         Check {
             title: "语音识别",
@@ -370,11 +410,13 @@ fn checks(s: Studio, orb_trigger: bool) -> Vec<Check> {
                     }
                 )
             },
+            settings_url: None,
         },
         Check {
             title: "快捷键",
             ok: orb_trigger || shortcuts::primary(s).is_some(),
             detail: format!("全局听写 · {key}"),
+            settings_url: None,
         },
         Check {
             title: "偏好设置",
@@ -385,8 +427,29 @@ fn checks(s: Studio, orb_trigger: bool) -> Vec<Check> {
                 "偏好读取失败，已暂停自动保存"
             }
             .into(),
+            settings_url: None,
         },
-    ]
+    ];
+    #[cfg(target_os = "macos")]
+    {
+        items.push(Check {
+            title: "辅助功能权限",
+            ok: false,
+            detail: "用于全局快捷键与自动上屏文字；如未生效请前往系统设置授权。".into(),
+            settings_url: Some(
+                "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
+            ),
+        });
+        items.push(Check {
+            title: "屏幕录制权限",
+            ok: true,
+            detail: "开启看屏识词或智能助手看屏截图时按需授权。".into(),
+            settings_url: Some(
+                "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture",
+            ),
+        });
+    }
+    items
 }
 fn summary(list: &[Check]) -> String {
     let pending = list.iter().filter(|v| !v.ok).count();
@@ -433,7 +496,7 @@ pub fn readiness(s: Studio) -> View {
         })
         .child(glyph(
             "M22 12A10 10 0 1 1 2 12a10 10 0 1 1 20 0M12 7v6m0 3v1",
-            0xd97706,
+            t.warn,
             if pro { 16. } else { 14. },
         ))
         .child(
@@ -488,7 +551,7 @@ pub fn environment(s: Studio) -> View {
                     )
                 } else {
                     (
-                        0xd97706,
+                        t.warn,
                         "M22 12a10 10 0 1 1-20 0 10 10 0 0 1 20 0M12 7v6m0 3v1",
                         "待处理",
                     )
@@ -498,6 +561,7 @@ pub fn environment(s: Studio) -> View {
                     .border_color(rgb(t.line))
                     .py(px(12.))
                     .flex_row()
+                    .items_center()
                     .gap(px(12.))
                     .child(view().pt(px(2.)).child(glyph(path, color, 16.)))
                     .child(
@@ -514,6 +578,13 @@ pub fn environment(s: Studio) -> View {
                             )
                             .child(line(item.detail, 12., t.muted)),
                     )
+                    .when_some(item.settings_url, |v, url| {
+                        v.child(secondary("打开系统设置", move || {
+                            spawn(async move {
+                                let _ = nsh_core::element::open_url(url).await;
+                            });
+                        }))
+                    })
             }))
         }))
 }
@@ -541,7 +612,7 @@ pub fn guide(s: Studio, pro: bool) -> View {
             }
             let list = checks(s, false);
             let ready = list.iter().all(|item| item.ok);
-            let color = if ready { t.success } else { 0xd97706 };
+            let color = if ready { t.success } else { t.warn };
             let detail = if ready {
                 "麦克风、快捷键与运行环境均正常".to_owned()
             } else {

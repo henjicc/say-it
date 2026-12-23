@@ -86,6 +86,8 @@ pub struct Preferences {
     #[serde(default)]
     pub developer_mode: bool,
     #[serde(default)]
+    pub pro_mode_tip_dismissed: bool,
+    #[serde(default)]
     pub ignored_model_updates: std::collections::BTreeMap<String, String>,
     #[serde(default)]
     pub hidden_builtin_providers: Vec<String>,

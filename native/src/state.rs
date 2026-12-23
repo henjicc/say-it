@@ -410,6 +410,10 @@ pub struct Studio {
     pub trials: [crate::template_panel::Trial; 3],
     pub trial: Signal<Option<usize>>,
     pub pending_vision_switch: Signal<Option<(String, String, String)>>,
+    pub pending_screen_notice: Signal<Option<crate::context_panel::PendingScreenNotice>>,
+    pub shortcut_conflict: Signal<Option<String>>,
+    /// 模型显示开关隐藏后的「撤销」提示动作：(asr_visibility_key, display_label)。
+    pub toast_undo: Signal<Option<(String, String)>>,
     #[cfg(windows)]
     pub pending_ocr_switch: Signal<Option<(String, String, String)>>,
     pub renaming_speaker: Signal<Option<String>>,
@@ -462,6 +466,9 @@ pub struct Studio {
     mcp_sync_tx: Stored<Option<tokio::sync::mpsc::UnboundedSender<McpSyncJob>>>,
     pub status: Signal<String>,
     pub message: Signal<String>,
+    pub meeting_warning: Signal<String>,
+    pub meeting_error: Signal<String>,
+    pub meeting_saved_path: Signal<Option<std::path::PathBuf>>,
     pub busy: Signal<Option<(Page, Activity)>>,
     pub elapsed: Signal<u64>,
     pub peaks: Signal<[f32; 32]>,
@@ -878,6 +885,9 @@ impl Studio {
             trials: std::array::from_fn(crate::template_panel::Trial::new),
             trial: signal(None),
             pending_vision_switch: signal(None),
+            pending_screen_notice: signal(None),
+            shortcut_conflict: signal(None),
+            toast_undo: signal(None),
             #[cfg(windows)]
             pending_ocr_switch: signal(None),
             renaming_speaker: signal(None),
@@ -903,7 +913,11 @@ impl Studio {
                 prefs.with_untracked(|p| p.developer_mode)
                     || (persist && cfg!(debug_assertions)),
             ),
-            tools: crate::developer::Tools::new(),
+            tools: crate::developer::Tools::new(
+                persist,
+                prefs.with_untracked(|p| p.developer_mode)
+                    || (persist && cfg!(debug_assertions)),
+            ),
             mic_status: signal(None),
             recheck: signal(0),
             residency: signal(Vec::new()),
@@ -939,6 +953,9 @@ impl Studio {
             mcp_sync_tx: stored(None),
             status: signal(String::new()),
             message,
+            meeting_warning: signal(String::new()),
+            meeting_error: signal(String::new()),
+            meeting_saved_path: signal(None),
             busy: signal(None),
             elapsed: signal(0),
             peaks: signal([0.; 32]),
@@ -1283,12 +1300,35 @@ impl Studio {
 
     pub fn clear_modal_state(self) {
         self.pending_vision_switch.set(None);
+        self.pending_screen_notice.set(None);
+        self.shortcut_conflict.set(None);
         self.renaming_speaker.set(None);
         self.pending_remove_provider.set(None);
         self.llm_picker_provider.set(None);
         self.pending_delete_profile.set(None);
         self.editing_profile.set(None);
         self.plugins.clear_pending();
+    }
+
+    pub fn relaunch(self) {
+        if self.preview {
+            return;
+        }
+        if let Ok(exe) = std::env::current_exe() {
+            let mut cmd = std::process::Command::new(exe);
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                const DETACHED_PROCESS: u32 = 0x0000_0008;
+                const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+                cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+            }
+            if let Err(e) = cmd.spawn() {
+                self.message.set(format!("重启应用失败：{e}"));
+                return;
+            }
+        }
+        self.quit();
     }
 
     pub fn go(self, page: Page) {
@@ -1779,15 +1819,18 @@ impl Studio {
                 .collect(),
             page,
             command: trial.map_or_else(|| self.command.get_untracked(), |v| v.1),
+            dev_screen: if page == Page::Developer
+                && matches!(source, Source::Text(..) | Source::Replay(_))
+            {
+                self.tools.dev_context()
+            } else {
+                String::new()
+            },
             credentials: crate::services::directory(),
             cue_dir: crate::cues::directory(),
             mic: self.input.get(),
             cancel,
             settings: {
-                if page == Page::Developer && matches!(source, Source::Text(..) | Source::Replay(_))
-                {
-                    self.tools.apply_context(&mut job_settings);
-                }
                 #[cfg(windows)]
                 if page == Page::Assistant
                     && matches!(source, Source::Text(Task::Ask, _))
@@ -1838,7 +1881,10 @@ impl Studio {
                 let event = match (meeting, trace) {
                     (Some(dir), _) => match job.record_meeting(&dir) {
                         Ok((path, warning)) => Update::Recorded(path, warning),
-                        Err(e) => Update::Complete(Err(e)),
+                        Err(e) => {
+                            let _ = tx.send(Update::Notice(e.clone()));
+                            Update::Complete(Err(e))
+                        }
                     },
                     (None, Some(trace)) => job.trial_dictation_event(trace),
                     #[cfg(windows)]
@@ -2541,18 +2587,16 @@ impl Studio {
             Update::Recorded(path, warning) => {
                 self.busy.set(None);
                 self.media(page).set(Some(path.clone()));
+                self.meeting_saved_path.set(Some(path.clone()));
+                self.meeting_warning.set(warning.clone());
+                self.meeting_error.set(String::new());
                 if self.page.get_untracked() == page
                     && self.layout.get_untracked() == Layout::Pro
                     && self.tab.get_untracked() == 1
                 {
                     self.tab.set(0);
                 }
-                let usage = if self.layout.get_untracked() == Layout::Pro {
-                    Recognition::File
-                } else {
-                    Recognition::Recording
-                };
-                self.start(page, Source::File(path, usage));
+                self.start(page, Source::File(path, Recognition::File));
                 if !warning.is_empty() {
                     self.message.set(warning)
                 }
@@ -2600,6 +2644,44 @@ impl Studio {
                             .collect::<Vec<_>>()
                             .join(" ")
                     }));
+                    #[cfg(windows)]
+                    if let Some((target, _)) = self.output.get_untracked() {
+                        if let Some(app) = target.app_name() {
+                            self.tools.latest_app.set(app);
+                        }
+                    }
+                    let (model_lbl, provider_lbl, reasoning_lbl, sys_prompt) =
+                        self.prefs.with_untracked(|p| match p.dictation_service() {
+                            Some(svc) => (
+                                svc.model.clone(),
+                                crate::services::service_adapter(svc).to_owned(),
+                                svc.thinking.clone().unwrap_or_default(),
+                                crate::services::polish_prompt(p),
+                            ),
+                            None => (
+                                p.selection.local_polish.label().to_owned(),
+                                "本地模型".to_owned(),
+                                String::new(),
+                                String::new(),
+                            ),
+                        });
+                    let (user_in, raw_out) = self
+                        .pending_smart_trace
+                        .with(|slot| slot.clone())
+                        .unwrap_or_else(|| {
+                            (
+                                self.tools.latest.get_untracked(),
+                                result.as_ref().cloned().unwrap_or_default(),
+                            )
+                        });
+                    self.tools.record_llm_meta(
+                        model_lbl,
+                        provider_lbl,
+                        reasoning_lbl,
+                        sys_prompt,
+                        user_in,
+                        raw_out,
+                    );
                 }
                 self.tools.finish(if cancelled {
                     "已取消"

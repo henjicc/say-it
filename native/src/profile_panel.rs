@@ -151,6 +151,17 @@ fn summarize(prefs: &Preferences, p: &Profile) -> String {
     if let Some(llm) = p.llm_route.as_deref() {
         parts.push(llm_label(prefs, Some(llm)));
     }
+    match p.screen_context {
+        Some(true) => parts.push("开读屏".into()),
+        Some(false) => parts.push("关读屏".into()),
+        None => {}
+    }
+    if p.screen_context != Some(false) && p.redaction == Some(false) {
+        parts.push("不脱敏".into());
+    }
+    if p.context_note.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+        parts.push("含背景说明".into());
+    }
     if p.processing_mode != ProfileProcessingMode::Inherit {
         parts.push(p.processing_mode.short_label().into());
     }
@@ -174,20 +185,7 @@ fn summarize(prefs: &Preferences, p: &Profile) -> String {
             parts.push(if auto { "开意图识别" } else { "仅听写" }.into());
         }
     }
-    match p.screen_context {
-        Some(true) => parts.push("开读屏".into()),
-        Some(false) => parts.push("关读屏".into()),
-        None => {}
-    }
-    if p.screen_context != Some(false) && p.redaction == Some(false) {
-        parts.push("不脱敏".into());
-    }
-    if p.context_note.as_deref().is_some_and(|s| !s.trim().is_empty()) {
-        parts.push("含背景说明".into());
-    }
-    if cfg!(windows)
-        && let Some(paste) = p.inject_paste
-    {
+    if let Some(paste) = p.inject_paste {
         parts.push(if paste { "粘贴输入" } else { "逐字输入" }.into());
     }
     if parts.is_empty() {
@@ -783,7 +781,7 @@ fn profile_item(
                                                         "{key_lbl} · {}",
                                                         crate::i18n::t(mode_lbl)
                                                     ))
-                                                        .font_family("Consolas, monospace")
+                                                        .font_family(MONO_FONT)
                                                         .text_size(px(11.))
                                                         .text_color(rgb(t.accent)),
                                                 ),
@@ -811,7 +809,7 @@ fn profile_item(
                                         )
                                     })
                                     .when(!prof.has_trigger(), |v| {
-                                        v.child(line("● 未配置触发方式", 11., 0xd97706))
+                                        v.child(line("未配置触发方式", 11., t.warn))
                                     }),
                             )
                             .child(line(summary_text, 12., t.subtle).truncate())
@@ -1102,11 +1100,6 @@ fn profile_item(
                                                                             prof.matchers.retain(
                                                                                 |v| v != &rm,
                                                                             );
-                                                                            if prof.matchers.is_empty()
-                                                                                && !prof.has_shortcut()
-                                                                            {
-                                                                                prof.enabled = false;
-                                                                            }
                                                                         },
                                                                     );
                                                                 })
@@ -1261,7 +1254,7 @@ fn profile_item(
                                                             "最多支持 {MAX_DICTATION_SHORTCUT_PROFILES} 条方案同时绑定专属快捷键。"
                                                         ),
                                                         11.5,
-                                                        0xd97706,
+                                                        t.warn,
                                                     )
                                                 },
                                             )),
@@ -1385,11 +1378,65 @@ fn profile_item(
                                                     .unwrap_or_default()
                                             },
                                             move |val| {
+                                                let next_route = (!val.is_empty()).then_some(val);
+                                                let notice = s.prefs.with_untracked(|p| {
+                                                    let prof = p.profiles.iter().find(|v| v.id == pid.get())?;
+                                                    let effective_ctx = prof.screen_context.unwrap_or_else(|| p.context_enabled());
+                                                    if !effective_ctx || p.context_online_notice_dismissed {
+                                                        return None;
+                                                    }
+                                                    let online_label = match next_route.as_deref() {
+                                                        Some(r) if Polish::from_key(r).is_some() => None,
+                                                        Some(r) => p.services.iter().find(|v| v.id == r).map(|v| v.title()),
+                                                        None => p.dictation_service().map(|v| v.title()),
+                                                    }?;
+                                                    Some(crate::context_panel::PendingScreenNotice::ProfileOnlineSwitch {
+                                                        profile_id: pid.get(),
+                                                        route_value: next_route.clone(),
+                                                        model_label: online_label,
+                                                        target_context: None,
+                                                    })
+                                                });
+                                                if let Some(pending) = notice
+                                                    && crate::context_panel::request_online_switch_notice(s, pending)
+                                                {
+                                                    return;
+                                                }
                                                 update_profile(s, &pid.get(), |prof| {
-                                                    prof.llm_route = (!val.is_empty()).then_some(val);
+                                                    prof.llm_route = next_route;
                                                 });
                                             },
                                         ),
+                                    ))
+                                    .child(when(
+                                        move || {
+                                            s.prefs.with(|p| {
+                                                if p.execution == ExecutionMode::Cloud {
+                                                    return false;
+                                                }
+                                                let Some(route) = p
+                                                    .profiles
+                                                    .iter()
+                                                    .find(|v| v.id == pid.get())
+                                                    .and_then(|v| v.llm_route.as_deref())
+                                                else {
+                                                    return false;
+                                                };
+                                                let Some(tier) = Polish::from_key(route) else {
+                                                    return false;
+                                                };
+                                                p.dictation_service().is_none()
+                                                    && tier != p.selection.local_polish
+                                            })
+                                        },
+                                        move || {
+                                            line(
+                                                "与全局本地整理模型档位不同，触发该方案时会在说话期间自动切换加载。",
+                                                12.,
+                                                t.warn,
+                                            )
+                                            .pb(px(6.))
+                                        },
                                     ))
                                     .child(
                                         row(
@@ -1399,6 +1446,30 @@ fn profile_item(
                                                     read_profile().and_then(|p| p.screen_context)
                                                 },
                                                 move |v| {
+                                                    let notice = s.prefs.with_untracked(|p| {
+                                                        let prof = p.profiles.iter().find(|item| item.id == pid.get())?;
+                                                        let prev_ctx = prof.screen_context.unwrap_or_else(|| p.context_enabled());
+                                                        let next_ctx = v.unwrap_or_else(|| p.context_enabled());
+                                                        if prev_ctx || !next_ctx || p.context_online_notice_dismissed {
+                                                            return None;
+                                                        }
+                                                        let online_label = match prof.llm_route.as_deref() {
+                                                            Some(r) if Polish::from_key(r).is_some() => None,
+                                                            Some(r) => p.services.iter().find(|svc| svc.id == r).map(|svc| svc.title()),
+                                                            None => p.dictation_service().map(|svc| svc.title()),
+                                                        }?;
+                                                        Some(crate::context_panel::PendingScreenNotice::ProfileOnlineSwitch {
+                                                            profile_id: pid.get(),
+                                                            route_value: prof.llm_route.clone(),
+                                                            model_label: online_label,
+                                                            target_context: Some(v),
+                                                        })
+                                                    });
+                                                    if let Some(pending) = notice
+                                                        && crate::context_panel::request_online_switch_notice(s, pending)
+                                                    {
+                                                        return;
+                                                    }
                                                     update_profile(s, &pid.get(), |prof| {
                                                         prof.screen_context = v;
                                                     });
@@ -1544,7 +1615,7 @@ fn profile_item(
                                                 .child(row(
                                                     "整理程度",
                                                     segments(
-                                                        &["跟随", "轻", "中", "高"],
+                                                        &["跟随全局", "轻", "中", "高"],
                                                         move || {
                                                             match read_profile()
                                                                 .and_then(|p| p.polish_level)
@@ -1838,33 +1909,31 @@ fn profile_item(
                                                 ))
                                         },
                                     ))
-                                    .when(cfg!(windows), |v| {
-                                        v.child(row(
-                                            "文字输入方式",
-                                            segments(
-                                                &["跟随全局", "粘贴", "逐字"],
-                                                move || {
-                                                    match read_profile()
-                                                        .and_then(|p| p.inject_paste)
-                                                    {
-                                                        None => 0,
-                                                        Some(true) => 1,
-                                                        Some(false) => 2,
-                                                    }
-                                                },
-                                                move |i| {
-                                                    update_profile(s, &pid.get(), |prof| {
-                                                        prof.inject_paste = match i {
-                                                            1 => Some(true),
-                                                            2 => Some(false),
-                                                            _ => None,
-                                                        };
-                                                    });
-                                                },
-                                            )
-                                            .w(px(208.)),
-                                        ))
-                                    })
+                                    .child(row(
+                                        "文字输入方式",
+                                        segments(
+                                            &["跟随全局", "粘贴", "逐字"],
+                                            move || {
+                                                match read_profile()
+                                                    .and_then(|p| p.inject_paste)
+                                                {
+                                                    None => 0,
+                                                    Some(true) => 1,
+                                                    Some(false) => 2,
+                                                }
+                                            },
+                                            move |i| {
+                                                update_profile(s, &pid.get(), |prof| {
+                                                    prof.inject_paste = match i {
+                                                        1 => Some(true),
+                                                        2 => Some(false),
+                                                        _ => None,
+                                                    };
+                                                });
+                                            },
+                                        )
+                                        .w(px(208.)),
+                                    ))
                             },
                         )),
                     -4.,

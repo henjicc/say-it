@@ -150,9 +150,11 @@ use application::Layout;
 use application::Page;
 #[cfg(any(windows, target_os = "macos"))]
 use nsh_core::{
-    desktop::{QuitMode, WindowAttributes, WindowKind, WindowLevel},
+    desktop::{QuitMode, WindowAttributes},
     element::desktop as desk,
 };
+#[cfg(target_os = "macos")]
+use nsh_core::desktop::{WindowKind, WindowLevel};
 #[cfg(any(windows, target_os = "macos"))]
 use state::{Activity, Studio};
 use widgets::*;
@@ -164,6 +166,7 @@ fn studio_attributes() -> WindowAttributes {
     title.style = nsh_core::desktop::TitleBarStyle::Hidden;
     title.height = Some(px(42.));
     attrs.title_bar = Some(title);
+    attrs.transparent = Some(true);
     attrs.min_size = Some(Some(size(px(360.), px(360.))));
     attrs
 }

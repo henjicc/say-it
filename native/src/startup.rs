@@ -97,8 +97,7 @@ pub fn panel(s: Studio, pro: bool) -> View {
                             Err(e) => format!("保存启动设置失败：{e}"),
                         })
                     },
-                )
-                .disabled(status.is_err()),
+                ),
             )
             .tooltip(line("登录系统后自动运行本程序。", 12., t.fg)),
         )
@@ -117,7 +116,6 @@ pub fn panel(s: Studio, pro: bool) -> View {
                 .disabled(!on),
             )
             .opacity(if on { 1_f32 } else { 0.6 })
-            .when(!pro, |v| v.ml(px(10.)))
             .tooltip(line(
                 "仅开机自启时生效：启动后不弹出窗口，直接驻留托盘。",
                 12.,

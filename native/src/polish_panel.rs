@@ -350,7 +350,12 @@ impl Manager {
                     )
                     .child(when(dirty, move || {
                         action_icon("恢复默认", UNDO, |m, i| {
-                            m.pending.set(Some(Confirm::Reset(i)))
+                            m.edit(|c| {
+                                if let Some(original) = c.original(i) {
+                                    c.items[i] = original.clone();
+                                }
+                            });
+                            m.s.message.set("已恢复默认模板内容".into());
                         })
                     }))
                     .child(
@@ -403,15 +408,52 @@ impl Manager {
                     })),
             )
             .child(prompt)
+            .child(dynamic(move || {
+                let text_val = self.read(|c| c.items[selected()].prompt.clone());
+                let used: Vec<_> = TOKENS
+                    .into_iter()
+                    .filter(|&(_, tok, _, _)| text_val.contains(tok))
+                    .collect();
+                if used.is_empty() {
+                    return view();
+                }
+                view()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(line("已引用变量：", 11.5, t.subtle))
+                    .children(used.into_iter().map(move |(label, tok, light, night)| {
+                        let c = if dark() { night } else { light };
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(4.))
+                            .rounded(px(4.))
+                            .border_1()
+                            .border_color(rgb(blend(t.bg, c, 32)))
+                            .bg(rgb(blend(t.bg, c, 12)))
+                            .px(px(6.))
+                            .py(px(1.))
+                            .child(
+                                text(tok)
+                                    .font_family(MONO_FONT)
+                                    .text_size(px(11.))
+                                    .text_color(rgb(c)),
+                            )
+                            .child(line(label, 11., t.muted))
+                    }))
+            }))
             .child(when(
                 move || self.read(|c| !c.items[selected()].prompt.contains(TEXT_PLACEHOLDER)),
-                move || view().child(line(MISSING, 12., t.muted)),
+                move || view().child(line(MISSING, 12., t.warn)),
             ))
     }
 
     fn deleted(self) -> View {
         let t = theme();
         let items = self.read(|c| c.trash.clone());
+        let picked = signal(0usize);
         view()
             .flex_1()
             .min_h(px(0.))
@@ -421,60 +463,138 @@ impl Manager {
                     .child(line("回收站为空", 13., t.muted))
             })
             .when(!items.is_empty(), |v| {
-                v.child(
-                    scroll()
+                let total = items.len();
+                let list_items = items.clone();
+                let detail_items = items;
+                let left = scroll()
+                    .w(px(210.))
+                    .flex_none()
+                    .border_r_1()
+                    .border_color(rgb(t.line))
+                    .child(view().p(px(8.)).gap(px(4.)).children(
+                        list_items.into_iter().enumerate().map(move |(i, entry)| {
+                            let time = chrono::DateTime::from_timestamp_millis(entry.time)
+                                .map(|v| {
+                                    v.with_timezone(&chrono::Local)
+                                        .format("%m/%d %H:%M")
+                                        .to_string()
+                                })
+                                .unwrap_or_else(|| "未知时间".into());
+                            let is_sel = move || picked.get().min(total.saturating_sub(1)) == i;
+                            action(&entry.template.label(), move || picked.set(i))
+                                .w_full()
+                                .h(Length::Auto)
+                                .px(px(10.))
+                                .py(px(8.))
+                                .rounded(px(6.))
+                                .flex_col()
+                                .items_start()
+                                .gap(px(2.))
+                                .bg(move || -> AdaptiveColor {
+                                    rgb(if is_sel() { t.soft } else { t.bg }).into()
+                                })
+                                .child(
+                                    line(entry.template.label(), 13., t.fg)
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .truncate(),
+                                )
+                                .child(line(format!("删除于 {time}"), 11., t.subtle))
+                        }),
+                    ));
+                let right = view().flex_1().min_w(px(0.)).min_h(px(0.)).child(dynamic(move || {
+                    let i = picked.get().min(detail_items.len().saturating_sub(1));
+                    let Some(entry) = detail_items.get(i) else {
+                        return view();
+                    };
+                    let time = chrono::DateTime::from_timestamp_millis(entry.time)
+                        .map(|v| {
+                            v.with_timezone(&chrono::Local)
+                                .format("%Y/%m/%d %H:%M")
+                                .to_string()
+                        })
+                        .unwrap_or_else(|| "未知时间".into());
+                    let prompt_text = entry.template.prompt.clone();
+                    let used: Vec<_> = TOKENS
+                        .into_iter()
+                        .filter(|&(_, tok, _, _)| prompt_text.contains(tok))
+                        .collect();
+                    view()
                         .flex_1()
                         .min_h(px(0.))
-                        .child(view().p(px(16.)).gap(px(10.)).children(
-                            items.into_iter().enumerate().map(|(i, entry)| {
-                                let time = chrono::DateTime::from_timestamp_millis(entry.time)
-                                    .map(|v| {
-                                        v.with_timezone(&chrono::Local)
-                                            .format("%Y/%m/%d %H:%M")
-                                            .to_string()
+                        .p(px(16.))
+                        .gap(px(10.))
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(
+                                    view()
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .gap(px(2.))
+                                        .child(
+                                            line(entry.template.label(), 14., t.fg)
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .truncate(),
+                                        )
+                                        .child(line(format!("删除于 {time}"), 11.5, t.subtle)),
+                                )
+                                .child(
+                                    secondary("恢复", move || {
+                                        self.edit(|c| self.select(c.restore(i)));
+                                        self.trash.set(false);
                                     })
-                                    .unwrap_or_else(|| "未知时间".into());
+                                    .disabled(move || self.read(|c| c.items.len() >= LIMIT)),
+                                )
+                                .child(danger_text_button("彻底删除", move || {
+                                    self.pending.set(Some(Confirm::Purge(i)))
+                                })),
+                        )
+                        .when(!used.is_empty(), |v| {
+                            v.child(
                                 view()
-                                    .border_1()
-                                    .rounded(px(8.))
-                                    .border_color(rgb(t.line))
-                                    .p(px(12.))
+                                    .flex_row()
+                                    .flex_wrap()
                                     .gap(px(6.))
-                                    .child(
+                                    .children(used.into_iter().map(move |(label, tok, light, night)| {
+                                        let c = if dark() { night } else { light };
                                         view()
                                             .flex_row()
-                                            .gap(px(8.))
                                             .items_center()
+                                            .gap(px(4.))
+                                            .rounded(px(4.))
+                                            .border_1()
+                                            .border_color(rgb(blend(t.bg, c, 32)))
+                                            .bg(rgb(blend(t.bg, c, 12)))
+                                            .px(px(6.))
+                                            .py(px(1.))
                                             .child(
-                                                line(entry.template.label(), 13., t.fg)
-                                                    .flex_1()
-                                                    .min_w(px(0.))
-                                                    .truncate(),
+                                                text(tok)
+                                                    .font_family(MONO_FONT)
+                                                    .text_size(px(11.))
+                                                    .text_color(rgb(c)),
                                             )
-                                            .child(line(format!("删除于 {time}"), 12., t.muted))
-                                            .child(
-                                                secondary("恢复", move || {
-                                                    self.edit(|c| self.select(c.restore(i)))
-                                                })
-                                                .disabled(move || {
-                                                    self.read(|c| c.items.len() >= LIMIT)
-                                                }),
-                                            )
-                                            .child(button("彻底删除", false, move || {
-                                                self.pending.set(Some(Confirm::Purge(i)))
-                                            })),
-                                    )
-                                    .child(
-                                        line(
-                                            entry.template.prompt.replace('\n', " "),
-                                            12.,
-                                            t.muted,
-                                        )
-                                        .truncate(),
-                                    )
-                            }),
-                        )),
-                )
+                                            .child(line(label, 11., t.muted))
+                                    })),
+                            )
+                        })
+                        .child(
+                            scroll()
+                                .flex_1()
+                                .min_h(px(0.))
+                                .rounded(px(6.))
+                                .border_1()
+                                .border_color(rgb(t.line))
+                                .bg(rgb(t.surface))
+                                .child(
+                                    view()
+                                        .p(px(12.))
+                                        .child(raw_line(prompt_text, 13., t.fg)),
+                                ),
+                        )
+                }));
+                v.flex_row().child(left).child(right)
             })
     }
 
@@ -607,6 +727,35 @@ pub fn dialog(s: Studio) -> View {
                     .child(manager.sidebar())
                     .child(manager.form())
             }
+        }))
+        .child(dynamic(move || {
+            let t = theme();
+            let (total, trash_n, active_name) = manager.read(|c| {
+                (
+                    c.items.len(),
+                    c.trash.len(),
+                    c.items
+                        .get(c.active)
+                        .map(|v| v.label().to_owned())
+                        .unwrap_or_default(),
+                )
+            });
+            view()
+                .flex_row()
+                .flex_none()
+                .items_center()
+                .justify_between()
+                .px(px(16.))
+                .h(px(36.))
+                .border_t_1()
+                .border_color(rgb(t.line))
+                .bg(rgb(t.surface))
+                .child(line(
+                    format!("共 {total} / {LIMIT} 个模板 · 回收站 {trash_n} 项"),
+                    11.5,
+                    t.subtle,
+                ))
+                .child(line(format!("当前生效：{active_name}"), 11.5, t.muted))
         }))
         .child(dynamic(move || match manager.pending.get() {
             Some(pending) => manager.confirm(pending),

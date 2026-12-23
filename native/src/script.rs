@@ -191,7 +191,22 @@ pub fn form(s: Studio, modal: bool) -> View {
             v.child(dropdown(s, Picker::Asr(Recognition::File)))
                 .child(when(
                     move || !can_align(s),
-                    move || line("当前模型不支持逐字时间戳，请切换识别模型", 12., RED),
+                    move || {
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.))
+                            .py(px(4.))
+                            .child(
+                                line("当前模型不支持逐字时间戳，请切换识别模型或配置 API Key", 12., t.err)
+                                    .flex_1(),
+                            )
+                            .child(secondary("前往模型", move || {
+                                if s.try_go(Page::Models) {
+                                    s.tab.set(0);
+                                }
+                            }))
+                    },
                 ))
                 .child(
                     view()
@@ -282,16 +297,6 @@ pub fn form(s: Studio, modal: bool) -> View {
                 )
                 .when(modal, |v| {
                     v.child(button("完成", true, move || s.modal.set(None)))
-                })
-                .when(!modal, |v| {
-                    v.child(when(
-                        move || !s.captions.track().is_empty() || !s.imported.track().is_empty(),
-                        move || {
-                            button("按已有字幕对齐", false, move || s.align()).disabled(move || {
-                                locked() || s.script.with(|v| v.trim().is_empty())
-                            })
-                        },
-                    ))
                 }),
         )
 }
