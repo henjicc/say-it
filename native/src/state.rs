@@ -388,7 +388,7 @@ pub struct Studio {
     pub command: Signal<String>,
     pending_input: Stored<bool>,
     pending_command: Stored<bool>,
-    voice: Stored<Option<usize>>,
+    pub(crate) voice: Stored<Option<usize>>,
     pub script: Signal<String>,
     align_file: Stored<Option<String>>,
     optimization: Stored<Option<Draft>>,
@@ -482,7 +482,6 @@ pub struct Studio {
     pub broadcast: crate::broadcast::Output,
     pub floating: Signal<bool>,
     pub orb_menu: Signal<bool>,
-    pub orb: Signal<bool>,
     caption_media: Signal<Option<std::path::PathBuf>>,
     transcript_media: Signal<Option<std::path::PathBuf>>,
     pub modal: Signal<Option<(Page, usize)>>,
@@ -494,33 +493,14 @@ pub struct Studio {
     pub downloads: crate::packs::Manager,
     pub installed: Signal<crate::engine::Models>,
     pub exiting: Stored<bool>,
-    pub global_key: Signal<bool>,
-    pub global_caption: Signal<bool>,
-    #[cfg(windows)]
-    pub global_assistant: Signal<[bool; 3]>,
-    #[cfg(windows)]
-    pub held: Signal<Option<HeldKey>>,
     #[cfg(windows)]
     pub output: Signal<Option<(crate::delivery::Target, crate::delivery::Origin)>>,
     #[cfg(windows)]
     previous: Stored<Option<crate::delivery::Previous>>,
-    #[cfg(windows)]
-    pub gestures: Signal<crate::gestures::Options>,
-    #[cfg(windows)]
-    pub auto_enter: Signal<bool>,
     pub recording_key: Signal<Option<usize>>,
 
     tx: Stored<tokio::sync::mpsc::UnboundedSender<Update>>,
     task: Stored<ActiveTask>,
-}
-
-#[cfg(windows)]
-#[derive(Clone, PartialEq)]
-pub struct HeldKey {
-    pub vk: u16,
-    pub paired: bool,
-    pub target: Option<crate::delivery::Target>,
-    pub profile_id: Option<String>,
 }
 
 #[derive(Default)]
@@ -859,7 +839,6 @@ impl Studio {
             ),
             floating: signal(false),
             orb_menu: signal(false),
-            orb: signal(false),
             caption_media: signal(None),
             transcript_media: signal(None),
             modal: signal(
@@ -872,20 +851,10 @@ impl Studio {
             composing: signal(false),
 
             exiting: stored(false),
-            global_key: signal(false),
-            global_caption: signal(false),
-            #[cfg(windows)]
-            global_assistant: signal([false; 3]),
-            #[cfg(windows)]
-            held: signal(None),
             #[cfg(windows)]
             output: signal(None),
             #[cfg(windows)]
             previous: stored(None),
-            #[cfg(windows)]
-            gestures: signal(Default::default()),
-            #[cfg(windows)]
-            auto_enter: signal(false),
             recording_key: signal(None),
             installed,
             downloads,
@@ -955,12 +924,6 @@ impl Studio {
                 s.installed.set(crate::engine::Models::detect(&p));
             });
         }
-        #[cfg(windows)]
-        effect(move || {
-            if let Some(held) = s.held.get() {
-                s.press(held)
-            }
-        });
         #[cfg(windows)]
         effect(move || {
             if !crate::delivery::Origin::Assistant(1).enabled(s) {
@@ -1238,22 +1201,27 @@ impl Studio {
     }
 
     pub fn background_input(self) -> bool {
+        if self.prefs.with(|p| p.needs_setup) {
+            return false;
+        }
         #[cfg(windows)]
-        if self.gestures.get().active()
+        if self.prefs.with(|p| p.mouse_gesture.active())
             || self
                 .prefs
                 .with(|p| p.assistant_keys.clone())
                 .iter()
                 .enumerate()
                 .any(|(i, key)| {
-                    !key.is_empty() && crate::delivery::Origin::Assistant(i).enabled(self)
+                    !key.trim().is_empty() && crate::delivery::Origin::Assistant(i).enabled(self)
                 })
         {
             return true;
         }
-        self.global_key.get()
-            || self.global_caption.get() && self.prefs.with(|p| !p.caption_key.is_empty())
-            || self.orb.get()
+        self.prefs.with(|p| {
+            crate::shortcuts::has_any_dictation_key(&p.shortcuts, &p.profiles)
+                || !p.caption_key.trim().is_empty()
+                || p.orb.enabled
+        })
     }
 
     pub fn microphone(self) -> (String, crate::application::MicHold) {
@@ -1421,7 +1389,6 @@ impl Studio {
             #[cfg(windows)]
             {
                 self.output.set(None);
-                self.held.set(None);
                 if self.answer.with(|c| c.active()) {
                     self.answer
                         .with(|c| c.complete(self, &Err(reason.into()), false));
@@ -1633,7 +1600,7 @@ impl Studio {
                 None
             };
         #[cfg(windows)]
-        let enter = self.auto_enter.get_untracked();
+        let enter = self.prefs.with_untracked(|p| p.orb.auto_enter);
         let result = std::thread::Builder::new()
             .name("sayit-local".into())
             .spawn(move || {
@@ -1716,49 +1683,6 @@ impl Studio {
         {
             nsh_core::element::desktop::quit()
         }
-    }
-
-    #[cfg(windows)]
-    fn press(self, held: HeldKey) {
-        use windows_nsh::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
-        let started = std::time::Instant::now();
-        let delay = if held.paired { 260 } else { 15 };
-        // 仅在已绑定的按键触发后确认该键的松开。任务完成时清空 held，结束对应的轮询。
-        spawn(async move {
-            let mut recording = self.busy.get_untracked() == Some((Page::Dictation, Activity::Mic));
-            while self.held.get_untracked().as_ref() == Some(&held) {
-                if !recording
-                    && (self.recording_key.get_untracked().is_some()
-                        || self.busy.get_untracked().is_some())
-                {
-                    self.held.set(None);
-                    break;
-                }
-                let down = unsafe { GetAsyncKeyState(i32::from(held.vk)) } < 0;
-                if !down {
-                    if recording
-                        && self.busy.get_untracked() == Some((Page::Dictation, Activity::Mic))
-                    {
-                        self.stop()
-                    } else if !recording && held.paired && self.busy.get_untracked().is_none() {
-                        match held.profile_id.clone() {
-                            Some(id) => crate::delivery::trigger_profile(self, held.target, id),
-                            None => crate::delivery::trigger(self, held.target),
-                        }
-                    }
-                    self.held.set(None);
-                    break;
-                }
-                if !recording && started.elapsed().as_millis() >= delay {
-                    match held.profile_id.clone() {
-                        Some(id) => crate::delivery::trigger_profile(self, held.target, id),
-                        None => crate::delivery::trigger(self, held.target),
-                    }
-                    recording = true;
-                }
-                timer(std::time::Duration::from_millis(8)).await;
-            }
-        });
     }
 
     // 旧请求的完成消息是流的分界，收到后才能复用当前任务通道。
@@ -1923,7 +1847,6 @@ impl Studio {
             Update::Assistant(reply) => {
                 use crate::engine::intent::AssistantOutput;
                 self.cues.with(Vec::clear);
-                self.held.set(None);
                 self.tools.finish(match reply {
                     AssistantOutput::Definition(_) => "成功",
                     AssistantOutput::Review { .. } => "待确认",
@@ -2278,8 +2201,6 @@ impl Studio {
                 }
                 self.live_caption.set(String::new());
                 self.busy.set(None);
-                #[cfg(windows)]
-                self.held.set(None);
                 self.status.set(String::new());
                 self.partial.set(String::new());
                 #[cfg(windows)]
@@ -2952,19 +2873,21 @@ mod tests {
         #[component]
         fn StandbyProbe() -> impl IntoElement {
             let s = Studio::new(false);
-            s.prefs.update(|p| p.mic_hold = MicHold::Minute);
+            s.prefs.update(|p| {
+                p.mic_hold = MicHold::Minute;
+                p.shortcuts.0[0].key.clear();
+            });
             assert_eq!(s.microphone().1, MicHold::Off);
             s.foreground.set(true);
             assert_eq!(s.microphone().1, MicHold::Minute);
             s.foreground.set(false);
-            s.global_key.set(true);
+            s.prefs.update(|p| p.shortcuts.0[0].key = "mod+shift+d".into());
             assert_eq!(s.microphone().1, MicHold::Minute);
-            s.global_key.set(false);
+            s.prefs.update(|p| p.shortcuts.0[0].key.clear());
             #[cfg(windows)]
             {
                 s.prefs
                     .update(|p| p.assistant_keys[0] = "ctrl+shift+u".into());
-                s.global_assistant.set([true, false, false]);
             }
             assert_eq!(s.microphone().1, MicHold::Off);
             s.prefs.update(|p| p.mic_hold = MicHold::Always);

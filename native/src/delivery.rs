@@ -1273,11 +1273,17 @@ pub enum Origin {
 impl Origin {
     pub fn enabled(self, s: Studio) -> bool {
         match self {
-            Self::Shortcut => s.global_key.get(),
-            Self::Assistant(i) => s.global_assistant.get()[i] && s.external_ready(i),
-            Self::Orb => s.orb.get(),
-            Self::Shake => s.gestures.get().shake,
-            Self::Rapid => s.gestures.get().rapid,
+            Self::Shortcut => s
+                .prefs
+                .with(|p| crate::shortcuts::has_any_dictation_key(&p.shortcuts, &p.profiles)),
+            Self::Assistant(i) => {
+                s.prefs
+                    .with(|p| p.assistant_keys.get(i).is_some_and(|k| !k.trim().is_empty()))
+                    && s.external_ready(i)
+            }
+            Self::Orb => s.prefs.with(|p| p.orb.enabled),
+            Self::Shake => s.prefs.with(|p| p.mouse_gesture.shake),
+            Self::Rapid => s.prefs.with(|p| p.mouse_gesture.rapid),
         }
     }
 }
@@ -1324,6 +1330,10 @@ pub fn trigger_assistant(s: Studio, tab: usize) {
         return;
     }
     if let Some(target) = Target::foreground() {
+        if !s.external_ready(tab) {
+            s.message.set("请先配置语音识别和助手模型。".into());
+            return;
+        }
         start_external(s, target, Origin::Assistant(tab))
     } else if local_window() {
         s.voice_input(tab)

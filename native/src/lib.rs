@@ -33,7 +33,7 @@ mod benchmark;
 #[cfg(any(windows, target_os = "macos"))]
 mod broadcast;
 #[cfg(windows)]
-mod capslock;
+mod win_hotkey;
 #[cfg(any(windows, target_os = "macos"))]
 mod context;
 #[cfg(any(windows, target_os = "macos"))]
@@ -348,15 +348,27 @@ fn desktop_app() -> AnyElement {
     cleanup(|| indicator::finish(None));
     #[cfg(windows)]
     gestures::bind(s, panel.clone());
+    let orb_open = computed(move || {
+        s.prefs.with(|p| p.orb.enabled && !p.needs_setup)
+            && s.modal.get() != Some(crate::onboarding::DIALOG)
+    });
     let orb = desk::window()
         .id("orb")
         .title(i18n::t("说吧！悬浮球 · 测试版").into_owned())
         .kind(WindowKind::Panel)
         .attributes(panel)
         .default_size(size(px(56.), px(56.)))
-        .open(s.orb)
+        .open(orb_open)
         .restore_bounds(true)
-        .on_open_change(move |e| s.orb.set(e.open))
+        .on_open_change(move |e| {
+            if !s.exiting.get()
+                && (e.open
+                    || (!s.prefs.with_untracked(|p| p.needs_setup)
+                        && s.modal.get_untracked() != Some(crate::onboarding::DIALOG)))
+            {
+                s.prefs.update(|p| p.orb.enabled = e.open);
+            }
+        })
         .content(move || {
             let display = computed(move || desk::window_state().and_then(|w| w.display));
             let extent = computed(move || {

@@ -1,29 +1,90 @@
 use super::*;
-use application::{Binding, Shortcuts};
-use nsh_core::keymap::{Key, Keystroke, When};
+use application::{Binding, Preferences, Profile, Shortcuts};
+#[cfg(not(windows))]
+use nsh_core::keymap::When;
 use nsh_core::platform::Os;
 
-fn is_caps_lock(key: &str) -> bool {
-    matches!(
-        key.trim().to_ascii_lowercase().as_str(),
-        "capslock" | "caps_lock" | "caps lock"
-    )
-}
+#[cfg(windows)]
+pub use crate::win_hotkey::{MOD_ALT, MOD_CAPSLOCK, MOD_CTRL, MOD_SHIFT, MOD_WIN};
+#[cfg(not(windows))]
+pub const MOD_CTRL: u8 = 1;
+#[cfg(not(windows))]
+pub const MOD_SHIFT: u8 = 2;
+#[cfg(not(windows))]
+pub const MOD_ALT: u8 = 4;
+#[cfg(not(windows))]
+pub const MOD_WIN: u8 = 8;
+#[cfg(not(windows))]
+pub const MOD_CAPSLOCK: u8 = 16;
 
-fn contains_caps_lock(key: &str) -> bool {
-    key.split('+').any(is_caps_lock)
-}
-
-fn normalize_recorded_key(key: &str, code: &str) -> String {
-    if key.eq_ignore_ascii_case("capslock") || code.eq_ignore_ascii_case("capslock") {
-        "capslock".into()
-    } else {
-        code.strip_prefix("Key")
-            .or_else(|| code.strip_prefix("Digit"))
-            .unwrap_or(if key == " " { "space" } else { key })
-            .to_ascii_lowercase()
-    }
-}
+const VK_MBUTTON: u16 = 0x04;
+const VK_XBUTTON1: u16 = 0x05;
+const VK_XBUTTON2: u16 = 0x06;
+const VK_BACK: u16 = 0x08;
+const VK_TAB: u16 = 0x09;
+const VK_RETURN: u16 = 0x0D;
+const VK_PAUSE: u16 = 0x13;
+const VK_CAPITAL: u16 = 0x14;
+const VK_ESCAPE: u16 = 0x1B;
+const VK_SPACE: u16 = 0x20;
+const VK_PRIOR: u16 = 0x21;
+const VK_NEXT: u16 = 0x22;
+const VK_END: u16 = 0x23;
+const VK_HOME: u16 = 0x24;
+const VK_LEFT: u16 = 0x25;
+const VK_UP: u16 = 0x26;
+const VK_RIGHT: u16 = 0x27;
+const VK_DOWN: u16 = 0x28;
+const VK_SNAPSHOT: u16 = 0x2C;
+const VK_INSERT: u16 = 0x2D;
+const VK_DELETE: u16 = 0x2E;
+const VK_RWIN: u16 = 0x5C;
+const VK_APPS: u16 = 0x5D;
+const VK_MULTIPLY: u16 = 0x6A;
+const VK_ADD: u16 = 0x6B;
+const VK_SUBTRACT: u16 = 0x6D;
+const VK_DECIMAL: u16 = 0x6E;
+const VK_DIVIDE: u16 = 0x6F;
+const VK_NUMLOCK: u16 = 0x90;
+const VK_SCROLL: u16 = 0x91;
+const VK_RSHIFT: u16 = 0xA1;
+const VK_RCONTROL: u16 = 0xA3;
+const VK_RMENU: u16 = 0xA5;
+const VK_BROWSER_BACK: u16 = 0xA6;
+const VK_BROWSER_FORWARD: u16 = 0xA7;
+const VK_BROWSER_REFRESH: u16 = 0xA8;
+const VK_BROWSER_STOP: u16 = 0xA9;
+const VK_BROWSER_SEARCH: u16 = 0xAA;
+const VK_BROWSER_FAVORITES: u16 = 0xAB;
+const VK_BROWSER_HOME: u16 = 0xAC;
+const VK_VOLUME_MUTE: u16 = 0xAD;
+const VK_VOLUME_DOWN: u16 = 0xAE;
+const VK_VOLUME_UP: u16 = 0xAF;
+const VK_MEDIA_NEXT_TRACK: u16 = 0xB0;
+const VK_MEDIA_PREV_TRACK: u16 = 0xB1;
+const VK_MEDIA_STOP: u16 = 0xB2;
+const VK_MEDIA_PLAY_PAUSE: u16 = 0xB3;
+const VK_LAUNCH_MAIL: u16 = 0xB4;
+const VK_LAUNCH_MEDIA_SELECT: u16 = 0xB5;
+const VK_LAUNCH_APP1: u16 = 0xB6;
+const VK_LAUNCH_APP2: u16 = 0xB7;
+const VK_OEM_1: u16 = 0xBA;
+const VK_OEM_PLUS: u16 = 0xBB;
+const VK_OEM_COMMA: u16 = 0xBC;
+const VK_OEM_MINUS: u16 = 0xBD;
+const VK_OEM_PERIOD: u16 = 0xBE;
+const VK_OEM_2: u16 = 0xBF;
+const VK_OEM_3: u16 = 0xC0;
+const VK_OEM_4: u16 = 0xDB;
+const VK_OEM_5: u16 = 0xDC;
+const VK_OEM_6: u16 = 0xDD;
+const VK_OEM_7: u16 = 0xDE;
+const VK_OEM_102: u16 = 0xE2;
+const VK_MAC_FN: u16 = 0x100;
+const VK_MOUSE_X3: u16 = 0x101;
+const VK_MOUSE_X4: u16 = 0x102;
+const VK_NUMPAD_ENTER: u16 = 0x10D;
+const VK_NUMPAD_EQUAL: u16 = 0x10E;
 
 pub const NAVIGATION: [(&str, Page); 5] = [
     ("mod+1", Page::Dictation),
@@ -33,51 +94,580 @@ pub const NAVIGATION: [(&str, Page); 5] = [
     ("mod+,", Page::Settings),
 ];
 
-fn parse(key: &str, platform: Os) -> Result<Keystroke, String> {
-    if contains_caps_lock(key) {
-        return Err("大写锁定键只能作为全局听写快捷键".into());
+pub const fn host_os() -> Os {
+    if cfg!(target_os = "macos") {
+        Os::MacOs
+    } else if cfg!(target_os = "ios") {
+        Os::Ios
+    } else if cfg!(target_os = "android") {
+        Os::Android
+    } else {
+        Os::Windows
     }
-    let k = Keystroke::parse(key, platform).map_err(|_| "无法识别这个组合键")?;
-    if k.reserved(platform).is_some()
-        || ["mod+shift+h", "mod+shift+m"]
-            .into_iter()
-            .chain(NAVIGATION.map(|(name, _)| name))
-            .any(|name| Keystroke::parse(name, platform).ok() == Some(k))
-    {
-        return Err("这个快捷键已用于系统或窗口操作".into());
-    }
-    if !matches!(k.key, Key::F(_))
-        && (!matches!(k.key, Key::Char(_))
-            || !(k.modifiers.ctrl || k.modifiers.alt || k.modifiers.cmd))
-    {
-        return Err("请使用功能键，或搭配 Ctrl、Alt 或 Command 的组合键".into());
-    }
-    Ok(k)
 }
 
-#[derive(Default)]
+const CAPTION_KEY: usize = Shortcuts::LIMIT + 3;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ParsedShortcut {
+    pub vk: u16,
+    pub mods: u8,
+}
+
+fn is_caps_lock_token(token: &str) -> bool {
+    matches!(
+        token.trim().to_ascii_lowercase().as_str(),
+        "capslock" | "caps_lock" | "caps lock"
+    )
+}
+
+fn is_standalone_allowed_vk(vk: u16, platform: Os) -> bool {
+    if (0x70..=0x87).contains(&vk) {
+        return true; // F1..=F24
+    }
+    if matches!(vk, VK_CAPITAL | VK_NUMLOCK | VK_SCROLL) {
+        return true;
+    }
+    if matches!(vk, VK_MBUTTON | VK_XBUTTON1 | VK_XBUTTON2) {
+        return true;
+    }
+    if platform == Os::MacOs && matches!(vk, VK_MAC_FN | VK_MOUSE_X3 | VK_MOUSE_X4) {
+        return true;
+    }
+    if platform == Os::Windows && matches!(vk, VK_RMENU | VK_RCONTROL | VK_RSHIFT | VK_RWIN) {
+        return true;
+    }
+    matches!(
+        vk,
+        VK_PAUSE
+            | VK_SNAPSHOT
+            | VK_APPS
+            | VK_BROWSER_BACK..=VK_BROWSER_HOME
+            | VK_VOLUME_MUTE..=VK_VOLUME_UP
+            | VK_MEDIA_NEXT_TRACK..=VK_MEDIA_PLAY_PAUSE
+            | VK_LAUNCH_MAIL..=VK_LAUNCH_APP2
+    )
+}
+
+fn token_to_vk(raw: &str, platform: Os) -> Option<u16> {
+    let token = raw.trim().to_ascii_lowercase();
+    if token.is_empty() {
+        return None;
+    }
+    if token.len() == 1 {
+        let b = token.as_bytes()[0];
+        if b.is_ascii_lowercase() {
+            return Some(u16::from(b.to_ascii_uppercase()));
+        }
+        if b.is_ascii_digit() {
+            return Some(u16::from(b));
+        }
+    }
+    if let Some(rest) = token.strip_prefix("key")
+        && rest.len() == 1
+        && rest.as_bytes()[0].is_ascii_lowercase()
+    {
+        return Some(u16::from(rest.as_bytes()[0].to_ascii_uppercase()));
+    }
+    if let Some(rest) = token.strip_prefix("digit")
+        && rest.len() == 1
+        && rest.as_bytes()[0].is_ascii_digit()
+    {
+        return Some(u16::from(rest.as_bytes()[0]));
+    }
+    if let Some(rest) = token.strip_prefix("numpad")
+        && rest.len() == 1
+        && rest.as_bytes()[0].is_ascii_digit()
+    {
+        return Some(0x60 + u16::from(rest.as_bytes()[0] - b'0'));
+    }
+    if let Some(rest) = token.strip_prefix('f')
+        && !rest.is_empty()
+        && let Ok(n) = rest.parse::<u16>()
+        && (1..=24).contains(&n)
+    {
+        return Some(0x70 + n - 1);
+    }
+    let vk = match token.as_str() {
+        "capslock" | "caps_lock" | "caps lock" => VK_CAPITAL,
+        "numlock" | "num_lock" => VK_NUMLOCK,
+        "scrolllock" | "scroll_lock" => VK_SCROLL,
+        "altright" | "ralt" if platform == Os::Windows => VK_RMENU,
+        "controlright" | "ctrlright" | "rctrl" if platform == Os::Windows => VK_RCONTROL,
+        "shiftright" | "rshift" if platform == Os::Windows => VK_RSHIFT,
+        "metaright" | "winright" | "rwin" if platform == Os::Windows => VK_RWIN,
+        "mousemiddle" => VK_MBUTTON,
+        "mousex1" => VK_XBUTTON1,
+        "mousex2" => VK_XBUTTON2,
+        "fn" if platform == Os::MacOs => VK_MAC_FN,
+        "mousex3" if platform == Os::MacOs => VK_MOUSE_X3,
+        "mousex4" if platform == Os::MacOs => VK_MOUSE_X4,
+        "space" => VK_SPACE,
+        "enter" | "return" => VK_RETURN,
+        "numpadenter" => VK_NUMPAD_ENTER,
+        "numpadequal" => VK_NUMPAD_EQUAL,
+        "tab" => VK_TAB,
+        "backspace" => VK_BACK,
+        "insert" | "ins" => VK_INSERT,
+        "delete" | "del" => VK_DELETE,
+        "home" => VK_HOME,
+        "end" => VK_END,
+        "pageup" | "pgup" => VK_PRIOR,
+        "pagedown" | "pgdn" => VK_NEXT,
+        "arrowleft" | "left" => VK_LEFT,
+        "arrowup" | "up" => VK_UP,
+        "arrowright" | "right" => VK_RIGHT,
+        "arrowdown" | "down" => VK_DOWN,
+        "pause" => VK_PAUSE,
+        "printscreen" | "prtsc" => VK_SNAPSHOT,
+        "contextmenu" | "apps" => VK_APPS,
+        "numpadmultiply" => VK_MULTIPLY,
+        "numpadadd" => VK_ADD,
+        "numpadsubtract" => VK_SUBTRACT,
+        "numpaddecimal" => VK_DECIMAL,
+        "numpaddivide" => VK_DIVIDE,
+        "`" | "backquote" => VK_OEM_3,
+        "-" | "minus" => VK_OEM_MINUS,
+        "=" | "equal" | "plus" => VK_OEM_PLUS,
+        "[" | "bracketleft" => VK_OEM_4,
+        "]" | "bracketright" => VK_OEM_6,
+        "\\" | "backslash" => VK_OEM_5,
+        "intlbackslash" => VK_OEM_102,
+        ";" | "semicolon" => VK_OEM_1,
+        "'" | "quote" => VK_OEM_7,
+        "," | "comma" => VK_OEM_COMMA,
+        "." | "period" => VK_OEM_PERIOD,
+        "/" | "slash" => VK_OEM_2,
+        "browserback" => VK_BROWSER_BACK,
+        "browserforward" => VK_BROWSER_FORWARD,
+        "browserrefresh" => VK_BROWSER_REFRESH,
+        "browserstop" => VK_BROWSER_STOP,
+        "browsersearch" => VK_BROWSER_SEARCH,
+        "browserfavorites" => VK_BROWSER_FAVORITES,
+        "browserhome" => VK_BROWSER_HOME,
+        "audiovolumemute" | "volumemute" => VK_VOLUME_MUTE,
+        "audiovolumedown" | "volumedown" => VK_VOLUME_DOWN,
+        "audiovolumeup" | "volumeup" => VK_VOLUME_UP,
+        "mediatracknext" | "medianext" => VK_MEDIA_NEXT_TRACK,
+        "mediatrackprevious" | "mediaprevious" | "mediaprev" => VK_MEDIA_PREV_TRACK,
+        "mediastop" => VK_MEDIA_STOP,
+        "mediaplaypause" => VK_MEDIA_PLAY_PAUSE,
+        "launchmail" => VK_LAUNCH_MAIL,
+        "launchmediaplayer" => VK_LAUNCH_MEDIA_SELECT,
+        "launchapp1" => VK_LAUNCH_APP1,
+        "launchapp2" => VK_LAUNCH_APP2,
+        _ => return None,
+    };
+    Some(vk)
+}
+
+fn vk_to_canonical_token(vk: u16) -> Option<String> {
+    if (b'A' as u16..=b'Z' as u16).contains(&vk) {
+        return Some(char::from((vk as u8).to_ascii_lowercase()).to_string());
+    }
+    if (b'0' as u16..=b'9' as u16).contains(&vk) {
+        return Some(char::from(vk as u8).to_string());
+    }
+    if (0x60..=0x69).contains(&vk) {
+        return Some(format!("numpad{}", vk - 0x60));
+    }
+    if (0x70..=0x87).contains(&vk) {
+        return Some(format!("f{}", vk - 0x70 + 1));
+    }
+    let name = match vk {
+        VK_CAPITAL => "capslock",
+        VK_NUMLOCK => "numlock",
+        VK_SCROLL => "scrolllock",
+        VK_RMENU => "altright",
+        VK_RCONTROL => "controlright",
+        VK_RSHIFT => "shiftright",
+        VK_RWIN => "metaright",
+        VK_MBUTTON => "mousemiddle",
+        VK_XBUTTON1 => "mousex1",
+        VK_XBUTTON2 => "mousex2",
+        VK_MAC_FN => "fn",
+        VK_MOUSE_X3 => "mousex3",
+        VK_MOUSE_X4 => "mousex4",
+        VK_SPACE => "space",
+        VK_RETURN => "enter",
+        VK_NUMPAD_ENTER => "numpadenter",
+        VK_NUMPAD_EQUAL => "numpadequal",
+        VK_TAB => "tab",
+        VK_BACK => "backspace",
+        VK_INSERT => "insert",
+        VK_DELETE => "delete",
+        VK_HOME => "home",
+        VK_END => "end",
+        VK_PRIOR => "pageup",
+        VK_NEXT => "pagedown",
+        VK_LEFT => "arrowleft",
+        VK_UP => "arrowup",
+        VK_RIGHT => "arrowright",
+        VK_DOWN => "arrowdown",
+        VK_PAUSE => "pause",
+        VK_SNAPSHOT => "printscreen",
+        VK_APPS => "contextmenu",
+        VK_MULTIPLY => "numpadmultiply",
+        VK_ADD => "numpadadd",
+        VK_SUBTRACT => "numpadsubtract",
+        VK_DECIMAL => "numpaddecimal",
+        VK_DIVIDE => "numpaddivide",
+        VK_OEM_3 => "backquote",
+        VK_OEM_MINUS => "minus",
+        VK_OEM_PLUS => "equal",
+        VK_OEM_4 => "bracketleft",
+        VK_OEM_6 => "bracketright",
+        VK_OEM_5 => "backslash",
+        VK_OEM_102 => "intlbackslash",
+        VK_OEM_1 => "semicolon",
+        VK_OEM_7 => "quote",
+        VK_OEM_COMMA => "comma",
+        VK_OEM_PERIOD => "period",
+        VK_OEM_2 => "slash",
+        VK_BROWSER_BACK => "browserback",
+        VK_BROWSER_FORWARD => "browserforward",
+        VK_BROWSER_REFRESH => "browserrefresh",
+        VK_BROWSER_STOP => "browserstop",
+        VK_BROWSER_SEARCH => "browsersearch",
+        VK_BROWSER_FAVORITES => "browserfavorites",
+        VK_BROWSER_HOME => "browserhome",
+        VK_VOLUME_MUTE => "audiovolumemute",
+        VK_VOLUME_DOWN => "audiovolumedown",
+        VK_VOLUME_UP => "audiovolumeup",
+        VK_MEDIA_NEXT_TRACK => "mediatracknext",
+        VK_MEDIA_PREV_TRACK => "mediatrackprevious",
+        VK_MEDIA_STOP => "mediastop",
+        VK_MEDIA_PLAY_PAUSE => "mediaplaypause",
+        VK_LAUNCH_MAIL => "launchmail",
+        VK_LAUNCH_MEDIA_SELECT => "launchmediaplayer",
+        VK_LAUNCH_APP1 => "launchapp1",
+        VK_LAUNCH_APP2 => "launchapp2",
+        _ => return None,
+    };
+    Some(name.into())
+}
+
+fn pretty_vk_name(vk: u16, platform: Os) -> String {
+    if (b'A' as u16..=b'Z' as u16).contains(&vk) || (b'0' as u16..=b'9' as u16).contains(&vk) {
+        return char::from(vk as u8).to_string();
+    }
+    if (0x60..=0x69).contains(&vk) {
+        return format!("Num {}", vk - 0x60);
+    }
+    if (0x70..=0x87).contains(&vk) {
+        return format!("F{}", vk - 0x70 + 1);
+    }
+    let raw = match vk {
+        VK_CAPITAL => "Caps Lock",
+        VK_NUMLOCK => "Num Lock",
+        VK_SCROLL => "Scroll Lock",
+        VK_RMENU => {
+            if platform == Os::MacOs {
+                "右 Option"
+            } else {
+                "右 Alt"
+            }
+        }
+        VK_RCONTROL => "右 Ctrl",
+        VK_RSHIFT => "右 Shift",
+        VK_RWIN => {
+            if platform == Os::MacOs {
+                "右 Command"
+            } else {
+                "右 Win"
+            }
+        }
+        VK_MBUTTON => "鼠标中键",
+        VK_XBUTTON1 => "鼠标侧键 1",
+        VK_XBUTTON2 => "鼠标侧键 2",
+        VK_MAC_FN => "Fn",
+        VK_MOUSE_X3 => "鼠标侧键 3",
+        VK_MOUSE_X4 => "鼠标侧键 4",
+        VK_SPACE => "Space",
+        VK_RETURN => "Enter",
+        VK_NUMPAD_ENTER => "Num Enter",
+        VK_NUMPAD_EQUAL => "Num =",
+        VK_TAB => "Tab",
+        VK_BACK => "Backspace",
+        VK_INSERT => "Insert",
+        VK_DELETE => "Delete",
+        VK_HOME => "Home",
+        VK_END => "End",
+        VK_PRIOR => "PgUp",
+        VK_NEXT => "PgDn",
+        VK_LEFT => "←",
+        VK_UP => "↑",
+        VK_RIGHT => "→",
+        VK_DOWN => "↓",
+        VK_PAUSE => "Pause",
+        VK_SNAPSHOT => "PrtSc",
+        VK_APPS => "菜单键",
+        VK_MULTIPLY => "Num *",
+        VK_ADD => "Num +",
+        VK_SUBTRACT => "Num -",
+        VK_DECIMAL => "Num .",
+        VK_DIVIDE => "Num /",
+        VK_OEM_3 => "`",
+        VK_OEM_MINUS => "-",
+        VK_OEM_PLUS => "=",
+        VK_OEM_4 => "[",
+        VK_OEM_6 => "]",
+        VK_OEM_5 | VK_OEM_102 => "\\",
+        VK_OEM_1 => ";",
+        VK_OEM_7 => "'",
+        VK_OEM_COMMA => ",",
+        VK_OEM_PERIOD => ".",
+        VK_OEM_2 => "/",
+        VK_BROWSER_BACK => "浏览器后退",
+        VK_BROWSER_FORWARD => "浏览器前进",
+        VK_BROWSER_REFRESH => "浏览器刷新",
+        VK_BROWSER_STOP => "浏览器停止",
+        VK_BROWSER_SEARCH => "浏览器搜索",
+        VK_BROWSER_FAVORITES => "浏览器收藏",
+        VK_BROWSER_HOME => "浏览器主页",
+        VK_VOLUME_MUTE => "静音",
+        VK_VOLUME_DOWN => "音量减",
+        VK_VOLUME_UP => "音量加",
+        VK_MEDIA_NEXT_TRACK => "下一曲",
+        VK_MEDIA_PREV_TRACK => "上一曲",
+        VK_MEDIA_STOP => "媒体停止",
+        VK_MEDIA_PLAY_PAUSE => "播放/暂停",
+        VK_LAUNCH_MAIL => "邮件键",
+        VK_LAUNCH_MEDIA_SELECT => "媒体键",
+        VK_LAUNCH_APP1 => "应用键 1",
+        VK_LAUNCH_APP2 => "应用键 2",
+        _ => return format!("Key({vk:#x})"),
+    };
+    crate::i18n::t(raw).into_owned()
+}
+
+impl ParsedShortcut {
+    pub fn canonical(self, platform: Os) -> Option<String> {
+        let key = vk_to_canonical_token(self.vk)?;
+        let mut parts = Vec::new();
+        if (self.mods & MOD_CAPSLOCK) != 0 {
+            parts.push("capslock".to_owned());
+        }
+        if (self.mods & MOD_CTRL) != 0 {
+            parts.push("ctrl".to_owned());
+        }
+        if (self.mods & MOD_ALT) != 0 {
+            parts.push("alt".to_owned());
+        }
+        if (self.mods & MOD_SHIFT) != 0 {
+            parts.push("shift".to_owned());
+        }
+        if (self.mods & MOD_WIN) != 0 {
+            parts.push(if platform == Os::MacOs { "cmd" } else { "win" }.to_owned());
+        }
+        parts.push(key);
+        Some(parts.join("+"))
+    }
+
+    pub fn display(self, platform: Os) -> String {
+        let mac = platform == Os::MacOs;
+        let mut parts = Vec::new();
+        if (self.mods & MOD_CAPSLOCK) != 0 {
+            parts.push("Caps Lock".to_owned());
+        }
+        if (self.mods & MOD_CTRL) != 0 {
+            parts.push(if mac { "⌃" } else { "Ctrl" }.to_owned());
+        }
+        if (self.mods & MOD_ALT) != 0 {
+            parts.push(if mac { "⌥" } else { "Alt" }.to_owned());
+        }
+        if (self.mods & MOD_SHIFT) != 0 {
+            parts.push(if mac { "⇧" } else { "Shift" }.to_owned());
+        }
+        if (self.mods & MOD_WIN) != 0 {
+            parts.push(if mac { "⌘" } else { "Win" }.to_owned());
+        }
+        parts.push(pretty_vk_name(self.vk, platform));
+        parts.join(" + ")
+    }
+
+    fn portable_keystroke(self, platform: Os) -> Option<String> {
+        if (self.mods & MOD_CAPSLOCK) != 0 {
+            return None;
+        }
+        let key = if (b'A' as u16..=b'Z' as u16).contains(&self.vk) {
+            char::from((self.vk as u8).to_ascii_lowercase()).to_string()
+        } else if (b'0' as u16..=b'9' as u16).contains(&self.vk) {
+            char::from(self.vk as u8).to_string()
+        } else if (0x70..=0x87).contains(&self.vk) {
+            format!("f{}", self.vk - 0x70 + 1)
+        } else {
+            match self.vk {
+                VK_SPACE => "space",
+                VK_RETURN => "enter",
+                VK_TAB => "tab",
+                VK_BACK => "backspace",
+                VK_INSERT => "insert",
+                VK_DELETE => "delete",
+                VK_HOME => "home",
+                VK_END => "end",
+                VK_PRIOR => "pageup",
+                VK_NEXT => "pagedown",
+                VK_LEFT => "left",
+                VK_UP => "up",
+                VK_RIGHT => "right",
+                VK_DOWN => "down",
+                VK_OEM_3 => "`",
+                VK_OEM_MINUS => "-",
+                VK_OEM_PLUS => "=",
+                VK_OEM_4 => "[",
+                VK_OEM_6 => "]",
+                VK_OEM_5 | VK_OEM_102 => "\\",
+                VK_OEM_1 => ";",
+                VK_OEM_7 => "'",
+                VK_OEM_COMMA => ",",
+                VK_OEM_PERIOD => ".",
+                VK_OEM_2 => "/",
+                _ => return None,
+            }
+            .to_owned()
+        };
+        let mut parts = Vec::new();
+        if (self.mods & MOD_CTRL) != 0 {
+            parts.push("ctrl".to_owned());
+        }
+        if (self.mods & MOD_ALT) != 0 {
+            parts.push("alt".to_owned());
+        }
+        if (self.mods & MOD_SHIFT) != 0 {
+            parts.push("shift".to_owned());
+        }
+        if (self.mods & MOD_WIN) != 0 {
+            parts.push(if platform == Os::MacOs { "cmd" } else { "win" }.to_owned());
+        }
+        parts.push(key);
+        let joined = parts.join("+");
+        nsh_core::keymap::Keystroke::parse(&joined, platform)
+            .ok()
+            .map(|k| k.to_string())
+    }
+}
+
+fn parse_raw(key: &str, platform: Os) -> Result<ParsedShortcut, String> {
+    let trimmed = key.trim();
+    if trimmed.is_empty() {
+        return Err("无法识别这个组合键".into());
+    }
+    let raw_parts = trimmed
+        .split('+')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>();
+    if raw_parts.is_empty() {
+        return Err("无法识别这个组合键".into());
+    }
+    let mut mods = 0u8;
+    for part in &raw_parts[..raw_parts.len() - 1] {
+        let lower = part.to_ascii_lowercase();
+        let bit = match lower.as_str() {
+            "ctrl" | "control" => MOD_CTRL,
+            "shift" => MOD_SHIFT,
+            "alt" | "option" | "opt" => MOD_ALT,
+            "mod" => {
+                if platform == Os::MacOs {
+                    MOD_WIN
+                } else {
+                    MOD_CTRL
+                }
+            }
+            "cmd" | "command" | "win" | "meta" | "super" => MOD_WIN,
+            s if is_caps_lock_token(s) => {
+                if platform != Os::Windows {
+                    return Err("Caps Lock 组合修饰键目前仅支持 Windows".into());
+                }
+                MOD_CAPSLOCK
+            }
+            _ => return Err("无法识别这个组合键".into()),
+        };
+        mods |= bit;
+    }
+    let main_token = raw_parts[raw_parts.len() - 1];
+    let vk = token_to_vk(main_token, platform).ok_or_else(|| "无法识别这个组合键".to_owned())?;
+    if vk == VK_CAPITAL && (mods & MOD_CAPSLOCK) != 0 {
+        return Err("不能将 Caps Lock 同时作为修饰键和主键".into());
+    }
+    Ok(ParsedShortcut { vk, mods })
+}
+
+fn is_reserved(parsed: ParsedShortcut, platform: Os) -> bool {
+    if parsed.vk == 0x77 && parsed.mods == (MOD_CTRL | MOD_SHIFT) {
+        return true; // Ctrl+Shift+F8 上下文调试快捷键
+    }
+    if platform == Os::Windows {
+        if parsed.vk == u16::from(b'L') && parsed.mods == MOD_WIN {
+            return true; // Win+L
+        }
+        if parsed.vk == VK_DELETE && (parsed.mods & (MOD_CTRL | MOD_ALT)) == (MOD_CTRL | MOD_ALT) {
+            return true; // Ctrl+Alt+Delete
+        }
+    }
+    let primary_mod = if platform == Os::MacOs {
+        MOD_WIN
+    } else {
+        MOD_CTRL
+    };
+    if parsed.mods == primary_mod
+        && matches!(
+            parsed.vk,
+            0x31..=0x34 // mod+1..4
+                | VK_OEM_COMMA // mod+,
+                | 0x41 // A
+                | 0x43 // C
+                | 0x51 // Q
+                | 0x53 // S
+                | 0x56 // V
+                | 0x57 // W
+                | 0x58 // X
+                | 0x5A // Z
+        )
+    {
+        return true;
+    }
+    if parsed.mods == (primary_mod | MOD_SHIFT) && matches!(parsed.vk, 0x48 | 0x4D | 0x5A) {
+        return true; // mod+shift+h, mod+shift+m, mod+shift+z
+    }
+    if parsed.mods == MOD_ALT && matches!(parsed.vk, 0x73 | VK_TAB) {
+        return true; // Alt+F4, Alt+Tab
+    }
+    false
+}
+
+pub fn parse_shortcut(key: &str, platform: Os) -> Result<ParsedShortcut, String> {
+    let parsed = parse_raw(key, platform)?;
+    if is_reserved(parsed, platform) {
+        return Err("这个快捷键已用于系统或窗口操作".into());
+    }
+    let has_chord_mod = (parsed.mods & (MOD_CTRL | MOD_ALT | MOD_WIN | MOD_CAPSLOCK)) != 0;
+    if !has_chord_mod && !is_standalone_allowed_vk(parsed.vk, platform) {
+        return Err("请使用功能键、特殊键，或搭配 Ctrl、Alt、Win/Command、Caps Lock 的组合键".into());
+    }
+    if platform != Os::Windows && parsed.portable_keystroke(platform).is_none() {
+        return Err("当前平台暂不支持这个快捷键".into());
+    }
+    Ok(parsed)
+}
+
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
 struct Triggers {
     tap: bool,
     hold: bool,
 }
 
-fn bindings(entries: &Shortcuts, platform: Os) -> Result<Vec<(Keystroke, Triggers)>, String> {
-    let mut groups: Vec<(Keystroke, Triggers)> = Vec::new();
-    let mut caps_tap = false;
-    let mut caps_hold = false;
+fn bindings(entries: &Shortcuts, platform: Os) -> Result<Vec<(ParsedShortcut, Triggers)>, String> {
+    let mut groups: Vec<(ParsedShortcut, Triggers)> = Vec::new();
     for entry in &entries.0 {
-        if entry.key.is_empty() {
+        if entry.key.trim().is_empty() {
             continue;
         }
-        if is_caps_lock(&entry.key) {
-            let flag = if entry.hold { &mut caps_hold } else { &mut caps_tap };
-            if *flag {
-                return Err("该组合键已使用相同触发方式".into());
-            }
-            *flag = true;
-            continue;
+        let key = parse_shortcut(&entry.key, platform)?;
+        if platform != Os::Windows && key.vk == VK_CAPITAL && entry.hold {
+            return Err("此平台的大写锁定键仅支持按一下开关模式".into());
         }
-        let key = parse(&entry.key, platform)?;
         let idx = groups
             .iter()
             .position(|(k, _)| *k == key)
@@ -99,58 +689,65 @@ fn bindings(entries: &Shortcuts, platform: Os) -> Result<Vec<(Keystroke, Trigger
     Ok(groups)
 }
 
-fn caps_lock_mode(entries: &Shortcuts) -> Result<Option<bool>, String> {
-    let mut mode = None;
-    for entry in entries.0.iter().filter(|entry| is_caps_lock(&entry.key)) {
-        if let Some(previous) = mode {
-            if previous != entry.hold {
-                return Err("大写锁定键不能同时设置按一下和按住".into());
-            }
-            return Err("该组合键已使用相同触发方式".into());
-        }
-        mode = Some(entry.hold);
-    }
-    Ok(mode)
-}
-
-const CAPTION_KEY: usize = Shortcuts::LIMIT + 3;
-
-fn validate_hotkeys(
+pub(crate) fn validate_hotkeys(
     dictation: &Shortcuts,
     assistant: &[String; 3],
     caption: &str,
-    profiles: &[crate::application::Profile],
+    profiles: &[Profile],
     platform: Os,
 ) -> Result<(), String> {
-    caps_lock_mode(dictation)?;
-    let mut used = bindings(dictation, platform)?
+    let mut dictation_groups = bindings(dictation, platform)?;
+    for prof in profiles {
+        let raw = prof.shortcut_key.trim();
+        if raw.is_empty() {
+            continue;
+        }
+        let key = parse_shortcut(raw, platform)?;
+        if platform != Os::Windows && key.vk == VK_CAPITAL && prof.shortcut_hold {
+            return Err("此平台的大写锁定键仅支持按一下开关模式".into());
+        }
+        if let Some((_, triggers)) = dictation_groups.iter_mut().find(|(k, _)| *k == key) {
+            let dup = if prof.shortcut_hold {
+                &mut triggers.hold
+            } else {
+                &mut triggers.tap
+            };
+            if *dup {
+                return Err("这个组合键已分配给其他功能".into());
+            }
+            *dup = true;
+        } else {
+            dictation_groups.push((
+                key,
+                Triggers {
+                    tap: !prof.shortcut_hold,
+                    hold: prof.shortcut_hold,
+                },
+            ));
+        }
+    }
+    let mut exclusive_used = dictation_groups
         .into_iter()
-        .map(|v| v.0)
+        .map(|(k, _)| k)
         .collect::<Vec<_>>();
     for entry in assistant
         .iter()
         .map(String::as_str)
         .chain([caption])
-        .chain(profiles.iter().map(|p| p.shortcut_key.trim()))
+        .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        if is_caps_lock(entry) {
-            return Err("大写锁定键只能作为全局听写快捷键".into());
-        }
-        let key = parse(entry, platform)?;
-        if used.contains(&key) {
+        let key = parse_shortcut(entry, platform)?;
+        if exclusive_used.contains(&key) {
             return Err("这个组合键已分配给其他功能".into());
         }
-        used.push(key);
+        exclusive_used.push(key);
     }
     Ok(())
 }
 
-fn has_any_dictation_key(
-    shortcuts: &Shortcuts,
-    profiles: &[crate::application::Profile],
-) -> bool {
-    shortcuts.0.iter().any(|v| !v.key.is_empty())
+pub fn has_any_dictation_key(shortcuts: &Shortcuts, profiles: &[Profile]) -> bool {
+    shortcuts.0.iter().any(|v| !v.key.trim().is_empty())
         || profiles
             .iter()
             .any(|p| p.enabled && !p.shortcut_key.trim().is_empty())
@@ -158,18 +755,21 @@ fn has_any_dictation_key(
 
 fn set_binding(s: Studio, i: usize, update: impl FnOnce(&mut Binding)) -> bool {
     let mut next = s.prefs.with_untracked(|p| p.shortcuts.clone());
-    update(&mut next.0[i]);
-    let (valid, any_key) = s.prefs.with_untracked(|p| {
-        (
-            validate_hotkeys(&next, &p.assistant_keys, &p.caption_key, &p.profiles, os()),
-            has_any_dictation_key(&next, &p.profiles),
+    let Some(slot) = next.0.get_mut(i) else {
+        return false;
+    };
+    update(slot);
+    let valid = s.prefs.with_untracked(|p| {
+        validate_hotkeys(
+            &next,
+            &p.assistant_keys,
+            &p.caption_key,
+            &p.profiles,
+            host_os(),
         )
     });
     match valid {
         Ok(()) => {
-            if !any_key {
-                s.global_key.set(false)
-            }
             s.prefs.update(|p| p.shortcuts = next);
             s.message.set(String::new());
             true
@@ -185,30 +785,40 @@ pub fn format_key(key: &str) -> String {
     if key.trim().is_empty() {
         return String::new();
     }
-    if is_caps_lock(key) {
-        return "Caps Lock".into();
-    }
-    match parse(key, os()) {
-        Ok(k) => k.label(os(), cfg!(target_os = "macos")).replace('+', " + "),
+    let platform = host_os();
+    match parse_raw(key, platform) {
+        Ok(k) => k.display(platform),
         Err(_) => key.to_owned(),
     }
 }
 
-pub fn validate_profile_key(
-    p: &crate::application::Preferences,
-    profile_id: &str,
-    raw: &str,
-) -> Result<(), String> {
+fn label(key: &str) -> String {
+    if key.trim().is_empty() {
+        return "点击设置".into();
+    }
+    let platform = host_os();
+    match parse_shortcut(key, platform) {
+        Ok(k) => k.display(platform),
+        Err(_) => "请重新设置".into(),
+    }
+}
+
+pub fn validate_profile_key(p: &Preferences, profile_id: &str, raw: &str) -> Result<(), String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Ok(());
     }
-    let key = parse(trimmed, os())?;
-    let global_keys = bindings(&p.shortcuts, os())?
-        .into_iter()
-        .map(|v| v.0)
-        .collect::<Vec<_>>();
-    if global_keys.contains(&key) {
+    let platform = host_os();
+    let key = parse_shortcut(trimmed, platform)?;
+    let profile_hold = p
+        .profiles
+        .iter()
+        .find(|prof| prof.id == profile_id)
+        .is_some_and(|prof| prof.shortcut_hold);
+    let global_groups = bindings(&p.shortcuts, platform)?;
+    if global_groups.iter().any(|(k, t)| {
+        *k == key && if profile_hold { t.hold } else { t.tap }
+    }) {
         return Err("这个组合键已分配给全局听写快捷键".into());
     }
     for entry in p
@@ -216,9 +826,10 @@ pub fn validate_profile_key(
         .iter()
         .map(String::as_str)
         .chain([p.caption_key.as_str()])
+        .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        if parse(entry, os()).ok() == Some(key) {
+        if parse_shortcut(entry, platform).ok() == Some(key) {
             return Err("这个组合键已分配给其他功能".into());
         }
     }
@@ -226,11 +837,321 @@ pub fn validate_profile_key(
         if other.id == profile_id || other.shortcut_key.trim().is_empty() {
             continue;
         }
-        if parse(&other.shortcut_key, os()).ok() == Some(key) {
+        if parse_shortcut(&other.shortcut_key, platform).ok() == Some(key)
+            && other.shortcut_hold == profile_hold
+        {
             return Err("这个组合键已分配给其他听写方案".into());
         }
     }
     Ok(())
+}
+
+pub fn validate_profile_hold(p: &Preferences, profile_id: &str, hold: bool) -> Result<(), String> {
+    let mut profiles = p.profiles.clone();
+    if let Some(prof) = profiles.iter_mut().find(|prof| prof.id == profile_id) {
+        prof.shortcut_hold = hold;
+    }
+    validate_hotkeys(
+        &p.shortcuts,
+        &p.assistant_keys,
+        &p.caption_key,
+        &profiles,
+        host_os(),
+    )
+}
+
+fn normalize_recorded_dom_key(key: &str, code: &str) -> String {
+    if key.eq_ignore_ascii_case("capslock") || code.eq_ignore_ascii_case("capslock") {
+        "capslock".into()
+    } else {
+        code.strip_prefix("Key")
+            .or_else(|| code.strip_prefix("Digit"))
+            .unwrap_or(if key == " " { "space" } else { key })
+            .to_ascii_lowercase()
+    }
+}
+
+#[cfg(windows)]
+#[derive(Default)]
+struct WinCaptureState {
+    caps_held: bool,
+    caps_chord_used: bool,
+    rwin_held: bool,
+    rwin_chord_used: bool,
+    standalone_right_mod: Option<u16>,
+    held_mods: u8,
+}
+
+#[cfg(windows)]
+enum CaptureOutcome {
+    Preview(String),
+    Complete(String),
+    Cancel,
+}
+
+#[cfg(windows)]
+impl WinCaptureState {
+    fn preview_string(&self) -> String {
+        if let Some(vk) = self.standalone_right_mod {
+            return format!("{} + …", pretty_vk_name(vk, Os::Windows));
+        }
+        if self.rwin_held && !self.caps_held && self.held_mods == 0 {
+            return format!("{} + …", pretty_vk_name(VK_RWIN, Os::Windows));
+        }
+        let mut parts = Vec::new();
+        if self.caps_held {
+            parts.push("Caps Lock");
+        }
+        if (self.held_mods & MOD_CTRL) != 0 {
+            parts.push("Ctrl");
+        }
+        if (self.held_mods & MOD_ALT) != 0 {
+            parts.push("Alt");
+        }
+        if (self.held_mods & MOD_SHIFT) != 0 {
+            parts.push("Shift");
+        }
+        if (self.held_mods & MOD_WIN) != 0 || self.rwin_held {
+            parts.push("Win");
+        }
+        if parts.is_empty() {
+            String::new()
+        } else {
+            format!("{} + …", parts.join(" + "))
+        }
+    }
+
+    fn handle_key(&mut self, vk: u16, down: bool, mods: u8) -> Option<CaptureOutcome> {
+        if vk == VK_ESCAPE && down {
+            return Some(CaptureOutcome::Cancel);
+        }
+        let base_mods = mods & (MOD_CTRL | MOD_SHIFT | MOD_ALT | MOD_WIN);
+        if vk == VK_CAPITAL {
+            self.held_mods = base_mods;
+            if down {
+                self.caps_held = true;
+                self.caps_chord_used = false;
+                self.standalone_right_mod = None;
+                return Some(CaptureOutcome::Preview(self.preview_string()));
+            }
+            let was_held = std::mem::replace(&mut self.caps_held, false);
+            let chord_used = std::mem::replace(&mut self.caps_chord_used, false);
+            if was_held && !chord_used {
+                let mut final_mods = base_mods;
+                if self.rwin_held {
+                    final_mods |= MOD_WIN;
+                }
+                if let Some(canon) = (ParsedShortcut {
+                    vk: VK_CAPITAL,
+                    mods: final_mods,
+                })
+                .canonical(Os::Windows)
+                {
+                    return Some(CaptureOutcome::Complete(canon));
+                }
+            }
+            return Some(CaptureOutcome::Preview(self.preview_string()));
+        }
+
+        if vk == VK_RWIN {
+            self.held_mods = base_mods;
+            if down {
+                self.rwin_held = true;
+                self.rwin_chord_used = base_mods != 0 || self.caps_held;
+                self.standalone_right_mod = None;
+                return Some(CaptureOutcome::Preview(self.preview_string()));
+            }
+            let was_held = std::mem::replace(&mut self.rwin_held, false);
+            let chord_used = std::mem::replace(&mut self.rwin_chord_used, false);
+            if was_held && !chord_used && base_mods == 0 && !self.caps_held {
+                if let Some(canon) = (ParsedShortcut {
+                    vk: VK_RWIN,
+                    mods: 0,
+                })
+                .canonical(Os::Windows)
+                {
+                    return Some(CaptureOutcome::Complete(canon));
+                }
+            }
+            return Some(CaptureOutcome::Preview(self.preview_string()));
+        }
+
+        if matches!(vk, VK_RMENU | VK_RCONTROL | VK_RSHIFT) {
+            if down {
+                if self.rwin_held {
+                    self.rwin_chord_used = true;
+                }
+                let self_bit = match vk {
+                    VK_RCONTROL => MOD_CTRL,
+                    VK_RSHIFT => MOD_SHIFT,
+                    _ => MOD_ALT,
+                };
+                self.held_mods = base_mods | self_bit;
+                if base_mods == 0 && !self.caps_held && !self.rwin_held {
+                    self.standalone_right_mod = Some(vk);
+                } else {
+                    self.standalone_right_mod = None;
+                }
+                return Some(CaptureOutcome::Preview(self.preview_string()));
+            }
+            self.held_mods = base_mods;
+            if self.standalone_right_mod.take() == Some(vk)
+                && let Some(canon) = (ParsedShortcut { vk, mods: 0 }).canonical(Os::Windows)
+            {
+                return Some(CaptureOutcome::Complete(canon));
+            }
+            return Some(CaptureOutcome::Preview(self.preview_string()));
+        }
+
+        if matches!(vk, 0x10 | 0x11 | 0x12 | 0x5B | 0xA0 | 0xA2 | 0xA4) {
+            self.standalone_right_mod = None;
+            let self_bit = match vk {
+                0x11 | 0xA2 => MOD_CTRL,
+                0x10 | 0xA0 => MOD_SHIFT,
+                0x12 | 0xA4 => MOD_ALT,
+                _ => MOD_WIN,
+            };
+            if down {
+                if self.rwin_held {
+                    self.rwin_chord_used = true;
+                }
+                self.held_mods = base_mods | self_bit;
+            } else {
+                self.held_mods = base_mods & !self_bit;
+            }
+            return Some(CaptureOutcome::Preview(self.preview_string()));
+        }
+
+        if !down {
+            return None;
+        }
+        self.standalone_right_mod = None;
+        let mut final_mods = base_mods;
+        if self.caps_held || (mods & MOD_CAPSLOCK) != 0 {
+            self.caps_chord_used = true;
+            final_mods |= MOD_CAPSLOCK;
+        }
+        if self.rwin_held {
+            self.rwin_chord_used = true;
+            final_mods |= MOD_WIN;
+        }
+        let canon = (ParsedShortcut {
+            vk,
+            mods: final_mods,
+        })
+        .canonical(Os::Windows)?;
+        Some(CaptureOutcome::Complete(canon))
+    }
+}
+
+#[cfg(windows)]
+struct ActiveWinCapture {
+    id: u64,
+    state: WinCaptureState,
+    on_preview: Box<dyn Fn(String)>,
+    on_complete: Box<dyn Fn(String)>,
+    on_cancel: Box<dyn Fn()>,
+}
+
+#[cfg(windows)]
+thread_local! {
+    static NEXT_CAPTURE_ID: std::cell::Cell<u64> = const { std::cell::Cell::new(1) };
+    static ACTIVE_CAPTURE: std::cell::RefCell<Option<ActiveWinCapture>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(windows)]
+fn begin_win_capture(
+    preview: bool,
+    on_preview: impl Fn(String) + 'static,
+    on_complete: impl Fn(String) + 'static,
+    on_cancel: impl Fn() + 'static,
+) -> u64 {
+    let id = NEXT_CAPTURE_ID.with(|cell| {
+        let next = cell.get();
+        cell.set(next.wrapping_add(1));
+        next
+    });
+    if preview {
+        return id;
+    }
+    let previous_cancel = ACTIVE_CAPTURE.with(|slot| {
+        let prev = slot.borrow_mut().replace(ActiveWinCapture {
+            id,
+            state: WinCaptureState::default(),
+            on_preview: Box::new(on_preview),
+            on_complete: Box::new(on_complete),
+            on_cancel: Box::new(on_cancel),
+        });
+        prev.map(|p| p.on_cancel)
+    });
+    if let Some(cancel_prev) = previous_cancel {
+        cancel_prev();
+    }
+    crate::win_hotkey::set_capturing(true);
+    id
+}
+
+#[cfg(windows)]
+fn end_win_capture(id: u64) {
+    if id == 0 {
+        return;
+    }
+    let cleared = ACTIVE_CAPTURE.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        if guard.as_ref().is_some_and(|active| active.id == id) {
+            *guard = None;
+            true
+        } else {
+            false
+        }
+    });
+    if cleared {
+        crate::win_hotkey::set_capturing(false);
+    }
+}
+
+#[cfg(windows)]
+fn cancel_active_win_capture() {
+    let taken = ACTIVE_CAPTURE.with(|slot| slot.borrow_mut().take());
+    crate::win_hotkey::set_capturing(false);
+    if let Some(active) = taken {
+        (active.on_cancel)();
+    }
+}
+
+#[cfg(windows)]
+fn dispatch_win_capture_key(vk: u16, down: bool, mods: u8) {
+    let outcome = ACTIVE_CAPTURE.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        let active = guard.as_mut()?;
+        active.state.handle_key(vk, down, mods)
+    });
+    let Some(outcome) = outcome else {
+        return;
+    };
+    match outcome {
+        CaptureOutcome::Preview(txt) => {
+            ACTIVE_CAPTURE.with(|slot| {
+                if let Some(active) = slot.borrow().as_ref() {
+                    (active.on_preview)(txt);
+                }
+            });
+        }
+        CaptureOutcome::Complete(key) => {
+            let taken = ACTIVE_CAPTURE.with(|slot| slot.borrow_mut().take());
+            crate::win_hotkey::set_capturing(false);
+            if let Some(active) = taken {
+                (active.on_complete)(key);
+            }
+        }
+        CaptureOutcome::Cancel => {
+            let taken = ACTIVE_CAPTURE.with(|slot| slot.borrow_mut().take());
+            crate::win_hotkey::set_capturing(false);
+            if let Some(active) = taken {
+                (active.on_cancel)();
+            }
+        }
+    }
 }
 
 pub fn profile_recorder(
@@ -244,15 +1165,39 @@ pub fn profile_recorder(
     let anchor = element_ref();
     let active = computed(move || s.recording_key.get() == Some(slot));
     let preview = signal(String::new());
+    #[cfg(windows)]
+    let capture_token = stored(0u64);
     let cancel = move || {
+        #[cfg(windows)]
+        {
+            let token = capture_token.replace(0);
+            end_win_capture(token);
+        }
         if s.recording_key.get_untracked() == Some(slot) {
             s.recording_key.set(None);
         }
         preview.set(String::new());
     };
     cleanup(move || {
+        #[cfg(windows)]
+        {
+            let token = capture_token.replace(0);
+            end_win_capture(token);
+        }
         if s.recording_key.try_get() == Some(Some(slot)) {
             s.recording_key.set(None);
+        }
+    });
+    effect(move || {
+        if !active.get() {
+            #[cfg(windows)]
+            {
+                let token = capture_token.replace(0);
+                end_win_capture(token);
+            }
+            preview.set(String::new());
+        } else if !s.preview && desk::window_state().is_some_and(|w| !w.focused) {
+            cancel();
         }
     });
     let down = move |e: &KeyEvent| {
@@ -264,6 +1209,10 @@ pub fn profile_recorder(
             if matches!(key, "Delete" | "Backspace") && e.modifiers == Default::default() {
                 on_save(String::new());
             }
+            return;
+        }
+        #[cfg(windows)]
+        if !s.preview {
             return;
         }
         if key == "Escape" {
@@ -298,7 +1247,7 @@ pub fn profile_recorder(
             );
             return;
         }
-        parts.push(normalize_recorded_key(key, e.code.as_ref()));
+        parts.push(normalize_recorded_dom_key(key, e.code.as_ref()));
         on_save(parts.join("+").to_ascii_lowercase());
         cancel();
     };
@@ -317,6 +1266,19 @@ pub fn profile_recorder(
                 }
                 anchor.focus();
                 s.recording_key.set(Some(slot));
+                #[cfg(windows)]
+                {
+                    let token = begin_win_capture(
+                        s.preview,
+                        move |txt| preview.set(txt),
+                        move |recorded| {
+                            on_save(recorded);
+                            cancel();
+                        },
+                        cancel,
+                    );
+                    capture_token.replace(token);
+                }
             })
             .element_ref(&anchor)
             .on_key_down(down)
@@ -370,33 +1332,24 @@ pub fn profile_recorder(
         ))
 }
 
-fn label(key: &str) -> String {
-    if key.is_empty() {
-        return "点击设置".into();
-    }
-    if is_caps_lock(key) {
-        return "Caps Lock".into();
-    }
-    match parse(key, os()) {
-        Ok(k) => k.label(os(), cfg!(target_os = "macos")).replace('+', " + "),
-        Err(_) => "请重新设置".into(),
-    }
-}
 pub fn primary(s: Studio) -> Option<Binding> {
     s.prefs.with(|p| {
         p.shortcuts
             .0
             .iter()
-            .find(|b| !b.key.is_empty() && (cfg!(windows) || !b.hold))
+            .find(|b| !b.key.trim().is_empty() && (cfg!(windows) || !b.hold))
             .cloned()
     })
 }
+
 pub fn key_label(s: Studio) -> String {
     primary(s).map_or_else(|| "未设置".into(), |entry| label(&entry.key))
 }
+
 pub fn hold(s: Studio) -> bool {
     primary(s).is_some_and(|b| b.hold)
 }
+
 pub fn prompt(s: Studio) -> String {
     if primary(s).is_none() {
         return "请先设置快捷键".into();
@@ -408,71 +1361,108 @@ pub fn prompt(s: Studio) -> String {
     )
 }
 
-fn caption_enabled(s: Studio, bound: &str, global: bool) -> bool {
-    !s.exiting.get()
-        && s.recording_key.get_untracked().is_none()
-        && s.modal.get_untracked().is_none()
-        && global == s.global_caption.get_untracked()
-        && s.prefs.with_untracked(|p| p.caption_key == bound)
-}
+#[cfg(windows)]
+static WIN_HOTKEY_TASK_STARTED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
 
 #[cfg(windows)]
-static CAPS_TASK_STARTED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
-
-#[cfg(windows)]
-fn disable_capslock(s: Studio) {
-    capslock::set_binding(false, false);
-    if s.held
-        .get_untracked()
-        .as_ref()
-        .is_some_and(|held| held.vk == 0x14)
-    {
-        s.held.set(None);
-    }
-}
-
-#[cfg(windows)]
-fn start_capslock_task(s: Studio) {
-    if CAPS_TASK_STARTED.set(()).is_err() {
+fn start_win_hotkey_task(s: Studio) {
+    if WIN_HOTKEY_TASK_STARTED.set(()).is_err() {
         return;
     }
-    let Some(mut events) = capslock::events() else {
+    let Some(mut events) = crate::win_hotkey::events() else {
         return;
     };
     spawn(async move {
         while let Some(event) = events.recv().await {
-            if s.exiting.get()
-                || !s.global_key.get_untracked()
-                || s.recording_key.get_untracked().is_some()
-                || s.modal.get_untracked().is_some()
-            {
+            match event {
+                crate::win_hotkey::Event::CaptureKey { vk, down, mods } => {
+                    dispatch_win_capture_key(vk, down, mods);
+                    continue;
+                }
+                crate::win_hotkey::Event::CaptureLostFocus => {
+                    cancel_active_win_capture();
+                    continue;
+                }
+                _ => {}
+            }
+            if s.exiting.get() || s.recording_key.get_untracked().is_some() {
                 continue;
             }
-            let target = delivery::Target::foreground();
-            if target.is_none()
+            if s.modal.get_untracked() == Some(crate::onboarding::DIALOG)
                 && s.busy.get_untracked().is_none()
-                && !delivery::local_window()
             {
                 continue;
             }
             match event {
-                capslock::Event::Toggle => delivery::trigger(s, target),
-                capslock::Event::Start => {
-                    if s.held.get_untracked().is_none()
-                        && matches!(
-                            s.busy.get_untracked(),
-                            None | Some((Page::Dictation, Activity::Mic))
-                        )
-                    {
-                        s.held.set(Some(crate::state::HeldKey {
-                            vk: 0x14,
-                            paired: false,
-                            target,
-                            profile_id: None,
-                        }));
+                crate::win_hotkey::Event::CaptureKey { .. }
+                | crate::win_hotkey::Event::CaptureLostFocus => {}
+                crate::win_hotkey::Event::DictationCancel => {
+                    if matches!(
+                        s.busy.get_untracked(),
+                        Some((Page::Dictation, Activity::Mic | Activity::Processing))
+                    ) {
+                        s.cancel_active();
                     }
                 }
-                capslock::Event::Stop => {}
+                crate::win_hotkey::Event::DictationToggle { profile_id } => {
+                    let target = delivery::Target::foreground();
+                    if target.is_none()
+                        && s.busy.get_untracked().is_none()
+                        && !delivery::local_window()
+                    {
+                        continue;
+                    }
+                    match profile_id {
+                        Some(pid) => delivery::trigger_profile(s, target, pid),
+                        None => delivery::trigger(s, target),
+                    }
+                }
+                crate::win_hotkey::Event::DictationPressStart { profile_id } => {
+                    if s.busy.get_untracked().is_some() {
+                        continue;
+                    }
+                    let target = delivery::Target::foreground();
+                    if target.is_none() && !delivery::local_window() {
+                        continue;
+                    }
+                    match profile_id {
+                        Some(pid) => delivery::trigger_profile(s, target, pid),
+                        None => delivery::trigger(s, target),
+                    }
+                }
+                crate::win_hotkey::Event::DictationPressEnd => {
+                    if s.busy.get_untracked() == Some((Page::Dictation, Activity::Mic)) {
+                        s.stop();
+                    }
+                }
+                crate::win_hotkey::Event::SubtitleToggle => {
+                    if s.modal.get_untracked().is_some() {
+                        continue;
+                    }
+                    match s.busy.get_untracked() {
+                        Some((Page::Captions, Activity::Mic)) => s.stop(),
+                        None => s.start(Page::Captions, engine::Source::Live),
+                        _ => {}
+                    }
+                }
+                crate::win_hotkey::Event::AssistantPress { slot, press_hold } => {
+                    if press_hold && s.busy.get_untracked().is_some() {
+                        continue;
+                    }
+                    delivery::trigger_assistant(s, slot);
+                }
+                crate::win_hotkey::Event::AssistantRelease { slot } => {
+                    let matches_slot = match s.output.get_untracked() {
+                        Some((_, origin)) => origin == delivery::Origin::Assistant(slot),
+                        None => s.voice.get() == Some(slot),
+                    };
+                    if s.busy.get_untracked() == Some((Page::Assistant, Activity::Mic))
+                        && !s.interpreting.active.get_untracked()
+                        && matches_slot
+                    {
+                        s.stop();
+                    }
+                }
             }
         }
     });
@@ -482,186 +1472,234 @@ pub fn bind(s: Studio, global: bool) {
     if s.preview {
         return;
     }
-    let keys = computed(move || s.prefs.with(|p| p.shortcuts.clone()));
-    let assistants = computed(move || s.prefs.with(|p| p.assistant_keys.clone()));
-    let caption = computed(move || s.prefs.with(|p| p.caption_key.clone()));
-    effect(move || {
-        if s.recording_key.get().is_some() || s.modal.get().is_some() {
-            #[cfg(windows)]
-            if global {
-                disable_capslock(s);
-            }
+    #[cfg(windows)]
+    {
+        if !global {
             return;
         }
-        let dictation_keys = keys.get();
-        #[cfg(windows)]
-        if global {
-            let caps_mode = caps_lock_mode(&dictation_keys).ok().flatten();
-            let enabled = s.global_key.get() && caps_mode.is_some();
-            if enabled {
-                capslock::set_binding(true, caps_mode.unwrap_or(false));
-                start_capslock_task(s);
-            } else {
-                disable_capslock(s);
-            }
-        }
-        let entries = assistants.get();
-        let subtitle = caption.get();
-        let profiles = s.prefs.with(|p| p.profiles.clone());
-        if let Err(e) = validate_hotkeys(&dictation_keys, &entries, &subtitle, &profiles, os()) {
-            s.message.set(e);
-            return;
-        }
-        if !subtitle.is_empty() && global == s.global_caption.get() {
-            let bound = subtitle.clone();
-            let press = move || {
-                if !caption_enabled(s, &bound, global) {
-                    return;
-                }
-                match s.busy.get_untracked() {
-                    Some((Page::Captions, Activity::Mic)) => s.stop(),
-                    None => s.start(Page::Captions, engine::Source::Live),
-                    _ => {}
-                }
-            };
-            if global {
-                let registered = desk::register_global_shortcut(&subtitle, press);
-                spawn(async move {
-                    if !registered.await
-                        && caption.get_untracked() == subtitle
-                        && s.global_caption.get_untracked()
-                    {
-                        s.global_caption.set(false);
-                        s.message
-                            .set("字幕快捷键已被占用，仅在测试版窗口内生效".into())
-                    }
-                });
-            } else {
-                on_key_with(
-                    &subtitle,
-                    KeyOptions {
-                        when: When::Always,
-                        ..Default::default()
-                    },
-                    move |_| press(),
-                )
-            }
-        }
-        for (i, key) in entries.iter().enumerate().filter(|(_, v)| !v.is_empty()) {
-            #[cfg(windows)]
-            if delivery::Origin::Assistant(i).enabled(s) {
-                if global {
-                    let registered = desk::register_global_shortcut(key, move || {
-                        delivery::trigger_assistant(s, i)
-                    });
-                    spawn(async move {
-                        if !registered.await {
-                            s.global_assistant.update(|enabled| enabled[i] = false);
-                            s.message.set("助手快捷键已被占用，请换一个组合键".into());
-                        }
-                    });
-                }
-                continue;
-            }
-            if global {
-                continue;
-            }
-            on_key_with(
-                key,
-                KeyOptions {
-                    when: When::Always,
-                    ..Default::default()
-                },
-                move |_| s.voice_input(i),
-            )
-        }
-    });
-    let profile_keys = computed(move || {
-        s.prefs.with(|p| {
-            p.profiles
-                .iter()
-                .filter(|item| item.enabled && !item.shortcut_key.trim().is_empty())
-                .map(|item| (item.id.clone(), item.shortcut_key.clone(), item.shortcut_hold))
-                .collect::<Vec<_>>()
-        })
-    });
-    effect(move || {
-        if global != s.global_key.get() || s.recording_key.get().is_some() {
-            return;
-        }
-        let groups = match bindings(&keys.get(), os()) {
-            Ok(groups) => groups,
-            Err(err) => {
-                s.message.set(err);
+        start_win_hotkey_task(s);
+        effect(move || {
+            let active = matches!(
+                s.busy.get(),
+                Some((Page::Dictation, Activity::Mic | Activity::Processing))
+            );
+            crate::win_hotkey::set_dictation_active(active);
+        });
+        let keys = computed(move || s.prefs.with(|p| p.shortcuts.clone()));
+        let assistants =
+            computed(move || s.prefs.with(|p| (p.assistant_keys.clone(), p.assistant_holds)));
+        let caption = computed(move || s.prefs.with(|p| p.caption_key.clone()));
+        let profiles = computed(move || s.prefs.with(|p| p.profiles.clone()));
+        let setup_pending = computed(move || s.prefs.with(|p| p.needs_setup));
+        effect(move || {
+            let onboarding_open = s.modal.get() == Some(crate::onboarding::DIALOG);
+            let dictation_keys = keys.get();
+            let (assistant_keys, assistant_holds) = assistants.get();
+            let subtitle = caption.get();
+            let profile_list = profiles.get();
+            if setup_pending.get() || onboarding_open {
+                let _ = crate::win_hotkey::set_hotkeys(&[]);
+                crate::win_hotkey::clear_subtitle_hotkey();
+                crate::win_hotkey::set_assistant_hotkeys(&[]);
                 return;
             }
-        };
-        let mut used_profile_keys = groups.iter().map(|(k, _)| *k).collect::<Vec<_>>();
-        for reserved in assistants
-            .get()
-            .into_iter()
-            .chain(std::iter::once(caption.get()))
-            .filter(|v| !v.is_empty())
-        {
-            if let Ok(parsed) = parse(&reserved, os()) {
-                used_profile_keys.push(parsed);
+            if let Err(e) = validate_hotkeys(
+                &dictation_keys,
+                &assistant_keys,
+                &subtitle,
+                &profile_list,
+                Os::Windows,
+            ) {
+                s.message.set(e);
             }
-        }
-        for (pid, raw_key, hold) in profile_keys.get() {
-            let Ok(parsed) = parse(&raw_key, os()) else {
-                continue;
-            };
-            if used_profile_keys.contains(&parsed) {
-                continue;
-            }
-            used_profile_keys.push(parsed);
-            let name = parsed.to_string();
-            let display_key = format_key(&raw_key);
-            let pid_press = pid.clone();
-            let press = move || {
-                if s.recording_key.get_untracked().is_some()
-                    || s.modal.get_untracked() == Some(crate::onboarding::DIALOG)
-                        && s.busy.get_untracked().is_none()
-                    || global != s.global_key.get_untracked()
-                {
-                    return;
+            let mut dict_bindings = Vec::new();
+            for entry in &dictation_keys.0 {
+                if entry.key.trim().is_empty() {
+                    continue;
                 }
-                #[cfg(windows)]
-                let target = if global {
-                    let target = delivery::Target::foreground();
-                    if target.is_none()
-                        && s.busy.get_untracked().is_none()
-                        && !delivery::local_window()
+                if let Ok(parsed) = parse_shortcut(&entry.key, Os::Windows)
+                    && dict_bindings.len() < crate::win_hotkey::MAX_DICTATION_BINDINGS
+                {
+                    dict_bindings.push(crate::win_hotkey::HotkeyBinding {
+                        vk: parsed.vk,
+                        mods: parsed.mods,
+                        profile_id: None,
+                        press_hold_mode: entry.hold,
+                    });
+                }
+            }
+            for prof in &profile_list {
+                if !prof.enabled || prof.shortcut_key.trim().is_empty() {
+                    continue;
+                }
+                if let Ok(parsed) = parse_shortcut(&prof.shortcut_key, Os::Windows)
+                    && dict_bindings.len() < crate::win_hotkey::MAX_DICTATION_BINDINGS
+                    && !dict_bindings.iter().any(|b| {
+                        b.vk == parsed.vk
+                            && b.mods == parsed.mods
+                            && b.press_hold_mode == prof.shortcut_hold
+                    })
+                {
+                    dict_bindings.push(crate::win_hotkey::HotkeyBinding {
+                        vk: parsed.vk,
+                        mods: parsed.mods,
+                        profile_id: Some(prof.id.clone()),
+                        press_hold_mode: prof.shortcut_hold,
+                    });
+                }
+            }
+            if let Err(err) = crate::win_hotkey::set_hotkeys(&dict_bindings) {
+                s.message.set(err);
+            }
+            if !subtitle.trim().is_empty()
+                && let Ok(parsed) = parse_shortcut(&subtitle, Os::Windows)
+            {
+                crate::win_hotkey::set_subtitle_hotkey(parsed.vk, parsed.mods);
+            } else {
+                crate::win_hotkey::clear_subtitle_hotkey();
+            }
+            let mut assistant_bindings = Vec::new();
+            for (slot, raw) in assistant_keys.iter().enumerate() {
+                if raw.trim().is_empty() {
+                    continue;
+                }
+                if let Ok(parsed) = parse_shortcut(raw, Os::Windows) {
+                    assistant_bindings.push(crate::win_hotkey::AssistantHotkeyBinding {
+                        slot,
+                        vk: parsed.vk,
+                        mods: parsed.mods,
+                        press_hold_mode: assistant_holds[slot],
+                    });
+                }
+            }
+            crate::win_hotkey::set_assistant_hotkeys(&assistant_bindings);
+        });
+    }
+
+    #[cfg(not(windows))]
+    {
+        let keys = computed(move || s.prefs.with(|p| p.shortcuts.clone()));
+        let assistants = computed(move || s.prefs.with(|p| p.assistant_keys.clone()));
+        let caption = computed(move || s.prefs.with(|p| p.caption_key.clone()));
+        let profiles = computed(move || s.prefs.with(|p| p.profiles.clone()));
+        let setup_pending = computed(move || s.prefs.with(|p| p.needs_setup));
+        effect(move || {
+            if s.recording_key.get().is_some()
+                || s.modal.get() == Some(crate::onboarding::DIALOG)
+                || setup_pending.get()
+            {
+                return;
+            }
+            let dictation_keys = keys.get();
+            let entries = assistants.get();
+            let subtitle = caption.get();
+            let profile_list = profiles.get();
+            if let Err(e) =
+                validate_hotkeys(&dictation_keys, &entries, &subtitle, &profile_list, host_os())
+            {
+                s.message.set(e);
+                return;
+            }
+            if !subtitle.trim().is_empty()
+                && let Ok(parsed) = parse_shortcut(&subtitle, host_os())
+                && let Some(name) = parsed.portable_keystroke(host_os())
+            {
+                let bound = subtitle.clone();
+                let press = move || {
+                    if s.exiting.get()
+                        || s.recording_key.get_untracked().is_some()
+                        || s.modal.get_untracked().is_some()
+                        || s.prefs.with_untracked(|p| p.caption_key != bound)
                     {
                         return;
                     }
-                    target
-                } else {
-                    None
-                };
-                #[cfg(windows)]
-                if hold {
-                    if let Some(vk) = parsed.key.virtual_key()
-                        && s.held.get_untracked().is_none()
-                        && matches!(
-                            s.busy.get_untracked(),
-                            None | Some((Page::Dictation, Activity::Mic))
-                        )
-                    {
-                        s.held.set(Some(crate::state::HeldKey {
-                            vk,
-                            paired: false,
-                            target,
-                            profile_id: Some(pid_press.clone()),
-                        }));
+                    match s.busy.get_untracked() {
+                        Some((Page::Captions, Activity::Mic)) => s.stop(),
+                        None => s.start(Page::Captions, engine::Source::Live),
+                        _ => {}
                     }
+                };
+                if global {
+                    let registered = desk::register_global_shortcut(&name, press);
+                    spawn(async move {
+                        if !registered.await && caption.get_untracked() == subtitle {
+                            s.message
+                                .set("字幕快捷键已被其他程序占用，请换一个组合键".into());
+                        }
+                    });
+                } else {
+                    on_key_with(
+                        &name,
+                        KeyOptions {
+                            when: When::Always,
+                            ..Default::default()
+                        },
+                        move |_| press(),
+                    );
+                }
+            }
+            for (i, key) in entries
+                .iter()
+                .enumerate()
+                .filter(|(_, v)| !v.trim().is_empty())
+            {
+                let Ok(parsed) = parse_shortcut(key, host_os()) else {
+                    continue;
+                };
+                let Some(name) = parsed.portable_keystroke(host_os()) else {
+                    continue;
+                };
+                if global {
+                    let registered =
+                        desk::register_global_shortcut(&name, move || s.voice_input(i));
+                    spawn(async move {
+                        if !registered.await {
+                            s.message
+                                .set("助手快捷键已被其他程序占用，请换一个组合键".into());
+                        }
+                    });
+                } else {
+                    on_key_with(
+                        &name,
+                        KeyOptions {
+                            when: When::Always,
+                            ..Default::default()
+                        },
+                        move |_| s.voice_input(i),
+                    );
+                }
+            }
+            let groups = match bindings(&dictation_keys, host_os()) {
+                Ok(groups) => groups,
+                Err(err) => {
+                    s.message.set(err);
                     return;
                 }
-                #[cfg(windows)]
-                delivery::trigger_profile(s, target, pid_press.clone());
-                #[cfg(not(windows))]
-                {
-                    let _ = hold;
+            };
+            let mut used_keys = groups.iter().map(|(k, _)| *k).collect::<Vec<_>>();
+            for prof in profile_list
+                .iter()
+                .filter(|p| p.enabled && !p.shortcut_key.trim().is_empty())
+            {
+                let Ok(parsed) = parse_shortcut(&prof.shortcut_key, host_os()) else {
+                    continue;
+                };
+                if used_keys.contains(&parsed) {
+                    continue;
+                }
+                let Some(name) = parsed.portable_keystroke(host_os()) else {
+                    continue;
+                };
+                used_keys.push(parsed);
+                let display_key = format_key(&prof.shortcut_key);
+                let pid_press = prof.id.clone();
+                let press = move || {
+                    if s.recording_key.get_untracked().is_some()
+                        || s.modal.get_untracked() == Some(crate::onboarding::DIALOG)
+                            && s.busy.get_untracked().is_none()
+                    {
+                        return;
+                    }
                     if s.busy.get_untracked().is_none() {
                         s.active_profile_id.replace(Some(pid_press.clone()));
                     }
@@ -669,186 +1707,197 @@ pub fn bind(s: Studio, global: bool) {
                     if s.busy.get_untracked().is_none() {
                         s.active_profile_id.replace(None);
                     }
+                };
+                if global {
+                    let registered = desk::register_global_shortcut(&name, press);
+                    spawn(async move {
+                        if !registered.await {
+                            s.message.set(format!(
+                                "听写方案快捷键「{display_key}」不可用，可能已被其他程序占用"
+                            ));
+                        }
+                    });
+                } else {
+                    on_key_with(
+                        &name,
+                        KeyOptions {
+                            when: When::Always,
+                            ..Default::default()
+                        },
+                        move |_| press(),
+                    );
                 }
-            };
-            if global {
-                let registered = desk::register_global_shortcut(&name, press);
-                spawn(async move {
-                    if !registered.await {
-                        s.message.set(format!(
-                            "听写方案快捷键「{display_key}」不可用，可能已被其他程序占用"
-                        ));
+            }
+            for (key, mode) in groups {
+                if mode.hold {
+                    s.message
+                        .set("此平台暂不支持按住听写，请重新设置触发方式".into());
+                    if !mode.tap {
+                        continue;
                     }
-                });
-            } else {
-                on_key_with(
-                    &name,
-                    KeyOptions {
-                        when: When::Always,
-                        ..Default::default()
-                    },
-                    move |_| press(),
-                );
-            }
-        }
-        for (key, mode) in groups {
-            let name = key.to_string();
-            #[cfg(not(windows))]
-            if mode.hold {
-                s.message
-                    .set("此平台暂不支持按住听写，请重新设置触发方式".into());
-                if !mode.tap {
+                }
+                let Some(name) = key.portable_keystroke(host_os()) else {
                     continue;
-                }
-            }
-            let press = move || {
-                if s.recording_key.get_untracked().is_some()
-                    || s.modal.get_untracked() == Some(crate::onboarding::DIALOG)
-                        && s.busy.get_untracked().is_none()
-                    || global != s.global_key.get_untracked()
-                {
-                    return;
-                }
-                #[cfg(windows)]
-                let target = if global {
-                    let target = delivery::Target::foreground();
-                    if target.is_none()
-                        && s.busy.get_untracked().is_none()
-                        && !delivery::local_window()
+                };
+                let press = move || {
+                    if s.recording_key.get_untracked().is_some()
+                        || s.modal.get_untracked() == Some(crate::onboarding::DIALOG)
+                            && s.busy.get_untracked().is_none()
                     {
                         return;
                     }
-                    target
-                } else {
-                    None
+                    toggle_dictation(s);
                 };
-                #[cfg(windows)]
-                if mode.hold {
-                    if let Some(vk) = key.key.virtual_key() {
-                        if s.held.get_untracked().is_none()
-                            && matches!(
-                                s.busy.get_untracked(),
-                                None | Some((Page::Dictation, Activity::Mic))
-                            )
-                        {
-                            s.held.set(Some(crate::state::HeldKey {
-                                vk,
-                                paired: mode.tap,
-                                target,
-                                profile_id: None,
-                            }));
+                if global {
+                    let result = desk::register_global_shortcut(&name, press);
+                    spawn(async move {
+                        if !result.await {
+                            s.message
+                                .set("全局听写快捷键不可用，可能已被其他程序占用".into());
                         }
-                    }
-                    return;
+                    });
+                } else {
+                    on_key_with(
+                        &name,
+                        KeyOptions {
+                            when: When::Always,
+                            ..Default::default()
+                        },
+                        move |_| press(),
+                    );
                 }
-                #[cfg(windows)]
-                delivery::trigger(s, target);
-                #[cfg(not(windows))]
-                toggle_dictation(s)
-            };
-            if global {
-                let result = desk::register_global_shortcut(&name, press);
-                spawn(async move {
-                    if !result.await {
-                        s.global_key.set(false);
-                        s.message
-                            .set("全局听写快捷键不可用，可能已被其他程序占用".into());
-                    }
-                });
-            } else {
-                on_key_with(
-                    &name,
-                    KeyOptions {
-                        when: When::Always,
-                        ..Default::default()
-                    },
-                    move |_| press(),
-                );
             }
-        }
-    });
+        });
+    }
 }
 
 pub fn assistant_label(s: Studio, index: usize) -> Option<String> {
     s.prefs.with(|p| {
         p.assistant_keys
             .get(index)
-            .filter(|v| !v.is_empty())
+            .filter(|v| !v.trim().is_empty())
             .map(|v| label(v))
     })
 }
+
 pub fn caption_row(s: Studio) -> View {
-    let key = row("快捷键", recorder(s, CAPTION_KEY, false)).tooltip(line(
-        "按一下开始实时字幕，再按一下结束。默认仅在测试版窗口内生效。",
+    row("快捷键", recorder(s, CAPTION_KEY, false)).tooltip(line(
+        "按一下开始实时字幕，再按一下结束。",
         12.,
         theme().fg,
-    ));
-    view().child(key).child(when(
-        move || s.prefs.with(|p| !p.caption_key.is_empty()),
-        move || {
-            let label = "全局快捷键";
-            row(
-                label,
-                switch(
-                    label,
-                    move || s.global_caption.get(),
-                    move || s.global_caption.update(|v| *v = !*v),
-                )
-                .disabled(move || s.busy.get().is_some() || s.recording_key.get().is_some()),
-            )
-            .tooltip(line(
-                "仅本次运行有效。开启后可在其他应用中启动或结束实时字幕。",
-                12.,
-                theme().fg,
-            ))
-        },
     ))
 }
-pub fn assistant_row(s: Studio, index: usize, title: &str) -> View {
-    row(title, recorder(s, Shortcuts::LIMIT + index, false))
-}
-#[cfg(windows)]
-pub fn assistant_access(s: Studio, index: usize) -> View {
-    let label = "全局快捷键";
-    let unavailable = move || !s.external_ready(index);
-    let name = match index {
-        0 => "仅本次运行。本地翻译将单行译文输入原输入框，云端翻译需手动提交。",
-        1 => {
-            "仅本次运行。选中文字后说出修改要求，未选中时修改原输入框内的上一次输入。云端编辑需手动提交。"
-        }
-        _ => "仅本次运行。读取输入框中的选区作为提问上下文，需手动提交。",
-    };
+
+fn trigger_mode_dropdown(
+    s: Studio,
+    read_hold: Box<dyn Fn() -> bool>,
+    set_hold: Box<dyn Fn(bool)>,
+) -> View {
+    let t = theme();
+    let open = signal(false);
+    let anchor = element_ref();
+    let read_cur = std::rc::Rc::new(read_hold);
+    let read_menu = read_cur.clone();
+    let write_fn = std::rc::Rc::new(set_hold);
     view()
-        .child(row(
-            label,
-            switch(
-                label,
-                move || s.global_assistant.get()[index] && !unavailable(),
-                move || s.global_assistant.update(|a| a[index] = !a[index]),
-            )
-            .disabled(move || {
-                unavailable() || s.busy.get().is_some() || assistant_label(s, index).is_none()
-            }),
-        ))
+        .child(
+            action("触发方式", move || open.update(|b| *b = !*b))
+                .element_ref(&anchor)
+                .h(px(28.))
+                .px(px(8.))
+                .gap(px(6.))
+                .rounded(px(6.))
+                .hover(move |v| v.bg(rgb(t.well)))
+                .child(dynamic(move || {
+                    line(if read_cur() { "按住" } else { "按一下" }, 13., t.fg)
+                }))
+                .child(glyph(DOWN, t.muted, 14.)),
+        )
         .child(dynamic(move || {
-            line(
-                if unavailable() {
-                    "请先配置语音识别和助手模型。"
-                } else {
-                    name
-                },
-                12.,
-                theme().subtle,
-            )
+            if !open.get() || outgoing() {
+                return view().h(px(0.)).into_element();
+            }
+            let cur_hold = read_menu();
+            let w1 = write_fn.clone();
+            let w2 = write_fn.clone();
+            overlay()
+                .anchor(&anchor)
+                .align(nsh_core::overlay::Align::End)
+                .placement(nsh_core::overlay::Placement::Bottom)
+                .offset(px(4.))
+                .w(px(108.))
+                .on_press_outside(move |_: &Point<Points>| open.set(false))
+                .on_cancel(move || open.set(false))
+                .child(
+                    view()
+                        .p(px(4.))
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(rgb(t.edge))
+                        .bg(rgb(t.overlay))
+                        .shadow(menu_shadow())
+                        .children([(false, "按一下"), (true, "按住")].map(|(hold_val, lbl)| {
+                            let active = cur_hold == hold_val;
+                            let wf = if hold_val { w2.clone() } else { w1.clone() };
+                            action(lbl, move || {
+                                if !cfg!(windows) && hold_val {
+                                    s.message.set("此平台暂不支持按住听写".into());
+                                    open.set(false);
+                                    return;
+                                }
+                                wf(hold_val);
+                                open.set(false);
+                            })
+                            .h(px(30.))
+                            .px(px(10.))
+                            .rounded(px(5.))
+                            .justify_between()
+                            .when(active, |v| {
+                                v.bg(rgb(accent())).hover(|v| v.bg(rgb(accent())))
+                            })
+                            .when(!active, |v| v.hover(move |v| v.bg(rgb(t.hover))))
+                            .child(line(lbl, 13., if active { on_accent() } else { t.fg }))
+                        })),
+                )
+                .into_element()
         }))
 }
+
+pub fn assistant_row(s: Studio, index: usize, title: &str) -> View {
+    row(
+        title,
+        view()
+            .flex_row()
+            .items_center()
+            .gap(px(8.))
+            .child(when(
+                move || {
+                    cfg!(windows)
+                        && !s.preview
+                        && s.prefs.with(|p| !p.assistant_keys[index].trim().is_empty())
+                },
+                move || {
+                    trigger_mode_dropdown(
+                        s,
+                        Box::new(move || s.prefs.with(|p| p.assistant_holds[index])),
+                        Box::new(move |hold| {
+                            s.prefs.update(|p| p.assistant_holds[index] = hold);
+                        }),
+                    )
+                },
+            ))
+            .child(recorder(s, Shortcuts::LIMIT + index, false)),
+    )
+}
+
 pub fn guide_key(key: &str) -> String {
-    if key.is_empty() {
+    if key.trim().is_empty() {
         "未设置".into()
     } else {
         label(key)
     }
 }
+
 fn presets() -> [String; 3] {
     [
         Shortcuts::default().0[0].key.clone(),
@@ -856,6 +1905,7 @@ fn presets() -> [String; 3] {
         "ctrl+space".into(),
     ]
 }
+
 pub fn guide(s: Studio) -> View {
     let t = theme();
     let selected = computed(move || s.prefs.with(|p| p.shortcuts.0[0].key.clone()));
@@ -940,15 +1990,27 @@ fn recorder(s: Studio, i: usize, guide: bool) -> View {
     let anchor = element_ref();
     let active = computed(move || s.recording_key.get() == Some(i));
     let preview = signal(String::new());
+    #[cfg(windows)]
+    let capture_token = stored(0u64);
     let cancel = move || {
+        #[cfg(windows)]
+        {
+            let token = capture_token.replace(0);
+            end_win_capture(token);
+        }
         if s.recording_key.get_untracked() == Some(i) {
-            s.recording_key.set(None)
+            s.recording_key.set(None);
         }
         preview.set(String::new());
     };
     cleanup(move || {
+        #[cfg(windows)]
+        {
+            let token = capture_token.replace(0);
+            end_win_capture(token);
+        }
         if s.recording_key.try_get() == Some(Some(i)) {
-            s.recording_key.set(None)
+            s.recording_key.set(None);
         }
     });
     let save = move |key: String| {
@@ -957,38 +2019,41 @@ fn recorder(s: Studio, i: usize, guide: bool) -> View {
                 .prefs
                 .with_untracked(|p| (p.assistant_keys.clone(), p.caption_key.clone()));
             if i == CAPTION_KEY {
-                caption = key
+                caption = key;
             } else {
-                keys[i - Shortcuts::LIMIT] = key
+                keys[i - Shortcuts::LIMIT] = key;
             }
             match s.prefs.with_untracked(|p| {
-                validate_hotkeys(&p.shortcuts, &keys, &caption, &p.profiles, os())
+                validate_hotkeys(&p.shortcuts, &keys, &caption, &p.profiles, host_os())
             }) {
-                Err(e) => s.message.set(e),
+                Err(e) => {
+                    s.message.set(e);
+                    cancel();
+                }
                 Ok(()) => {
-                    if i == CAPTION_KEY {
-                        s.global_caption.set(false);
-                    }
-                    #[cfg(windows)]
-                    if i != CAPTION_KEY {
-                        s.global_assistant
-                            .update(|a| a[i - Shortcuts::LIMIT] = false)
-                    }
                     s.prefs.update(|p| {
                         p.assistant_keys = keys;
                         p.caption_key = caption;
                     });
                     s.message.set(String::new());
-                    cancel()
+                    cancel();
                 }
             }
-        } else if set_binding(s, i, |b| b.key = key) {
-            cancel()
+        } else {
+            let _ = set_binding(s, i, |b| b.key = key);
+            cancel();
         }
     };
     effect(move || {
-        if !s.preview && active.get() && desk::window_state().is_some_and(|w| !w.focused) {
-            cancel()
+        if !active.get() {
+            #[cfg(windows)]
+            {
+                let token = capture_token.replace(0);
+                end_win_capture(token);
+            }
+            preview.set(String::new());
+        } else if !s.preview && desk::window_state().is_some_and(|w| !w.focused) {
+            cancel();
         }
     });
     let down = move |e: &KeyEvent| {
@@ -998,8 +2063,12 @@ fn recorder(s: Studio, i: usize, guide: bool) -> View {
         let key = e.key.as_ref();
         if !active.get_untracked() {
             if matches!(key, "Delete" | "Backspace") && e.modifiers == Default::default() {
-                save(String::new())
+                save(String::new());
             }
+            return;
+        }
+        #[cfg(windows)]
+        if !s.preview {
             return;
         }
         if key == "Escape" {
@@ -1015,7 +2084,7 @@ fn recorder(s: Studio, i: usize, guide: bool) -> View {
             (m.cmd, "cmd"),
         ] {
             if held {
-                parts.push(name.into())
+                parts.push(name.into());
             }
         }
         if matches!(key, "Control" | "Meta" | "Shift" | "Alt") {
@@ -1034,8 +2103,8 @@ fn recorder(s: Studio, i: usize, guide: bool) -> View {
             );
             return;
         }
-        parts.push(normalize_recorded_key(key, e.code.as_ref()));
-        save(parts.join("+").to_ascii_lowercase())
+        parts.push(normalize_recorded_dom_key(key, e.code.as_ref()));
+        save(parts.join("+").to_ascii_lowercase());
     };
     view()
         .flex_row()
@@ -1049,7 +2118,17 @@ fn recorder(s: Studio, i: usize, guide: bool) -> View {
                     return;
                 }
                 anchor.focus();
-                s.recording_key.set(Some(i))
+                s.recording_key.set(Some(i));
+                #[cfg(windows)]
+                {
+                    let token = begin_win_capture(
+                        s.preview,
+                        move |txt| preview.set(txt),
+                        save,
+                        cancel,
+                    );
+                    capture_token.replace(token);
+                }
             })
             .element_ref(&anchor)
             .on_key_down(down)
@@ -1068,10 +2147,10 @@ fn recorder(s: Studio, i: usize, guide: bool) -> View {
             })
             .child(
                 text(move || {
-                    let raw = if active.get() {
+                    if active.get() {
                         let v = preview.get();
                         if v.is_empty() {
-                            "请按下按键…".into()
+                            crate::i18n::t("请按下按键…").into_owned()
                         } else {
                             v
                         }
@@ -1079,25 +2158,31 @@ fn recorder(s: Studio, i: usize, guide: bool) -> View {
                         s.prefs.with(|p| {
                             let key = &p.shortcuts.0[0].key;
                             if key.is_empty() || presets().iter().any(|k| label(k) == label(key)) {
-                                "自定义录制".into()
+                                crate::i18n::t("自定义录制").into_owned()
                             } else {
-                                format!("{}（重录）", label(key))
+                                format!("{}（{}）", label(key), crate::i18n::t("重录"))
                             }
                         })
                     } else if i == CAPTION_KEY {
-                        s.prefs.with(|p| label(&p.caption_key))
+                        s.prefs.with(|p| {
+                            if p.caption_key.trim().is_empty() {
+                                crate::i18n::t("点击设置").into_owned()
+                            } else {
+                                crate::i18n::t(&label(&p.caption_key)).into_owned()
+                            }
+                        })
                     } else if i >= Shortcuts::LIMIT {
                         assistant_label(s, i - Shortcuts::LIMIT)
-                            .unwrap_or_else(|| "点击设置".into())
+                            .map(|v| crate::i18n::t(&v).into_owned())
+                            .unwrap_or_else(|| crate::i18n::t("点击设置").into_owned())
                     } else {
                         s.prefs.with(|p| {
                             p.shortcuts
                                 .0
                                 .get(i)
-                                .map_or(String::new(), |b| label(&b.key))
+                                .map_or(String::new(), |b| crate::i18n::t(&label(&b.key)).into_owned())
                         })
-                    };
-                    crate::i18n::t(&raw).into_owned()
+                    }
                 })
                 .font_family(FONT)
                 .text_size(px(13.))
@@ -1113,17 +2198,22 @@ fn recorder(s: Studio, i: usize, guide: bool) -> View {
                 !guide
                     && !active.get()
                     && if i == CAPTION_KEY {
-                        s.prefs.with(|p| !p.caption_key.is_empty())
+                        s.prefs.with(|p| !p.caption_key.trim().is_empty())
                     } else if i >= Shortcuts::LIMIT {
                         assistant_label(s, i - Shortcuts::LIMIT).is_some()
                     } else {
-                        s.prefs
-                            .with(|p| p.shortcuts.0.get(i).is_some_and(|b| !b.key.is_empty()))
+                        s.prefs.with(|p| {
+                            p.shortcuts
+                                .0
+                                .get(i)
+                                .is_some_and(|b| !b.key.trim().is_empty())
+                        })
                     }
             },
             move || tool("清除快捷键", CLOSE, move || save(String::new())).w(px(24.)),
         ))
 }
+
 fn mode(s: Studio, i: usize, guide: bool) -> View {
     segments(
         &["按一下", if guide { "按住说话" } else { "按住" }],
@@ -1173,7 +2263,9 @@ pub fn rows(s: Studio) -> View {
                     .gap(px(4.))
                     .child(line(format!("备用 {i}"), 12., theme().muted))
                     .when(
-                        cfg!(windows) || s.prefs.with_untracked(|p| p.shortcuts.0[i].hold),
+                        cfg!(windows)
+                            || s.prefs
+                                .with_untracked(|p| p.shortcuts.0.get(i).is_some_and(|b| b.hold)),
                         |v| v.child(mode(s, i, false)),
                     )
                     .child(
@@ -1190,13 +2282,10 @@ pub fn rows(s: Studio) -> View {
                             s.recording_key.set(None);
                             reveal();
                             s.prefs.update(|p| {
-                                p.shortcuts.0.remove(i);
+                                if i < p.shortcuts.0.len() {
+                                    p.shortcuts.0.remove(i);
+                                }
                             });
-                            if !s.prefs
-                                .with_untracked(|p| has_any_dictation_key(&p.shortcuts, &p.profiles))
-                            {
-                                s.global_key.set(false)
-                            }
                         },
                     ))
             }))
@@ -1231,73 +2320,7 @@ pub fn overview(s: Studio) -> View {
         }
     };
     let mode_select = move |read_hold: Box<dyn Fn() -> bool>, set_hold: Box<dyn Fn(bool)>| {
-        let open = signal(false);
-        let anchor = element_ref();
-        let read_cur = std::rc::Rc::new(read_hold);
-        let read_menu = read_cur.clone();
-        let write_fn = std::rc::Rc::new(set_hold);
-        view()
-            .child(
-                action("触发方式", move || open.update(|b| *b = !*b))
-                    .element_ref(&anchor)
-                    .h(px(28.))
-                    .px(px(8.))
-                    .gap(px(6.))
-                    .rounded(px(6.))
-                    .hover(move |v| v.bg(rgb(t.well)))
-                    .child(dynamic(move || {
-                        line(if read_cur() { "按住" } else { "按一下" }, 13., t.fg)
-                    }))
-                    .child(glyph(DOWN, t.muted, 14.)),
-            )
-            .child(dynamic(move || {
-                if !open.get() || outgoing() {
-                    return view().h(px(0.)).into_element();
-                }
-                let cur_hold = read_menu();
-                let w1 = write_fn.clone();
-                let w2 = write_fn.clone();
-                overlay()
-                    .anchor(&anchor)
-                    .align(nsh_core::overlay::Align::End)
-                    .placement(nsh_core::overlay::Placement::Bottom)
-                    .offset(px(4.))
-                    .w(px(108.))
-                    .on_press_outside(move |_: &Point<Points>| open.set(false))
-                    .on_cancel(move || open.set(false))
-                    .child(
-                        view()
-                            .p(px(4.))
-                            .rounded(px(8.))
-                            .border_1()
-                            .border_color(rgb(t.edge))
-                            .bg(rgb(t.overlay))
-                            .shadow(menu_shadow())
-                            .children([(false, "按一下"), (true, "按住")].map(|(hold_val, lbl)| {
-                                let active = cur_hold == hold_val;
-                                let wf = if hold_val { w2.clone() } else { w1.clone() };
-                                action(lbl, move || {
-                                    if !cfg!(windows) && hold_val {
-                                        s.message.set("此平台暂不支持按住听写".into());
-                                        open.set(false);
-                                        return;
-                                    }
-                                    wf(hold_val);
-                                    open.set(false);
-                                })
-                                .h(px(30.))
-                                .px(px(10.))
-                                .rounded(px(5.))
-                                .justify_between()
-                                .when(active, |v| {
-                                    v.bg(rgb(accent())).hover(|v| v.bg(rgb(accent())))
-                                })
-                                .when(!active, |v| v.hover(move |v| v.bg(rgb(t.hover))))
-                                .child(line(lbl, 13., if active { on_accent() } else { t.fg }))
-                            })),
-                    )
-                    .into_element()
-            }))
+        trigger_mode_dropdown(s, read_hold, set_hold)
     };
     view()
         .child(group("语音输入"))
@@ -1309,7 +2332,7 @@ pub fn overview(s: Studio) -> View {
                 .gap(px(8.))
                 .child(when(
                     move || {
-                        s.prefs.with(|p| !p.shortcuts.0[0].key.is_empty())
+                        s.prefs.with(|p| !p.shortcuts.0[0].key.trim().is_empty())
                             && (cfg!(windows) || s.prefs.with(|p| p.shortcuts.0[0].hold))
                     },
                     move || {
@@ -1333,12 +2356,15 @@ pub fn overview(s: Studio) -> View {
                         .gap(px(8.))
                         .child(when(
                             move || {
-                                s.prefs
-                                    .with(|p| p.shortcuts.0.get(i).is_some_and(|b| !b.key.is_empty()))
-                                    && (cfg!(windows)
-                                        || s.prefs.with(|p| {
-                                            p.shortcuts.0.get(i).is_some_and(|b| b.hold)
-                                        }))
+                                s.prefs.with(|p| {
+                                    p.shortcuts
+                                        .0
+                                        .get(i)
+                                        .is_some_and(|b| !b.key.trim().is_empty())
+                                }) && (cfg!(windows)
+                                    || s.prefs.with(|p| {
+                                        p.shortcuts.0.get(i).is_some_and(|b| b.hold)
+                                    }))
                             },
                             move || {
                                 mode_select(
@@ -1378,13 +2404,26 @@ pub fn overview(s: Studio) -> View {
                                     })
                                 }),
                                 Box::new(move |hold| {
-                                    s.prefs.update(|p| {
-                                        if let Some(prof) =
-                                            p.profiles.iter_mut().find(|v| v.id == id_for_mode.get())
-                                        {
-                                            prof.shortcut_hold = hold;
+                                    let target = id_for_mode.get();
+                                    let mut next = s.prefs.get_untracked();
+                                    if let Some(prof) =
+                                        next.profiles.iter_mut().find(|v| v.id == target)
+                                    {
+                                        prof.shortcut_hold = hold;
+                                    }
+                                    match validate_hotkeys(
+                                        &next.shortcuts,
+                                        &next.assistant_keys,
+                                        &next.caption_key,
+                                        &next.profiles,
+                                        host_os(),
+                                    ) {
+                                        Ok(()) => {
+                                            s.message.set(String::new());
+                                            s.prefs.set(next);
                                         }
-                                    });
+                                        Err(err) => s.message.set(err),
+                                    }
                                 }),
                             ))
                         })
@@ -1409,8 +2448,11 @@ pub fn overview(s: Studio) -> View {
                                     s.message.set(err);
                                     return;
                                 }
+                                s.message.set(String::new());
                                 s.prefs.update(|p| {
-                                    if let Some(prof) = p.profiles.iter_mut().find(|v| v.id == target) {
+                                    if let Some(prof) =
+                                        p.profiles.iter_mut().find(|v| v.id == target)
+                                    {
                                         prof.shortcut_key = key;
                                     }
                                 });
@@ -1428,9 +2470,30 @@ pub fn overview(s: Studio) -> View {
                     .flex_row()
                     .items_center()
                     .gap(px(8.))
-                    .child(dynamic(move || {
-                        toggle_badge(s.prefs.with(|p| !p.assistant_keys[i].is_empty()))
-                    }))
+                    .child(when(
+                        move || {
+                            cfg!(windows)
+                                && s.prefs.with(|p| !p.assistant_keys[i].trim().is_empty())
+                        },
+                        move || {
+                            mode_select(
+                                Box::new(move || s.prefs.with(|p| p.assistant_holds[i])),
+                                Box::new(move |hold| {
+                                    s.prefs.update(|p| p.assistant_holds[i] = hold);
+                                }),
+                            )
+                        },
+                    ))
+                    .child(when(
+                        move || !cfg!(windows),
+                        move || {
+                            dynamic(move || {
+                                toggle_badge(
+                                    s.prefs.with(|p| !p.assistant_keys[i].trim().is_empty()),
+                                )
+                            })
+                        },
+                    ))
                     .child(recorder(s, Shortcuts::LIMIT + i, false)),
             )
         }))
@@ -1442,96 +2505,20 @@ pub fn overview(s: Studio) -> View {
                 .items_center()
                 .gap(px(8.))
                 .child(dynamic(move || {
-                    toggle_badge(s.prefs.with(|p| !p.caption_key.is_empty()))
+                    toggle_badge(s.prefs.with(|p| !p.caption_key.trim().is_empty()))
                 }))
                 .child(recorder(s, CAPTION_KEY, false)),
         ))
 }
 
-pub fn global(s: Studio) -> View {
-    let label = "全局听写";
-    row(
-        label,
-        switch(
-            label,
-            move || s.global_key.get(),
-            move || {
-                if !s.prefs
-                    .with_untracked(|p| has_any_dictation_key(&p.shortcuts, &p.profiles))
-                {
-                    s.message.set("请先设置听写快捷键".into());
-                    return;
-                }
-                s.global_key.update(|v| *v = !*v)
-            },
-        )
-        .disabled(move || s.busy.get().is_some()),
-    )
-    .tooltip(line("仅本次运行有效", 12., theme().fg))
-    .when(cfg!(windows), |v| {
-        view().child(v).child(line(
-            "仅本次运行有效。全局快捷键会将单行文字输入原输入框。无法确认目标时，请到试说区复制。",
-            12.,
-            theme().muted,
-        ))
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn saved_caption_key_stays_local_until_enabled_for_this_run() {
-        use nsh_core::{Command, MountItem, desktop::DesktopCommand};
-        #[derive(Clone, PartialEq, Props)]
-        struct ProbeProps {
-            enabled: bool,
-        }
-        #[component]
-        fn Probe(props: ProbeProps) -> impl IntoElement {
-            let mut s = Studio::new(false);
-            // 仅交给离屏 Core 收集命令，不启动桌面后端。
-            s.preview = false;
-            s.prefs.update(|p| p.caption_key = "mod+alt+k".into());
-            if props.enabled {
-                s.global_caption.set(true)
-            }
-            bind(s, true);
-            view()
-        }
-        for enabled in [false, true] {
-            let mut core =
-                nsh_core::Core::new(nsh_core::ApproxTextEngine, size(px(1060.), px(720.)));
-            core.set_environment(nsh_core::element::Environment {
-                os: Os::Windows,
-                ..Default::default()
-            });
-            core.mount_root(&nsh_core::element::Root::new::<Probe>(move || ProbeProps {
-                enabled,
-            }));
-            let batch = core.commit().expect("离屏快捷键状态");
-            let registered = batch
-                .items
-                .iter()
-                .filter_map(|item| match item {
-                    MountItem::Command {
-                        command: Command::Desktop(cmd),
-                        ..
-                    } => match cmd.as_ref() {
-                        DesktopCommand::RegisterGlobalShortcut { shortcut, .. } => Some(*shortcut),
-                        _ => None,
-                    },
-                    _ => None,
-                })
-                .collect::<Vec<_>>();
-            let expected = nsh_core::desktop::Shortcut::parse("ctrl+alt+k", false).unwrap();
-            assert_eq!(registered, enabled.then_some(expected).as_slice());
-        }
-    }
+
     #[test]
     fn shortcuts_keep_the_default_for_existing_preferences_and_reject_conflicts() {
-        assert!(serde_json::from_str::<application::Preferences>(r#"{"shortcuts":[]}"#).is_err());
-        let mut p: application::Preferences = serde_json::from_str("{}").unwrap();
+        assert!(serde_json::from_str::<Preferences>(r#"{"shortcuts":[]}"#).is_err());
+        let mut p: Preferences = serde_json::from_str("{}").unwrap();
         assert_eq!(p.shortcuts.0[0].key, "mod+shift+d");
         p.shortcuts.0.push(Binding {
             key: "ctrl+shift+d".into(),
@@ -1542,8 +2529,8 @@ mod tests {
         assert!(groups[0].1.hold && groups[0].1.tap);
         p.shortcuts.0[1].hold = false;
         assert!(bindings(&p.shortcuts, Os::Windows).is_err());
-        assert!(parse("ctrl+shift+m", Os::Windows).is_err());
-        assert!(parse("d", Os::Windows).is_err());
+        assert!(parse_shortcut("ctrl+shift+m", Os::Windows).is_err());
+        assert!(parse_shortcut("d", Os::Windows).is_err());
         p.shortcuts.0[1].key = "ctrl+alt+k".into();
         assert!(bindings(&p.shortcuts, Os::Windows).is_ok());
         assert!(
@@ -1568,7 +2555,7 @@ mod tests {
             .is_err()
         );
         p.assistant_keys[1].clear();
-        let mut prof = application::Profile::preset_raw();
+        let mut prof = Profile::preset_raw();
         prof.shortcut_key = "ctrl+alt+p".into();
         p.profiles.push(prof);
         assert!(
@@ -1594,42 +2581,65 @@ mod tests {
     }
 
     #[test]
-    fn caps_lock_is_normalized_and_allowed_only_for_dictation() {
-        assert!(is_caps_lock("CapsLock"));
-        assert!(is_caps_lock("caps_lock"));
-        assert_eq!(normalize_recorded_key("CapsLock", "CapsLock"), "capslock");
-
-        let mut p: application::Preferences = serde_json::from_str("{}").unwrap();
+    fn capslock_standalone_and_modifier_chords_work_across_dictation_and_assistant() {
+        let mut p: Preferences = serde_json::from_str("{}").unwrap();
         p.shortcuts.0[0].key = "capslock".into();
-        assert_eq!(caps_lock_mode(&p.shortcuts), Ok(Some(false)));
-        assert!(validate_hotkeys(
-            &p.shortcuts,
-            &p.assistant_keys,
-            &p.caption_key,
-            &p.profiles,
-            Os::Windows
-        )
-        .is_ok());
-        assert_eq!(parse("capslock", Os::Windows).unwrap_err(), "大写锁定键只能作为全局听写快捷键");
-    }
-
-    #[test]
-    fn caps_lock_cannot_mix_tap_and_hold_or_be_reused() {
-        let mut shortcuts = Shortcuts::default();
-        shortcuts.0[0].key = "capslock".into();
-        shortcuts.0[0].hold = true;
-        shortcuts.0.push(Binding {
-            key: "CAPS_LOCK".into(),
+        p.shortcuts.0.push(Binding {
+            key: "ctrl+shift+alt+l".into(),
             hold: false,
         });
-        assert_eq!(
-            caps_lock_mode(&shortcuts),
-            Err("大写锁定键不能同时设置按一下和按住".into())
+        p.assistant_keys = ["capslock+a".into(), String::new(), "capslock+q".into()];
+        assert!(
+            validate_hotkeys(
+                &p.shortcuts,
+                &p.assistant_keys,
+                &p.caption_key,
+                &p.profiles,
+                Os::Windows
+            )
+            .is_ok()
         );
-        shortcuts.0[1].hold = true;
-        assert_eq!(
-            caps_lock_mode(&shortcuts),
-            Err("该组合键已使用相同触发方式".into())
-        );
+        assert_eq!(format_key("capslock"), "Caps Lock");
+        assert_eq!(format_key("capslock+a"), "Caps Lock + A");
+        assert_eq!(format_key("altright"), "右 Alt");
+        assert_eq!(format_key("mousex1"), "鼠标侧键 1");
+        assert!(parse_shortcut("capslock+a", Os::MacOs).is_err());
+        assert!(parse_shortcut("capslock", Os::MacOs).is_err());
+        assert!(parse_shortcut("fn", Os::MacOs).is_err());
+        assert!(parse_shortcut("cmd+/", Os::MacOs).is_ok());
+        assert!(parse_shortcut("cmd+[", Os::MacOs).is_ok());
+        assert!(parse_shortcut("win+l", Os::Windows).is_err());
+        assert!(parse_shortcut("ctrl+shift+f8", Os::Windows).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn win_capture_state_records_standalone_capslock_chords_and_right_modifiers() {
+        let mut cap = WinCaptureState::default();
+        assert!(matches!(
+            cap.handle_key(VK_CAPITAL, true, 0),
+            Some(CaptureOutcome::Preview(ref s)) if s == "Caps Lock + …"
+        ));
+        assert!(matches!(
+            cap.handle_key(VK_CAPITAL, false, 0),
+            Some(CaptureOutcome::Complete(ref s)) if s == "capslock"
+        ));
+
+        let mut chord = WinCaptureState::default();
+        let _ = chord.handle_key(VK_CAPITAL, true, 0);
+        assert!(matches!(
+            chord.handle_key(u16::from(b'A'), true, MOD_CAPSLOCK),
+            Some(CaptureOutcome::Complete(ref s)) if s == "capslock+a"
+        ));
+
+        let mut ralt = WinCaptureState::default();
+        assert!(matches!(
+            ralt.handle_key(VK_RMENU, true, 0),
+            Some(CaptureOutcome::Preview(ref s)) if s == "右 Alt + …"
+        ));
+        assert!(matches!(
+            ralt.handle_key(VK_RMENU, false, 0),
+            Some(CaptureOutcome::Complete(ref s)) if s == "altright"
+        ));
     }
 }

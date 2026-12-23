@@ -80,6 +80,8 @@ pub struct Preferences {
     pub split_width: Option<u32>,
     pub shortcuts: Shortcuts,
     pub assistant_keys: [String; 3],
+    #[serde(default)]
+    pub assistant_holds: [bool; 3],
     pub caption_key: String,
     pub theme: usize,
     #[serde(alias = "accent", deserialize_with = "read_colors")]
@@ -116,6 +118,8 @@ pub struct Preferences {
     pub paste: bool,
     pub indicator_cursor: bool,
     pub indicator_hide_waveform: bool,
+    #[serde(default)]
+    pub mouse_gesture: MouseGestureOptions,
     pub cues: CueSettings,
     pub mic_hold: MicHold,
     pub orb: OrbAppearance,
@@ -408,9 +412,43 @@ pub fn migrate_legacy_orb_size_percent(legacy_value: i32) -> i32 {
     (mapped.round() as i32).clamp(ORB_SIZE_PERCENT_MIN, ORB_SIZE_PERCENT_MAX)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct MouseGestureOptions {
+    pub shake: bool,
+    pub rapid: bool,
+    pub count: u8,
+    pub input_only: bool,
+    pub sensitivity: u8,
+    pub direct: bool,
+}
+impl Default for MouseGestureOptions {
+    fn default() -> Self {
+        Self {
+            shake: false,
+            rapid: false,
+            count: 4,
+            input_only: true,
+            sensitivity: 50,
+            direct: false,
+        }
+    }
+}
+impl MouseGestureOptions {
+    pub fn active(self) -> bool {
+        self.rapid || self.shake
+    }
+    pub fn normalize(&mut self) {
+        self.count = self.count.clamp(3, 10);
+        self.sensitivity = self.sensitivity.min(100);
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct OrbAppearance {
+    pub enabled: bool,
+    pub auto_enter: bool,
     pub size: i32,
     pub size_v2: bool,
     pub opacity: i32,
@@ -421,6 +459,8 @@ pub struct OrbAppearance {
 impl Default for OrbAppearance {
     fn default() -> Self {
         Self {
+            enabled: false,
+            auto_enter: false,
             size: DEFAULT_ORB_SIZE_PERCENT,
             size_v2: true,
             opacity: 100,
@@ -1379,6 +1419,7 @@ impl Preferences {
         self.orb.opacity = self.orb.opacity.clamp(40, 100);
         self.orb.glass_tint = self.orb.glass_tint.clamp(0, 40);
         self.orb.glass_border = self.orb.glass_border.clamp(0, 30);
+        self.mouse_gesture.normalize();
         self.silence.normalize();
         self.updater.normalize();
     }

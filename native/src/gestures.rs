@@ -1,6 +1,6 @@
-//! 测试版与正式版可能同时运行，手势监听和全局快捷键一样只在本次运行显式开启。
 use super::*;
 use crate::delivery::{Origin, Target};
+pub use crate::application::MouseGestureOptions as Options;
 use std::{
     collections::VecDeque,
     sync::{
@@ -18,33 +18,6 @@ pub const MODES: [&str; 2] = ["显示悬浮球，点击后开始", "直接开始
 include!("../../src-tauri/src/desktop/mouse_gesture/recognition.rs");
 #[path = "../../src-tauri/src/desktop/mouse_gesture/windows.rs"]
 mod platform;
-
-#[derive(Clone, Copy, PartialEq)]
-pub struct Options {
-    pub shake: bool,
-    pub rapid: bool,
-    pub count: u8,
-    pub input_only: bool,
-    pub sensitivity: u8,
-    pub direct: bool,
-}
-impl Default for Options {
-    fn default() -> Self {
-        Self {
-            shake: false,
-            rapid: false,
-            count: 4,
-            input_only: true,
-            sensitivity: 50,
-            direct: false,
-        }
-    }
-}
-impl Options {
-    pub fn active(self) -> bool {
-        self.rapid || self.shake
-    }
-}
 
 enum Event {
     Sample(PointerSample),
@@ -168,7 +141,11 @@ pub fn bind(s: Studio, attrs: WindowAttributes) {
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let running = stored(false);
     effect(move || {
-        let next = s.gestures.get();
+        let next = if s.prefs.with(|p| p.needs_setup) {
+            Options::default()
+        } else {
+            s.prefs.with(|p| p.mouse_gesture)
+        };
         if !next.active() && !running.get() {
             return;
         }
@@ -178,7 +155,7 @@ pub fn bind(s: Studio, attrs: WindowAttributes) {
                 platform::stop()
             }
             running.replace(false);
-            s.gestures.set(Options::default());
+            s.prefs.update(|p| p.mouse_gesture = Options::default());
             return;
         }
         running.replace(next.active());
@@ -227,7 +204,7 @@ fn configure(
 
 fn handle(s: Studio, event: Trigger, attrs: &WindowAttributes, pending: Signal<u64>) {
     if s.exiting.get()
-        || event.options != s.gestures.get_untracked()
+        || event.options != s.prefs.with_untracked(|p| p.mouse_gesture)
         || event.at.elapsed() > Duration::from_millis(600)
         || s.recording_key.get_untracked().is_some()
         || s.modal.get_untracked().is_some()
@@ -310,7 +287,7 @@ fn handle(s: Studio, event: Trigger, attrs: &WindowAttributes, pending: Signal<u
                 let busy = s.busy.get();
                 if pending.get() != generation
                     || recording && busy != Some((Page::Dictation, Activity::Mic))
-                    || !recording && (busy.is_some() || s.gestures.get() != opts)
+                    || !recording && (busy.is_some() || s.prefs.with(|p| p.mouse_gesture) != opts)
                 {
                     guard.close()
                 }
@@ -327,7 +304,7 @@ fn handle(s: Studio, event: Trigger, attrs: &WindowAttributes, pending: Signal<u
                             return;
                         }
                         if pending.get_untracked() == generation
-                            && s.gestures.get_untracked() == opts
+                            && s.prefs.with_untracked(|p| p.mouse_gesture) == opts
                             && s.busy.get_untracked().is_none()
                             && available()
                         {
@@ -401,28 +378,27 @@ fn near_cursor((x, y): (i32, i32), size_percent: i32) -> Option<(f32, Point<Poin
 
 pub fn controls(s: Studio, pro: bool) -> View {
     use picker::{Picker, dropdown};
-    let opt = s.gestures;
     let tip = |hint: &str| line(hint, 12., theme().fg);
     view()
         .child(
             toggle(
                 "晃动鼠标唤出",
-                move || opt.get().shake,
-                move || opt.update(|v| v.shake = !v.shake),
+                move || s.prefs.with(|p| p.mouse_gesture.shake),
+                move || s.prefs.update(|p| p.mouse_gesture.shake = !p.mouse_gesture.shake),
             )
             .tooltip(tip(
-                "快速左右晃动鼠标，在光标旁唤出悬浮球或直接开始说话。仅本次运行生效。",
+                "快速左右晃动鼠标，在光标旁唤出悬浮球或直接开始说话。",
             )),
         )
         .child(when(
-            move || opt.get().shake,
+            move || s.prefs.with(|p| p.mouse_gesture.shake),
             move || {
                 panels::slider(
                     "晃动灵敏度",
                     (0, 100, 5),
                     50,
-                    move || opt.get().sensitivity as i32,
-                    move |n| opt.update(|v| v.sensitivity = n as u8),
+                    move || s.prefs.with(|p| p.mouse_gesture.sensitivity as i32),
+                    move |n| s.prefs.update(|p| p.mouse_gesture.sensitivity = n.clamp(0, 100) as u8),
                     1,
                     |v| format!("{v}%"),
                 )
@@ -437,32 +413,35 @@ pub fn controls(s: Studio, pro: bool) -> View {
                     .items_center()
                     .gap(px(8.))
                     .child(when(
-                        move || opt.get().rapid,
+                        move || s.prefs.with(|p| p.mouse_gesture.rapid),
                         move || dropdown(s, Picker::ClickCount),
                     ))
                     .child(switch(
                         "左键快速连击",
-                        move || opt.get().rapid,
-                        move || opt.update(|v| v.rapid = !v.rapid),
+                        move || s.prefs.with(|p| p.mouse_gesture.rapid),
+                        move || s.prefs.update(|p| p.mouse_gesture.rapid = !p.mouse_gesture.rapid),
                     )),
             )
             .tooltip(tip(
-                "连续快速点击鼠标左键，在光标旁唤出悬浮球或直接开始说话。仅本次运行生效。",
+                "连续快速点击鼠标左键，在光标旁唤出悬浮球或直接开始说话。",
             )),
         )
         .child(when(
-            move || opt.get().rapid,
+            move || s.prefs.with(|p| p.mouse_gesture.rapid),
             move || {
                 toggle(
                     "仅在输入框内触发",
-                    move || opt.get().input_only,
-                    move || opt.update(|v| v.input_only = !v.input_only),
+                    move || s.prefs.with(|p| p.mouse_gesture.input_only),
+                    move || {
+                        s.prefs
+                            .update(|p| p.mouse_gesture.input_only = !p.mouse_gesture.input_only)
+                    },
                 )
                 .tooltip(tip("只在可确认的非密码输入框内连击时生效，避免误触发。"))
             },
         ))
         .child(when(
-            move || opt.get().active(),
+            move || s.prefs.with(|p| p.mouse_gesture.active()),
             move || {
                 if pro {
                     dropdown(s, Picker::GestureMode)
@@ -471,8 +450,8 @@ pub fn controls(s: Studio, pro: bool) -> View {
                         "唤出后",
                         segments(
                             &["弹出悬浮球", "直接开始"],
-                            move || opt.get().direct as usize,
-                            move |i| opt.update(|v| v.direct = i == 1),
+                            move || s.prefs.with(|p| p.mouse_gesture.direct as usize),
+                            move |i| s.prefs.update(|p| p.mouse_gesture.direct = i == 1),
                         )
                         .w(px(188.)),
                     )

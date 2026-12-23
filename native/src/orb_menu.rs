@@ -69,7 +69,7 @@ pub(super) fn open(s: Studio) {
                     s,
                     || desk::current_window().close(),
                     move || {
-                        s.orb.set(false);
+                        s.prefs.update(|p| p.orb.enabled = false);
                         owner.close();
                     },
                 ),
@@ -121,8 +121,8 @@ pub(super) fn body(
         )))
         .child(switch(
             "自动回车",
-            move || s.auto_enter.get(),
-            move || s.auto_enter.update(|on| *on = !*on),
+            move || s.prefs.with(|p| p.orb.auto_enter),
+            move || s.prefs.update(|p| p.orb.auto_enter = !p.orb.auto_enter),
         ));
     #[cfg(not(windows))]
     let auto = auto

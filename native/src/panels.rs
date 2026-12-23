@@ -951,16 +951,16 @@ fn auto_enter(s: Studio, pro: bool) -> View {
         name,
         switch(
             name,
-            move || s.auto_enter.get(),
-            move || s.auto_enter.update(|v| *v = !*v),
+            move || s.prefs.with(|p| p.orb.auto_enter),
+            move || s.prefs.update(|p| p.orb.auto_enter = !p.orb.auto_enter),
         )
         .disabled(move || s.output.get().is_some()),
     )
     .tooltip(line(
-        "仅本次运行。悬浮球或鼠标手势听写后，在可核验的空输入框中自动按回车，可能直接发送消息。",
+        "悬浮球或鼠标手势听写后，在可核验的空输入框中自动按回车，可能直接发送消息。",
         12.,
         theme().fg,
-    ))).child(when(move ||s.auto_enter.get(),move ||line("悬浮球和手势听写后会自动回车，可能直接发送消息。",12.,theme().muted)))
+    ))).child(when(move || s.prefs.with(|p| p.orb.auto_enter), move || line("悬浮球和手势听写后会自动回车，可能直接发送消息。", 12., theme().muted)))
 }
 fn orb_options(s: Studio, pro: bool) -> View {
     let defaults = crate::application::OrbAppearance::default();
@@ -976,11 +976,11 @@ fn orb_options(s: Studio, pro: bool) -> View {
         } else {
             "常驻桌面悬浮球"
         },
-        move || s.orb.get(),
-        move || s.orb.update(|v| *v = !*v),
+        move || s.prefs.with(|p| p.orb.enabled),
+        move || s.prefs.update(|p| p.orb.enabled = !p.orb.enabled),
     ))
     .child(when(
-        move || s.orb.get(),
+        move || s.prefs.with(|p| p.orb.enabled),
         move || {
             view()
                 .child(slider(
@@ -1128,7 +1128,7 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
         (Page::Dictation, 5) => crate::profile_panel::panel(s),
         #[cfg(windows)]
         (Page::Dictation, 6) => crate::gestures::controls(s, true).child(when(
-            move || s.gestures.get().active() || s.auto_enter.get(),
+            move || s.prefs.with(|p| p.mouse_gesture.active() || p.orb.auto_enter),
             move || auto_enter(s, true),
         )),
         #[cfg(windows)]
@@ -1818,7 +1818,6 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
         (Page::Settings, 3) => body
             .child(group("语音输入"))
             .child(crate::shortcuts::rows(s))
-            .child(crate::shortcuts::global(s))
             .child(group("实时字幕"))
             .child(crate::shortcuts::caption_row(s))
             .child(group("智能助手"))

@@ -827,11 +827,6 @@ pub fn controls(s: Studio, tab: usize, pro: bool) -> View {
                     move || acp_controls(s, pro),
                 ))
         });
-    #[cfg(windows)]
-    let body = body.child(when(
-        move || shortcuts::assistant_label(s, tab).is_some(),
-        move || shortcuts::assistant_access(s, tab),
-    ));
     let body = body.when(tab == 2, |v| {
         #[cfg(windows)]
         let v = v.child(

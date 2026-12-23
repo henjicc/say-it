@@ -2,7 +2,8 @@ use crate::application::{Preferences, Recognition};
 use serde_json::{Map, Value};
 use std::path::PathBuf;
 
-const MARKER: &str = "formal_preferences_import_v13";
+const MARKER: &str = "formal_preferences_import_v14";
+const TRIGGERS_V14_IMPORTED: &str = "formal_preferences_import_triggers_v14";
 const HISTORY_PREFS_IMPORTED: &str = "formal_preferences_import_history_prefs_v13";
 const DEFAULT_LLM_IMPORTED: &str = "formal_preferences_import_v11";
 const INDICATOR_IMPORTED: &str = "formal_preferences_import_v10";
@@ -25,6 +26,8 @@ pub(crate) fn import_once(
         serde_json::to_value(&current).map_err(|e| format!("当前偏好编码失败：{e}"))?;
     let fresh_value = serde_json::to_value(fresh).map_err(|e| format!("默认偏好编码失败：{e}"))?;
     let mut target = current_value.clone();
+    let import_triggers_v14 =
+        nsh_core::storage::Storage::get_item(TRIGGERS_V14_IMPORTED).is_none();
     let import_history_prefs =
         nsh_core::storage::Storage::get_item(HISTORY_PREFS_IMPORTED).is_none();
     let import_llm = nsh_core::storage::Storage::get_item(DEFAULT_LLM_IMPORTED).is_none();
@@ -46,6 +49,9 @@ pub(crate) fn import_once(
     if import_llm {
         copy_default_llm(&mut imported, &state);
     }
+    if import_triggers_v14 {
+        repair_v14_shortcuts_and_triggers(&mut imported, &current, fresh, &state);
+    }
     #[cfg(windows)]
     if let Some(apps) = state
         .pointer("/app_settings/dictationPrefs/activeAppContextBlockedApps")
@@ -54,6 +60,7 @@ pub(crate) fn import_once(
         imported.extend_context_blocks(apps.iter().filter_map(Value::as_str));
     }
     if imported == current {
+        let _ = nsh_core::storage::Storage::set_item(TRIGGERS_V14_IMPORTED, "v14");
         let _ = nsh_core::storage::Storage::set_item(HISTORY_PREFS_IMPORTED, "v13");
         nsh_core::storage::Storage::set_item(MARKER, "no-compatible-settings")
             .map_err(|e| format!("迁移标记写入失败：{e}"))?;
@@ -63,8 +70,9 @@ pub(crate) fn import_once(
 }
 
 pub(crate) fn mark_imported() -> Result<(), String> {
+    let _ = nsh_core::storage::Storage::set_item(TRIGGERS_V14_IMPORTED, "v14");
     let _ = nsh_core::storage::Storage::set_item(HISTORY_PREFS_IMPORTED, "v13");
-    nsh_core::storage::Storage::set_item(MARKER, "v13")
+    nsh_core::storage::Storage::set_item(MARKER, "v14")
         .map_err(|e| format!("迁移标记写入失败：{e}"))
 }
 
@@ -495,6 +503,7 @@ fn apply_mapping(target: &mut Value, current: &Value, fresh: &Value, state: &Val
     copy_ime(target, current, fresh, state);
     copy_theme(target, current, fresh, theme);
     copy_orb(target, current, fresh, state);
+    copy_mouse_gesture(target, current, fresh, state);
     copy_silence(target, current, fresh, dict);
     copy_cues(target, current, fresh, dict);
     copy_caption_settings(target, current, fresh, subtitle);
@@ -975,14 +984,61 @@ fn copy_orb(target: &mut Value, current: &Value, fresh: &Value, state: &Value) {
             }
         }
     }
-    if let Some(v) = orb.get("glassEnabled").and_then(Value::as_bool) {
-        if value_at(current, &["orb", "glass_enabled"])
-            == value_at(fresh, &["orb", "glass_enabled"])
+    for (source, dest) in [
+        ("enabled", "enabled"),
+        ("autoEnter", "auto_enter"),
+        ("glassEnabled", "glass_enabled"),
+    ] {
+        if let Some(v) = orb.get(source).and_then(Value::as_bool)
+            && value_at(current, &["orb", dest]) == value_at(fresh, &["orb", dest])
         {
-            object.insert("glass_enabled".into(), Value::Bool(v));
+            object.insert(dest.into(), Value::Bool(v));
         }
     }
     set_value(target, &["orb"], next);
+}
+
+fn copy_mouse_gesture(target: &mut Value, current: &Value, fresh: &Value, state: &Value) {
+    let Some(mg) = state.get("mouse_gesture") else {
+        return;
+    };
+    let mut next = value_at(current, &["mouse_gesture"])
+        .cloned()
+        .unwrap_or_else(|| Value::Object(Map::new()));
+    let Some(object) = next.as_object_mut() else {
+        return;
+    };
+    for (source, dest) in [
+        ("enabled", "shake"),
+        ("rapidClickEnabled", "rapid"),
+        ("rapidClickInputOnly", "input_only"),
+    ] {
+        if let Some(v) = mg.get(source).and_then(Value::as_bool)
+            && value_at(current, &["mouse_gesture", dest])
+                == value_at(fresh, &["mouse_gesture", dest])
+        {
+            object.insert(dest.into(), Value::Bool(v));
+        }
+    }
+    if let Some(v) = mg.get("rapidClickCount").and_then(Value::as_u64)
+        && value_at(current, &["mouse_gesture", "count"])
+            == value_at(fresh, &["mouse_gesture", "count"])
+    {
+        object.insert("count".into(), Value::from(v.clamp(3, 10)));
+    }
+    if let Some(v) = mg.get("sensitivity").and_then(Value::as_u64)
+        && value_at(current, &["mouse_gesture", "sensitivity"])
+            == value_at(fresh, &["mouse_gesture", "sensitivity"])
+    {
+        object.insert("sensitivity".into(), Value::from(v.min(100)));
+    }
+    if let Some(mode) = mg.get("mode").and_then(Value::as_str)
+        && value_at(current, &["mouse_gesture", "direct"])
+            == value_at(fresh, &["mouse_gesture", "direct"])
+    {
+        object.insert("direct".into(), Value::Bool(mode == "direct"));
+    }
+    set_value(target, &["mouse_gesture"], next);
 }
 
 fn copy_silence(target: &mut Value, current: &Value, fresh: &Value, dict: &Value) {
@@ -1239,13 +1295,26 @@ fn copy_ime(target: &mut Value, current: &Value, fresh: &Value, state: &Value) {
     set_value(target, &["ime"], ime);
 }
 
+fn is_press_hold_trigger(item: &Value) -> bool {
+    item.get("press_hold_mode")
+        .or_else(|| item.get("pressHoldMode"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+        || matches!(
+            item.get("triggerMode")
+                .or_else(|| item.get("trigger_mode"))
+                .and_then(Value::as_str),
+            Some("pressHold" | "press_hold" | "hold")
+        )
+}
+
 fn copy_shortcuts(target: &mut Value, current: &Value, fresh: &Value, state: &Value) {
     if let Some(dictation) = state.get("dictation") {
         let mut bindings = Vec::new();
         if let Some(key) = shortcut(dictation) {
             bindings.push(serde_json::json!({
                 "key": key,
-                "hold": dictation.get("press_hold_mode").and_then(Value::as_bool).unwrap_or(false)
+                "hold": is_press_hold_trigger(dictation)
             }));
         }
         if let Some(extra) = dictation.get("extra_shortcuts").and_then(Value::as_array) {
@@ -1253,7 +1322,7 @@ fn copy_shortcuts(target: &mut Value, current: &Value, fresh: &Value, state: &Va
                 if let Some(key) = shortcut(item) {
                     bindings.push(serde_json::json!({
                         "key": key,
-                        "hold": item.get("triggerMode").and_then(Value::as_str) == Some("hold")
+                        "hold": is_press_hold_trigger(item)
                     }));
                 }
             }
@@ -1293,13 +1362,20 @@ fn copy_shortcuts(target: &mut Value, current: &Value, fresh: &Value, state: &Va
                     .and_then(|keys| keys.get(index))
                     .and_then(Value::as_str);
                 if legacy_value == Some(invalid.as_str()) {
+                    let replacement = shortcut(item).unwrap_or_default();
                     if let Some(keys) = target
                         .get_mut("assistant_keys")
                         .and_then(Value::as_array_mut)
+                        && let Some(key) = keys.get_mut(index)
                     {
-                        if let Some(key) = keys.get_mut(index) {
-                            *key = Value::String(String::new());
-                        }
+                        *key = Value::String(replacement);
+                    }
+                    if let Some(holds) = target
+                        .get_mut("assistant_holds")
+                        .and_then(Value::as_array_mut)
+                        && let Some(hold) = holds.get_mut(index)
+                    {
+                        *hold = Value::Bool(is_press_hold_trigger(item));
                     }
                 }
             }
@@ -1311,6 +1387,11 @@ fn copy_shortcuts(target: &mut Value, current: &Value, fresh: &Value, state: &Va
     if let Some(shortcuts) = state.get("assistant_shortcuts") {
         let keys = ["translateSpeech", "editSelection", "ask"]
             .map(|name| shortcuts.get(name).and_then(shortcut).unwrap_or_default());
+        let holds = ["translateSpeech", "editSelection", "ask"].map(|name| {
+            shortcuts
+                .get(name)
+                .is_some_and(is_press_hold_trigger)
+        });
         if keys.iter().any(|key| !key.is_empty()) {
             set_if_default(
                 target,
@@ -1319,29 +1400,224 @@ fn copy_shortcuts(target: &mut Value, current: &Value, fresh: &Value, state: &Va
                 &["assistant_keys"],
                 serde_json::to_value(keys).unwrap(),
             );
+            set_if_default(
+                target,
+                current,
+                fresh,
+                &["assistant_holds"],
+                serde_json::to_value(holds).unwrap(),
+            );
+        }
+    }
+}
+
+fn repair_v14_shortcuts_and_triggers(
+    imported: &mut Preferences,
+    current: &Preferences,
+    fresh: &Preferences,
+    state: &Value,
+) {
+    let platform = crate::shortcuts::host_os();
+    if let Some(orb) = state.get("floating_orb") {
+        if current.orb.enabled == fresh.orb.enabled
+            && let Some(enabled) = orb.get("enabled").and_then(Value::as_bool)
+        {
+            imported.orb.enabled = enabled;
+        }
+        if current.orb.auto_enter == fresh.orb.auto_enter
+            && let Some(auto_enter) = orb.get("autoEnter").and_then(Value::as_bool)
+        {
+            imported.orb.auto_enter = auto_enter;
+        }
+    }
+    if current.mouse_gesture == fresh.mouse_gesture
+        && let Some(mg) = state.get("mouse_gesture")
+    {
+        if let Some(v) = mg.get("enabled").and_then(Value::as_bool) {
+            imported.mouse_gesture.shake = v;
+        }
+        if let Some(v) = mg.get("rapidClickEnabled").and_then(Value::as_bool) {
+            imported.mouse_gesture.rapid = v;
+        }
+        if let Some(v) = mg.get("rapidClickInputOnly").and_then(Value::as_bool) {
+            imported.mouse_gesture.input_only = v;
+        }
+        if let Some(v) = mg.get("rapidClickCount").and_then(Value::as_u64) {
+            imported.mouse_gesture.count = v.clamp(3, 10) as u8;
+        }
+        if let Some(v) = mg.get("sensitivity").and_then(Value::as_u64) {
+            imported.mouse_gesture.sensitivity = v.min(100) as u8;
+        }
+        if let Some(mode) = mg.get("mode").and_then(Value::as_str) {
+            imported.mouse_gesture.direct = mode == "direct";
+        }
+    }
+    for key in &mut imported.assistant_keys {
+        if !key.trim().is_empty() && crate::shortcuts::parse_shortcut(key, platform).is_err() {
+            key.clear();
+        }
+    }
+    if let Some(dictation) = state.get("dictation") {
+        if current.shortcuts == fresh.shortcuts
+            && let Some(primary) = shortcut(dictation)
+        {
+            let mut next_shortcuts = imported.shortcuts.clone();
+            next_shortcuts.0[0] = crate::application::Binding {
+                key: primary,
+                hold: is_press_hold_trigger(dictation),
+            };
+            if crate::shortcuts::validate_hotkeys(
+                &next_shortcuts,
+                &imported.assistant_keys,
+                &imported.caption_key,
+                &imported.profiles,
+                platform,
+            )
+            .is_ok()
+            {
+                imported.shortcuts = next_shortcuts;
+            }
+        }
+        if let Some(extra) = dictation.get("extra_shortcuts").and_then(Value::as_array) {
+            for item in extra {
+                let Some(candidate) = shortcut(item) else {
+                    continue;
+                };
+                let hold = is_press_hold_trigger(item);
+                if let Some(idx) = (1..imported.shortcuts.0.len()).find(|&i| {
+                    imported.shortcuts.0[i].key == candidate && !imported.shortcuts.0[i].hold && hold
+                }) {
+                    let mut next_shortcuts = imported.shortcuts.clone();
+                    next_shortcuts.0[idx].hold = true;
+                    if crate::shortcuts::validate_hotkeys(
+                        &next_shortcuts,
+                        &imported.assistant_keys,
+                        &imported.caption_key,
+                        &imported.profiles,
+                        platform,
+                    )
+                    .is_ok()
+                    {
+                        imported.shortcuts = next_shortcuts;
+                    }
+                    continue;
+                }
+                if imported
+                    .shortcuts
+                    .0
+                    .iter()
+                    .any(|b| b.key == candidate && b.hold == hold)
+                {
+                    continue;
+                }
+                if imported.shortcuts.0.len() >= crate::application::Shortcuts::LIMIT {
+                    continue;
+                }
+                let mut next_shortcuts = imported.shortcuts.clone();
+                next_shortcuts.0.push(crate::application::Binding {
+                    key: candidate,
+                    hold,
+                });
+                if crate::shortcuts::validate_hotkeys(
+                    &next_shortcuts,
+                    &imported.assistant_keys,
+                    &imported.caption_key,
+                    &imported.profiles,
+                    platform,
+                )
+                .is_ok()
+                {
+                    imported.shortcuts = next_shortcuts;
+                }
+            }
+        }
+        if let Some(formal_profiles) = dictation.get("profiles").and_then(Value::as_array) {
+            for fprof in formal_profiles {
+                let Some(fid) = fprof.get("id").and_then(Value::as_str) else {
+                    continue;
+                };
+                let Some(candidate) = shortcut(fprof) else {
+                    continue;
+                };
+                let hold = is_press_hold_trigger(fprof);
+                let Some(idx) = imported.profiles.iter().position(|p| p.id == fid) else {
+                    continue;
+                };
+                let cur_key = imported.profiles[idx].shortcut_key.trim().to_owned();
+                if cur_key.is_empty() || (cur_key == candidate && !imported.profiles[idx].shortcut_hold && hold) {
+                    let mut next_profiles = imported.profiles.clone();
+                    next_profiles[idx].shortcut_key = candidate;
+                    next_profiles[idx].shortcut_hold = hold;
+                    if crate::shortcuts::validate_hotkeys(
+                        &imported.shortcuts,
+                        &imported.assistant_keys,
+                        &imported.caption_key,
+                        &next_profiles,
+                        platform,
+                    )
+                    .is_ok()
+                    {
+                        imported.profiles = next_profiles;
+                    }
+                }
+            }
+        }
+    }
+    if imported.caption_key.trim().is_empty()
+        && let Some(candidate) = state.get("subtitle_shortcut").and_then(shortcut)
+        && crate::shortcuts::validate_hotkeys(
+            &imported.shortcuts,
+            &imported.assistant_keys,
+            &candidate,
+            &imported.profiles,
+            platform,
+        )
+        .is_ok()
+    {
+        imported.caption_key = candidate;
+    }
+    if let Some(shortcuts) = state.get("assistant_shortcuts") {
+        for (idx, name) in ["translateSpeech", "editSelection", "ask"]
+            .into_iter()
+            .enumerate()
+        {
+            let Some(item) = shortcuts.get(name) else {
+                continue;
+            };
+            let Some(candidate) = shortcut(item) else {
+                continue;
+            };
+            let hold = is_press_hold_trigger(item);
+            let cur_key = imported.assistant_keys[idx].trim();
+            if cur_key == candidate {
+                if !imported.assistant_holds[idx] && hold {
+                    imported.assistant_holds[idx] = true;
+                }
+                continue;
+            }
+            if !cur_key.is_empty() {
+                continue;
+            }
+            let mut next_assistant = imported.assistant_keys.clone();
+            next_assistant[idx] = candidate;
+            if crate::shortcuts::validate_hotkeys(
+                &imported.shortcuts,
+                &next_assistant,
+                &imported.caption_key,
+                &imported.profiles,
+                platform,
+            )
+            .is_ok()
+            {
+                imported.assistant_keys = next_assistant;
+                imported.assistant_holds[idx] = hold;
+            }
         }
     }
 }
 
 fn shortcut(value: &Value) -> Option<String> {
     let object = value.as_object()?;
-    let mut parts = Vec::new();
-    if object.get("ctrl").and_then(Value::as_bool).unwrap_or(false) {
-        parts.push("ctrl");
-    }
-    if object
-        .get("shift")
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
-    {
-        parts.push("shift");
-    }
-    if object.get("alt").and_then(Value::as_bool).unwrap_or(false) {
-        parts.push("alt");
-    }
-    if object.get("meta").and_then(Value::as_bool).unwrap_or(false) {
-        parts.push("mod");
-    }
     let code = object
         .get("key_code")
         .or_else(|| object.get("keyCode"))
@@ -1352,15 +1628,41 @@ fn shortcut(value: &Value) -> Option<String> {
         .or_else(|| object.get("capsLock"))
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    if caps_lock && !code.trim().is_empty() && !code.eq_ignore_ascii_case("capslock") {
+    let is_caps_chord =
+        caps_lock && !code.trim().is_empty() && !code.eq_ignore_ascii_case("capslock");
+    if is_caps_chord && !cfg!(windows) {
         return None;
     }
-    let key = normalize_key(code, caps_lock);
+    let mut parts = Vec::new();
+    if is_caps_chord {
+        parts.push("capslock");
+    }
+    if object.get("ctrl").and_then(Value::as_bool).unwrap_or(false) {
+        parts.push("ctrl");
+    }
+    if object.get("alt").and_then(Value::as_bool).unwrap_or(false) {
+        parts.push("alt");
+    }
+    if object
+        .get("shift")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        parts.push("shift");
+    }
+    if object.get("meta").and_then(Value::as_bool).unwrap_or(false) {
+        parts.push(if cfg!(windows) { "win" } else { "mod" });
+    }
+    let key = normalize_key(code, caps_lock && !is_caps_chord);
     if key.is_empty() {
         return None;
     }
     parts.push(&key);
-    Some(parts.join("+"))
+    let joined = parts.join("+");
+    let platform = crate::shortcuts::host_os();
+    crate::shortcuts::parse_shortcut(&joined, platform)
+        .ok()
+        .and_then(|parsed| parsed.canonical(platform))
 }
 
 fn normalize_key(code: &str, caps_lock: bool) -> String {
@@ -1368,11 +1670,19 @@ fn normalize_key(code: &str, caps_lock: bool) -> String {
     if raw.is_empty() && caps_lock {
         return "capslock".into();
     }
-    let value = raw
-        .strip_prefix("Key")
-        .or_else(|| raw.strip_prefix("Digit"))
-        .unwrap_or(raw);
-    match value {
+    if let Some(rest) = raw.strip_prefix("Key")
+        && rest.len() == 1
+        && rest.as_bytes()[0].is_ascii_alphabetic()
+    {
+        return rest.to_ascii_lowercase();
+    }
+    if let Some(rest) = raw.strip_prefix("Digit")
+        && rest.len() == 1
+        && rest.as_bytes()[0].is_ascii_digit()
+    {
+        return rest.to_owned();
+    }
+    match raw {
         "CapsLock" | "CAPSLOCK" | "capslock" => "capslock".into(),
         "Space" => "space".into(),
         "Enter" => "enter".into(),
@@ -1713,8 +2023,77 @@ mod tests {
         let imported: Preferences = serde_json::from_value(target).unwrap();
         assert_eq!(imported.mic, "beta-mic");
         assert_eq!(imported.shortcuts.0[0].key, "capslock");
-        assert!(imported.assistant_keys.iter().all(String::is_empty));
+        if cfg!(windows) {
+            assert_eq!(
+                imported.assistant_keys,
+                ["capslock+a".to_owned(), String::new(), "capslock+q".to_owned()]
+            );
+        } else {
+            assert!(imported.assistant_keys.iter().all(String::is_empty));
+        }
         assert!(!imported.assistant.auto_fold);
+    }
+
+    #[test]
+    fn v14_repair_restores_capslock_chords_extra_shortcuts_and_mouse_gestures() {
+        let fresh = crate::settings::fresh_install_preferences(true);
+        let mut current = fresh.clone();
+        current.shortcuts.0[0].key = "capslock".into();
+        let state = serde_json::json!({
+            "dictation": {
+                "key_code": "CapsLock",
+                "press_hold_mode": false,
+                "extra_shortcuts": [
+                    {
+                        "id": "extra-1",
+                        "keyCode": "KeyL",
+                        "ctrl": true,
+                        "shift": true,
+                        "alt": true,
+                        "meta": false,
+                        "capsLock": false,
+                        "triggerMode": "toggle"
+                    }
+                ]
+            },
+            "assistant_shortcuts": {
+                "translateSpeech": {
+                    "keyCode": "KeyA",
+                    "capsLock": true,
+                    "triggerMode": "toggle"
+                },
+                "ask": {
+                    "keyCode": "KeyQ",
+                    "capsLock": true,
+                    "triggerMode": "pressHold"
+                }
+            },
+            "mouse_gesture": {
+                "enabled": true,
+                "mode": "confirm",
+                "sensitivity": 50,
+                "rapidClickEnabled": true,
+                "rapidClickCount": 4,
+                "rapidClickInputOnly": true
+            }
+        });
+        let mut imported = current.clone();
+        repair_v14_shortcuts_and_triggers(&mut imported, &current, &fresh, &state);
+        assert_eq!(imported.shortcuts.0.len(), 2);
+        assert_eq!(imported.shortcuts.0[0].key, "capslock");
+        assert_eq!(imported.shortcuts.0[1].key, "ctrl+alt+shift+l");
+        assert!(!imported.shortcuts.0[1].hold);
+        if cfg!(windows) {
+            assert_eq!(imported.assistant_keys[0], "capslock+a");
+            assert!(!imported.assistant_holds[0]);
+            assert_eq!(imported.assistant_keys[2], "capslock+q");
+            assert!(imported.assistant_holds[2]);
+        }
+        assert!(imported.mouse_gesture.shake);
+        assert!(imported.mouse_gesture.rapid);
+        assert_eq!(imported.mouse_gesture.count, 4);
+        assert!(imported.mouse_gesture.input_only);
+        assert!(!imported.mouse_gesture.direct);
     }
 
     #[test]

@@ -715,8 +715,8 @@ fn live_scene(s: Studio, tab: usize, clock: AnimatedValue, shake: bool, direct: 
     let hint = match tab {
         1 => format!("{prompt}，带口头语随口说一句试试润色…"),
         #[cfg(windows)]
-        2 if s.gestures.get().rapid && !s.gestures.get().shake => {
-            format!("左键快速连击 {} 次…", s.gestures.get().count)
+        2 if s.prefs.with(|p| p.mouse_gesture.rapid && !p.mouse_gesture.shake) => {
+            format!("左键快速连击 {} 次…", s.prefs.with(|p| p.mouse_gesture.count))
         }
         2 if direct => "快速左右晃动鼠标直接开始说话…".to_owned(),
         2 if shake => "晃动鼠标唤出悬浮球，点击开始说话…".to_owned(),
@@ -1122,7 +1122,7 @@ pub fn scene(s: Studio, section_id: impl Fn() -> usize + 'static) -> AnyElement 
                 let tab = section.min(2);
                 #[cfg(windows)]
                 let (shake, direct, rapid) = {
-                    let settings = s.gestures.get();
+                    let settings = s.prefs.with(|p| p.mouse_gesture);
                     let shake = if pro {
                         section == 6
                     } else {

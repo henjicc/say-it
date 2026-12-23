@@ -1146,12 +1146,26 @@ fn profile_item(
                                                                         )
                                                                     },
                                                                     move |i| {
+                                                                        let hold = i == 1;
+                                                                        if let Err(err) =
+                                                                            s.prefs.with_untracked(|p| {
+                                                                                crate::shortcuts::validate_profile_hold(
+                                                                                    p,
+                                                                                    &pid.get(),
+                                                                                    hold,
+                                                                                )
+                                                                            })
+                                                                        {
+                                                                            s.message.set(err);
+                                                                            return;
+                                                                        }
+                                                                        s.message.set(String::new());
                                                                         update_profile(
                                                                             s,
                                                                             &pid.get(),
                                                                             |prof| {
                                                                                 prof.shortcut_hold =
-                                                                                    i == 1;
+                                                                                    hold;
                                                                             },
                                                                         );
                                                                     },

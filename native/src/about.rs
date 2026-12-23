@@ -357,14 +357,7 @@ fn checks(s: Studio, orb_trigger: bool) -> Vec<Check> {
         Check {
             title: "快捷键",
             ok: orb_trigger || shortcuts::primary(s).is_some(),
-            detail: format!(
-                "{} · {key}",
-                if s.global_key.get() {
-                    "全局听写"
-                } else {
-                    "应用内听写"
-                }
-            ),
+            detail: format!("全局听写 · {key}"),
         },
         Check {
             title: "偏好设置",
@@ -392,9 +385,9 @@ pub fn readiness(s: Studio) -> View {
     if s.mic_status.get().is_none() {
         return view();
     }
-    let trigger = s.orb.get();
+    let trigger = s.prefs.with(|p| p.orb.enabled);
     #[cfg(windows)]
-    let trigger = trigger || s.gestures.get().active();
+    let trigger = trigger || s.prefs.with(|p| p.mouse_gesture.active());
     let pending = checks(s, trigger).iter().filter(|item| !item.ok).count();
     if pending == 0 {
         if pro {

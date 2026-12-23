@@ -312,9 +312,11 @@ impl Picker {
                 }
             }),
             #[cfg(windows)]
-            Self::ClickCount => format!("连击 {} 次", s.gestures.get().count),
+            Self::ClickCount => format!("连击 {} 次", s.prefs.with(|p| p.mouse_gesture.count)),
             #[cfg(windows)]
-            Self::GestureMode => gestures::MODES[s.gestures.get().direct as usize].into(),
+            Self::GestureMode => {
+                gestures::MODES[s.prefs.with(|p| p.mouse_gesture.direct) as usize].into()
+            }
             #[cfg(windows)]
             Self::ImeScheme => s.prefs.with(|p| crate::ime_panel::scheme_label(&p.ime).into()),
             #[cfg(windows)]
@@ -632,11 +634,11 @@ impl Picker {
                 .update(|p| p.style.font = entries.with_untracked(|items| items[index].clone())),
             Self::SourceLanguage(_) | Self::TargetLanguage(_) => unreachable!("语种使用代码提交"),
             #[cfg(windows)]
-            Self::ClickCount => s
-                .gestures
-                .update(|v| v.count = index as u8 + gestures::MIN_MOUSE_RAPID_CLICK_COUNT),
+            Self::ClickCount => s.prefs.update(|p| {
+                p.mouse_gesture.count = index as u8 + gestures::MIN_MOUSE_RAPID_CLICK_COUNT
+            }),
             #[cfg(windows)]
-            Self::GestureMode => s.gestures.update(|v| v.direct = index == 1),
+            Self::GestureMode => s.prefs.update(|p| p.mouse_gesture.direct = index == 1),
             #[cfg(windows)]
             Self::ImeScheme => {
                 let option = &crate::ime_panel::PINYIN_SCHEMES[index];

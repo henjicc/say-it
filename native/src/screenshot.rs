@@ -319,14 +319,14 @@ fn Preview() -> impl IntoElement {
         s.more.set(tab != 0)
     }
     if page == Page::Dictation && tab == 2 && expanded {
-        s.orb.set(true)
+        s.prefs.update(|p| p.orb.enabled = true);
     }
     match scenario_tag.as_deref() {
         Some(mode @ ("clicks" | "gesture" | "direct" | "shake")) if page == Page::Dictation => {
-            s.gestures.update(|v| {
-                v.rapid = true;
-                v.shake = true;
-                v.direct = mode == "direct"
+            s.prefs.update(|p| {
+                p.mouse_gesture.rapid = true;
+                p.mouse_gesture.shake = true;
+                p.mouse_gesture.direct = mode == "direct";
             })
         }
         Some(mode @ ("compare" | "comparisonfile" | "compareprogress")) => {
@@ -988,7 +988,6 @@ fn Preview() -> impl IntoElement {
                     models.polish[application::Polish::Balanced as usize] = engine::Model::Current;
                 })
             });
-            s.global_assistant.set([true, true, false]);
         }
         Some("shortcut") if page == Page::Captions => {
             s.prefs.update(|p| p.caption_key = "mod+alt+k".into())
