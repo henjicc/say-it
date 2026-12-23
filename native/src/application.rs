@@ -1206,11 +1206,13 @@ impl Profile {
             matchers: if cfg!(target_os = "macos") {
                 vec!["WeChat".into(), "QQ".into()]
             } else {
-                vec!["Weixin.exe".into(), "WeChat.exe".into(), "QQ.exe".into()]
+                vec!["Weixin.exe".into(), "QQ.exe".into()]
             },
             asr_model: Some(SpeechModel::FunAsr.key().into()),
+            llm_route: Some(Polish::Balanced.key().into()),
             screen_context: Some(false),
-            processing_mode: ProfileProcessingMode::LocalOnly,
+            processing_mode: ProfileProcessingMode::SmartAndLocal,
+            polish_level: Some(1),
             auto_intent: Some(false),
             ..Default::default()
         }
@@ -1221,14 +1223,15 @@ impl Profile {
             name: "正式文档".into(),
             enabled: true,
             matchers: if cfg!(target_os = "macos") {
-                vec!["Microsoft Word".into(), "Pages".into(), "Notion".into()]
+                vec!["Microsoft Word".into(), "Notion".into()]
             } else {
-                vec!["WINWORD.EXE".into(), "wps.exe".into(), "Notion.exe".into()]
+                vec!["WINWORD.EXE".into(), "Notion.exe".into()]
             },
             screen_context: Some(true),
             redaction: Some(true),
             processing_mode: ProfileProcessingMode::SmartAndLocal,
-            polish_level: Some(2),
+            polish_level: Some(0),
+            polish_min_chars: Some(0),
             context_note: Some(
                 "使用专业、清晰的书面表达，保留事实与专有名词，避免口语化重复。".into(),
             ),
@@ -1588,8 +1591,13 @@ impl Preferences {
             profile.matchers = clean_matchers;
             profile.shortcut_key = profile.shortcut_key.trim().to_ascii_lowercase();
             if !profile.shortcut_key.is_empty() {
+                let dedup_key = format!(
+                    "{}:{}",
+                    profile.shortcut_key,
+                    if profile.shortcut_hold { "hold" } else { "tap" }
+                );
                 if shortcut_count >= MAX_DICTATION_SHORTCUT_PROFILES
-                    || !seen_shortcuts.insert(profile.shortcut_key.clone())
+                    || !seen_shortcuts.insert(dedup_key)
                 {
                     profile.shortcut_key.clear();
                     profile.shortcut_hold = false;

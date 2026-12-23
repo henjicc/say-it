@@ -447,7 +447,7 @@ pub enum Event {
 pub(crate) struct Stop {
     capture: AtomicBool,
     idle_stopped: AtomicBool,
-    skip: crate::cancellation::CancellationFlag,
+    pub(crate) skip: crate::cancellation::CancellationFlag,
     translation: Arc<crate::cancellation::CancellationFlag>,
 }
 impl Stop {
@@ -583,6 +583,31 @@ pub struct AskRuntime {
 pub(crate) struct DictationContext<'a> {
     pub prepare: &'a dyn Fn(),
     pub collect: &'a dyn Fn(bool) -> Result<Focus, String>,
+    pub try_ready_screen: Option<&'a dyn Fn() -> Option<String>>,
+    pub note_transcript: Option<&'a dyn Fn(u64, &str)>,
+}
+
+fn extract_screen_vocab_terms(screen: &str) -> Vec<String> {
+    let mut terms = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for token in screen.split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-') {
+        let t = token.trim_matches(|c: char| c == '_' || c == '-');
+        if t.len() < 3 || t.len() > 32 {
+            continue;
+        }
+        let has_alpha = t.chars().any(|c| c.is_ascii_alphabetic());
+        let has_upper_or_sep = t.chars().skip(1).any(|c| c.is_ascii_uppercase())
+            || t.contains('_')
+            || t.contains('-')
+            || t.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit());
+        if has_alpha && has_upper_or_sep && seen.insert(t.to_ascii_lowercase()) {
+            terms.push(t.to_owned());
+            if terms.len() >= 40 {
+                break;
+            }
+        }
+    }
+    terms
 }
 
 pub struct Job {
@@ -1116,7 +1141,11 @@ impl Job {
             && matches!(self.source, Source::File(..))
             && !self.settings.disable_caption_format)
             .then(|| self.settings.typography());
-        let mut receive = |out: recognition::Output, idle: &mut IdleWatchdog, record_raw: bool| -> Result<usize, String> {
+        let mut receive = |out: recognition::Output,
+                           idle: &mut IdleWatchdog,
+                           elapsed_ms: u64,
+                           record_raw: bool|
+         -> Result<Option<(String, String)>, String> {
             let mut added = 0usize;
             let now = std::time::Instant::now();
             if record_raw && collect_cache {
@@ -1170,11 +1199,32 @@ impl Job {
                     added += 1;
                 }
             }
+            if let Some(waiting) = out.waiting_for_voice {
+                self.send(Event::Status(if waiting {
+                    if self.page == Page::Dictation {
+                        "正在等待声音…（再次按快捷键停止并注入）"
+                    } else {
+                        "正在等待声音…"
+                    }
+                } else {
+                    "正在录音"
+                }))?;
+            }
             if let Some(s) = out.partial {
                 idle.note_partial(&s, now);
+                if let Some(cb) = context.as_ref().and_then(|c| c.note_transcript) {
+                    cb(elapsed_ms, &s);
+                }
                 self.send(Event::Partial(s))?;
             }
-            Ok(added)
+            if added > 0 {
+                Ok(Some((
+                    lines.last().cloned().unwrap_or_default(),
+                    lines.join(" "),
+                )))
+            } else {
+                Ok(None)
+            }
         };
         if let Some(key) = cache_key.as_deref()
             && let Some(cached) = load_file_transcription_cache(key)
@@ -1184,11 +1234,13 @@ impl Job {
                 recognition::Output {
                     finals: cached.finals,
                     partial: None,
+                    waiting_for_voice: None,
                 },
                 &mut idle_watchdog,
+                0,
                 false,
             )?;
-            if added > 0 {
+            if added.is_some() {
                 drop(receive);
                 return Ok(Output::Text(lines.join("\n")));
             }
@@ -1213,6 +1265,36 @@ impl Job {
                 )?)
             };
         let mut prepare = context.as_ref().map(|ctx| ctx.prepare);
+        let try_ready_screen = context.as_ref().and_then(|ctx| ctx.try_ready_screen);
+        let note_transcript_cb = context.as_ref().and_then(|ctx| ctx.note_transcript);
+        let mut screen_vocab_synced = false;
+        struct SpecCancelGuard(Option<Arc<crate::cancellation::CancellationFlag>>);
+        impl SpecCancelGuard {
+            fn cancel_now(&mut self) {
+                if let Some(prev) = self.0.take() {
+                    prev.store(true, Ordering::Release);
+                }
+            }
+            fn replace(&mut self, next: Arc<crate::cancellation::CancellationFlag>) {
+                self.cancel_now();
+                self.0 = Some(next);
+            }
+        }
+        impl Drop for SpecCancelGuard {
+            fn drop(&mut self) {
+                self.cancel_now();
+            }
+        }
+        let can_speculate_local = self.page == Page::Dictation
+            && matches!(self.source, Source::Live)
+            && self.settings.polish
+            && !self.settings.auto_intent
+            && self.settings.dictation_service().is_none()
+            && self.settings.supports_polish_template();
+        let spec_result: Arc<Mutex<Option<(String, String, String, String)>>> =
+            Arc::new(Mutex::new(None));
+        let mut spec_cancel = SpecCancelGuard(None);
+        let mut last_spec_raw = String::new();
         let save_audio = self.page == Page::Dictation
             && matches!(self.source, Source::Live)
             && self.settings.history
@@ -1226,6 +1308,15 @@ impl Job {
                     && let Some(start) = prepare.take()
                 {
                     start();
+                }
+                if !screen_vocab_synced
+                    && is_local_asr
+                    && let Some(ready_fn) = try_ready_screen
+                    && let Some(screen_text) = ready_fn()
+                {
+                    screen_vocab_synced = true;
+                    let terms = extract_screen_vocab_terms(&screen_text);
+                    session.set_dynamic_vocabulary(terms);
                 }
                 if raw_voice_heard.load(Ordering::Acquire) {
                     idle_watchdog.mark_voice_heard();
@@ -1243,11 +1334,96 @@ impl Job {
                 samples += pcm.len() as u64;
                 let elapsed = samples * 1000 / TARGET_SAMPLE_RATE as u64;
                 if !pcm.is_empty() {
-                    receive(
+                    if let Some((last_line, spoken)) = receive(
                         session.accept(pcm, elapsed, &self.stop.capture)?,
                         &mut idle_watchdog,
+                        elapsed,
                         true,
-                    )?;
+                    )? {
+                        if let Some(cb) = note_transcript_cb {
+                            cb(elapsed, &last_line);
+                        }
+                        if can_speculate_local && !self.stop.requested() {
+                            let candidate = if is_local_asr {
+                                self.settings.apply_local_itn(&spoken)
+                            } else {
+                                spoken
+                            };
+                            if self.settings.should_polish(&candidate) && candidate != last_spec_raw
+                            {
+                                last_spec_raw = candidate.clone();
+                                let flag = Arc::new(crate::cancellation::CancellationFlag::default());
+                                spec_cancel.replace(flag.clone());
+                                let out_slot = spec_result.clone();
+                                let prefs_clone = self.settings.clone();
+                                let screen_snap = try_ready_screen.and_then(|f| f()).unwrap_or_default();
+                                let _ = std::thread::Builder::new()
+                                    .name("sayit-spec-polish".into())
+                                    .spawn(move || {
+                                        let selected = prefs_clone.local_model(None);
+                                        let Ok((model_path, _)) = llm_model(&prefs_clone, selected) else {
+                                            return;
+                                        };
+                                        let hotwords = prefs_clone
+                                            .hotwords()
+                                            .take(prompt::MAX_HOTWORDS)
+                                            .collect::<Vec<_>>();
+                                        let rendered_ctx = prefs_clone.render_context_preview();
+                                        let note = if prefs_clone.history
+                                            && prefs_clone.history_prefs.correction_learning
+                                            && !prefs_clone.expression.is_empty()
+                                        {
+                                            if rendered_ctx.is_empty() {
+                                                format!("表达偏好：{}", prefs_clone.expression)
+                                            } else {
+                                                format!("{rendered_ctx}\n表达偏好：{}", prefs_clone.expression)
+                                            }
+                                        } else {
+                                            rendered_ctx
+                                        };
+                                        let (head, body) = prompt::PolishInput {
+                                            scene: crate::scene_apps::scene_tag(
+                                                prefs_clone.dictation_scene.unwrap_or("通用"),
+                                            ),
+                                            level: prefs_clone.polish_level().tag(),
+                                            hotwords,
+                                            note,
+                                            screen: screen_snap.clone(),
+                                            intent: None,
+                                            text: candidate.clone(),
+                                        }
+                                        .prompt();
+                                        let tail = format!(
+                                            "{}{}",
+                                            prompt::V12_FORCED_TAIL,
+                                            prompt::Intent::Dictate.tag()
+                                        );
+                                        if flag.load(Ordering::Acquire) {
+                                            return;
+                                        }
+                                        let Ok(rt) = local_runtime() else { return };
+                                        let generated = rt.block_on(async {
+                                            let mut client = LocalModel::open(model_path, &flag).await?;
+                                            client
+                                                .generate_speculative(&candidate, &head, &body, &tail)
+                                                .await
+                                        });
+                                        if let Ok(text) = generated
+                                            && !flag.load(Ordering::Acquire)
+                                            && !text.trim().is_empty()
+                                            && let Ok(mut guard) = out_slot.lock()
+                                        {
+                                            *guard = Some((
+                                                candidate,
+                                                screen_snap,
+                                                format!("{head}{body}{tail}"),
+                                                text,
+                                            ));
+                                        }
+                                    });
+                            }
+                        }
+                    }
                 }
                 if file_mode_asr && samples >= FILE_MODE_MAX_SAMPLES && !self.stop.requested() {
                     let _ = self.send(Event::Notice("已达到单次 30 分钟录音上限，正在自动结束并识别".into()));
@@ -1278,9 +1454,11 @@ impl Job {
         {
             self.send(Event::Processing(Stage::Recognize))?;
         }
+        let final_elapsed = samples * 1000 / TARGET_SAMPLE_RATE as u64;
         receive(
-            session.finish(samples * 1000 / TARGET_SAMPLE_RATE as u64)?,
+            session.finish(final_elapsed)?,
             &mut idle_watchdog,
+            final_elapsed,
             true,
         )?;
         self.check_file_cancelled()?;
@@ -1313,16 +1491,19 @@ impl Job {
         }
         let normal = self.settings.should_polish(&raw);
         let automatic = self.settings.auto_intent && self.settings.polish && !raw.trim().is_empty();
-        let focus = if (normal || automatic) && !self.cancel.load(Ordering::Acquire) {
+        let skipped = self.stop.skip.load(Ordering::Acquire);
+        let focus = if !skipped && (normal || automatic) && !self.cancel.load(Ordering::Acquire) {
             context.map(|ctx| (ctx.collect)(normal)).transpose()?
         } else {
             None
         };
-        let polish = normal
-            || (automatic
-                && focus
-                    .as_ref()
-                    .is_some_and(|f| f.bypass_min(&self.settings.intent_scope, &raw)));
+        let skipped = self.stop.skip.load(Ordering::Acquire);
+        let polish = !skipped
+            && (normal
+                || (automatic
+                    && focus
+                        .as_ref()
+                        .is_some_and(|f| f.bypass_min(&self.settings.intent_scope, &raw))));
         let unsupported = polish && !self.settings.supports_polish_template();
         if unsupported {
             self.send(Event::Notice(
@@ -1331,13 +1512,48 @@ impl Job {
         }
         let result = if polish && !unsupported {
             if self.cancel.load(Ordering::Acquire) {
+                spec_cancel.cancel_now();
                 return Err("已取消处理".into());
             }
-            match self.transform_with_context(Task::Polish, &raw, focus.as_ref())? {
-                Output::Text(s) | Output::Snippet(s) => Ok::<String, String>(s),
-                draft => return Ok(draft),
+            let actual_screen = focus.as_ref().map(|f| f.screen.as_str()).unwrap_or("");
+            let spec_hit = if can_speculate_local
+                && focus.as_ref().is_none_or(|f| f.selection.is_empty())
+            {
+                spec_result
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.clone())
+                    .filter(|(raw_k, scr_k, _, _)| raw_k == &raw && scr_k == actual_screen)
+                    .map(|(_, _, prompt_in, polished)| (prompt_in, polished))
+            } else {
+                None
+            };
+            spec_cancel.cancel_now();
+            if let Some((prompt_in, precomputed)) = spec_hit {
+                if self.settings.history && self.settings.history_prefs.save_smart_input {
+                    let _ = self.send(Event::SmartTrace {
+                        input: prompt_in,
+                        raw_output: precomputed.clone(),
+                    });
+                }
+                self.send(Event::Processing(Stage::Rules))?;
+                match self.settings.process(&precomputed) {
+                    Ok(v) => Ok(v),
+                    Err(e) => {
+                        let _ = self.send(Event::Notice(format!(
+                            "本地规则处理失败，已使用识别结果：{e}"
+                        )));
+                        Ok(precomputed)
+                    }
+                }
+            } else {
+                match self.transform_with_context(Task::Polish, &raw, focus.as_ref())? {
+                    Output::Text(s) | Output::Snippet(s) => Ok::<String, String>(s),
+                    draft => return Ok(draft),
+                }
             }
         } else {
+            spec_cancel.cancel_now();
             self.send(Event::Processing(Stage::Process))?;
             let raw = self.with_punctuation(&raw)?;
             self.send(Event::Processing(Stage::Rules))?;
@@ -1702,23 +1918,34 @@ impl Job {
                 self.send(Event::Processing(Stage::Smart))?;
             }
             self.send(Event::Status("正在请求模型"))?;
-            let response = if task == Task::Ask && self.page == Page::Assistant {
+            enum OnlineErr {
+                FallbackAllowed(String),
+                PreserveSelection(String),
+            }
+            let response: Result<Output, OnlineErr> = if task == Task::Ask && self.page == Page::Assistant {
                 self.ask_online(service, text)
+                    .map_err(OnlineErr::FallbackAllowed)
             } else {
                 let runtime = local_runtime()?;
                 runtime.block_on(async {
                     tokio::select! {
                         biased;
-                        _ = self.cancel.cancelled() => Err("已取消处理".into()),
-                        _ = self.stop.skip.cancelled() => self.with_punctuation(text).map(Output::Text),
+                        _ = self.cancel.cancelled() => Err(OnlineErr::FallbackAllowed("已取消处理".into())),
+                        _ = self.stop.skip.cancelled() => {
+                            self.with_punctuation(text)
+                                .map(Output::Text)
+                                .map_err(OnlineErr::FallbackAllowed)
+                        }
                         response = async {
                             if self.page == Page::Dictation || dev_polish {
-                                let prompt = p.render_dictation_with_learning(
-                                    text,
-                                    service,
-                                    screen,
-                                    &self.corrections,
-                                )?;
+                                let prompt = p
+                                    .render_dictation_with_learning(
+                                        text,
+                                        service,
+                                        screen,
+                                        &self.corrections,
+                                    )
+                                    .map_err(OnlineErr::FallbackAllowed)?;
                                 let (system, prompt) =
                                     route.online_prompt(prompt, p.dictation_scene.unwrap_or("通用"));
                                 // 放弃本次请求时也通知阻塞的 ACP 工作线程，不能以取消整段听写代替跳过。
@@ -1732,14 +1959,18 @@ impl Job {
                                     p,
                                     &request_cancel,
                                 )
-                                .await?;
+                                .await
+                                .map_err(OnlineErr::FallbackAllowed)?;
                                 if p.history && p.history_prefs.save_smart_input {
                                     let _ = self.send(Event::SmartTrace {
                                         input: format!("[System]\n{system}\n\n[User]\n{prompt}"),
                                         raw_output: raw.clone(),
                                     });
                                 }
-                                match route.resolve_online(raw, text)? {
+                                match route
+                                    .resolve_online(raw, text)
+                                    .map_err(OnlineErr::FallbackAllowed)?
+                                {
                                     intent::OnlineResolution::Dictate(polished) => {
                                         Ok(Output::Text(polished))
                                     }
@@ -1765,7 +1996,8 @@ impl Job {
                                                         service,
                                                         screen,
                                                         &self.corrections,
-                                                    )?;
+                                                    )
+                                                    .map_err(OnlineErr::FallbackAllowed)?;
                                                 let fallback_cancel = Arc::new(
                                                     crate::cancellation::CancellationFlag::default(),
                                                 );
@@ -1780,8 +2012,9 @@ impl Job {
                                                 )
                                                 .await
                                                 .map(Output::Text)
+                                                .map_err(OnlineErr::FallbackAllowed)
                                             }
-                                            Err(err) => Err(err),
+                                            Err(err) => Err(OnlineErr::PreserveSelection(err)),
                                         }
                                     }
                                 }
@@ -1797,30 +2030,31 @@ impl Job {
                                 )
                                 .await
                                 .map(Output::Text)
+                                .map_err(OnlineErr::FallbackAllowed)
                             }
                         } => response
                     }
                 })
             };
             match response {
-                Err(e)
+                Ok(out) => out,
+                Err(OnlineErr::PreserveSelection(e)) => return Err(e),
+                Err(OnlineErr::FallbackAllowed(e))
                     if self.page == Page::Dictation
                         && !self.cancel.load(Ordering::Acquire)
-                        && !self.stop.skip.load(Ordering::Acquire)
-                        && !focus.is_some_and(|f| !f.selection.is_empty()) =>
+                        && !self.stop.skip.load(Ordering::Acquire) =>
                 {
                     self.send(Event::Notice(format!("在线润色失败，已使用识别结果：{e}")))?;
                     Output::Text(self.with_punctuation(text)?)
                 }
-                result => result?,
+                Err(OnlineErr::FallbackAllowed(e)) => return Err(e),
             }
         } else {
             match self.local_text(task, text, screen, &route) {
                 Err(e)
                     if self.page == Page::Dictation
                         && !self.cancel.load(Ordering::Acquire)
-                        && !self.stop.skip.load(Ordering::Acquire)
-                        && !focus.is_some_and(|f| !f.selection.is_empty()) =>
+                        && !self.stop.skip.load(Ordering::Acquire) =>
                 {
                     self.send(Event::Notice(format!("本地整理失败，已使用识别结果：{e}")))?;
                     Output::Text(self.with_punctuation(text)?)
@@ -2504,8 +2738,9 @@ struct LocalModel<'a> {
 
 impl Drop for LocalModel<'_> {
     fn drop(&mut self) {
-        // 未收齐回复的会话不能交给下一个请求，否则旧内容会串到新任务里。
-        if !self.ready || self.cancel.load(Ordering::Acquire) {
+        // 未收齐回复的会话不能交给下一个请求，否则旧内容会串到新任务里；
+        // 已收齐回复或协议级取消成功（ready == true）的常驻进程予以保留。
+        if !self.ready {
             self.lease.take();
         }
     }
@@ -2569,29 +2804,44 @@ impl<'a> LocalModel<'a> {
         self.ready = false;
         let io = self.lease.as_mut().ok_or("整理引擎未启动")?;
         io.id += 1;
-        request["id"] = json!(io.id);
-        let reply = async {
-            io.stdin
-                .write_all(format!("{request}\n").as_bytes())
-                .await
-                .map_err(|e| e.to_string())?;
-            io.lines
-                .next_line()
-                .await
-                .map_err(|e| e.to_string())?
-                .ok_or_else(|| "本地模型进程已退出".to_owned())
-        };
+        let req_id = io.id;
+        request["id"] = json!(req_id);
+        io.stdin
+            .write_all(format!("{request}\n").as_bytes())
+            .await
+            .map_err(|e| e.to_string())?;
         let line = tokio::select! {
             biased;
-            _=self.cancel.cancelled()=>return Err("已取消本地处理".into()),
-            response=tokio::time::timeout(Duration::from_secs(90),reply)=>response,
-        }
-        .map_err(|_| "本地模型响应超时")??;
+            _=self.cancel.cancelled()=>{
+                // 协议级取消并排空当前请求响应，避免误杀常驻 sayit-llm 子进程。
+                let cancel_msg = format!("{{\"op\":\"cancel\",\"target\":{req_id}}}\n");
+                if io.stdin.write_all(cancel_msg.as_bytes()).await.is_ok()
+                    && let Ok(Ok(Some(drained))) = tokio::time::timeout(
+                        Duration::from_millis(1500),
+                        io.lines.next_line(),
+                    )
+                    .await
+                    && serde_json::from_str::<Value>(&drained)
+                        .ok()
+                        .and_then(|v| v["id"].as_u64())
+                        == Some(req_id)
+                {
+                    self.ready = true;
+                }
+                return Err("已取消本地处理".into());
+            }
+            response=tokio::time::timeout(Duration::from_secs(90),io.lines.next_line())=>{
+                response
+                    .map_err(|_| "本地模型响应超时".to_owned())?
+                    .map_err(|e| e.to_string())?
+                    .ok_or_else(|| "本地模型进程已退出".to_owned())?
+            }
+        };
         let reply: Value = serde_json::from_str(&line).map_err(|e| e.to_string())?;
         if let Some(error) = reply["error"].as_str() {
             return Err(error.to_owned());
         }
-        if reply["id"].as_u64() != Some(io.id) {
+        if reply["id"].as_u64() != Some(req_id) {
             return Err("本地模型响应序号不匹配".into());
         }
         self.ready = true;
@@ -2606,6 +2856,18 @@ impl<'a> LocalModel<'a> {
         tail: &str,
     ) -> Result<String, String> {
         let reply = self.generate_reply(source, head, body, tail).await?;
+        complete_text(&reply)
+    }
+    async fn generate_speculative(
+        &mut self,
+        source: &str,
+        head: &str,
+        body: &str,
+        tail: &str,
+    ) -> Result<String, String> {
+        let reply = self
+            .exchange(json!({"op":"run","head":head,"body":body,"tail":tail,"source":source,"previous":"","maxTokens":MAX_OUTPUT_TOKENS,"speculative":true}))
+            .await?;
         complete_text(&reply)
     }
     async fn generate_reply(

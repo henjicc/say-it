@@ -888,7 +888,15 @@ fn capture_selection_via_clipboard(target: Target, cancel: &crate::cancellation:
     }
     let read_clip_text = || -> Option<String> {
         unsafe {
-            if OpenClipboard(None).is_err() {
+            let mut opened = false;
+            for _ in 0..5 {
+                if OpenClipboard(None).is_ok() {
+                    opened = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            if !opened {
                 return None;
             }
             let result = GetClipboardData(u32::from(CF_UNICODETEXT.0))
@@ -911,10 +919,12 @@ fn capture_selection_via_clipboard(target: Target, cancel: &crate::cancellation:
             result
         }
     };
-    let backup = read_clip_text();
+    let backup = crate::windows_native::backup_clipboard_snapshot().ok()?;
     let seq_before = unsafe { GetClipboardSequenceNumber() };
-    // 等待用户松开可能干扰 Ctrl+C 的 Alt/Shift/Win 修饰键。
-    let _ = target.wait_ready(cancel);
+    // 等待用户松开可能干扰 Ctrl+C 的 Alt/Shift/Win 修饰键；焦点改变或取消则不发 Ctrl+C。
+    if target.wait_ready(cancel).is_err() {
+        return None;
+    }
     let vk_c = VIRTUAL_KEY(b'C' as u16);
     let inputs = [
         (VK_CONTROL, Default::default()),
@@ -950,8 +960,13 @@ fn capture_selection_via_clipboard(target: Target, cancel: &crate::cancellation:
         std::thread::sleep(Duration::from_millis(12));
     }
     let captured = changed.then(read_clip_text).flatten();
-    if let Some(old) = backup {
-        let _ = crate::windows_native::write_clipboard_text(&old);
+    if changed
+        && let Err(err) = crate::windows_native::restore_clipboard_snapshot(backup)
+    {
+        crate::settings_ext::record_bg_diag(
+            "clipboard",
+            &format!("selection restore failed: {err}"),
+        );
     }
     captured.filter(|s| !s.trim().is_empty())
 }
@@ -1230,15 +1245,21 @@ fn visible_text(field: &IUIAutomationElement, budget: usize) -> Option<String> {
 // 目标程序不响应 PrintWindow 时，下一次听写跳过 OCR，避免堆积等待线程。
 struct WindowRead {
     result: std::sync::mpsc::Receiver<Result<crate::context::WindowOcrStage, &'static str>>,
+    ready_cache: std::sync::Arc<std::sync::Mutex<Option<String>>>,
     plugin_ocr: Option<crate::engine::cloud::PluginOcrSpec>,
     deadline: std::time::Instant,
     _active: std::sync::Arc<()>,
 }
 
 impl WindowRead {
+    fn try_ready(&self) -> Option<String> {
+        self.ready_cache.lock().ok().and_then(|g| g.clone())
+    }
     fn start(job: &Job, expected: VerifiedInputTarget) -> Result<Self, String> {
         static BUSY: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let (tx, result) = std::sync::mpsc::channel();
+        let ready_cache = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let cache_tx = ready_cache.clone();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         let active = std::sync::Arc::new(());
         let session = std::sync::Arc::downgrade(&active);
@@ -1278,12 +1299,18 @@ impl WindowRead {
                     Err(_) => Err("文字识别仍忙，已跳过本次看屏识词"),
                 };
                 if pending() {
+                    if let Ok(crate::context::WindowOcrStage::Ready(Some(ref text))) = read
+                        && let Ok(mut guard) = cache_tx.lock()
+                    {
+                        *guard = Some(text.clone());
+                    }
                     let _ = tx.send(read);
                 }
             })
             .map_err(|_| "无法启动看屏识词".to_owned())?;
         Ok(Self {
             result,
+            ready_cache,
             plugin_ocr,
             deadline,
             _active: active,
@@ -1291,7 +1318,7 @@ impl WindowRead {
     }
 
     fn collect(&self, job: &Job) -> Result<Option<String>, String> {
-        while !job.cancel.load(Ordering::Acquire) {
+        while !job.cancel.load(Ordering::Acquire) && !job.stop.skip.load(Ordering::Acquire) {
             let remaining = self
                 .deadline
                 .saturating_duration_since(std::time::Instant::now());
@@ -1301,6 +1328,9 @@ impl WindowRead {
             {
                 Ok(Ok(crate::context::WindowOcrStage::Ready(text))) => return Ok(text),
                 Ok(Ok(crate::context::WindowOcrStage::DeferredPlugin(image))) => {
+                    if job.stop.skip.load(Ordering::Acquire) {
+                        return Ok(None);
+                    }
                     let Some(spec) = self.plugin_ocr.as_ref() else {
                         return Ok(None);
                     };
@@ -1331,8 +1361,9 @@ pub fn run(
     track: bool,
     profile_id: Option<String>,
 ) -> Result<Event, String> {
-    let own_window = target.is_own_process();
-    let same_target = Target::foreground().is_some_and(|now| now.same_window(target));
+    let no_target_window = target.window == 0;
+    let own_window = !no_target_window && target.is_own_process();
+    let same_target = !no_target_window && Target::foreground().is_some_and(|now| now.same_window(target));
     let (initial_inject_check, initial) = match same_target.then(|| probe_target_uia(target).ok()).flatten() {
         Some((check, field)) => (Some(check), field),
         None => (None, None),
@@ -1406,13 +1437,142 @@ pub fn run(
         .as_ref()
         .filter(|s| job.settings.auto_intent && !s.text.trim().is_empty());
     let pending = std::cell::OnceCell::new();
+    struct StopFlagGuard(std::sync::Arc<std::sync::atomic::AtomicBool>);
+    impl Drop for StopFlagGuard {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+    let dynamic_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let _dynamic_stop_guard = StopFlagGuard(dynamic_stop.clone());
+    // (at_ms, kind, display_line, raw_content)
+    let dynamic_entries: std::sync::Arc<std::sync::Mutex<Vec<(u64, &'static str, String, String)>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let ref_request_ms = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let dynamic_started = std::cell::Cell::new(false);
+    let session_t0 = Instant::now();
+    let permits_dynamic = !own_window
+        && !no_target_window
+        && app
+            .as_deref()
+            .is_some_and(|name| job.settings.permits_window_ocr(name));
     let prepare = || {
-        if own_window {
+        if !permits_dynamic {
             return;
         }
         let Some(name) = app.as_deref() else { return };
-        if !job.settings.permits_window_ocr(name) {
-            return;
+        if !dynamic_started.replace(true) {
+            let stop_flag = dynamic_stop.clone();
+            let cancel_flag = job.cancel.clone();
+            let log = dynamic_entries.clone();
+            let ref_req = ref_request_ms.clone();
+            let base_target = target;
+            let t0 = session_t0;
+            let filter_prefs = job.settings.clone();
+            let _ = std::thread::Builder::new()
+                .name("sayit-dynamic-ctx".into())
+                .spawn(move || {
+                    let mut last_hwnd = base_target.window;
+                    let mut last_pointer = String::new();
+                    let mut last_sel = String::new();
+                    let allowed_fg = |fg: Target| -> Option<String> {
+                        if fg.is_own_process() || fg.window == 0 {
+                            return None;
+                        }
+                        let app_name = fg.app_name()?;
+                        (!filter_prefs.context_blocked(&app_name)).then_some(app_name)
+                    };
+                    while !stop_flag.load(Ordering::Acquire) && !cancel_flag.load(Ordering::Acquire)
+                    {
+                        std::thread::sleep(Duration::from_millis(200));
+                        if stop_flag.load(Ordering::Acquire) || cancel_flag.load(Ordering::Acquire)
+                        {
+                            break;
+                        }
+                        let at_ms = t0.elapsed().as_millis() as u64;
+                        let Some(fg) = Target::foreground() else {
+                            continue;
+                        };
+                        let Some(app_name) = allowed_fg(fg) else {
+                            continue;
+                        };
+                        if fg.window != last_hwnd {
+                            last_hwnd = fg.window;
+                            let summary = probe_target_uia(fg)
+                                .ok()
+                                .and_then(|(_, f)| f)
+                                .and_then(|(_, f, _)| visible_text(&f, 400))
+                                .unwrap_or_default();
+                            let trimmed = summary.trim().to_owned();
+                            let entry = if trimmed.is_empty() {
+                                format!("切换到窗口：{app_name}")
+                            } else {
+                                format!("切换到窗口 {app_name}：{trimmed}")
+                            };
+                            let raw_key = if trimmed.is_empty() {
+                                app_name.clone()
+                            } else {
+                                trimmed
+                            };
+                            if let Ok(mut guard) = log.lock()
+                                && guard.len() < 16
+                            {
+                                guard.push((at_ms, "window", entry, raw_key));
+                            }
+                        }
+                        let pending_ref = ref_req.swap(0, Ordering::AcqRel);
+                        if let Some((pointed, _)) =
+                            crate::pointer::probe_cursor_text_for_foreground(fg.window as isize)
+                        {
+                            if pending_ref > 0 {
+                                let ref_at = pending_ref.saturating_sub(1);
+                                if let Ok(mut guard) = log.lock()
+                                    && guard.len() < 16
+                                    && !guard.iter().any(|(_, _, _, raw)| raw == &pointed)
+                                {
+                                    guard.push((
+                                        ref_at,
+                                        "pointer",
+                                        format!("提及指代时鼠标指向：{pointed}"),
+                                        pointed.clone(),
+                                    ));
+                                }
+                                last_pointer = pointed;
+                            } else if pointed != last_pointer {
+                                last_pointer = pointed.clone();
+                                if let Ok(mut guard) = log.lock()
+                                    && guard.len() < 16
+                                {
+                                    guard.push((
+                                        at_ms,
+                                        "pointer",
+                                        format!("鼠标指向：{pointed}"),
+                                        pointed,
+                                    ));
+                                }
+                            }
+                        }
+                        if let Ok((chk, Some((_, field, _)))) = probe_target_uia(fg)
+                            && !chk.is_sensitive
+                            && let Ok(sel) = Selection::read(&field)
+                        {
+                            let s = sel.text.trim().chars().take(200).collect::<String>();
+                            if !s.is_empty() && s != last_sel {
+                                last_sel = s.clone();
+                                if let Ok(mut guard) = log.lock()
+                                    && guard.len() < 16
+                                {
+                                    guard.push((
+                                        at_ms,
+                                        "selection",
+                                        format!("选中文字：{s}"),
+                                        s,
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                });
         }
         let expected = valid_field()
             .and_then(|field| capture_verified_from_field(target, &field, selection.as_ref()))
@@ -1424,7 +1584,31 @@ pub fn run(
             pending.get_or_init(|| WindowRead::start(job, expected));
         }
     };
+    let try_ready_screen = || -> Option<String> {
+        let raw = pending
+            .get()
+            .and_then(|r| r.as_ref().ok())
+            .and_then(WindowRead::try_ready)?;
+        let redacted = crate::context::window_text(
+            &job.settings,
+            app.as_deref().unwrap_or_default(),
+            |_| Some(raw.clone()),
+        );
+        (!redacted.trim().is_empty()).then_some(redacted)
+    };
+    let note_transcript = |at_ms: u64, text: &str| {
+        if permits_dynamic
+            && !text.trim().is_empty()
+            && (text.contains("这个")
+                || text.contains("这里")
+                || text.contains("这段")
+                || text.contains("上面"))
+        {
+            ref_request_ms.store(at_ms.saturating_add(1), Ordering::Release);
+        }
+    };
     let context = |normal: bool| {
+        dynamic_stop.store(true, Ordering::Release);
         if selected.is_some()
             && !matched().is_some_and(|field| {
                 valid_window() && selection.as_ref().is_some_and(|sel| sel.unchanged(&field))
@@ -1432,7 +1616,8 @@ pub fn run(
         {
             return Err("输入焦点或选区已改变，已保留原文。".into());
         }
-        let screen = if !own_window
+        let mut screen = if !own_window
+            && !no_target_window
             && (normal || (selected.is_some() && job.settings.dictation_service().is_some()))
         {
             crate::context::window_text(
@@ -1465,6 +1650,42 @@ pub fn run(
         } else {
             String::new()
         };
+        if !own_window
+            && !no_target_window
+            && normal
+            && let Ok(entries) = dynamic_entries.lock()
+            && !entries.is_empty()
+        {
+            let mut dyn_buf = String::from(
+                "说话时的操作（秒数从开始说话算起；说“这个”“这里”时多半指同一时刻选中或鼠标指着的内容）：\n",
+            );
+            let mut total_chars = 0usize;
+            for (at_ms, _, text, raw) in entries.iter() {
+                if !raw.is_empty() && screen.contains(raw.as_str()) {
+                    continue;
+                }
+                let line = format!("[{:.1}秒] {}\n", *at_ms as f64 / 1000.0, text);
+                let len = line.chars().count();
+                if total_chars + len > 1500 {
+                    break;
+                }
+                dyn_buf.push_str(&line);
+                total_chars += len;
+            }
+            if total_chars > 0 {
+                let redacted = crate::context::window_text(
+                    &job.settings,
+                    app.as_deref().unwrap_or_default(),
+                    |_| Some(dyn_buf.clone()),
+                );
+                if !redacted.trim().is_empty() {
+                    if !screen.is_empty() {
+                        screen.push_str("\n\n");
+                    }
+                    screen.push_str(redacted.trim());
+                }
+            }
+        }
         let mut editable = initial_inject_check
             .map(|chk| !chk.is_sensitive && chk.editable != Some(false))
             .unwrap_or(true);
@@ -1487,7 +1708,10 @@ pub fn run(
     let output = job.external(engine::DictationContext {
         prepare: &prepare,
         collect: &context,
+        try_ready_screen: Some(&try_ready_screen),
+        note_transcript: Some(&note_transcript),
     })?;
+    dynamic_stop.store(true, Ordering::Release);
     drop(pending);
     let (text, snippet_matched) = match output {
         engine::intent::Output::Text(text) => (text, false),
@@ -1558,7 +1782,14 @@ pub fn run(
     })
     .flatten();
     let allow_reactivate = matches!(origin, Origin::Orb | Origin::Shake | Origin::Rapid);
-    let injected = deliver_or_fallback(job, target, &text, allow_reactivate)?;
+    let injected = if no_target_window {
+        if delivered.trim().is_empty() {
+            return Err("没有识别到语音".into());
+        }
+        fallback_to_clipboard(job, delivered, "当前没有可输入的目标窗口")?
+    } else {
+        deliver_or_fallback(job, target, &text, allow_reactivate)?
+    };
     if injected {
         if auto_enter && !delivered.trim().is_empty() {
             // 对齐主分支 auto_submit_floating_orb_enter：
@@ -2349,17 +2580,23 @@ fn trigger_with_profile(s: Studio, target: Option<Target>, profile_id: Option<St
         return;
     }
     s.active_profile_id.replace(profile_id);
-    // 正在主窗口「试说区」内试说时走内嵌试说流；主窗口内其余输入框（含各类弹窗）走统一前台注入流。
+    // 正在主窗口「试说区」内试说时走内嵌试说流；主窗口内其余输入框（含各类弹窗）走统一前台注入流；
+    // 前台无窗口焦点（桌面/任务栏等）时同样允许开始听写，结束后降级写剪贴板并提示「已复制，请粘贴」。
     let use_inline_trial = target.is_some_and(Target::is_own_process)
         && s.trying.get_untracked()
         && s.modal.get_untracked().is_none();
-    if let Some(target) = target.filter(|_| !use_inline_trial) {
-        start_external(s, target, Origin::Shortcut);
+    if use_inline_trial {
+        toggle_dictation(s);
         if s.busy.get_untracked().is_none() {
             s.active_profile_id.replace(None);
         }
-    } else if s.modal.get_untracked().is_none() {
-        toggle_dictation(s);
+    } else if s.modal.get_untracked() != Some(crate::onboarding::DIALOG) {
+        let resolved = target.unwrap_or(Target {
+            process: 0,
+            window: 0,
+            focus: 0,
+        });
+        start_external(s, resolved, Origin::Shortcut);
         if s.busy.get_untracked().is_none() {
             s.active_profile_id.replace(None);
         }

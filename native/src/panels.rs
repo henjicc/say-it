@@ -242,9 +242,6 @@ pub fn polish_switch(s: Studio) -> View {
                     return;
                 }
                 p.polish = !p.polish;
-                if !p.polish {
-                    p.clear_polish_access()
-                }
             });
         },
     )

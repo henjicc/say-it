@@ -1869,7 +1869,15 @@ fn nodes(
                                                     let n = p.snippets.iter().filter(|v| v.enabled).count();
                                                     (n > 0).then(|| n.to_string())
                                                 } else if (page, id) == (Dictation, 5) {
-                                                    let n = p.profiles.iter().filter(|v| v.enabled).count();
+                                                    let n = p
+                                                        .profiles
+                                                        .iter()
+                                                        .filter(|v| {
+                                                            v.enabled
+                                                                && (v.has_shortcut()
+                                                                    || v.has_matchers())
+                                                        })
+                                                        .count();
                                                     (n > 0).then(|| n.to_string())
                                                 } else {
                                                     None
@@ -2539,6 +2547,7 @@ pub fn dialog(s: Studio) -> AnyElement {
         let clear_logs_modal = (page, tab) == crate::settings_ext::CLEAR_LOGS_DIALOG;
         let reset_data_modal = (page, tab) == crate::settings_ext::RESET_DATA_DIALOG;
         let delete_profile_modal = (page, tab) == crate::profile_panel::DELETE_DIALOG;
+        let trial_perm_modal = (page, tab) == crate::demo::TRIAL_PERM_DIALOG;
         #[cfg(windows)]
         let ocr_confirm_modal = (page, tab) == crate::picker::OCR_CONFIRM_DIALOG;
         #[cfg(not(windows))]
@@ -2553,6 +2562,7 @@ pub fn dialog(s: Studio) -> AnyElement {
             crate::settings_ext::CLEAR_LOGS_DIALOG => "确认清空诊断日志",
             crate::settings_ext::RESET_DATA_DIALOG => "确认重置全部数据",
             crate::profile_panel::DELETE_DIALOG => "确认删除听写方案",
+            crate::demo::TRIAL_PERM_DIALOG => "开启权限即可试说",
             #[cfg(windows)]
             crate::picker::OCR_CONFIRM_DIALOG => "确认使用第三方 OCR",
             (Captions, 6) => "请在 OBS 中调整字幕位置",
@@ -2652,7 +2662,7 @@ pub fn dialog(s: Studio) -> AnyElement {
                     .w_full()
                     .when(scenes, |v|v.w(relative(0.8)))
                     .when(templates,|v|v.w(relative(0.86)))
-                    .max_w(px(if matches!((page,tab),(Lexicon,1)|(Lexicon,3)|(Captions,4)){672.}else if persona{540.}else if page==Assistant && tab>=7{if tab==9{480.}else{460.}}else if intent{512.}else if notice || vision_notice{472.}else if acp_bypass{448.}else if rename_speaker{384.}else if templates{980.}else if scenes{820.}else if model_import || remove_plugin || confirm_plugin_action || remove_provider_modal || content_diag_modal || clear_logs_modal || reset_data_modal || delete_profile_modal{430.}else if update_modal{520.}else if guide{660.}else if position{448.}else if script {
+                    .max_w(px(if matches!((page,tab),(Lexicon,1)|(Lexicon,3)|(Captions,4)){672.}else if persona{540.}else if page==Assistant && tab>=7{if tab==9{480.}else{460.}}else if intent{512.}else if notice || vision_notice || trial_perm_modal{472.}else if acp_bypass{448.}else if rename_speaker{384.}else if templates{980.}else if scenes{820.}else if model_import || remove_plugin || confirm_plugin_action || remove_provider_modal || content_diag_modal || clear_logs_modal || reset_data_modal || delete_profile_modal{430.}else if update_modal{520.}else if guide{660.}else if position{448.}else if script {
                         600.
                     } else if about {
                         380.
@@ -2687,6 +2697,8 @@ pub fn dialog(s: Studio) -> AnyElement {
                             }
                         } else if delete_profile_modal {
                             195.
+                        } else if trial_perm_modal {
+                            320.
                         } else if page == Models {
                             if model_import { 254. } else if remove_plugin || confirm_plugin_action || remove_provider_modal { 210. } else if llm_picker_modal { 580. } else if custom_provider_modal { 600. } else if tab==3 { 400. } else if tab == 1 { 246. } else if tab>=crate::provider::FIRST {600.} else if adding_service { service_height.get() } else { 458. }
                         } else {
@@ -2774,6 +2786,8 @@ pub fn dialog(s: Studio) -> AnyElement {
                                         crate::settings_ext::reset_data_dialog(s)
                                     } else if delete_profile_modal {
                                         crate::profile_panel::delete_dialog(s)
+                                    } else if trial_perm_modal {
+                                        crate::demo::trial_permission_dialog(s)
                                     } else if ocr_confirm_modal {
                                         #[cfg(windows)]
                                         {

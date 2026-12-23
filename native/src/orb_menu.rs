@@ -227,7 +227,7 @@ pub(super) fn open(s: Studio) {
 }
 
 const WIDTH: f32 = 280.;
-const HEIGHT: f32 = 384.;
+const HEIGHT: f32 = 448.;
 const GAP: f32 = 8.;
 
 #[cfg(any(not(windows), test))]
@@ -357,6 +357,30 @@ pub(super) fn body(
             move || s.prefs.with(|p| p.orb.auto_enter),
             move || s.prefs.update(|p| p.orb.auto_enter = !p.orb.auto_enter),
         ));
+    let run_mode = view()
+        .flex_none()
+        .gap(px(6.))
+        .child(line("运行模式", 12., t.muted))
+        .child(
+            segments(
+                &["自定义", "纯本地", "纯云端"],
+                move || match s.prefs.with(|p| p.execution) {
+                    application::ExecutionMode::Custom => 0,
+                    application::ExecutionMode::Local => 1,
+                    application::ExecutionMode::Cloud => 2,
+                },
+                move |idx| {
+                    if !s.mode_locked() {
+                        s.switch_execution(match idx {
+                            1 => application::ExecutionMode::Local,
+                            2 => application::ExecutionMode::Cloud,
+                            _ => application::ExecutionMode::Custom,
+                        });
+                    }
+                },
+            )
+            .w_full(),
+        );
     view()
         .w(px(WIDTH))
         .h(px(HEIGHT))
@@ -397,6 +421,7 @@ pub(super) fn body(
             .mt(px(12.)),
         )
         .child(auto.mt(px(12.)))
+        .child(run_mode.mt(px(10.)))
         .child(view().h(px(1.)).mt(px(12.)).mb(px(8.)).bg(rgb(t.line)))
         .child(
             view()
@@ -449,6 +474,6 @@ mod tests {
             origin: point(px(-60.), px(660.)),
             size: size(px(60.), px(60.)),
         };
-        assert_eq!(position(orb, work), point(px(-348.), px(336.)));
+        assert_eq!(position(orb, work), point(px(-348.), px(272.)));
     }
 }

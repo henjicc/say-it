@@ -696,11 +696,21 @@ pub(crate) fn validate_hotkeys(
     profiles: &[Profile],
     platform: Os,
 ) -> Result<(), String> {
+    let mode_label = |hold: bool| if hold { "按住" } else { "按一下" };
     let mut dictation_groups = bindings(dictation, platform)?;
+    let mut profile_owners: Vec<(ParsedShortcut, bool, String)> = Vec::new();
+    let mut bound_profiles = 0usize;
     for prof in profiles {
         let raw = prof.shortcut_key.trim();
         if raw.is_empty() {
             continue;
+        }
+        bound_profiles += 1;
+        if bound_profiles > crate::application::MAX_DICTATION_SHORTCUT_PROFILES {
+            return Err(format!(
+                "最多只能为 {} 个听写方案设置专属快捷键",
+                crate::application::MAX_DICTATION_SHORTCUT_PROFILES
+            ));
         }
         let key = parse_shortcut(raw, platform)?;
         if platform != Os::Windows && key.vk == VK_CAPITAL && prof.shortcut_hold {
@@ -713,7 +723,17 @@ pub(crate) fn validate_hotkeys(
                 &mut triggers.tap
             };
             if *dup {
-                return Err("这个组合键已分配给其他功能".into());
+                let owner = profile_owners
+                    .iter()
+                    .find(|(k, h, _)| *k == key && *h == prof.shortcut_hold)
+                    .map(|(_, _, name)| format!("听写方案「{name}」"))
+                    .unwrap_or_else(|| "全局听写".into());
+                return Err(format!(
+                    "快捷键「{}」（{}）与{}冲突",
+                    key.display(platform),
+                    mode_label(prof.shortcut_hold),
+                    owner
+                ));
             }
             *dup = true;
         } else {
@@ -725,23 +745,45 @@ pub(crate) fn validate_hotkeys(
                 },
             ));
         }
+        profile_owners.push((key, prof.shortcut_hold, prof.name.clone()));
     }
-    let mut exclusive_used = dictation_groups
+    let mut exclusive_used: Vec<(ParsedShortcut, String)> = dictation_groups
         .into_iter()
-        .map(|(k, _)| k)
-        .collect::<Vec<_>>();
-    for entry in assistant
-        .iter()
-        .map(String::as_str)
-        .chain([caption])
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        let key = parse_shortcut(entry, platform)?;
-        if exclusive_used.contains(&key) {
-            return Err("这个组合键已分配给其他功能".into());
+        .map(|(k, _)| {
+            let owner = profile_owners
+                .iter()
+                .find(|(pk, _, _)| *pk == k)
+                .map(|(_, _, n)| format!("听写方案「{n}」"))
+                .unwrap_or_else(|| "「语音听写」".into());
+            (k, owner)
+        })
+        .collect();
+    let assistant_names = ["「翻译输入」", "「选区编辑」", "「智能助手」"];
+    for (idx, entry) in assistant.iter().enumerate() {
+        let trimmed = entry.trim();
+        if trimmed.is_empty() {
+            continue;
         }
-        exclusive_used.push(key);
+        let key = parse_shortcut(trimmed, platform)?;
+        if let Some((_, owner)) = exclusive_used.iter().find(|(k, _)| *k == key) {
+            return Err(format!(
+                "快捷键「{}」已被{}占用",
+                key.display(platform),
+                owner
+            ));
+        }
+        exclusive_used.push((key, assistant_names[idx].into()));
+    }
+    let cap_trimmed = caption.trim();
+    if !cap_trimmed.is_empty() {
+        let key = parse_shortcut(cap_trimmed, platform)?;
+        if let Some((_, owner)) = exclusive_used.iter().find(|(k, _)| *k == key) {
+            return Err(format!(
+                "快捷键「{}」已被{}占用",
+                key.display(platform),
+                owner
+            ));
+        }
     }
     Ok(())
 }
@@ -808,42 +850,17 @@ pub fn validate_profile_key(p: &Preferences, profile_id: &str, raw: &str) -> Res
     if trimmed.is_empty() {
         return Ok(());
     }
-    let platform = host_os();
-    let key = parse_shortcut(trimmed, platform)?;
-    let profile_hold = p
-        .profiles
-        .iter()
-        .find(|prof| prof.id == profile_id)
-        .is_some_and(|prof| prof.shortcut_hold);
-    let global_groups = bindings(&p.shortcuts, platform)?;
-    if global_groups.iter().any(|(k, t)| {
-        *k == key && if profile_hold { t.hold } else { t.tap }
-    }) {
-        return Err("这个组合键已分配给全局听写快捷键".into());
+    let mut profiles = p.profiles.clone();
+    if let Some(prof) = profiles.iter_mut().find(|prof| prof.id == profile_id) {
+        prof.shortcut_key = trimmed.to_owned();
     }
-    for entry in p
-        .assistant_keys
-        .iter()
-        .map(String::as_str)
-        .chain([p.caption_key.as_str()])
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        if parse_shortcut(entry, platform).ok() == Some(key) {
-            return Err("这个组合键已分配给其他功能".into());
-        }
-    }
-    for other in &p.profiles {
-        if other.id == profile_id || other.shortcut_key.trim().is_empty() {
-            continue;
-        }
-        if parse_shortcut(&other.shortcut_key, platform).ok() == Some(key)
-            && other.shortcut_hold == profile_hold
-        {
-            return Err("这个组合键已分配给其他听写方案".into());
-        }
-    }
-    Ok(())
+    validate_hotkeys(
+        &p.shortcuts,
+        &p.assistant_keys,
+        &p.caption_key,
+        &profiles,
+        host_os(),
+    )
 }
 
 pub fn validate_profile_hold(p: &Preferences, profile_id: &str, hold: bool) -> Result<(), String> {
@@ -1428,12 +1445,6 @@ fn start_win_hotkey_task(s: Studio) {
                         continue;
                     }
                     let target = delivery::Target::foreground();
-                    if target.is_none()
-                        && s.busy.get_untracked().is_none()
-                        && !delivery::local_window()
-                    {
-                        continue;
-                    }
                     match profile_id {
                         Some(pid) => delivery::trigger_profile(s, target, pid),
                         None => delivery::trigger(s, target),
@@ -1461,9 +1472,6 @@ fn start_win_hotkey_task(s: Studio) {
                         continue;
                     }
                     let target = delivery::Target::foreground();
-                    if target.is_none() && !delivery::local_window() {
-                        continue;
-                    }
                     match profile_id {
                         Some(pid) => delivery::trigger_profile(s, target, pid),
                         None => delivery::trigger(s, target),
@@ -2084,6 +2092,14 @@ fn recorder(s: Studio, i: usize, guide: bool) -> View {
                     cancel();
                 }
             }
+        } else if i > 0 && key.is_empty() {
+            s.prefs.update(|p| {
+                if i < p.shortcuts.0.len() {
+                    p.shortcuts.0.remove(i);
+                }
+            });
+            s.message.set(String::new());
+            cancel();
         } else {
             let _ = set_binding(s, i, |b| b.key = key);
             cancel();
@@ -2537,7 +2553,24 @@ pub fn overview(s: Studio) -> View {
                                         .unwrap_or_default()
                                 })
                             },
-                            || false,
+                            move || {
+                                let target_id = id_for_read.get();
+                                s.prefs.with(|p| {
+                                    let has_own = p
+                                        .profiles
+                                        .iter()
+                                        .find(|v| v.id == target_id)
+                                        .is_some_and(|v| v.has_shortcut());
+                                    let bound = p
+                                        .profiles
+                                        .iter()
+                                        .filter(|v| v.has_shortcut())
+                                        .count();
+                                    !has_own
+                                        && bound
+                                            >= crate::application::MAX_DICTATION_SHORTCUT_PROFILES
+                                })
+                            },
                             move |key| {
                                 let target = id_for_save.get();
                                 if let Err(err) =

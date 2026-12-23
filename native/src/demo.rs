@@ -345,9 +345,83 @@ fn shortcut(s: Studio, clock: AnimatedValue, live: bool) -> View {
         )
 }
 
+pub const TRIAL_PERM_DIALOG: (Page, usize) = (Page::Dictation, 99);
+
+fn start_trial_or_prompt_permission(s: Studio) {
+    if !s.preview
+        && (crate::onboarding::microphone_permission_denied()
+            || !crate::onboarding::mac_perm::accessibility_granted())
+    {
+        s.modal.set(Some(TRIAL_PERM_DIALOG));
+        return;
+    }
+    s.trying.set(true);
+}
+
+pub fn trial_permission_dialog(s: Studio) -> View {
+    let t = theme();
+    let mic_denied = crate::onboarding::microphone_permission_denied();
+    let ax_missing = !crate::onboarding::mac_perm::accessibility_granted();
+    view()
+        .gap(px(14.))
+        .child(
+            line(
+                "开始试说前，请先授予以下系统权限：",
+                13.,
+                t.muted,
+            )
+            .line_height(nsh_core::LineHeight::Multiple(1.5)),
+        )
+        .when(mic_denied, |v| {
+            v.child(crate::onboarding::permission_callout(
+                true,
+                "麦克风权限已被拒绝",
+                "系统已阻止访问麦克风，无法收音试说。请在系统隐私设置中允许说吧!访问麦克风。",
+                "打开系统设置",
+                || {
+                    let url = if cfg!(target_os = "macos") {
+                        "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone"
+                    } else {
+                        "ms-settings:privacy-microphone"
+                    };
+                    spawn(async move {
+                        let _ = nsh_core::element::open_url(url).await;
+                    });
+                },
+            ))
+        })
+        .when(ax_missing, |v| {
+            v.child(crate::onboarding::permission_callout(
+                false,
+                "缺少「辅助功能」权限",
+                "用于在试说与日常听写时将识别结果自动输入到当前光标处。",
+                "授予权限",
+                || {
+                    spawn(async move {
+                        let _ = crate::onboarding::mac_perm::request_accessibility_async().await;
+                    });
+                },
+            ))
+        })
+        .child(
+            view()
+                .pt(px(12.))
+                .border_t_1()
+                .border_color(rgb(t.line))
+                .flex_row()
+                .justify_end()
+                .gap(px(8.))
+                .child(button("关闭", false, move || s.modal.set(None)))
+                .child(button("继续试说", true, move || {
+                    s.modal.set(None);
+                    s.trying.set(true);
+                })),
+        )
+}
+
 fn bubble(s: Studio) -> View {
     let t = theme();
-    action("点这里试说一句", move || s.trying.set(true))
+    action("点这里试说一句", move || start_trial_or_prompt_permission(s))
         .absolute()
         .left(px(14.))
         .top(px(-32.))
@@ -404,7 +478,7 @@ fn demo_field(s: Studio, tab: usize, live: bool) -> View {
             |v| {
                 v.cursor_pointer()
                     .label(crate::i18n::t("现场试说").into_owned())
-                    .on_press(move || s.trying.set(true))
+                    .on_press(move || start_trial_or_prompt_permission(s))
                     .hover(move |v| {
                         v.border_color(rgb(t.accent))
                             .outline(px(2.))

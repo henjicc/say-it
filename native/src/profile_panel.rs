@@ -107,11 +107,7 @@ fn output_override_count(p: &Profile) -> usize {
                 + usize::from(p.polish_min_chars.is_some())
                 + usize::from(p.auto_intent.is_some())
         }
-        + if cfg!(windows) {
-            usize::from(p.inject_paste.is_some())
-        } else {
-            0
-        }
+        + usize::from(p.inject_paste.is_some())
 }
 
 fn asr_label(p: &Preferences, key: Option<&str>) -> String {
@@ -525,6 +521,22 @@ pub fn panel(s: Studio) -> View {
     }
     let editing = s.editing_profile;
     let sections = signal(std::collections::HashMap::<String, [bool; 3]>::new());
+    effect(move || {
+        if let Some(id) = editing.get()
+            && !sections.with_untracked(|m| m.contains_key(&id))
+            && let Some(prof) =
+                s.prefs.with_untracked(|p| p.profiles.iter().find(|v| v.id == id).cloned())
+        {
+            let init_sec = [
+                true,
+                model_override_count(&prof) > 0,
+                output_override_count(&prof) > 0,
+            ];
+            sections.update(|m| {
+                m.entry(id).or_insert(init_sec);
+            });
+        }
+    });
     let ids = computed(move || {
         s.prefs.with(|p| {
             p.profiles
@@ -723,6 +735,14 @@ fn profile_item(
                             if let Some(prof) = s.prefs.with_untracked(|p| {
                                 p.profiles.iter().find(|v| v.id == id).cloned()
                             }) {
+                                let init_sec = [
+                                    true,
+                                    model_override_count(&prof) > 0,
+                                    output_override_count(&prof) > 0,
+                                ];
+                                sections.update(|m| {
+                                    m.entry(id.clone()).or_insert(init_sec);
+                                });
                                 name_draft.set(prof.name);
                                 note_draft.set(prof.context_note.unwrap_or_default());
                             }
@@ -1149,7 +1169,7 @@ fn profile_item(
                                                                                 )
                                                                             })
                                                                         {
-                                                                            s.message.set(err);
+                                                                            s.shortcut_conflict.set(Some(err));
                                                                             return;
                                                                         }
                                                                         s.message.set(String::new());
@@ -1224,7 +1244,7 @@ fn profile_item(
                                                                             },
                                                                         );
                                                                     }
-                                                                    Err(e) => s.message.set(e),
+                                                                    Err(e) => s.shortcut_conflict.set(Some(e)),
                                                                 }
                                                             },
                                                         )),

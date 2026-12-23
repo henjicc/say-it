@@ -153,7 +153,7 @@ pub(crate) mod mac_perm {
     }
 }
 
-fn permission_callout(
+pub(crate) fn permission_callout(
     is_error: bool,
     heading: &'static str,
     desc: &'static str,

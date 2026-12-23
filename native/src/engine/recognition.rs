@@ -262,6 +262,7 @@ pub(super) fn punctuate(p: &Preferences, text: &str) -> Result<String, String> {
 pub(super) struct Output {
     pub finals: Vec<(Cue, Vec<Cue>)>,
     pub partial: Option<String>,
+    pub waiting_for_voice: Option<bool>,
 }
 impl Output {
     fn online(out: online::LocalAsrOutput, start: &mut u64, elapsed: u64) -> Self {
@@ -283,6 +284,7 @@ impl Output {
         Self {
             finals,
             partial: out.partial,
+            waiting_for_voice: None,
         }
     }
 }
@@ -314,6 +316,28 @@ impl Session {
                 !usage.uses_file_audio(),
             )?)),
         })
+    }
+    pub fn set_dynamic_vocabulary(&mut self, terms: Vec<String>) {
+        if terms.is_empty() {
+            return;
+        }
+        if let Self::Sentence(session) = self
+            && let Decoder::Gguf(gguf) = &mut session.recognizer
+            && gguf.supports_hotwords
+        {
+            for term in terms {
+                let t = term.trim();
+                if t.is_empty() {
+                    continue;
+                }
+                if gguf.words.len() >= 120 {
+                    break;
+                }
+                if !gguf.words.iter().any(|existing| existing.eq_ignore_ascii_case(t)) {
+                    gguf.words.push(t.to_owned());
+                }
+            }
+        }
     }
     pub fn accept(
         &mut self,
@@ -357,6 +381,7 @@ enum Decoder {
 
 struct Gguf {
     model: Arc<transcribe::TranscribeRecognizer>,
+    supports_hotwords: bool,
     words: Vec<String>,
     context: String,
     recent: String,
@@ -481,6 +506,7 @@ impl Sentence {
             Weights::Streaming(_) => unreachable!(),
             Weights::Gguf(loaded) => Decoder::Gguf(Box::new(Gguf {
                 model: loaded,
+                supports_hotwords: manifest.hotwords(),
                 words: if manifest.hotwords() {
                     p.asr_hotwords()
                 } else {

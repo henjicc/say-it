@@ -1571,6 +1571,19 @@ fn append_log_line(root: &Path, file_name: &str, line: &str) {
     }
 }
 
+/// 后台非 UI 线程记录单条脱敏运行诊断日志。
+pub(crate) fn record_bg_diag(tag: &str, meta: &str) {
+    let Some(root) = cached_effective_data_dir() else {
+        return;
+    };
+    let Ok(_write_guard) = try_enter_data_write() else {
+        return;
+    };
+    let stamp = chrono::Local::now().format("%H:%M:%S");
+    let entry = redact_diag_line(&format!("[{stamp}] [{tag}] {meta}"));
+    append_log_line(&root, RUNTIME_LOG_FILE, &entry);
+}
+
 /// 记录运行元数据日志；正文仅在用户显式开启且未过期的 30 分钟临时正文日志窗口内写入独立文件。
 pub(crate) fn record_diag(s: Studio, tag: &str, meta: &str, content: Option<&str>) {
     if s.preview {

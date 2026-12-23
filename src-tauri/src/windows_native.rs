@@ -267,6 +267,26 @@ pub(crate) fn wait_clipboard_restored() {
     drop(CLIPBOARD_RESTORE.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
 }
 
+// 供 native crate 通过 #[path] 复用剪贴板全格式备份/恢复；待 src-tauri 移除或统一 crate 后删除 allow。
+#[allow(dead_code)]
+pub(crate) struct ClipboardBackup(ClipboardSnapshot);
+
+// 供 native crate 通过 #[path] 复用，待统一 crate 后删除 allow。
+#[allow(dead_code)]
+pub(crate) fn backup_clipboard_snapshot() -> Result<ClipboardBackup, String> {
+    wait_clipboard_restored();
+    let clipboard = ClipboardGuard::open(HWND::default())?;
+    ClipboardSnapshot::capture(&clipboard).map(ClipboardBackup)
+}
+
+// 供 native crate 通过 #[path] 复用，待统一 crate 后删除 allow。
+#[allow(dead_code)]
+pub(crate) fn restore_clipboard_snapshot(backup: ClipboardBackup) -> Result<(), String> {
+    wait_clipboard_restored();
+    let clipboard = ClipboardGuard::open(HWND::default())?;
+    backup.0.restore(&clipboard)
+}
+
 /// 目标软件读到文字之前不能还原，否则它读到的是用户原来的内容，听写结果丢失。目标软件繁忙或
 /// 刚启动时，读取可能远晚于按键，没有可靠的固定等待时长。所以文字用延迟渲染交出：剪贴板上先只
 /// 登记格式，谁来读，系统才向粘贴窗口要数据（`WM_RENDERFORMAT`），借此知道目标软件读过了。

@@ -246,8 +246,8 @@ fn handle(s: Studio, event: Trigger) {
             )
         {
             s.stop()
-        } else if !event.options.direct {
-            crate::orb::show_busy_feedback(s);
+        } else {
+            crate::orb::show_busy_at(s, event.position);
         }
         return;
     }
@@ -271,7 +271,19 @@ fn handle(s: Studio, event: Trigger) {
         }
     };
     if event.options.direct {
+        if target.is_some() {
+            crate::orb::prepare_transient_direct(
+                s,
+                event.position,
+                target,
+                event.origin,
+                event.options,
+            );
+        }
         start();
+        if target.is_some() && !crate::orb::is_session_active() {
+            crate::orb::dismiss_transient_if_idle(s);
+        }
         return;
     }
     crate::orb::show_transient_armed(s, event.position, target, event.origin, event.options);

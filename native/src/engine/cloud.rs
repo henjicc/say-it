@@ -1651,6 +1651,7 @@ pub(super) struct Session {
     cancel: Arc<crate::cancellation::CancellationFlag>,
     start: u64,
     silence: Option<SilenceGate>,
+    waiting_reported: bool,
 }
 impl Process {
     pub(super) fn interpreter(
@@ -1788,6 +1789,7 @@ impl Session {
             cancel,
             start: 0,
             silence,
+            waiting_reported: false,
         })
     }
 
@@ -1900,6 +1902,8 @@ impl Session {
                         if let Some(gate) = self.silence.as_mut() {
                             gate.reset_silence();
                         }
+                        self.waiting_reported = true;
+                        out.waiting_for_voice = Some(true);
                         return Ok(out);
                     }
                     if let Err(err) = active.audio(pcm) {
@@ -1927,6 +1931,10 @@ impl Session {
                         return Err(err);
                     }
                 } else {
+                    if !self.waiting_reported && self.silence.is_some() {
+                        self.waiting_reported = true;
+                        out.waiting_for_voice = Some(true);
+                    }
                     if !pcm.is_empty() {
                         preroll.push_back(pcm.to_vec());
                         while preroll.len() > MAX_PREROLL_CHUNKS {
@@ -1943,6 +1951,10 @@ impl Session {
                         *connected_since = Some(Instant::now());
                         if let Some(gate) = self.silence.as_mut() {
                             gate.reset_silence();
+                        }
+                        if self.waiting_reported {
+                            self.waiting_reported = false;
+                            out.waiting_for_voice = Some(false);
                         }
                     }
                 }

@@ -569,3 +569,31 @@ pub fn page(s: Studio) -> View {
             })
         }))
 }
+
+pub(crate) fn probe_cursor_text_for_foreground(fg_hwnd: isize) -> Option<(String, bool)> {
+    use ::windows::Win32::Foundation::{HWND, POINT};
+    use ::windows::Win32::UI::WindowsAndMessaging::{
+        GA_ROOT, GetAncestor, GetCursorPos, IsHungAppWindow, WindowFromPoint,
+    };
+    if fg_hwnd == 0 {
+        return None;
+    }
+    let mut pt = POINT::default();
+    unsafe { GetCursorPos(&mut pt) }.ok()?;
+    let under = unsafe { WindowFromPoint(pt) };
+    if under.is_invalid() {
+        return None;
+    }
+    let root = unsafe { GetAncestor(under, GA_ROOT) };
+    let target_root = HWND(fg_hwnd as *mut std::ffi::c_void);
+    if root != target_root || unsafe { IsHungAppWindow(root) }.as_bool() {
+        return None;
+    }
+    match uia_point::pointed_by_uia(pt.x, pt.y) {
+        uia_point::UiaPointResult::Found(text, _) => {
+            let trimmed = text.trim();
+            (!trimmed.is_empty()).then(|| (trimmed.chars().take(200).collect(), true))
+        }
+        _ => None,
+    }
+}

@@ -84,6 +84,7 @@ struct Controller {
     configured: bool,
     permanent_visible: bool,
     transient_visible: bool,
+    busy_only: bool,
     session_active: bool,
     session_transient: bool,
     session_target: Option<Target>,
@@ -293,6 +294,7 @@ fn settle_to_rest(s: Studio) {
         let was_transient = ctrl.transient_visible || ctrl.session_transient;
         ctrl.session_active = false;
         ctrl.session_transient = false;
+        ctrl.busy_only = false;
         ctrl.session_target = None;
         ctrl.armed = None;
         ctrl.pending_submit = None;
@@ -348,7 +350,21 @@ pub(crate) fn should_drive_orb(s: Studio, origin: Origin) -> bool {
     }
     let permanent_enabled = s.prefs.with_untracked(|p| p.orb.enabled && !p.needs_setup)
         && s.modal.get_untracked() != Some(crate::onboarding::DIALOG);
-    permanent_enabled || CTRL.with(|cell| cell.borrow().transient_visible)
+    permanent_enabled
+        || CTRL.with(|cell| {
+            let ctrl = cell.borrow();
+            ctrl.transient_visible && !ctrl.busy_only
+        })
+}
+
+pub(crate) fn dismiss_transient_if_idle(s: Studio) {
+    let should_settle = CTRL.with(|cell| {
+        let ctrl = cell.borrow();
+        ctrl.transient_visible && !ctrl.session_active && ctrl.armed.is_none()
+    });
+    if should_settle {
+        settle_to_rest(s);
+    }
 }
 
 pub(crate) fn is_session_active() -> bool {
@@ -366,6 +382,7 @@ pub(crate) fn begin_session(s: Studio, target: Option<Target>) {
         ctrl.armed_epoch = ctrl.armed_epoch.wrapping_add(1);
         ctrl.armed = None;
         ctrl.pending_submit = None;
+        ctrl.busy_only = false;
         let transient = !permanent_enabled;
         if !ctrl.configured {
             ensure_configured(&mut ctrl, &prefs, None);
@@ -533,7 +550,7 @@ fn schedule_rearm_or_settle(s: Studio, epoch: u64, delay_ms: u64) {
 pub(crate) fn show_busy_feedback(s: Studio) {
     let (transient, epoch) = CTRL.with(|cell| {
         let mut ctrl = cell.borrow_mut();
-        if !ctrl.permanent_visible && !ctrl.transient_visible {
+        if ctrl.session_active || (!ctrl.permanent_visible && !ctrl.transient_visible) {
             return (false, 0);
         }
         ctrl.feedback_epoch = ctrl.feedback_epoch.wrapping_add(1);
@@ -544,6 +561,72 @@ pub(crate) fn show_busy_feedback(s: Studio) {
     }
     set_orb_phase(OrbPhase::Busy, transient, false, true);
     schedule_settle(s, epoch, ORB_BUSY_FEEDBACK_MS);
+}
+
+pub(crate) fn show_busy_at(s: Studio, cursor_pos: (i32, i32)) {
+    if s.preview || s.exiting.get() {
+        return;
+    }
+    let prefs = s.prefs.get_untracked();
+    let rect = cursor_near_rect(cursor_pos, prefs.orb.size);
+    let (transient, epoch) = CTRL.with(|cell| {
+        let mut ctrl = cell.borrow_mut();
+        if ctrl.session_active {
+            return (false, 0);
+        }
+        ctrl.feedback_epoch = ctrl.feedback_epoch.wrapping_add(1);
+        if !ctrl.permanent_visible && !ctrl.transient_visible {
+            ensure_configured(&mut ctrl, &prefs, Some(rect));
+            ctrl.transient_visible = true;
+            ctrl.busy_only = true;
+            show_orb_window();
+            (true, ctrl.feedback_epoch)
+        } else {
+            (ctrl.transient_visible, ctrl.feedback_epoch)
+        }
+    });
+    if epoch == 0 {
+        return;
+    }
+    set_orb_phase(OrbPhase::Busy, transient, false, true);
+    schedule_settle(s, epoch, ORB_BUSY_FEEDBACK_MS);
+}
+
+/// 鼠标手势处于「直接开始或停止」模式且常驻球关闭时，在光标附近弹出临时悬浮球承接本次会话。
+pub(crate) fn prepare_transient_direct(
+    s: Studio,
+    cursor_pos: (i32, i32),
+    target: Option<Target>,
+    origin: Origin,
+    options: MouseGestureOptions,
+) {
+    if s.preview || s.exiting.get() {
+        return;
+    }
+    let prefs = s.prefs.get_untracked();
+    let permanent_enabled = prefs.orb.enabled
+        && !prefs.needs_setup
+        && s.modal.get_untracked() != Some(crate::onboarding::DIALOG);
+    if permanent_enabled {
+        return;
+    }
+    let rect = cursor_near_rect(cursor_pos, prefs.orb.size);
+    CTRL.with(|cell| {
+        let mut ctrl = cell.borrow_mut();
+        ctrl.feedback_epoch = ctrl.feedback_epoch.wrapping_add(1);
+        ctrl.armed_epoch = ctrl.armed_epoch.wrapping_add(1);
+        ctrl.armed = None;
+        ctrl.pending_submit = None;
+        ensure_configured(&mut ctrl, &prefs, Some(rect));
+        ctrl.transient_visible = true;
+        ctrl.busy_only = false;
+        ctrl.last_transient_gesture = Some(ArmedGesture {
+            target,
+            origin,
+            options,
+        });
+        show_orb_window();
+    });
 }
 
 /// 鼠标晃动 / 连续点击处于「显示悬浮球，点击后开始」模式时，在光标附近弹出一颗待命原生 Direct2D 悬浮球。

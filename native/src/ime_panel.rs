@@ -1212,40 +1212,6 @@ pub fn panel(s: Studio) -> View {
                                         12.,
                                         t.fg,
                                     )),
-                                )
-                                .child(
-                                    toggle(
-                                        "AI 智能补全",
-                                        move || s.prefs.with(|p| p.ime.ai_completion_enabled),
-                                        move || {
-                                            s.prefs.update(|p| {
-                                                p.ime.ai_completion_enabled =
-                                                    !p.ime.ai_completion_enabled
-                                            })
-                                        },
-                                    )
-                                    .tooltip(line(
-                                        "输入停顿时结合上下文预测后续短语补全。",
-                                        12.,
-                                        t.fg,
-                                    )),
-                                )
-                                .child(
-                                    toggle(
-                                        "本地语法模型增强",
-                                        move || s.prefs.with(|p| p.ime.grammar_model_enabled),
-                                        move || {
-                                            s.prefs.update(|p| {
-                                                p.ime.grammar_model_enabled =
-                                                    !p.ime.grammar_model_enabled
-                                            })
-                                        },
-                                    )
-                                    .tooltip(line(
-                                        "使用本地轻量语法模型辅助候选长句排序。",
-                                        12.,
-                                        t.fg,
-                                    )),
                                 ),
                         )
                         .child(

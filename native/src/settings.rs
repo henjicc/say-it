@@ -397,7 +397,8 @@ fn dictation_profiles_migrate_legacy_snapshots_and_resolve_priority_safely() {
     let mut local_job = p.clone();
     let chat = p.profiles[0].clone();
     local_job.apply_dictation_profile(&chat);
-    assert!(!local_job.polish);
+    assert!(local_job.polish);
+    assert_eq!(local_job.level, 1);
     assert!(local_job.rules);
     assert_eq!(
         local_job.speech_model(Recognition::Dictation),
@@ -418,10 +419,25 @@ fn dictation_profiles_migrate_legacy_snapshots_and_resolve_priority_safely() {
     formal.redaction = Some(false);
     cloud_job.apply_dictation_profile(&formal);
     assert!(cloud_job.polish);
-    assert_eq!(cloud_job.level, 2);
+    assert_eq!(cloud_job.level, 0);
+    assert_eq!(cloud_job.polish_min_chars, 0);
     assert!(cloud_job.context_enabled());
     assert!(cloud_job.force_allow_blocked_context);
     assert!(cloud_job.allow_unredacted);
+
+    // 同键不同触发方式（单击 vs 长按）在 upgrade_profiles 中互不清空
+    let mut dual_mode = Preferences::default();
+    let mut p1 = Profile::preset_raw();
+    p1.shortcut_key = "f9".into();
+    p1.shortcut_hold = false;
+    let mut p2 = Profile::preset_formal_writing();
+    p2.shortcut_key = "f9".into();
+    p2.shortcut_hold = true;
+    dual_mode.profiles = vec![p1, p2];
+    dual_mode.upgrade_profiles();
+    assert_eq!(dual_mode.profiles[0].shortcut_key, "f9");
+    assert_eq!(dual_mode.profiles[1].shortcut_key, "f9");
+    assert!(dual_mode.profiles[1].shortcut_hold);
 
     // 4. 纯云端模式下方案中的本地模型覆写被忽略，维持纯云端隔离边界
     let mut pure_cloud = Preferences::default();

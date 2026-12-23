@@ -1849,10 +1849,13 @@ impl Studio {
         #[cfg(windows)]
         let output = self.output.get_untracked();
         #[cfg(windows)]
-        if let Some((target, origin)) = output
+        let orb_driven = !self.preview
+            && output.is_some_and(|(_, origin)| crate::orb::should_drive_orb(self, origin));
+        #[cfg(windows)]
+        if let Some((target, _origin)) = output
             && !self.preview
         {
-            if crate::orb::should_drive_orb(self, origin) {
+            if orb_driven {
                 crate::orb::begin_session(self, Some(target));
             } else {
                 crate::indicator::begin(&job);
@@ -1868,7 +1871,7 @@ impl Studio {
                 None
             };
         #[cfg(windows)]
-        let enter = self.prefs.with_untracked(|p| p.orb.auto_enter);
+        let enter = orb_driven && self.prefs.with_untracked(|p| p.orb.auto_enter);
         let result = std::thread::Builder::new()
             .name("sayit-local".into())
             .spawn(move || {
@@ -2095,11 +2098,7 @@ impl Studio {
                     let fallback = self.external_clipboard_fallback.replace(false);
                     let notice = self.external_notice.replace(None);
                     if orb_active {
-                        let auto_enter = self.prefs.with_untracked(|p| p.orb.auto_enter)
-                            && self
-                                .output
-                                .get_untracked()
-                                .is_some_and(|(_, o)| o != crate::delivery::Origin::Shortcut);
+                        let auto_enter = self.prefs.with_untracked(|p| p.orb.auto_enter);
                         crate::orb::finish_session(self, &Ok(text.clone()), false, fallback, auto_enter);
                         if fallback {
                             let prefs = self.prefs.get_untracked();
