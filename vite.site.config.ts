@@ -10,7 +10,7 @@ const pkgVersion = (JSON.parse(readFileSync(resolve(dirname, "package.json"), "u
 
 export default defineConfig({
   root: resolve(dirname, "site"),
-  base: "/",
+  base: "/t/sayit/",
   plugins: [
     react(),
     tailwindcss(),

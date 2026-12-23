@@ -299,7 +299,7 @@ export default function App() {
                       className="absolute inset-x-0 bottom-3 mx-auto w-fit text-[11px] leading-none no-underline transition-opacity hover:opacity-85 hover:underline sm:bottom-3.5"
                       style={{ color: "var(--si-fg-faint)" }}
                     >
-                      苏ICP备2026104281号-1
+                      苏ICP备2026104281号-2
                     </a>
                   </>
                 ) : (

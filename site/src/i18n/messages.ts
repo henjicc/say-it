@@ -271,7 +271,7 @@ export const MESSAGES: Record<Locale, SiteMessages> = {
     docTitle: "SayIt — More Than Voice Typing, All-in-One AI Voice Tool",
     backHome: "Back to Home",
     backHomeShort: "Home",
-    backHomeLabel: "Back to henjihenji.com",
+    backHomeLabel: "Back to henjicc.com",
     bilibiliLabel: "Bilibili Profile",
     heroBadgeLabel: "Open Source & Free",
     heroBadgeCta: "Star on GitHub",
