@@ -288,7 +288,7 @@ fn run_button(s: Studio) -> View {
             return stop_button(if stopping{"正在停止…"}else{"停止同传"},28.,move||s.stop()).disabled(stopping)
         }
         let unavailable=s.busy.get().is_some()||s.prefs.with(|p|p.interpreter().is_err());
-        let fg=if unavailable{t.faint}else{on_accent()};
+        let fg=if unavailable{t.muted}else{on_accent()};
         let v=action("开始同传",move||{
             let bus:Option<Bus>=if s.prefs.with_untracked(|p|p.interpret.route.obs()){
                 let Some(tx)=s.broadcast.audio.get()else{s.message.set("OBS 译音源尚未就绪，请检查连接".into());return};
@@ -296,7 +296,11 @@ fn run_button(s: Studio) -> View {
             }else{None};
             s.start(Page::Assistant,engine::Source::Interpret(bus))
         });
-        let v=if unavailable{v.bg(rgb(t.well)).disabled(true)}else{primary_face(v)};
+        let v=if unavailable{
+            v.bg(rgb(t.strong)).disabled(true).disabled_style(|d| d.opacity(1.))
+        }else{
+            primary_face(v)
+        };
         v.h(px(28.)).child(glyph("M9 9a4 4 0 0 0 0 6M15 9a4 4 0 0 1 0 6M5 5a10 10 0 0 0 0 14M19 5a10 10 0 0 1 0 14M11 12h2",fg,14.))
          .child(line("开始同传",12.,fg))
     }))

@@ -1838,7 +1838,7 @@ fn nodes(
                                         .when(cfg!(windows) && page == Dictation && id == 7, |v| {
                                             #[cfg(windows)]
                                             {
-                                                v.child(crate::ime_panel::beta_pill())
+                                                v.gap(px(6.)).px(px(8.)).child(crate::ime_panel::beta_pill())
                                             }
                                             #[cfg(not(windows))]
                                             {

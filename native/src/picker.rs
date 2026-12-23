@@ -1025,7 +1025,8 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
     let inline = inline || kind == Picker::ClickCount;
     let compare = matches!(kind, Picker::Compare(_));
     let standalone = compare
-        || (kind == Picker::UiLocale && s.modal.get_untracked() == Some(crate::onboarding::DIALOG))
+        || (matches!(kind, Picker::UiLocale | Picker::Microphone)
+            && s.modal.get_untracked() == Some(crate::onboarding::DIALOG))
         || matches!(
             kind,
             Picker::HistoryType | Picker::HistoryStatus | Picker::Run | Picker::Ignored(..)

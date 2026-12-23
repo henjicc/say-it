@@ -2971,9 +2971,73 @@ impl Guide {
                     )
                 }))
         };
+        let action_state = computed(move || {
+            let cur = step.get();
+            let finish = cur == 6;
+            let agent_ready = if finish && self.assistant_source.get() == 0 {
+                let spec =
+                    ASSISTANT_AGENTS[self.agent_idx.get().min(ASSISTANT_AGENTS.len() - 1)];
+                self.acp_presets
+                    .with(|list| list.iter().any(|p| p.id == spec.id && p.detected))
+                    || s.prefs.with(|p| {
+                        p.custom_providers
+                            .iter()
+                            .any(|c| c.kind == format!("acp:{}", spec.id))
+                    })
+            } else {
+                true
+            };
+            let cloud_ready = if finish && self.assistant_source.get() == 1 {
+                let spec = ASSISTANT_CLOUDS
+                    [self.assistant_cloud_idx.get().min(ASSISTANT_CLOUDS.len() - 1)];
+                s.prefs.with(|p| p.asr_keys.contains(spec.provider_id))
+                    || !self.assistant_cloud_key.with(|k| k.trim().is_empty())
+            } else {
+                true
+            };
+            let mic_blocked = cur == 1 && self.mic_denied.get();
+            let mac_ax_blocked = cfg!(target_os = "macos") && cur == 1 && !self.mac_ax_ok.get();
+            let mac_caps_blocked = cfg!(target_os = "macos")
+                && cur == 5
+                && !self.mac_input_ok.get()
+                && s.prefs
+                    .with(|p| p.shortcuts.0[0].key.eq_ignore_ascii_case("capslock"));
+            let blocked = mic_blocked
+                || mac_ax_blocked
+                || mac_caps_blocked
+                || missing.get()
+                || s.recording_key.get().is_some()
+                || (finish && (!agent_ready || !cloud_ready));
+            let hint_text: Option<&'static str> = if mic_blocked {
+                Some("请先开启系统麦克风权限")
+            } else if mac_ax_blocked {
+                Some("请先授予辅助功能权限，才能自动上屏")
+            } else if mac_caps_blocked {
+                Some("使用 CapsLock 需授予输入监控权限，或改选其他按键")
+            } else if missing.get() && !can_skip_local.get() {
+                Some("请先下载所需本地模型")
+            } else if finish && !agent_ready {
+                Some("请先安装或检测选中的 Agent")
+            } else if finish && !cloud_ready {
+                Some("请先填写云端 API Key")
+            } else {
+                None
+            };
+            (finish, blocked, hint_text)
+        });
         view()
-            .pt(px(20.))
-            .gap(px(8.))
+            .pt(px(14.))
+            .gap(px(6.))
+            .child(dynamic(move || {
+                let (_, _, hint_text) = action_state.get();
+                match hint_text {
+                    Some(hint) => view()
+                        .flex_row()
+                        .justify_end()
+                        .child(line(hint, 12., t.faint).truncate()),
+                    None => view().h(px(0.)),
+                }
+            }))
             .when(compact, |v| v.child(view().items_center().child(dots())))
             .child(
                 view()
@@ -3017,7 +3081,6 @@ impl Guide {
                             .flex_row()
                             .justify_end()
                             .items_center()
-                            .flex_wrap()
                             .gap(px(8.))
                             .child(when(
                                 move || can_skip_local.get(),
@@ -3031,85 +3094,19 @@ impl Guide {
                                 move || button("暂不启用", false, move || self.finish(false)),
                             ))
                             .child(dynamic(move || {
-                                let cur = step.get();
-                                let finish = cur == 6;
-                                let agent_ready = if finish && self.assistant_source.get() == 0 {
-                                    let spec = ASSISTANT_AGENTS
-                                        [self.agent_idx.get().min(ASSISTANT_AGENTS.len() - 1)];
-                                    self.acp_presets
-                                        .with(|list| {
-                                            list.iter().any(|p| p.id == spec.id && p.detected)
-                                        })
-                                        || s.prefs.with(|p| {
-                                            p.custom_providers
-                                                .iter()
-                                                .any(|c| c.kind == format!("acp:{}", spec.id))
-                                        })
-                                } else {
-                                    true
-                                };
-                                let cloud_ready = if finish && self.assistant_source.get() == 1 {
-                                    let spec = ASSISTANT_CLOUDS[self
-                                        .assistant_cloud_idx
-                                        .get()
-                                        .min(ASSISTANT_CLOUDS.len() - 1)];
-                                    s.prefs.with(|p| p.asr_keys.contains(spec.provider_id))
-                                        || !self.assistant_cloud_key.with(|k| k.trim().is_empty())
-                                } else {
-                                    true
-                                };
-                                let mic_blocked = cur == 1 && self.mic_denied.get();
-                                let mac_ax_blocked = cfg!(target_os = "macos")
-                                    && cur == 1
-                                    && !self.mac_ax_ok.get();
-                                let mac_caps_blocked = cfg!(target_os = "macos")
-                                    && cur == 5
-                                    && !self.mac_input_ok.get()
-                                    && s.prefs.with(|p| {
-                                        p.shortcuts.0[0].key.eq_ignore_ascii_case("capslock")
-                                    });
-                                let blocked = mic_blocked
-                                    || mac_ax_blocked
-                                    || mac_caps_blocked
-                                    || missing.get()
-                                    || s.recording_key.get().is_some()
-                                    || (finish && (!agent_ready || !cloud_ready));
-                                let hint_text = if mic_blocked {
-                                    Some("请先开启系统麦克风权限")
-                                } else if mac_ax_blocked {
-                                    Some("请先授予辅助功能权限，才能自动上屏")
-                                } else if mac_caps_blocked {
-                                    Some("使用 CapsLock 需授予输入监控权限，或改选其他按键")
-                                } else if missing.get() && !can_skip_local.get() {
-                                    Some("请先下载所需本地模型")
-                                } else if finish && !agent_ready {
-                                    Some("请先安装或检测选中的 Agent")
-                                } else if finish && !cloud_ready {
-                                    Some("请先填写云端 API Key")
-                                } else {
-                                    None
-                                };
-                                view()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(8.))
-                                    .when_some(hint_text, |v, hint| {
-                                        v.child(line(hint, 12., t.faint).truncate())
-                                    })
-                                    .child(
-                                        button(
-                                            if finish {
-                                                "启用并开始使用"
-                                            } else {
-                                                "下一步 →"
-                                            },
-                                            true,
-                                            move || self.next(),
-                                        )
-                                        .h(px(36.))
-                                        .px(px(if compact { 10. } else { 20. }))
-                                        .disabled(move || blocked),
-                                    )
+                                let (finish, blocked, _) = action_state.get();
+                                button(
+                                    if finish {
+                                        "启用并开始使用"
+                                    } else {
+                                        "下一步 →"
+                                    },
+                                    true,
+                                    move || self.next(),
+                                )
+                                .h(px(36.))
+                                .px(px(if compact { 10. } else { 20. }))
+                                .disabled(move || blocked)
                             })),
                     ),
             )

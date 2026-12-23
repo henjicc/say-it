@@ -82,9 +82,14 @@ const addIcon = (id, sdkKey, useModelIcon = false) => {
     ? (findModelIcon(sdkKey) || findProviderIcon(sdkKey))
     : (findProviderIcon(sdkKey) || findModelIcon(sdkKey))
   if (asset) {
-    icons[id] = ['light', 'dark'].map((theme) =>
-      renderBrandIconSvg(asset, { theme, variant: 'color', idPrefix: `brand-${id.replace(/[^a-z0-9]/gi, '-')}` })
-    )
+    icons[id] = ['light', 'dark'].map((theme) => {
+      const ink = theme === 'dark' ? '#f4f4f5' : '#18181b'
+      return renderBrandIconSvg(asset, {
+        theme,
+        variant: 'color',
+        idPrefix: `brand-${id.replace(/[^a-z0-9]/gi, '-')}`,
+      }).replaceAll('currentColor', ink)
+    })
   }
 }
 
