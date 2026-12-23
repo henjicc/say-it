@@ -85,6 +85,12 @@ pub struct Preferences {
     #[cfg(any(windows, target_os = "macos"))]
     #[serde(default)]
     pub developer_mode: bool,
+    #[serde(default)]
+    pub ignored_model_updates: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    pub hidden_builtin_providers: Vec<String>,
+    #[serde(default)]
+    pub remote_llm_models: std::collections::BTreeMap<String, Vec<String>>,
     #[cfg(any(windows, target_os = "macos"))]
     #[serde(skip)]
     pub active_profile_context_note: Option<String>,
@@ -1274,12 +1280,42 @@ impl Recognition {
         }
     }
 }
+fn deserialize_compare_slots<'de, D>(deserializer: D) -> Result<Vec<Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = <Vec<Option<String>> as serde::Deserialize>::deserialize(deserializer)?;
+    Ok(raw
+        .into_iter()
+        .map(|opt| {
+            opt.and_then(|s| {
+                let t = s.trim();
+                if t.is_empty() {
+                    return None;
+                }
+                let mapped = match t {
+                    "Paraformer" => SpeechModel::Paraformer.key(),
+                    "SenseVoice" => SpeechModel::SenseVoice.key(),
+                    "FunAsr" => SpeechModel::FunAsr.key(),
+                    "Cohere" => SpeechModel::Cohere.key(),
+                    "Qwen17" => SpeechModel::Qwen17.key(),
+                    "CohereNano" => SpeechModel::CohereNano.key(),
+                    "Qwen06" => SpeechModel::Qwen06.key(),
+                    _ => return Some(t.to_owned()),
+                };
+                Some(mapped.to_owned())
+            })
+        })
+        .collect())
+}
+
 #[cfg(any(windows, target_os = "macos"))]
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct Comparison {
     pub upload: bool,
-    pub slots: Vec<Option<SpeechModel>>,
+    #[serde(deserialize_with = "deserialize_compare_slots")]
+    pub slots: Vec<Option<String>>,
 }
 #[cfg(any(windows, target_os = "macos"))]
 impl Default for Comparison {
@@ -1304,10 +1340,15 @@ impl Comparison {
             Recognition::Dictation
         }
     }
-    pub fn models(&self) -> impl Iterator<Item = SpeechModel> + '_ {
-        SpeechModel::ALL
-            .into_iter()
-            .filter(|&model| self.slots.contains(&Some(model)))
+    pub fn models(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for key in self.slots.iter().flatten() {
+            let trimmed = key.trim();
+            if !trimmed.is_empty() && !out.iter().any(|x| x == trimmed) {
+                out.push(trimmed.to_owned());
+            }
+        }
+        out
     }
 }
 

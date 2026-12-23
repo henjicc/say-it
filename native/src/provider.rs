@@ -256,6 +256,34 @@ pub(crate) fn secret_field(
                     .right(px(5.)),
                 ),
         )
+        .child(when(saved, move || {
+            action("清除密钥", move || {
+                let owner_id = id.get();
+                let acc = account();
+                if let Err(e) = services::update_models_and_delete_credential(
+                    s,
+                    Some(&acc),
+                    |p| {
+                        p.asr_keys.remove(&owner_id);
+                        if owner_id == "bailian" {
+                            p.clear_bailian_vocab_binding();
+                        }
+                        p.sync_provider_services();
+                    },
+                ) {
+                    s.message.set(e);
+                } else {
+                    hide_reveal();
+                    draft.set(zeroize::Zeroizing::new(String::new()));
+                    s.message.set("已清除密钥".into());
+                }
+            })
+            .h(px(28.))
+            .px(px(6.))
+            .rounded(px(6.))
+            .disabled(move || s.mode_locked())
+            .child(line("清除", 12., RED))
+        }))
 }
 
 pub(crate) fn api_key(
@@ -508,7 +536,7 @@ fn provider_llm_entries(
         }
     } else {
         for rec in recommended_llm_models(adapter) {
-            if seen.insert(rec.id.clone()) {
+            if !services::is_hidden_llm_model(adapter, &rec.id) && seen.insert(rec.id.clone()) {
                 out.push(LlmEntry {
                     id: rec.id.clone(),
                     label: rec.label.clone(),
@@ -520,10 +548,31 @@ fn provider_llm_entries(
             }
         }
     }
+    if let Some(remote) = p.remote_llm_models.get(provider_id) {
+        for raw in remote {
+            let id = raw.trim();
+            if !id.is_empty()
+                && !services::is_hidden_llm_model(adapter, id)
+                && seen.insert(id.to_owned())
+            {
+                out.push(LlmEntry {
+                    id: id.to_owned(),
+                    label: id.to_owned(),
+                    shown_by_default: false,
+                    user_added: false,
+                    acp_options: Vec::new(),
+                    acp_default_reasoning: String::new(),
+                });
+            }
+        }
+    }
     if let Some(manual) = p.provider_models.get(provider_id) {
         for raw in manual {
             let id = raw.trim();
-            if !id.is_empty() && seen.insert(id.to_owned()) {
+            if !id.is_empty()
+                && !services::is_hidden_llm_model(adapter, id)
+                && seen.insert(id.to_owned())
+            {
                 out.push(LlmEntry {
                     id: id.to_owned(),
                     label: id.to_owned(),
@@ -692,6 +741,8 @@ fn llm_group(
         })
     };
     let can_config_cloud_thinking = !is_acp && adp.get() != "ppio";
+    let refreshing_remote = signal(false);
+    let last_synced = signal(String::new());
 
     view()
         .child(
@@ -710,6 +761,108 @@ fn llm_group(
                         .gap(px(10.))
                         .when(!is_acp, |v| {
                             v.child(line("每百万 token 输入 / 输出", 11.5, t.subtle))
+                                .child(dynamic(move || {
+                                    let ts = last_synced.get();
+                                    if ts.is_empty() {
+                                        view()
+                                    } else {
+                                        view().child(line(format!("上次同步 {ts}"), 11.5, t.faint))
+                                    }
+                                }))
+                                .child(
+                                    action("刷新模型", move || {
+                                        if s.preview || refreshing_remote.get_untracked() || !untracked(ready) {
+                                            return;
+                                        }
+                                        let id_now = pid.get();
+                                        let adapter_now = adp.get();
+                                        let (ep, acc, ws) = s.prefs.with_untracked(|p| {
+                                            let cp = p.custom_providers.iter().find(|c| c.id == id_now);
+                                            let ep = cp
+                                                .map(|c| {
+                                                    if !c.endpoint.trim().is_empty() {
+                                                        c.endpoint.clone()
+                                                    } else {
+                                                        services::official_llm_endpoint(c.adapter())
+                                                            .unwrap_or_default()
+                                                            .to_owned()
+                                                    }
+                                                })
+                                                .or_else(|| {
+                                                    services::official_llm_endpoint(&adapter_now)
+                                                        .map(str::to_owned)
+                                                })
+                                                .unwrap_or_default();
+                                            let acc = if let Some(c) = cp {
+                                                if c.kind == "llm:custom" {
+                                                    services::custom_endpoint_account(&c.id, &c.endpoint)
+                                                } else {
+                                                    cloud::account(&c.id)
+                                                }
+                                            } else if id_now == "volcengine" {
+                                                cloud::account_field("volcengine", "arkApiKey")
+                                            } else {
+                                                cloud::account(&id_now)
+                                            };
+                                            let ws = p.bailian_workspace_id().map(str::to_owned);
+                                            (ep, acc, ws)
+                                        });
+                                        if ep.is_empty() {
+                                            s.message.set("当前供应商暂不支持自动刷新远端模型列表".into());
+                                            return;
+                                        }
+                                        refreshing_remote.set(true);
+                                        let dir = services::directory();
+                                        spawn(async move {
+                                            let res = nsh_core::element::blocking(move || {
+                                                crate::engine::local_runtime()?.block_on(
+                                                    services::fetch_remote_llm_models(
+                                                        &ep,
+                                                        dir,
+                                                        &acc,
+                                                        &adapter_now,
+                                                        ws.as_deref(),
+                                                    ),
+                                                )
+                                            })
+                                            .await
+                                            .map_err(|e| e.to_string())
+                                            .and_then(|r| r);
+                                            refreshing_remote.try_set(false);
+                                            match res {
+                                                Ok(models) => {
+                                                    let count = models.len();
+                                                    s.update_models(|p| {
+                                                        p.remote_llm_models
+                                                            .insert(id_now.clone(), models);
+                                                        p.sync_provider_services();
+                                                    });
+                                                    let stamp = chrono::Local::now().format("%H:%M").to_string();
+                                                    last_synced.try_set(stamp);
+                                                    s.message.try_set(format!("已同步 {count} 个远端模型"));
+                                                }
+                                                Err(e) => {
+                                                    s.message.try_set(e);
+                                                }
+                                            }
+                                        });
+                                    })
+                                    .disabled(move || !ready() || refreshing_remote.get() || s.mode_locked())
+                                    .opacity(move || if ready() { 1.0_f32 } else { 0.45 })
+                                    .child(
+                                        text(move || {
+                                            crate::i18n::t(if refreshing_remote.get() {
+                                                "刷新中…"
+                                            } else {
+                                                "刷新模型"
+                                            })
+                                            .into_owned()
+                                        })
+                                        .font_family(FONT)
+                                        .text_color(rgb(t.muted))
+                                        .text_size(px(12.)),
+                                    ),
+                                )
                         })
                         .child(
                             action("添加大模型", move || {
@@ -820,6 +973,25 @@ fn llm_group(
                                     .tooltip(line(&entry.id, 12., t.fg)),
                             )
                             .when(user_added, |v| v.child(line("手动", 11.5, t.faint)))
+                            .when(
+                                !is_acp
+                                    && s.prefs.with(|p| {
+                                        p.remote_llm_models.get(&id).is_some_and(|list| {
+                                            !list.is_empty()
+                                                && !list.iter().any(|r| r == &entry.id)
+                                        })
+                                    }),
+                                |v| {
+                                    v.child(
+                                        view()
+                                            .rounded(px(4.))
+                                            .bg(rgb(blend(t.bg, t.warn, 16)))
+                                            .px(px(5.))
+                                            .py(px(1.))
+                                            .child(line("远端已移除", 11., t.warn)),
+                                    )
+                                },
+                            )
                             .when(!shown, |v| {
                                 v.child(
                                     view()
@@ -911,20 +1083,12 @@ fn llm_group(
                                 if untracked(disabled) {
                                     return;
                                 }
-                                if shown {
-                                    let svc_id =
-                                        format!("provider:{}:{}", pid.get(), mid_toggle);
-                                    let is_default = s.prefs.with_untracked(|p| {
+                                let is_default = shown
+                                    && s.prefs.with_untracked(|p| {
+                                        let svc_id =
+                                            format!("provider:{}:{}", pid.get(), mid_toggle);
                                         p.default_service().is_some_and(|svc| svc.id == svc_id)
                                     });
-                                    if is_default {
-                                        s.message.set(
-                                            "这个模型正被用作默认大模型，请先在「用途」里换掉。"
-                                                .into(),
-                                        );
-                                        return;
-                                    }
-                                }
                                 let key = application::Preferences::llm_visibility_key(
                                     &pid.get(),
                                     &mid_toggle,
@@ -933,6 +1097,9 @@ fn llm_group(
                                     p.asr_visibility.insert(key, !shown);
                                     p.sync_provider_services();
                                 });
+                                if is_default {
+                                    s.message.set("已隐藏原默认模型，可在供应商列表重新开启或在「用途」重选".into());
+                                }
                             },
                         )
                         .disabled(disabled),
@@ -950,6 +1117,12 @@ pub fn panel(s: Studio, tab: usize, all: bool) -> View {
     let has_asr = cloud::models().any(|m| m.provider_id == id);
     let has_translation = cloud::translations().any(|m| m.provider == id);
     let has_llm = services::official_llm_endpoint(adapter).is_some();
+    let has_live_interpret = s.prefs.with_untracked(|p| {
+        p.extensions.iter().any(|ext| {
+            ext.credential_provider.as_deref() == Some(id)
+                && ext.models.iter().any(|m| m.category == "liveInterpret")
+        })
+    });
 
     let count = move || {
         s.prefs.with(|p| {
@@ -1000,6 +1173,9 @@ pub fn panel(s: Studio, tab: usize, all: bool) -> View {
     if has_llm {
         cat_kinds.push("llm");
     }
+    if has_live_interpret {
+        cat_kinds.push("liveInterpret");
+    }
     let show_cat_tabs = !all && cat_kinds.len() > 1;
     let show_kind = move |target: &'static str| -> bool {
         if all || !show_cat_tabs {
@@ -1018,6 +1194,9 @@ pub fn panel(s: Studio, tab: usize, all: bool) -> View {
         }
         if has_llm {
             list.push("llm");
+        }
+        if has_live_interpret {
+            list.push("liveInterpret");
         }
         list.get(idx - 1).copied() == Some(target)
     };
@@ -1093,8 +1272,22 @@ pub fn panel(s: Studio, tab: usize, all: bool) -> View {
                         if has_llm {
                             labels.push(format!("大模型 {llm_n}"));
                         }
+                        if has_live_interpret {
+                            let li_n = s.prefs.with(|p| {
+                                p.extensions
+                                    .iter()
+                                    .filter(|ext| ext.credential_provider.as_deref() == Some(id))
+                                    .flat_map(|ext| ext.models.iter())
+                                    .filter(|m| {
+                                        m.category == "liveInterpret"
+                                            && p.asr_visibility.get(&m.id).copied().unwrap_or(true)
+                                    })
+                                    .count()
+                            });
+                            labels.push(format!("同声传译 {li_n}"));
+                        }
                         let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
-                        let width = (refs.len() as f32 * 64. + 12.).min(290.);
+                        let width = (refs.len() as f32 * 68. + 12.).min(360.);
                         view().w(px(width)).max_w(relative(1.)).child(segments(
                             &refs,
                             move || category.get(),
@@ -1274,7 +1467,93 @@ pub fn panel(s: Studio, tab: usize, all: bool) -> View {
                 move || llm_group(s, id.to_owned(), adapter.to_owned(), false, query),
             ))
         })
+        .when(!all && has_live_interpret, |v| {
+            v.child(when(
+                move || show_kind("liveInterpret"),
+                move || {
+                    view()
+                        .child(group("同声传译模型").pt(px(28.)).pb(px(4.)))
+                        .child(dynamic(move || {
+                            let q = query.get();
+                            let items: Vec<(String, String)> = s.prefs.with(|p| {
+                                p.extensions
+                                    .iter()
+                                    .filter(|ext| ext.credential_provider.as_deref() == Some(id))
+                                    .flat_map(|ext| ext.models.iter())
+                                    .filter(|m| {
+                                        m.category == "liveInterpret"
+                                            && matches_query(&q, &m.label, &m.id)
+                                    })
+                                    .map(|m| (m.id.clone(), m.label.clone()))
+                                    .collect()
+                            });
+                            view().children(items.into_iter().map(|(mid, label)| {
+                                let disabled = move || {
+                                    s.mode_locked() || !s.prefs.with(|p| p.asr_keys.contains(id))
+                                };
+                                let mid_slot = stored(mid);
+                                let checked = move || {
+                                    s.prefs.with(|p| {
+                                        p.asr_visibility.get(&mid_slot.get()).copied().unwrap_or(true)
+                                    })
+                                };
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .min_h(px(42.))
+                                    .gap(px(10.))
+                                    .mx(px(-8.))
+                                    .px(px(8.))
+                                    .rounded(px(6.))
+                                    .hover(move |v| v.bg(rgb(t.hover)))
+                                    .opacity(move || if disabled() { 0.5_f32 } else { 1. })
+                                    .child(line(&label, 13.5, t.fg).truncate().min_w(px(0.)).flex_1())
+                                    .child(
+                                        switch(&label, checked, move || {
+                                            let next = !untracked(checked);
+                                            s.prefs.update(|p| {
+                                                p.asr_visibility.insert(mid_slot.get(), next);
+                                            });
+                                        })
+                                        .disabled(disabled),
+                                    )
+                            }))
+                        }))
+                },
+            ))
+        })
         .when(!all && id == "bailian", |v| v.child(advanced(s)))
+        .when(
+            !all && matches!(
+                id,
+                "llm-deepseek" | "llm-mimo" | "llm-bigmodel" | "llm-minimax" | "llm-gemini"
+            ),
+            |v| {
+                v.child(
+                    view()
+                        .pt(px(20.))
+                        .border_t_1()
+                        .border_color(rgb(t.line))
+                        .items_end()
+                        .child(
+                            action("移除供应商", move || {
+                                s.update_models(|p| {
+                                    if !p.hidden_builtin_providers.iter().any(|h| h == id) {
+                                        p.hidden_builtin_providers.push(id.to_owned());
+                                    }
+                                    p.sync_provider_services();
+                                });
+                                s.tab.set(0);
+                                s.message.set("已移除该供应商（凭据已保留，可随时重新添加）".into());
+                            })
+                            .h(px(28.))
+                            .px(px(10.))
+                            .rounded(px(6.))
+                            .child(line("移除此供应商", 12., RED)),
+                        ),
+                )
+            },
+        )
 }
 
 /// 异步探测 ACP 本地 Agent 连通性与可用模型（单次短命进程，结果回写至 `custom_providers`）。
@@ -1402,9 +1681,10 @@ fn acp_connection_group(s: Studio, cp_id: String, simple: bool) -> View {
     let persist_advanced = move || {
         let next_cmd = cmd_draft.get_untracked().trim().to_owned();
         let next_args = application::parse_cli_args(&args_draft.get_untracked());
+        let id_now = pid.get();
+        let mut changed = false;
         s.prefs.update(|p| {
-            let mut changed = false;
-            if let Some(cp) = p.custom_providers.iter_mut().find(|c| c.id == pid.get()) {
+            if let Some(cp) = p.custom_providers.iter_mut().find(|c| c.id == id_now) {
                 if cp.command != next_cmd || cp.args != next_args {
                     cp.command = next_cmd;
                     cp.args = next_args;
@@ -1412,9 +1692,12 @@ fn acp_connection_group(s: Studio, cp_id: String, simple: bool) -> View {
                 }
             }
             if changed {
-                p.revoke_vision_consent_for_provider(&pid.get());
+                p.revoke_vision_consent_for_provider(&id_now);
             }
         });
+        if changed {
+            cloud::acp_invalidate_provider(&id_now);
+        }
     };
 
     view()
@@ -1617,13 +1900,16 @@ fn acp_connection_group(s: Studio, cp_id: String, simple: bool) -> View {
                     row(
                         "后台常驻",
                         switch("后台常驻", move || keep_loaded, move || {
+                            let next = !keep_loaded;
+                            let id_now = pid.get();
                             s.prefs.update(|p| {
                                 if let Some(target) =
-                                    p.custom_providers.iter_mut().find(|c| c.id == pid.get())
+                                    p.custom_providers.iter_mut().find(|c| c.id == id_now)
                                 {
-                                    target.keep_loaded = !target.keep_loaded;
+                                    target.keep_loaded = next;
                                 }
                             });
+                            cloud::acp_set_keep_loaded(&id_now, next);
                         })
                         .disabled(move || s.mode_locked()),
                     )
@@ -2142,7 +2428,7 @@ pub fn llm_picker_dialog(s: Studio) -> View {
                                     .when(entry.label != entry.id, |v| {
                                         v.child(
                                             text(entry.id.clone())
-                                                .font_family("Consolas, monospace")
+                                                .font_family(MONO_FONT)
                                                 .text_size(px(11.))
                                                 .text_color(rgb(t.faint))
                                                 .truncate(),
@@ -2151,25 +2437,20 @@ pub fn llm_picker_dialog(s: Studio) -> View {
                             )
                             .when(price.is_some(), |v| v.child(price_badge(price)))
                             .child(switch(&entry.label, move || shown, move || {
-                                if shown {
-                                    let svc_id = format!("provider:{pid_item}:{mid}");
-                                    let is_default = s.prefs.with_untracked(|p| {
+                                let is_default = shown
+                                    && s.prefs.with_untracked(|p| {
+                                        let svc_id = format!("provider:{pid_item}:{mid}");
                                         p.default_service().is_some_and(|svc| svc.id == svc_id)
                                     });
-                                    if is_default {
-                                        s.message.set(
-                                            "这个模型正被用作默认大模型，请先在「用途」里换掉。"
-                                                .into(),
-                                        );
-                                        return;
-                                    }
-                                }
                                 let key =
                                     application::Preferences::llm_visibility_key(&pid_item, &mid);
                                 s.update_models(|p| {
                                     p.asr_visibility.insert(key, !shown);
                                     p.sync_provider_services();
                                 });
+                                if is_default {
+                                    s.message.set("已隐藏原默认模型，可在供应商模型列表重新开启或在「用途」重选".into());
+                                }
                             }))
                     }))
                 }),
@@ -2227,40 +2508,39 @@ pub fn remove_provider_dialog(s: Studio) -> View {
                     }))
                     .child(
                         action("删除供应商", move || {
-                            let old_account = s.prefs.with_untracked(|p| {
-                                p.custom_providers
-                                    .iter()
-                                    .find(|c| c.id == cid_confirm)
-                                    .and_then(|cp| {
-                                        if cp.is_acp() {
-                                            None
-                                        } else if cp.kind == "llm:custom" {
-                                            Some(services::custom_endpoint_account(
-                                                &cp.id,
-                                                &cp.endpoint,
-                                            ))
-                                        } else {
-                                            Some(cloud::account(&cp.id))
-                                        }
-                                    })
+                            let (cred_keys, is_acp) = s.prefs.with_untracked(|p| {
+                                let Some(cp) =
+                                    p.custom_providers.iter().find(|c| c.id == cid_confirm)
+                                else {
+                                    return (Vec::new(), false);
+                                };
+                                let keys = if cp.is_acp() {
+                                    Vec::new()
+                                } else if cp.kind == "llm:custom" {
+                                    vec![services::custom_endpoint_account(&cp.id, &cp.endpoint)]
+                                } else {
+                                    vec![cloud::account(&cp.id)]
+                                };
+                                (keys, cp.is_acp())
                             });
-                            if let Err(e) = services::update_models_and_delete_credential(
-                                s,
-                                old_account.as_deref(),
-                                |p| {
-                                    p.custom_providers.retain(|c| c.id != cid_confirm);
-                                    p.provider_models.remove(&cid_confirm);
-                                    p.provider_config.remove(&cid_confirm);
-                                    p.asr_keys.remove(&cid_confirm);
-                                    p.revoke_vision_consent_for_provider(&cid_confirm);
-                                    let prefix = format!("llm:{cid_confirm}:");
-                                    p.asr_visibility.retain(|k, _| !k.starts_with(&prefix));
-                                    p.llm_thinking.retain(|k, _| !k.starts_with(&prefix));
-                                    p.sync_provider_services();
-                                },
-                            ) {
-                                s.message.set(e);
-                                return;
+                            // 自定义供应商携带随机 UUID，删除后不会复用旧 ID；同步清理凭据、远端缓存与 ACP 驻留进程。
+                            s.update_models(|p| {
+                                p.custom_providers.retain(|c| c.id != cid_confirm);
+                                p.provider_models.remove(&cid_confirm);
+                                p.remote_llm_models.remove(&cid_confirm);
+                                p.provider_config.remove(&cid_confirm);
+                                p.asr_keys.remove(&cid_confirm);
+                                p.revoke_vision_consent_for_provider(&cid_confirm);
+                                let prefix = format!("llm:{cid_confirm}:");
+                                p.asr_visibility.retain(|k, _| !k.starts_with(&prefix));
+                                p.llm_thinking.retain(|k, _| !k.starts_with(&prefix));
+                                p.sync_provider_services();
+                            });
+                            if !cred_keys.is_empty() {
+                                services::delete_credential_keys(&cred_keys);
+                            }
+                            if is_acp {
+                                cloud::acp_invalidate_provider(&cid_confirm);
                             }
                             if s.active_custom_provider.get_untracked().as_deref()
                                 == Some(&cid_confirm)
@@ -2535,27 +2815,43 @@ fn advanced(s: Studio) -> View {
                                 ),
                             ),
                         ))
-                        .child(toggle("语义断句", semantic, move || {
-                            s.prefs.update(|p| {
-                                p.bailian.semantic_punctuation_enabled =
-                                    !p.bailian.semantic_punctuation_enabled
+                        .child(
+                            toggle("语义断句", semantic, move || {
+                                s.prefs.update(|p| {
+                                    p.bailian.semantic_punctuation_enabled =
+                                        !p.bailian.semantic_punctuation_enabled
+                                })
                             })
-                        }))
-                        .child(panels::slider(
-                            "最大静音时长",
-                            (200, 6000, 100),
-                            1300,
-                            move || {
-                                s.prefs
-                                    .with(|p| p.bailian.max_sentence_silence.unwrap_or(1300) as i32)
-                            },
-                            move |v| {
-                                s.prefs
-                                    .update(|p| p.bailian.max_sentence_silence = Some(v as u32))
-                            },
-                            1,
-                            |v| format!("{v} ms"),
-                        ))
+                            .tooltip(line(
+                                "开启后由语义模型判断断句，更自然但会略增延迟；关闭则按静音时长切句。",
+                                12.,
+                                t.fg,
+                            )),
+                        )
+                        .child(
+                            panels::slider(
+                                "最大静音时长",
+                                (200, 6000, 100),
+                                1300,
+                                move || {
+                                    s.prefs.with(|p| {
+                                        p.bailian.max_sentence_silence.unwrap_or(1300) as i32
+                                    })
+                                },
+                                move |v| {
+                                    s.prefs.update(|p| {
+                                        p.bailian.max_sentence_silence = Some(v as u32)
+                                    })
+                                },
+                                1,
+                                |v| format!("{v} ms"),
+                            )
+                            .tooltip(line(
+                                "静音超过此时长后自动断句（200～6000 ms，默认 1300 ms）。",
+                                12.,
+                                t.fg,
+                            )),
+                        )
                         .child(
                             row(
                                 "多阈值模式",
@@ -2573,16 +2869,28 @@ fn advanced(s: Studio) -> View {
                                 )
                                 .disabled(semantic),
                             )
+                            .tooltip(line(
+                                "防止静音判停过早切断长句；仅关闭语义断句时生效。",
+                                12.,
+                                t.fg,
+                            ))
                             .opacity(move || if semantic() { 0.5_f32 } else { 1. }),
                         )
-                        .child(toggle(
-                            "心跳保活",
-                            move || s.prefs.with(|p| p.bailian.heartbeat),
-                            move || {
-                                s.prefs
-                                    .update(|p| p.bailian.heartbeat = !p.bailian.heartbeat)
-                            },
-                        ))
+                        .child(
+                            toggle(
+                                "心跳保活",
+                                move || s.prefs.with(|p| p.bailian.heartbeat),
+                                move || {
+                                    s.prefs
+                                        .update(|p| p.bailian.heartbeat = !p.bailian.heartbeat)
+                                },
+                            )
+                            .tooltip(line(
+                                "长时间无声时保持连接不断开，避免重复重连（可能持续计费）。",
+                                12.,
+                                t.fg,
+                            )),
+                        )
                         .child(row(
                             "噪声阈值",
                             editor(

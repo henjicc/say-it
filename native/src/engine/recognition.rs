@@ -144,6 +144,14 @@ pub(super) fn select(path: impl Fn(Package) -> Option<PathBuf>) {
     PUNCT.select(path(Package::Punctuation).as_deref());
 }
 
+pub(super) fn release_one(pack: Package) {
+    match pack {
+        Package::Speech(model) => SPEECH[model as usize].select(None),
+        Package::Punctuation => PUNCT.select(None),
+        Package::Text(_) => {}
+    }
+}
+
 pub(super) fn loaded(pack: Package, path: &Path) -> bool {
     match pack {
         Package::Punctuation => PUNCT.loaded(path).is_some(),

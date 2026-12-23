@@ -864,6 +864,22 @@ impl AcpRuntime {
             worker.conn.kill_nonblocking();
         }
     }
+
+    /// 同步终止全部 ACP 子进程树，供短命/独立常驻 worker 退出前确保不泄漏孙进程。
+    pub fn shutdown_all_blocking(&self) {
+        if let Ok(mut sessions) = self.sessions.lock() {
+            sessions.clear();
+        }
+        let victims: Vec<Arc<PooledWorker>> = self
+            .workers
+            .lock()
+            .ok()
+            .map(|mut map| map.drain().map(|(_, w)| w).collect())
+            .unwrap_or_default();
+        for worker in victims {
+            worker.conn.kill_immediately();
+        }
+    }
 }
 
 /// `session/load` 返回空对象 `{}` 时，从已探测落盘的 `acpSnapshot` 补齐配置 ID、思考档位与权限模式列表，

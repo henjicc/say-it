@@ -7,7 +7,7 @@ pub(crate) mod cloud;
 mod comparison;
 pub(crate) mod interpreting;
 mod optimize;
-pub use comparison::Compared;
+pub use comparison::{CompareStatus, Compared};
 pub(crate) mod lab;
 mod meeting;
 pub(crate) mod mic;
@@ -382,7 +382,7 @@ pub enum Event {
     NextReplay,
     Measured(usize, usize, bench::Measurement),
     CompareDuration(u64),
-    Compared(SpeechModel, Compared),
+    Compared(String, Compared),
     Status(&'static str),
     Processing(Stage),
     Level(f32, u64),
@@ -2032,6 +2032,14 @@ impl Job {
                 };
             let workspace_dir = (interactive_acp && !p.assistant.acp_workspace_dir.trim().is_empty())
                 .then(|| p.assistant.acp_workspace_dir.trim().to_owned());
+            let reuse_session_key = if interactive_acp {
+                Some(match resume_session_id.as_deref() {
+                    Some(sid) => format!("ask:{sid}"),
+                    None => format!("ask-{}", uuid::Uuid::new_v4().simple()),
+                })
+            } else {
+                None
+            };
             let req = cloud::wire::AcpPromptRequest {
                 profile,
                 system_prompt: system,
@@ -2047,6 +2055,7 @@ impl Job {
                 resume_cwd,
                 resume_permission_mode,
                 resume_allow_web,
+                reuse_session_key,
             };
             let res = cloud::acp_prompt_stream(
                 req,
@@ -2124,8 +2133,6 @@ impl Job {
             return Ok(Output::Text(res.output.trim().to_owned()));
         }
 
-        // 百炼用户配置了业务空间 ID（workspaceId）时走直连 HTTP（支持 X-DashScope-WorkSpace + enable_search + 多模态）；
-        // 其余官方服务商统一走 BuiltinSdkRuntime 获得全服务商原生联网与多模态协议支持。
         let bailian_has_workspace = crate::services::service_adapter(service) == "bailian"
             && crate::services::bailian_workspace(p).is_some();
         if crate::services::supports_sdk_llm(service) && !bailian_has_workspace {
@@ -2137,6 +2144,7 @@ impl Job {
                 adapter: crate::services::service_adapter(service).to_owned(),
                 model: service.model.clone(),
                 key,
+                workspace_id: crate::services::bailian_workspace(p).map(str::to_owned),
                 system,
                 user: text.to_owned(),
                 images,

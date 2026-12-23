@@ -365,6 +365,25 @@ pub(crate) async fn download_official_plugin(plugin_id: &str) -> Result<(Officia
     Ok((plugin, bytes))
 }
 
+pub(crate) async fn download_official_model_pack(pack_id: &str) -> Result<(OfficialModelPack, Vec<u8>), String> {
+    let client = model_download::https_client()?;
+    let catalog = fetch_catalog(&client).await?;
+    let pack = catalog
+        .into_iter()
+        .find(|item| item.id == pack_id)
+        .ok_or_else(|| format!("官方模型目录里没有 {pack_id}"))?;
+    let response = send_official_get(&client, &pack.manifest.path, "下载模型包清单失败").await?;
+    let max_bytes = (pack.manifest.size_bytes as usize).min(MAX_MANIFEST_PACK_BYTES as usize);
+    let bytes =
+        read_bounded_response(response, max_bytes, "模型包清单", &pack.manifest.path).await?;
+    if bytes.len() as u64 != pack.manifest.size_bytes
+        || !format!("{:x}", Sha256::digest(&bytes)).eq_ignore_ascii_case(&pack.manifest.sha256)
+    {
+        return Err("模型包清单与官方目录不一致，请稍后重试".into());
+    }
+    Ok((pack, bytes))
+}
+
 /// 从官方插件目录下载并安装经官方内置公钥签名的 `.sayit` 供应商插件（支持首次安装与更新）。
 #[tauri::command]
 pub(crate) async fn install_official_provider_plugin(

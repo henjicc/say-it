@@ -332,7 +332,10 @@ fn Preview() -> impl IntoElement {
         Some(mode @ ("compare" | "comparisonfile" | "compareprogress")) => {
             use application::SpeechModel::*;
             s.prefs.update(|p| {
-                p.comparison.slots = vec![Some(Paraformer), Some(FunAsr)];
+                p.comparison.slots = vec![
+                    Some(Paraformer.key().into()),
+                    Some(FunAsr.key().into()),
+                ];
                 p.comparison.upload = mode != "compare";
             });
             if mode == "compareprogress" {
@@ -345,13 +348,14 @@ fn Preview() -> impl IntoElement {
             if mode == "compare" {
                 for model in [Paraformer, FunAsr] {
                     s.comparison.receive(
-                        model,
+                        model.key().into(),
                         engine::Compared::Text {
                             finals: "下周三开会，记得带周报。".into(),
                             partial: String::new(),
                         },
                     );
-                    s.comparison.receive(model, engine::Compared::Done);
+                    s.comparison
+                        .receive(model.key().into(), engine::Compared::Done);
                 }
             }
         }

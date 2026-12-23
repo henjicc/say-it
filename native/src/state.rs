@@ -1872,6 +1872,12 @@ impl Studio {
 
     pub fn quit(self) {
         self.exiting.replace(true);
+        if self.busy.get_untracked().is_some() {
+            self.task
+                .with(|task| task.cancel.store(true, Ordering::Release));
+            self.stop();
+        }
+        crate::engine::cloud::acp_shutdown_daemon();
         crate::engine::residency::shutdown();
         #[cfg(windows)]
         {
@@ -1887,11 +1893,6 @@ impl Studio {
         crate::settings_ext::cancel_update_download(self);
         if self.downloads.progress.get_untracked().is_some() {
             self.downloads.command(crate::packs::Command::Cancel);
-        }
-        if self.busy.get_untracked().is_some() {
-            self.task
-                .with(|task| task.cancel.store(true, Ordering::Release));
-            self.stop();
         }
         self.finish_exit();
     }
@@ -2577,9 +2578,10 @@ impl Studio {
                 if let Err(e) = result {
                     let stopped = self.task.with(|task| task.stop.requested());
                     for model in self.prefs.get_untracked().comparison.models() {
-                        self.comparison.fail_if_running(model, &e, stopped);
+                        self.comparison.fail_if_running(&model, &e, stopped);
                     }
                     if !stopped {
+                        self.comparison.global_error.set(e.clone());
                         self.message.set(e)
                     }
                 }

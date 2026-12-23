@@ -234,9 +234,7 @@ impl Picker {
             ExecutionMode::Local => {
                 matches!(self, Self::DefaultModel | Self::Usage(engine::Task::Ask))
             }
-            ExecutionMode::Cloud => {
-                matches!(self, Self::Compare(_))
-            }
+            ExecutionMode::Cloud => false,
             ExecutionMode::Custom => false,
         })
     }
@@ -329,13 +327,20 @@ impl Picker {
                 c.label(c.active)
             }),
             Self::Compare(i) => s.prefs.with(|p| {
-                p.comparison
-                    .slots
-                    .get(i)
-                    .copied()
-                    .flatten()
-                    .map_or("不选择模型", |m| m.title(p.comparison.usage()))
-                    .into()
+                let usage = p.comparison.usage();
+                let Some(key) = p.comparison.slots.get(i).and_then(|s| s.as_deref()) else {
+                    return "不选择模型".into();
+                };
+                if let Some(m) = SpeechModel::from_key(key) {
+                    return m.title(usage).into();
+                }
+                if let Some(m) = engine::cloud::models().find(|m| m.id == key) {
+                    return m.label.clone();
+                }
+                if let Some(c) = p.plugin_choices(Some(usage)).find(|c| c.id == key) {
+                    return c.label;
+                }
+                key.to_owned()
             }),
             Self::Asr(usage) => s.prefs.with(|p| p.asr_label(usage)),
             Self::DefaultModel => s.prefs.with(|p| {
@@ -511,8 +516,17 @@ impl Picker {
                 Ok(list)
             }
             Self::Compare(_) => {
-                let mut entries = local_asr(s, s.prefs.with_untracked(|p| p.comparison.usage()))
-                    .collect::<Vec<_>>();
+                let usage = s.prefs.with_untracked(|p| p.comparison.usage());
+                let mut entries: Vec<String> = s.prefs.with(|p| {
+                    local_asr(s, usage)
+                        .chain(
+                            p.offered_cloud_asr_models(usage)
+                                .into_iter()
+                                .map(|m| m.label.clone()),
+                        )
+                        .chain(p.plugin_choices(Some(usage)).map(|m| m.label))
+                        .collect()
+                });
                 entries.insert(0, "不选择模型".into());
                 Ok(entries)
             }
@@ -752,10 +766,25 @@ impl Picker {
             }
             Self::Compare(i) => s.prefs.update(|p| {
                 let usage = p.comparison.usage();
+                let name = entries.with_untracked(|v| v[index].clone());
+                let next_val = if index == 0 || name == "不选择模型" {
+                    None
+                } else if let Some(m) = SpeechModel::ALL
+                    .into_iter()
+                    .find(|m| m.title(usage) == name)
+                {
+                    Some(m.key().to_owned())
+                } else if let Some(m) =
+                    engine::cloud::by_label(&name).filter(|m| p.offers_asr(m, usage))
+                {
+                    Some(m.id.clone())
+                } else if let Some(c) = p.plugin_choices(Some(usage)).find(|c| c.label == name) {
+                    Some(c.id)
+                } else {
+                    return;
+                };
                 if let Some(slot) = p.comparison.slots.get_mut(i) {
-                    *slot = SpeechModel::ALL
-                        .into_iter()
-                        .find(|m| entries.with_untracked(|v| v[index] == m.title(usage)))
+                    *slot = next_val;
                 }
             }),
             Self::Asr(usage) => s.prefs.update(|p| {
@@ -865,6 +894,7 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
     let plugin_category = move |name: &str| {
         let usage = match kind {
             Picker::Asr(usage) => Some(usage),
+            Picker::Compare(_) => Some(s.prefs.with_untracked(|p| p.comparison.usage())),
             Picker::Usage(engine::Task::Translate) | Picker::SubtitleModel => None,
             _ => return None,
         };
@@ -1035,14 +1065,16 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
         if model {
             let (rows, ids) = s.prefs.with_untracked(|p| {
                 let rows = crate::model_sources::picker_sources(p);
-                let index = |tab| rows.iter().position(|src| src.tab == tab).unwrap_or(0);
-                let by_key = |key: &str| rows.iter().position(|src| src.key == key).unwrap_or_else(|| index(2));
+                let index = |tab| rows.iter().rposition(|src| src.tab == tab).unwrap_or(0);
+                let by_key = |key: &str| rows.iter().position(|src| src.key == key).unwrap_or(0);
                 let ids = items.iter().map(|name| {
                     let v = name.as_str();
                     if plugin_category(v).is_some() {
                         return index(crate::plugins::TAB);
                     }
-                    if matches!(kind, Picker::Asr(_)) && let Some(m) = engine::cloud::by_label(v) {
+                    if matches!(kind, Picker::Asr(_) | Picker::Compare(_))
+                        && let Some(m) = engine::cloud::by_label(v)
+                    {
                         return by_key(&m.provider_id);
                     }
                     if translation && let Some(m) = engine::cloud::translations().find(|m| m.label == v) {
@@ -1053,9 +1085,13 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                     }
                     if let Some(svc) = p.services.iter().find(|svc| svc.title() == v) {
                         if svc.endpoint.starts_with("plugin:") {
-                            return index(crate::plugins::TAB);
+                            return svc
+                                .provider_id
+                                .as_deref()
+                                .and_then(|k| rows.iter().position(|src| src.key == k))
+                                .unwrap_or_else(|| index(crate::plugins::TAB));
                         }
-                        return svc.provider_id.as_deref().map_or_else(|| index(2), by_key);
+                        return svc.provider_id.as_deref().map_or(0, by_key);
                     }
                     index(1)
                 }).collect();

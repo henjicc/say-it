@@ -48,12 +48,64 @@ pub fn workspace(s: Studio) -> View {
             .with_untracked(|p| p.split_width.unwrap_or(420) as f32),
     );
     let short = computed(move || s.width.get() < 820.);
+    let drag_sayit = signal(false);
+    let update_card_dismissed = signal(false);
+    // 自动 3.2 秒消退普通提示，报错保留至手动关闭（对齐 ui/src/components/ui/Toast.tsx）。
+    let toast_gen = stored(0u64);
+    effect(move || {
+        let msg = s.message.get();
+        if msg.is_empty() {
+            return;
+        }
+        let is_err = is_error_toast(&msg);
+        let gen_now = toast_gen.with(|g| {
+            *g = g.wrapping_add(1);
+            *g
+        });
+        if !is_err {
+            spawn(async move {
+                timer(std::time::Duration::from_millis(3200)).await;
+                if toast_gen.get() == gen_now {
+                    let _ = s.message.try_set(String::new());
+                }
+            });
+        }
+    });
     view()
         .flex_1()
         .flex_col()
+        .relative()
         .p_safe_area()
         .font_family(FONT)
         .on_layout(move |b: &Bounds<Points>| s.width.set(b.size.width.0))
+        .on_file_drag_enter(move |e: &FileDragEvent| {
+            let has_sayit = e.uris.iter().any(|u| u.to_ascii_lowercase().ends_with(".sayit"));
+            if has_sayit {
+                drag_sayit.set(true);
+            }
+        })
+        .on_file_drag_leave(move || drag_sayit.set(false))
+        .on_file_drop(move |e: &FileDropEvent| {
+            let sayit_paths: Vec<std::path::PathBuf> = e
+                .uris
+                .iter()
+                .filter_map(|u| nsh_core::access::file_url_path(u))
+                .filter(|p| {
+                    p.extension()
+                        .and_then(|ext| ext.to_str())
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("sayit"))
+                })
+                .collect();
+            drag_sayit.set(false);
+            if sayit_paths.is_empty() {
+                return;
+            }
+            if s.busy.get_untracked().is_some() {
+                s.message.set("请先结束当前任务后再安装 .sayit 包".into());
+                return;
+            }
+            s.plugins.enqueue_inspect(s, sayit_paths);
+        })
         .child(dynamic(move || {
             crate::i18n::set_active(locale.get());
             nsh_core::element::provide_context(Theme::resolve(palette.get(), dark()));
@@ -61,6 +113,7 @@ pub fn workspace(s: Studio) -> View {
             view()
                 .flex_1()
                 .flex_col()
+                .relative()
                 .bg(rgb(t.bg))
                 .child(dynamic(move || {
                     toolbar(s, s.page.get(), s.layout.get(), short.get())
@@ -98,6 +151,31 @@ pub fn workspace(s: Studio) -> View {
                             },
                         )),
                 )
+                .child(toast_host(s))
+                .child(update_floating_card(s, update_card_dismissed))
+                .child(when(
+                    move || drag_sayit.get(),
+                    move || {
+                        view()
+                            .absolute()
+                            .inset(px(12.))
+                            .z_index(80)
+                            .rounded(px(12.))
+                            .border_2()
+                            .border_color(rgb(t.accent))
+                            .bg(rgba((t.bg << 8) | 0xe6))
+                            .items_center()
+                            .justify_center()
+                            .gap(px(8.))
+                            .pointer_events(PointerEvents::None)
+                            .child(glyph(crate::plugins::ICON, t.accent, 32.))
+                            .child(
+                                line("松开以安装 .sayit 插件或模型包", 15., t.fg)
+                                    .font_weight(FontWeight::SEMIBOLD),
+                            )
+                            .child(line("支持一次拖入多个 .sayit 安装包", 12.5, t.muted))
+                    },
+                ))
         }))
 }
 
@@ -757,10 +835,145 @@ fn elapsed(s: Studio) -> Text {
     .text_color(rgb(t.muted))
 }
 
+fn is_error_toast(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    msg.contains("失败")
+        || msg.contains("错误")
+        || msg.contains("无法")
+        || msg.contains("不能")
+        || msg.contains("不可用")
+        || msg.contains("拒绝")
+        || msg.contains("超时")
+        || msg.contains("异常")
+        || msg.contains("缺少")
+        || msg.contains("不存在")
+        || msg.contains("请先")
+        || msg.contains("请重新")
+        || lower.contains("error")
+        || lower.contains("failed")
+}
+
+fn unified_update_counts(s: Studio) -> (bool, usize, usize) {
+    let app_avail = s.update_check.with(|u| u.available.is_some());
+    let installed = s.installed.get();
+    let model_n = s
+        .prefs
+        .with(|p| s.downloads.visible_update_count(p, installed));
+    let plugin_n = s.plugins.update_count();
+    (app_avail, model_n, plugin_n)
+}
+
+fn toast_host(s: Studio) -> AnyElement {
+    dynamic(move || {
+        let msg = s.message.get();
+        if msg.is_empty() {
+            return view().into_element();
+        }
+        let t = theme();
+        let err = is_error_toast(&msg);
+        view()
+            .absolute()
+            .bottom(px(20.))
+            .left(px(0.))
+            .right(px(0.))
+            .z_index(70)
+            .items_center()
+            .pointer_events(PointerEvents::BoxNone)
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(10.))
+                    .max_w(px(520.))
+                    .px(px(14.))
+                    .py(px(9.))
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(if err {
+                        rgba((t.err << 8) | 0x66)
+                    } else {
+                        rgb(t.edge)
+                    })
+                    .bg(rgb(t.overlay))
+                    .shadow(menu_shadow())
+                    .child(line(msg, 13., if err { t.err } else { t.fg }).flex_1().min_w(px(0.)))
+                    .when(err, |v| {
+                        v.child(tool("关闭", CLOSE, move || s.message.set(String::new())))
+                    }),
+            )
+            .into_element()
+    })
+}
+
+fn update_floating_card(s: Studio, dismissed: Signal<bool>) -> AnyElement {
+    dynamic(move || {
+        if s.preview || dismissed.get() || s.modal.get() == Some(crate::onboarding::DIALOG) {
+            return view().into_element();
+        }
+        let (app_avail, model_n, plugin_n) = unified_update_counts(s);
+        if !app_avail && model_n == 0 && plugin_n == 0 {
+            return view().into_element();
+        }
+        let t = theme();
+        let mut parts = Vec::new();
+        if app_avail {
+            parts.push("新版本客户端".to_owned());
+        }
+        if model_n > 0 {
+            parts.push(format!("{model_n} 个本地模型"));
+        }
+        if plugin_n > 0 {
+            parts.push(format!("{plugin_n} 个插件"));
+        }
+        let summary = format!("发现可更新项：{}", parts.join("、"));
+        view()
+            .absolute()
+            .bottom(px(18.))
+            .right(px(18.))
+            .z_index(60)
+            .w(px(280.))
+            .p(px(12.))
+            .gap(px(8.))
+            .rounded(px(10.))
+            .border_1()
+            .border_color(rgb(t.edge))
+            .bg(rgb(t.overlay))
+            .shadow(menu_shadow())
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(line("有可用更新", 13., t.fg).font_weight(FontWeight::SEMIBOLD))
+                    .child(tool("关闭", CLOSE, move || dismissed.set(true))),
+            )
+            .child(line(summary, 12., t.muted))
+            .child(
+                view()
+                    .flex_row()
+                    .justify_end()
+                    .gap(px(6.))
+                    .child(secondary("稍后", move || dismissed.set(true)))
+                    .child(button("去查看", true, move || {
+                        dismissed.set(true);
+                        if app_avail {
+                            s.modal.set(Some(crate::settings_ext::UPDATE_DIALOG));
+                        } else if plugin_n > 0 {
+                            if s.try_go(Models) {
+                                s.tab.set(crate::plugins::TAB);
+                            }
+                        } else if s.try_go(Models) {
+                            s.tab.set(1);
+                        }
+                    })),
+            )
+            .into_element()
+    })
+}
+
 fn notice(s: Studio) -> AnyElement {
     dynamic(move || {
         let t = theme();
-        let message = s.message.get();
         let active = s
             .busy
             .get()
@@ -772,23 +985,6 @@ fn notice(s: Studio) -> AnyElement {
                 v.when_some(s.tools.collection(), |v, label| {
                     v.child(line(label, 12., t.muted).px(px(16.)).py(px(4.)))
                 })
-            })
-            .when(!message.is_empty(), |v| {
-                v.child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .px(px(16.))
-                        .py(px(6.))
-                        .gap(px(8.))
-                        .child(
-                            scroll()
-                                .flex_1()
-                                .max_h(px(84.))
-                                .child(line(message, 13., RED)),
-                        )
-                        .child(tool("关闭", CLOSE, move || s.message.set(String::new()))),
-                )
             })
             .when_some(active, |v, (page, kind)| {
                 v.child(
@@ -989,12 +1185,42 @@ fn toolbar(s: Studio, page: Page, mode: Layout, short: bool) -> View {
                         ))
                     })
                     .child(view().flex_1())
-                    .when(!pro, |v| {
-                        v.child(when(
-                            move || s.modal.get() != Some(crate::onboarding::DIALOG),
-                            history,
-                        ))
-                    }),
+                    .child(dynamic(move || {
+                        if s.modal.get() == Some(crate::onboarding::DIALOG) {
+                            return view();
+                        }
+                        let (app_avail, model_n, plugin_n) = unified_update_counts(s);
+                        let has_upd = app_avail || model_n > 0 || plugin_n > 0;
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.))
+                            .when(has_upd, |v| {
+                                v.child(
+                                    action("有更新", move || {
+                                        if app_avail {
+                                            s.modal.set(Some(crate::settings_ext::UPDATE_DIALOG));
+                                        } else if plugin_n > 0 {
+                                            if s.try_go(Models) {
+                                                s.tab.set(crate::plugins::TAB);
+                                            }
+                                        } else if s.try_go(Models) {
+                                            s.tab.set(1);
+                                        }
+                                    })
+                                    .h(px(24.))
+                                    .px(px(8.))
+                                    .rounded_full()
+                                    .bg(rgb(t.soft))
+                                    .border_1()
+                                    .border_color(rgb(t.soft_border))
+                                    .gap(px(5.))
+                                    .child(view().size(px(6.)).rounded_full().bg(rgb(t.accent)))
+                                    .child(line("有更新", 11.5, t.accent).font_weight(FontWeight::MEDIUM)),
+                                )
+                            })
+                            .when(!pro, |v| v.child(history()))
+                    })),
             )
         })
         .when(narrow, |v| {
@@ -1008,7 +1234,25 @@ fn toolbar(s: Studio, page: Page, mode: Layout, short: bool) -> View {
 fn rail(s: Studio, page: Page) -> View {
     let t = theme();
     let en = crate::i18n::current() == crate::i18n::Locale::En;
-    let item = |(p, label)| nav(s, p, label, p == page, true, false);
+    let (app_avail, model_n, plugin_n) = unified_update_counts(s);
+    let item = move |(p, label)| {
+        let dot = (p == Models && (model_n > 0 || plugin_n > 0)) || (p == Settings && app_avail);
+        view()
+            .relative()
+            .child(nav(s, p, label, p == page, true, false))
+            .when(dot, |v| {
+                v.child(
+                    view()
+                        .absolute()
+                        .top(px(5.))
+                        .right(px(8.))
+                        .size(px(6.))
+                        .rounded_full()
+                        .bg(rgb(t.err))
+                        .pointer_events(PointerEvents::None),
+                )
+            })
+    };
     view()
         .flex_col()
         .flex_none()

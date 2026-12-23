@@ -114,6 +114,7 @@ pub struct LexiconState {
     pub locking: Signal<bool>,
     pub proposal: Signal<Option<PersonaProposal>>,
     pub list_rev: Signal<u64>,
+    pub selected_provider: Signal<String>,
     generation: Signal<u64>,
     binding_epoch: Signal<u64>,
     hotwords_rev: Signal<u64>,
@@ -136,6 +137,7 @@ impl LexiconState {
             locking: signal(false),
             proposal: signal(initial_proposal),
             list_rev: signal(0),
+            selected_provider: signal("bailian".into()),
             generation: signal(0),
             binding_epoch: signal(0),
             hotwords_rev: signal(0),
@@ -176,9 +178,7 @@ fn try_sync_snapshot(s: Studio) -> Option<(SyncContextToken, u64, u64, bool)> {
     let seq = s.lexicon.request_seq.try_get()?;
     let hw_rev = s.lexicon.hotwords_rev.try_get()?;
     let resetting = s.resetting.try_get().unwrap_or(true);
-    let available = !resetting
-        && prefs.execution != ExecutionMode::Local
-        && prefs.asr_keys.contains("bailian");
+    let available = !resetting && !sync_providers_for(&prefs).is_empty();
     Some((tok, seq, hw_rev, available))
 }
 
@@ -218,14 +218,49 @@ pub fn invalidate_binding(s: Studio, is_reset: bool) {
     s.lexicon.results.try_set(Vec::new());
 }
 
+#[derive(Clone, Debug)]
+struct SyncProvider {
+    id: String,
+    display_name: String,
+    ext: Option<crate::engine::cloud::wire::Extension>,
+}
+
+fn sync_providers_for(p: &crate::application::Preferences) -> Vec<SyncProvider> {
+    if p.execution == ExecutionMode::Local {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    if p.asr_keys.contains("bailian") {
+        out.push(SyncProvider {
+            id: "bailian".into(),
+            display_name: "阿里云百炼".into(),
+            ext: None,
+        });
+    }
+    for ext in &p.extensions {
+        if !ext.supports_customization || !ext.all_keys_saved(&p.asr_keys) {
+            continue;
+        }
+        let name = if !ext.display_name.trim().is_empty() {
+            ext.display_name.clone()
+        } else {
+            ext.provider.clone()
+        };
+        out.push(SyncProvider {
+            id: format!("plugin:{}", ext.id),
+            display_name: name,
+            ext: Some(ext.clone()),
+        });
+    }
+    out
+}
+
 fn has_bailian_sync(s: Studio) -> bool {
-    s.prefs
-        .with(|p| p.execution != ExecutionMode::Local && p.asr_keys.contains("bailian"))
+    s.prefs.with(|p| !sync_providers_for(p).is_empty())
 }
 
 fn has_bailian_sync_untracked(s: Studio) -> bool {
-    s.prefs
-        .with_untracked(|p| p.execution != ExecutionMode::Local && p.asr_keys.contains("bailian"))
+    s.prefs.with_untracked(|p| !sync_providers_for(p).is_empty())
 }
 
 fn bump_generation(s: Studio) -> u64 {
@@ -291,36 +326,64 @@ fn push_now(s: Studio) {
     s.lexicon.busy.set(true);
     s.lexicon.phase.set(SyncPhase::Syncing);
     s.lexicon.message.set("正在同步到供应商…".into());
-    let (hotwords, existing_ids) = s.prefs.with_untracked(|p| {
+    let (hotwords, existing_ids, prefs_snap, targets) = s.prefs.with_untracked(|p| {
         (
             p.hotwords
                 .iter()
                 .map(|h| (h.text.clone(), h.weight))
                 .collect::<Vec<_>>(),
             p.effective_bailian_vocab_ids(),
+            p.clone(),
+            sync_providers_for(p),
         )
     });
     let empty = hotwords.is_empty();
     let dir = crate::services::directory();
     spawn(async move {
-        let outcome = nsh_core::element::blocking(move || {
-            crate::engine::cloud::customization_sync(
-                dir,
-                "bailian",
-                CustomizationOp::Push {
-                    hotwords,
-                    existing_ids,
-                },
-                &cancel,
-            )
+        let outcomes = nsh_core::element::blocking(move || {
+            let mut results = Vec::new();
+            for target in targets {
+                let r = if let Some(ext) = &target.ext {
+                    crate::engine::cloud::customization_sync_plugin(
+                        dir.clone(),
+                        &prefs_snap,
+                        ext,
+                        CustomizationOp::Push {
+                            hotwords: hotwords.clone(),
+                            existing_ids: Default::default(),
+                        },
+                        &cancel,
+                    )
+                } else {
+                    crate::engine::cloud::customization_sync(
+                        dir.clone(),
+                        "bailian",
+                        CustomizationOp::Push {
+                            hotwords: hotwords.clone(),
+                            existing_ids: existing_ids.clone(),
+                        },
+                        &cancel,
+                    )
+                };
+                results.push((target, r));
+            }
+            results
         })
-        .await
-        .map_err(|e| e.to_string())
-        .and_then(|v| v);
+        .await;
+        let outcomes = match outcomes {
+            Ok(v) => v,
+            Err(e) => {
+                s.lexicon.busy.try_set(false);
+                s.lexicon.phase.try_set(SyncPhase::Error);
+                s.lexicon.message.try_set(format!("同步失败：{e}"));
+                return;
+            }
+        };
 
         let Some((cur_token, cur_seq, cur_hw_rev, sync_avail)) = try_sync_snapshot(s) else {
             return;
         };
+        let any_ok = outcomes.iter().any(|(_, r)| r.is_ok());
         let decision = reconcile_sync_completion(
             SyncOpKind::Push,
             &req_token,
@@ -330,55 +393,62 @@ fn push_now(s: Studio) {
             req_hw_rev,
             cur_hw_rev,
             sync_avail,
-            outcome.is_ok(),
+            any_ok,
         );
         if decision.discard_stale {
             return;
         }
 
         s.lexicon.busy.try_set(false);
-        match outcome {
-            Ok(res) => {
-                if decision.apply_vocab_ids {
-                    let filtered =
-                        crate::engine::cloud::wire::filter_nsh_beta_vocab_ids(&res.vocabulary_ids);
-                    let bound_ws = req_token.workspace_id.clone();
-                    s.prefs.update(|p| {
-                        p.bailian_vocab_ids = filtered;
-                        p.bailian_vocab_workspace = bound_ws;
+        let mut lines = Vec::new();
+        let mut all_ok = !outcomes.is_empty();
+        for (target, res) in outcomes {
+            match res {
+                Ok(r) => {
+                    if target.ext.is_none() && decision.apply_vocab_ids {
+                        let filtered =
+                            crate::engine::cloud::wire::filter_nsh_beta_vocab_ids(&r.vocabulary_ids);
+                        let bound_ws = req_token.workspace_id.clone();
+                        s.prefs.update(|p| {
+                            p.bailian_vocab_ids = filtered;
+                            p.bailian_vocab_workspace = bound_ws;
+                        });
+                    }
+                    if !r.ok {
+                        all_ok = false;
+                    }
+                    lines.push(SyncLine {
+                        provider_id: target.id,
+                        display_name: target.display_name,
+                        ok: r.ok,
+                        message: r.message,
                     });
                 }
-                s.lexicon.results.try_set(vec![SyncLine {
-                    provider_id: "bailian".into(),
-                    display_name: "阿里云百炼".into(),
-                    ok: res.ok,
-                    message: res.message,
-                }]);
-                if res.ok {
-                    s.lexicon.phase.try_set(SyncPhase::Done);
-                    s.lexicon.message.try_set(
-                        if empty {
-                            "已清除供应商词表"
-                        } else {
-                            "已同步到供应商"
-                        }
-                        .into(),
-                    );
-                } else {
-                    s.lexicon.phase.try_set(SyncPhase::Error);
-                    s.lexicon.message.try_set("部分供应商同步失败".into());
+                Err(err) => {
+                    all_ok = false;
+                    lines.push(SyncLine {
+                        provider_id: target.id,
+                        display_name: target.display_name,
+                        ok: false,
+                        message: err,
+                    });
                 }
             }
-            Err(err) => {
-                s.lexicon.phase.try_set(SyncPhase::Error);
-                s.lexicon.message.try_set(format!("同步失败：{err}"));
-                s.lexicon.results.try_set(vec![SyncLine {
-                    provider_id: "bailian".into(),
-                    display_name: "阿里云百炼".into(),
-                    ok: false,
-                    message: err,
-                }]);
-            }
+        }
+        s.lexicon.results.try_set(lines);
+        if all_ok {
+            s.lexicon.phase.try_set(SyncPhase::Done);
+            s.lexicon.message.try_set(
+                if empty {
+                    "已清除供应商词表"
+                } else {
+                    "已同步到供应商"
+                }
+                .into(),
+            );
+        } else {
+            s.lexicon.phase.try_set(SyncPhase::Error);
+            s.lexicon.message.try_set("部分供应商同步失败".into());
         }
         if decision.schedule_followup_push {
             schedule_push_internal(s, false);
@@ -413,14 +483,43 @@ fn pull_now(s: Studio) {
     s.lexicon.phase.set(SyncPhase::Syncing);
     s.lexicon.message.set("正在从供应商获取…".into());
     let dir = crate::services::directory();
+    let (prefs_snap, target) = s.prefs.with_untracked(|p| {
+        let providers = sync_providers_for(p);
+        let sel = s.lexicon.selected_provider.get_untracked();
+        let picked = providers
+            .iter()
+            .find(|item| item.id == sel)
+            .or_else(|| providers.first())
+            .cloned();
+        (p.clone(), picked)
+    });
+    let Some(target) = target else {
+        s.lexicon.busy.set(false);
+        s.lexicon.locking.set(false);
+        s.message.set("没有已启用且支持热词的供应商".into());
+        return;
+    };
+    let target_id = target.id.clone();
+    let target_name = target.display_name.clone();
+    let is_plugin = target.ext.is_some();
     spawn(async move {
         let outcome = nsh_core::element::blocking(move || {
-            crate::engine::cloud::customization_sync(
-                dir,
-                "bailian",
-                CustomizationOp::Pull,
-                &cancel,
-            )
+            if let Some(ext) = &target.ext {
+                crate::engine::cloud::customization_sync_plugin(
+                    dir,
+                    &prefs_snap,
+                    ext,
+                    CustomizationOp::Pull,
+                    &cancel,
+                )
+            } else {
+                crate::engine::cloud::customization_sync(
+                    dir,
+                    "bailian",
+                    CustomizationOp::Pull,
+                    &cancel,
+                )
+            }
         })
         .await
         .map_err(|e| e.to_string())
@@ -463,13 +562,15 @@ fn pull_now(s: Studio) {
                     let count = list.len();
                     s.prefs.update(|p| {
                         p.hotwords = list;
-                        p.bailian_vocab_ids = filtered.clone();
-                        p.bailian_vocab_workspace = bound_ws.clone();
+                        if !is_plugin {
+                            p.bailian_vocab_ids = filtered.clone();
+                            p.bailian_vocab_workspace = bound_ws.clone();
+                        }
                     });
                     s.lexicon.bump_list();
                     s.lexicon.results.try_set(vec![SyncLine {
-                        provider_id: "bailian".into(),
-                        display_name: "阿里云百炼".into(),
+                        provider_id: target_id,
+                        display_name: target_name,
                         ok: true,
                         message: format!("已获取 {count} 条热词"),
                     }]);
@@ -477,10 +578,12 @@ fn pull_now(s: Studio) {
                     s.lexicon.message.try_set("已从供应商获取".into());
                     s.message.try_set("获取热词完成".into());
                 } else if decision.apply_vocab_ids {
-                    s.prefs.update(|p| {
-                        p.bailian_vocab_ids = filtered;
-                        p.bailian_vocab_workspace = bound_ws;
-                    });
+                    if !is_plugin {
+                        s.prefs.update(|p| {
+                            p.bailian_vocab_ids = filtered;
+                            p.bailian_vocab_workspace = bound_ws;
+                        });
+                    }
                     if decision.schedule_followup_push {
                         s.message.try_set("拉取期间本地热词有新修改，已保留最新编辑并安排同步".into());
                     } else {
@@ -494,8 +597,8 @@ fn pull_now(s: Studio) {
                 s.lexicon.phase.try_set(SyncPhase::Error);
                 s.lexicon.message.try_set(format!("获取失败：{err}"));
                 s.lexicon.results.try_set(vec![SyncLine {
-                    provider_id: "bailian".into(),
-                    display_name: "阿里云百炼".into(),
+                    provider_id: target_id,
+                    display_name: target_name,
                     ok: false,
                     message: err.clone(),
                 }]);
@@ -535,25 +638,55 @@ fn clear_now(s: Studio, on_done: impl Fn() + 'static) {
     s.lexicon.locking.set(true);
     s.lexicon.phase.set(SyncPhase::Syncing);
     s.lexicon.message.set("正在清除供应商词表…".into());
-    // 传入原始保存的词表 ID，让工作进程安全识别并仅在本地解绑旧共享前缀 ID（绝不删正式版资源）。
-    let existing_ids = s.prefs.with_untracked(|p| p.bailian_vocab_ids.clone());
+    let (existing_ids, prefs_snap, targets) = s
+        .prefs
+        .with_untracked(|p| (p.bailian_vocab_ids.clone(), p.clone(), sync_providers_for(p)));
     let dir = crate::services::directory();
     spawn(async move {
-        let outcome = nsh_core::element::blocking(move || {
-            crate::engine::cloud::customization_sync(
-                dir,
-                "bailian",
-                CustomizationOp::Clear { existing_ids },
-                &cancel,
-            )
+        let outcomes = nsh_core::element::blocking(move || {
+            let mut results = Vec::new();
+            for target in targets {
+                let r = if let Some(ext) = &target.ext {
+                    crate::engine::cloud::customization_sync_plugin(
+                        dir.clone(),
+                        &prefs_snap,
+                        ext,
+                        CustomizationOp::Clear {
+                            existing_ids: Default::default(),
+                        },
+                        &cancel,
+                    )
+                } else {
+                    crate::engine::cloud::customization_sync(
+                        dir.clone(),
+                        "bailian",
+                        CustomizationOp::Clear {
+                            existing_ids: existing_ids.clone(),
+                        },
+                        &cancel,
+                    )
+                };
+                results.push((target, r));
+            }
+            results
         })
-        .await
-        .map_err(|e| e.to_string())
-        .and_then(|v| v);
+        .await;
+        let outcomes = match outcomes {
+            Ok(v) => v,
+            Err(e) => {
+                s.lexicon.busy.try_set(false);
+                s.lexicon.locking.try_set(false);
+                s.lexicon.phase.try_set(SyncPhase::Error);
+                s.lexicon.message.try_set(format!("同步失败：{e}"));
+                on_done();
+                return;
+            }
+        };
 
         let Some((cur_token, cur_seq, cur_hw_rev, sync_avail)) = try_sync_snapshot(s) else {
             return;
         };
+        let any_ok = outcomes.iter().any(|(_, r)| r.is_ok());
         let decision = reconcile_sync_completion(
             SyncOpKind::Clear,
             &req_token,
@@ -563,7 +696,7 @@ fn clear_now(s: Studio, on_done: impl Fn() + 'static) {
             req_hw_rev,
             cur_hw_rev,
             sync_avail,
-            outcome.is_ok(),
+            any_ok,
         );
         if decision.discard_stale {
             return;
@@ -571,44 +704,57 @@ fn clear_now(s: Studio, on_done: impl Fn() + 'static) {
 
         s.lexicon.busy.try_set(false);
         s.lexicon.locking.try_set(false);
-        match outcome {
-            Ok(res) => {
-                if decision.apply_vocab_ids {
-                    let filtered =
-                        crate::engine::cloud::wire::filter_nsh_beta_vocab_ids(&res.vocabulary_ids);
-                    let bound_ws = req_token.workspace_id.clone();
-                    s.prefs.update(|p| {
-                        p.bailian_vocab_ids = filtered;
-                        p.bailian_vocab_workspace = bound_ws;
+        let mut lines = Vec::new();
+        let mut all_ok = !outcomes.is_empty();
+        let mut first_err = String::new();
+        for (target, res) in outcomes {
+            match res {
+                Ok(r) => {
+                    if target.ext.is_none() && decision.apply_vocab_ids {
+                        let filtered =
+                            crate::engine::cloud::wire::filter_nsh_beta_vocab_ids(&r.vocabulary_ids);
+                        let bound_ws = req_token.workspace_id.clone();
+                        s.prefs.update(|p| {
+                            p.bailian_vocab_ids = filtered;
+                            p.bailian_vocab_workspace = bound_ws;
+                        });
+                    }
+                    if !r.ok {
+                        all_ok = false;
+                        if first_err.is_empty() {
+                            first_err = r.message.clone();
+                        }
+                    }
+                    lines.push(SyncLine {
+                        provider_id: target.id,
+                        display_name: target.display_name,
+                        ok: r.ok,
+                        message: r.message,
                     });
                 }
-                s.lexicon.results.try_set(vec![SyncLine {
-                    provider_id: "bailian".into(),
-                    display_name: "阿里云百炼".into(),
-                    ok: res.ok,
-                    message: res.message.clone(),
-                }]);
-                if res.ok {
-                    s.lexicon.phase.try_set(SyncPhase::Done);
-                    s.lexicon.message.try_set("已清除供应商词表".into());
-                    s.message.try_set("清除云端词表完成".into());
-                } else {
-                    s.lexicon.phase.try_set(SyncPhase::Error);
-                    s.lexicon.message.try_set("部分供应商同步失败".into());
-                    s.message.try_set(format!("清除云端词表失败：{}", res.message));
+                Err(err) => {
+                    all_ok = false;
+                    if first_err.is_empty() {
+                        first_err = err.clone();
+                    }
+                    lines.push(SyncLine {
+                        provider_id: target.id,
+                        display_name: target.display_name,
+                        ok: false,
+                        message: err,
+                    });
                 }
             }
-            Err(err) => {
-                s.lexicon.phase.try_set(SyncPhase::Error);
-                s.lexicon.message.try_set(format!("同步失败：{err}"));
-                s.lexicon.results.try_set(vec![SyncLine {
-                    provider_id: "bailian".into(),
-                    display_name: "阿里云百炼".into(),
-                    ok: false,
-                    message: err.clone(),
-                }]);
-                s.message.try_set(format!("清除云端词表失败：{err}"));
-            }
+        }
+        s.lexicon.results.try_set(lines);
+        if all_ok {
+            s.lexicon.phase.try_set(SyncPhase::Done);
+            s.lexicon.message.try_set("已清除供应商词表".into());
+            s.message.try_set("清除云端词表完成".into());
+        } else {
+            s.lexicon.phase.try_set(SyncPhase::Error);
+            s.lexicon.message.try_set("部分供应商同步失败".into());
+            s.message.try_set(format!("清除云端词表失败：{first_err}"));
         }
         on_done();
         if decision.schedule_followup_push {
@@ -1181,11 +1327,21 @@ fn hotword_row(s: Studio, index: usize, initial_text: String) -> View {
         )
 }
 
-fn provider_dropdown() -> View {
+fn provider_dropdown(s: Studio) -> View {
     let t = theme();
     let open = signal(false);
     let anchor = element_ref();
     let close = move || open.set(false);
+    let current_label = move || {
+        let providers = s.prefs.with(sync_providers_for);
+        let sel = s.lexicon.selected_provider.get();
+        providers
+            .iter()
+            .find(|p| p.id == sel)
+            .or_else(|| providers.first())
+            .map(|p| p.display_name.clone())
+            .unwrap_or_else(|| "阿里云百炼".into())
+    };
     view()
         .child(
             action("云端词表所属的供应商", move || open.update(|v| *v = !*v))
@@ -1193,20 +1349,33 @@ fn provider_dropdown() -> View {
                 .h(px(30.))
                 .px(px(8.))
                 .gap(px(6.))
-                .child(line("阿里云百炼", 13., t.fg))
+                .child(
+                    text(move || crate::i18n::t(&current_label()).into_owned())
+                        .font_family(FONT)
+                        .text_size(px(13.))
+                        .text_color(rgb(t.fg)),
+                )
                 .child(glyph(DOWN, t.muted, 13.)),
         )
         .child(dynamic(move || {
             if !open.get() || outgoing() {
                 return view().into_element();
             }
+            let providers = s.prefs.with(sync_providers_for);
+            let sel = s.lexicon.selected_provider.get();
+            let active_id = providers
+                .iter()
+                .find(|p| p.id == sel)
+                .or_else(|| providers.first())
+                .map(|p| p.id.clone())
+                .unwrap_or_else(|| "bailian".into());
             overlay()
                 .anchor(&anchor)
                 .placement(Placement::Bottom)
                 .align(Align::End)
                 .offset(px(4.))
                 .margin(px(8.))
-                .w(px(148.))
+                .min_w(px(148.))
                 .on_press_outside(move |_: &Point<Points>| close())
                 .on_cancel(move || {
                     close();
@@ -1220,15 +1389,26 @@ fn provider_dropdown() -> View {
                         .bg(rgb(t.overlay))
                         .shadow(menu_shadow())
                         .p(px(4.))
-                        .child(
-                            action("阿里云百炼", close)
-                                .h(px(30.))
-                                .px(px(8.))
-                                .justify_between()
-                                .bg(rgb(t.soft))
-                                .child(line("阿里云百炼", 13., t.accent))
-                                .child(glyph(CHECK, t.accent, 14.)),
-                        ),
+                        .children(providers.into_iter().map(move |item| {
+                            let is_active = item.id == active_id;
+                            let id_click = item.id.clone();
+                            action(&item.display_name, move || {
+                                s.lexicon.selected_provider.set(id_click.clone());
+                                close();
+                            })
+                            .h(px(30.))
+                            .px(px(8.))
+                            .justify_between()
+                            .gap(px(8.))
+                            .bg(rgb(if is_active { t.soft } else { t.overlay }))
+                            .hover(move |v| v.bg(rgb(t.hover)))
+                            .child(line(
+                                item.display_name,
+                                13.,
+                                if is_active { t.accent } else { t.fg },
+                            ))
+                            .when(is_active, |v| v.child(glyph(CHECK, t.accent, 14.)))
+                        })),
                     -4.,
                     true,
                     140.,
@@ -1404,7 +1584,7 @@ pub fn hotwords_tab(s: Studio) -> View {
                 })),
         )
         .child(when(
-            move || s.prefs.with(|p| p.execution != ExecutionMode::Local),
+            move || has_bailian_sync(s),
             move || {
                 view()
                     .child(group("供应商同步").tooltip(line(
@@ -1419,7 +1599,7 @@ pub fn hotwords_tab(s: Studio) -> View {
                                 .flex_row()
                                 .items_center()
                                 .gap(px(6.))
-                                .child(provider_dropdown())
+                                .child(provider_dropdown(s))
                                 .child(
                                     action("获取", move || pull_now(s))
                                         .h(px(28.))
@@ -1434,7 +1614,7 @@ pub fn hotwords_tab(s: Studio) -> View {
                                         .h(px(28.))
                                         .px(px(8.))
                                         .disabled(move || s.lexicon.busy.get())
-                                        .child(line("清除", 12.5, t.muted)),
+                                        .child(line("清除", 12.5, t.err)),
                                 ),
                         )
                         .tooltip(line(

@@ -114,7 +114,13 @@ pub(crate) struct Choice {
     browser_session_account: Option<String>,
 }
 impl Choice {
-    fn builtin(id: &str, label: &str, provider: &str, category: &str, alignment: bool) -> Self {
+    pub(super) fn builtin(
+        id: &str,
+        label: &str,
+        provider: &str,
+        category: &str,
+        alignment: bool,
+    ) -> Self {
         Self {
             id: id.into(),
             label: label.into(),
@@ -253,7 +259,10 @@ impl Preferences {
                     .collect();
                 ext.models
                     .iter()
-                    .filter(move |m| eligible(m))
+                    .filter(move |m| {
+                        eligible(m)
+                            && self.asr_visibility.get(&m.id).copied().unwrap_or(true)
+                    })
                     .map(move |m| Choice {
                         id: format!("plugin:{}:{}:{}", ext.id, ext.digest, m.id),
                         label: format!("{} · {} / {}", m.label, ext.id, m.id),
@@ -543,6 +552,7 @@ pub(crate) fn read_aloud(
     account: String,
     dir: Option<PathBuf>,
     answer: String,
+    workspace_id: Option<String>,
     cancel: &crate::cancellation::CancellationFlag,
 ) -> Result<(), String> {
     if cancel.load(Ordering::Acquire) {
@@ -553,6 +563,7 @@ pub(crate) fn read_aloud(
         voice_provider: provider,
         key,
         answer,
+        workspace_id,
     };
     let header = Process::encode(&request);
     zeroize::Zeroize::zeroize(&mut request.key);
@@ -587,6 +598,10 @@ pub(crate) fn customization_sync(
         product_id: NSH_PRODUCT_ID.into(),
         provider: provider.to_owned(),
         key,
+        extension: None,
+        extra_secrets: Default::default(),
+        browser_session: None,
+        provider_config: Default::default(),
         op,
     };
     let header = Process::encode(&request);
@@ -603,12 +618,83 @@ pub(crate) fn customization_sync(
     }
 }
 
+pub(crate) fn customization_sync_plugin(
+    dir: Option<PathBuf>,
+    prefs: &Preferences,
+    ext: &wire::Extension,
+    op: wire::CustomizationOp,
+    cancel: &crate::cancellation::CancellationFlag,
+) -> Result<wire::CustomizationResult, String> {
+    if cancel.load(Ordering::Acquire) {
+        return Err("已取消热词同步".into());
+    }
+    let fields = ext.secret_field_keys();
+    let primary_field = fields.first().map(String::as_str).unwrap_or("apiKey");
+    let key = if fields.is_empty() {
+        String::new()
+    } else {
+        crate::services::credential(dir.clone(), &ext.account_for(primary_field))?
+            .unwrap_or_default()
+    };
+    let mut extra_secrets = std::collections::BTreeMap::new();
+    for field in fields.iter().skip(1) {
+        if let Some(val) = crate::services::credential(dir.clone(), &ext.account_for(field))?
+            && !val.trim().is_empty()
+        {
+            extra_secrets.insert(field.clone(), wire::SecretString::new(val));
+        }
+    }
+    let browser_session = if ext.browser_session {
+        crate::services::credential(dir, &ext.session_account())?
+            .filter(|v| !v.trim().is_empty())
+            .map(wire::SecretString::new)
+    } else {
+        None
+    };
+    let mut provider_config = serde_json::Map::new();
+    if let Some(base) = ext.credential_provider.as_deref()
+        && let Some(base_cfg) = prefs.provider_config.get(base)
+    {
+        for (k, v) in base_cfg {
+            provider_config.insert(k.clone(), v.clone());
+        }
+    }
+    let cfg_key = format!("plugin:{}", ext.id);
+    if let Some(plugin_cfg) = prefs.provider_config.get(&cfg_key) {
+        for (k, v) in plugin_cfg {
+            provider_config.insert(k.clone(), v.clone());
+        }
+    }
+    let mut request = wire::CustomizationRequest {
+        product_id: NSH_PRODUCT_ID.into(),
+        provider: ext.provider.clone(),
+        key,
+        extension: Some((ext.id.clone(), ext.digest.clone())),
+        extra_secrets,
+        browser_session,
+        provider_config,
+        op,
+    };
+    let header = Process::encode(&request);
+    zeroize::Zeroize::zeroize(&mut request.key);
+    if cancel.load(Ordering::Acquire) {
+        return Err("已取消热词同步".into());
+    }
+    let process = Process::launch("热词同步", header?)?;
+    match process.next(cancel, Instant::now() + Duration::from_secs(120))? {
+        Reply::Customization(res) => Ok(res),
+        _ => Err("无效的插件热词同步响应".into()),
+    }
+}
+
 pub(crate) fn acp_request(op: wire::AcpRequest) -> Result<wire::AcpReply, String> {
     let timeout = match &op {
         wire::AcpRequest::DetectPresets => Duration::from_secs(15),
         wire::AcpRequest::Probe(_) => Duration::from_secs(60),
         wire::AcpRequest::LaunchLogin(_) => Duration::from_secs(15),
-        wire::AcpRequest::Prompt(_) => return Err("ACP 对话需通过流式会话执行".into()),
+        wire::AcpRequest::Daemon => {
+            return Err("ACP 对话需通过流式会话执行".into())
+        }
     };
     let header = Process::encode(&op)?;
     let process = Process::launch_with_grace("ACP Agent", header, true)?;
@@ -720,20 +806,103 @@ pub(crate) fn plugin_llm_stream(
     }
 }
 
+static ACP_DAEMON: std::sync::LazyLock<Mutex<Option<Process>>> =
+    std::sync::LazyLock::new(|| Mutex::new(None));
+/// 独立于流式读取锁的控制通道发送端，供 UI 线程随时下发 `SetKeepLoaded` / `Invalidate` / `Cancel` 而不死锁。
+static ACP_DAEMON_INPUT: std::sync::LazyLock<Mutex<Option<mpsc::SyncSender<Vec<u8>>>>> =
+    std::sync::LazyLock::new(|| Mutex::new(None));
+
+fn clear_acp_daemon_input() {
+    if let Ok(mut slot) = ACP_DAEMON_INPUT.lock() {
+        *slot = None;
+    }
+}
+
+fn send_acp_control(msg: &wire::AcpDaemonInput) {
+    if let Ok(slot) = ACP_DAEMON_INPUT.lock()
+        && let Some(tx) = slot.as_ref()
+        && let Ok(bytes) = serde_json::to_vec(msg)
+    {
+        let _ = tx.try_send(bytes);
+    }
+}
+
+fn drop_acp_daemon(guard: &mut Option<Process>) {
+    // 必须先清除所有 `proc.input` 克隆（包括 `ACP_DAEMON_INPUT`），让 `sdk-write` 立即关闭 stdin EOF，
+    // 使 `acp_daemon_op` 同步执行 `shutdown_all_blocking()` 回收全部孙进程树。
+    clear_acp_daemon_input();
+    guard.take();
+}
+
+fn ensure_acp_daemon(guard: &mut Option<Process>) -> Result<&mut Process, String> {
+    if guard.is_none() {
+        let header = Process::encode(&wire::AcpRequest::Daemon)?;
+        let process = Process::launch_with_grace("ACP Agent", header, true)?;
+        let never = crate::cancellation::CancellationFlag::new(false);
+        match process.next(&never, Instant::now() + Duration::from_secs(20))? {
+            Reply::Ready => {
+                if let Ok(mut slot) = ACP_DAEMON_INPUT.lock() {
+                    *slot = process.input.clone();
+                }
+                *guard = Some(process);
+            }
+            _ => return Err("ACP 常驻通道初始化失败".into()),
+        }
+    }
+    Ok(guard.as_mut().expect("ACP daemon initialized"))
+}
+
+pub(crate) fn acp_set_keep_loaded(id: &str, keep_loaded: bool) {
+    send_acp_control(&wire::AcpDaemonInput::SetKeepLoaded {
+        id: id.to_owned(),
+        keep_loaded,
+    });
+}
+
+pub(crate) fn acp_invalidate_provider(id: &str) {
+    send_acp_control(&wire::AcpDaemonInput::Invalidate(id.to_owned()));
+}
+
+pub(crate) fn acp_shutdown_daemon() {
+    send_acp_control(&wire::AcpDaemonInput::Cancel);
+    clear_acp_daemon_input();
+    // 尝试立即非阻塞回收；若流式轮次正在收尾，移交后台线程在释放锁后同步关闭，绝不阻塞 UI 线程。
+    if let Ok(mut guard) = ACP_DAEMON.try_lock() {
+        guard.take();
+    } else {
+        let _ = std::thread::Builder::new()
+            .name("acp-shutdown".into())
+            .spawn(|| {
+                if let Ok(mut guard) = ACP_DAEMON.lock() {
+                    drop_acp_daemon(&mut guard);
+                }
+            });
+    }
+}
+
 pub(crate) fn acp_prompt_stream(
     request: wire::AcpPromptRequest,
     cancel: &crate::cancellation::CancellationFlag,
     permission_slot: Option<&Arc<Mutex<Option<mpsc::SyncSender<Vec<u8>>>>>>,
     mut on_event: impl FnMut(AskEvent),
 ) -> Result<AskStreamResult, String> {
-    let header = Process::encode(&wire::AcpRequest::Prompt(request))?;
-    let process = Process::launch_with_grace("ACP Agent", header, true)?;
-    // 先于 `process` 声明释放槽的守卫放后面，确保退出时先清空槽中克隆的 `SyncSender`，
-    // 再 drop `process` 关闭管道写端触发子进程 EOF 回收整棵孙进程树。
-    if let Some(slot) = permission_slot
-        && let Ok(mut guard) = slot.lock()
-    {
-        *guard = process.input.clone();
+    let keep_loaded = request.profile.keep_loaded;
+    let mut daemon_guard = ACP_DAEMON.lock().map_err(|_| "ACP 常驻通道锁失败")?;
+    let payload = serde_json::to_vec(&wire::AcpDaemonInput::Prompt(request))
+        .map_err(|_| "无法编码 ACP 对话请求")?;
+    let mut sent = false;
+    for _ in 0..2 {
+        let proc = ensure_acp_daemon(&mut daemon_guard)?;
+        if let Some(tx) = proc.input.as_ref()
+            && tx.send(payload.clone()).is_ok()
+        {
+            sent = true;
+            break;
+        }
+        drop_acp_daemon(&mut daemon_guard);
+    }
+    if !sent {
+        return Err("ACP 常驻通道写入失败".into());
     }
     struct ClearSlot<'a>(Option<&'a Arc<Mutex<Option<mpsc::SyncSender<Vec<u8>>>>>>);
     impl Drop for ClearSlot<'_> {
@@ -745,44 +914,74 @@ pub(crate) fn acp_prompt_stream(
             }
         }
     }
-    let _clear = ClearSlot(permission_slot);
-    let until = Instant::now() + Duration::from_secs(210);
-    loop {
-        match process.next(cancel, until)? {
-            Reply::LlmDelta { text, reasoning } => {
-                if !text.is_empty() || !reasoning.is_empty() {
-                    on_event(AskEvent::Delta { text, reasoning });
+    let mut reset_daemon = false;
+    let outcome = {
+        let proc = daemon_guard.as_ref().expect("ACP daemon live");
+        if let Some(slot) = permission_slot
+            && let Ok(mut guard) = slot.lock()
+        {
+            *guard = proc.input.clone();
+        }
+        let _clear = ClearSlot(permission_slot);
+        let until = Instant::now() + Duration::from_secs(210);
+        loop {
+            match proc.next(cancel, until) {
+                Ok(Reply::LlmDelta { text, reasoning }) => {
+                    if !text.is_empty() || !reasoning.is_empty() {
+                        on_event(AskEvent::Delta { text, reasoning });
+                    }
                 }
-            }
-            Reply::AcpToolStep { id, title, status } => {
-                on_event(AskEvent::ToolStep { id, title, status });
-            }
-            Reply::AcpPermissionRequest {
-                request_id,
-                title,
-                detail,
-            } => {
-                on_event(AskEvent::Permission {
+                Ok(Reply::AcpToolStep { id, title, status }) => {
+                    on_event(AskEvent::ToolStep { id, title, status });
+                }
+                Ok(Reply::AcpPermissionRequest {
                     request_id,
                     title,
                     detail,
-                });
-            }
-            Reply::LlmDone {
-                output,
-                session_id,
-                cwd,
-                ..
-            } => {
-                return Ok(AskStreamResult {
+                }) => {
+                    on_event(AskEvent::Permission {
+                        request_id,
+                        title,
+                        detail,
+                    });
+                }
+                Ok(Reply::LlmDone {
                     output,
-                    acp_session_id: session_id,
-                    acp_cwd: cwd,
-                });
+                    session_id,
+                    cwd,
+                    ..
+                }) => {
+                    break Ok(AskStreamResult {
+                        output,
+                        acp_session_id: session_id,
+                        acp_cwd: cwd,
+                    });
+                }
+                Ok(_) => {
+                    reset_daemon = true;
+                    break Err("无效的 ACP 对话响应".into());
+                }
+                Err(e) => {
+                    if cancel.load(Ordering::Acquire) {
+                        if let Some(tx) = proc.input.as_ref()
+                            && let Ok(bytes) = serde_json::to_vec(&wire::AcpDaemonInput::Cancel)
+                        {
+                            let _ = tx.try_send(bytes);
+                        }
+                        reset_daemon = true;
+                    } else if e.contains("进程已退出") || e.contains("超时") {
+                        reset_daemon = true;
+                    }
+                    break Err(e);
+                }
             }
-            _ => return Err("无效的 ACP 对话响应".into()),
         }
+    };
+    // `_clear` 已在上方作用域退出时清空 `permission_slot`，此时释放 daemon 才不会滞留 stdin 引用。
+    if reset_daemon || (!keep_loaded && outcome.is_err()) {
+        drop_acp_daemon(&mut daemon_guard);
     }
+    outcome
 }
 
 pub(crate) fn send_acp_permission(
@@ -795,8 +994,10 @@ pub(crate) fn send_acp_permission(
         .map_err(|_| "权限通道锁失败")?
         .clone()
         .ok_or("当前没有等待审批的 ACP 会话")?;
-    let bytes = serde_json::to_vec(&wire::AcpPermissionDecision { request_id, allow })
-        .map_err(|_| "无法编码权限回复")?;
+    let bytes = serde_json::to_vec(&wire::AcpDaemonInput::Permission(
+        wire::AcpPermissionDecision { request_id, allow },
+    ))
+    .map_err(|_| "无法编码权限回复")?;
     tx.try_send(bytes).map_err(|_| "ACP 权限通道已关闭".into())
 }
 

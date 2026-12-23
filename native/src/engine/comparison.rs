@@ -1,11 +1,25 @@
 use super::*;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompareStatus {
+    Idle,
+    Queued,
+    Connecting,
+    Streaming,
+    Uploading,
+    Recognizing,
+    Done,
+    Error,
+}
+
 pub enum Compared {
+    Status(CompareStatus),
     Text { finals: String, partial: String },
     Error(String),
     Done,
 }
-fn emit(job: &Job, model: SpeechModel, out: recognition::Output) -> Result<(), String> {
+
+fn emit(job: &Job, model: &str, out: recognition::Output) -> Result<(), String> {
     if out.finals.is_empty() && out.partial.is_none() {
         return Ok(());
     }
@@ -16,12 +30,55 @@ fn emit(job: &Job, model: SpeechModel, out: recognition::Output) -> Result<(), S
         .collect::<Vec<_>>()
         .join("\n");
     job.send(Event::Compared(
-        model,
+        model.to_owned(),
         Compared::Text {
             finals,
             partial: out.partial.unwrap_or_default(),
         },
     ))
+}
+
+enum CompareSession {
+    Local(recognition::Session),
+    Cloud(cloud::Session, bool),
+}
+
+impl CompareSession {
+    fn is_file_cloud(&self) -> bool {
+        matches!(self, Self::Cloud(_, true))
+    }
+
+    fn accept(
+        &mut self,
+        pcm: &[f32],
+        elapsed: u64,
+        stop: &AtomicBool,
+    ) -> Result<recognition::Output, String> {
+        match self {
+            Self::Local(s) => s.accept(pcm, elapsed, stop),
+            Self::Cloud(s, _) => s.accept(pcm, elapsed),
+        }
+    }
+
+    fn finish(self, elapsed: u64) -> Result<recognition::Output, String> {
+        match self {
+            Self::Local(s) => s.finish(elapsed),
+            Self::Cloud(s, _) => s.finish(elapsed),
+        }
+    }
+}
+
+fn resolve_cloud_choice(prefs: &Preferences, usage: Recognition, key: &str) -> Option<cloud::Choice> {
+    if let Some(m) = cloud::models().find(|m| m.id == key && prefs.offers_asr(m, usage)) {
+        return Some(cloud::Choice::builtin(
+            &m.id,
+            &m.label,
+            &m.provider_id,
+            &m.category,
+            m.supports_alignment_timestamps,
+        ));
+    }
+    prefs.plugin_choices(Some(usage)).find(|c| c.id == key)
 }
 // 只读容器中的时长。没有时长的音轨照常解码，界面只显示已处理时间。
 fn duration_ms(path: &Path) -> Result<Option<u64>, String> {
@@ -56,21 +113,80 @@ impl Job {
         {
             self.send(Event::CompareDuration(ms))?
         }
+        let usage = self.settings.comparison.usage();
+        let selected = self.settings.comparison.models();
+        for key in &selected {
+            self.send(Event::Compared(
+                key.clone(),
+                Compared::Status(CompareStatus::Queued),
+            ))?;
+        }
         let open = || {
-            let usage = self.settings.comparison.usage();
             let mut sessions = Vec::new();
-            // 同一底座可以出现在多个格子里，只加载一次；所有识别器共用同一次采集或解码。
             let mut prefs = self.settings.clone();
-            for model in self.settings.comparison.models() {
+            for key in &selected {
                 if self.cancel.load(Ordering::Acquire) {
                     return Err("已取消对比".into());
                 }
-                prefs.selection.recognition.insert(usage, model);
-                match recognition::Session::prepare(&prefs, usage, self.cancel.clone())
-                    .and_then(|open| open())
-                {
-                    Ok(session) => sessions.push((model, session)),
-                    Err(e) => self.send(Event::Compared(model, Compared::Error(e)))?,
+                self.send(Event::Compared(
+                    key.clone(),
+                    Compared::Status(CompareStatus::Connecting),
+                ))?;
+                if let Some(local_model) = SpeechModel::from_key(key) {
+                    if self.settings.execution == crate::application::ExecutionMode::Cloud {
+                        self.send(Event::Compared(
+                            key.clone(),
+                            Compared::Error("纯云端模式下已暂停本地模型".into()),
+                        ))?;
+                        continue;
+                    }
+                    prefs.selection.recognition.insert(usage, local_model);
+                    match recognition::Session::prepare(&prefs, usage, self.cancel.clone())
+                        .and_then(|open| open())
+                    {
+                        Ok(session) => {
+                            let active_status = if matches!(self.source, Source::File(..)) {
+                                CompareStatus::Recognizing
+                            } else {
+                                CompareStatus::Streaming
+                            };
+                            self.send(Event::Compared(
+                                key.clone(),
+                                Compared::Status(active_status),
+                            ))?;
+                            sessions.push((key.clone(), CompareSession::Local(session)));
+                        }
+                        Err(e) => self.send(Event::Compared(key.clone(), Compared::Error(e)))?,
+                    }
+                } else if let Some(choice) = resolve_cloud_choice(&self.settings, usage, key) {
+                    if self.settings.execution == crate::application::ExecutionMode::Local {
+                        self.send(Event::Compared(
+                            key.clone(),
+                            Compared::Error("纯本地模式下已暂停云端模型".into()),
+                        ))?;
+                        continue;
+                    }
+                    let is_file = choice.category == "file";
+                    match cloud::Session::open(self, &choice) {
+                        Ok(session) => {
+                            let active_status = if is_file {
+                                CompareStatus::Uploading
+                            } else {
+                                CompareStatus::Streaming
+                            };
+                            self.send(Event::Compared(
+                                key.clone(),
+                                Compared::Status(active_status),
+                            ))?;
+                            sessions.push((key.clone(), CompareSession::Cloud(session, is_file)));
+                        }
+                        Err(e) => self.send(Event::Compared(key.clone(), Compared::Error(e)))?,
+                    }
+                } else {
+                    self.send(Event::Compared(
+                        key.clone(),
+                        Compared::Error("所选模型不可用，请检查密钥、插件或本地模型状态".into()),
+                    ))?;
                 }
             }
             if sessions.is_empty() {
@@ -89,11 +205,11 @@ impl Job {
                     let (model, session) = &mut sessions[i];
                     match session.accept(pcm, elapsed, &self.stop.capture) {
                         Ok(out) => {
-                            emit(self, *model, out)?;
+                            emit(self, model, out)?;
                             i += 1;
                         }
                         Err(e) => {
-                            self.send(Event::Compared(*model, Compared::Error(e)))?;
+                            self.send(Event::Compared(model.clone(), Compared::Error(e)))?;
                             sessions.swap_remove(i);
                         }
                     }
@@ -106,16 +222,40 @@ impl Job {
             None,
         )?;
         self.send(Event::Status("正在收尾…"))?;
-        for (model, session) in sessions {
-            let state = match session.finish(samples * 1000 / u64::from(TARGET_SAMPLE_RATE)) {
-                Ok(out) => {
-                    emit(self, model, out)?;
-                    Compared::Done
-                }
-                Err(e) => Compared::Error(e),
-            };
-            self.send(Event::Compared(model, state))?
-        }
+        let elapsed_total = samples * 1000 / u64::from(TARGET_SAMPLE_RATE);
+        // 实时/流式云端会话优先并行收尾，防止被慢速整段文件云端上传/识别阻塞导致流式连接超时。
+        let (file_sessions, live_sessions): (Vec<_>, Vec<_>) = sessions
+            .into_iter()
+            .partition(|(_, session)| session.is_file_cloud());
+        let ordered: Vec<_> = live_sessions.into_iter().chain(file_sessions).collect();
+        std::thread::scope(|scope| -> Result<(), String> {
+            let handles: Vec<_> = ordered
+                .into_iter()
+                .map(|(model, session)| {
+                    let is_file = session.is_file_cloud();
+                    scope.spawn(move || {
+                        if is_file {
+                            let _ = self.send(Event::Compared(
+                                model.clone(),
+                                Compared::Status(CompareStatus::Recognizing),
+                            ));
+                        }
+                        let state = match session.finish(elapsed_total) {
+                            Ok(out) => {
+                                let _ = emit(self, &model, out);
+                                Compared::Done
+                            }
+                            Err(e) => Compared::Error(e),
+                        };
+                        let _ = self.send(Event::Compared(model, state));
+                    })
+                })
+                .collect();
+            for handle in handles {
+                let _ = handle.join();
+            }
+            Ok(())
+        })?;
         self.check_file_cancelled()
     }
 }
@@ -127,17 +267,14 @@ mod tests {
         let mut comparison = crate::application::Comparison {
             upload: true,
             slots: vec![
-                Some(SpeechModel::SenseVoice),
+                Some(SpeechModel::SenseVoice.key().into()),
                 None,
-                Some(SpeechModel::SenseVoice),
+                Some(SpeechModel::SenseVoice.key().into()),
             ],
         };
         comparison.normalize();
         assert_eq!(comparison.slots.len(), 4);
-        assert_eq!(
-            comparison.models().collect::<Vec<_>>(),
-            [SpeechModel::SenseVoice]
-        );
+        assert_eq!(comparison.models(), [SpeechModel::SenseVoice.key()]);
     }
 
     #[test]
@@ -157,7 +294,10 @@ mod tests {
         wave.finalize().unwrap();
         let mut settings = Preferences::default();
         settings.comparison.upload = true;
-        settings.comparison.slots = vec![Some(SpeechModel::Paraformer), Some(SpeechModel::FunAsr)];
+        settings.comparison.slots = vec![
+            Some(SpeechModel::Paraformer.key().into()),
+            Some(SpeechModel::FunAsr.key().into()),
+        ];
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let job = Job {
             corrections: Vec::new(),
@@ -184,7 +324,10 @@ mod tests {
                 _ => None,
             })
             .collect::<Vec<_>>();
-        assert_eq!(done, [SpeechModel::Paraformer, SpeechModel::FunAsr]);
+        assert_eq!(
+            done,
+            [SpeechModel::Paraformer.key(), SpeechModel::FunAsr.key()]
+        );
         assert!(job.settings.selection.recognition.is_empty());
     }
 }

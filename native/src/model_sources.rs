@@ -170,12 +170,11 @@ pub(super) fn picker_sources(p: &Preferences) -> Vec<Source> {
         src
     }));
     rows.push(fixed(usize::MAX, "默认"));
-    rows.push(fixed(2, "大模型服务"));
     rows.push(fixed(crate::plugins::TAB, "插件"));
     rows
 }
 
-fn sources(p: &Preferences, selected: usize) -> Vec<Source> {
+fn sources(p: &Preferences, _selected: usize) -> Vec<Source> {
     let mut rows = vec![Source {
         key: LOCAL.into(),
         tab: 1,
@@ -183,12 +182,13 @@ fn sources(p: &Preferences, selected: usize) -> Vec<Source> {
         brand: LOCAL.into(),
         ready: None,
     }];
-    let pending = p.pending_default().map(|(id, _)| id);
     for (index, (key, name)) in PROVIDERS.into_iter().enumerate() {
         let ready = p.asr_keys.contains(key)
             || (key == "volcengine" && p.asr_keys.contains("volcengine:arkApiKey"));
         let tab = FIRST + index;
-        if index < 4 || ready || tab == selected || pending == Some(key) {
+        // 展示全部内置供应商（除被用户显式删除的 5 个可选内置大模型供应商外），对齐主分支。
+        let hidden = index >= 4 && p.hidden_builtin_providers.iter().any(|h| h == key);
+        if !hidden {
             rows.push(Source {
                 key: key.into(),
                 tab,
@@ -205,6 +205,25 @@ fn sources(p: &Preferences, selected: usize) -> Vec<Source> {
         brand: cp.kind.clone(),
         ready: Some(p.provider_llm_ready(&cp.id)),
     }));
+    // 独立 JS 插件（未通过 credential_provider 合并到内置供应商的）直接列在左侧模型来源中（对齐主分支）。
+    for ext in &p.extensions {
+        if ext.credential_provider.is_some() {
+            continue;
+        }
+        let name = if !ext.display_name.trim().is_empty() {
+            ext.display_name.clone()
+        } else {
+            ext.provider.clone()
+        };
+        let ready = ext.all_keys_saved(&p.asr_keys);
+        rows.push(Source {
+            key: format!("plugin:{}", ext.id),
+            tab: crate::plugins::TAB,
+            name,
+            brand: format!("plugin:{}", ext.id),
+            ready: Some(ready),
+        });
+    }
     rows.sort_by_cached_key(|src| rank(&p.model_source_order, &src.key, &src.name));
     rows
 }
@@ -312,14 +331,18 @@ pub(super) fn list(s: Studio, open: Signal<bool>) -> View {
                         }
                     })
                     .child(dynamic(move || {
+                        let is_plugin_row = tab == crate::plugins::TAB && src.key.starts_with("plugin:");
                         let selected = s.tab.get() == tab
-                            && (tab != CUSTOM_TAB
-                                || s.active_custom_provider.get().as_deref()
-                                    == Some(src.key.as_str()));
+                            && if tab == CUSTOM_TAB || is_plugin_row {
+                                s.active_custom_provider.get().as_deref()
+                                    == Some(src.key.as_str())
+                            } else {
+                                true
+                            };
                         let key = src.key.clone();
                         let graphic = crate::provider::brand(&src.brand, 15.);
                         workspace::node(&src.name, selected, graphic, move || {
-                            if tab == CUSTOM_TAB {
+                            if tab == CUSTOM_TAB || is_plugin_row {
                                 s.active_custom_provider.set(Some(key.clone()));
                             }
                             open.set(false);
@@ -352,6 +375,7 @@ pub(super) fn list(s: Studio, open: Signal<bool>) -> View {
 #[test]
 fn dragged_source_order_preserves_hidden_providers_and_picker_ids() {
     let mut p = Preferences::default();
+    p.hidden_builtin_providers.push("llm-deepseek".into());
     let items = sources(&p, 0);
     let index = items.iter().position(|s| s.key == "bailian").unwrap();
     p.model_source_order = vec!["llm-deepseek".into()];

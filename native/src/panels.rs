@@ -427,8 +427,8 @@ fn execution_mode(s: Studio) -> View {
             )),
         )
         .child(dynamic(move || {
-            let notice = match mode.get() {
-                Custom => return view(),
+            match mode.get() {
+                Custom => view(),
                 Local => {
                     let models = s.available();
                     let mut missing = Vec::new();
@@ -438,30 +438,74 @@ fn execution_mode(s: Studio) -> View {
                     if !models.text_engine || models.polish.iter().all(|m| *m == Model::Missing) {
                         missing.push("本地润色模型");
                     }
-                    if missing.is_empty() {
+                    let has_missing = !missing.is_empty();
+                    let notice = if !has_missing {
                         "纯本地已生效，数据不上传云端。".to_owned()
                     } else {
                         format!(
                             "纯本地已生效，但未安装或未启用{}，对应能力已暂停且不会回落在线。",
                             missing.join("、")
                         )
-                    }
+                    };
+                    slide(
+                        view()
+                            .pb(px(4.))
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.))
+                            .child(line(notice, 12., t.subtle).flex_1().min_w(px(0.)))
+                            .when(has_missing, |v| {
+                                v.child(
+                                    action("前往本地模型", move || {
+                                        s.page.set(Page::Models);
+                                        s.tab.set(1);
+                                    })
+                                    .px(px(6.))
+                                    .h(px(24.))
+                                    .child(line("前往本地模型", 12., t.accent)),
+                                )
+                            }),
+                        -4.,
+                        true,
+                        180.,
+                    )
                 }
                 Cloud => {
-                    let model = if s.prefs.with(|p| p.default_service().is_none()) {
-                        "请先配置默认大模型。"
+                    let (has_asr, has_llm) = s.prefs.with(|p| {
+                        let asr = !p
+                            .offered_cloud_asr_models(Recognition::Dictation)
+                            .is_empty()
+                            || p.plugin_choices(Some(Recognition::Dictation))
+                                .next()
+                                .is_some();
+                        (asr, p.default_service().is_some())
+                    });
+                    let mut missing = Vec::new();
+                    if !has_asr {
+                        missing.push("云端识别模型");
+                    }
+                    if !has_llm {
+                        missing.push("默认大模型");
+                    }
+                    let notice = if missing.is_empty() {
+                        "仅使用已选云端模型，识别会发送音频，助手仅在手动提交后发送文本，可能收费。"
+                            .to_owned()
                     } else {
-                        "助手仅在手动提交后发送文本，可能收费。"
+                        format!(
+                            "纯云端已生效，但尚未配置{}，对应能力暂不可用。",
+                            missing.join("、")
+                        )
                     };
-                    format!("仅使用已选云端模型，识别会发送音频，可能收费。{model}")
+                    slide(
+                        view().pb(px(4.)).child(line(notice, 12., t.subtle)),
+                        -4.,
+                        true,
+                        180.,
+                    )
                 }
-            };
-            slide(
-                view().pb(px(4.)).child(line(notice, 12., t.subtle)),
-                -4.,
-                true,
-                180.,
-            )
+            }
         }))
 }
 fn uses(s: Studio, pro: bool) -> View {
@@ -533,15 +577,44 @@ fn uses(s: Studio, pro: bool) -> View {
         ))
 }
 pub fn model_actions(s: Studio) -> View {
+    let scanning = signal(false);
     view()
         .flex_row()
         .items_center()
         .gap(px(8.))
-        .child(button("重新扫描", false, move || {
-            s.installed
-                .set(engine::Models::detect(&s.prefs.get_untracked()));
-            s.message.set("已重新扫描本地模型".into());
-        }))
+        .child(
+            button("重新扫描", false, move || {
+                if scanning.get_untracked() {
+                    return;
+                }
+                scanning.set(true);
+                let prefs = s.prefs.get_untracked();
+                s.downloads.refresh_online_catalog();
+                spawn(async move {
+                    let res = nsh_core::element::blocking(move || {
+                        let detected = engine::Models::detect(&prefs);
+                        let issues = crate::packs::verify_installed_hashes(&prefs);
+                        (detected, issues)
+                    })
+                    .await;
+                    scanning.try_set(false);
+                    match res {
+                        Ok((detected, issues)) => {
+                            let _ = s.installed.try_set(detected);
+                            if let Some((pack, err)) = issues.first() {
+                                let _ = s.message.try_set(format!("{}：{err}", pack.manifest().name));
+                            } else {
+                                let _ = s.message.try_set("已重新扫描并校验本地模型".into());
+                            }
+                        }
+                        Err(e) => {
+                            let _ = s.message.try_set(format!("重新扫描失败：{e}"));
+                        }
+                    }
+                });
+            })
+            .disabled(move || scanning.get()),
+        )
         .child(crate::plugins::install_package_button(s, false))
 }
 pub fn model_folder(s: Studio) -> View {

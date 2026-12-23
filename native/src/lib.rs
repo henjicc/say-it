@@ -300,11 +300,18 @@ fn desktop_app() -> AnyElement {
             (p.orb.enabled, p.polish, p.execution, p.mic.clone())
         });
         let mics = tray_mics.get();
-        (loc, captions_running, mode_locked, orb_enabled, polish, execution, mic, mics)
+        let installed = s.installed.get();
+        let model_updates = s
+            .prefs
+            .with(|p| s.downloads.visible_update_count(p, installed));
+        let plugin_updates = s.plugins.update_count();
+        let app_update = s.update_check.with(|u| u.available.is_some());
+        let has_updates = app_update || model_updates > 0 || plugin_updates > 0;
+        (loc, captions_running, mode_locked, orb_enabled, polish, execution, mic, mics, has_updates)
     });
     effect(move || {
         use application::ExecutionMode;
-        let (loc, captions_running, mode_locked, orb_enabled, polish, execution, mic, mics) =
+        let (loc, captions_running, mode_locked, orb_enabled, polish, execution, mic, mics, has_updates) =
             tray_state.get();
         i18n::set_active(loc);
         let tr = |zh: &str, hant: &str, en: &str| match loc {
@@ -410,6 +417,24 @@ fn desktop_app() -> AnyElement {
                         .on_select(move || open_page(Page::History)),
                     desk::MenuItem::new(tr("设置…", "設定…", "Settings…"))
                         .on_select(move || open_page(Page::Settings)),
+                    desk::MenuItem::new(if has_updates {
+                        tr("检查更新（有可用更新）", "檢查更新（有可用更新）", "Updates Available")
+                    } else {
+                        tr("检查更新", "檢查更新", "Check for Updates")
+                    })
+                    .on_select(move || {
+                        studio_window(s);
+                        let installed = s.installed.get_untracked();
+                        let model_n = s
+                            .prefs
+                            .with_untracked(|p| s.downloads.visible_update_count_untracked(p, installed));
+                        if s.plugins.update_count() > 0 || model_n > 0 {
+                            let _ = s.try_go(Page::Models);
+                        } else {
+                            let _ = s.try_go(Page::Settings);
+                            crate::settings_ext::check_updates_now(s, true);
+                        }
+                    }),
                     desk::MenuItem::separator(),
                     desk::MenuItem::new(tr("退出说吧!", "結束說吧!", "Quit SayIt"))
                         .on_select(move || s.quit()),
@@ -425,6 +450,20 @@ fn desktop_app() -> AnyElement {
     });
     if !startup::tray_only(s) {
         studio_window(s);
+    }
+    // 支持双击或命令行传入 .sayit 插件/模型包自动打开安装预览（对齐主分支）。
+    if let Some(sayit_path) = std::env::args_os()
+        .skip(1)
+        .map(std::path::PathBuf::from)
+        .find(|p| {
+            p.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("sayit"))
+                && p.is_file()
+        })
+    {
+        studio_window(s);
+        s.plugins.enqueue_inspect(s, vec![sayit_path]);
     }
     let desktop_caption = broadcast::route(s);
     #[cfg(windows)]

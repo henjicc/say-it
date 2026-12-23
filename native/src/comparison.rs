@@ -1,12 +1,13 @@
 use crate::{
-    application::{Comparison, Page, Recognition, SpeechModel},
-    engine::{Compared, Source},
+    application::{Comparison, Page, Recognition},
+    engine::{CompareStatus, Compared, Source},
     panels::dropzone,
     picker::{Picker, dropdown},
     state::{Activity, Studio},
     widgets::*,
 };
 use nsh_core::prelude::*;
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 #[derive(Clone, Default, PartialEq)]
@@ -14,6 +15,7 @@ struct Cell {
     text: String,
     partial: String,
     error: Option<String>,
+    status: Option<CompareStatus>,
     done: bool,
     cancelled: bool,
 }
@@ -21,50 +23,63 @@ struct Cell {
 pub struct Results {
     pub file: Signal<Option<PathBuf>>,
     pub duration: Signal<u64>,
-    cells: [Signal<Cell>; SpeechModel::ALL.len()],
+    pub global_error: Signal<String>,
+    cells: Signal<HashMap<String, Cell>>,
 }
 impl Results {
     pub fn new() -> Self {
         Self {
             file: signal(None),
             duration: signal(0),
-            cells: std::array::from_fn(|_| signal(Cell::default())),
+            global_error: signal(String::new()),
+            cells: signal(HashMap::new()),
         }
     }
-    pub fn receive(self, model: SpeechModel, event: Compared) {
-        self.cells[model as usize].update(|cell| match event {
-            Compared::Text { finals, partial } => {
-                if !finals.is_empty() {
-                    if !cell.text.is_empty() {
-                        cell.text.push('\n')
-                    }
-                    cell.text.push_str(&finals)
+    pub fn receive(self, model: String, event: Compared) {
+        self.cells.update(|map| {
+            let cell = map.entry(model).or_default();
+            match event {
+                Compared::Status(st) => {
+                    cell.status = Some(st);
                 }
-                cell.partial = partial;
-            }
-            Compared::Error(e) => cell.error = Some(e),
-            Compared::Done => {
-                cell.done = true;
-                cell.partial.clear()
+                Compared::Text { finals, partial } => {
+                    if !finals.is_empty() {
+                        if !cell.text.is_empty() {
+                            cell.text.push('\n')
+                        }
+                        cell.text.push_str(&finals)
+                    }
+                    cell.partial = partial;
+                }
+                Compared::Error(e) => {
+                    cell.error = Some(e);
+                    cell.status = Some(CompareStatus::Error);
+                }
+                Compared::Done => {
+                    cell.done = true;
+                    cell.status = Some(CompareStatus::Done);
+                    cell.partial.clear()
+                }
             }
         })
     }
-    pub fn fail_if_running(self, model: SpeechModel, error: &str, cancelled: bool) {
-        self.cells[model as usize].update(|c| {
+    pub fn fail_if_running(self, model: &str, error: &str, cancelled: bool) {
+        self.cells.update(|map| {
+            let c = map.entry(model.to_owned()).or_default();
             if !c.done && c.error.is_none() {
                 if cancelled {
-                    c.cancelled = true
+                    c.cancelled = true;
                 } else {
-                    c.error = Some(error.into())
+                    c.error = Some(error.into());
+                    c.status = Some(CompareStatus::Error);
                 }
             }
         })
     }
     pub fn clear(self) {
         self.duration.set(0);
-        for c in self.cells {
-            c.set(Cell::default())
-        }
+        self.global_error.set(String::new());
+        self.cells.set(HashMap::new());
     }
 }
 fn running(s: Studio) -> bool {
@@ -75,14 +90,15 @@ fn toggle(s: Studio) {
         s.stop();
         return;
     }
+    s.comparison.global_error.set(String::new());
     let setup = s.prefs.with_untracked(|p| p.comparison.clone());
-    if setup.models().next().is_none() {
-        s.message.set("请至少选择一个模型".into());
+    if setup.models().is_empty() {
+        s.comparison.global_error.set("请至少选择一个模型".into());
         return;
     }
     let source = if setup.upload {
         let Some(path) = s.comparison.file.get_untracked() else {
-            s.message.set("请先选择音频文件".into());
+            s.comparison.global_error.set("请先选择音频文件".into());
             return;
         };
         Source::File(path, Recognition::File)
@@ -92,34 +108,44 @@ fn toggle(s: Studio) {
     s.comparison.clear();
     s.start(Page::Models, source)
 }
-fn result(s: Studio, model: SpeechModel) -> View {
+fn result(s: Studio, model_key: String) -> View {
     let t = theme();
-    let cell = s.comparison.cells[model as usize];
-    let body = move || {
-        cell.with(|c| {
-            if let Some(e) = &c.error {
-                return format!("{e}\n{}{}", c.text, c.partial);
-            }
-            if c.text.is_empty() && c.partial.is_empty() {
-                return "—".into();
-            }
-            format!("{}{}", c.text, c.partial)
-        })
+    let key = stored(model_key);
+    let cell_of = move || {
+        s.comparison
+            .cells
+            .with(|m| m.get(&key.get()).cloned().unwrap_or_default())
     };
+    let body = move || {
+        let c = cell_of();
+        if c.text.is_empty() && c.partial.is_empty() {
+            return "—".into();
+        }
+        format!("{}{}", c.text, c.partial)
+    };
+    let error_msg = move || cell_of().error.unwrap_or_default();
     let status = computed(move || {
-        cell.with(|c| {
-            if c.cancelled {
-                ("已取消", t.muted)
-            } else if c.error.is_some() {
-                ("出错", RED)
-            } else if c.done {
-                ("已完成", t.success)
-            } else if running(s) {
-                ("识别中…", REC)
-            } else {
-                ("等待中", t.faint)
-            }
-        })
+        let c = cell_of();
+        if c.cancelled {
+            return ("已取消", t.muted);
+        }
+        if c.error.is_some() {
+            return ("出错", t.err);
+        }
+        if c.done {
+            return ("已完成", t.success);
+        }
+        match c.status {
+            Some(CompareStatus::Queued) => ("排队中", t.faint),
+            Some(CompareStatus::Connecting) => ("连接中…", t.warn),
+            Some(CompareStatus::Streaming) => ("流式识别中", REC),
+            Some(CompareStatus::Uploading) => ("上传中…", t.warn),
+            Some(CompareStatus::Recognizing) => ("识别中…", t.warn),
+            Some(CompareStatus::Done) => ("已完成", t.success),
+            Some(CompareStatus::Error) => ("出错", t.err),
+            _ if running(s) => ("识别中…", REC),
+            _ => ("等待中", t.faint),
+        }
     });
     let scroller = element_ref();
 
@@ -141,15 +167,22 @@ fn result(s: Studio, model: SpeechModel) -> View {
                         })
                         .p(px(12.))
                         .pb(px(32.))
-                        .child(text(body).font_family(FONT).text_size(px(14.)).text_color(
+                        .gap(px(4.))
+                        .child(when(
+                            move || !error_msg().is_empty(),
                             move || {
-                                rgb(if cell.with(|c| c.error.is_some()) {
-                                    RED
-                                } else {
-                                    t.muted
-                                })
+                                text(error_msg)
+                                    .font_family(FONT)
+                                    .text_size(px(12.))
+                                    .text_color(rgb(t.err))
                             },
-                        )),
+                        ))
+                        .child(
+                            text(body)
+                                .font_family(FONT)
+                                .text_size(px(14.))
+                                .text_color(rgb(t.muted)),
+                        ),
                 ),
             )
             .child(
@@ -184,10 +217,7 @@ fn result(s: Studio, model: SpeechModel) -> View {
     )
 }
 fn slot(s: Studio, i: usize) -> View {
-    let selected = computed(move || {
-        s.prefs
-            .with(|p| p.comparison.slots.get(i).copied().flatten())
-    });
+    let selected = computed(move || s.prefs.with(|p| p.comparison.slots.get(i).cloned().flatten()));
     view()
         .min_w(px(0.))
         .flex_1()
@@ -202,11 +232,7 @@ pub fn panel(s: Studio) -> View {
     let t = theme();
     let upload = computed(move || s.prefs.with(|p| p.comparison.upload));
     let rows = computed(move || s.prefs.with(|p| p.comparison.slots.len() / 2));
-    let cloud = move || {
-        s.prefs
-            .with(|p| p.execution == crate::application::ExecutionMode::Cloud)
-    };
-    let disabled = move || s.busy.get().is_some() || cloud();
+    let disabled = move || s.busy.get().is_some();
     let change = move |add: bool| {
         reveal();
         s.prefs.update(|p| {
@@ -261,7 +287,63 @@ pub fn panel(s: Studio) -> View {
                 )
                 .child(when(
                     move || upload.get(),
-                    move || dropzone(s, Page::Models, false).disabled(disabled),
+                    move || {
+                        dynamic(move || {
+                            if let Some(path) = s.comparison.file.get() {
+                                let name = path
+                                    .file_name()
+                                    .map(|n| n.to_string_lossy().into_owned())
+                                    .unwrap_or_else(|| path.display().to_string());
+                                let size = std::fs::metadata(&path)
+                                    .ok()
+                                    .map(|m| crate::model_list::bytes(m.len()))
+                                    .unwrap_or_default();
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(12.))
+                                    .px(px(14.))
+                                    .py(px(10.))
+                                    .rounded(px(8.))
+                                    .border_1()
+                                    .border_color(rgb(t.line))
+                                    .bg(rgb(t.surface))
+                                    .child(
+                                        view()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(10.))
+                                            .min_w(px(0.))
+                                            .flex_1()
+                                            .child(glyph(
+                                                "M9 18V5l12-2v13M9 18a3 3 0 1 1-6 0 3 3 0 0 1 6 0zM21 16a3 3 0 1 1-6 0 3 3 0 0 1 6 0z",
+                                                t.accent,
+                                                16.,
+                                            ))
+                                            .child(
+                                                view()
+                                                    .min_w(px(0.))
+                                                    .flex_1()
+                                                    .gap(px(2.))
+                                                    .child(line(name, 13., t.fg).truncate())
+                                                    .when(!size.is_empty(), |v| {
+                                                        v.child(line(size, 11.5, t.subtle))
+                                                    }),
+                                            ),
+                                    )
+                                    .child(
+                                        secondary("更换文件", move || {
+                                            s.comparison.file.set(None);
+                                            s.comparison.clear();
+                                        })
+                                        .disabled(disabled),
+                                    )
+                            } else {
+                                dropzone(s, Page::Models, false).disabled(disabled)
+                            }
+                        })
+                    },
                 )),
         )
         .child(
@@ -292,6 +374,24 @@ pub fn panel(s: Studio) -> View {
                     },
                 )),
         )
+        .child(when(
+            move || !s.comparison.global_error.with(String::is_empty),
+            move || {
+                view()
+                    .px(px(12.))
+                    .py(px(8.))
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(rgb(t.err))
+                    .bg(rgb(t.surface))
+                    .child(
+                        text(move || crate::i18n::t(&s.comparison.global_error.get()).into_owned())
+                            .font_family(FONT)
+                            .text_size(px(12.5))
+                            .text_color(rgb(t.err)),
+                    )
+            },
+        ))
         .child(
             view()
                 .child(when(
@@ -354,17 +454,11 @@ pub fn panel(s: Studio) -> View {
                             button(label, true, move || toggle(s))
                                 .disabled(move || disabled() && !running(s))
                         }))
-                        .child(dynamic(move || {
-                            line(
-                                if cloud() {
-                                    "纯云端模式已暂停本地模型对比。"
-                                } else {
-                                    "使用本地模型，音频不会上传。"
-                                },
-                                12.,
-                                t.subtle,
-                            )
-                        })),
+                        .child(line(
+                            "支持本地、云端与插件识别模型同场对比；包含云端模型时可能产生服务商费用。",
+                            12.,
+                            t.subtle,
+                        )),
                 ),
         )
 }

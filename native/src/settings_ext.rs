@@ -65,13 +65,14 @@ const MIGRATABLE_DIRS: &[&str] = &[
     "dev-traces",
     "ime",
     "acp-sandbox",
+    "connectors",
 ];
 const RUNTIME_LOG_MAX_BYTES: u64 = 5 * 1024 * 1024;
 const CONTENT_LOG_MAX_BYTES: u64 = 2 * 1024 * 1024;
 const RUNTIME_LOG_RETENTION: Duration = Duration::from_secs(7 * 24 * 3600);
 const CONTENT_LOG_RETENTION: Duration = Duration::from_secs(24 * 3600);
-/// 仅在执行测试版完整重置时额外清理的默认私有目录子项（`sayit-sdk` 固定读取默认私有目录下的插件）。
-const RESETTABLE_DEFAULT_DIRS: &[&str] = &["connectors", MIGRATED_BACKUPS_DIR];
+/// 仅在执行测试版完整重置时额外清理的默认私有目录子项。
+const RESETTABLE_DEFAULT_DIRS: &[&str] = &[MIGRATED_BACKUPS_DIR];
 
 static DATA_ROOT_SLOT: OnceLock<RwLock<Option<PathBuf>>> = OnceLock::new();
 /// 单原子门控状态机：最高位表示迁移/重置独占锁，其余低位表示活跃业务写者计数（单变量 CAS 避免 ARM64 跨原子重排）。
@@ -1936,6 +1937,9 @@ pub fn check_updates_now(s: Studio, manual: bool) {
     if s.preview {
         return;
     }
+    // 统一刷新本地模型与官方插件在线目录，保持三合一更新检查体验一致。
+    s.downloads.refresh_online_catalog();
+    s.plugins.refresh_catalog(s);
     if !NSH_UPDATER_INSTALL_SUPPORTED {
         s.update_check.update(|u| {
             u.checking = false;
@@ -1948,7 +1952,7 @@ pub fn check_updates_now(s: Studio, manual: bool) {
             u.error.clear();
         });
         if manual {
-            s.message.set(NSH_UPDATER_DISABLED_REASON.into());
+            s.message.set("已检查模型与插件更新（软件本体独立通道筹备中，防止覆盖正式版）".into());
         }
         return;
     }
@@ -2235,9 +2239,9 @@ fn install_downloaded_update(s: Studio) {
     });
 }
 
-/// 启动后仅当当前产品具备独立发布通道时才执行自动检查更新；原生测试版未建独立通道前绝不拉取正式版更新清单。
+/// 启动后自动检查模型包、插件与（当产品开通独立发布通道时）应用本体更新；绝不拉取正式版安装包。
 pub fn watch_updates(s: Studio) {
-    if s.preview || !NSH_UPDATER_INSTALL_SUPPORTED {
+    if s.preview {
         return;
     }
     spawn(async move {
@@ -2662,6 +2666,9 @@ pub fn data_root_section(s: Studio) -> View {
                     if let Some(v) = s.data_root_rev.try_get() {
                         let _ = s.data_root_rev.try_set(v.wrapping_add(1));
                     }
+                    let prefs_now = s.prefs.get_untracked();
+                    let _ = s.installed.try_set(engine::Models::detect(&prefs_now));
+                    s.plugins.rescan();
                     is_error.try_set(false);
                     if let Some(backup) = outcome.backup_dir {
                         message.try_set(format!(
@@ -3097,6 +3104,22 @@ pub fn update_section(s: Studio) -> View {
         .child(group("软件更新").pt(px(22.)).pb(px(6.)))
         .child(dynamic(move || {
             let snap = s.update_check.get();
+            let installed = s.installed.get();
+            let model_updates = s
+                .prefs
+                .with(|p| s.downloads.visible_update_count(p, installed));
+            let plugin_updates = s.plugins.update_count();
+            let extra_count = model_updates + plugin_updates;
+            let extra_text = {
+                let mut parts = Vec::new();
+                if model_updates > 0 {
+                    parts.push(format!("{model_updates} 个本地模型"));
+                }
+                if plugin_updates > 0 {
+                    parts.push(format!("{plugin_updates} 个官方插件"));
+                }
+                parts.join("、")
+            };
             view()
                 .child(row(
                     "当前版本",
@@ -3105,15 +3128,17 @@ pub fn update_section(s: Studio) -> View {
                         .items_center()
                         .gap(px(8.))
                         .child(line(format!("v{version}"), 13., t.muted))
-                        .child(if !NSH_UPDATER_INSTALL_SUPPORTED {
-                            secondary("查看发布页", move || {
-                                spawn(async move {
-                                    if !nsh_core::element::open_url(RELEASES_PAGE).await {
-                                        s.message.set("无法打开发布页面".into());
-                                    }
-                                });
-                            })
-                        } else if let Some(rel) = snap.available.clone() {
+                        .child(
+                            view()
+                                .rounded(px(4.))
+                                .border_1()
+                                .border_color(rgb(t.line))
+                                .bg(rgb(t.surface))
+                                .px(px(6.))
+                                .py(px(1.))
+                                .child(line("测试版", 11., t.muted)),
+                        )
+                        .child(if let Some(rel) = snap.available.clone() {
                             let label = if snap.ready_path.is_some() {
                                 format!("安装 v{}", rel.version)
                             } else if snap.downloading {
@@ -3122,6 +3147,10 @@ pub fn update_section(s: Studio) -> View {
                                 format!("更新 v{}", rel.version)
                             };
                             button(&label, true, move || {
+                                s.modal.set(Some(UPDATE_DIALOG));
+                            })
+                        } else if extra_count > 0 {
+                            button(&format!("查看 {extra_count} 项更新"), true, move || {
                                 s.modal.set(Some(UPDATE_DIALOG));
                             })
                         } else {
@@ -3134,39 +3163,50 @@ pub fn update_section(s: Studio) -> View {
                                 check_now,
                             )
                             .disabled(snap.checking)
+                        })
+                        .when(!NSH_UPDATER_INSTALL_SUPPORTED, |v| {
+                            v.child(secondary("发布页", move || {
+                                spawn(async move {
+                                    if !nsh_core::element::open_url(RELEASES_PAGE).await {
+                                        s.message.set("无法打开发布页面".into());
+                                    }
+                                });
+                            }))
                         }),
                 ))
-                .when(!NSH_UPDATER_INSTALL_SUPPORTED, |v| {
-                    let warn_fg = if dark() { 0xf59e0b } else { 0xb45309 };
-                    v.child(
-                        view()
-                            .gap(px(2.))
-                            .child(
-                                line(
-                                    format!(
-                                        "{} v{base_ver} · {NSH_UPDATER_PRODUCT_ID}",
-                                        crate::i18n::t("开发测试版 · 对齐正式版")
-                                    ),
-                                    11.5,
-                                    t.muted,
-                                ),
-                            )
-                            .child(
-                                line(NSH_UPDATER_DISABLED_REASON, 12., warn_fg)
-                                    .line_height(nsh_core::LineHeight::Multiple(1.5)),
-                            ),
-                    )
-                })
                 .when(!snap.error.is_empty(), |v| {
-                    v.child(line(snap.error.clone(), 12., RED))
+                    v.child(line(snap.error.clone(), 12., t.err))
                 })
                 .when(
-                    NSH_UPDATER_INSTALL_SUPPORTED
-                        && snap.error.is_empty()
-                        && snap.checked
-                        && snap.available.is_none(),
-                    |v| v.child(line("软件已是当前通道最新", 12., t.subtle)),
+                    snap.error.is_empty() && extra_count > 0 && snap.available.is_none(),
+                    |v| {
+                        v.child(line(
+                            format!("发现 {extra_text} 可更新，点击「查看更新」前往升级"),
+                            12.,
+                            t.accent,
+                        ))
+                    },
                 )
+                .when(
+                    snap.error.is_empty()
+                        && snap.checked
+                        && snap.available.is_none()
+                        && extra_count == 0,
+                    |v| v.child(line("全部已是最新版本", 12., t.subtle)),
+                )
+                .when(!NSH_UPDATER_INSTALL_SUPPORTED, |v| {
+                    v.child(
+                        line(
+                            format!(
+                                "{} v{base_ver} · {NSH_UPDATER_DISABLED_REASON}",
+                                crate::i18n::t("对齐正式版")
+                            ),
+                            11.5,
+                            t.warn,
+                        )
+                        .line_height(nsh_core::LineHeight::Multiple(1.5)),
+                    )
+                })
                 .when_some(
                     (NSH_UPDATER_INSTALL_SUPPORTED && snap.error.is_empty())
                         .then_some(snap.available)
@@ -3187,25 +3227,36 @@ pub fn update_section(s: Studio) -> View {
         .child(
             row(
                 "更新通道",
-                view()
-                    .rounded(px(4.))
-                    .border_1()
-                    .border_color(rgb(t.line))
-                    .bg(rgb(t.surface))
-                    .px(px(8.))
-                    .py(px(3.))
-                    .child(line(
-                        if NSH_UPDATER_INSTALL_SUPPORTED {
-                            NSH_UPDATER_CHANNEL
+                segments(
+                    &["正式版", "测试版"],
+                    move || {
+                        if !NSH_UPDATER_INSTALL_SUPPORTED {
+                            1
                         } else {
-                            "独立通道筹备中"
-                        },
-                        12.,
-                        t.muted,
-                    )),
+                            s.prefs.with(|p| usize::from(p.updater.channel == "beta"))
+                        }
+                    },
+                    move |i| {
+                        if !NSH_UPDATER_INSTALL_SUPPORTED {
+                            return;
+                        }
+                        s.prefs.update(|p| {
+                            p.updater.channel = if i == 1 { "beta" } else { "stable" }.into();
+                        });
+                    },
+                )
+                .w(px(140.))
+                .disabled(move || {
+                    !NSH_UPDATER_INSTALL_SUPPORTED
+                        || s.update_check.with(|u| u.checking || u.downloading)
+                }),
             )
             .tooltip(line(
-                "原生测试版与正式版完全隔离，待建立独立 nsh-beta 发布通道后启用应用内更新。",
+                if NSH_UPDATER_INSTALL_SUPPORTED {
+                    "选择稳定版或测试版更新通道；原生测试版独立校验资产归属，绝不会误装正式版安装包。"
+                } else {
+                    "原生测试版当前锁定测试通道（软件本体独立通道筹备中，绝不会误拉或覆盖正式版）。"
+                },
                 12.,
                 t.fg,
             )),
@@ -3215,17 +3266,15 @@ pub fn update_section(s: Studio) -> View {
                 "自动检查更新",
                 switch(
                     "自动检查更新",
-                    move || NSH_UPDATER_INSTALL_SUPPORTED && s.prefs.with(|p| p.updater.auto_check),
+                    move || s.prefs.with(|p| p.updater.auto_check),
                     move || {
-                        if NSH_UPDATER_INSTALL_SUPPORTED {
-                            s.prefs.update(|p| p.updater.auto_check = !p.updater.auto_check);
-                        }
+                        s.prefs
+                            .update(|p| p.updater.auto_check = !p.updater.auto_check);
                     },
-                )
-                .disabled(!NSH_UPDATER_INSTALL_SUPPORTED),
+                ),
             )
             .tooltip(line(
-                "原生测试版尚未建立独立发布通道，已暂停自动检查更新，绝不拉取正式版安装包。",
+                "启动后自动检查本地模型、官方插件及可用更新。",
                 12.,
                 t.fg,
             )),
@@ -3406,14 +3455,57 @@ pub fn update_dialog(s: Studio) -> View {
             }
             body = body.child(footer);
         } else {
-            body = body
-                .child(line("全部已是最新版本", 14., t.fg))
-                .child(
-                    view()
-                        .flex_row()
-                        .justify_end()
-                        .child(button("关闭", true, close)),
-                );
+            let installed = s.installed.get();
+            let model_count = s
+                .prefs
+                .with(|p| s.downloads.visible_update_count(p, installed));
+            let plugin_count = s.plugins.update_count();
+            if model_count == 0 && plugin_count == 0 {
+                body = body.child(line("全部已是最新版本", 14., t.fg));
+            } else {
+                if model_count > 0 {
+                    body = body.child(
+                        row(
+                            "本地模型更新",
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(line(format!("{model_count} 个模型有新版本"), 12.5, t.muted))
+                                .child(button("前往更新", true, move || {
+                                    close();
+                                    s.page.set(Page::Models);
+                                    s.tab.set(1);
+                                })),
+                        ),
+                    );
+                }
+                if plugin_count > 0 {
+                    body = body.child(
+                        row(
+                            "官方插件更新",
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(line(format!("{plugin_count} 个插件有新版本"), 12.5, t.muted))
+                                .child(button("前往更新", true, move || {
+                                    close();
+                                    s.page.set(Page::Models);
+                                    s.tab.set(crate::plugins::TAB);
+                                })),
+                        ),
+                    );
+                }
+            }
+            body = body.child(
+                view()
+                    .flex_row()
+                    .justify_end()
+                    .gap(px(8.))
+                    .child(secondary("重新检查", move || check_updates_now(s, true)))
+                    .child(button("关闭", true, close)),
+            );
         }
         body
     }))
@@ -3968,7 +4060,7 @@ pub fn reset_data_dialog(s: Studio) -> View {
                 .justify_end()
                 .gap(px(8.))
                 .child(
-                    secondary("确认重置", move || {
+                    action("确认重置", move || {
                         if s.resetting.get_untracked() {
                             return;
                         }
@@ -4012,6 +4104,7 @@ pub fn reset_data_dialog(s: Studio) -> View {
                                     // 无论偏好落盘是否成功，都必须先刷新内存态再恢复 MCP，避免旧内存偏好/过滤规则回写已清空目录。
                                     s.prefs.set(fresh);
                                     crate::lexicon_panel::invalidate_binding(s, true);
+                                    s.plugins.rescan();
                                     s.plugins.refresh_catalog(s);
                                     s.installed.set(models);
                                     s.developer.set(false);
@@ -4043,10 +4136,22 @@ pub fn reset_data_dialog(s: Studio) -> View {
                             }
                         });
                     })
-                    .hover(|v| v.border_color(rgb(RED)))
-                    .disabled(move || s.resetting.get()),
+                    .h(px(30.))
+                    .px(px(14.))
+                    .rounded(px(6.))
+                    .bg(rgb(t.err))
+                    .hover(move |v| v.bg(rgb(blend(t.err, 0, 12))))
+                    .disabled(move || s.resetting.get())
+                    .child(dynamic(move || {
+                        line(
+                            if s.resetting.get() { "正在重置…" } else { "确认重置" },
+                            13.,
+                            0xffffff,
+                        )
+                        .font_weight(FontWeight::MEDIUM)
+                    })),
                 )
-                .child(button("取消", true, close).disabled(move || s.resetting.get())),
+                .child(secondary("取消", close).disabled(move || s.resetting.get())),
         )
 }
 
@@ -4236,8 +4341,9 @@ mod tests {
         assert!(st.is_custom);
         assert!(!st.restart_required);
         assert!(outcome.backup_dir.is_none());
-        assert_eq!(last_progress, (3, 3));
+        assert_eq!(last_progress, (4, 4));
         let expected_dst = canonical_or_lexical(&target_parent).join(CUSTOM_ROOT_SUBDIR);
+        assert!(expected_dst.join("connectors").is_dir());
         assert!(crate::mcp::read_enabled(&expected_dst));
         assert!(
             expected_dst

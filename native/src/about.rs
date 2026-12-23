@@ -43,8 +43,23 @@ fn about_info_rows(
         .when(include_update_row, |v| {
             v.child(row(
                 "软件更新",
-                secondary("查看发布页", move || {
-                    open("https://github.com/henjicc/say-it/releases")
+                dynamic(move || {
+                    let installed = s.installed.get();
+                    let model_n = s
+                        .prefs
+                        .with(|p| s.downloads.visible_update_count(p, installed));
+                    let count = model_n
+                        + s.plugins.update_count()
+                        + usize::from(s.update_check.with(|u| u.available.is_some()));
+                    if count > 0 {
+                        button(&format!("查看 {count} 项更新"), true, move || {
+                            s.modal.set(Some(crate::settings_ext::UPDATE_DIALOG));
+                        })
+                    } else {
+                        secondary("检查更新", move || {
+                            crate::settings_ext::check_updates_now(s, true);
+                        })
+                    }
                 }),
             ))
         })
@@ -74,7 +89,7 @@ fn about_info_rows(
             )),
         )
         .child(when(
-            move || s.developer.get(),
+            move || !cfg!(debug_assertions) && s.developer.get(),
             move || {
                 toggle(
                     "开发者模式",

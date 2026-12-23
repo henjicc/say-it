@@ -149,6 +149,10 @@ fn mode_control(s: Studio, pack: Pack) -> View {
     }))
 }
 
+fn warn_color() -> u32 {
+    if dark() { 0xfbbf24 } else { 0xd97706 }
+}
+
 fn status_line(s: Studio, pack: Pack) -> View {
     use residency::Status::*;
     let mode = s.prefs.with(|p| pack.mode(p));
@@ -159,16 +163,24 @@ fn status_line(s: Studio, pack: Pack) -> View {
             .map(|(_, state)| *state)
     });
     let muted = theme().muted;
-    let (text, color) = match (mode, status) {
+    let (text, color): (String, u32) = match (mode, status) {
         (LocalModelMode::Off, _) => return view(),
-        (_, Some(Failed)) => ("常驻加载失败，请检查模型文件和可用内存。", RED),
-        (LocalModelMode::Pinned, None) => ("没有功能在用这个模型，暂不加载", muted),
-        (LocalModelMode::OnDemand, Some(Ready)) => {
-            ("已自动待命，其他软件显存吃紧时会自动释放", muted)
-        }
-        (LocalModelMode::OnDemand, Some(Yielded)) => {
-            ("已为其他应用暂让显存，空闲后将自动恢复", muted)
-        }
+        (_, Some(Loading)) => ("正在加载模型到显存/内存…".into(), theme().accent),
+        (_, Some(Failed)) => (
+            residency::failure_reason(pack)
+                .map(|r| format!("常驻加载失败：{r}"))
+                .unwrap_or_else(|| "常驻加载失败，请检查模型文件和可用内存。".into()),
+            RED,
+        ),
+        (LocalModelMode::Pinned, None) => ("没有功能在用这个模型，暂不加载".into(), muted),
+        (LocalModelMode::OnDemand, Some(Ready)) => (
+            "已自动待命，其他软件显存吃紧时会自动释放".into(),
+            muted,
+        ),
+        (LocalModelMode::OnDemand, Some(Yielded)) => (
+            "已为其他应用暂让显存，空闲后将自动恢复".into(),
+            muted,
+        ),
         _ => return view(),
     };
     view().child(line(text, 12., color))
@@ -186,6 +198,14 @@ pub fn item(s: Studio, pack: Pack, plan: residency::Recommendation, compact: boo
     let status = computed(move || pack.status(s.installed.get()));
     let present = computed(move || {
         status.get() != Model::Current && s.prefs.with_untracked(|p| pack.directory_present(p))
+    });
+    let uninstall_confirm = signal(false);
+    let uninstalling = signal(false);
+    let pack_name = manifest.name.clone();
+    let online_update = computed(move || {
+        let installed = s.installed.get();
+        s.prefs
+            .with(|p| manager.visible_update_for(pack, p, installed))
     });
     view()
         .flex_col()
@@ -236,23 +256,48 @@ pub fn item(s: Studio, pack: Pack, plan: residency::Recommendation, compact: boo
                         )
                         .when(!compact, |v| v.child(line(describe(pack).1, 12., t.muted)))
                         .when_some(plan.insufficient(pack), |v, gb| {
+                            let mem_word = if plan.unified { "统一内存" } else { "显存" };
                             let text = if matches!(pack, Pack::Text(_)) {
-                                format!("这台电脑的显卡不够，建议至少 {gb} GB 显存")
+                                format!("这台电脑的{mem_word}不够，建议至少 {gb} GB {mem_word}")
                             } else {
-                                "这台电脑的显存偏小，能用，但可能比较慢".to_owned()
+                                format!("这台电脑的{mem_word}偏小，能用，但可能比较慢")
                             };
-                            v.child(line(text, 12., t.muted))
+                            v.child(line(text, 12., warn_color()))
                         })
                         .child(when(
                             move || status.get() == Model::Legacy,
-                            move || line("已安装旧版，仅支持润色", 12., t.muted),
-                        )),
+                            move || line("已安装旧版，仅支持润色", 12., warn_color()),
+                        ))
+                        .child(dynamic(move || {
+                            let Some(upd) = online_update.get() else {
+                                return view();
+                            };
+                            let ver = upd.version.clone();
+                            let pid = upd.id.clone();
+                            let upd_for_btn = upd.clone();
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(line(format!("有新版本 v{ver}"), 12., t.accent))
+                                .child(button("更新", false, move || {
+                                    manager.update_pack(pack, upd_for_btn.clone())
+                                }))
+                                .child(button("忽略", false, move || {
+                                    let id = pid.clone();
+                                    let v = ver.clone();
+                                    s.prefs.update(|p| {
+                                        p.ignored_model_updates.insert(id, v);
+                                    });
+                                }))
+                        })),
                 )
                 .child(dynamic(move || {
                     if let Some(cmd) = active.get() {
                         return view()
                             .flex_row()
                             .items_center()
+                            .gap(px(6.))
                             .child(button(
                                 if cmd == Command::Pause {
                                     "继续"
@@ -274,19 +319,53 @@ pub fn item(s: Studio, pack: Pack, plan: residency::Recommendation, compact: boo
                             .disabled(move || cmd == Command::Cancel);
                     }
                     if manager.queued.with(|q| q.contains(&pack)) {
-                        return view().child(line("排队中", 12., t.muted));
+                        return view()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(line("排队中", 12., t.muted))
+                            .child(button("取消", false, move || {
+                                manager.cancel_queued(pack)
+                            }));
                     }
                     if status.get() == Model::Current {
                         let missing =
                             matches!(pack, Pack::Text(_)) && !s.installed.get().text_engine;
-                        return if missing {
-                            view().child(line("缺少整理引擎", 12., RED))
-                        } else {
-                            mode_control(s, pack)
-                        };
+                        return view()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(if missing {
+                                view().child(line("缺少整理引擎", 12., RED))
+                            } else {
+                                mode_control(s, pack)
+                            })
+                            .when(!compact, |v| {
+                                v.child(
+                                    action("卸载", move || uninstall_confirm.set(true))
+                                        .h(px(26.))
+                                        .px(px(8.))
+                                        .rounded(px(6.))
+                                        .disabled(move || s.busy.get().is_some() || uninstalling.get())
+                                        .child(line("卸载", 12., RED)),
+                                )
+                            });
                     }
                     if present.get() {
-                        return view().child(line("已下载，版本待校验", 12., t.muted));
+                        return view()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(line("已下载，版本待校验", 12., warn_color()))
+                            .when(!compact, |v| {
+                                v.child(
+                                    action("卸载", move || uninstall_confirm.set(true))
+                                        .h(px(26.))
+                                        .px(px(8.))
+                                        .rounded(px(6.))
+                                        .child(line("卸载", 12., RED)),
+                                )
+                            });
                     }
                     if external_manifest {
                         return view().child(line(
@@ -303,16 +382,81 @@ pub fn item(s: Studio, pack: Pack, plan: residency::Recommendation, compact: boo
                     action(label, move || manager.download(&[pack]))
                         .child(glyph(DOWNLOAD, t.accent, 14.))
                         .child(line(label, 12., t.accent))
-                        .disabled(move || manager.progress.get().is_some())
-                        .opacity(move || {
-                            if manager.progress.get().is_some() {
-                                0.45_f32
-                            } else {
-                                1.
-                            }
-                        })
                 })),
         )
+        .child(dynamic(move || {
+            if !uninstall_confirm.get() {
+                return view().into_element();
+            }
+            let close = move || uninstall_confirm.set(false);
+            let name = pack_name.clone();
+            overlay()
+                .on_cancel(close)
+                .absolute()
+                .inset(px(0.))
+                .items_center()
+                .justify_center()
+                .child(view().absolute().inset(px(0.)).bg(rgba(0x00000048)).on_press(close))
+                .child(
+                    view()
+                        .w(px(420.))
+                        .max_w(relative(0.9))
+                        .rounded(px(10.))
+                        .p(px(18.))
+                        .gap(px(14.))
+                        .bg(rgb(t.overlay))
+                        .shadow(menu_shadow())
+                        .child(line("卸载本地模型", 15., t.fg).font_weight(FontWeight::SEMIBOLD))
+                        .child(line(
+                            format!("确定要卸载「{name}」吗？卸载后会立即释放内存/显存并删除本地模型文件，下次使用需重新下载。"),
+                            13.,
+                            t.fg,
+                        ))
+                        .child(
+                            view()
+                                .flex_row()
+                                .justify_end()
+                                .gap(px(8.))
+                                .child(secondary("取消", close))
+                                .child(
+                                    action("确认卸载", move || {
+                                        if uninstalling.get_untracked() {
+                                            return;
+                                        }
+                                        uninstall_confirm.set(false);
+                                        uninstalling.set(true);
+                                        let prefs = s.prefs.get_untracked();
+                                        let name_done = name.clone();
+                                        spawn(async move {
+                                            let res = nsh_core::element::blocking(move || {
+                                                pack.uninstall(&prefs)
+                                                    .map(|()| crate::engine::Models::detect(&prefs))
+                                            })
+                                            .await
+                                            .map_err(|e| e.to_string())
+                                            .and_then(|r| r);
+                                            uninstalling.try_set(false);
+                                            match res {
+                                                Ok(detected) => {
+                                                    let _ = s.installed.try_set(detected);
+                                                    let _ = s.message.try_set(format!("已卸载 {name_done}"));
+                                                }
+                                                Err(e) => {
+                                                    let _ = s.message.try_set(e);
+                                                }
+                                            }
+                                        });
+                                    })
+                                    .h(px(28.))
+                                    .px(px(12.))
+                                    .rounded(px(6.))
+                                    .bg(rgb(RED))
+                                    .child(line("确认卸载", 12.5, 0xffffff)),
+                                ),
+                        ),
+                )
+                .into_element()
+        }))
         .child(dynamic(move || {
             if status.get() == Model::Current {
                 status_line(s, pack)

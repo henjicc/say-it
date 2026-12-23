@@ -55,6 +55,7 @@ impl Job {
                         resume_cwd: None,
                         resume_permission_mode: None,
                         resume_allow_web: None,
+                        reuse_session_key: None,
                     };
                     let cancel = self.cancel.clone();
                     tokio::task::spawn_blocking(move || {

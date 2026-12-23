@@ -170,6 +170,35 @@ impl Stream {
                 }
                 continue;
             }
+            if let Some(candidates) = event.get("candidates").and_then(|c| c.as_array()) {
+                if let Some(cand) = candidates.first() {
+                    if let Some(parts) = cand["content"]["parts"].as_array() {
+                        for part in parts {
+                            if let Some(txt) = part["text"].as_str()
+                                && !txt.is_empty()
+                            {
+                                self.sample.first.get_or_insert(ms);
+                                self.sample.total = Some(ms);
+                                if part["thought"].as_bool().unwrap_or(false) {
+                                    self.notes.push_str(txt);
+                                } else {
+                                    self.sample.output.push_str(txt);
+                                }
+                            }
+                        }
+                    }
+                    if let Some(reason) = cand["finishReason"].as_str() {
+                        if !matches!(reason, "STOP" | "MAX_TOKENS") {
+                            return Err("模型未完整输出".into());
+                        }
+                        self.finished = true;
+                    }
+                }
+                if let Some(tokens) = event["usageMetadata"]["candidatesTokenCount"].as_f64() {
+                    self.usage = Some(tokens);
+                }
+                continue;
+            }
             let choice = &event["choices"][0];
             self.sample
                 .content(&choice["delta"], Some(ms), &mut self.notes);

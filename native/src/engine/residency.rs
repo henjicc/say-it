@@ -193,8 +193,19 @@ static STOP: LazyLock<crate::cancellation::CancellationFlag> =
 
 static STUDIO_OPEN: AtomicBool = AtomicBool::new(false);
 static READY: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+static LOADING: Mutex<Option<String>> = Mutex::new(None);
+static FAIL_REASONS: LazyLock<Mutex<HashMap<String, String>>> = LazyLock::new(Default::default);
+static LIVE_RECOMMENDATION: LazyLock<Mutex<(Option<Instant>, Recommendation)>> =
+    LazyLock::new(|| Mutex::new((None, Recommendation::default())));
 static RELEASE: Mutex<Vec<Package>> = Mutex::new(Vec::new());
 static WAKE: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+pub(crate) fn failure_reason(pack: Package) -> Option<String> {
+    FAIL_REASONS
+        .lock()
+        .ok()
+        .and_then(|map| map.get(&pack.manifest().id).cloned())
+}
 
 pub(crate) fn mode_changed(pack: Package, next: LocalModelMode, release: bool) {
     // 仅停用由下一轮常规清理回收；立即释放即使有下载也应唤醒调度器。
@@ -203,6 +214,22 @@ pub(crate) fn mode_changed(pack: Package, next: LocalModelMode, release: bool) {
     }
     if release {
         RELEASE.lock().expect("释放队列锁").push(pack);
+    }
+    WAKE.notify_one();
+}
+
+/// 同步释放单个本地模型包的常驻句柄与进程，避免卸载或更新替换权重时在 Windows 上触发文件占用失败。
+pub(crate) fn release_pack_blocking(pack: Package) {
+    match pack {
+        Package::Text(_) => TEXT.select(None),
+        _ => recognition::release_one(pack),
+    }
+    let id = pack.manifest().id.as_str();
+    if let Ok(mut ready) = READY.lock() {
+        ready.retain(|entry| *entry != id);
+    }
+    if let Ok(mut queue) = RELEASE.lock() {
+        queue.push(pack);
     }
     WAKE.notify_one();
 }
@@ -219,6 +246,7 @@ pub(crate) fn ready_models() -> String {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Status {
     Ready,
+    Loading,
     Failed,
     Yielded,
     Waiting,
@@ -227,11 +255,14 @@ pub(crate) enum Status {
 impl Plan {
     fn statuses(&self) -> Vec<(Package, Status)> {
         let ready = READY.lock().expect("驻留诊断锁");
+        let loading = LOADING.lock().ok().and_then(|g| g.clone());
         self.selected
             .iter()
             .map(|(pack, _)| {
                 let id = &pack.manifest().id;
-                let status = if ready.contains(&id.as_str()) {
+                let status = if loading.as_deref() == Some(id.as_str()) {
+                    Status::Loading
+                } else if ready.contains(&id.as_str()) {
                     Status::Ready
                 } else if self.failed.contains(id) {
                     Status::Failed
@@ -321,6 +352,16 @@ impl Recommendation {
 }
 
 pub(crate) fn recommend() -> Recommendation {
+    if let Ok(mut guard) = LIVE_RECOMMENDATION.lock() {
+        let stale = guard
+            .0
+            .is_none_or(|ts| ts.elapsed() >= Duration::from_secs(10));
+        if stale {
+            guard.1 = Recommendation::for_device(&snapshot());
+            guard.0 = Some(Instant::now());
+        }
+        return guard.1;
+    }
     Recommendation::for_device(&snapshot())
 }
 
@@ -405,7 +446,14 @@ fn select(active: &[(Package, PathBuf)]) {
 }
 
 impl Plan {
-    fn tick(&mut self, p: &Preferences, wanted: Vec<Package>, prewarm: bool, busy: bool) {
+    fn tick(
+        &mut self,
+        p: &Preferences,
+        wanted: Vec<Package>,
+        prewarm: bool,
+        busy: bool,
+        on_status: &impl Fn(Vec<(Package, Status)>),
+    ) {
         let selected = wanted
             .into_iter()
             .filter_map(|pack| {
@@ -509,23 +557,37 @@ impl Plan {
             if !pinned && !snapshot.can_fit(footprint(*pack), 0, 0, false) {
                 self.controller.mark_yielded(&m.id, now);
             } else {
+                if let Ok(mut slot) = LOADING.lock() {
+                    *slot = Some(m.id.clone());
+                }
+                on_status(self.statuses());
                 let result = match pack {
                     Package::Text(_) => model_runtime().and_then(|rt| {
                         rt.block_on(LocalModel::open(path.clone(), &STOP)).map(drop)
                     }),
                     _ => recognition::warm(*pack, p),
                 };
-                if let Err(error) = result {
-                    if pinned {
-                        self.failed.insert(m.id.clone());
-                    } else {
-                        self.controller.mark_yielded(&m.id, Instant::now());
+                if let Ok(mut slot) = LOADING.lock() {
+                    *slot = None;
+                }
+                match result {
+                    Ok(()) => {
+                        if let Ok(mut reasons) = FAIL_REASONS.lock() {
+                            reasons.remove(&m.id);
+                        }
                     }
-                    crate::dlog!(
-                        "[resident] {} 预热失败：{}",
-                        m.id,
-                        super::redact_paths(&error)
-                    );
+                    Err(error) => {
+                        let redacted = super::redact_paths(&error);
+                        if pinned {
+                            self.failed.insert(m.id.clone());
+                            if let Ok(mut reasons) = FAIL_REASONS.lock() {
+                                reasons.insert(m.id.clone(), redacted.clone());
+                            }
+                        } else {
+                            self.controller.mark_yielded(&m.id, Instant::now());
+                        }
+                        crate::dlog!("[resident] {} 预热失败：{}", m.id, redacted);
+                    }
                 }
             }
         }
@@ -570,13 +632,25 @@ pub(crate) fn watch(s: Studio) {
             let prewarm = s.foreground.get_untracked() || background;
             plan.releases
                 .append(&mut RELEASE.lock().expect("释放队列锁"));
-            let result = nsh_core::element::blocking(move || {
+            let (status_tx, mut status_rx) =
+                tokio::sync::mpsc::unbounded_channel::<Vec<(Package, Status)>>();
+            let work = nsh_core::element::blocking(move || {
                 if let Ok(_guard) = crate::settings_ext::try_enter_data_write() {
-                    plan.tick(&prefs, wanted, prewarm, busy);
+                    plan.tick(&prefs, wanted, prewarm, busy, &|statuses| {
+                        let _ = status_tx.send(statuses);
+                    });
                 }
                 plan
-            })
-            .await;
+            });
+            tokio::pin!(work);
+            let result = loop {
+                tokio::select! {
+                    Some(statuses) = status_rx.recv() => {
+                        let _ = s.residency.try_set(statuses);
+                    }
+                    done = &mut work => break done,
+                }
+            };
             match result {
                 Ok(next) => {
                     plan = next;

@@ -157,7 +157,7 @@ fn read_aloud(task: crate::nsh_wire::ReadAloud) -> Result<(), String> {
     use crate::application::assistant_tts;
     use crate::nsh_wire::VoiceProvider;
     let key = Zeroizing::new(task.key);
-    let profile = match task.voice_provider {
+    let mut profile = match task.voice_provider {
         VoiceProvider::Bailian => providers::bailian_profile(),
         VoiceProvider::Volcengine => providers::volcengine_profile(),
         VoiceProvider::DeepSeek => ProviderProfile {
@@ -173,6 +173,18 @@ fn read_aloud(task: crate::nsh_wire::ReadAloud) -> Result<(), String> {
             actions: Vec::new(),
         },
     };
+    if task.voice_provider == VoiceProvider::Bailian {
+        if let Some(ws) = task
+            .workspace_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if let Some(obj) = profile.config.as_object_mut() {
+                obj.insert("workspaceId".into(), serde_json::json!(ws));
+            }
+        }
+    }
     let keys = credentials(&profile.id, key)?;
     let backend = assistant_tts::with_speech_key(&profile).ok_or("当前服务不支持语音播报")?;
     let cancel = tokio_util::sync::CancellationToken::new();
@@ -516,6 +528,95 @@ fn customization_op(task: crate::nsh_wire::CustomizationRequest) -> Result<(), S
         return Err("云端热词同步请求缺少有效的原生测试版产品身份，已拒绝操作".into());
     }
     let key = Zeroizing::new(task.key);
+    if let Some((plugin_id, digest)) = task.extension {
+        let extra_secrets: std::collections::BTreeMap<String, Zeroizing<String>> = task
+            .extra_secrets
+            .into_iter()
+            .map(|(k, v)| (k, v.into_zeroizing()))
+            .collect();
+        let browser_session = task
+            .browser_session
+            .map(crate::nsh_wire::SecretString::into_zeroizing);
+        let active = providers::plugin_package::native::open_customization(
+            &plugin_id,
+            &digest,
+            &task.provider,
+        )?;
+        let mut profile = active.profile;
+        let (keys, bound_spec) = bind_plugin_credentials(
+            active.spec,
+            &task.provider,
+            key,
+            extra_secrets,
+            browser_session,
+        )?;
+        merge_non_sensitive_config(&mut profile.config, task.provider_config);
+        let provider = providers::capabilities::customization_for_with_plugin(
+            &profile,
+            Some(bound_spec),
+            keys,
+        )
+        .map_err(|e| e.to_string())?;
+        let res = tauri::async_runtime::block_on(async {
+            match task.op {
+                crate::nsh_wire::CustomizationOp::Push { hotwords, .. } => {
+                    let prefs = customization::normalize(&CustomizationPrefs {
+                        hotwords: hotwords
+                            .into_iter()
+                            .map(|(text, weight)| HotwordEntry { text, weight })
+                            .collect(),
+                        context_template: String::new(),
+                    });
+                    if prefs.hotwords.is_empty() {
+                        provider.clear_hotwords().await?;
+                        Ok::<_, String>(crate::nsh_wire::CustomizationResult {
+                            ok: true,
+                            vocabulary_ids: Default::default(),
+                            hotwords: None,
+                            message: "热词已清空，云端词表同步清除".into(),
+                        })
+                    } else {
+                        let count = prefs.hotwords.len();
+                        provider.set_hotwords(&prefs.hotwords).await?;
+                        Ok(crate::nsh_wire::CustomizationResult {
+                            ok: true,
+                            vocabulary_ids: Default::default(),
+                            hotwords: None,
+                            message: format!("已同步 {count} 条热词"),
+                        })
+                    }
+                }
+                crate::nsh_wire::CustomizationOp::Pull => {
+                    let entries = provider.get_hotwords().await?;
+                    let normalized = customization::normalize(&CustomizationPrefs {
+                        hotwords: entries,
+                        context_template: String::new(),
+                    });
+                    let words = normalized
+                        .hotwords
+                        .into_iter()
+                        .map(|h| (h.text, h.weight))
+                        .collect();
+                    Ok(crate::nsh_wire::CustomizationResult {
+                        ok: true,
+                        vocabulary_ids: Default::default(),
+                        hotwords: Some(words),
+                        message: "获取热词完成".into(),
+                    })
+                }
+                crate::nsh_wire::CustomizationOp::Clear { .. } => {
+                    provider.clear_hotwords().await?;
+                    Ok(crate::nsh_wire::CustomizationResult {
+                        ok: true,
+                        vocabulary_ids: Default::default(),
+                        hotwords: None,
+                        message: "云端词表已清除".into(),
+                    })
+                }
+            }
+        })?;
+        return send(Reply::Customization(res));
+    }
     if task.provider != providers::BAILIAN_PROVIDER_ID {
         return Err("暂不支持该供应商的云端词表同步".into());
     }
@@ -643,75 +744,30 @@ fn acp_op(op: crate::nsh_wire::AcpRequest) -> Result<(), String> {
             let message = providers::acp::launch_acp_login(&profile)?;
             send(Reply::Acp(AcpReply::Login(message)))
         }
-        AcpRequest::Prompt(req) => acp_prompt_op(req),
+        AcpRequest::Daemon => acp_daemon_op(),
     }
 }
 
-fn acp_prompt_op(req: crate::nsh_wire::AcpPromptRequest) -> Result<(), String> {
-    use crate::nsh_wire::AcpPermissionDecision;
+fn acp_daemon_op() -> Result<(), String> {
+    use crate::nsh_wire::AcpDaemonInput;
     use providers::acp::{
         AcpImageInput, AcpPermissionMode, AcpPromptInput, AcpResumeSession, AcpRuntime,
         AcpStreamEvent,
     };
-    let profile = acp_wire_to_profile(req.profile)?;
-    if req.model.trim().is_empty() {
-        return Err("请先选择 ACP Agent 模型".into());
-    }
-    let permission_mode = AcpPermissionMode::from_str_lossy(&req.permission_mode);
-    let images: Vec<AcpImageInput> = req
-        .images
-        .iter()
-        .filter_map(|url| AcpImageInput::from_data_url(url))
-        .collect();
-    let workspace_dir = req
-        .workspace_dir
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(std::path::PathBuf::from);
-    let resume_session = match (
-        req.resume_session_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty()),
-        req.resume_cwd
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty()),
-        req.resume_permission_mode.as_deref(),
-        req.resume_allow_web,
-    ) {
-        (Some(sid), Some(cwd), Some(saved_mode), Some(saved_web)) => Some(AcpResumeSession {
-            session_id: sid.to_owned(),
-            cwd: cwd.to_owned(),
-            permission_mode: AcpPermissionMode::from_str_lossy(saved_mode),
-            allow_web: saved_web,
-        }),
-        _ => None,
-    };
-    let input = AcpPromptInput {
-        system_prompt: req.system_prompt,
-        user_prompt: req.user_prompt,
-        images,
-        history_prefix: req.history_prefix,
-        model: req.model.trim().to_owned(),
-        reasoning_effort: req.reasoning_effort.trim().to_owned(),
-        permission_mode,
-        allow_web: req.allow_web,
-        workspace_dir,
-        // 传入复用键防止单轮结束后触发 `session/close` 销毁待续聊会话；进程退出前仍由
-        // `invalidate_provider_blocking` 同步回收子进程树。
-        reuse_session_key: Some("nsh-single".into()),
-        resume_session,
-    };
-    let cancel = tokio_util::sync::CancellationToken::new();
+    let runtime = Arc::new(AcpRuntime::default());
     let pending: Arc<
         std::sync::Mutex<std::collections::HashMap<String, tokio::sync::oneshot::Sender<bool>>>,
     > = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
-    let cancel_reader = cancel.clone();
-    let pending_reader = pending.clone();
+    let active_cancel: Arc<std::sync::Mutex<Option<tokio_util::sync::CancellationToken>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let (prompt_tx, mut prompt_rx) =
+        tokio::sync::mpsc::unbounded_channel::<crate::nsh_wire::AcpPromptRequest>();
+
+    let rt_stdin = runtime.clone();
+    let pending_stdin = pending.clone();
+    let cancel_stdin = active_cancel.clone();
     std::thread::Builder::new()
-        .name("nsh-acp-stdin".into())
+        .name("nsh-acp-daemon-stdin".into())
         .spawn(move || {
             let mut reader = io::stdin().lock();
             loop {
@@ -720,82 +776,196 @@ fn acp_prompt_op(req: crate::nsh_wire::AcpPromptRequest) -> Result<(), String> {
                     break;
                 }
                 let n = u32::from_le_bytes(len) as usize;
-                if n == 0 || n > 65536 {
+                if n == 0 || n > MAX_HEADER as usize {
                     break;
                 }
                 let mut buf = vec![0u8; n];
                 if reader.read_exact(&mut buf).is_err() {
                     break;
                 }
-                if let Ok(decision) = serde_json::from_slice::<AcpPermissionDecision>(&buf) {
-                    if let Ok(mut map) = pending_reader.lock() {
-                        if let Some(tx) = map.remove(&decision.request_id) {
-                            let _ = tx.send(decision.allow);
+                match serde_json::from_slice::<AcpDaemonInput>(&buf) {
+                    Ok(AcpDaemonInput::Prompt(req)) => {
+                        let _ = prompt_tx.send(req);
+                    }
+                    Ok(AcpDaemonInput::Permission(decision)) => {
+                        if let Ok(mut map) = pending_stdin.lock() {
+                            if let Some(tx) = map.remove(&decision.request_id) {
+                                let _ = tx.send(decision.allow);
+                            }
+                        }
+                    }
+                    Ok(AcpDaemonInput::Cancel) => {
+                        if let Ok(guard) = cancel_stdin.lock() {
+                            if let Some(tok) = guard.as_ref() {
+                                tok.cancel();
+                            }
+                        }
+                        if let Ok(mut map) = pending_stdin.lock() {
+                            map.clear();
+                        }
+                    }
+                    Ok(AcpDaemonInput::SetKeepLoaded { id, keep_loaded }) => {
+                        rt_stdin.set_provider_keep_loaded(&id, keep_loaded);
+                    }
+                    Ok(AcpDaemonInput::Invalidate(id)) => {
+                        rt_stdin.invalidate_provider(&id);
+                    }
+                    Err(_) => {}
+                }
+            }
+            if let Ok(guard) = cancel_stdin.lock() {
+                if let Some(tok) = guard.as_ref() {
+                    tok.cancel();
+                }
+            }
+            if let Ok(mut map) = pending_stdin.lock() {
+                map.clear();
+            }
+        })
+        .map_err(|_| "无法启动 ACP 常驻通道监听")?;
+
+    send(Reply::Ready)?;
+    tauri::async_runtime::block_on(async {
+        let mut reclaim = tokio::time::interval(Duration::from_secs(30));
+        loop {
+            tokio::select! {
+                _ = reclaim.tick() => {
+                    runtime.reclaim_idle();
+                }
+                maybe_req = prompt_rx.recv() => {
+                    let Some(req) = maybe_req else { break; };
+                    let profile = match acp_wire_to_profile(req.profile) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            let _ = send(Reply::Error(e));
+                            continue;
+                        }
+                    };
+                    if req.model.trim().is_empty() {
+                        let _ = send(Reply::Error("请先选择 ACP Agent 模型".into()));
+                        continue;
+                    }
+                    let permission_mode = AcpPermissionMode::from_str_lossy(&req.permission_mode);
+                    let images: Vec<AcpImageInput> = req
+                        .images
+                        .iter()
+                        .filter_map(|url| AcpImageInput::from_data_url(url))
+                        .collect();
+                    let workspace_dir = req
+                        .workspace_dir
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(std::path::PathBuf::from);
+                    let resume_session = match (
+                        req.resume_session_id.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+                        req.resume_cwd.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+                        req.resume_permission_mode.as_deref(),
+                        req.resume_allow_web,
+                    ) {
+                        (Some(sid), Some(cwd), Some(saved_mode), Some(saved_web)) => Some(AcpResumeSession {
+                            session_id: sid.to_owned(),
+                            cwd: cwd.to_owned(),
+                            permission_mode: AcpPermissionMode::from_str_lossy(saved_mode),
+                            allow_web: saved_web,
+                        }),
+                        _ => None,
+                    };
+                    let reuse_session_key = req
+                        .reuse_session_key
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
+                    let input = AcpPromptInput {
+                        system_prompt: req.system_prompt,
+                        user_prompt: req.user_prompt,
+                        images,
+                        history_prefix: req.history_prefix,
+                        model: req.model.trim().to_owned(),
+                        reasoning_effort: req.reasoning_effort.trim().to_owned(),
+                        permission_mode,
+                        allow_web: req.allow_web,
+                        workspace_dir,
+                        reuse_session_key,
+                        resume_session,
+                    };
+                    let cancel = tokio_util::sync::CancellationToken::new();
+                    if let Ok(mut guard) = active_cancel.lock() {
+                        *guard = Some(cancel.clone());
+                    }
+                    let pending_cb = pending.clone();
+                    let res = runtime
+                        .run_prompt(
+                            &profile,
+                            input,
+                            cancel,
+                            |event| match event {
+                                AcpStreamEvent::TextDelta(text) => {
+                                    if !text.is_empty() {
+                                        let _ = send(Reply::LlmDelta {
+                                            text,
+                                            reasoning: String::new(),
+                                        });
+                                    }
+                                }
+                                AcpStreamEvent::ThoughtDelta(reasoning) => {
+                                    if !reasoning.is_empty() {
+                                        let _ = send(Reply::LlmDelta {
+                                            text: String::new(),
+                                            reasoning,
+                                        });
+                                    }
+                                }
+                                AcpStreamEvent::ToolStep(step) => {
+                                    let _ = send(Reply::AcpToolStep {
+                                        id: step.id,
+                                        title: step.title,
+                                        status: step.status,
+                                    });
+                                }
+                            },
+                            |prompt| {
+                                let id = prompt.request_id.clone();
+                                if let Ok(mut map) = pending_cb.lock() {
+                                    map.insert(id.clone(), prompt.decision);
+                                }
+                                let _ = send(Reply::AcpPermissionRequest {
+                                    request_id: id,
+                                    title: prompt.title,
+                                    detail: prompt.detail,
+                                });
+                            },
+                        )
+                        .await;
+                    if let Ok(mut guard) = active_cancel.lock() {
+                        *guard = None;
+                    }
+                    if let Ok(mut map) = pending.lock() {
+                        map.clear();
+                    }
+                    if !profile.keep_loaded {
+                        runtime.reclaim_idle();
+                    }
+                    match res {
+                        Ok(done) => {
+                            let _ = send(Reply::LlmDone {
+                                output: done.output,
+                                reasoning: done.reasoning,
+                                session_id: (!done.session_id.trim().is_empty()).then_some(done.session_id),
+                                cwd: (!done.cwd.trim().is_empty()).then_some(done.cwd),
+                            });
+                        }
+                        Err(e) => {
+                            let _ = send(Reply::Error(e));
                         }
                     }
                 }
             }
-            cancel_reader.cancel();
-            if let Ok(mut map) = pending_reader.lock() {
-                map.clear();
-            }
-        })
-        .map_err(|_| "无法监听 ACP 会话通道")?;
-
-    let runtime = AcpRuntime::default();
-    let pending_cb = pending.clone();
-    let result = tauri::async_runtime::block_on(runtime.run_prompt(
-        &profile,
-        input,
-        cancel,
-        |event| match event {
-            AcpStreamEvent::TextDelta(text) => {
-                if !text.is_empty() {
-                    let _ = send(Reply::LlmDelta {
-                        text,
-                        reasoning: String::new(),
-                    });
-                }
-            }
-            AcpStreamEvent::ThoughtDelta(reasoning) => {
-                if !reasoning.is_empty() {
-                    let _ = send(Reply::LlmDelta {
-                        text: String::new(),
-                        reasoning,
-                    });
-                }
-            }
-            AcpStreamEvent::ToolStep(step) => {
-                let _ = send(Reply::AcpToolStep {
-                    id: step.id,
-                    title: step.title,
-                    status: step.status,
-                });
-            }
-        },
-        |prompt| {
-            let id = prompt.request_id.clone();
-            if let Ok(mut map) = pending_cb.lock() {
-                map.insert(id.clone(), prompt.decision);
-            }
-            let _ = send(Reply::AcpPermissionRequest {
-                request_id: id,
-                title: prompt.title,
-                detail: prompt.detail,
-            });
-        },
-    ));
-    runtime.invalidate_provider_blocking(&profile.id);
-    if let Ok(mut map) = pending.lock() {
-        map.clear();
-    }
-    let done = result?;
-    send(Reply::LlmDone {
-        output: done.output,
-        reasoning: done.reasoning,
-        session_id: (!done.session_id.trim().is_empty()).then_some(done.session_id),
-        cwd: (!done.cwd.trim().is_empty()).then_some(done.cwd),
-    })
+        }
+    });
+    runtime.shutdown_all_blocking();
+    Ok(())
 }
 
 fn sdk_llm_profile(adapter: &str) -> Result<ProviderProfile, String> {
@@ -1008,7 +1178,19 @@ fn sdk_llm_op(mut task: crate::nsh_wire::SdkLlmRequest) -> Result<(), String> {
     if key.trim().is_empty() {
         return Err("请重新填写 API Key".into());
     }
-    let profile = sdk_llm_profile(task.adapter.trim())?;
+    let mut profile = sdk_llm_profile(task.adapter.trim())?;
+    if profile.id == providers::BAILIAN_PROVIDER_ID {
+        if let Some(ws) = task
+            .workspace_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if let Some(obj) = profile.config.as_object_mut() {
+                obj.insert("workspaceId".into(), serde_json::json!(ws));
+            }
+        }
+    }
     let (provider_id, base_url, payload) = build_sdk_llm_payload(
         &profile,
         &task.model,
@@ -2531,6 +2713,7 @@ mod tests {
             voice_provider: crate::nsh_wire::VoiceProvider::Bailian,
             answer: "测试朗读".into(),
             key: String::new(),
+            workspace_id: None,
         })
         .unwrap_err()
         .contains("API Key"));
@@ -3049,6 +3232,10 @@ mod tests {
             product_id: crate::nsh_wire::PRODUCT_ID_PRODUCTION.into(),
             provider: providers::BAILIAN_PROVIDER_ID.into(),
             key: "sk-test".into(),
+            extension: None,
+            extra_secrets: Default::default(),
+            browser_session: None,
+            provider_config: Default::default(),
             op: CustomizationOp::Pull,
         })
         .is_err());

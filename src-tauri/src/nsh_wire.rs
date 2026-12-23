@@ -87,6 +87,8 @@ pub(crate) struct Extension {
     pub actions: Vec<String>,
     #[serde(default)]
     pub browser_session: bool,
+    #[serde(default)]
+    pub supports_customization: bool,
     pub models: Vec<ExtensionModel>,
     #[serde(default)]
     pub llm_models: Vec<ExtensionLlmModel>,
@@ -124,6 +126,10 @@ pub(crate) enum Packages {
         trust: String,
     },
     Official {
+        id: String,
+        version: String,
+    },
+    OfficialModelManifest {
         id: String,
         version: String,
     },
@@ -185,6 +191,7 @@ pub(crate) enum PackageResult {
         version: String,
         files: std::collections::BTreeMap<String, (u64, String)>,
     },
+    OfficialModelManifestJson(String),
     Action(serde_json::Value),
 }
 
@@ -270,6 +277,8 @@ pub(crate) struct AcpPromptRequest {
     pub resume_permission_mode: Option<String>,
     #[serde(default)]
     pub resume_allow_web: Option<bool>,
+    #[serde(default)]
+    pub reuse_session_key: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -279,11 +288,20 @@ pub(crate) struct AcpPermissionDecision {
 }
 
 #[derive(Serialize, Deserialize)]
+pub(crate) enum AcpDaemonInput {
+    Prompt(AcpPromptRequest),
+    Permission(AcpPermissionDecision),
+    Cancel,
+    SetKeepLoaded { id: String, keep_loaded: bool },
+    Invalidate(String),
+}
+
+#[derive(Serialize, Deserialize)]
 pub(crate) enum AcpRequest {
     DetectPresets,
     Probe(AcpWireProfile),
     LaunchLogin(AcpWireProfile),
-    Prompt(AcpPromptRequest),
+    Daemon,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -292,6 +310,8 @@ pub(crate) struct SdkLlmRequest {
     pub adapter: String,
     pub model: String,
     pub key: String,
+    #[serde(default)]
+    pub workspace_id: Option<String>,
     pub system: String,
     pub user: String,
     #[serde(default)]
@@ -347,6 +367,8 @@ pub(crate) struct ReadAloud {
     pub voice_provider: VoiceProvider,
     pub key: String,
     pub answer: String,
+    #[serde(default)]
+    pub workspace_id: Option<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -387,6 +409,14 @@ pub(crate) struct CustomizationRequest {
     pub product_id: String,
     pub provider: String,
     pub key: String,
+    #[serde(default)]
+    pub extension: Option<(String, String)>,
+    #[serde(default)]
+    pub extra_secrets: std::collections::BTreeMap<String, SecretString>,
+    #[serde(default)]
+    pub browser_session: Option<SecretString>,
+    #[serde(default)]
+    pub provider_config: serde_json::Map<String, serde_json::Value>,
     pub op: CustomizationOp,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]

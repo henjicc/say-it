@@ -721,6 +721,9 @@ impl Session {
             .with_untracked(|p| p.voice())
             .ok_or("当前模型不支持语音播报")?;
         let answer = self.view.text.clone();
+        let workspace_id = s
+            .prefs
+            .with_untracked(|p| p.bailian_workspace_id().map(str::to_owned));
         let dir = crate::services::directory();
         let cancel = std::sync::Arc::new(crate::cancellation::CancellationFlag::new(false));
         let speaker = self.speaker.clone();
@@ -732,7 +735,7 @@ impl Session {
             let flag = cancel.clone();
             let result = nsh_core::element::blocking(move || {
                 let _playing = speaker.lock().map_err(|_| "语音播放线程异常退出")?;
-                crate::engine::cloud::read_aloud(provider, account, dir, answer, &flag)
+                crate::engine::cloud::read_aloud(provider, account, dir, answer, workspace_id, &flag)
             })
             .await
             .map_err(|_| "语音播报线程退出".to_owned())

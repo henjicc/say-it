@@ -3,6 +3,49 @@
 #[cfg(not(any(windows, target_os = "macos")))]
 fn main() {}
 
+#[cfg(windows)]
+fn embedded_icon_path() -> Option<std::path::PathBuf> {
+    static ICON_BYTES: &[u8] = include_bytes!("../../src-tauri/icons/icon.ico");
+    let path = std::env::temp_dir().join("sayit-nsh-icon-v1.ico");
+    let needs_write = std::fs::metadata(&path)
+        .map(|m| m.len() != ICON_BYTES.len() as u64)
+        .unwrap_or(true);
+    if needs_write {
+        let _ = std::fs::write(&path, ICON_BYTES);
+    }
+    path.is_file().then_some(path)
+}
+
+#[cfg(windows)]
+fn adaptive_initial_size() -> (u32, u32) {
+    use windows::Win32::{
+        Foundation::RECT,
+        UI::WindowsAndMessaging::{
+            SPI_GETWORKAREA, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
+        },
+    };
+    let mut work = RECT::default();
+    let ok = unsafe {
+        SystemParametersInfoW(
+            SPI_GETWORKAREA,
+            0,
+            Some((&raw mut work).cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    }
+    .is_ok();
+    if ok {
+        let w = (work.right - work.left).max(0) as f64;
+        let h = (work.bottom - work.top).max(0) as f64;
+        if w > 0.0 && h > 0.0 {
+            let target_w = (w * 0.72).round().clamp(900.0, 1280.0) as u32;
+            let target_h = (h * 0.78).round().clamp(640.0, 860.0) as u32;
+            return (target_w, target_h);
+        }
+    }
+    (1060, 720)
+}
+
 #[cfg(any(windows, target_os = "macos"))]
 fn main() -> std::process::ExitCode {
     #[cfg(windows)]
@@ -29,12 +72,9 @@ fn main() -> std::process::ExitCode {
             AppOptions {
                 app_id: sayit_nsh::ID.into(),
                 title: "说吧！测试版".into(),
-                icon: Some(
-                    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                        .join("../src-tauri/icons/icon.ico"),
-                ),
+                icon: embedded_icon_path(),
                 single_instance: true,
-                size: (1060, 720),
+                size: adaptive_initial_size(),
                 limits: Limits::standalone(),
                 ..Default::default()
             },

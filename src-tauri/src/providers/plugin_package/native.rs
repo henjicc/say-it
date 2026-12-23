@@ -26,6 +26,58 @@ pub(crate) fn run(op: Packages) -> Result<PackageResult, String> {
                 .collect(),
         ));
     }
+    if let Packages::OfficialModelManifest { id, version } = op {
+        let (pack, bytes) =
+            tauri::async_runtime::block_on(official_models::download_official_model_pack(&id))?;
+        if pack.version != version {
+            return Err("官方模型目录已更新，请重新扫描".into());
+        }
+        let root = home()?;
+        let staging = root.join("plugin-staging");
+        fs::create_dir_all(&staging).map_err(|e| e.to_string())?;
+        let stage = staging.join(Uuid::new_v4().to_string());
+        fs::create_dir(&stage).map_err(|e| e.to_string())?;
+        let res = (|| {
+            let archive = stage.join("official-model.sayit");
+            let dir = stage.join("payload");
+            fs::write(&archive, &bytes).map_err(|e| e.to_string())?;
+            let extracted = extract_archive_capped(
+                &archive,
+                &dir,
+                None,
+                MAX_PREVIEW_UNCOMPRESSED_BYTES,
+                true,
+            )?;
+            if extracted.skipped_large_files {
+                return Err("模型清单包体积超限".into());
+            }
+            let declaration = read_package_declaration(&dir)?;
+            let manifest = validate_plugin_dir(&dir)?;
+            validate_declared_package_kind(&declaration, &manifest)?;
+            if manifest.runtime.kind != "model-pack" {
+                return Err("官方模型清单类型不匹配".into());
+            }
+            let trust = verify_installation(&dir, &manifest, &official_signing_keys())?;
+            if !is_official_signed(&manifest, &trust)
+                || manifest.id != id
+                || manifest.version != version
+            {
+                return Err("模型清单的官方签名、标识或版本与目录不符".into());
+            }
+            let model_pack = manifest.model_pack.as_ref().ok_or("模型包缺少文件清单")?;
+            if model_pack
+                .files
+                .iter()
+                .any(|f| extracted.file_entries.contains(&f.path))
+            {
+                return Err("官方模型清单包不应内嵌权重文件".into());
+            }
+            let raw = fs::read_to_string(dir.join("manifest.json")).map_err(|e| e.to_string())?;
+            Ok(PackageResult::OfficialModelManifestJson(raw))
+        })();
+        let _ = fs::remove_dir_all(&stage);
+        return res;
+    }
     let root = home()?;
     fs::create_dir_all(&root).map_err(|e| e.to_string())?;
     let lock = lock_file(&root)?;
@@ -40,18 +92,82 @@ pub(crate) fn run(op: Packages) -> Result<PackageResult, String> {
     execute(&root, op)
 }
 
+#[cfg(windows)]
+fn is_link_or_junction(meta: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    meta.file_type().is_symlink() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+}
+
+#[cfg(not(windows))]
+fn is_link_or_junction(meta: &fs::Metadata) -> bool {
+    meta.file_type().is_symlink()
+}
+
+fn validate_custom_beta_root(candidate: &Path) -> Option<PathBuf> {
+    if !candidate.is_absolute() {
+        return None;
+    }
+    // 拒绝路径自身或任一祖先为符号链接 / 目录联接点，防止绕过目录隔离。
+    let mut probe = PathBuf::new();
+    for comp in candidate.components() {
+        probe.push(comp);
+        if let Ok(meta) = fs::symlink_metadata(&probe) {
+            if is_link_or_junction(&meta) {
+                return None;
+            }
+        }
+    }
+    let meta = fs::symlink_metadata(candidate).ok()?;
+    if is_link_or_junction(&meta) || !meta.is_dir() {
+        return None;
+    }
+    let canon = fs::canonicalize(candidate).ok()?;
+    let touches_formal = canon.components().any(|c| {
+        matches!(c, std::path::Component::Normal(s) if {
+            let t = s.to_string_lossy();
+            t.eq_ignore_ascii_case("SayItData")
+                || t.eq_ignore_ascii_case("com.henjicc.sayit")
+        })
+    });
+    if touches_formal || canon.join("say-it-state.json").exists() {
+        return None;
+    }
+    // 严格校验原生测试版归属标记文件内容与类型，防止伪造空文件绕过隔离。
+    let marker_path = canon.join(".sayit-nsh-beta-root.json");
+    let marker_meta = fs::symlink_metadata(&marker_path).ok()?;
+    if is_link_or_junction(&marker_meta) || !marker_meta.is_file() || marker_meta.len() > 4096 {
+        return None;
+    }
+    let marker_text = fs::read_to_string(&marker_path).ok()?;
+    let marker: serde_json::Value = serde_json::from_str(&marker_text).ok()?;
+    let valid_product = marker.get("productId").and_then(serde_json::Value::as_str)
+        == Some("com.henjicc.sayit.nshbeta");
+    let valid_schema = marker.get("schemaVersion").and_then(serde_json::Value::as_u64) == Some(1);
+    if !valid_product || !valid_schema {
+        return None;
+    }
+    Some(canon)
+}
+
 fn home() -> Result<PathBuf, String> {
-    // 与 NSH 桌面端的 support_dir 保持一致，不接受管道传入的写入目录。
+    // 与 NSH 桌面端的 support_dir 及迁移后的自定义数据根目录保持一致，绝不触碰正式版目录。
     #[cfg(windows)]
     let base = std::env::var_os("APPDATA").map(PathBuf::from);
     #[cfg(not(windows))]
     let base =
         std::env::var_os("HOME").map(|p| PathBuf::from(p).join("Library/Application Support"));
-    Ok(base
+    let default_root = base
         .filter(|path| path.is_absolute())
         .ok_or("无法定位测试版插件目录")?
-        .join("com.henjicc.sayit.nshbeta")
-        .join("connectors"))
+        .join("com.henjicc.sayit.nshbeta");
+    let custom_root = fs::read_to_string(default_root.join("data-root.json"))
+        .ok()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+        .and_then(|v| v.get("root").and_then(serde_json::Value::as_str).map(PathBuf::from))
+        .and_then(|p| validate_custom_beta_root(&p));
+    let root = custom_root.unwrap_or(default_root);
+    Ok(root.join("connectors"))
 }
 fn lock_file(root: &Path) -> Result<fs::File, String> {
     fs::OpenOptions::new()
@@ -136,6 +252,9 @@ fn extension(registry: &plugin::PluginRegistry, id: &str) -> Result<Option<Exten
     let actions = profile
         .map(crate::providers::actions_for)
         .unwrap_or_default();
+    let supports_customization = profile
+        .is_some_and(|p| p.capabilities.iter().any(|c| c == "customization"))
+        || actions.iter().any(|a| a == "manageHotwords");
     let browser_session = spec.browser_session.is_some();
     let secret_fields = spec.secret_fields.clone();
     let models = registry
@@ -188,6 +307,7 @@ fn extension(registry: &plugin::PluginRegistry, id: &str) -> Result<Option<Exten
         config_fields,
         actions,
         browser_session,
+        supports_customization,
         models,
         llm_models,
     }))
@@ -225,6 +345,35 @@ pub(crate) fn open(id: &str, digest: &str, provider: &str, model: &str) -> Resul
     let lock = lock_file(&root)?;
     fs2::FileExt::try_lock_shared(&lock).map_err(|_| "插件正在更新，请稍后重试")?;
     resolve(&root, lock, id, digest, provider, model)
+}
+
+pub(crate) struct ActiveCustomization {
+    pub profile: crate::providers::ProviderProfile,
+    pub spec: plugin::PluginRuntimeSpec,
+    _lock: fs::File,
+}
+
+pub(crate) fn open_customization(
+    id: &str,
+    digest: &str,
+    provider: &str,
+) -> Result<ActiveCustomization, String> {
+    let root = home()?;
+    let lock = lock_file(&root)?;
+    fs2::FileExt::try_lock_shared(&lock).map_err(|_| "插件正在更新，请稍后重试")?;
+    let (_registry, profile, spec) = resolve_base(&root, id, digest, provider)?;
+    let has_cap = profile.capabilities.iter().any(|c| c == "customization")
+        || crate::providers::actions_for(&profile)
+            .iter()
+            .any(|a| a == "manageHotwords");
+    if !has_cap {
+        return Err("所选插件未声明热词同步能力".into());
+    }
+    Ok(ActiveCustomization {
+        profile,
+        spec,
+        _lock: lock,
+    })
 }
 
 pub(crate) fn open_llm(
@@ -322,7 +471,9 @@ fn execute(root: &Path, op: Packages) -> Result<PackageResult, String> {
         fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
     match op {
-        Packages::Catalog => unreachable!("目录查询不获取插件写锁"),
+        Packages::Catalog | Packages::OfficialModelManifest { .. } => {
+            unreachable!("目录查询与官方模型清单校验不获取插件写锁")
+        }
         Packages::Inspect(file) => {
             return prepare(root, &read_local(&file)?, Approval::Preview)
                 .and_then(|v| v.ok_or("无法预览插件".into()));

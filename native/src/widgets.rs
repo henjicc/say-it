@@ -26,6 +26,8 @@ pub struct Theme {
     pub selected: u32,
     pub soft_border: u32,
     pub success: u32,
+    pub warn: u32,
+    pub err: u32,
 }
 
 const WHITE: u32 = 0xffffff;
@@ -157,6 +159,8 @@ impl Theme {
             well: if dark { 0x1a1a1a } else { 0xebeff5 },
             selected: if dark { 0x272727 } else { WHITE },
             success: if dark { 0x34d399 } else { 0x059669 },
+            warn: if dark { 0xfbbf24 } else { 0xd97706 },
+            err: if dark { 0xf87171 } else { 0xdc2626 },
         }
     }
 }
@@ -196,6 +200,7 @@ mod palette_tests {
 }
 use nsh_core::{Checked, LayoutAnimation, LayoutCurve, LayoutTransition, LineHeight};
 pub const FONT: &str = "HarmonyOS Sans SC, MiSans, Source Han Sans SC, Noto Sans SC, system-ui, Segoe UI, Microsoft YaHei UI, Microsoft YaHei, PingFang SC, sans-serif";
+pub const MONO_FONT: &str = "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, Liberation Mono, Courier New, monospace";
 pub const FAST: f32 = 120.;
 pub const COPY: &str = "M9 9h12v12H9z M5 15H3V3h12v2";
 pub const NEXT: &str = "m9 6 6 6-6 6";

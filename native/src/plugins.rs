@@ -133,6 +133,19 @@ fn build_action_op(
     })
 }
 
+pub(crate) fn fetch_official_model_manifest(id: &str, version: &str) -> Result<String, String> {
+    match request(
+        Packages::OfficialModelManifest {
+            id: id.to_owned(),
+            version: version.to_owned(),
+        },
+        None,
+    )? {
+        PackageResult::OfficialModelManifestJson(raw) => Ok(raw),
+        _ => Err("无法获取已签名的官方模型清单".into()),
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct Manager {
     installed: Signal<Vec<Connector>>,
@@ -142,6 +155,7 @@ pub struct Manager {
     refreshing: Signal<bool>,
     cancel: Stored<Arc<crate::cancellation::CancellationFlag>>,
     pending: Stored<Option<Pending>>,
+    pending_inspect: Stored<std::collections::VecDeque<PathBuf>>,
     login_session: Stored<Arc<std::sync::Mutex<Option<Arc<cloud::BrowserLoginHandle>>>>>,
     login_gen: Stored<u64>,
     login_open_for: Signal<Option<String>>,
@@ -170,6 +184,7 @@ impl Manager {
             refreshing: signal(false),
             cancel: stored(Arc::default()),
             pending: stored(None),
+            pending_inspect: stored(std::collections::VecDeque::new()),
             login_session: stored(login),
             login_gen: stored(0),
             login_open_for: signal(None),
@@ -441,34 +456,10 @@ impl Manager {
     }
 
     fn prune_removed_plugin_state(s: Studio, plugin_id: &str) {
-        let session_prefix = format!("plugin-session:{plugin_id}:");
-        let secret_prefix = format!("plugin:{plugin_id}:");
         let config_key = format!("plugin:{plugin_id}");
         let vis_prefix = format!("llm:plugin:{plugin_id}:");
-        let stale_ids: Vec<String> = s.prefs.with_untracked(|p| {
-            p.asr_keys
-                .iter()
-                .filter(|k| k.starts_with(&session_prefix) || k.starts_with(&secret_prefix))
-                .cloned()
-                .collect()
-        });
-        let accounts: Vec<String> = stale_ids
-            .iter()
-            .map(|id| {
-                if id.starts_with(&session_prefix) {
-                    format!("credential:v1:{id}:browserSession")
-                } else {
-                    format!("credential:v1:{id}")
-                }
-            })
-            .collect();
-        if !accounts.is_empty() {
-            crate::services::delete_credential_keys(&accounts);
-        }
+        // 卸载插件时保留本地密钥库里的凭据（与主分支对齐），重装后无需重新填写密钥；仅清理运行态配置与权限批准。
         s.update_models(|p| {
-            for id in &stale_ids {
-                p.asr_keys.remove(id);
-            }
             p.provider_config.remove(&config_key);
             p.asr_visibility.retain(|k, _| !k.starts_with(&vis_prefix));
             p.llm_thinking.retain(|k, _| !k.starts_with(&vis_prefix));
@@ -477,15 +468,65 @@ impl Manager {
         });
     }
 
+    pub(crate) fn update_count(self) -> usize {
+        let installed = self.installed.get();
+        let catalog = self.catalog.get();
+        installed
+            .iter()
+            .filter(|p| {
+                catalog.iter().any(|e| {
+                    e.id == p.id && version::is_newer_model_version(&e.version, &p.version)
+                })
+            })
+            .count()
+    }
+
+    pub(crate) fn rescan(self) {
+        self.installed.try_set(Vec::new());
+        self.dispatch(Packages::Scan);
+    }
+
     pub fn clear_pending(self) {
         self.pending.replace(None);
+    }
+
+    pub(crate) fn enqueue_inspect(self, s: Studio, paths: Vec<PathBuf>) {
+        if paths.is_empty() {
+            return;
+        }
+        self.pending_inspect.with(|q| {
+            for p in paths {
+                if !q.contains(&p) {
+                    q.push_back(p);
+                }
+            }
+        });
+        self.pump_inspect(s);
+    }
+
+    fn pump_inspect(self, s: Studio) {
+        if self.busy.get_untracked()
+            || s.busy.get_untracked().is_some()
+            || s.modal.get_untracked().is_some()
+        {
+            return;
+        }
+        let next = self.pending_inspect.with(|q| q.pop_front());
+        if let Some(path) = next {
+            if s.page.get_untracked() != Page::Models || s.tab.get_untracked() != TAB {
+                let _ = s.try_go(Page::Models);
+                s.tab.set(TAB);
+            }
+            self.dispatch(Packages::Inspect(path));
+        }
     }
 
     pub fn watch(self, s: Studio) {
         if s.preview {
             return;
         }
-        if nsh_core::element::data_dir()
+        if crate::settings_ext::effective_data_dir()
+            .or_else(nsh_core::element::data_dir)
             .is_some_and(|root| root.join("connectors/plugins").is_dir())
         {
             self.dispatch(Packages::Scan);
@@ -503,6 +544,13 @@ impl Manager {
                 self.dispatch(Packages::Scan);
             }
         });
+        effect(move || {
+            let modal_closed = s.modal.get().is_none();
+            let idle = !self.busy.get();
+            if modal_closed && idle {
+                self.pump_inspect(s);
+            }
+        });
         let mut rx = self.rx.replace(None).expect("插件管理队列");
         spawn(async move {
             while let Some(op) = rx.recv().await {
@@ -510,6 +558,7 @@ impl Manager {
                 self.busy.set(false);
                 self.active.set(String::new());
                 self.status.set("");
+                self.pump_inspect(s);
                 s.finish_exit();
             }
         });
@@ -564,7 +613,9 @@ impl Manager {
                 id = key.clone();
                 "正在下载并校验官方插件包…"
             }
-            Packages::Catalog => unreachable!("官方目录独立刷新"),
+            Packages::Catalog | Packages::OfficialModelManifest { .. } => {
+                unreachable!("官方目录与模型清单独立刷新")
+            }
             Packages::Enable {
                 id: key, enabled, ..
             } => {
@@ -597,7 +648,9 @@ impl Manager {
             .map_err(|e| e.to_string())
             .and_then(|r| r);
         match result {
-            Ok(PackageResult::Catalog(_)) => self.errors.set(vec!["插件管理响应格式不正确".into()]),
+            Ok(PackageResult::Catalog(_) | PackageResult::OfficialModelManifestJson(_)) => {
+                self.errors.set(vec!["插件管理响应格式不正确".into()])
+            }
             Ok(PackageResult::Installed(list, errors)) => {
                 if let Some(pid) = removed_id.as_deref() {
                     Self::prune_removed_plugin_state(s, pid);
@@ -630,25 +683,33 @@ impl Manager {
                 self.errors.set(errors);
             }
             Ok(PackageResult::ModelPack { id, version, files }) => {
-                if file.is_some() && s.modal.get_untracked().is_none() && self.on_page(s) {
-                    match crate::packs::Pack::from_official_manifest(&id, &version, &files) {
-                        Ok(pack)
-                            if pack.status(s.installed.get_untracked())
-                                == engine::Model::Current =>
-                        {
-                            s.message.set(format!("{} 已安装", pack.manifest().name))
+                if let Some(file) = file {
+                    if s.modal.get_untracked().is_some() {
+                        self.pending_inspect.with(|q| q.push_front(file));
+                    } else {
+                        match crate::packs::Pack::from_official_manifest(&id, &version, &files) {
+                            Ok(pack)
+                                if pack.status(s.installed.get_untracked())
+                                    == engine::Model::Current =>
+                            {
+                                s.message.set(format!("{} 已安装", pack.manifest().name))
+                            }
+                            Ok(pack) => self.open(s, Pending::Model(pack)),
+                            Err(e) => {
+                                s.message.set(e.clone());
+                                self.errors.set(vec![e]);
+                            }
                         }
-                        Ok(pack) => self.open(s, Pending::Model(pack)),
-                        Err(e) => self.errors.set(vec![e]),
                     }
                 }
             }
             Ok(PackageResult::Preview(info)) => {
-                if let Some(file) = file
-                    && s.modal.get_untracked().is_none()
-                    && self.on_page(s)
-                {
-                    self.open(s, Pending::Install(file, info));
+                if let Some(file) = file {
+                    if s.modal.get_untracked().is_some() {
+                        self.pending_inspect.with(|q| q.push_front(file));
+                    } else {
+                        self.open(s, Pending::Install(file, info));
+                    }
                 }
             }
             Ok(PackageResult::Action(val)) => {
@@ -666,9 +727,6 @@ impl Manager {
         }
     }
 
-    fn on_page(self, s: Studio) -> bool {
-        s.page.get_untracked() == Page::Models && s.tab.get_untracked() == TAB
-    }
     pub fn interpret_status(self) -> &'static str {
         if self.busy.get() {
             return "正在检查同声传译插件…";
@@ -689,7 +747,7 @@ impl Manager {
         })
     }
 
-    fn dispatch(self, op: Packages) {
+    pub(crate) fn dispatch(self, op: Packages) {
         if self.busy.get_untracked() {
             return;
         }
@@ -1011,6 +1069,71 @@ fn item(s: Studio, plugin: Connector, installed: bool, update: Option<Connector>
                         })),
                 );
             }
+            if !ext.models.is_empty() {
+                let row_disabled = move || manager.busy.get() || s.mode_locked();
+                section = section.child(
+                    view()
+                        .pt(px(8.))
+                        .gap(px(2.))
+                        .child(line("识别 / 翻译 / 同传 / 屏幕文字模型", 12., t.muted).pb(px(2.)))
+                        .children(ext.models.iter().map(|m| {
+                            let model_id = m.id.clone();
+                            let title_str = if m.label.trim().is_empty() {
+                                m.id.clone()
+                            } else {
+                                m.label.clone()
+                            };
+                            let badge = match m.category.as_str() {
+                                "realtime" => "实时识别",
+                                "file" => "文件识别",
+                                "translation" => "翻译",
+                                "liveInterpret" => "同声传译",
+                                "ocr" => "屏幕识别",
+                                _ => "扩展",
+                            };
+                            dynamic(move || {
+                                let mid = model_id.clone();
+                                let shown = s.prefs.with(|p| {
+                                    p.asr_visibility.get(&mid).copied().unwrap_or(true)
+                                });
+                                let switch_lbl = format!("显示 {title_str}");
+                                let mid_write = model_id.clone();
+                                row(
+                                    &title_str,
+                                    view()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(8.))
+                                        .child(
+                                            view()
+                                                .border_1()
+                                                .border_color(rgb(t.line))
+                                                .rounded(px(4.))
+                                                .px(px(6.))
+                                                .py(px(1.5))
+                                                .child(line(badge, 11., t.subtle)),
+                                        )
+                                        .child(
+                                            switch(
+                                                &switch_lbl,
+                                                move || shown,
+                                                move || {
+                                                    if untracked(row_disabled) {
+                                                        return;
+                                                    }
+                                                    let key = mid_write.clone();
+                                                    s.prefs.update(|p| {
+                                                        p.asr_visibility.insert(key, !shown);
+                                                    });
+                                                },
+                                            )
+                                            .disabled(row_disabled),
+                                        ),
+                                )
+                            })
+                        })),
+                );
+            }
             if !ext.llm_models.is_empty() {
                 let pid = format!("plugin:{}", ext.id);
                 let ext_id = ext.id.clone();
@@ -1070,26 +1193,20 @@ fn item(s: Studio, plugin: Connector, installed: bool, update: Option<Connector>
                                                     if untracked(row_disabled) {
                                                         return;
                                                     }
-                                                    if shown {
-                                                        let is_default =
-                                                            s.prefs.with_untracked(|p| {
-                                                                p.default_service().is_some_and(
-                                                                    |svc| svc.id == svc_check,
-                                                                )
-                                                            });
-                                                        if is_default {
-                                                            s.message.set(
-                                                                "这个模型正被用作默认大模型，请先在「用途」里换掉。"
-                                                                    .into(),
-                                                            );
-                                                            return;
-                                                        }
-                                                    }
+                                                    let is_default = shown
+                                                        && s.prefs.with_untracked(|p| {
+                                                            p.default_service().is_some_and(
+                                                                |svc| svc.id == svc_check,
+                                                            )
+                                                        });
                                                     let key = vis_write.clone();
                                                     s.update_models(|p| {
                                                         p.asr_visibility.insert(key, !shown);
                                                         p.sync_provider_services();
                                                     });
+                                                    if is_default {
+                                                        s.message.set("已隐藏原默认模型，可在插件页重新开启或在「用途」重选".into());
+                                                    }
                                                 },
                                             )
                                             .disabled(row_disabled),

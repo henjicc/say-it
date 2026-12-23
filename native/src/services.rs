@@ -1040,7 +1040,7 @@ impl Preferences {
                 }
             } else {
                 for rec in crate::provider::recommended_llm_models(adapter) {
-                    if !seen.insert(rec.id.clone()) {
+                    if is_hidden_llm_model(adapter, &rec.id) || !seen.insert(rec.id.clone()) {
                         continue;
                     }
                     let vis_key = Self::llm_visibility_key(pid, &rec.id);
@@ -1066,7 +1066,10 @@ impl Preferences {
             if let Some(manual) = self.provider_models.get(pid) {
                 for model_id in manual {
                     let trimmed = model_id.trim();
-                    if trimmed.is_empty() || !seen.insert(trimmed.to_owned()) {
+                    if trimmed.is_empty()
+                        || is_hidden_llm_model(adapter, trimmed)
+                        || !seen.insert(trimmed.to_owned())
+                    {
                         continue;
                     }
                     let vis_key = Self::llm_visibility_key(pid, trimmed);
@@ -1083,9 +1086,36 @@ impl Preferences {
                     });
                 }
             }
+            if let Some(remote) = self.remote_llm_models.get(pid) {
+                for model_id in remote {
+                    let trimmed = model_id.trim();
+                    if trimmed.is_empty()
+                        || is_hidden_llm_model(adapter, trimmed)
+                        || !seen.insert(trimmed.to_owned())
+                    {
+                        continue;
+                    }
+                    let vis_key = Self::llm_visibility_key(pid, trimmed);
+                    // 远端同步的非推荐模型默认不直接暴露到全局下拉框，仅用户显式打开后才生效。
+                    if !self.asr_visibility.get(&vis_key).copied().unwrap_or(false) {
+                        continue;
+                    }
+                    generated.push(Service {
+                        id: format!("provider:{pid}:{trimmed}"),
+                        endpoint: endpoint_str.to_owned(),
+                        model: trimmed.to_owned(),
+                        provider_id: Some(pid.to_owned()),
+                        thinking: self.llm_thinking.get(&vis_key).cloned(),
+                        label: None,
+                    });
+                }
+            }
         };
 
         for (pid, _) in engine::cloud::PROVIDERS {
+            if self.hidden_builtin_providers.iter().any(|h| h == pid) {
+                continue;
+            }
             let ready = self.provider_llm_ready(pid);
             if let Some(adapter) = provider_adapter(pid)
                 && let Some(ep) = official_llm_endpoint(adapter)
@@ -1368,6 +1398,7 @@ pub async fn request_with_cancel(
             resume_cwd: None,
             resume_permission_mode: None,
             resume_allow_web: None,
+            reuse_session_key: None,
         };
         let cancel = cancel.clone();
         return tokio::task::spawn_blocking(move || {
@@ -1419,6 +1450,7 @@ pub(crate) async fn complete_for_dictation(
             resume_cwd: None,
             resume_permission_mode: None,
             resume_allow_web: None,
+            reuse_session_key: None,
         };
         let cancel = cancel.clone();
         return tokio::task::spawn_blocking(move || {
@@ -1624,6 +1656,126 @@ fn openai_model_effort(thinking: Option<&str>) -> Option<&'static str> {
     }
 }
 
+pub(crate) const DEFAULT_LLM_TEMPERATURE: f64 = 0.1;
+
+/// 供应商模型列表里主动隐藏的退市/不兼容模型（与 src-tauri/src/providers/mod.rs 完全对齐）。
+pub(crate) fn is_hidden_llm_model(adapter: &str, model_name: &str) -> bool {
+    match adapter {
+        "deepseek" => model_name.eq_ignore_ascii_case("deepseek-v4-pro"),
+        "siliconflow" => model_name.eq_ignore_ascii_case("moonshotai/Kimi-K2.7-Code"),
+        "ppio" => model_name.eq_ignore_ascii_case("moonshotai/kimi-k2.6"),
+        "gemini" => model_name.eq_ignore_ascii_case("gemini-4-argon"),
+        "anthropic" => model_name.eq_ignore_ascii_case("claude-sonnet-4-5-20250929"),
+        _ => false,
+    }
+}
+
+fn is_gemini_native(url: &reqwest::Url) -> bool {
+    url.host_str()
+        .is_some_and(|h| h.eq_ignore_ascii_case("generativelanguage.googleapis.com"))
+        && !url.path().contains("/openai/")
+}
+
+fn build_http_client(no_proxy: bool, timeout_secs: u64) -> Result<reqwest::Client, String> {
+    let mut builder = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(timeout_secs));
+    if no_proxy {
+        builder = builder.no_proxy();
+    }
+    builder.build().map_err(|_| "无法初始化模型服务".into())
+}
+
+pub(crate) async fn fetch_remote_llm_models(
+    base_endpoint: &str,
+    dir: Option<PathBuf>,
+    account: &str,
+    adapter: &str,
+    workspace_id: Option<&str>,
+) -> Result<Vec<String>, String> {
+    let url = endpoint(base_endpoint)?;
+    let vault = LocalCredentialVault::open(dir.ok_or("无法定位测试版凭据目录")?)?;
+    let key = Zeroizing::new(vault.get(account)?.ok_or("请先填写 API Key")?);
+    let models_url = if is_gemini_native(&url) {
+        "https://generativelanguage.googleapis.com/v1beta/models".to_owned()
+    } else {
+        let mut s = url.as_str().trim_end_matches('/').to_owned();
+        for suffix in ["/chat/completions", "/messages", "/completions"] {
+            if let Some(stripped) = s.strip_suffix(suffix) {
+                s = stripped.to_owned();
+                break;
+            }
+        }
+        format!("{s}/models")
+    };
+    let send = |no_proxy: bool| {
+        let models_url = models_url.clone();
+        let key_str = key.as_str().to_owned();
+        let ws = workspace_id.map(str::to_owned);
+        let is_anth = is_anthropic_messages(&url);
+        let is_gem = is_gemini_native(&url);
+        let is_bailian = adapter == "bailian";
+        async move {
+            let client = build_http_client(no_proxy, 20)?;
+            let mut req = client.get(&models_url);
+            if is_anth {
+                req = req
+                    .header("x-api-key", &key_str)
+                    .header("anthropic-version", "2023-06-01");
+            } else if is_gem {
+                req = req.header("x-goog-api-key", &key_str);
+            } else {
+                req = req.bearer_auth(&key_str);
+            }
+            if is_bailian
+                && let Some(ws) = ws
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && !s.bytes().any(|b| b < 0x20 || b == 0x7f))
+            {
+                req = req.header("X-DashScope-WorkSpace", ws);
+            }
+            req.send().await.map_err(|e| e.to_string())
+        }
+    };
+    let resp = match send(false).await {
+        Ok(r) => r,
+        Err(_) => send(true)
+            .await
+            .map_err(|_| "拉取远端模型列表失败，请检查网络与密钥".to_owned())?,
+    };
+    if !resp.status().is_success() {
+        return Err(format!("拉取远端模型列表失败（HTTP {}）", resp.status().as_u16()));
+    }
+    let body: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|_| "解析远端模型列表失败".to_owned())?;
+    let mut ids = Vec::new();
+    let arr = body
+        .get("data")
+        .and_then(|v| v.as_array())
+        .or_else(|| body.get("models").and_then(|v| v.as_array()));
+    if let Some(items) = arr {
+        for item in items {
+            let raw = item
+                .get("id")
+                .or_else(|| item.get("name"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            let clean = raw.strip_prefix("models/").unwrap_or(raw);
+            if !clean.is_empty()
+                && !is_hidden_llm_model(adapter, clean)
+                && !ids.iter().any(|x: &String| x == clean)
+            {
+                ids.push(clean.to_owned());
+            }
+        }
+    }
+    Ok(ids)
+}
+
 pub(crate) async fn chat_with_full_options(
     service: &Service,
     dir: Option<PathBuf>,
@@ -1640,67 +1792,144 @@ pub(crate) async fn chat_with_full_options(
     let url = endpoint(&service.endpoint)?;
     let vault = LocalCredentialVault::open(dir.ok_or("无法定位测试版凭据目录")?)?;
     let key = Zeroizing::new(vault.get(&service.account())?.ok_or("请重新填写 API Key")?);
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(std::time::Duration::from_secs(90))
-        .build()
-        .map_err(|_| "无法初始化模型服务")?;
-    let req_builder = if is_anthropic_messages(&url) {
-        let user_content = build_user_content_anthropic(text, images);
-        let mut request = serde_json::json!({
-            "model": service.model,
-            "max_tokens": 4096,
-            "system": system,
-            "messages": [{"role": "user", "content": user_content}]
-        });
-        if stream.is_some() {
-            request["stream"] = true.into();
-        }
-        client
-            .post(url)
-            .header("x-api-key", key.as_str())
-            .header("anthropic-version", "2023-06-01")
-            .json(&request)
-    } else {
-        let user_content = build_user_content_openai(text, images);
-        let mut request = serde_json::json!({
-            "model": service.model,
-            "messages": [{"role": "system", "content": system}, {"role": "user", "content": user_content}]
-        });
-        if web_search && service_adapter(service) == "bailian" {
-            request["enable_search"] = true.into();
-        }
-        let model_effort = openai_model_effort(service.thinking.as_deref());
-        if let Some(effort) = stream {
-            request["stream"] = true.into();
-            request["stream_options"] = serde_json::json!({"include_usage": true});
-            if let Some(value) = effort.effort().or(model_effort) {
-                request["reasoning_effort"] = value.into();
-            }
-        } else if let Some(value) = model_effort {
-            request["reasoning_effort"] = value.into();
-        }
-        let mut builder = client.post(url).bearer_auth(key.as_str());
-        if service_adapter(service) == "bailian"
-            && let Some(ws) = workspace_id
-                .map(str::trim)
-                .filter(|s| !s.is_empty() && !s.bytes().any(|b| b < 0x20 || b == 0x7f))
-        {
-            builder = builder.header("X-DashScope-WorkSpace", ws);
-        }
-        builder.json(&request)
-    };
-    let response = req_builder
-        .send()
-        .await
-        .map_err(|e| {
-            if e.is_timeout() {
-                "模型响应超时"
+    let adapter = service_adapter(service);
+    let build_and_send = |no_proxy: bool| {
+        let client = build_http_client(no_proxy, 90);
+        let url = url.clone();
+        let key_str = key.as_str().to_owned();
+        let ws_opt = workspace_id.map(str::to_owned);
+        async move {
+            let client = client.map_err(|e| (e, false))?;
+            let req_builder = if is_anthropic_messages(&url) {
+                let user_content = build_user_content_anthropic(text, images);
+                let mut request = serde_json::json!({
+                    "model": service.model,
+                    "max_tokens": 4096,
+                    "temperature": DEFAULT_LLM_TEMPERATURE,
+                    "system": system,
+                    "messages": [{"role": "user", "content": user_content}]
+                });
+                if stream.is_some() {
+                    request["stream"] = true.into();
+                }
+                if web_search {
+                    request["tools"] = serde_json::json!([{
+                        "type": "web_search_20250305",
+                        "name": "web_search",
+                        "max_uses": 5
+                    }]);
+                }
+                client
+                    .post(url)
+                    .header("x-api-key", key_str)
+                    .header("anthropic-version", "2023-06-01")
+                    .json(&request)
+            } else if is_gemini_native(&url) {
+                let mut parts = vec![serde_json::json!({"text": text})];
+                for img in images {
+                    if let Some((mime, b64)) = img
+                        .strip_prefix("data:")
+                        .and_then(|rest| rest.split_once(";base64,"))
+                    {
+                        parts.push(serde_json::json!({
+                            "inline_data": { "mime_type": mime, "data": b64 }
+                        }));
+                    }
+                }
+                let mut request = serde_json::json!({
+                    "system_instruction": { "parts": [{ "text": system }] },
+                    "contents": [{ "role": "user", "parts": parts }],
+                    "generationConfig": { "temperature": DEFAULT_LLM_TEMPERATURE }
+                });
+                if web_search {
+                    request["tools"] = serde_json::json!([{ "google_search": {} }]);
+                }
+                let model_seg = service.model.trim();
+                if model_seg.is_empty()
+                    || model_seg.contains(['/', '\\', '?', '#', ' ', '\t', '\r', '\n'])
+                    || model_seg.contains("..")
+                {
+                    return Err(("模型名称格式无效".to_owned(), false));
+                }
+                let action = if stream.is_some() {
+                    "streamGenerateContent?alt=sse"
+                } else {
+                    "generateContent"
+                };
+                let target = format!(
+                    "https://generativelanguage.googleapis.com/v1beta/models/{model_seg}:{action}"
+                );
+                client
+                    .post(target)
+                    .header("x-goog-api-key", key_str)
+                    .json(&request)
             } else {
-                "连接模型服务失败，请检查服务地址"
-            }
-        })?;
+                let user_content = build_user_content_openai(text, images);
+                let mut request = serde_json::json!({
+                    "model": service.model,
+                    "messages": [{"role": "system", "content": system}, {"role": "user", "content": user_content}]
+                });
+                let model_effort = openai_model_effort(service.thinking.as_deref());
+                let active_effort = stream.and_then(|e| e.effort()).or(model_effort);
+                if active_effort.is_none() {
+                    request["temperature"] = DEFAULT_LLM_TEMPERATURE.into();
+                    if adapter == "bailian" {
+                        request["enable_thinking"] = false.into();
+                    }
+                }
+                if web_search {
+                    match adapter {
+                        "bailian" => request["enable_search"] = true.into(),
+                        "bigmodel" => {
+                            request["tools"] = serde_json::json!([{
+                                "type": "web_search",
+                                "web_search": { "enable": true }
+                            }]);
+                        }
+                        "kimi" => {
+                            request["tools"] = serde_json::json!([{
+                                "type": "builtin_function",
+                                "function": { "name": "$web_search" }
+                            }]);
+                        }
+                        _ => {}
+                    }
+                }
+                if let Some(effort) = stream {
+                    request["stream"] = true.into();
+                    request["stream_options"] = serde_json::json!({"include_usage": true});
+                    if let Some(value) = effort.effort().or(model_effort) {
+                        request["reasoning_effort"] = value.into();
+                    }
+                } else if let Some(value) = model_effort {
+                    request["reasoning_effort"] = value.into();
+                }
+                let mut builder = client.post(url).bearer_auth(key_str);
+                if adapter == "bailian"
+                    && let Some(ws) = ws_opt
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty() && !s.bytes().any(|b| b < 0x20 || b == 0x7f))
+                {
+                    builder = builder.header("X-DashScope-WorkSpace", ws);
+                }
+                builder.json(&request)
+            };
+            req_builder.send().await.map_err(|e| {
+                if e.is_timeout() {
+                    ("模型响应超时".to_owned(), false)
+                } else {
+                    ("连接模型服务失败，请检查服务地址".to_owned(), e.is_connect())
+                }
+            })
+        }
+    };
+    // 优先尊重系统代理（OpenAI/Gemini/Anthropic 刚需），仅在建连失败（is_connect）时回退直连重试一次，避免服务端已受理后重复计费。
+    let response = match build_and_send(false).await {
+        Ok(r) => r,
+        Err((_, true)) => build_and_send(true).await.map_err(|(msg, _)| msg)?,
+        Err((err, false)) => return Err(err),
+    };
     if !response.status().is_success() {
         return Err(format!(
             "模型请求失败（HTTP {}）",
@@ -1739,6 +1968,33 @@ pub(crate) fn response_text(value: &serde_json::Value) -> Result<String, String>
                 && let Some(chunk) = block["text"].as_str()
             {
                 out.push_str(chunk);
+            }
+        }
+        let trimmed = out.trim();
+        if trimmed.is_empty() {
+            return Err("模型未返回文本".into());
+        }
+        return Ok(trimmed.to_owned());
+    }
+    if let Some(candidates) = value.get("candidates").and_then(|c| c.as_array()) {
+        let Some(cand) = candidates.first() else {
+            return Err("模型未返回文本".into());
+        };
+        if cand["finishReason"]
+            .as_str()
+            .is_some_and(|reason| !matches!(reason, "STOP" | "MAX_TOKENS"))
+        {
+            return Err("模型未完整输出".into());
+        }
+        let mut out = String::new();
+        if let Some(parts) = cand["content"]["parts"].as_array() {
+            for part in parts {
+                if part["thought"].as_bool().unwrap_or(false) {
+                    continue;
+                }
+                if let Some(chunk) = part["text"].as_str() {
+                    out.push_str(chunk);
+                }
             }
         }
         let trimmed = out.trim();
@@ -1965,6 +2221,7 @@ pub fn form(s: Studio, height: Signal<f32>) -> View {
             .position(|(id, _)| *id == builtin_id)
         {
             let mut next = s.prefs.get_untracked();
+            next.hidden_builtin_providers.retain(|h| h != &builtin_id);
             next.asr_keys.insert(builtin_id.clone());
             next.sync_provider_services();
             let acc = engine::cloud::account(&builtin_id);
@@ -2297,39 +2554,13 @@ pub fn form(s: Studio, height: Signal<f32>) -> View {
                     .child(
                         view()
                             .gap(px(6.))
-                            .child(line("API Key", 12., t.muted).font_weight(FontWeight::MEDIUM))
                             .child(
                                 view()
                                     .flex_row()
                                     .items_center()
+                                    .justify_between()
                                     .gap(px(8.))
-                                    .child(
-                                        view()
-                                            .relative()
-                                            .flex_1()
-                                            .min_w(px(0.))
-                                            .justify_center()
-                                            .child(
-                                                editor(
-                                                    "API Key",
-                                                    "",
-                                                    34.,
-                                                    move || secret.get(),
-                                                    move |val| secret.set(val.into()),
-                                                )
-                                                .masked(move || !show_secret.get())
-                                                .pr(px(38.)),
-                                            )
-                                            .child(
-                                                tool(
-                                                    "显示或隐藏密钥",
-                                                    "M2 12Q6 4 12 4T22 12Q18 20 12 20T2 12ZM15 12a3 3 0 1 1-6 0 3 3 0 1 1 6 0",
-                                                    move || show_secret.update(|v| *v = !*v),
-                                                )
-                                                .absolute()
-                                                .right(px(5.)),
-                                            ),
-                                    )
+                                    .child(line("API Key", 12., t.muted).font_weight(FontWeight::MEDIUM))
                                     .when_some(preset.key_url, |v, link| {
                                         let label = format!("获取 {} API Key", preset.name);
                                         v.child(
@@ -2341,13 +2572,39 @@ pub fn form(s: Studio, height: Signal<f32>) -> View {
                                                 });
                                             })
                                             .flex_none()
-                                            .h(px(34.))
-                                            .px(px(4.))
+                                            .h(px(22.))
+                                            .px(px(2.))
                                             .gap(px(4.))
-                                            .child(line(label, 13., t.accent))
-                                            .child(glyph(EXTERNAL_LINK, t.accent, 14.)),
+                                            .child(line(label, 12., t.accent))
+                                            .child(glyph(EXTERNAL_LINK, t.accent, 12.)),
                                         )
                                     }),
+                            )
+                            .child(
+                                view()
+                                    .relative()
+                                    .w_full()
+                                    .justify_center()
+                                    .child(
+                                        editor(
+                                            "API Key",
+                                            "",
+                                            34.,
+                                            move || secret.get(),
+                                            move |val| secret.set(val.into()),
+                                        )
+                                        .masked(move || !show_secret.get())
+                                        .pr(px(38.)),
+                                    )
+                                    .child(
+                                        tool(
+                                            "显示或隐藏密钥",
+                                            "M2 12Q6 4 12 4T22 12Q18 20 12 20T2 12ZM15 12a3 3 0 1 1-6 0 3 3 0 1 1 6 0",
+                                            move || show_secret.update(|v| *v = !*v),
+                                        )
+                                        .absolute()
+                                        .right(px(5.)),
+                                    ),
                             ),
                     )
                     .child(
@@ -2449,7 +2706,11 @@ pub fn form(s: Studio, height: Signal<f32>) -> View {
                                     .rounded(px(4.))
                                     .px(px(6.))
                                     .py(px(2.))
-                                    .bg(rgb(if item.detected { t.soft } else { t.well }))
+                                    .bg(rgb(if item.detected {
+                                        blend(t.bg, t.success, 14)
+                                    } else {
+                                        t.well
+                                    }))
                                     .child(line(
                                         if item.detected { "已安装" } else { "未检测到" },
                                         11.,
