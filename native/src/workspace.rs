@@ -98,9 +98,11 @@ pub fn workspace(s: Studio) -> View {
             enabled.then(|| {
                 let mut b = nsh_core::MacOsBackdrop::default();
                 b.material = match mat.as_str() {
-                    "hudWindow" => nsh_core::MacOsBackdropMaterial::HudWindow,
-                    "popover" => nsh_core::MacOsBackdropMaterial::Popover,
-                    "underWindowBackground" => nsh_core::MacOsBackdropMaterial::WindowBackground,
+                    "hudWindow" | "hud" => nsh_core::MacOsBackdropMaterial::HudWindow,
+                    "popover" | "content" => nsh_core::MacOsBackdropMaterial::Popover,
+                    "underWindow" | "underWindowBackground" => {
+                        nsh_core::MacOsBackdropMaterial::WindowBackground
+                    }
                     _ => nsh_core::MacOsBackdropMaterial::Sidebar,
                 };
                 b.blending = nsh_core::MacOsBackdropBlending::BehindWindow;
@@ -1298,22 +1300,30 @@ fn shortcut_conflict_overlay(s: Studio) -> AnyElement {
                         view()
                             .flex_row()
                             .items_center()
-                            .justify_between()
                             .px(px(20.))
                             .py(px(14.))
                             .border_b_1()
                             .border_color(rgb(t.line))
-                            .child(line("快捷键冲突", 15., t.fg).font_weight(FontWeight::SEMIBOLD))
-                            .child(tool("关闭", CLOSE, close).w(px(26.)).h(px(26.))),
+                            .child(line("快捷键冲突", 15., t.fg).font_weight(FontWeight::SEMIBOLD)),
                     )
                     .child(
                         view()
                             .flex_row()
                             .items_start()
-                            .gap(px(10.))
+                            .gap(px(12.))
                             .px(px(20.))
                             .py(px(16.))
-                            .child(view().mt(px(1.)).child(glyph(TRIANGLE_ALERT, t.warn, 18.)))
+                            .child(
+                                view()
+                                    .flex_none()
+                                    .w(px(32.))
+                                    .h(px(32.))
+                                    .rounded_full()
+                                    .bg(rgb(blend(t.bg, t.warn, 12)))
+                                    .items_center()
+                                    .justify_center()
+                                    .child(glyph(TRIANGLE_ALERT, t.warn, 16.)),
+                            )
                             .child(
                                 line(reason, 13., t.subtle)
                                     .flex_1()
@@ -1329,7 +1339,7 @@ fn shortcut_conflict_overlay(s: Studio) -> AnyElement {
                             .py(px(12.))
                             .border_t_1()
                             .border_color(rgb(t.line))
-                            .child(button("知道了", true, close)),
+                            .child(cancel_primary_button("知道了", true, close)),
                     ),
             )
             .into_element()
@@ -1357,14 +1367,14 @@ fn pro_mode_tip(s: Studio, settings_anchor: ElementRef) -> AnyElement {
         overlay()
             .anchor(&settings_anchor)
             .placement(Placement::Bottom)
-            .align(Align::End)
+            .align(Align::Center)
             .offset(px(8.))
             .on_press_outside(move |_: &Point<Points>| dismiss())
             .on_cancel(dismiss)
             .child(
                 view()
                     .relative()
-                    .w(px(276.))
+                    .w(px(264.))
                     .pt(px(4.))
                     .child(
                         view()
@@ -1395,19 +1405,20 @@ fn pro_mode_tip(s: Studio, settings_anchor: ElementRef) -> AnyElement {
                                     .items_center()
                                     .gap(px(6.))
                                     .pt(px(2.))
-                                    .child(button("知道了", false, dismiss))
-                                    .child(button("去设置", true, move || {
+                                    .child(button("去设置", false, move || {
                                         dismiss();
                                         let _ = s.try_go(Settings);
                                         s.tab.set(0);
-                                    })),
+                                    }))
+                                    .child(button("知道了", true, dismiss)),
                             ),
                     )
                     .child(
                         view()
                             .absolute()
                             .top(px(0.))
-                            .right(px(22.))
+                            .left(relative(0.5))
+                            .ml(px(-4.))
                             .w(px(8.))
                             .h(px(8.))
                             .rotate(deg(45.))
@@ -1791,7 +1802,7 @@ fn notice(s: Studio) -> AnyElement {
     })
 }
 
-fn show_history(s: Studio) {
+pub(crate) fn show_history(s: Studio) {
     if s.modal.get_untracked() == Some(crate::onboarding::DIALOG) {
         return;
     }

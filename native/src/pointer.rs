@@ -570,6 +570,98 @@ pub fn page(s: Studio) -> View {
         }))
 }
 
+pub(crate) fn api_current() -> serde_json::Value {
+    let running = PROBE_RUNNING.load(Ordering::Acquire);
+    let status = PROBE_STATUS
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    let saved_path = PROBE_SAVED_PATH
+        .lock()
+        .ok()
+        .and_then(|g| g.clone());
+    let report = PROBE_LAST_REPORT
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+        .and_then(|r| serde_json::to_value(r).ok());
+    serde_json::json!({
+        "running": running,
+        "status": status,
+        "savedPath": saved_path,
+        "report": report,
+    })
+}
+
+pub(crate) fn api_start(seconds: u64) -> Result<serde_json::Value, String> {
+    let seconds = seconds.clamp(1, 60);
+    if PROBE_RUNNING.swap(true, Ordering::AcqRel) {
+        return Err("指向测试正在运行".into());
+    }
+    let token = Arc::new(AtomicBool::new(false));
+    if let Ok(mut g) = PROBE_CANCEL.lock() {
+        *g = Some(token.clone());
+    }
+    if let Ok(mut g) = PROBE_LAST_REPORT.lock() {
+        *g = None;
+    }
+    if let Ok(mut g) = PROBE_SAVED_PATH.lock() {
+        *g = None;
+    }
+    if let Ok(mut g) = PROBE_STATUS.lock() {
+        *g = "3 秒后开始，请切到要测试的软件".into();
+    }
+    if let Err(err) = std::thread::Builder::new()
+        .name("pointer-probe-api".into())
+        .spawn(move || {
+            for _ in 0..30 {
+                if token.load(Ordering::Acquire) {
+                    PROBE_RUNNING.store(false, Ordering::Release);
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            if let Ok(mut g) = PROBE_STATUS.lock() {
+                *g = "正在记录，晃动或停住鼠标指着要测的地方".into();
+            }
+            let result = pointer_probe::run(Duration::from_secs(seconds), &token);
+            PROBE_RUNNING.store(false, Ordering::Release);
+            if token.load(Ordering::Acquire) {
+                if let Ok(mut g) = PROBE_STATUS.lock() {
+                    g.clear();
+                }
+                return;
+            }
+            match result {
+                Ok(data) => {
+                    let path = save_probe_report(&data);
+                    if let Ok(mut g) = PROBE_SAVED_PATH.lock() {
+                        *g = path;
+                    }
+                    if let Ok(mut g) = PROBE_LAST_REPORT.lock() {
+                        *g = Some(data);
+                    }
+                    if let Ok(mut g) = PROBE_STATUS.lock() {
+                        g.clear();
+                    }
+                }
+                Err(e) => {
+                    if let Ok(mut g) = PROBE_STATUS.lock() {
+                        *g = format!("失败：{e}");
+                    }
+                }
+            }
+        })
+    {
+        PROBE_RUNNING.store(false, Ordering::Release);
+        return Err(format!("无法启动指向测试线程：{err}"));
+    }
+    Ok(serde_json::json!({
+        "status": "started",
+        "seconds": seconds,
+    }))
+}
+
 pub(crate) fn probe_cursor_text_for_foreground(fg_hwnd: isize) -> Option<(String, bool)> {
     use ::windows::Win32::Foundation::{HWND, POINT};
     use ::windows::Win32::UI::WindowsAndMessaging::{

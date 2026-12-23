@@ -191,7 +191,6 @@ const ITEMS: &[Hit] = &[
         "麦克风",
         "输入设备 录音设备 音频输入 microphone input device audio recording",
     ),
-    #[cfg(windows)]
     hit(
         Dictation,
         0,
@@ -208,7 +207,6 @@ const ITEMS: &[Hit] = &[
         "数字规范化（ITN）",
         "中文数字 阿拉伯数字 小数 百分比 sensevoice number formatting",
     ),
-    #[cfg(windows)]
     hit(
         Dictation,
         0,

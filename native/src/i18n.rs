@@ -1082,6 +1082,29 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
     }
 
     // 同传 / 测速 / 限制提示 / 行号
+    if let Some((count, dur)) = split_pattern(
+        s,
+        "本次共记录 ",
+        " 句，译后音频时长 ",
+        "。直接复用会话译音与分句信息生成，无需额外调用识别或对齐接口。",
+    ) {
+        return Some(pick(
+            locale,
+            format!("本次共記錄 {count} 句，譯後音訊時長 {dur}。直接重用工作階段譯音與分句資訊產生，無需額外呼叫辨識或對齊介面。"),
+            format!("Recorded {count} segments (translated audio {dur}). Generated directly from session audio and segments with no extra API calls."),
+        ));
+    }
+    if let Some(count) = strip_surround(
+        s,
+        "本次共记录 ",
+        " 句文字（未录到译后音频），可导出字幕与纯文本。",
+    ) {
+        return Some(pick(
+            locale,
+            format!("本次共記錄 {count} 句文字（未錄到譯後音訊），可匯出字幕與純文字。"),
+            format!("Recorded {count} text segments (no translated audio captured). You can export subtitles and plain text."),
+        ));
+    }
     if let Some((count, secs)) = split_pattern(
         s,
         "本次共记录 ",
@@ -1387,18 +1410,159 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
         ));
     }
     if let Some(rest) = s.strip_prefix("合计约占 ") {
-        let (main, eased) = match rest.split_once("（") {
-            Some((a, b)) => (a, Some(b.trim_end_matches('）'))),
-            None => (rest, None),
+        let (main, eased_dot, eased_paren) = if let Some((a, b)) = rest.split_once(" · ") {
+            (a, Some(b), None)
+        } else if let Some((a, b)) = rest.split_once("（") {
+            (a, None, Some(b.trim_end_matches('）')))
+        } else {
+            (rest, None, None)
         };
-        let (size, mem) = main.split_once(' ').unwrap_or((main, ""));
+        let (size, mem) = match main.rsplit_once(' ') {
+            Some((sz, m)) => (sz, m),
+            None => (main, ""),
+        };
         let mem_t = sub(mem);
-        let eased_hant = eased.map(|e| format!("（{}）", sub(e))).unwrap_or_default();
-        let eased_en = eased.map(|e| format!(" ({})", sub(e))).unwrap_or_default();
+        let translate_dot = |e: &str| {
+            let prefixed = format!(" · {e}");
+            let direct = sub(&prefixed);
+            if direct != prefixed {
+                direct
+            } else {
+                format!(" · {}", sub(e))
+            }
+        };
+        let tail_hant = if let Some(e) = eased_dot {
+            translate_dot(e)
+        } else if let Some(e) = eased_paren {
+            format!("（{}）", sub(e))
+        } else {
+            String::new()
+        };
+        let tail_en = if let Some(e) = eased_dot {
+            translate_dot(e)
+        } else if let Some(e) = eased_paren {
+            format!(" ({})", sub(e))
+        } else {
+            String::new()
+        };
         return Some(pick(
             locale,
-            format!("合計約佔 {size} {mem_t}{eased_hant}"),
-            format!("Total ~{size} {mem_t}{eased_en}"),
+            format!("合計約佔 {size} {mem_t}{tail_hant}"),
+            format!("Total ~{size} {mem_t}{tail_en}"),
+        ));
+    }
+    if let Some((model, count)) = split_pattern(
+        s,
+        "将使用 ",
+        " 基于最近 ",
+        " 条修改证据总结你的表达偏好草稿（可能产生少量费用），生成后需你确认才会生效。",
+    ) {
+        return Some(pick(
+            locale,
+            format!("將使用 {model} 基於最近 {count} 條修改證據總結你的表達偏好草稿（可能產生少量費用），產生後需你確認才會生效。"),
+            format!("Will summarize your expression profile draft with {model} from {count} recent edits (small fee may apply). Review required before activating."),
+        ));
+    }
+    if let Some(count) = strip_surround(
+        s,
+        "将使用本机整理模型基于最近 ",
+        " 条修改证据总结你的表达偏好草稿（不联网、不产生费用），生成后需你确认才会生效。",
+    ) {
+        return Some(pick(
+            locale,
+            format!("將使用本機整理模型基於最近 {count} 條修改證據總結你的表達偏好草稿（不連網、不產生費用），產生後需你確認才會生效。"),
+            format!("Will summarize your expression profile draft locally from {count} recent edits (offline, free). Review required before activating."),
+        ));
+    }
+    if let Some((scope, rest)) = s.split_once(" · ")
+        && let Some((cnt, status)) = rest.split_once(" 次 · ")
+        && matches!(status, "生效中" | "已停用")
+    {
+        let st = sub(scope);
+        let stat_t = sub(status);
+        return Some(pick(
+            locale,
+            format!("{st} · {cnt} 次 · {stat_t}"),
+            format!("{st} · {cnt}× · {stat_t}"),
+        ));
+    }
+    if let Some((n, tail)) = split_pattern(s, "发现 ", " 个官方插件", "")
+        && tail.contains("可更新")
+    {
+        let tail_t = sub(tail.trim());
+        return Some(pick(
+            locale,
+            format!("發現 {n} 個官方外掛 {tail_t}"),
+            format!("{n} official plugin updates available"),
+        ));
+    }
+    if let Some(name) = strip_surround(
+        s,
+        "确定移除“",
+        "”吗？移除后将从模型来源隐藏（已保存的凭据会保留，可随时重新添加）。",
+    ) {
+        return Some(pick(
+            locale,
+            format!("確定移除「{name}」嗎？移除後將從模型來源隱藏（已儲存的憑證會保留，可隨時重新新增）。"),
+            format!("Remove \"{name}\"? It will be hidden from model sources (saved credentials remain and can be re-added anytime)."),
+        ));
+    }
+    if let Some(name) = strip_surround(
+        s,
+        "确定要卸载「",
+        "」吗？卸载后会删除本地模型文件，下次使用需重新下载。",
+    ) {
+        return Some(pick(
+            locale,
+            format!("確定要解除安裝「{name}」嗎？解除安裝後會刪除本機模型檔案，下次使用需重新下載。"),
+            format!("Uninstall \"{name}\"? Local model files will be deleted and must be re-downloaded next time."),
+        ));
+    }
+    if let Some(n) = strip_surround(s, "最多只能为 ", " 个听写方案设置专属快捷键") {
+        return Some(pick(
+            locale,
+            format!("最多只能為 {n} 個聽寫方案設定專屬快捷鍵"),
+            format!("At most {n} dictation profiles can have dedicated shortcuts"),
+        ));
+    }
+    if let Some((key, rest)) = split_pattern(s, "快捷键「", "」（", "冲突")
+        && let Some((mode, owner)) = rest.split_once("）与")
+    {
+        let mt = sub(mode);
+        let ot = sub(owner);
+        return Some(pick(
+            locale,
+            format!("快捷鍵「{key}」（{mt}）與{ot}衝突"),
+            format!("Shortcut \"{key}\" ({mt}) conflicts with {ot}"),
+        ));
+    }
+    if let Some((key, owner)) = split_pattern(s, "快捷键「", "」与", "冲突") {
+        let ot = sub(owner);
+        return Some(pick(
+            locale,
+            format!("快捷鍵「{key}」與{ot}衝突"),
+            format!("Shortcut \"{key}\" conflicts with {ot}"),
+        ));
+    }
+    if let Some(name) = strip_surround(s, "听写方案「", "」") {
+        return Some(pick(
+            locale,
+            format!("聽寫方案「{name}」"),
+            format!("Dictation profile \"{name}\""),
+        ));
+    }
+    if let Some(name) = strip_surround(s, "约 ", " GB") {
+        return Some(pick(
+            locale,
+            format!("約 {name} GB"),
+            format!("~{name} GB"),
+        ));
+    }
+    if let Some(name) = strip_surround(s, "约 ", " MB") {
+        return Some(pick(
+            locale,
+            format!("約 {name} MB"),
+            format!("~{name} MB"),
         ));
     }
     if let Some(name) = s.strip_suffix(" 已停用，请在本地模型页启用") {
@@ -1688,17 +1852,6 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
             locale,
             format!("純雲端已生效，但尚未設定{mt}，對應能力暫不可用。"),
             format!("Cloud-Only is active, but {mt} is not configured. That feature is unavailable."),
-        ));
-    }
-    if let Some(n) = strip_surround(
-        s,
-        "本次共记录 ",
-        " 句文字（未录到译后音频），可导出字幕与纯文本。",
-    ) {
-        return Some(pick(
-            locale,
-            format!("本次共記錄 {n} 句文字（未錄到譯後音訊），可匯出字幕與純文字。"),
-            format!("Recorded {n} text segments (no translated audio). Ready to export subtitles and plain text."),
         ));
     }
     if let Some(m) = strip_surround(s, "当前使用 DeepSeek（", "），已按能力自动接入配套服务") {
@@ -2076,6 +2229,31 @@ mod tests {
         assert_eq!(
             t_for(Locale::En, "正在保存录音 仅本次运行生效。"),
             "Saving audio This session only."
+        );
+        assert_eq!(
+            t_for(
+                Locale::En,
+                "合计约占 1.2 GB 内存 · 当前空闲偏少，已选更轻的组合"
+            ),
+            "Total ~1.2 GB RAM · Low free memory; lighter combo selected"
+        );
+        assert_eq!(
+            t_for(
+                Locale::En,
+                "本次共记录 3 句，译后音频时长 00:12。直接复用会话译音与分句信息生成，无需额外调用识别或对齐接口。"
+            ),
+            "Recorded 3 segments (translated audio 00:12). Generated directly from session audio and segments with no extra API calls."
+        );
+        assert_eq!(
+            t_for(
+                Locale::En,
+                "确定要卸载「Paraformer」吗？卸载后会立即释放内存/显存并删除本地模型文件，下次使用需重新下载。"
+            ),
+            "Uninstall \"Paraformer\"? This frees RAM/VRAM and deletes local files; re-download is required for future use."
+        );
+        assert_eq!(
+            t_for(Locale::En, "快捷键「Ctrl+Shift+D」（按住）与全局听写冲突"),
+            "Shortcut \"Ctrl+Shift+D\" (Hold) conflicts with Global Dictation"
         );
         // 未知用户内容原样保留
         assert_eq!(

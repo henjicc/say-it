@@ -77,10 +77,12 @@ fn style(p: &Preferences) -> Command {
 }
 
 pub fn truncate_notice(error: &str) -> String {
+    let translated;
     let normalized = if error.trim() == "没有识别到语音" {
         crate::i18n::tr3("未识别到内容", "未辨識到內容", "No speech detected")
     } else {
-        error
+        translated = crate::i18n::t(error);
+        translated.as_ref()
     };
     let first_line = normalized.lines().next().unwrap_or("").trim();
     const MAX: usize = 72;

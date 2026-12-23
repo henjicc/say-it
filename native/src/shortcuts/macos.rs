@@ -1,8 +1,12 @@
 //! macOS 原生 Quartz EventTap 全局快捷键运行时：支持 Caps Lock（按一下）、Fn（按一下/按住）、
 //! 鼠标中/侧键（X1-X4）、媒体键、听写期 Esc 取消及快捷键录制抓取，与主分支 `hotkey_portable.rs` 对齐。
 use super::{
-    MOD_ALT, MOD_CTRL, MOD_SHIFT, MOD_WIN, ParsedShortcut, VK_CAPITAL, VK_MAC_FN,
-    is_macos_media_key_vk, is_macos_mouse_button_vk,
+    MOD_ALT, MOD_CTRL, MOD_SHIFT, MOD_WIN, ParsedShortcut, VK_ADD, VK_BACK, VK_CAPITAL, VK_DECIMAL,
+    VK_DELETE, VK_DIVIDE, VK_DOWN, VK_END, VK_HOME, VK_INSERT, VK_LEFT, VK_MAC_FN, VK_MULTIPLY,
+    VK_NEXT, VK_NUMLOCK, VK_NUMPAD_ENTER, VK_NUMPAD_EQUAL, VK_OEM_1, VK_OEM_2, VK_OEM_3, VK_OEM_4,
+    VK_OEM_5, VK_OEM_6, VK_OEM_7, VK_OEM_102, VK_OEM_COMMA, VK_OEM_MINUS, VK_OEM_PERIOD,
+    VK_OEM_PLUS, VK_PAUSE, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SNAPSHOT, VK_SPACE, VK_SUBTRACT,
+    VK_TAB, VK_UP, is_macos_media_key_vk, is_macos_mouse_button_vk, is_macos_native_tap_vk,
 };
 use nsh_core::platform::Os;
 use std::ffi::c_void;
@@ -94,6 +98,338 @@ static TAP_ACTIVE_ASSISTANT: Mutex<Option<TapAssistantBinding>> = Mutex::new(Non
 static TAP_ACTIVE_SUBTITLE: Mutex<Option<u16>> = Mutex::new(None);
 static KEYBOARD_TAP: Mutex<Option<TapHandle>> = Mutex::new(None);
 
+// Carbon RegisterEventHotKey（kEventHotKeyPressed / kEventHotKeyReleased）支持常规键与小键盘按住/松开。
+const CARBON_HOTKEY_SIG: u32 = u32::from_be_bytes(*b"SYIT");
+const K_EVENT_CLASS_KEYBOARD: u32 = u32::from_be_bytes(*b"keyb");
+const K_EVENT_HOT_KEY_PRESSED: u32 = 5;
+const K_EVENT_HOT_KEY_RELEASED: u32 = 6;
+const K_EVENT_PARAM_DIRECT_OBJECT: u32 = u32::from_be_bytes(*b"----");
+const TYPE_EVENT_HOT_KEY_ID: u32 = u32::from_be_bytes(*b"hkid");
+const CARBON_CMD_KEY: u32 = 1 << 8;
+const CARBON_SHIFT_KEY: u32 = 1 << 9;
+const CARBON_OPTION_KEY: u32 = 1 << 11;
+const CARBON_CONTROL_KEY: u32 = 1 << 12;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct EventTypeSpec {
+    event_class: u32,
+    event_kind: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct EventHotKeyID {
+    signature: u32,
+    id: u32,
+}
+
+type EventHandlerCallRef = *mut c_void;
+type EventRef = *mut c_void;
+type EventTargetRef = *mut c_void;
+type EventHandlerRef = *mut c_void;
+type EventHotKeyRef = *mut c_void;
+type EventHandlerUPP = unsafe extern "C" fn(EventHandlerCallRef, EventRef, *mut c_void) -> i32;
+
+unsafe extern "C" {
+    fn GetApplicationEventTarget() -> EventTargetRef;
+    fn InstallEventHandler(
+        in_target: EventTargetRef,
+        in_handler: EventHandlerUPP,
+        in_num_types: u32,
+        in_list: *const EventTypeSpec,
+        in_user_data: *mut c_void,
+        out_ref: *mut EventHandlerRef,
+    ) -> i32;
+    fn RegisterEventHotKey(
+        in_hot_key_code: u32,
+        in_hot_key_modifiers: u32,
+        in_hot_key_id: EventHotKeyID,
+        in_target: EventTargetRef,
+        in_options: u32,
+        out_ref: *mut EventHotKeyRef,
+    ) -> i32;
+    fn UnregisterEventHotKey(in_hot_key: EventHotKeyRef) -> i32;
+    fn GetEventKind(in_event: EventRef) -> u32;
+    fn GetEventParameter(
+        in_event: EventRef,
+        in_name: u32,
+        in_desired_type: u32,
+        out_actual_type: *mut u32,
+        in_buffer_size: usize,
+        out_actual_size: *mut usize,
+        out_data: *mut c_void,
+    ) -> i32;
+}
+
+#[derive(Clone)]
+enum CarbonTarget {
+    Dictation(DictationGroup),
+    Assistant(TapAssistantBinding),
+    Subtitle,
+}
+
+struct CarbonRegistration {
+    id: u32,
+    href: usize,
+    target: CarbonTarget,
+}
+
+static CARBON_HANDLER_INSTALLED: OnceLock<()> = OnceLock::new();
+static CARBON_REGISTRATIONS: Mutex<Vec<CarbonRegistration>> = Mutex::new(Vec::new());
+static CARBON_NEXT_ID: AtomicU32 = AtomicU32::new(1);
+
+pub(super) fn vk_to_mac_keycode(vk: u16) -> Option<u32> {
+    let code = match vk {
+        0x41 => 0x00, // A
+        0x53 => 0x01, // S
+        0x44 => 0x02, // D
+        0x46 => 0x03, // F
+        0x48 => 0x04, // H
+        0x47 => 0x05, // G
+        0x5A => 0x06, // Z
+        0x58 => 0x07, // X
+        0x43 => 0x08, // C
+        0x56 => 0x09, // V
+        VK_OEM_102 => 0x0A,
+        0x42 => 0x0B, // B
+        0x51 => 0x0C, // Q
+        0x57 => 0x0D, // W
+        0x45 => 0x0E, // E
+        0x52 => 0x0F, // R
+        0x59 => 0x10, // Y
+        0x54 => 0x11, // T
+        0x31 => 0x12, // 1
+        0x32 => 0x13, // 2
+        0x33 => 0x14, // 3
+        0x34 => 0x15, // 4
+        0x36 => 0x16, // 6
+        0x35 => 0x17, // 5
+        VK_OEM_PLUS => 0x18,
+        0x39 => 0x19, // 9
+        0x37 => 0x1A, // 7
+        VK_OEM_MINUS => 0x1B,
+        0x38 => 0x1C, // 8
+        0x30 => 0x1D, // 0
+        VK_OEM_6 => 0x1E, // ]
+        0x4F => 0x1F, // O
+        0x55 => 0x20, // U
+        VK_OEM_4 => 0x21, // [
+        0x49 => 0x22, // I
+        0x50 => 0x23, // P
+        VK_RETURN => 0x24,
+        0x4C => 0x25, // L
+        0x4A => 0x26, // J
+        VK_OEM_7 => 0x27, // '
+        0x4B => 0x28, // K
+        VK_OEM_1 => 0x29, // ;
+        VK_OEM_5 => 0x2A, // \
+        VK_OEM_COMMA => 0x2B,
+        VK_OEM_2 => 0x2C, // /
+        0x4E => 0x2D, // N
+        0x4D => 0x2E, // M
+        VK_OEM_PERIOD => 0x2F,
+        VK_TAB => 0x30,
+        VK_SPACE => 0x31,
+        VK_OEM_3 => 0x32, // `
+        VK_BACK => 0x33,
+        VK_DECIMAL => 0x41,
+        VK_MULTIPLY => 0x43,
+        VK_ADD => 0x45,
+        VK_NUMLOCK => 0x47, // kVK_ANSI_KeypadClear
+        VK_DIVIDE => 0x4B,
+        VK_NUMPAD_ENTER => 0x4C,
+        VK_SUBTRACT => 0x4E,
+        VK_NUMPAD_EQUAL => 0x51,
+        0x60 => 0x52, // Numpad0
+        0x61 => 0x53, // Numpad1
+        0x62 => 0x54, // Numpad2
+        0x63 => 0x55, // Numpad3
+        0x64 => 0x56, // Numpad4
+        0x65 => 0x57, // Numpad5
+        0x66 => 0x58, // Numpad6
+        0x67 => 0x59, // Numpad7
+        0x68 => 0x5B, // Numpad8
+        0x69 => 0x5C, // Numpad9
+        0x74 => 0x60, // F5
+        0x75 => 0x61, // F6
+        0x76 => 0x62, // F7
+        0x72 => 0x63, // F3
+        0x77 => 0x64, // F8
+        0x78 => 0x65, // F9
+        0x7A => 0x67, // F11
+        0x7C | VK_SNAPSHOT => 0x69, // F13 / PrintScreen
+        0x7F => 0x6A, // F16
+        0x7D => 0x6B, // F14
+        0x79 => 0x6D, // F10
+        0x7B => 0x6F, // F12
+        0x7E | VK_PAUSE => 0x71, // F15 / Pause
+        VK_INSERT => 0x72, // Help/Insert
+        VK_HOME => 0x73,
+        VK_PRIOR => 0x74,
+        VK_DELETE => 0x75, // ForwardDelete
+        0x73 => 0x76, // F4
+        VK_END => 0x77,
+        0x71 => 0x78, // F2
+        VK_NEXT => 0x79,
+        0x70 => 0x7A, // F1
+        VK_LEFT => 0x7B,
+        VK_RIGHT => 0x7C,
+        VK_DOWN => 0x7D,
+        VK_UP => 0x7E,
+        0x80 => 0x40, // F17
+        0x81 => 0x4F, // F18
+        0x82 => 0x50, // F19
+        0x83 => 0x5A, // F20
+        _ => return None,
+    };
+    Some(code)
+}
+
+fn carbon_modifiers(mods: u8) -> u32 {
+    let mut out = 0u32;
+    if (mods & MOD_CTRL) != 0 {
+        out |= CARBON_CONTROL_KEY;
+    }
+    if (mods & MOD_SHIFT) != 0 {
+        out |= CARBON_SHIFT_KEY;
+    }
+    if (mods & MOD_ALT) != 0 {
+        out |= CARBON_OPTION_KEY;
+    }
+    if (mods & MOD_WIN) != 0 {
+        out |= CARBON_CMD_KEY;
+    }
+    out
+}
+
+unsafe extern "C" fn carbon_hotkey_handler(
+    _next: EventHandlerCallRef,
+    event: EventRef,
+    _user_data: *mut c_void,
+) -> i32 {
+    let kind = unsafe { GetEventKind(event) };
+    let pressed = match kind {
+        K_EVENT_HOT_KEY_PRESSED => true,
+        K_EVENT_HOT_KEY_RELEASED => false,
+        _ => return 0,
+    };
+    let mut hk_id = EventHotKeyID { signature: 0, id: 0 };
+    let status = unsafe {
+        GetEventParameter(
+            event,
+            K_EVENT_PARAM_DIRECT_OBJECT,
+            TYPE_EVENT_HOT_KEY_ID,
+            std::ptr::null_mut(),
+            std::mem::size_of::<EventHotKeyID>(),
+            std::ptr::null_mut(),
+            &mut hk_id as *mut _ as *mut c_void,
+        )
+    };
+    if status != 0 || hk_id.signature != CARBON_HOTKEY_SIG {
+        return 0;
+    }
+    let target = CARBON_REGISTRATIONS
+        .lock()
+        .ok()
+        .and_then(|regs| regs.iter().find(|r| r.id == hk_id.id).map(|r| r.target.clone()));
+    if let Some(target) = target {
+        match target {
+            CarbonTarget::Dictation(group) => dispatch_dictation_group(pressed, &group),
+            CarbonTarget::Assistant(binding) => {
+                if pressed {
+                    send_event(TapEvent::AssistantPress {
+                        slot: binding.slot,
+                        press_hold: binding.press_hold_mode,
+                    });
+                } else if binding.press_hold_mode {
+                    send_event(TapEvent::AssistantRelease { slot: binding.slot });
+                }
+            }
+            CarbonTarget::Subtitle => {
+                if pressed {
+                    send_event(TapEvent::SubtitleToggle);
+                }
+            }
+        }
+    }
+    0
+}
+
+fn ensure_carbon_handler() {
+    CARBON_HANDLER_INSTALLED.get_or_init(|| {
+        let specs = [
+            EventTypeSpec {
+                event_class: K_EVENT_CLASS_KEYBOARD,
+                event_kind: K_EVENT_HOT_KEY_PRESSED,
+            },
+            EventTypeSpec {
+                event_class: K_EVENT_CLASS_KEYBOARD,
+                event_kind: K_EVENT_HOT_KEY_RELEASED,
+            },
+        ];
+        let mut handler_ref: EventHandlerRef = std::ptr::null_mut();
+        unsafe {
+            let _ = InstallEventHandler(
+                GetApplicationEventTarget(),
+                carbon_hotkey_handler,
+                specs.len() as u32,
+                specs.as_ptr(),
+                std::ptr::null_mut(),
+                &mut handler_ref,
+            );
+        }
+    });
+}
+
+fn clear_carbon_hotkeys() {
+    let old = std::mem::take(
+        &mut *CARBON_REGISTRATIONS.lock().unwrap_or_else(|e| e.into_inner()),
+    );
+    for reg in old {
+        if reg.href != 0 {
+            unsafe {
+                let _ = UnregisterEventHotKey(reg.href as EventHotKeyRef);
+            }
+        }
+    }
+}
+
+fn register_carbon_binding(vk: u16, mods: u8, target: CarbonTarget) -> Result<(), String> {
+    let Some(keycode) = vk_to_mac_keycode(vk) else {
+        return Err("当前平台暂不支持这个快捷键".into());
+    };
+    ensure_carbon_handler();
+    let id = CARBON_NEXT_ID.fetch_add(1, Ordering::AcqRel);
+    let hk_id = EventHotKeyID {
+        signature: CARBON_HOTKEY_SIG,
+        id,
+    };
+    let mut href: EventHotKeyRef = std::ptr::null_mut();
+    let status = unsafe {
+        RegisterEventHotKey(
+            keycode,
+            carbon_modifiers(mods),
+            hk_id,
+            GetApplicationEventTarget(),
+            0,
+            &mut href,
+        )
+    };
+    if status != 0 || href.is_null() {
+        return Err("快捷键可能已被其他程序占用，请换一个组合键".into());
+    }
+    CARBON_REGISTRATIONS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(CarbonRegistration {
+            id,
+            href: href as usize,
+            target,
+        });
+    Ok(())
+}
+
 fn init_channel() {
     if TX.get().is_some() {
         return;
@@ -138,11 +474,14 @@ pub(super) fn configure(
     dictation: &[TapDictationBinding],
     assistants: &[TapAssistantBinding],
     subtitle: Option<(u16, u8)>,
-) -> Result<(), String> {
+) -> std::collections::BTreeMap<String, String> {
     init_channel();
+    clear_carbon_hotkeys();
+    let mut errors = std::collections::BTreeMap::new();
     let mut caps = Vec::new();
     let mut fn_groups = Vec::<DictationGroup>::new();
     let mut tap_groups = Vec::<DictationGroup>::new();
+    let mut carbon_dict_groups = Vec::<DictationGroup>::new();
     for b in dictation {
         if b.vk == VK_CAPITAL {
             if !b.press_hold_mode && !caps.iter().any(|c: &CapsLockBinding| c.mods == b.mods) {
@@ -155,8 +494,10 @@ pub(super) fn configure(
         }
         let target_vec = if b.vk == VK_MAC_FN {
             &mut fn_groups
-        } else {
+        } else if is_macos_native_tap_vk(b.vk) {
             &mut tap_groups
+        } else {
+            &mut carbon_dict_groups
         };
         let group = if let Some(g) = target_vec
             .iter_mut()
@@ -192,8 +533,86 @@ pub(super) fn configure(
     let tap_assist: Vec<_> = assistants
         .iter()
         .copied()
-        .filter(|a| a.vk != VK_CAPITAL && a.vk != VK_MAC_FN)
+        .filter(|a| is_macos_native_tap_vk(a.vk) && a.vk != VK_CAPITAL && a.vk != VK_MAC_FN)
         .collect();
+    let carbon_assist: Vec<_> = assistants
+        .iter()
+        .copied()
+        .filter(|a| !is_macos_native_tap_vk(a.vk))
+        .collect();
+
+    let (tap_subtitle, carbon_subtitle) = match subtitle {
+        Some((vk, mods)) if is_macos_native_tap_vk(vk) => (Some((vk, mods)), None),
+        Some((vk, mods)) => (None, Some((vk, mods))),
+        None => (None, None),
+    };
+
+    for group in carbon_dict_groups {
+        let key_id = (ParsedShortcut {
+            vk: group.vk,
+            mods: group.mods,
+        })
+        .canonical(Os::MacOs)
+        .unwrap_or_default();
+        if let Err(err) = register_carbon_binding(group.vk, group.mods, CarbonTarget::Dictation(group))
+            && !key_id.is_empty()
+        {
+            errors.insert(key_id, err);
+        }
+    }
+    for assist in carbon_assist {
+        let key_id = (ParsedShortcut {
+            vk: assist.vk,
+            mods: assist.mods,
+        })
+        .canonical(Os::MacOs)
+        .unwrap_or_default();
+        if let Err(err) = register_carbon_binding(assist.vk, assist.mods, CarbonTarget::Assistant(assist))
+            && !key_id.is_empty()
+        {
+            errors.insert(key_id, err);
+        }
+    }
+    if let Some((vk, mods)) = carbon_subtitle {
+        let key_id = (ParsedShortcut { vk, mods })
+            .canonical(Os::MacOs)
+            .unwrap_or_default();
+        if let Err(err) = register_carbon_binding(vk, mods, CarbonTarget::Subtitle)
+            && !key_id.is_empty()
+        {
+            errors.insert(key_id, err);
+        }
+    }
+
+    let mut tap_error_keys: Vec<String> = Vec::new();
+    let mut push_tap_key = |vk: u32, mods: u32| {
+        if let Some(key) = (ParsedShortcut { vk, mods }).canonical(Os::MacOs)
+            && !tap_error_keys.contains(&key)
+        {
+            tap_error_keys.push(key);
+        }
+    };
+    for b in &caps {
+        push_tap_key(VK_CAPITAL, b.mods);
+    }
+    for a in &caps_assist {
+        push_tap_key(a.vk, a.mods);
+    }
+    for g in &fn_groups {
+        push_tap_key(g.vk, g.mods);
+    }
+    for a in &fn_assist {
+        push_tap_key(a.vk, a.mods);
+    }
+    for g in &tap_groups {
+        push_tap_key(g.vk, g.mods);
+    }
+    for a in &tap_assist {
+        push_tap_key(a.vk, a.mods);
+    }
+    if let Some((vk, mods)) = tap_subtitle {
+        push_tap_key(vk, mods);
+    }
 
     *CAPS_LOCK_BINDINGS.lock().unwrap_or_else(|e| e.into_inner()) = caps;
     *CAPS_ASSISTANTS.lock().unwrap_or_else(|e| e.into_inner()) = caps_assist;
@@ -204,14 +623,24 @@ pub(super) fn configure(
     FN_ACTIVE_SUBTITLE.store(false, Ordering::SeqCst);
     *TAP_GROUPS.lock().unwrap_or_else(|e| e.into_inner()) = tap_groups;
     *TAP_ASSISTANTS.lock().unwrap_or_else(|e| e.into_inner()) = tap_assist;
-    *TAP_SUBTITLE.lock().unwrap_or_else(|e| e.into_inner()) = subtitle;
+    *TAP_SUBTITLE.lock().unwrap_or_else(|e| e.into_inner()) = tap_subtitle;
     *TAP_ACTIVE_DICTATION.lock().unwrap_or_else(|e| e.into_inner()) = None;
     *TAP_ACTIVE_ASSISTANT.lock().unwrap_or_else(|e| e.into_inner()) = None;
     *TAP_ACTIVE_SUBTITLE.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    refresh_tap()
+    if let Err(err) = refresh_tap() {
+        if tap_error_keys.is_empty() {
+            errors.insert("capslock".into(), err);
+        } else {
+            for key in tap_error_keys {
+                errors.insert(key, err.clone());
+            }
+        }
+    }
+    errors
 }
 
 pub(super) fn stop() {
+    clear_carbon_hotkeys();
     if let Some(handle) = KEYBOARD_TAP
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -259,6 +688,8 @@ fn refresh_tap() -> Result<(), String> {
         || has_kind(is_macos_mouse_button_vk)
         || MOUSE_CAPTURED_DOWN_VK.load(Ordering::SeqCst) != 0;
     let monitor_media = capturing || has_kind(is_macos_media_key_vk);
+    let caps_missing_permission =
+        has_caps && !crate::macos_native::input_monitoring_granted();
     let monitor_caps = if want_caps
         && (monitor_fn || monitor_escape || monitor_mouse || monitor_media)
         && !crate::macos_native::input_monitoring_granted()
@@ -279,7 +710,11 @@ fn refresh_tap() -> Result<(), String> {
     if slot.as_ref().is_some_and(|h| {
         (h.caps_lock, h.fn_key, h.escape, h.mouse_side, h.media_key) == desired
     }) {
-        return Ok(());
+        return if caps_missing_permission {
+            Err("Caps Lock 全局快捷键需要授予「输入监控」权限".into())
+        } else {
+            Ok(())
+        };
     }
     if let Some(old) = slot.take() {
         crate::macos_native::stop_keyboard_tap(old.native);
@@ -304,6 +739,9 @@ fn refresh_tap() -> Result<(), String> {
             mouse_side: monitor_mouse,
             media_key: monitor_media,
         });
+    }
+    if caps_missing_permission {
+        return Err("Caps Lock 全局快捷键需要授予「输入监控」权限".into());
     }
     Ok(())
 }

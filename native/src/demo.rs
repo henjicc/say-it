@@ -360,63 +360,99 @@ fn start_trial_or_prompt_permission(s: Studio) {
 
 pub fn trial_permission_dialog(s: Studio) -> View {
     let t = theme();
-    let mic_denied = crate::onboarding::microphone_permission_denied();
-    let ax_missing = !crate::onboarding::mac_perm::accessibility_granted();
-    view()
-        .gap(px(14.))
-        .child(
-            line(
-                "开始试说前，请先授予以下系统权限：",
-                13.,
-                t.muted,
+    let perm_tick = signal(0u64);
+    let perm_gen = stored(0u64);
+    effect(move || {
+        let active = s.modal.get() == Some(TRIAL_PERM_DIALOG);
+        let epoch = perm_gen.get().wrapping_add(1);
+        perm_gen.replace(epoch);
+        if !active || s.preview {
+            return;
+        }
+        spawn(async move {
+            loop {
+                timer(std::time::Duration::from_millis(900)).await;
+                if perm_gen.get() != epoch || s.exiting.get() {
+                    break;
+                }
+                if s.modal.try_get() != Some(Some(TRIAL_PERM_DIALOG)) {
+                    break;
+                }
+                let mic_denied = crate::onboarding::microphone_permission_denied();
+                let ax_missing = !crate::onboarding::mac_perm::accessibility_granted();
+                if !mic_denied && !ax_missing {
+                    let _ = s.modal.try_set(None);
+                    let _ = s.trying.try_set(true);
+                    break;
+                }
+                if let Some(cur) = perm_tick.try_get() {
+                    let _ = perm_tick.try_set(cur.wrapping_add(1));
+                } else {
+                    break;
+                }
+            }
+        });
+    });
+    view().child(dynamic(move || {
+        let _ = perm_tick.get();
+        let mic_denied = crate::onboarding::microphone_permission_denied();
+        let ax_missing = !crate::onboarding::mac_perm::accessibility_granted();
+        view()
+            .gap(px(14.))
+            .child(
+                line(
+                    "开始试说前，请先授予以下系统权限：",
+                    13.,
+                    t.muted,
+                )
+                .line_height(nsh_core::LineHeight::Multiple(1.5)),
             )
-            .line_height(nsh_core::LineHeight::Multiple(1.5)),
-        )
-        .when(mic_denied, |v| {
-            v.child(crate::onboarding::permission_callout(
-                true,
-                "麦克风权限已被拒绝",
-                "系统已阻止访问麦克风，无法收音试说。请在系统隐私设置中允许说吧!访问麦克风。",
-                "打开系统设置",
-                || {
-                    let url = if cfg!(target_os = "macos") {
-                        "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone"
-                    } else {
-                        "ms-settings:privacy-microphone"
-                    };
-                    spawn(async move {
-                        let _ = nsh_core::element::open_url(url).await;
-                    });
-                },
-            ))
-        })
-        .when(ax_missing, |v| {
-            v.child(crate::onboarding::permission_callout(
-                false,
-                "缺少「辅助功能」权限",
-                "用于在试说与日常听写时将识别结果自动输入到当前光标处。",
-                "授予权限",
-                || {
-                    spawn(async move {
-                        let _ = crate::onboarding::mac_perm::request_accessibility_async().await;
-                    });
-                },
-            ))
-        })
-        .child(
-            view()
-                .pt(px(12.))
-                .border_t_1()
-                .border_color(rgb(t.line))
-                .flex_row()
-                .justify_end()
-                .gap(px(8.))
-                .child(button("关闭", false, move || s.modal.set(None)))
-                .child(button("继续试说", true, move || {
-                    s.modal.set(None);
-                    s.trying.set(true);
-                })),
-        )
+            .when(mic_denied, |v| {
+                v.child(crate::onboarding::permission_callout(
+                    true,
+                    "麦克风权限已被拒绝",
+                    "系统已阻止访问麦克风，无法收音试说。请在系统隐私设置中允许说吧!访问麦克风。",
+                    "打开系统设置",
+                    || {
+                        let url = if cfg!(target_os = "macos") {
+                            "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone"
+                        } else {
+                            "ms-settings:privacy-microphone"
+                        };
+                        spawn(async move {
+                            let _ = nsh_core::element::open_url(url).await;
+                        });
+                    },
+                ))
+            })
+            .when(ax_missing, |v| {
+                v.child(crate::onboarding::permission_callout(
+                    false,
+                    "缺少「辅助功能」权限",
+                    "用于在试说与日常听写时将识别结果自动输入到当前光标处。",
+                    "授予权限",
+                    || {
+                        spawn(async move {
+                            let _ = crate::onboarding::mac_perm::request_accessibility_async().await;
+                        });
+                    },
+                ))
+            })
+            .child(
+                view()
+                    .pt(px(12.))
+                    .border_t_1()
+                    .border_color(rgb(t.line))
+                    .flex_row()
+                    .justify_end()
+                    .gap(px(8.))
+                    .child(button("关闭", false, move || s.modal.set(None)))
+                    .child(button("继续试说", true, move || {
+                        s.modal.set(None);
+                        s.trying.set(true);
+                    })),
+            )
+    }))
 }
 
 fn bubble(s: Studio) -> View {
@@ -635,21 +671,48 @@ fn polished(s: Studio, clock: AnimatedValue) -> View {
     let mut x = 0.;
     let mut shift = clock.mul(0.);
     let mut spans = Vec::new();
-    for (old, new, start) in [
-        ("嗯那个，", "", 13.),
-        ("我们明天下午", "", 0.),
-        ("呃大概", "", 22.),
-        ("三点", "", 0.),
-        ("左右开个会吧", "开会", 31.),
-        ("，你看", "", 0.),
-        ("行不行啊", "可以吗？", 41.),
-    ] {
-        let width = old.chars().count() as f32 * 13.;
+    let locale = s.prefs.with(|p| crate::i18n::resolve(&p.ui_locale));
+    let parts: &[(&str, &str, f32)] = match locale {
+        crate::i18n::Locale::En => &[
+            ("Um, so ", "", 13.),
+            ("let's meet tomorrow ", "", 0.),
+            ("uh like ", "", 22.),
+            ("around 3", "", 0.),
+            ("ish for a sync", " for a meeting", 31.),
+            (", ", "", 0.),
+            ("maybe?", "sound good?", 41.),
+        ],
+        crate::i18n::Locale::ZhHant => &[
+            ("嗯那個，", "", 13.),
+            ("我們明天下午", "", 0.),
+            ("呃大概", "", 22.),
+            ("三點", "", 0.),
+            ("左右開個會吧", "開會", 31.),
+            ("，你看", "", 0.),
+            ("行不行啊", "可以嗎？", 41.),
+        ],
+        crate::i18n::Locale::ZhHans => &[
+            ("嗯那个，", "", 13.),
+            ("我们明天下午", "", 0.),
+            ("呃大概", "", 22.),
+            ("三点", "", 0.),
+            ("左右开个会吧", "开会", 31.),
+            ("，你看", "", 0.),
+            ("行不行啊", "可以吗？", 41.),
+        ],
+    };
+    let approx_w = |text: &str| -> f32 {
+        text.chars()
+            .map(|c| if c.is_ascii() { 6.8 } else { 13.0 })
+            .sum()
+    };
+    for &(old, new, start) in parts {
+        let width = approx_w(old);
         let mut block = view()
             .absolute()
             .left(px(x))
             .bind_translate_x(&shift)
-            .child(line(old, 13., t.fg));
+            .child(raw_line(old, 13., t.fg));
         if start > 0. {
             let strike = clock.interpolate(&[0., start, start + 4., 100.], &[0., 0., 1., 1.]);
             let gone = clock.interpolate(&[0., start + 4., start + 9., 100.], &[0., 0., 1., 1.]);
@@ -670,7 +733,7 @@ fn polished(s: Studio, clock: AnimatedValue) -> View {
                         .left(px(x))
                         .bind_translate_x(&shift)
                         .bind_opacity(&show)
-                        .child(line(new, 13., t.fg).bind_color(&clock.interpolate_colors(
+                        .child(raw_line(new, 13., t.fg).bind_color(&clock.interpolate_colors(
                             &[0., start + 13., start + 27., 100.],
                             &[rgb(t.accent), rgb(t.accent), rgb(t.fg), rgb(t.fg)],
                         ))),
@@ -678,7 +741,7 @@ fn polished(s: Studio, clock: AnimatedValue) -> View {
             }
             shift = shift
                 .add(&gone.mul(-width))
-                .add(&show.mul(new.chars().count() as f32 * 13.));
+                .add(&show.mul(approx_w(new)));
         }
         x += width;
         spans.push(block);
@@ -781,14 +844,10 @@ fn live_scene(s: Studio, tab: usize, clock: AnimatedValue, shake: bool, direct: 
     let t = theme();
     let busy = move || s.busy.get().is_some_and(|v| v.0 == Page::Dictation);
     let text = s.draft.text;
-    #[cfg(windows)]
     let external = s.output.get_untracked().is_some();
-    #[cfg(not(windows))]
-    let external = false;
     let prompt = shortcuts::prompt(s);
     let hint = match tab {
         1 => format!("{prompt}，带口头语随口说一句试试润色…"),
-        #[cfg(windows)]
         2 if s.prefs.with(|p| p.mouse_gesture.rapid && !p.mouse_gesture.shake) => {
             format!("左键快速连击 {} 次…", s.prefs.with(|p| p.mouse_gesture.count))
         }
@@ -889,8 +948,14 @@ pub fn trigger_guide(s: Studio) -> View {
     let t = theme();
     let phase = signal(1usize);
     let binding = computed(move || s.prefs.with(|p| p.shortcuts.0[0].clone()));
+    let timer_gen = stored(0u64);
+    cleanup(move || {
+        timer_gen.replace(timer_gen.get().wrapping_add(1));
+    });
     effect(move || {
         let _ = binding.get();
+        let epoch = timer_gen.get().wrapping_add(1);
+        timer_gen.replace(epoch);
         #[cfg(windows)]
         if s.preview
             && let Some(frame) = screenshot::frame()
@@ -910,6 +975,9 @@ pub fn trigger_guide(s: Studio) -> View {
         spawn(async move {
             loop {
                 timer(std::time::Duration::from_millis(1550)).await;
+                if timer_gen.get() != epoch || s.exiting.get() {
+                    break;
+                }
                 let Some(cur) = phase.try_get() else {
                     break;
                 };
@@ -1194,7 +1262,6 @@ pub fn scene(s: Studio, section_id: impl Fn() -> usize + 'static) -> AnyElement 
             |old, new| SlideMotion::Horizontal(new > old),
             move |section| {
                 let tab = section.min(2);
-                #[cfg(windows)]
                 let (shake, direct, rapid) = {
                     let settings = s.prefs.with(|p| p.mouse_gesture);
                     let shake = if pro {
@@ -1210,9 +1277,8 @@ pub fn scene(s: Studio, section_id: impl Fn() -> usize + 'static) -> AnyElement 
                         rapid.then_some(settings.count),
                     )
                 };
-                #[cfg(not(windows))]
-                let (shake, direct, rapid) = (false, false, None::<u8>);
-                let live = s.trying.get() || matches!(s.busy.get(), Some((Page::Dictation, _)));
+                let live =
+                    !pro && (s.trying.get() || matches!(s.busy.get(), Some((Page::Dictation, _))));
                 let clock = if live {
                     let clock = animated_value(0.);
                     effect(move || {
@@ -1400,8 +1466,10 @@ pub fn caption_style(s: Studio) -> application::CaptionStyle {
     style
 }
 
-/// 无定时器的静态字幕预览样本（供原生桌面字幕预览按需响应式读取，不在未开启时后台空转）。
-pub fn subtitle_preview_sample(
+/// 确定性时间轴字幕预览帧（4 句循环、滚动累积、原文/译文独立速率与 260ms 译文延迟），
+/// 供桌面字幕浮窗预览与 Spout2 预览共用，避免未开启预览时后台空转。
+pub fn subtitle_preview_frame_at(
+    elapsed_ms: u64,
     style: &application::CaptionStyle,
     filter: &application::local_rules_schema::SubtitleFilterConfig,
     locale: crate::i18n::Locale,
@@ -1411,28 +1479,59 @@ pub fn subtitle_preview_sample(
     } else {
         1
     };
+    let english = locale == crate::i18n::Locale::En;
+    let (original_ms, translation_ms) = if english { (26u64, 60u64) } else { (60u64, 26u64) };
     let script = SCRIPT.map(|(zh, hant, en)| match locale {
         crate::i18n::Locale::En => (en, zh),
         crate::i18n::Locale::ZhHant => (hant, en),
         crate::i18n::Locale::ZhHans => (zh, en),
     });
-    let raw_source = script[..lines]
-        .iter()
-        .map(|(first, _)| *first)
-        .collect::<Vec<_>>()
-        .join("\n");
-    let source = application::caption_text(&raw_source, filter, true, false).unwrap_or(raw_source);
-    let translation = if style.translate {
-        let raw_tr = script[..lines]
+    let spans = script.map(|(first, second)| {
+        let original = first.chars().count() as u64 * original_ms;
+        let translated = if style.translate {
+            second.chars().count() as u64 * translation_ms + 260
+        } else {
+            0
+        };
+        original.max(translated) + 900
+    });
+    let cycle = (spans.iter().sum::<u64>() + 2100).max(1);
+    let mut ms = elapsed_ms % cycle;
+    let mut index = 0usize;
+    while index + 1 < script.len() && ms >= spans[index] {
+        ms -= spans[index];
+        index += 1;
+    }
+    let build = |is_translation: bool| -> String {
+        if is_translation && !style.translate {
+            return String::new();
+        }
+        let part = |(first, second): (&'static str, &'static str)| {
+            if is_translation { second } else { first }
+        };
+        let sentence = part(script[index]);
+        let count = if is_translation {
+            if ms < 260 {
+                0
+            } else {
+                (ms - 260) / translation_ms + 1
+            }
+        } else {
+            ms / original_ms + 1
+        };
+        let current: String = sentence.chars().take(count as usize).collect();
+        let partial = current != sentence;
+        let combined = script[index.saturating_sub(lines - 1)..index]
             .iter()
-            .map(|(_, second)| *second)
+            .copied()
+            .map(part)
+            .chain(std::iter::once(current.as_str()))
+            .filter(|s| !s.is_empty())
             .collect::<Vec<_>>()
             .join("\n");
-        application::caption_text(&raw_tr, filter, false, false).unwrap_or(raw_tr)
-    } else {
-        String::new()
+        application::caption_text(&combined, filter, !is_translation, partial).unwrap_or(combined)
     };
-    (source, translation)
+    (build(false), build(true))
 }
 
 pub fn subtitle_sample(s: Studio) -> [Signal<String>; 2] {
@@ -1933,10 +2032,7 @@ pub fn assistant(s: Studio, id: usize) -> View {
     let shortcut_label = computed(move || shortcuts::assistant_label(s, id));
     view().child(dynamic(move || {
         let key = shortcut_label.get().unwrap_or_else(|| "快捷键".into());
-        #[cfg(windows)]
         let external = delivery::Origin::Assistant(id).enabled(s);
-        #[cfg(not(windows))]
-        let external = false;
         let automatic = external;
         untracked(|| assistant_scene(s, id, &key, external, automatic))
     }))

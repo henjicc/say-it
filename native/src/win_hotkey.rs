@@ -1465,6 +1465,16 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
             }
         }
 
+        // Ctrl+Shift+F8 专用于上下文实时调试窗快捷键抓拍，不干扰正常听写快捷键。
+        if vk == 0x77 && !is_injected && crate::context::is_context_debug_hotkey_active() {
+            if modifiers_match_for_vk(MOD_CTRL | MOD_SHIFT, 0x77) {
+                if is_down {
+                    let _ = crate::context::try_trigger_context_debug_hotkey();
+                }
+                return LRESULT(1);
+            }
+        }
+
         let now_ms = hook_now_ms();
         let generation = HOTKEY_GENERATION.load(Ordering::SeqCst);
 

@@ -153,7 +153,10 @@ mod native_d2d {
                             if VISIBLE.load(Ordering::Acquire) {
                                 host::post_if_started::<OrbMenuWindow>(Command::Update(view_for(
                                     s,
-                                    Some("当前任务进行中，暂无法切换运行模式".into()),
+                                    Some(
+                                        crate::i18n::t("当前任务进行中，暂无法切换运行模式")
+                                            .into_owned(),
+                                    ),
                                 )));
                             }
                         } else if s.prefs.with_untracked(|p| p.execution) != next {
@@ -169,7 +172,10 @@ mod native_d2d {
                             if VISIBLE.load(Ordering::Acquire) {
                                 host::post_if_started::<OrbMenuWindow>(Command::Update(view_for(
                                     s,
-                                    Some("当前听写进行中，请先结束当前任务再关闭悬浮球".into()),
+                                    Some(
+                                        crate::i18n::t("当前听写进行中，请先结束当前任务再关闭悬浮球")
+                                            .into_owned(),
+                                    ),
                                 )));
                             }
                             continue;

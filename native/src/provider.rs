@@ -943,37 +943,37 @@ fn llm_group(
                         .gap(px(10.))
                         .when(!is_acp, |v| {
                             v.child(line("每百万 token 输入 / 输出", 11.5, t.subtle))
-                                .child(dynamic(move || {
-                                    let fetched = s
-                                        .prefs
-                                        .with(|p| p.models_fetched_at.get(&pid.get()).copied());
-                                    let label = match fetched.map(format_synced_at) {
-                                        Some(ts) if !ts.is_empty() => format!("上次同步 {ts}"),
-                                        _ => "尚未拉取".into(),
-                                    };
-                                    view().child(line(label, 11.5, t.faint))
-                                }))
-                                .child(
-                                    action("刷新模型", move || trigger_remote_fetch(false))
-                                        .disabled(move || {
-                                            !ready() || refreshing_remote.get() || s.mode_locked()
-                                        })
-                                        .opacity(move || if ready() { 1.0_f32 } else { 0.45 })
-                                        .child(
-                                            text(move || {
-                                                crate::i18n::t(if refreshing_remote.get() {
-                                                    "刷新中…"
-                                                } else {
-                                                    "刷新模型"
-                                                })
-                                                .into_owned()
-                                            })
-                                            .font_family(FONT)
-                                            .text_color(rgb(t.muted))
-                                            .text_size(px(12.)),
-                                        ),
-                                )
                         })
+                        .child(dynamic(move || {
+                            let fetched = s
+                                .prefs
+                                .with(|p| p.models_fetched_at.get(&pid.get()).copied());
+                            let label = match fetched.map(format_synced_at) {
+                                Some(ts) if !ts.is_empty() => format!("上次同步 {ts}"),
+                                _ => "尚未拉取".into(),
+                            };
+                            view().child(line(label, 11.5, t.faint))
+                        }))
+                        .child(
+                            action("刷新模型", move || trigger_remote_fetch(false))
+                                .disabled(move || {
+                                    !ready() || refreshing_remote.get() || s.mode_locked()
+                                })
+                                .opacity(move || if ready() { 1.0_f32 } else { 0.45 })
+                                .child(
+                                    text(move || {
+                                        crate::i18n::t(if refreshing_remote.get() {
+                                            "刷新中…"
+                                        } else {
+                                            "刷新模型"
+                                        })
+                                        .into_owned()
+                                    })
+                                    .font_family(FONT)
+                                    .text_color(rgb(t.muted))
+                                    .text_size(px(12.)),
+                                ),
+                        )
                         .child(
                             action("添加大模型", move || {
                                 if untracked(ready) {

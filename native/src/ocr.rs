@@ -46,13 +46,35 @@ pub(crate) fn verify() -> Result<(), String> {
 
 #[cfg(windows)]
 pub(crate) fn recognize(image: &image::DynamicImage) -> Result<Vec<OcrTextBlock>, String> {
+    let (blocks, _, _) = recognize_timed(image)?;
+    Ok(blocks)
+}
+
+#[cfg(windows)]
+pub(crate) fn recognize_timed(
+    image: &image::DynamicImage,
+) -> Result<(Vec<OcrTextBlock>, u128, u128), String> {
+    let init_start = std::time::Instant::now();
     let model = engine::build_engine_at(&resources()?)?;
-    engine::recognize_full_window(&model.engine, image)
+    let init_ms = init_start.elapsed().as_millis();
+    let ocr_start = std::time::Instant::now();
+    let blocks = engine::recognize_full_window(&model.engine, image)?;
+    let ocr_ms = ocr_start.elapsed().as_millis();
+    Ok((blocks, init_ms, ocr_ms))
 }
 
 #[cfg(target_os = "macos")]
 pub(crate) fn recognize_png(png: &[u8]) -> Result<Vec<OcrTextBlock>, String> {
     macos_ocr::recognize_png(png)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn recognize_png_timed(
+    png: &[u8],
+) -> Result<(Vec<OcrTextBlock>, u128, u128), String> {
+    let ocr_start = std::time::Instant::now();
+    let blocks = macos_ocr::recognize_png(png)?;
+    Ok((blocks, 0, ocr_start.elapsed().as_millis()))
 }
 
 #[cfg(target_os = "macos")]

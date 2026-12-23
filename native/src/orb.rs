@@ -709,19 +709,15 @@ fn handle_action(s: Studio, action: OrbAction) {
                 if s.exiting.get() || s.busy.get_untracked().is_some() {
                     return;
                 }
-                let should_forward = if cfg!(windows) {
-                    match editability {
-                        Some(true) => false,
-                        Some(false) => true,
-                        None => !matches!(
-                            (initial_target, recent),
-                            (Some(cur), Some((prev, at)))
-                                if at.elapsed() <= Duration::from_secs(ORB_RECENT_INJECTED_WINDOW_SECS)
-                                    && cur.same_window(prev)
-                        ),
-                    }
-                } else {
-                    false
+                let should_forward = match editability {
+                    Some(true) => false,
+                    Some(false) => true,
+                    None => !matches!(
+                        (initial_target, recent),
+                        (Some(cur), Some((prev, at)))
+                            if at.elapsed() <= Duration::from_secs(ORB_RECENT_INJECTED_WINDOW_SECS)
+                                && cur.same_window(prev)
+                    ),
                 };
                 let target = if should_forward {
                     set_orb_phase(OrbPhase::Moving, false, false, false);
@@ -996,6 +992,12 @@ fn forward_left_click_at_cursor() {
             },
         });
         let _ = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(st) = crate::macos_native::input_state() {
+            let _ = crate::macos_native::post_left_click_at(st.x, st.y);
+        }
     }
 }
 

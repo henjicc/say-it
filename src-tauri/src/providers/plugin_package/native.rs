@@ -476,7 +476,8 @@ fn execute(root: &Path, op: Packages) -> Result<PackageResult, String> {
             unreachable!("目录查询与官方模型清单校验不获取插件写锁")
         }
         Packages::Inspect(file) => {
-            return prepare(root, &read_local(&file)?, Approval::Preview)
+            validate_sayit_path(&file)?;
+            return prepare_from_path(root, &file, Approval::Preview)
                 .and_then(|v| v.ok_or("无法预览插件".into()));
         }
         Packages::Install {
@@ -484,11 +485,10 @@ fn execute(root: &Path, op: Packages) -> Result<PackageResult, String> {
             digest,
             trust,
         } => {
-            let bytes = read_local(&file)?;
-            if digest != format!("{:x}", Sha256::digest(&bytes)) {
-                return Err("所选文件已变化，请重新预览".into());
+            validate_sayit_path(&file)?;
+            if let Some(res) = prepare_from_path(root, &file, Approval::Local(&trust, &digest))? {
+                return Ok(res);
             }
-            prepare(root, &bytes, Approval::Local(&trust))?;
         }
         Packages::Official { id, version } => {
             let (plugin, bytes) =
@@ -496,7 +496,7 @@ fn execute(root: &Path, op: Packages) -> Result<PackageResult, String> {
             if plugin.version != version {
                 return Err("官方目录已更新，请重新扫描".into());
             }
-            prepare(root, &bytes, Approval::Official(&id, &version))?;
+            prepare_bytes(root, &bytes, Approval::Official(&id, &version))?;
         }
         Packages::Enable {
             id,
@@ -747,7 +747,7 @@ fn run_action(
     }
 }
 
-fn read_local(path: &Path) -> Result<Vec<u8>, String> {
+fn validate_sayit_path(path: &Path) -> Result<(), String> {
     if !path.is_file()
         || !path
             .extension()
@@ -755,141 +755,361 @@ fn read_local(path: &Path) -> Result<Vec<u8>, String> {
     {
         return Err("请选择 .sayit 说吧包".into());
     }
-    let mut bytes = Vec::new();
-    fs::File::open(path)
-        .map_err(|e| e.to_string())?
-        .take(MAX_PREVIEW_UNCOMPRESSED_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|e| e.to_string())?;
-    if bytes.len() as u64 > MAX_PREVIEW_UNCOMPRESSED_BYTES {
-        return Err("连接器插件包过大。模型包请在本地模型页管理".into());
+    Ok(())
+}
+
+fn known_model_pack_slug(id: &str) -> &str {
+    match id {
+        "official.transcribe-cohere-2.0" => "cohere-transcribe-2.0",
+        "official.transcribe-qwen3-asr-1.7b" => "qwen3-asr-1.7b",
+        "official.transcribe-cohere-2.0-nano" => "cohere-transcribe-2.0-nano",
+        "official.transcribe-qwen3-asr-0.6b" => "qwen3-asr-0.6b",
+        "official.sherpa-funasr-nano-ctc" => "funasr-nano-ctc",
+        "official.sherpa-sensevoice-small" => "sensevoice-small",
+        "official.sherpa-paraformer-online" => "paraformer-online",
+        "official.sherpa-ct-punct-zh-en" => "ct-punct-zh-en",
+        "official.llama-polish-9b" => "polish-9b",
+        "official.llama-polish-4b" => "polish-4b",
+        "official.llama-polish-1.7b" => "polish-1.7b",
+        other => other,
     }
-    Ok(bytes)
+}
+
+fn native_model_packs_root(connectors_root: &Path) -> PathBuf {
+    connectors_root
+        .parent()
+        .unwrap_or(connectors_root)
+        .join("model-packs")
+}
+
+fn install_native_model_pack(
+    connectors_root: &Path,
+    extracted_dir: &Path,
+    manifest: &PluginManifest,
+    trust: &str,
+    trusted: &mut HashMap<String, String>,
+) -> Result<bool, String> {
+    let pack = manifest.model_pack.as_ref().ok_or("模型包缺少文件清单")?;
+    ensure_model_pack_installable(manifest)?;
+    ensure_no_native_files(extracted_dir)?;
+    let trust_file = connectors_root.join(TRUST_FILE);
+    if trust == "signed-untrusted" {
+        let signature = manifest.signature.as_ref().ok_or("模型包缺少签名信息")?;
+        if OFFICIAL_SIGNING_KEYS
+            .iter()
+            .any(|(official_id, _)| *official_id == signature.key_id)
+            || trusted
+                .get(&signature.key_id)
+                .is_some_and(|existing| existing != &signature.public_key)
+        {
+            return Err(format!(
+                "签名密钥 ID「{}」已被占用且公钥不匹配，拒绝覆盖受信任密钥",
+                signature.key_id
+            ));
+        }
+        trusted.insert(signature.key_id.clone(), signature.public_key.clone());
+    }
+    let models_root = native_model_packs_root(connectors_root);
+    fs::create_dir_all(&models_root).map_err(|e| e.to_string())?;
+    plugin::validate_version(&manifest.version)?;
+    let slug = known_model_pack_slug(&manifest.id);
+    plugin::validate_id("模型包", slug)?;
+    let target = models_root.join(format!("{slug}-{}", manifest.version));
+    let stage = models_root.join(format!(".install-{}-{}", slug, Uuid::new_v4()));
+    fs::create_dir_all(&stage).map_err(|e| e.to_string())?;
+    let mut missing_download = false;
+    let prepared = (|| {
+        for file in &pack.files {
+            let relative = safe_model_file_path(&file.path)?;
+            let embedded = extracted_dir.join(&relative);
+            let destination = stage.join(&relative);
+            if let Some(parent) = destination.parent() {
+                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            if embedded.is_file() {
+                model_download::verify_model_file(&embedded, file)?;
+                if fs::rename(&embedded, &destination).is_err() {
+                    fs::copy(&embedded, &destination).map_err(|e| e.to_string())?;
+                    let _ = fs::remove_file(&embedded);
+                }
+            } else {
+                let existing = target.join(&relative);
+                if existing.is_file() && model_download::verify_model_file(&existing, file).is_ok()
+                {
+                    fs::copy(&existing, &destination).map_err(|e| e.to_string())?;
+                } else if file.download.is_some() {
+                    missing_download = true;
+                } else {
+                    return Err(format!("离线模型包缺少权重文件：{}", file.path));
+                }
+            }
+        }
+        Ok::<(), String>(())
+    })();
+    if let Err(err) = prepared {
+        let _ = fs::remove_dir_all(&stage);
+        return Err(err);
+    }
+    let displaced = if target.exists() {
+        let previous = models_root.join(format!(".replace-{}-{}", slug, Uuid::new_v4()));
+        fs::rename(&target, &previous).map_err(|e| e.to_string())?;
+        Some(previous)
+    } else {
+        None
+    };
+    if let Err(err) = fs::rename(&stage, &target) {
+        let _ = fs::remove_dir_all(&stage);
+        if let Some(previous) = displaced {
+            let _ = fs::rename(previous, &target);
+        }
+        return Err(err.to_string());
+    }
+    let manifest_bytes = fs::read(extracted_dir.join("manifest.json")).map_err(|e| e.to_string())?;
+    let manifest_dest = models_root.join(format!("{slug}.manifest.json"));
+    let old_version_dir = fs::read_to_string(&manifest_dest)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+        .and_then(|v| v.get("version").and_then(|s| s.as_str()).map(str::to_owned))
+        .filter(|ver| ver != &manifest.version && plugin::validate_version(ver).is_ok())
+        .map(|ver| models_root.join(format!("{slug}-{ver}")));
+    let manifest_backup = if manifest_dest.is_file() {
+        let bak = models_root.join(format!(".{slug}.manifest.bak.{}", Uuid::new_v4()));
+        fs::copy(&manifest_dest, &bak).map_err(|e| e.to_string())?;
+        Some(bak)
+    } else {
+        None
+    };
+    let restore_all = |displaced: Option<PathBuf>, manifest_backup: Option<PathBuf>| {
+        if let Some(bak) = manifest_backup {
+            let _ = fs::rename(&bak, &manifest_dest);
+        } else {
+            let _ = fs::remove_file(&manifest_dest);
+        }
+        let _ = fs::remove_dir_all(&target);
+        if let Some(previous) = displaced {
+            let _ = fs::rename(previous, &target);
+        }
+    };
+    let manifest_tmp = models_root.join(format!(".{slug}.manifest.{}.tmp", Uuid::new_v4()));
+    if let Err(err) = fs::write(&manifest_tmp, &manifest_bytes)
+        .and_then(|()| fs::rename(&manifest_tmp, &manifest_dest))
+    {
+        let _ = fs::remove_file(&manifest_tmp);
+        restore_all(displaced, manifest_backup);
+        return Err(err.to_string());
+    }
+    if trust == "signed-untrusted" {
+        if let Err(err) = save_trusted_keys(&trust_file, trusted) {
+            restore_all(displaced, manifest_backup);
+            return Err(err);
+        }
+    }
+    if let Some(bak) = manifest_backup {
+        let _ = fs::remove_file(bak);
+    }
+    if let Some(previous) = displaced {
+        let _ = fs::remove_dir_all(previous);
+    }
+    if let Some(old_dir) = old_version_dir {
+        if old_dir != target && old_dir.is_dir() {
+            let _ = fs::remove_dir_all(old_dir);
+        }
+    }
+    Ok(missing_download)
 }
 
 enum Approval<'a> {
     Preview,
-    Local(&'a str),
+    Local(&'a str, &'a str),
     Official(&'a str, &'a str),
 }
 
-fn prepare(
+fn prepare_bytes(
     root: &Path,
     bytes: &[u8],
     approval: Approval<'_>,
 ) -> Result<Option<PackageResult>, String> {
     let stage = root.join("plugin-staging").join(Uuid::new_v4().to_string());
     fs::create_dir(&stage).map_err(|e| e.to_string())?;
-    let result =
-        (|| {
-            let archive = stage.join("connector.sayit");
-            let dir = stage.join("payload");
-            fs::write(&archive, bytes).map_err(|e| e.to_string())?;
-            let extracted = extract_archive_capped(
-                &archive,
+    let archive = stage.join("official.sayit");
+    let res = fs::write(&archive, bytes)
+        .map_err(|e| e.to_string())
+        .and_then(|()| prepare_from_path(root, &archive, approval));
+    let _ = fs::remove_dir_all(&stage);
+    res
+}
+
+fn prepare_from_path(
+    root: &Path,
+    source_path: &Path,
+    approval: Approval<'_>,
+) -> Result<Option<PackageResult>, String> {
+    let stage = root.join("plugin-staging").join(Uuid::new_v4().to_string());
+    fs::create_dir(&stage).map_err(|e| e.to_string())?;
+    let result = (|| {
+        let dir = stage.join("payload");
+        let is_preview = matches!(approval, Approval::Preview);
+        let extracted = if is_preview {
+            extract_archive_capped(
+                source_path,
                 &dir,
                 None,
                 MAX_PREVIEW_UNCOMPRESSED_BYTES,
                 true,
-            )?;
-            if extracted.skipped_large_files {
-                return Err("插件文件过大，模型包请在本地模型页管理".into());
-            }
-            let declaration = read_package_declaration(&dir)?;
+            )?
+        } else {
+            extract_archive(source_path, &dir, None, false)?
+        };
+        let declaration = read_package_declaration(&dir)?;
+        let mut keys = read_trusted_keys(&root.join(TRUST_FILE))?;
+        let (manifest, trust) = if is_preview && extracted.skipped_large_files {
+            let manifest = plugin::read_manifest(&dir)?;
+            plugin::validate_id("插件", &manifest.id)?;
+            plugin::validate_version(&manifest.version)?;
+            let trust = installed_trust(&manifest, &keys)?;
+            (manifest, trust)
+        } else {
             let manifest = validate_plugin_dir(&dir)?;
-            validate_declared_package_kind(&declaration, &manifest)?;
-            if manifest.runtime.kind == "model-pack" {
-                if !matches!(approval, Approval::Preview) {
-                    return Err("模型包不能作为连接器安装".into());
-                }
-                let trust = verify_installation(&dir, &manifest, &official_signing_keys())?;
-                if !is_official_signed(&manifest, &trust) {
-                    return Err("仅支持导入官方签名的模型清单，请在「本地模型」中选择下载".into());
-                }
-                let pack = manifest.model_pack.as_ref().ok_or("模型包缺少文件清单")?;
-                if pack
-                    .files
-                    .iter()
-                    .any(|f| extracted.file_entries.contains(&f.path))
-                {
-                    return Err(
-                        "仅支持导入不含权重的官方清单包，完整模型请在「本地模型」中管理".into(),
-                    );
-                }
-                // 工作进程只传递签名覆盖的身份与文件校验值，下载地址由主进程内置目录提供。
-                let files = pack
-                    .files
-                    .iter()
-                    .map(|f| (f.path.clone(), (f.size_bytes, f.sha256.clone())))
-                    .collect::<std::collections::BTreeMap<_, _>>();
-                let manifest_json = fs::read_to_string(dir.join("manifest.json")).ok();
-                return Ok(Some(PackageResult::ModelPack {
-                    id: manifest.id,
-                    version: manifest.version,
-                    files,
-                    manifest_json,
-                }));
-            }
-            let keys = read_trusted_keys(&root.join(TRUST_FILE))?;
             let trust = verify_installation(&dir, &manifest, &keys)?;
-            let official = is_official_signed(&manifest, &trust);
-            if manifest.provider.credential_provider_id.is_some() && !official {
-                return Err("仅官方签名插件允许复用内置供应商密钥".into());
-            }
+            (manifest, trust)
+        };
+        validate_declared_package_kind(&declaration, &manifest)?;
+        let official = is_official_signed(&manifest, &trust);
+        if manifest.runtime.kind == "model-pack" {
+            ensure_model_pack_installable(&manifest)?;
+            let pack = manifest.model_pack.as_ref().ok_or("模型包缺少文件清单")?;
+            let stamp = archive_stamp(source_path)?;
             match approval {
                 Approval::Preview => {
-                    let target = root.join("plugins").join(&manifest.id);
-                    let previous = target
-                        .exists()
-                        .then(|| installed_identity(&target))
-                        .transpose()?
-                        .map(|(_, v)| v);
+                    let has_embedded_weights = pack
+                        .files
+                        .iter()
+                        .any(|f| extracted.file_entries.contains(&f.path));
+                    let slug = known_model_pack_slug(&manifest.id);
+                    let existing_model_dir =
+                        native_model_packs_root(root).join(format!("{slug}-{}", manifest.version));
+                    let missing_weight_bytes = missing_model_pack_weight_bytes(
+                        &extracted.file_entries,
+                        &manifest,
+                        Some(&existing_model_dir),
+                    );
                     let signer = manifest.signature.as_ref().map(|s| {
                         format!("{} · {}", s.key_id, public_key_fingerprint(&s.public_key))
                     });
-                    return Ok(Some(PackageResult::Preview(Inspection {
-                        previous,
+                    let files = pack
+                        .files
+                        .iter()
+                        .map(|f| (f.path.clone(), (f.size_bytes, f.sha256.clone())))
+                        .collect::<std::collections::BTreeMap<_, _>>();
+                    let manifest_json = fs::read_to_string(dir.join("manifest.json")).ok();
+                    return Ok(Some(PackageResult::ModelPack {
+                        id: manifest.id,
+                        name: manifest.name,
+                        version: manifest.version,
+                        description: manifest.description.unwrap_or_default(),
+                        trust,
+                        official_signed: official,
                         signer,
-                        digest: format!("{:x}", Sha256::digest(bytes)),
-                        permissions: manifest.runtime.permissions.clone(),
-                        credential_provider: manifest.provider.credential_provider_id,
-                        plugin: Connector {
-                            id: manifest.id,
-                            name: manifest.name,
-                            description: manifest.description.unwrap_or_default(),
-                            version: manifest.version,
-                            capabilities: manifest.provider.capabilities,
-                            hosts: manifest.runtime.network.allowed_hosts,
-                            permissions: manifest.runtime.permissions,
-                            notes: String::new(),
-                            trust,
-                            bytes: bytes.len() as u64,
-                            enabled: false,
-                            extension: None,
-                        },
-                    })));
+                        digest: stamp,
+                        has_embedded_weights,
+                        missing_weight_bytes,
+                        files,
+                        manifest_json,
+                    }));
                 }
-                Approval::Official(id, version)
-                    if !official || manifest.id != id || manifest.version != version =>
-                {
-                    return Err("插件的官方签名、标识或版本与目录不符".into());
+                Approval::Local(expected_trust, expected_digest) => {
+                    if expected_digest != stamp {
+                        return Err("所选文件已变化，请重新预览".into());
+                    }
+                    if expected_trust != trust {
+                        return Err("模型包信任状态已变化，请重新确认".into());
+                    }
+                    let manifest_json = fs::read_to_string(dir.join("manifest.json")).ok();
+                    let missing_download =
+                        install_native_model_pack(root, &dir, &manifest, &trust, &mut keys)?;
+                    return Ok(Some(PackageResult::ModelInstalled {
+                        id: manifest.id,
+                        name: manifest.name,
+                        version: manifest.version,
+                        missing_download,
+                        manifest_json,
+                    }));
                 }
-                Approval::Local(expected) if expected != trust => {
+                Approval::Official(..) => {
+                    return Err("模型包不能作为连接器安装".into());
+                }
+            }
+        }
+        if extracted.skipped_large_files {
+            return Err("插件文件过大，模型包请在本地模型页管理".into());
+        }
+        if manifest.provider.credential_provider_id.is_some() && !official {
+            return Err("仅官方签名插件允许复用内置供应商密钥".into());
+        }
+        let file_meta = fs::metadata(source_path).map_err(|e| e.to_string())?;
+        if file_meta.len() > MAX_PREVIEW_UNCOMPRESSED_BYTES {
+            return Err("连接器插件包过大。模型包请在本地模型页管理".into());
+        }
+        let file_digest = sha256_file(source_path)?;
+        match approval {
+            Approval::Preview => {
+                let target = root.join("plugins").join(&manifest.id);
+                let previous = target
+                    .exists()
+                    .then(|| installed_identity(&target))
+                    .transpose()?
+                    .map(|(_, v)| v);
+                let signer = manifest.signature.as_ref().map(|s| {
+                    format!("{} · {}", s.key_id, public_key_fingerprint(&s.public_key))
+                });
+                return Ok(Some(PackageResult::Preview(Inspection {
+                    previous,
+                    signer,
+                    digest: file_digest,
+                    permissions: manifest.runtime.permissions.clone(),
+                    credential_provider: manifest.provider.credential_provider_id,
+                    plugin: Connector {
+                        id: manifest.id,
+                        name: manifest.name,
+                        description: manifest.description.unwrap_or_default(),
+                        version: manifest.version,
+                        capabilities: manifest.provider.capabilities,
+                        hosts: manifest.runtime.network.allowed_hosts,
+                        permissions: manifest.runtime.permissions,
+                        notes: String::new(),
+                        trust,
+                        bytes: file_meta.len(),
+                        enabled: false,
+                        extension: None,
+                    },
+                })));
+            }
+            Approval::Official(id, version)
+                if !official || manifest.id != id || manifest.version != version =>
+            {
+                return Err("插件的官方签名、标识或版本与目录不符".into());
+            }
+            Approval::Local(expected_trust, expected_digest) => {
+                if expected_digest != file_digest {
+                    return Err("所选文件已变化，请重新预览".into());
+                }
+                if expected_trust != trust {
                     return Err("插件信任状态已变化，请重新确认".into());
                 }
-                _ => {}
             }
-            plugin::load_registry_from_with_trust(&root.join("plugins"), &keys)?
-                .check_replacement(&dir, &manifest.id, &keys)?;
-            install_from_directory_inner(
-                InstallHome::Native(root),
-                &dir,
-                matches!(approval, Approval::Local("unsigned" | "integrity-only")),
-                matches!(approval, Approval::Local("signed-untrusted")),
-                true,
-            )?;
-            Ok(None)
-        })();
+            _ => {}
+        }
+        plugin::load_registry_from_with_trust(&root.join("plugins"), &keys)?
+            .check_replacement(&dir, &manifest.id, &keys)?;
+        install_from_directory_inner(
+            InstallHome::Native(root),
+            &dir,
+            matches!(approval, Approval::Local("unsigned" | "integrity-only", _)),
+            matches!(approval, Approval::Local("signed-untrusted", _)),
+            true,
+        )?;
+        Ok(None)
+    })();
     fs::remove_dir_all(&stage).map_err(|e| format!("无法清理插件暂存目录：{e}"))?;
     result
 }
@@ -1018,5 +1238,122 @@ mod tests {
         assert!(list.is_empty());
         assert!(source.join("manifest.json").exists());
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn native_offline_model_pack_previews_and_installs_into_model_packs() {
+        let base = std::env::temp_dir().join(format!("nsh-model-pack-{}", Uuid::new_v4()));
+        let connectors_root = base.join("plugins");
+        fs::create_dir_all(&connectors_root).unwrap();
+        let weight_bytes = b"offline-model-weights-fixture-payload";
+        let weight_hash = {
+            let mut hasher = Sha256::new();
+            hasher.update(weight_bytes);
+            format!("{:x}", hasher.finalize())
+        };
+        let manifest_json = serde_json::json!({
+            "apiVersion": 5,
+            "id": "community.demo-offline-asr",
+            "name": "Demo Offline ASR",
+            "version": "1.2.0",
+            "provider": {
+                "id": "local-demo-punct",
+                "displayName": "Demo Offline Punctuation",
+                "capabilities": ["punctuation"],
+                "config": {},
+                "configFields": []
+            },
+            "source": { "namespace": "community.demo-offline-asr" },
+            "capabilities": [],
+            "models": [],
+            "runtime": { "kind": "model-pack" },
+            "modelPack": {
+                "engine": "sherpa-onnx-punctuation",
+                "files": [
+                    {
+                        "path": "model.onnx",
+                        "sha256": weight_hash,
+                        "sizeBytes": weight_bytes.len() as u64
+                    }
+                ],
+                "params": {
+                    "model": "model.onnx"
+                }
+            }
+        });
+        let manifest_bytes = serde_json::to_vec(&manifest_json).unwrap();
+        let archive = base.join("demo-offline-asr.sayit");
+        let mut zip = zip::ZipWriter::new(fs::File::create(&archive).unwrap());
+        zip.start_file(
+            PACKAGE_DECLARATION_FILE,
+            zip::write::SimpleFileOptions::default(),
+        )
+        .unwrap();
+        zip.write_all(br#"{"formatVersion":1,"kind":"model-pack","entry":"manifest.json"}"#)
+            .unwrap();
+        zip.start_file("manifest.json", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(&manifest_bytes).unwrap();
+        zip.start_file("model.onnx", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(weight_bytes).unwrap();
+        drop(zip.finish().unwrap());
+
+        let PackageResult::ModelPack {
+            id,
+            version,
+            digest,
+            trust,
+            has_embedded_weights,
+            missing_weight_bytes,
+            ..
+        } = execute(&connectors_root, Packages::Inspect(archive.clone())).unwrap()
+        else {
+            panic!("expected ModelPack preview");
+        };
+        assert_eq!(id, "community.demo-offline-asr");
+        assert_eq!(version, "1.2.0");
+        assert_eq!(trust, "unsigned");
+        assert!(has_embedded_weights);
+        assert_eq!(missing_weight_bytes, 0);
+
+        let PackageResult::ModelInstalled {
+            id: installed_id,
+            version: installed_version,
+            missing_download,
+            ..
+        } = execute(
+            &connectors_root,
+            Packages::Install {
+                file: archive,
+                digest,
+                trust,
+            },
+        )
+        .unwrap()
+        else {
+            panic!("expected ModelInstalled");
+        };
+        assert_eq!(installed_id, "community.demo-offline-asr");
+        assert_eq!(installed_version, "1.2.0");
+        assert!(!missing_download);
+        let models_root = base.join("model-packs");
+        assert_eq!(
+            fs::read(
+                models_root
+                    .join("community.demo-offline-asr-1.2.0")
+                    .join("model.onnx")
+            )
+            .unwrap(),
+            weight_bytes
+        );
+        assert!(models_root
+            .join("community.demo-offline-asr.manifest.json")
+            .is_file());
+        // 含路径穿越字符的版本号必须被拒绝
+        assert!(plugin::validate_version("../escape").is_err());
+        assert!(plugin::validate_version("1.0.0/evil").is_err());
+        assert!(plugin::validate_version("2.2.12-beta.1+build").is_ok());
+        fs::remove_dir_all(base).unwrap();
     }
 }

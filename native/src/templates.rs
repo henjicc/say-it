@@ -367,7 +367,6 @@ pub struct Assistant {
     pub screen_vision_notice_dismissed: bool,
     pub vision_consented_scopes: Vec<VisionConsentScope>,
     pub auto_speak_enabled: bool,
-    #[cfg(windows)]
     pub auto_speak: Option<String>,
     pub reasoning: crate::services::Thinking,
     pub acp_permission_mode: AcpPermissionMode,
@@ -389,7 +388,6 @@ impl Default for Assistant {
             screen_vision_notice_dismissed: false,
             vision_consented_scopes: Vec::new(),
             auto_speak_enabled: false,
-            #[cfg(windows)]
             auto_speak: None,
             reasoning: crate::services::Thinking::Low,
             acp_permission_mode: AcpPermissionMode::Auto,
@@ -422,7 +420,6 @@ impl Assistant {
             }
         }
         self.catalog_version = ASSISTANT_TEMPLATE_CATALOG_VERSION;
-        #[cfg(windows)]
         if self.auto_speak.is_some() {
             self.auto_speak_enabled = true;
         }
@@ -528,7 +525,6 @@ mod tests {
             ds_flash.is_deepseek && ds_flash.reasoning && ds_flash.web_search && ds_flash.vision
         );
         assert!(ds_web);
-        #[cfg(windows)]
         assert!(ds_flash.tts);
         let (ds_spoof, ds_spoof_web) = check(
             "https://api.deepseek.com.example.org/v1/chat/completions",

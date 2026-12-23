@@ -108,6 +108,21 @@ static DEV_API_ENABLED: AtomicBool = AtomicBool::new(false);
 pub(crate) const PREVIEW_ANSWER_SESSION_ID: &str = "__sayit_dev_preview__";
 static PREVIEW_ORB: AtomicBool = AtomicBool::new(false);
 static PREVIEW_ORB_MENU: AtomicBool = AtomicBool::new(false);
+static PREVIEW_SUBTITLE: AtomicBool = AtomicBool::new(false);
+static PREVIEW_RECORDER: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn is_preview_subtitle() -> bool {
+    PREVIEW_SUBTITLE.load(Ordering::Acquire)
+}
+pub(crate) fn clear_preview_subtitle() {
+    PREVIEW_SUBTITLE.store(false, Ordering::Release);
+}
+pub(crate) fn is_preview_recorder() -> bool {
+    PREVIEW_RECORDER.load(Ordering::Acquire)
+}
+pub(crate) fn clear_preview_recorder() {
+    PREVIEW_RECORDER.store(false, Ordering::Release);
+}
 
 pub(crate) fn set_api_enabled(enabled: bool) {
     DEV_API_ENABLED.store(enabled, Ordering::Release);
@@ -305,7 +320,13 @@ fn ensure_dev_api_started() -> Option<(String, String)> {
             Json(payload): Json<serde_json::Value>,
         ) -> Result<Json<serde_json::Value>, StatusCode> {
             authorized(&headers, &ctx.token)?;
-            let text = payload
+            let from_run = payload
+                .get("fromRun")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let mut text = payload
                 .get("text")
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or("")
@@ -315,47 +336,309 @@ fn ensure_dev_api_started() -> Option<(String, String)> {
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or("")
                 .to_owned();
+            let provider_override = payload
+                .get("providerId")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let model_override = payload
+                .get("model")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let (mut prefs, fallback_run) = {
+                let guard = ctx.state.lock().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+                let prefs = guard.prefs.clone().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+                let found = if text.trim().is_empty() {
+                    let target_run = from_run.as_deref().unwrap_or("latest");
+                    if target_run == "latest" {
+                        guard
+                            .runs
+                            .iter()
+                            .find(|r| !r.user_prompt.trim().is_empty())
+                            .cloned()
+                    } else if let Ok(id) = target_run.parse::<u64>() {
+                        guard.runs.iter().find(|r| r.id == id).cloned()
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                (prefs, found)
+            };
+            if text.trim().is_empty() {
+                if let Some(run) = fallback_run {
+                    text = run.user_prompt;
+                }
+            }
             if text.trim().is_empty() {
                 return Err(StatusCode::BAD_REQUEST);
             }
-            let prefs = ctx
-                .state
-                .lock()
-                .ok()
-                .and_then(|g| g.prefs.clone())
-                .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+            if provider_override.is_some() || model_override.is_some() {
+                let matches_provider = |svc: &crate::application::Service, p: &str| {
+                    svc.id == p
+                        || svc.id.starts_with(&format!("{p}:"))
+                        || svc.provider_id.as_deref() == Some(p)
+                        || crate::services::service_adapter(svc).eq_ignore_ascii_case(p)
+                };
+                let exact = prefs.services.iter().find(|svc| {
+                    let p_ok = provider_override
+                        .as_deref()
+                        .is_none_or(|p| matches_provider(svc, p));
+                    let m_ok = model_override
+                        .as_deref()
+                        .is_none_or(|m| svc.model == m || svc.id == m);
+                    p_ok && m_ok
+                });
+                let fallback_same_provider = if exact.is_none() {
+                    provider_override.as_deref().and_then(|p| {
+                        prefs.services.iter().find(|svc| matches_provider(svc, p))
+                    })
+                } else {
+                    None
+                };
+                let Some(mut svc) = exact.or(fallback_same_provider).cloned() else {
+                    return Err(StatusCode::BAD_REQUEST);
+                };
+                if let Some(m) = model_override {
+                    svc.model = m;
+                }
+                let id = svc.id.clone();
+                prefs
+                    .selection
+                    .routes
+                    .insert(crate::services::DEFAULT_MODEL.into(), id.clone());
+                prefs.selection.routes.insert(Task::Polish.usage().into(), id);
+                if let Some(slot) = prefs.services.iter_mut().find(|s| s.id == svc.id) {
+                    *slot = svc;
+                }
+            }
             let started = Instant::now();
-            let res = tokio::task::spawn_blocking(move || {
+            let system_prompt = crate::services::polish_prompt(&prefs);
+            let svc_opt = prefs.dictation_service().cloned();
+            let creds = crate::services::directory();
+            let cancel = Arc::new(crate::cancellation::CancellationFlag::new(false));
+            let baseline_started = Instant::now();
+            let baseline_res = if let Some(ref svc) = svc_opt {
+                crate::services::complete_for_dictation(
+                    svc,
+                    creds.clone(),
+                    "整理下面这段口语，只输出结果。",
+                    "今天天气真不错我们下午三点开会",
+                    &prefs,
+                    &cancel,
+                )
+                .await
+            } else {
+                let p = prefs.clone();
+                tokio::task::spawn_blocking(move || {
+                    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+                    engine::Job {
+                        corrections: Vec::new(),
+                        page: Page::Developer,
+                        command: String::new(),
+                        dev_screen: String::new(),
+                        cue_dir: None,
+                        mic: Default::default(),
+                        credentials: crate::services::directory(),
+                        source: Source::Text(Task::Polish, "今天天气真不错我们下午三点开会".into()),
+                        settings: p,
+                        ask: engine::AskRuntime::default(),
+                        stop: Arc::new(engine::Stop::default()),
+                        cancel: Arc::new(crate::cancellation::CancellationFlag::new(false)),
+                        tx,
+                    }
+                    .run()
+                })
+                .await
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+            };
+            let baseline_ms = baseline_started.elapsed().as_millis() as u64;
+
+            let actual_started = Instant::now();
+            let actual_prefs = prefs.clone();
+            let actual_text = text.clone();
+            let actual_ctx = dev_ctx.clone();
+            let actual_res = tokio::task::spawn_blocking(move || {
                 let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-                let job = engine::Job {
+                engine::Job {
                     corrections: Vec::new(),
                     page: Page::Developer,
                     command: String::new(),
-                    dev_screen: dev_ctx,
+                    dev_screen: actual_ctx,
                     cue_dir: None,
                     mic: Default::default(),
                     credentials: crate::services::directory(),
-                    source: Source::Text(Task::Polish, text),
-                    settings: prefs,
+                    source: Source::Text(Task::Polish, actual_text),
+                    settings: actual_prefs,
                     ask: engine::AskRuntime::default(),
                     stop: Arc::new(engine::Stop::default()),
                     cancel: Arc::new(crate::cancellation::CancellationFlag::new(false)),
                     tx,
-                };
-                job.run()
+                }
+                .run()
             })
             .await
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            let actual_ms = actual_started.elapsed().as_millis() as u64;
+
+            let (stream_json, connection_json, first_tok, first_vis, fresh_ms, reused_ms) =
+                if let Some(ref svc) = svc_opt {
+                    let stream_res = engine::bench::cloud(
+                        svc,
+                        creds.clone(),
+                        &system_prompt,
+                        &text,
+                        crate::services::Thinking::Off,
+                        |_, _, _| {},
+                    )
+                    .await;
+                    let (sj, ft, fv) = match stream_res {
+                        Ok(m) => (
+                            serde_json::json!({
+                                "ok": true,
+                                "firstTokenMs": m.first,
+                                "firstVisibleMs": m.visible,
+                                "totalMs": m.total,
+                                "tokens": m.tokens,
+                                "rate": m.rate,
+                            }),
+                            m.first,
+                            m.visible,
+                        ),
+                        Err(e) => (serde_json::json!({ "ok": false, "error": e }), None, None),
+                    };
+                    let (conn_json, fm, rm) = if let Ok(url) = reqwest::Url::parse(&svc.endpoint)
+                        && let Some(host) = url.host_str()
+                    {
+                        let origin = match url.port() {
+                            Some(port) => format!("{}://{host}:{port}", url.scheme()),
+                            None => format!("{}://{host}", url.scheme()),
+                        };
+                        let build_cli = || {
+                            reqwest::Client::builder()
+                                .redirect(reqwest::redirect::Policy::none())
+                                .timeout(std::time::Duration::from_secs(10))
+                                .build()
+                                .ok()
+                        };
+                        let timed_get = |cli: reqwest::Client, u: String| async move {
+                            let t = Instant::now();
+                            let resp = cli.get(&u).send().await.ok()?;
+                            let _ = resp.bytes().await.ok()?;
+                            Some(t.elapsed().as_millis() as u64)
+                        };
+                        let first = match build_cli() {
+                            Some(c) => timed_get(c, origin.clone()).await,
+                            None => None,
+                        };
+                        let (second, reused) = match build_cli() {
+                            Some(c) => {
+                                let s1 = timed_get(c.clone(), origin.clone()).await;
+                                let s2 = timed_get(c, origin.clone()).await;
+                                (s1, s2)
+                            }
+                            None => (None, None),
+                        };
+                        let fresh = match (first, second) {
+                            (Some(a), Some(b)) => Some(a.min(b)),
+                            (a, b) => a.or(b),
+                        };
+                        let conn_ms = match (fresh, reused) {
+                            (Some(f), Some(r)) if r < f => Some(f - r),
+                            _ => None,
+                        };
+                        (
+                            Some(serde_json::json!({
+                                "origin": origin,
+                                "freshMs": fresh,
+                                "reusedMs": reused,
+                                "connectionMs": conn_ms,
+                            })),
+                            fresh,
+                            reused,
+                        )
+                    } else {
+                        (None, None, None)
+                    };
+                    (Some(sj), conn_json, ft, fv, fm, rm)
+                } else {
+                    (None, None, None, None, None, None)
+                };
+
             let elapsed_ms = started.elapsed().as_millis() as u64;
-            match res {
+            let outcome = if actual_res.is_ok() { "成功" } else { "失败" };
+            let output_text = actual_res.as_ref().cloned().unwrap_or_default();
+            let run_id = {
+                let mut guard = ctx.state.lock().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+                let next_id = guard.runs.iter().map(|r| r.id).max().unwrap_or(0) + 1;
+                let run = Run {
+                    id: next_id,
+                    time: chrono::Local::now().format("%H:%M:%S").to_string(),
+                    kind: "智能测试".into(),
+                    outcome: outcome.into(),
+                    total: elapsed_ms,
+                    wait: Some(actual_ms),
+                    phases: vec![
+                        ("baseline".into(), baseline_ms),
+                        ("actual".into(), actual_ms),
+                    ],
+                    model: svc_opt
+                        .as_ref()
+                        .map(|s| s.model.clone())
+                        .unwrap_or_else(|| prefs.selection.local_polish.label().into()),
+                    provider: svc_opt
+                        .as_ref()
+                        .map(|s| crate::services::service_adapter(s).to_owned())
+                        .unwrap_or_else(|| "本地模型".into()),
+                    input_chars: text.chars().count(),
+                    output_chars: output_text.chars().count(),
+                    system_prompt,
+                    user_prompt: text.clone(),
+                    output_text: output_text.clone(),
+                    fresh_ms,
+                    reused_ms,
+                    variant: "smart-test".into(),
+                    first_token_ms: first_tok,
+                    first_visible_ms: first_vis,
+                    ..Default::default()
+                };
+                guard.runs.insert(0, run);
+                if guard.runs.len() > 200 {
+                    guard.runs.truncate(200);
+                }
+                save_persisted_runs(guard.runs.clone());
+                next_id
+            };
+
+            match actual_res {
                 Ok(output) => Ok(Json(serde_json::json!({
+                    "id": run_id,
+                    "kind": "smart-test",
                     "ok": true,
+                    "outcome": "succeeded",
                     "output": output,
+                    "baselineOk": baseline_res.is_ok(),
+                    "baselineMs": baseline_ms,
+                    "actualMs": actual_ms,
+                    "stream": stream_json,
+                    "connection": connection_json,
                     "elapsedMs": elapsed_ms,
                 }))),
                 Err(error) => Ok(Json(serde_json::json!({
+                    "id": run_id,
+                    "kind": "smart-test",
                     "ok": false,
+                    "outcome": "failed",
                     "error": error,
+                    "baselineOk": baseline_res.is_ok(),
+                    "baselineMs": baseline_ms,
+                    "actualMs": actual_ms,
+                    "stream": stream_json,
+                    "connection": connection_json,
                     "elapsedMs": elapsed_ms,
                 }))),
             }
@@ -366,21 +649,35 @@ fn ensure_dev_api_started() -> Option<(String, String)> {
             Json(payload): Json<serde_json::Value>,
         ) -> Result<Json<serde_json::Value>, StatusCode> {
             authorized(&headers, &ctx.token)?;
-            let items = payload
-                .get("items")
+            let cases = payload
+                .get("cases")
+                .or_else(|| payload.get("items"))
                 .and_then(serde_json::Value::as_array)
                 .cloned()
                 .ok_or(StatusCode::BAD_REQUEST)?;
+            if cases.len() > 50 {
+                return Err(StatusCode::BAD_REQUEST);
+            }
+            let template_override = payload
+                .get("template")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned);
             let prefs = ctx
                 .state
                 .lock()
                 .ok()
                 .and_then(|g| g.prefs.clone())
                 .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-            let mut results = Vec::with_capacity(items.len());
-            for item in items.into_iter().take(20) {
+            let sem = Arc::new(tokio::sync::Semaphore::new(4));
+            let mut join_set = tokio::task::JoinSet::new();
+            for (idx, item) in cases.into_iter().enumerate() {
                 let text = item
                     .get("text")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let app_name = item
+                    .get("appName")
                     .and_then(serde_json::Value::as_str)
                     .unwrap_or("")
                     .to_owned();
@@ -389,44 +686,75 @@ fn ensure_dev_api_started() -> Option<(String, String)> {
                     .and_then(serde_json::Value::as_str)
                     .unwrap_or("")
                     .to_owned();
-                let p_clone = prefs.clone();
-                let started = Instant::now();
-                let out = tokio::task::spawn_blocking(move || {
-                    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-                    let job = engine::Job {
-                        corrections: Vec::new(),
-                        page: Page::Developer,
-                        command: String::new(),
-                        dev_screen: dev_ctx,
-                        cue_dir: None,
-                        mic: Default::default(),
-                        credentials: crate::services::directory(),
-                        source: Source::Text(Task::Polish, text.clone()),
-                        settings: p_clone,
-                        ask: engine::AskRuntime::default(),
-                        stop: Arc::new(engine::Stop::default()),
-                        cancel: Arc::new(crate::cancellation::CancellationFlag::new(false)),
-                        tx,
+                let mut p_clone = prefs.clone();
+                if let Some(ref tpl) = template_override {
+                    let active_idx = p_clone.polish_templates.active;
+                    if let Some(item) = p_clone.polish_templates.items.get_mut(active_idx) {
+                        item.prompt = tpl.clone();
+                    }
+                }
+                if !app_name.trim().is_empty() && p_clone.polish {
+                    p_clone.apply_scene(&app_name);
+                }
+                let sem_c = sem.clone();
+                join_set.spawn(async move {
+                    let _permit = sem_c.acquire_owned().await.ok();
+                    let started = Instant::now();
+                    let text_for_job = text.clone();
+                    let res = tokio::task::spawn_blocking(move || {
+                        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+                        engine::Job {
+                            corrections: Vec::new(),
+                            page: Page::Developer,
+                            command: String::new(),
+                            dev_screen: dev_ctx,
+                            cue_dir: None,
+                            mic: Default::default(),
+                            credentials: crate::services::directory(),
+                            source: Source::Text(Task::Polish, text_for_job),
+                            settings: p_clone,
+                            ask: engine::AskRuntime::default(),
+                            stop: Arc::new(engine::Stop::default()),
+                            cancel: Arc::new(crate::cancellation::CancellationFlag::new(false)),
+                            tx,
+                        }
+                        .run()
+                    })
+                    .await
+                    .map_err(|_| "评测线程异常退出".to_owned())
+                    .and_then(|r| r);
+                    let elapsed_ms = started.elapsed().as_millis() as u64;
+                    let entry = match res {
+                        Ok(val) => serde_json::json!({
+                            "appName": app_name,
+                            "text": text,
+                            "input": text,
+                            "output": val,
+                            "error": serde_json::Value::Null,
+                            "ms": elapsed_ms,
+                            "elapsedMs": elapsed_ms,
+                        }),
+                        Err(err) => serde_json::json!({
+                            "appName": app_name,
+                            "text": text,
+                            "input": text,
+                            "output": serde_json::Value::Null,
+                            "error": err,
+                            "ms": elapsed_ms,
+                            "elapsedMs": elapsed_ms,
+                        }),
                     };
-                    let res = job.run();
-                    (text, res)
-                })
-                .await
-                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-                let elapsed_ms = started.elapsed().as_millis() as u64;
-                match out.1 {
-                    Ok(val) => results.push(serde_json::json!({
-                        "input": out.0,
-                        "output": val,
-                        "elapsedMs": elapsed_ms,
-                    })),
-                    Err(err) => results.push(serde_json::json!({
-                        "input": out.0,
-                        "error": err,
-                        "elapsedMs": elapsed_ms,
-                    })),
+                    (idx, entry)
+                });
+            }
+            let mut indexed = Vec::new();
+            while let Some(done) = join_set.join_next().await {
+                if let Ok(pair) = done {
+                    indexed.push(pair);
                 }
             }
+            indexed.sort_by_key(|(idx, _)| *idx);
+            let results: Vec<_> = indexed.into_iter().map(|(_, v)| v).collect();
             Ok(Json(serde_json::json!({ "results": results })))
         }
         async fn model_bench_get_ep(
@@ -535,28 +863,40 @@ fn ensure_dev_api_started() -> Option<(String, String)> {
             headers: HeaderMap,
         ) -> Result<Json<serde_json::Value>, StatusCode> {
             authorized(&headers, &ctx.token)?;
-            let snap = ctx
-                .state
-                .lock()
-                .map(|g| g.pointer_probe.clone())
-                .unwrap_or_else(|_| serde_json::json!({}));
-            Ok(Json(snap))
+            #[cfg(windows)]
+            {
+                Ok(Json(crate::pointer::api_current()))
+            }
+            #[cfg(not(windows))]
+            {
+                Ok(Json(serde_json::json!({
+                    "running": false,
+                    "status": "unsupported",
+                    "error": "指向测试仅支持 Windows",
+                })))
+            }
         }
         async fn pointer_probe_post_ep(
             State(ctx): State<AppCtx>,
             headers: HeaderMap,
-            Json(payload): Json<serde_json::Value>,
+            payload: Option<Json<serde_json::Value>>,
         ) -> Result<Json<serde_json::Value>, StatusCode> {
             authorized(&headers, &ctx.token)?;
-            let res = serde_json::json!({
-                "status": "recorded",
-                "payload": payload,
-                "timestamp": chrono::Utc::now().timestamp_millis(),
-            });
-            if let Ok(mut guard) = ctx.state.lock() {
-                guard.pointer_probe = res.clone();
+            let seconds = payload
+                .and_then(|Json(v)| v.get("seconds").and_then(serde_json::Value::as_u64))
+                .unwrap_or(15);
+            #[cfg(windows)]
+            {
+                match crate::pointer::api_start(seconds) {
+                    Ok(res) => Ok(Json(res)),
+                    Err(err) => Ok(Json(serde_json::json!({ "error": err }))),
+                }
             }
-            Ok(Json(res))
+            #[cfg(not(windows))]
+            {
+                let _ = seconds;
+                Ok(Json(serde_json::json!({ "error": "指向测试仅支持 Windows" })))
+            }
         }
         let app = Router::new()
             .route("/", get(status_ep))
@@ -1659,7 +1999,7 @@ mod native_preview {
         orb::{Command as OrbCommand, OrbPhase},
         orb_menu::Command as OrbMenuCommand,
         recorder::Command as RecorderCommand,
-        subtitle::{Command as SubtitleCommand, SubtitleConfig},
+        subtitle::Command as SubtitleCommand,
     };
     use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -1677,6 +2017,8 @@ mod native_preview {
     pub(super) fn stop_all(s: Studio) {
         TEST_ROUND.fetch_add(1, Ordering::AcqRel);
         PREVIEW_ORB_MENU.store(false, Ordering::Release);
+        PREVIEW_SUBTITLE.store(false, Ordering::Release);
+        PREVIEW_RECORDER.store(false, Ordering::Release);
         host::post_if_started::<crate::indicator::Capsule>(IndicatorCommand::Hide);
         host::post_if_started::<crate::subtitle_overlay::SubtitleWindow>(SubtitleCommand::Hide);
         host::post_if_started::<crate::recorder_overlay::RecorderWindow>(RecorderCommand::Hide);
@@ -1745,16 +2087,34 @@ mod native_preview {
             }
             "subtitle" => {
                 let translated = scene == "translated";
-                let cfg = SubtitleConfig {
-                    translation_enabled: translated,
-                    window_height: if translated { 214.0 } else { 120.0 },
-                    ..SubtitleConfig::default()
+                let mut user_style = s.prefs.with_untracked(|p| p.style.clone());
+                user_style.translate = translated;
+                let (screen_w, screen_h) = {
+                    #[cfg(target_os = "macos")]
+                    {
+                        sayit_overlay_macos::reference_size().unwrap_or((
+                            (f64::from(work.width) / f64::from(scale)).max(640.0),
+                            (f64::from(work.height) / f64::from(scale)).max(360.0),
+                        ))
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        let (_, mon, dpi) = crate::orb::primary_monitor_metrics();
+                        let s_f = f64::from(dpi.max(96)) / 96.0;
+                        (
+                            (f64::from(mon.width) / s_f).max(640.0),
+                            (f64::from(mon.height) / s_f).max(360.0),
+                        )
+                    }
                 };
+                let (width, height, anchor, offset_y, cfg) =
+                    crate::subtitle_overlay::build_presentation(&user_style, screen_w, screen_h);
+                PREVIEW_SUBTITLE.store(true, Ordering::Release);
                 host::post::<crate::subtitle_overlay::SubtitleWindow>(SubtitleCommand::SetLayout {
-                    width: cfg.window_width as f32,
-                    height: cfg.window_height as f32,
-                    anchor: cfg.anchor.clone(),
-                    offset_y: cfg.offset_y as f32,
+                    width,
+                    height,
+                    anchor,
+                    offset_y,
                 });
                 host::post::<crate::subtitle_overlay::SubtitleWindow>(SubtitleCommand::SetConfig(
                     Box::new(cfg),
@@ -1778,6 +2138,7 @@ mod native_preview {
                     "systemLost" => (false, true),
                     _ => (false, false),
                 };
+                PREVIEW_RECORDER.store(true, Ordering::Release);
                 host::post::<crate::recorder_overlay::RecorderWindow>(RecorderCommand::Show {
                     position: None,
                 });

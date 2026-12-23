@@ -523,9 +523,10 @@ fn validate_manifest(root: &Path, manifest: &PluginManifest) -> Result<Vec<Model
     }
     validate_id("插件", &manifest.id)?;
     validate_id("供应商", &manifest.provider.id)?;
-    if manifest.name.trim().is_empty() || manifest.version.trim().is_empty() {
+    if manifest.name.trim().is_empty() {
         return Err("插件名称和版本不能为空".into());
     }
+    validate_version(&manifest.version)?;
     if !manifest.provider.capabilities.iter().any(|capability| {
         matches!(
             capability.as_str(),
@@ -1234,6 +1235,27 @@ pub(crate) fn validate_id(label: &str, id: &str) -> Result<(), String> {
     } else {
         Err(format!(
             "{label} ID 非法（须以小写字母或数字起止，不含连续点号或系统保留名）：{id}"
+        ))
+    }
+}
+
+pub(crate) fn validate_version(version: &str) -> Result<(), String> {
+    let trimmed = version.trim();
+    let valid = !trimmed.is_empty()
+        && trimmed == version
+        && trimmed.len() <= 64
+        && !trimmed.starts_with('.')
+        && !trimmed.contains("..")
+        && !trimmed.contains('/')
+        && !trimmed.contains('\\')
+        && trimmed.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'+')
+        });
+    if valid {
+        Ok(())
+    } else {
+        Err(format!(
+            "插件或模型包版本号非法（仅允许字母、数字与 . - _ +，不含路径分隔符或 ..）：{version}"
         ))
     }
 }

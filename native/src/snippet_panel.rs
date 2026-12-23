@@ -254,7 +254,7 @@ pub fn panel(s: Studio, embedded: bool) -> View {
                                     return view().flex_1().into_element();
                                 };
                                 let trigger_label = if item.trigger.is_empty() {
-                                    "（仅打字短码）".to_owned()
+                                    crate::i18n::t("（仅打字短码）").into_owned()
                                 } else {
                                     item.trigger.clone()
                                 };

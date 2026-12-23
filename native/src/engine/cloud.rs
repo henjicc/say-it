@@ -259,7 +259,6 @@ impl Preferences {
     pub(crate) fn interpreters(&self) -> impl Iterator<Item = Choice> + '_ {
         self.available_plugins(|m| m.category == "liveInterpret")
     }
-    #[cfg(windows)]
     pub(crate) fn ocr_plugins(&self) -> impl Iterator<Item = Choice> + '_ {
         self.available_plugins(|m| {
             m.category == "ocr"
@@ -587,8 +586,19 @@ impl Process {
         cancel: &crate::cancellation::CancellationFlag,
         until: Instant,
     ) -> Result<Reply, String> {
+        self.next_with_stop(cancel, None, until)
+    }
+
+    pub(super) fn next_with_stop(
+        &self,
+        cancel: &crate::cancellation::CancellationFlag,
+        stop: Option<&AtomicBool>,
+        until: Instant,
+    ) -> Result<Reply, String> {
         loop {
-            if cancel.load(Ordering::Acquire) {
+            if cancel.load(Ordering::Acquire)
+                || stop.is_some_and(|s| s.load(Ordering::Acquire))
+            {
                 return Err(format!("已取消{}", self.task));
             }
             if Instant::now() >= until {
@@ -1588,6 +1598,7 @@ struct SilenceGate {
     threshold: f32,
     limit_ms: u64,
     silent_ms: u64,
+    last_voice: Instant,
     noise_floor: Option<crate::audio_dsp::NoiseFloor>,
 }
 
@@ -1603,12 +1614,14 @@ impl SilenceGate {
                 threshold: s.dictation_threshold,
                 limit_ms: u64::from(s.dictation_ms),
                 silent_ms: 0,
+                last_voice: Instant::now(),
                 noise_floor: is_mic.then(crate::audio_dsp::NoiseFloor::new),
             }),
             Page::Captions if s.subtitle_enabled => Some(Self {
                 threshold: s.subtitle_threshold,
                 limit_ms: u64::from(s.subtitle_ms),
                 silent_ms: 0,
+                last_voice: Instant::now(),
                 noise_floor: is_mic.then(crate::audio_dsp::NoiseFloor::new),
             }),
             _ => None,
@@ -1633,15 +1646,21 @@ impl SilenceGate {
     fn record_chunk(&mut self, pcm: &[f32]) -> bool {
         if self.is_voice(pcm) {
             self.silent_ms = 0;
+            self.last_voice = Instant::now();
             return false;
         }
-        let chunk_ms = (pcm.len() as u64 * 1000) / 16_000;
-        self.silent_ms = self.silent_ms.saturating_add(chunk_ms.max(1));
-        self.silent_ms >= self.limit_ms
+        if !pcm.is_empty() {
+            let chunk_ms = (pcm.len() as u64 * 1000) / 16_000;
+            self.silent_ms = self.silent_ms.saturating_add(chunk_ms.max(1));
+        }
+        // 系统回环静音期可能没有采样回调，同时使用挂钟时间推进静音计时，避免漏断流。
+        let wall_ms = self.last_voice.elapsed().as_millis() as u64;
+        self.silent_ms.max(wall_ms) >= self.limit_ms
     }
 
     fn reset_silence(&mut self) {
         self.silent_ms = 0;
+        self.last_voice = Instant::now();
     }
 }
 
@@ -1651,6 +1670,7 @@ pub(super) struct Session {
     start: u64,
     silence: Option<SilenceGate>,
     waiting_reported: bool,
+    status_tx: Option<tokio::sync::mpsc::UnboundedSender<Event>>,
 }
 impl Process {
     pub(super) fn interpreter(
@@ -1789,7 +1809,96 @@ impl Session {
             start: 0,
             silence,
             waiting_reported: false,
+            status_tx: (job.page == Page::Captions).then(|| job.tx.clone()),
         })
+    }
+
+    fn sleep_cancellable(
+        cancel: &crate::cancellation::CancellationFlag,
+        stop: &AtomicBool,
+        total_ms: u64,
+    ) -> bool {
+        let mut remaining = total_ms;
+        while remaining > 0 {
+            if cancel.load(Ordering::Acquire) || stop.load(Ordering::Acquire) {
+                return false;
+            }
+            let slice = remaining.min(50);
+            std::thread::sleep(Duration::from_millis(slice));
+            remaining -= slice;
+        }
+        !cancel.load(Ordering::Acquire) && !stop.load(Ordering::Acquire)
+    }
+
+    fn reconnect_live(
+        proc: &mut Option<Process>,
+        req: &Request,
+        preroll: &mut std::collections::VecDeque<Vec<f32>>,
+        reconnect_attempts: &mut u32,
+        connected_since: &mut Option<Instant>,
+        silence: Option<&mut SilenceGate>,
+        cancel: &Arc<crate::cancellation::CancellationFlag>,
+        stop: &AtomicBool,
+        status_tx: Option<&tokio::sync::mpsc::UnboundedSender<Event>>,
+        resend_pcm: Option<&[f32]>,
+        initial_err: String,
+    ) -> Result<(), String> {
+        if stop.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        if connected_since
+            .is_some_and(|t| t.elapsed() >= Duration::from_secs(RECONNECT_STABLE_RESET_SECS))
+        {
+            *reconnect_attempts = 0;
+        }
+        *proc = None;
+        *connected_since = None;
+        let mut last_err = initial_err;
+        while *reconnect_attempts < MAX_RECONNECT_ATTEMPTS {
+            *reconnect_attempts += 1;
+            let delay_ms = (500u64 << (*reconnect_attempts - 1).min(4)).min(8000);
+            if let Some(tx) = status_tx {
+                let _ = tx.send(Event::Status("重连中…"));
+            }
+            if !Self::sleep_cancellable(cancel, stop, delay_ms) {
+                return if stop.load(Ordering::Acquire) && !cancel.load(Ordering::Acquire) {
+                    Ok(())
+                } else {
+                    Err("已取消识别".into())
+                };
+            }
+            match Self::connect_live_with_stop(req, cancel, Some(stop), preroll) {
+                Ok(reconnected) => {
+                    if let Some(chunk) = resend_pcm
+                        && !chunk.is_empty()
+                    {
+                        if let Err(err) = reconnected.audio(chunk) {
+                            last_err = err;
+                            continue;
+                        }
+                    }
+                    *proc = Some(reconnected);
+                    *connected_since = Some(Instant::now());
+                    if let Some(gate) = silence {
+                        gate.reset_silence();
+                    }
+                    if let Some(tx) = status_tx {
+                        let _ = tx.send(Event::Status("字幕运行中"));
+                    }
+                    return Ok(());
+                }
+                Err(err) => {
+                    if stop.load(Ordering::Acquire) && !cancel.load(Ordering::Acquire) {
+                        return Ok(());
+                    }
+                    if cancel.load(Ordering::Acquire) {
+                        return Err(err);
+                    }
+                    last_err = err;
+                }
+            }
+        }
+        Err(last_err)
     }
 
     fn connect_live(
@@ -1797,9 +1906,18 @@ impl Session {
         cancel: &Arc<crate::cancellation::CancellationFlag>,
         preroll: &mut std::collections::VecDeque<Vec<f32>>,
     ) -> Result<Process, String> {
+        Self::connect_live_with_stop(req, cancel, None, preroll)
+    }
+
+    fn connect_live_with_stop(
+        req: &Request,
+        cancel: &Arc<crate::cancellation::CancellationFlag>,
+        stop: Option<&AtomicBool>,
+        preroll: &mut std::collections::VecDeque<Vec<f32>>,
+    ) -> Result<Process, String> {
         let proc = Process::start(req.clone())?;
         if !matches!(
-            proc.next(cancel, Instant::now() + Duration::from_secs(25))?,
+            proc.next_with_stop(cancel, stop, Instant::now() + Duration::from_secs(25))?,
             Reply::Ready
         ) {
             return Err("云端连接失败".into());
@@ -1832,7 +1950,12 @@ impl Session {
         }
     }
 
-    pub(super) fn accept(&mut self, pcm: &[f32], elapsed: u64) -> Result<Output, String> {
+    pub(super) fn accept(
+        &mut self,
+        pcm: &[f32],
+        elapsed: u64,
+        stop: &AtomicBool,
+    ) -> Result<Output, String> {
         let mut out = Output::default();
         if self.cancel.load(Ordering::Acquire) {
             return Err("已取消识别".into());
@@ -1861,24 +1984,20 @@ impl Session {
                     }
                     if let Some(err) = stream_err {
                         if *is_captions {
-                            if connected_since
-                                .is_some_and(|t| t.elapsed() >= Duration::from_secs(RECONNECT_STABLE_RESET_SECS))
-                            {
-                                *reconnect_attempts = 0;
-                            }
-                            if *reconnect_attempts < MAX_RECONNECT_ATTEMPTS {
-                                *reconnect_attempts += 1;
-                                let delay_ms = (500u64 << (*reconnect_attempts - 1).min(4)).min(8000);
-                                *proc = None;
-                                *connected_since = None;
-                                std::thread::sleep(Duration::from_millis(delay_ms));
-                                if !self.cancel.load(Ordering::Acquire) {
-                                    let reconnected = Self::connect_live(req, &self.cancel, preroll)?;
-                                    *proc = Some(reconnected);
-                                    *connected_since = Some(Instant::now());
-                                }
-                                return Ok(out);
-                            }
+                            Self::reconnect_live(
+                                proc,
+                                req,
+                                preroll,
+                                reconnect_attempts,
+                                connected_since,
+                                self.silence.as_mut(),
+                                &self.cancel,
+                                stop,
+                                self.status_tx.as_ref(),
+                                None,
+                                err,
+                            )?;
+                            return Ok(out);
                         }
                         return Err(err);
                     }
@@ -1905,27 +2024,24 @@ impl Session {
                         out.waiting_for_voice = Some(true);
                         return Ok(out);
                     }
-                    if let Err(err) = active.audio(pcm) {
+                    if !pcm.is_empty()
+                        && let Err(err) = active.audio(pcm)
+                    {
                         if *is_captions {
-                            if connected_since
-                                .is_some_and(|t| t.elapsed() >= Duration::from_secs(RECONNECT_STABLE_RESET_SECS))
-                            {
-                                *reconnect_attempts = 0;
-                            }
-                            if *reconnect_attempts < MAX_RECONNECT_ATTEMPTS {
-                                *reconnect_attempts += 1;
-                                let delay_ms = (500u64 << (*reconnect_attempts - 1).min(4)).min(8000);
-                                *proc = None;
-                                *connected_since = None;
-                                std::thread::sleep(Duration::from_millis(delay_ms));
-                                if !self.cancel.load(Ordering::Acquire) {
-                                    let reconnected = Self::connect_live(req, &self.cancel, preroll)?;
-                                    reconnected.audio(pcm)?;
-                                    *proc = Some(reconnected);
-                                    *connected_since = Some(Instant::now());
-                                }
-                                return Ok(out);
-                            }
+                            Self::reconnect_live(
+                                proc,
+                                req,
+                                preroll,
+                                reconnect_attempts,
+                                connected_since,
+                                self.silence.as_mut(),
+                                &self.cancel,
+                                stop,
+                                self.status_tx.as_ref(),
+                                Some(pcm),
+                                err,
+                            )?;
+                            return Ok(out);
                         }
                         return Err(err);
                     }
@@ -2264,6 +2380,61 @@ impl<'a> Translator<'a> {
             languages,
         ))
     }
+    pub(super) fn open_sdk_with_prefs(
+        p: &Preferences,
+        credentials: Option<&Path>,
+        cancel: &crate::cancellation::CancellationFlag,
+        languages: crate::templates::Languages,
+        captions: bool,
+    ) -> Result<Translator<'static>, String> {
+        let model = p
+            .dedicated_translation()
+            .ok_or("请先选择可用的专用翻译模型")?;
+        let supported = p.translation_targets(captions);
+        if languages.source != "auto" && !supported.contains(&languages.source.as_str()) {
+            return Err("当前翻译模型不支持所选源语言，请重新选择".into());
+        }
+        if !supported.contains(&languages.target.as_str()) {
+            return Err("当前翻译模型不支持所选目标语言，请重新选择".into());
+        }
+        if cancel.load(Ordering::Acquire) {
+            return Err("已取消翻译".into());
+        }
+        let pair = wire::Translation {
+            source: languages.source,
+            target: languages.target,
+        };
+        let key = model.key_in(credentials)?;
+        let extra_secrets = model.extra_secrets_in(credentials)?;
+        let browser_session = model.browser_session_in(credentials)?;
+        let provider_config = model.provider_config_in(p);
+        let worker = Process::start(Request {
+            extension: model.extension,
+            interpret: None,
+            translation: Some(pair),
+            model: model.model,
+            provider: model.provider,
+            key,
+            extra_secrets,
+            browser_session,
+            provider_config,
+            audio: None,
+            weighted_terms: vec![],
+            context: String::new(),
+            bailian: Default::default(),
+            bailian_vocab_ids: Default::default(),
+            language_hints: None,
+            diarization_enabled: false,
+            speaker_count: None,
+        })?;
+        if !matches!(
+            worker.next(cancel, Instant::now() + Duration::from_secs(15))?,
+            Reply::Ready
+        ) {
+            return Err("翻译服务未就绪".into());
+        }
+        Ok(Translator::Sdk(worker))
+    }
     pub(super) fn translate(
         &self,
         text: &str,
@@ -2482,6 +2653,7 @@ mod tests {
             threshold: 0.01,
             limit_ms: 1000,
             silent_ms: 0,
+            last_voice: Instant::now(),
             noise_floor: None,
         };
         let quiet = vec![0.001f32; 8_000]; // 500ms

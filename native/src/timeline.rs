@@ -99,6 +99,7 @@ struct Timeline {
     seen_revision: Stored<u64>,
     list: ElementRef,
     ruler: ElementRef,
+    zoom_handled_at: Stored<Option<std::time::Instant>>,
 }
 
 impl Timeline {
@@ -447,11 +448,13 @@ impl Timeline {
                                 };
                                 let current = offset.get_untracked();
                                 let x = if e.modifiers.ctrl {
+                                    self.zoom_handled_at.replace(Some(std::time::Instant::now()));
                                     let idx = next(self.zoom.get_untracked());
                                     let ratio = ZOOM[idx] / ZOOM[self.zoom.get_untracked()];
                                     self.zoom.set(idx);
                                     current + e.position.x.0 * (ratio - 1.)
                                 } else if e.modifiers.alt {
+                                    self.zoom_handled_at.replace(Some(std::time::Instant::now()));
                                     amplitude.update(|i| *i = next(*i));
                                     return;
                                 } else {
@@ -885,14 +888,11 @@ impl Timeline {
                                         }
                                     },
                                 ))
-                                .child(
-                                    tool(
-                                        "删除字幕",
-                                        "M3 6h18M9 3h6M5 6l1 15h12l1-15",
-                                        move || save(Change::Delete),
-                                    )
-                                    .disabled(move || doc.track.with(|v| v.len() < 2)),
-                                )
+                                .child(tool(
+                                    "删除字幕",
+                                    "M3 6h18M9 3h6M5 6l1 15h12l1-15",
+                                    move || save(Change::Delete),
+                                ))
                             })
                             .when(active, |v| {
                                 v.child(tool("取消编辑", CLOSE, move || {
@@ -1274,6 +1274,7 @@ pub fn workbench(s: Studio, doc: Document, tab: usize, inline: bool) -> View {
         seen_revision: stored(doc.revision.get_untracked()),
         list: element_ref(),
         ruler: element_ref(),
+        zoom_handled_at: stored(None),
     };
     effect(move || {
         let rev = doc.revision.get();
@@ -1484,6 +1485,38 @@ pub fn workbench(s: Studio, doc: Document, tab: usize, inline: bool) -> View {
     view()
         .min_h(px(0.))
         .when(!inline, |v| v.flex_1())
+        .on_wheel(move |e: &WheelEvent| {
+            if !e.modifiers.ctrl && !e.modifiers.alt {
+                return;
+            }
+            if ctl
+                .zoom_handled_at
+                .with(|at| at.is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(10)))
+            {
+                return;
+            }
+            let delta = e.delta.points(px(32.));
+            let shift = if delta.x.0.abs() > delta.y.0.abs() {
+                delta.x.0
+            } else {
+                delta.y.0
+            };
+            if shift == 0. {
+                return;
+            }
+            let next = |n: usize| {
+                if shift < 0. {
+                    (n + 1).min(ZOOM.len() - 1)
+                } else {
+                    n.saturating_sub(1)
+                }
+            };
+            if e.modifiers.ctrl {
+                ctl.zoom.update(|z| *z = next(*z));
+            } else if e.modifiers.alt {
+                ctl.amplitude.update(|a| *a = next(*a));
+            }
+        })
         .child(when(
             move || {
                 !imported

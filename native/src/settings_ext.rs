@@ -21,12 +21,7 @@ pub const RESET_DATA_DIALOG: (Page, usize) = (Page::Settings, 13);
 const RELEASES_PAGE: &str = "https://github.com/henjicc/say-it/releases";
 const CUSTOM_ROOT_SUBDIR: &str = "SayItBetaData";
 const FORBIDDEN_PROD_NAMES: &[&str] = &["SayItData", "com.henjicc.sayit"];
-const PRODUCTION_ARTIFACT_FILES: &[&str] = &[
-    "say-it-state.json",
-    "history.sqlite3",
-    "history.sqlite3-wal",
-    "history.sqlite3-shm",
-];
+const PRODUCTION_ARTIFACT_FILES: &[&str] = &["say-it-state.json"];
 const POINTER_FILE: &str = "data-root.json";
 const MIGRATED_BACKUPS_DIR: &str = "migrated-backups";
 const DISK_SPACE_SAFETY_MARGIN: u64 = 16 * 1024 * 1024;
@@ -423,7 +418,7 @@ pub(crate) fn verify_beta_owned_root(
         return Err("数据目录真实路径指向正式版目录，已拒绝".into());
     }
     if has_production_artifacts(&canon) {
-        return Err("检测到正式版数据文件（say-it-state.json / history.sqlite3），已拒绝操作".into());
+        return Err("检测到正式版数据文件（say-it-state.json），已拒绝操作".into());
     }
     let canon_default = canonical_or_lexical(default_root);
     if path_eq(&canon, &canon_default) {
@@ -1439,7 +1434,7 @@ pub(crate) fn clear_diagnostic_logs(root: &Path) -> Result<usize, String> {
 }
 
 fn redact_diag_line(line: &str) -> String {
-    let mut out = line.to_owned();
+    let mut out = crate::engine::redact_paths(line);
     // 对常见凭据前缀与 Bearer token 做基础脱敏，防止意外写入日志。
     for marker in ["Bearer ", "sk-", "gsk_", "xai-", "AIza"] {
         let mut start = 0usize;
@@ -1453,37 +1448,6 @@ fn redact_diag_line(line: &str) -> String {
                 start = abs + 3;
             } else {
                 start = end;
-            }
-        }
-    }
-    if let Some(home) = std::env::var_os("USERPROFILE")
-        .or_else(|| std::env::var_os("HOME"))
-        .map(|s| s.to_string_lossy().into_owned())
-        .filter(|s| s.len() >= 4)
-    {
-        for variant in [home.clone(), home.replace('\\', "/")] {
-            if variant.is_empty() {
-                continue;
-            }
-            #[cfg(windows)]
-            {
-                // Windows 路径大小写不敏感，按小写查找替换避免大小写差异漏脱敏。
-                let needle = variant.to_ascii_lowercase();
-                let mut rebuilt = String::with_capacity(out.len());
-                let lower = out.to_ascii_lowercase();
-                let mut pos = 0usize;
-                while let Some(rel) = lower[pos..].find(&needle) {
-                    let hit = pos + rel;
-                    rebuilt.push_str(&out[pos..hit]);
-                    rebuilt.push('~');
-                    pos = hit + needle.len();
-                }
-                rebuilt.push_str(&out[pos..]);
-                out = rebuilt;
-            }
-            #[cfg(not(windows))]
-            {
-                out = out.replace(&variant, "~");
             }
         }
     }
@@ -3004,34 +2968,7 @@ pub fn glass_section(s: Studio) -> View {
             move || {
                 slide(
                     view()
-                        .child(if cfg!(target_os = "macos") {
-                            row(
-                                "材质",
-                                segments(
-                                    &["侧栏", "浮层", "HUD"],
-                                    move || {
-                                        s.prefs.with(|p| match p.orb.glass_material.as_str() {
-                                            "popover" => 1,
-                                            "hud" => 2,
-                                            _ => 0,
-                                        })
-                                    },
-                                    move |i| {
-                                        s.prefs.update(|p| {
-                                            p.orb.glass_material = match i {
-                                                1 => "popover",
-                                                2 => "hud",
-                                                _ => "sidebar",
-                                            }
-                                            .into();
-                                        })
-                                    },
-                                )
-                                .w(px(184.)),
-                            )
-                        } else {
-                            row("材质", line("系统亚克力", 13., t.muted))
-                        })
+                        .child(row("材质", line("简单材质系统", 13., t.muted)))
                         .child(panels::slider(
                             "底色强度",
                             (0, 40, 1),
@@ -4637,10 +4574,14 @@ pub fn diagnostics_panel(s: Studio) -> View {
                                 });
                             } else {
                                 crate::context::set_context_debug_hotkey_tx(None);
+                                #[cfg(target_os = "macos")]
+                                desk::unregister_global_shortcut("ctrl+shift+f8");
                             }
                         });
                         cleanup(|| {
                             crate::context::set_context_debug_hotkey_tx(None);
+                            #[cfg(target_os = "macos")]
+                            desk::unregister_global_shortcut("ctrl+shift+f8");
                         });
                         let mut attrs = WindowAttributes::default();
                         attrs.level = Some(nsh_core::desktop::WindowLevel::Floating);
@@ -4657,6 +4598,8 @@ pub fn diagnostics_panel(s: Studio) -> View {
                             .on_open_change(move |e| {
                                 if !e.open {
                                     crate::context::set_context_debug_hotkey_tx(None);
+                                    #[cfg(target_os = "macos")]
+                                    desk::unregister_global_shortcut("ctrl+shift+f8");
                                     ctx_debug_open.set(false);
                                 }
                             })
@@ -4673,7 +4616,7 @@ pub fn diagnostics_panel(s: Studio) -> View {
                                     opts
                                 });
                                 let ocr_opts_stored = stored(ocr_opts);
-                                let side_vals: [u32; 5] = [1600, 2000, 2400, 3200, 4000];
+                                let side_vals: [u32; 5] = [1600, 2200, 2800, 3400, 4000];
                                 view()
                                     .flex_1()
                                     .flex_col()
@@ -4712,6 +4655,19 @@ pub fn diagnostics_panel(s: Studio) -> View {
                                                         button("立即抓拍", true, trigger_capture)
                                                             .h(px(28.))
                                                             .disabled(move || cap_busy.get()),
+                                                    )
+                                                    .child(
+                                                        secondary("清空结果", move || {
+                                                            cap_result.set(None);
+                                                            cap_error.set(String::new());
+                                                            cap_status.set(String::new());
+                                                        })
+                                                        .h(px(28.))
+                                                        .disabled(move || {
+                                                            cap_busy.get()
+                                                                || (cap_result.with(Option::is_none)
+                                                                    && cap_error.with(String::is_empty))
+                                                        }),
                                                     ),
                                             ),
                                     )
@@ -4755,7 +4711,7 @@ pub fn diagnostics_panel(s: Studio) -> View {
                                                     .child(line("截图长边上限", 12., wt.muted))
                                                     .child(
                                                         segments(
-                                                            &["1600", "2000", "2400", "3200", "4000"],
+                                                            &["1600", "2200", "2800", "3400", "4000"],
                                                             move || {
                                                                 let cur = cap_max_side.get();
                                                                 side_vals
@@ -4800,15 +4756,16 @@ pub fn diagnostics_panel(s: Studio) -> View {
                                                         ));
                                                     };
                                                     let section = |title: &str, content: &str| {
+                                                        let label = crate::i18n::t(title);
                                                         view()
                                                             .gap(px(4.))
                                                             .pt(px(8.))
                                                             .border_t_1()
                                                             .border_color(rgb(wt.line))
                                                             .child(
-                                                                line(
+                                                                raw_line(
                                                                     format!(
-                                                                        "{title}（{} 字符）",
+                                                                        "{label} ({})",
                                                                         content.chars().count()
                                                                     ),
                                                                     11.5,
@@ -4823,20 +4780,45 @@ pub fn diagnostics_panel(s: Studio) -> View {
                                                                     .text_color(rgb(wt.fg)),
                                                             )
                                                     };
+                                                    let status_label = if data.status.is_empty() {
+                                                        "captured"
+                                                    } else {
+                                                        &data.status
+                                                    };
+                                                    let dims = if data.screenshot_width > 0
+                                                        && data.screenshot_height > 0
+                                                    {
+                                                        format!(
+                                                            "{}×{}",
+                                                            data.screenshot_width,
+                                                            data.screenshot_height
+                                                        )
+                                                    } else {
+                                                        "—".to_owned()
+                                                    };
                                                     let mut panel = view().gap(px(8.)).child(
                                                         text(format!(
-                                                            "进程：{} (PID {}) · 标题：{}\n来源：{} · 总耗时 {} ms（UIA {} ms / 截图 {} ms / OCR {} ms）",
+                                                            "{}: {} (PID {}) · {}: {} · {}: {}\n{}: {} · {}: {} · {} ms (UIA/AX {} ms / {} {} ms / init {} ms / OCR {} ms)",
+                                                            crate::i18n::t("进程"),
                                                             data.app_name,
                                                             data.pid,
+                                                            crate::i18n::t("标题"),
                                                             if data.window_title.is_empty() {
                                                                 "—"
                                                             } else {
                                                                 &data.window_title
                                                             },
+                                                            crate::i18n::t("状态"),
+                                                            status_label,
+                                                            crate::i18n::t("来源"),
                                                             data.source,
+                                                            crate::i18n::t("截图尺寸"),
+                                                            dims,
                                                             data.total_ms,
                                                             data.uia_ms,
+                                                            crate::i18n::t("截图"),
                                                             data.capture_ms,
+                                                            data.model_init_ms,
                                                             data.ocr_ms,
                                                         ))
                                                         .font_family(MONO_FONT)
@@ -4865,6 +4847,12 @@ pub fn diagnostics_panel(s: Studio) -> View {
                                                                 ),
                                                         );
                                                     }
+                                                    if !data.formatted_context.trim().is_empty() {
+                                                        panel = panel.child(section(
+                                                            "formattedContext（最终上下文）",
+                                                            &data.formatted_context,
+                                                        ));
+                                                    }
                                                     for (title, body_txt) in [
                                                         ("selectedText（当前选中）", &data.selected_text),
                                                         ("focusedText（焦点输入）", &data.focused_text),
@@ -4876,11 +4864,18 @@ pub fn diagnostics_panel(s: Studio) -> View {
                                                             panel = panel.child(section(title, body_txt));
                                                         }
                                                     }
+                                                    if !data.diagnostics.is_empty() {
+                                                        let joined = data.diagnostics.join("\n");
+                                                        panel = panel.child(section(
+                                                            "diagnostics（诊断明细）",
+                                                            &joined,
+                                                        ));
+                                                    }
                                                     if !data.ocr_blocks.is_empty() {
                                                         let joined = data.ocr_blocks.join("\n");
                                                         panel = panel.child(section(
                                                             &format!(
-                                                                "ocrBlocks（{} 个识别块）",
+                                                                "ocrBlocks ({})",
                                                                 data.ocr_blocks.len()
                                                             ),
                                                             &joined,
@@ -4994,12 +4989,12 @@ pub fn content_diag_dialog(s: Studio) -> View {
                 .pt(px(12.))
                 .border_t_1()
                 .border_color(rgb(t.line))
-                .child(secondary("取消", close))
-                .child(button("开启 30 分钟", true, move || {
+                .child(secondary("开启 30 分钟", move || {
                     s.content_diag_until
                         .set(Some(Instant::now() + CONTENT_DIAG_DURATION));
                     close();
-                })),
+                }))
+                .child(cancel_primary_button("取消", true, close)),
         )
 }
 
@@ -5441,6 +5436,9 @@ mod tests {
         std::fs::write(default_root.join("logs/runtime.log"), b"log-v1").unwrap();
         std::fs::write(default_root.join("meetings/m1.wav"), b"audio-v1").unwrap();
         std::fs::write(default_root.join("subtitle-filter.json"), b"{\"enabled\":true}").unwrap();
+        std::fs::write(default_root.join(crate::history_db::HISTORY_DB_FILE), b"sqlite-beta-v1").unwrap();
+        std::fs::write(default_root.join(crate::history_db::HISTORY_DB_WAL_FILE), b"wal-v1").unwrap();
+        std::fs::write(default_root.join(crate::history_db::HISTORY_DB_SHM_FILE), b"shm-v1").unwrap();
         let cancel = crate::cancellation::CancellationFlag::new(false);
         let low_space = migrate_test_data_root_impl(
             &default_root,
@@ -5507,6 +5505,16 @@ mod tests {
         )
         .unwrap();
         let custom_dir = migrated.status.configured_root.clone();
+        assert_eq!(
+            std::fs::read(custom_dir.join(crate::history_db::HISTORY_DB_FILE)).unwrap(),
+            b"sqlite-beta-v1",
+            "history.sqlite3 must migrate cleanly instead of triggering production guard"
+        );
+        assert_eq!(
+            resolve_initial_active_root(&default_root),
+            canonical_or_lexical(&custom_dir),
+            "restarting with history.sqlite3 in custom dir must keep custom root"
+        );
         std::fs::create_dir_all(custom_dir.join("logs")).unwrap();
         std::fs::create_dir_all(default_root.join("logs")).unwrap();
         std::fs::write(custom_dir.join("logs/runtime.log"), b"log-v2-from-custom").unwrap();

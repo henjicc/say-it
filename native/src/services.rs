@@ -457,10 +457,7 @@ impl Preferences {
         supports_native_web_search(service)
     }
     pub(crate) fn ask_capabilities_for(&self, service: &Service) -> AskCapabilities {
-        #[cfg(windows)]
         let tts = self.service(Task::Ask) == Some(service) && self.voice().is_some();
-        #[cfg(not(windows))]
-        let tts = false;
         let mut caps = service_ask_capabilities(service, tts);
         if caps.is_acp
             && let Some(cp) = self.find_acp_provider(service)
@@ -826,7 +823,7 @@ impl Preferences {
                 if let Some(saved) = self.selection.ocr_choice.clone() {
                     self.ocr_model = saved;
                 }
-                if !self.selection.routes.contains_key(DEFAULT_MODEL)
+                if self.default_service().is_none()
                     && let Some(service) = self.services.first()
                 {
                     self.selection
@@ -901,6 +898,19 @@ impl Preferences {
                         if !models.has(self.speech_model(usage)) {
                             self.select_local_asr(usage, speech);
                         }
+                    }
+                } else if crate::engine::cloud::apple_speech_runtime_available() {
+                    // macOS 下未安装本地模型包时自动回落系统内置 Apple Speech（纯本地免下载）。
+                    for usage in [
+                        Recognition::Dictation,
+                        Recognition::Captions,
+                        Recognition::Recording,
+                        Recognition::File,
+                    ] {
+                        self.selection.online_asr.insert(
+                            usage,
+                            crate::engine::cloud::APPLE_SPEECH_MODEL_ID.to_owned(),
+                        );
                     }
                 }
                 let current = Polish::ALL
@@ -2735,6 +2745,7 @@ pub fn form(s: Studio, height: Signal<f32>) -> View {
                             .child(
                                 action("前往插件", move || {
                                     s.modal.set(None);
+                                    s.active_custom_provider.set(None);
                                     if s.try_go(Page::Models) {
                                         s.tab.set(crate::plugins::TAB);
                                     }
@@ -3184,7 +3195,6 @@ pub(crate) mod tests {
         assert!(p.service(Task::Translate).is_none());
     }
     #[test]
-    #[cfg(windows)]
     fn answer_voice_binds_only_to_explicit_official_services() {
         use engine::cloud::wire::VoiceProvider;
         let mut p = Preferences::default();

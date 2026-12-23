@@ -1657,13 +1657,24 @@ impl Preferences {
         shortcut_profile_id: Option<&str>,
         app_name: Option<&str>,
     ) -> Option<&Profile> {
+        let names: Vec<&str> = app_name.into_iter().collect();
+        self.select_dictation_profile_any(shortcut_profile_id, &names)
+    }
+    /// 同时匹配多个应用身份候选（如 macOS 中文化 `app_name` + 英文 `process_name`）。
+    pub fn select_dictation_profile_any(
+        &self,
+        shortcut_profile_id: Option<&str>,
+        app_names: &[&str],
+    ) -> Option<&Profile> {
         if let Some(id) = shortcut_profile_id {
             return self.profiles.iter().find(|p| p.enabled && p.id == id);
         }
-        let app = app_name?;
+        if app_names.is_empty() {
+            return None;
+        }
         self.profiles
             .iter()
-            .find(|p| p.enabled && p.matches_app(app))
+            .find(|p| p.enabled && p.matches_app_any(app_names))
     }
     /// 将命中方案的覆写项应用到本次任务的配置副本中（未覆写项保持全局设置，绝不绕过在线读屏授权）。
     #[cfg(any(windows, target_os = "macos"))]
@@ -2419,6 +2430,40 @@ pub fn close_gaps(track: &mut [Cue], threshold: u64) {
     }
 }
 
+pub fn insert_cue(
+    mut track: Vec<Cue>,
+    i: usize,
+    start: &str,
+    end: &str,
+    value: &str,
+) -> Result<Vec<Cue>, String> {
+    let (Ok(a), Ok(b)) = (start.trim().parse::<u64>(), end.trim().parse::<u64>()) else {
+        return Err("时间应为整数毫秒".into());
+    };
+    let text = value
+        .trim()
+        .replace("\r\n", "\n")
+        .replace(['\r', '\u{2028}'], "\n");
+    if text.is_empty() {
+        return Err("字幕不能为空".into());
+    }
+    if a >= b
+        || b >= 360_000_000
+        || (i > 0 && a < track[i - 1].end)
+        || (i + 1 < track.len() && b > track[i + 1].start)
+    {
+        return Err("请检查起止时间及相邻字幕是否重叠".into());
+    }
+    let speaker = track[i].speaker.clone();
+    track[i] = Cue {
+        start: a,
+        end: b,
+        text: text.replace('\n', "\u{2028}"),
+        speaker,
+    };
+    Ok(track)
+}
+
 pub fn change_cue(
     mut track: Vec<Cue>,
     i: usize,
@@ -2454,9 +2499,6 @@ pub fn change_cue(
     match change {
         Change::Save => {}
         Change::Delete => {
-            if track.len() == 1 {
-                return Err("至少保留一条字幕".into());
-            }
             track.remove(i);
         }
         Change::Split { caret, playhead } => {
@@ -3276,5 +3318,20 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(p.process("示列42").unwrap(), "样本42");
+    }
+
+    #[test]
+    fn dictation_profile_matches_any_localized_or_bundle_app_name() {
+        let mut p = Preferences::default();
+        let mut profile = Profile::preset_private_chat();
+        profile.matchers = vec!["WeChat".into()];
+        let id = profile.id.clone();
+        p.profiles.push(profile);
+
+        assert!(p.select_dictation_profile(None, Some("微信")).is_none());
+        let matched = p
+            .select_dictation_profile_any(None, &["微信", "WeChat", "com.tencent.xinWeChat"])
+            .expect("should match via non-localized process name");
+        assert_eq!(matched.id, id);
     }
 }

@@ -1304,11 +1304,12 @@ fn hotword_row(s: Studio, index: usize, initial_text: String) -> View {
                 action("删除热词", move || remove_hotword_at(s, index))
                     .label(move || {
                         let word = draft.get();
-                        if word.trim().is_empty() {
+                        let raw = if word.trim().is_empty() {
                             format!("删除热词 {}", index + 1)
                         } else {
                             format!("删除热词 {}", word.trim())
-                        }
+                        };
+                        crate::i18n::t(&raw).into_owned()
                     })
                     .w(px(28.))
                     .h(px(28.))
@@ -1607,11 +1608,9 @@ pub fn hotwords_tab(s: Studio) -> View {
                                         .child(line("获取", 12.5, t.muted)),
                                 )
                                 .child(
-                                    action("清除", move || clear_open.set(true))
+                                    danger_text_button("清除", move || clear_open.set(true))
                                         .h(px(28.))
-                                        .px(px(8.))
-                                        .disabled(move || s.lexicon.busy.get())
-                                        .child(line("清除", 12.5, t.err)),
+                                        .disabled(move || s.lexicon.busy.get()),
                                 ),
                         )
                         .tooltip(line(

@@ -195,10 +195,15 @@ fn fallback_to_clipboard(job: &Job, delivered: &str, inject_error: &str) -> Resu
     if job.cancel.load(Ordering::Acquire) {
         return Err("已取消处理".into());
     }
+    let reason = if !macos_native::accessibility_granted() {
+        "缺少辅助功能权限，已复制请粘贴"
+    } else {
+        inject_error
+    };
     match write_clipboard_text(delivered) {
         Ok(()) => {
             job.tx
-                .send(Event::ClipboardFallback(inject_error.to_owned()))
+                .send(Event::ClipboardFallback(reason.to_owned()))
                 .map_err(|e| e.to_string())?;
             Ok(false)
         }
@@ -295,13 +300,22 @@ pub fn reactivate_and_insert_verified(
 }
 
 pub fn submit_enter(target: Target) -> Result<(), String> {
+    // 非激活悬浮球点击发回车时，若前台短暂落在本应用则激活原目标后直接回车，跳过重复 AX 探测（对齐 floating_orb.rs:2864-2880）。
+    let transiently_own = macos_native::frontmost_window()
+        .is_ok_and(|w| w.process_id == std::process::id());
     target.ensure_foreground(true).map_err(String::from)?;
-    let check = probe_target_mac(target).map_err(String::from)?;
-    validate_injection_target(check).map_err(String::from)?;
+    if !transiently_own {
+        let check = probe_target_mac(target).map_err(String::from)?;
+        validate_injection_target(check).map_err(String::from)?;
+    }
     macos_native::press_return(target.process)
 }
 
-pub(crate) fn reinject_text(text: &str, paste_mode: bool) -> Result<(), String> {
+pub(crate) fn reinject_text(
+    text: &str,
+    paste_mode: bool,
+    expected_app: &str,
+) -> Result<(), String> {
     if text.trim().is_empty() {
         return Err("这条记录没有可重试注入的结果".into());
     }
@@ -313,6 +327,12 @@ pub(crate) fn reinject_text(text: &str, paste_mode: bool) -> Result<(), String> 
     let app_name = resolve_app_label(&info).unwrap_or_default();
     if crate::context::is_mac_window_sensitive(&info) || crate::context::sensitive(&app_name) {
         return Err("目标窗口属于受保护应用，请手动复制粘贴".into());
+    }
+    if !expected_app.trim().is_empty()
+        && !super::app_name_matches(&info.app_name, expected_app)
+        && !super::app_name_matches(&info.process_name, expected_app)
+    {
+        return Err("当前激活窗口与记录来源应用不一致，已取消重新输入".into());
     }
     let target = Target {
         process: info.process_id,
@@ -329,6 +349,59 @@ pub(crate) fn reinject_text(text: &str, paste_mode: bool) -> Result<(), String> 
     }
 }
 
+pub(crate) fn inject_raw_fallback(
+    target: Option<Target>,
+    text: &str,
+    paste_mode: bool,
+) -> Result<bool, String> {
+    let delivered = delivered_text(text);
+    if delivered.trim().is_empty() {
+        return Err("没有可用的识别原文".into());
+    }
+    let can_inject = target.is_some_and(|t| {
+        !t.is_own_process()
+            && Target::foreground().is_some_and(|now| same_target_window(now, t))
+            && probe_target_mac(t)
+                .ok()
+                .is_some_and(|chk| validate_injection_target(chk).is_ok())
+    });
+    if can_inject && let Ok(value) = paste_value_macos(delivered) {
+        let ok = if paste_mode {
+            macos_native::paste_text(&value).is_ok()
+        } else {
+            macos_native::type_text(&value).is_ok()
+        };
+        if ok {
+            return Ok(true);
+        }
+    }
+    write_clipboard_text(delivered)?;
+    Ok(false)
+}
+
+fn slice_utf16_around_caret(
+    text: &str,
+    caret_utf16: usize,
+    injected: &str,
+) -> Option<(String, String)> {
+    let units: Vec<u16> = text.encode_utf16().collect();
+    let inj_units: Vec<u16> = injected.encode_utf16().collect();
+    let caret = caret_utf16.min(units.len());
+    if caret >= inj_units.len() {
+        let start = caret - inj_units.len();
+        if units.get(start..caret) == Some(&inj_units[..]) {
+            let p = String::from_utf16(&units[..start]).ok()?;
+            let sfx = String::from_utf16(&units[caret..]).ok()?;
+            return Some((p, sfx));
+        }
+    }
+    let mut matches = text.match_indices(injected);
+    if let (Some((idx, _)), None) = (matches.next(), matches.next()) {
+        return Some((text[..idx].to_owned(), text[idx + injected.len()..].to_owned()));
+    }
+    None
+}
+
 pub(crate) fn spawn_draft_observer(
     epoch: std::sync::Arc<std::sync::atomic::AtomicU64>,
     expected_epoch: u64,
@@ -340,6 +413,7 @@ pub(crate) fn spawn_draft_observer(
     injected: String,
     tx: tokio::sync::mpsc::UnboundedSender<Event>,
 ) {
+    super::register_draft_observer(epoch.clone(), record_id);
     let _ = std::thread::Builder::new()
         .name("sayit-draft-observe".into())
         .spawn(move || {
@@ -351,72 +425,98 @@ pub(crate) fn spawn_draft_observer(
             if initial.truncated {
                 return;
             }
-            // 以注入后的真实输入框快照建立基线；优先用真实快照定位注入片段的前后缀，避免光标居中插入失准。
-            let (baseline, eff_prefix, eff_suffix) = if !initial.value.is_empty() {
-                let chars: Vec<char> = initial.value.chars().collect();
-                let caret = initial.selection_location.min(chars.len());
-                let inj_len = injected.chars().count();
-                if caret >= inj_len {
-                    let start = caret - inj_len;
-                    let slice: String = chars[start..caret].iter().collect();
-                    if slice == injected {
-                        let p: String = chars[..start].iter().collect();
-                        let sfx: String = chars[caret..].iter().collect();
-                        (initial.value.clone(), p, sfx)
-                    } else if let Some((p, sfx)) = initial.value.rsplit_once(injected.as_str()) {
-                        (initial.value.clone(), p.to_owned(), sfx.to_owned())
-                    } else {
-                        (initial.value.clone(), prefix, suffix)
-                    }
-                } else if let Some((p, sfx)) = initial.value.rsplit_once(injected.as_str()) {
-                    (initial.value.clone(), p.to_owned(), sfx.to_owned())
-                } else {
-                    (initial.value.clone(), prefix, suffix)
-                }
+            // 以注入后的真实快照按 UTF-16 偏移定位注入片段前后缀；定位不到时宁可放弃，绝不整框误归因。
+            let Some((baseline, eff_prefix, eff_suffix)) = (if !initial.value.is_empty() {
+                slice_utf16_around_caret(&initial.value, initial.selection_location, &injected)
+                    .map(|(p, sfx)| (initial.value.clone(), p, sfx))
             } else {
-                (format!("{prefix}{injected}{suffix}"), prefix, suffix)
+                Some((format!("{prefix}{injected}{suffix}"), prefix, suffix))
+            }) else {
+                return;
             };
             let deadline = Instant::now() + Duration::from_secs(120);
-            let mut last_edited: Option<String> = None;
+            let mut last_nonempty = baseline.clone();
+            let mut candidate: Option<(Instant, Duration, String)> = None;
+            let mut confirmed: Option<String> = None;
+
             while Instant::now() < deadline && epoch.load(Ordering::Acquire) == expected_epoch {
                 match rx.try_recv() {
                     Ok(ev) => match ev.kind {
-                        MacFinalDraftEventKind::ValueChanged => {
-                            if let Some(val) = ev.value {
-                                if val.trim().is_empty() {
-                                    if last_edited.is_some() {
-                                        break;
-                                    }
-                                    return;
+                        MacFinalDraftEventKind::ValueChanged => match ev.value {
+                            Some(val) if val.trim().is_empty() => {
+                                if let Some((at, win, cand)) = candidate.as_ref()
+                                    && at.elapsed() <= *win
+                                {
+                                    confirmed = Some(cand.clone());
                                 }
-                                if val == baseline {
-                                    last_edited = None;
-                                } else {
-                                    last_edited = Some(val);
+                                break;
+                            }
+                            Some(val) => {
+                                last_nonempty = val;
+                                if let Some((at, win, cand)) = candidate.as_mut()
+                                    && at.elapsed() <= *win
+                                {
+                                    *cand = last_nonempty.clone();
                                 }
                             }
-                        }
-                        MacFinalDraftEventKind::FocusChanged
-                        | MacFinalDraftEventKind::ReturnPressed
-                        | MacFinalDraftEventKind::Clicked => {
-                            if let Ok(snap) = observer.snapshot()
+                            None => {
+                                if let Some((at, win, cand)) = candidate.as_ref()
+                                    && at.elapsed() <= *win
+                                {
+                                    confirmed = Some(cand.clone());
+                                }
+                                break;
+                            }
+                        },
+                        MacFinalDraftEventKind::ReturnPressed => {
+                            if let Some(val) = ev.value.filter(|v| !v.trim().is_empty()) {
+                                last_nonempty = val;
+                            } else if let Ok(snap) = observer.snapshot()
                                 && !snap.truncated
                                 && !snap.value.trim().is_empty()
                             {
-                                if snap.value == baseline {
-                                    last_edited = None;
-                                } else {
-                                    last_edited = Some(snap.value);
-                                }
+                                last_nonempty = snap.value;
+                            }
+                            candidate = Some((
+                                Instant::now(),
+                                Duration::from_secs(2),
+                                last_nonempty.clone(),
+                            ));
+                        }
+                        MacFinalDraftEventKind::Clicked => {
+                            if let Some(val) = ev.value.filter(|v| !v.trim().is_empty()) {
+                                last_nonempty = val;
+                            } else if let Ok(snap) = observer.snapshot()
+                                && !snap.truncated
+                                && !snap.value.trim().is_empty()
+                            {
+                                last_nonempty = snap.value;
+                            }
+                            candidate = Some((
+                                Instant::now(),
+                                Duration::from_secs(3),
+                                last_nonempty.clone(),
+                            ));
+                        }
+                        MacFinalDraftEventKind::FocusChanged => {
+                            if let Some((at, win, cand)) = candidate.as_ref()
+                                && at.elapsed() <= *win
+                            {
+                                confirmed = Some(cand.clone());
                             }
                             break;
                         }
                     },
                     Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
                         if !Target::foreground().is_some_and(|now| same_target_window(now, target)) {
+                            if let Some((at, win, cand)) = candidate.as_ref()
+                                && at.elapsed() <= *win
+                            {
+                                confirmed = Some(cand.clone());
+                            }
                             break;
                         }
-                        std::thread::sleep(Duration::from_millis(120));
+                        std::thread::sleep(Duration::from_millis(80));
                     }
                     Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => break,
                 }
@@ -425,15 +525,24 @@ pub(crate) fn spawn_draft_observer(
             if epoch.load(Ordering::Acquire) != expected_epoch {
                 return;
             }
-            if let Some(full) = last_edited {
-                let trimmed = full.strip_prefix(eff_prefix.as_str()).unwrap_or(&full);
-                let segment = trimmed.strip_suffix(eff_suffix.as_str()).unwrap_or(trimmed).trim();
-                if !segment.is_empty() && segment != injected.trim() {
-                    let _ = tx.send(Event::ObservedDraftEdit {
-                        record_id,
-                        final_text: segment.to_owned(),
-                    });
-                }
+            let Some(full) = confirmed else {
+                return;
+            };
+            if full == baseline {
+                return;
+            }
+            let Some(trimmed) = full.strip_prefix(eff_prefix.as_str()) else {
+                return;
+            };
+            let Some(inner) = trimmed.strip_suffix(eff_suffix.as_str()) else {
+                return;
+            };
+            let segment = inner.trim();
+            if !segment.is_empty() && segment != injected.trim() {
+                let _ = tx.send(Event::ObservedDraftEdit {
+                    record_id,
+                    final_text: segment.to_owned(),
+                });
             }
         });
 }
@@ -543,8 +652,8 @@ pub fn assistant(
     mut job: Job,
     target: Target,
     tab: usize,
-    _previous: Option<Previous>,
-    _track: bool,
+    previous: Option<Previous>,
+    track: bool,
 ) -> Result<Event, String> {
     let task = Task::assistant(tab).ok_or("未知助手操作")?;
     if !Target::foreground().is_some_and(|now| same_target_window(now, target)) {
@@ -622,10 +731,33 @@ pub fn assistant(
         return Err("当前输入框为受保护区域，已取消选区编辑".into());
     }
     let is_sensitive = probe.is_err();
-    let check_editable = probe.is_ok_and(|c| !c.is_sensitive && c.editable != Some(false));
-    let selected = read_selection(target, is_sensitive);
+    let check_editable = probe.is_ok_and(|c| !c.is_sensitive && c.editable == Some(true));
+    let mut selected = read_selection(target, is_sensitive);
     if selected.trim().is_empty() {
-        return Err(NO_SELECTION.into());
+        // 无选区时自动尝试回选本窗口上一次输入的文字（对齐主分支 assistant.rs::select_last_delivery）。
+        if let Some(prev) = previous.filter(|p| same_target_window(p.target, target))
+            && check_editable
+        {
+            let expected = prev.text.replace("\r\n", "\n").replace('\r', "\n");
+            let steps = expected.chars().count();
+            if steps > 0 && steps <= 1000 && macos_native::move_caret(steps, true).is_ok() {
+                std::thread::sleep(Duration::from_millis(60 + steps as u64 / 4));
+                let readback = read_selection(target, is_sensitive)
+                    .replace("\r\n", "\n")
+                    .replace('\r', "\n");
+                if readback == expected {
+                    selected = readback;
+                } else {
+                    if !readback.is_empty() {
+                        let _ = macos_native::move_caret(0, false);
+                    }
+                    return Err("上次输入后光标已移动，请先选中需要修改的文本".into());
+                }
+            }
+        }
+        if selected.trim().is_empty() {
+            return Err(NO_SELECTION.into());
+        }
     }
     let spoken = job.run()?;
     if spoken.trim().is_empty() {
@@ -646,6 +778,9 @@ pub fn assistant(
             .send(Event::Processing(Stage::Output))
             .map_err(|e| e.to_string())?;
         if deliver_or_fallback(&job, target, delivered, false)? {
+            if track {
+                let _ = job.tx.send(Event::Delivered(Previous::macos(target, delivered)));
+            }
             return Ok(Event::Complete(Ok(result)));
         }
     }
@@ -659,8 +794,9 @@ pub fn run(
     target: Target,
     origin: Origin,
     auto_enter: bool,
-    _track: bool,
+    track: bool,
     profile_id: Option<String>,
+    trace: Option<crate::engine::trace::Trace>,
 ) -> Result<Event, String> {
     let no_target_window = target.process == 0;
     let own_window = !no_target_window && target.is_own_process();
@@ -672,11 +808,32 @@ pub fn run(
     if target_is_sensitive {
         job.settings.history = false;
         job.settings.save_history = false;
+        let _ = job.tx.send(Event::SensitiveSession);
     }
-    let app = (!own_window).then(|| target.app_name()).flatten();
+    let win_info = (!own_window).then(|| target_window_info(target)).flatten();
+    let app = win_info
+        .as_ref()
+        .and_then(resolve_app_label)
+        .or_else(|| (!own_window).then(|| target.app_name()).flatten());
+    let mut app_candidates: Vec<&str> = Vec::new();
+    if let Some(info) = win_info.as_ref() {
+        if !info.app_name.trim().is_empty() {
+            app_candidates.push(info.app_name.trim());
+        }
+        if !info.process_name.trim().is_empty() {
+            app_candidates.push(info.process_name.trim());
+        }
+        if let Some(bid) = info.bundle_id.as_deref()
+            && !bid.trim().is_empty()
+        {
+            app_candidates.push(bid.trim());
+        }
+    } else if let Some(a) = app.as_deref() {
+        app_candidates.push(a);
+    }
     let matched_profile = job
         .settings
-        .select_dictation_profile(profile_id.as_deref(), app.as_deref())
+        .select_dictation_profile_any(profile_id.as_deref(), &app_candidates)
         .cloned();
     if let Some(profile) = &matched_profile {
         job.settings.apply_dictation_profile(profile);
@@ -728,11 +885,16 @@ pub fn run(
     let _dynamic_stop_guard = StopFlagGuard(dynamic_stop.clone());
     let dynamic_entries: std::sync::Arc<std::sync::Mutex<Vec<(u64, &'static str, String, String)>>> =
         std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let ref_entries: std::sync::Arc<std::sync::Mutex<Vec<crate::context::dynamic::DynamicEntry>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let spoken_timeline: std::sync::Arc<std::sync::Mutex<Vec<(u64, usize)>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let ref_request_ms = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     let dynamic_started = std::cell::Cell::new(false);
     let session_t0 = Instant::now();
     let permits_dynamic = !own_window
         && !no_target_window
+        && !target_is_sensitive
         && app
             .as_deref()
             .is_some_and(|name| job.settings.permits_window_ocr(name));
@@ -745,6 +907,7 @@ pub fn run(
             let stop_flag = dynamic_stop.clone();
             let cancel_flag = job.cancel.clone();
             let log = dynamic_entries.clone();
+            let ref_log = ref_entries.clone();
             let ref_req = ref_request_ms.clone();
             let base_target = target;
             let t0 = session_t0;
@@ -752,18 +915,33 @@ pub fn run(
             let _ = std::thread::Builder::new()
                 .name("sayit-dynamic-ctx".into())
                 .spawn(move || {
+                    use crate::context::dynamic::{
+                        DynamicEntry, DynamicKind, PointerGesture, PointerTracker,
+                    };
+                    let mut tracker = PointerTracker::new(quartz_cursor_pos().unwrap_or((0, 0)));
                     let mut last_win = base_target.window;
                     let mut last_pointer = String::new();
                     let mut last_sel = String::new();
+                    let mut tick_count: u32 = 0;
                     while !stop_flag.load(Ordering::Acquire)
                         && !cancel_flag.load(Ordering::Acquire)
                     {
-                        std::thread::sleep(Duration::from_millis(200));
+                        std::thread::sleep(Duration::from_millis(33));
                         if stop_flag.load(Ordering::Acquire) || cancel_flag.load(Ordering::Acquire)
                         {
                             break;
                         }
                         let at_ms = t0.elapsed().as_millis() as u64;
+                        tick_count = tick_count.wrapping_add(1);
+                        let input = macos_native::input_state();
+                        let gesture = input.and_then(|st| {
+                            tracker.push(at_ms, st.x.round() as i32, st.y.round() as i32)
+                        });
+                        let pending_ref = ref_req.swap(0, Ordering::AcqRel);
+                        let poll_slow = tick_count % 6 == 0;
+                        if gesture.is_none() && pending_ref == 0 && !poll_slow {
+                            continue;
+                        }
                         let Some(fg) = Target::foreground() else {
                             continue;
                         };
@@ -776,19 +954,53 @@ pub fn run(
                         if target_is_sensitive_app(fg) || filter_prefs.context_blocked(&app_name) {
                             continue;
                         }
-                        if fg.window != last_win {
-                            last_win = fg.window;
-                            let entry = format!("切换到窗口：{app_name}");
-                            if let Ok(mut guard) = log.lock()
-                                && guard.len() < 16
-                            {
-                                guard.push((at_ms, "window", entry, app_name.clone()));
+                        let mut pointer_captured = false;
+                        if let Some((_, kind)) = gesture
+                            && let Some(st) = input
+                            && let Ok(el) = macos_native::pointer_element(st.x, st.y, fg.process)
+                            && !el.secure
+                        {
+                            let intentional = kind == PointerGesture::Circle;
+                            let pointed = el
+                                .line
+                                .or(el.text)
+                                .unwrap_or_default()
+                                .trim()
+                                .chars()
+                                .take(200)
+                                .collect::<String>();
+                            if !pointed.is_empty() {
+                                pointer_captured = true;
+                                if let Ok(mut rl) = ref_log.lock()
+                                    && rl.len() < 16
+                                {
+                                    rl.push(DynamicEntry {
+                                        at_ms,
+                                        kind: DynamicKind::Pointer {
+                                            text: pointed.clone(),
+                                            exact: true,
+                                            intentional,
+                                        },
+                                    });
+                                }
+                                if intentional || pointed != last_pointer {
+                                    last_pointer = pointed.clone();
+                                    let label = if intentional {
+                                        format!("绕圈指向：{pointed}")
+                                    } else {
+                                        format!("鼠标指向：{pointed}")
+                                    };
+                                    if let Ok(mut guard) = log.lock()
+                                        && guard.len() < 16
+                                    {
+                                        guard.push((at_ms, "pointer", label, pointed));
+                                    }
+                                }
                             }
                         }
-                        let pending_ref = ref_req.swap(0, Ordering::AcqRel);
-                        if let Some(input) = macos_native::input_state()
-                            && let Ok(el) =
-                                macos_native::pointer_element(input.x, input.y, fg.process)
+                        if pending_ref > 0 && !pointer_captured
+                            && let Some(st) = input
+                            && let Ok(el) = macos_native::pointer_element(st.x, st.y, fg.process)
                             && !el.secure
                         {
                             let pointed = el
@@ -800,33 +1012,31 @@ pub fn run(
                                 .take(200)
                                 .collect::<String>();
                             if !pointed.is_empty() {
-                                if pending_ref > 0 {
-                                    let ref_at = pending_ref.saturating_sub(1);
-                                    if let Ok(mut guard) = log.lock()
-                                        && guard.len() < 16
-                                        && !guard.iter().any(|(_, _, _, raw)| raw == &pointed)
-                                    {
-                                        guard.push((
-                                            ref_at,
-                                            "pointer",
-                                            format!("提及指代时鼠标指向：{pointed}"),
-                                            pointed.clone(),
-                                        ));
-                                    }
-                                    last_pointer = pointed;
-                                } else if pointed != last_pointer {
-                                    last_pointer = pointed.clone();
-                                    if let Ok(mut guard) = log.lock()
-                                        && guard.len() < 16
-                                    {
-                                        guard.push((
-                                            at_ms,
-                                            "pointer",
-                                            format!("鼠标指向：{pointed}"),
-                                            pointed,
-                                        ));
-                                    }
+                                let ref_at = pending_ref.saturating_sub(1);
+                                if let Ok(mut guard) = log.lock()
+                                    && guard.len() < 16
+                                    && !guard.iter().any(|(_, _, _, raw)| raw == &pointed)
+                                {
+                                    guard.push((
+                                        ref_at,
+                                        "pointer",
+                                        format!("提及指代时鼠标指向：{pointed}"),
+                                        pointed.clone(),
+                                    ));
                                 }
+                                last_pointer = pointed;
+                            }
+                        }
+                        if !poll_slow {
+                            continue;
+                        }
+                        if fg.window != last_win {
+                            last_win = fg.window;
+                            let entry = format!("切换到窗口：{app_name}");
+                            if let Ok(mut guard) = log.lock()
+                                && guard.len() < 16
+                            {
+                                guard.push((at_ms, "window", entry, app_name.clone()));
                             }
                         }
                         if let Ok(ax) = macos_native::accessibility_context(fg.process, 600, false)
@@ -836,6 +1046,14 @@ pub fn run(
                             let s = sel.trim().chars().take(200).collect::<String>();
                             if !s.is_empty() && s != last_sel {
                                 last_sel = s.clone();
+                                if let Ok(mut rl) = ref_log.lock()
+                                    && rl.len() < 16
+                                {
+                                    rl.push(DynamicEntry {
+                                        at_ms,
+                                        kind: DynamicKind::Selection { text: s.clone() },
+                                    });
+                                }
                                 if let Ok(mut guard) = log.lock()
                                     && guard.len() < 16
                                 {
@@ -868,14 +1086,19 @@ pub fn run(
         (!redacted.trim().is_empty()).then_some(redacted)
     };
     let note_transcript = |at_ms: u64, text: &str| {
-        if permits_dynamic
-            && !text.trim().is_empty()
-            && (text.contains("这个")
+        if permits_dynamic && !text.trim().is_empty() {
+            if let Ok(mut tl) = spoken_timeline.lock()
+                && tl.len() < 256
+            {
+                tl.push((at_ms, text.chars().count()));
+            }
+            if text.contains("这个")
                 || text.contains("这里")
                 || text.contains("这段")
-                || text.contains("上面"))
-        {
-            ref_request_ms.store(at_ms.saturating_add(1), Ordering::Release);
+                || text.contains("上面")
+            {
+                ref_request_ms.store(at_ms.saturating_add(1), Ordering::Release);
+            }
         }
     };
     let context = |normal: bool| {
@@ -974,23 +1197,72 @@ pub fn run(
             editable,
         })
     };
-    let output = job.external(crate::engine::DictationContext {
-        prepare: &prepare,
-        collect: &context,
-        try_ready_screen: Some(&try_ready_screen),
-        note_transcript: Some(&note_transcript),
-    })?;
+    let mut trace_record = trace
+        .as_ref()
+        .filter(|t| t.audio)
+        .map(|_| crate::engine::trace::Recording::default());
+    let mut raw_spoken = String::new();
+    let output = match job.external(
+        trace_record.as_mut(),
+        Some(&mut raw_spoken),
+        crate::engine::DictationContext {
+            prepare: &prepare,
+            collect: &context,
+            try_ready_screen: Some(&try_ready_screen),
+            note_transcript: Some(&note_transcript),
+        },
+    ) {
+        Ok(out) => out,
+        Err(err) => {
+            dynamic_stop.store(true, Ordering::Release);
+            drop(pending);
+            if let Some(trace) = trace {
+                let _ = job.finish_dictation_trace(
+                    trace,
+                    trace_record,
+                    raw_spoken,
+                    false,
+                    app.as_deref(),
+                    target_is_sensitive,
+                    Err(err.clone()),
+                );
+            }
+            return Err(err);
+        }
+    };
     dynamic_stop.store(true, Ordering::Release);
     drop(pending);
+    let annotate_if_needed = |candidate: String, force_ask: bool| -> String {
+        let allow_scene = force_ask
+            || matches!(job.settings.dictation_scene, Some("ai_chat" | "terminal"));
+        if !allow_scene || raw_spoken.trim().is_empty() {
+            return candidate;
+        }
+        let entries = ref_entries
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let spoken = spoken_timeline
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        if entries.is_empty() || spoken.is_empty() {
+            return candidate;
+        }
+        crate::context::references::annotate_references(&raw_spoken, &candidate, &entries, &spoken)
+    };
     let (text, snippet_matched) = match output {
-        crate::engine::intent::Output::Text(text) => (text, false),
+        crate::engine::intent::Output::Text(text) => (annotate_if_needed(text, false), false),
         crate::engine::intent::Output::Snippet(text) => (text, true),
         crate::engine::intent::Output::IdleStopped(text) => {
             return Ok(Event::IdleStopped { text });
         }
-        crate::engine::intent::Output::Assistant(result) => {
+        crate::engine::intent::Output::Assistant(mut result) => {
             if job.cancel.load(Ordering::Acquire) || !valid_window() {
                 return Err("输入焦点或选区已改变，已取消助手操作".into());
+            }
+            if let crate::engine::intent::AssistantOutput::Ask(ref mut q) = result {
+                *q = annotate_if_needed(std::mem::take(q), true);
             }
             if matches!(
                 result,
@@ -1007,6 +1279,17 @@ pub fn run(
             return Ok(Event::Assistant(result));
         }
     };
+    if let Some(trace) = trace {
+        let _ = job.finish_dictation_trace(
+            trace,
+            trace_record,
+            raw_spoken,
+            snippet_matched,
+            app.as_deref(),
+            target_is_sensitive,
+            Ok(text.clone()),
+        );
+    }
     job.tx
         .send(Event::Processing(Stage::Output))
         .map_err(|e| e.to_string())?;
@@ -1059,16 +1342,21 @@ pub fn run(
                     .send(Event::Notice("未自动回车，请检查输入框后手动发送。".into()))
                     .map_err(|e| e.to_string())?;
             }
-        } else if let Some((field_runtime_id, prefix, suffix)) = observe_snapshot
-            && !delivered.trim().is_empty()
-        {
-            let _ = job.tx.send(Event::ObserveDraft {
-                target,
-                field_runtime_id,
-                prefix,
-                suffix,
-                injected: delivered.to_owned(),
-            });
+        } else {
+            if track && !delivered.trim().is_empty() {
+                let _ = job.tx.send(Event::Delivered(Previous::macos(target, delivered)));
+            }
+            if let Some((field_runtime_id, prefix, suffix)) = observe_snapshot
+                && !delivered.trim().is_empty()
+            {
+                let _ = job.tx.send(Event::ObserveDraft {
+                    target,
+                    field_runtime_id,
+                    prefix,
+                    suffix,
+                    injected: delivered.to_owned(),
+                });
+            }
         }
     }
     Ok(Event::Complete(Ok(text)))

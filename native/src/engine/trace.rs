@@ -14,7 +14,7 @@ pub(crate) struct Trace {
 }
 
 #[derive(Default)]
-pub(super) struct Recording {
+pub(crate) struct Recording {
     rate: u32,
     raw: Vec<i16>,
     processed: Vec<i16>,
@@ -90,6 +90,8 @@ impl Recording {
 }
 
 fn is_google_ai_service(svc: &crate::application::Service) -> bool {
+    let id = svc.id.to_ascii_lowercase();
+    let label = svc.label.as_deref().unwrap_or("").to_ascii_lowercase();
     let pid = svc
         .provider_id
         .as_deref()
@@ -97,14 +99,19 @@ fn is_google_ai_service(svc: &crate::application::Service) -> bool {
         .to_ascii_lowercase();
     let ep = svc.endpoint.to_ascii_lowercase();
     let model = svc.model.to_ascii_lowercase();
-    pid.contains("gemini")
-        || pid.contains("vertex")
-        || pid.contains("google")
+    let any_google = |s: &str| {
+        s.contains("gemini") || s.contains("vertex") || s.contains("google")
+    };
+    any_google(&id)
+        || any_google(&label)
+        || any_google(&pid)
         || ep.contains("googleapis.com")
         || ep.contains("generativelanguage")
         || ep.contains("aiplatform")
         || ep.contains("vertex")
-        || model.starts_with("gemini")
+        || model.contains("gemini")
+        || model.contains("google/")
+        || model.contains("vertex")
 }
 
 fn append_private_jsonl(path: &Path, line: &str) -> Result<(), String> {
@@ -136,20 +143,42 @@ impl Job {
         }
         let is_snippet = matches!(&output, Ok(super::Output::Snippet(_)));
         let result = output.and_then(super::Output::text);
-        Event::Complete(self.finish_trial_dictation(trace, record, raw, is_snippet, result))
+        Event::Complete(self.finish_dictation_trace(
+            trace,
+            record,
+            raw,
+            is_snippet,
+            None,
+            false,
+            result,
+        ))
     }
 
-    fn finish_trial_dictation(
+    pub(crate) fn finish_dictation_trace(
         &self,
         trace: Trace,
         record: Option<Recording>,
         raw: String,
         is_snippet: bool,
+        app_name: Option<&str>,
+        sensitive: bool,
         result: Result<String, String>,
     ) -> Result<String, String> {
         let active =
             || trace.active.load(Ordering::Acquire) && !self.cancel.load(Ordering::Acquire);
-        if !active() {
+        if !active() || sensitive || !self.settings.history {
+            return result;
+        }
+        if app_name.is_some_and(|a| {
+            crate::context::sensitive(a) || self.settings.history_prefs.is_app_excluded(a)
+        }) {
+            return result;
+        }
+        if crate::context::has_sensitive_content(&raw)
+            || result
+                .as_ref()
+                .is_ok_and(|t| crate::context::has_sensitive_content(t))
+        {
             return result;
         }
         let _write_guard = match crate::settings_ext::try_enter_data_write() {
@@ -189,6 +218,7 @@ impl Job {
                 "traceId": id,
                 "rawText": raw,
                 "outputText": text,
+                "appName": app_name.unwrap_or(""),
                 "asrModel": asr_model,
                 "smartApplied": polished,
                 "smartModel": smart_model,
@@ -265,6 +295,13 @@ fn google_ai_services_are_blocked_from_training_samples() {
         model: "custom".into(),
         ..Default::default()
     };
+    let openrouter_gemini = crate::application::Service {
+        id: "provider:llm-openrouter:google/gemini-2.5-flash".into(),
+        provider_id: Some("llm-openrouter".into()),
+        endpoint: "https://openrouter.ai/api/v1/chat/completions".into(),
+        model: "google/gemini-2.5-flash".into(),
+        ..Default::default()
+    };
     let deepseek = crate::application::Service {
         id: "provider:llm-deepseek:deepseek-chat".into(),
         provider_id: Some("llm-deepseek".into()),
@@ -274,5 +311,6 @@ fn google_ai_services_are_blocked_from_training_samples() {
     };
     assert!(is_google_ai_service(&gemini));
     assert!(is_google_ai_service(&vertex));
+    assert!(is_google_ai_service(&openrouter_gemini));
     assert!(!is_google_ai_service(&deepseek));
 }

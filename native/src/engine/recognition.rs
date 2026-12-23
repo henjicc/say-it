@@ -346,7 +346,7 @@ impl Session {
         stop: &AtomicBool,
     ) -> Result<Output, String> {
         match self {
-            Self::Cloud(s) => s.accept(pcm, elapsed),
+            Self::Cloud(s) => s.accept(pcm, elapsed, stop),
             Self::Streaming(session, start) => {
                 Ok(Output::online(session.accept(pcm, None)?, start, elapsed))
             }
@@ -494,7 +494,7 @@ const PREVIEW: usize = RATE * 8 / 10;
 impl Sentence {
     fn new(
         p: &Preferences,
-        model: SpeechModel,
+        _model: SpeechModel,
         pack: Pack,
         weights: Weights,
         cancel: Arc<crate::cancellation::CancellationFlag>,

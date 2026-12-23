@@ -192,8 +192,32 @@ pub(crate) enum PackageResult {
     Preview(Inspection),
     ModelPack {
         id: String,
+        #[serde(default)]
+        name: String,
         version: String,
+        #[serde(default)]
+        description: String,
+        #[serde(default)]
+        trust: String,
+        #[serde(default)]
+        official_signed: bool,
+        #[serde(default)]
+        signer: Option<String>,
+        #[serde(default)]
+        digest: String,
+        #[serde(default)]
+        has_embedded_weights: bool,
+        #[serde(default)]
+        missing_weight_bytes: u64,
         files: std::collections::BTreeMap<String, (u64, String)>,
+        #[serde(default)]
+        manifest_json: Option<String>,
+    },
+    ModelInstalled {
+        id: String,
+        name: String,
+        version: String,
+        missing_download: bool,
         #[serde(default)]
         manifest_json: Option<String>,
     },

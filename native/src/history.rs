@@ -408,7 +408,6 @@ pub struct Record {
     stats_excluded: bool,
     #[serde(skip)]
     transient: bool,
-    #[cfg(windows)]
     #[serde(skip)]
     pub question_service: Option<crate::application::Service>,
 }
@@ -445,7 +444,6 @@ impl Record {
             pairs: vec![],
             stats_excluded: false,
             transient: true,
-            #[cfg(windows)]
             question_service: None,
         }
     }
@@ -574,7 +572,6 @@ fn encode(entries: &[Record]) -> Result<String, String> {
 }
 
 impl History {
-    #[cfg(windows)]
     pub fn questions(self) -> Vec<sayit_overlay_core::answer::HistoryItem> {
         self.items.with_untracked(|items| {
             items
@@ -597,7 +594,6 @@ impl History {
                 .collect()
         })
     }
-    #[cfg(windows)]
     pub fn question(self, id: &str) -> Option<Record> {
         let id = Uuid::parse_str(id).ok()?;
         self.items.with_untracked(|items| {
@@ -874,6 +870,40 @@ impl History {
             .prefs
             .with_untracked(|p| p.history_prefs.retention_days);
         let _ = self.insert_with_retention(entry, persist, days, message);
+    }
+    pub fn upsert_record(
+        self,
+        mut entry: Record,
+        persist: bool,
+        message: Signal<String>,
+    ) -> Uuid {
+        let id = entry.id;
+        let existing_pos = self
+            .items
+            .with_untracked(|items| items.iter().position(|r| r.id == id));
+        let Some(pos) = existing_pos else {
+            let days = self
+                .prefs
+                .with_untracked(|p| p.history_prefs.retention_days);
+            return self.insert_with_retention(entry, persist, days, message);
+        };
+        entry.transient = !persist;
+        let mut items = self.items.get_untracked();
+        entry.created_at = items[pos].created_at;
+        let entry_for_db = entry.clone();
+        items[pos] = entry;
+        if persist && self.writable {
+            if let Some(dir) = history_dir() {
+                if let Err(e) = crate::history_db::upsert_record(&dir, &entry_for_db) {
+                    message.set(format!("历史保存失败：{e}"));
+                    return id;
+                }
+            }
+            self.items.set(items);
+        } else {
+            let _ = self.commit(items, persist, message);
+        }
+        id
     }
     pub fn insert_with_retention(
         self,
@@ -1266,6 +1296,7 @@ impl History {
             self.learned.set(rules);
         }
         delete_history_wav(&audio_to_remove);
+        crate::delivery::cancel_draft_observer_for(Some(id));
         true
     }
     pub fn clear_all_history(self, message: Signal<String>) -> bool {
@@ -1281,6 +1312,7 @@ impl History {
         self.learned.set(Vec::new());
         self.profile.draft.set(String::new());
         clear_all_history_wavs();
+        crate::delivery::cancel_draft_observer_for(None);
         true
     }
     pub fn reset_all(self) {
@@ -1292,6 +1324,7 @@ impl History {
             crate::history_db::reset_files(&dir);
         }
         clear_all_history_wavs();
+        crate::delivery::cancel_draft_observer_for(None);
         self.recovery_notice.set(None);
         self.profile.draft.set(String::new());
         self.learned.set(Vec::new());
@@ -1585,7 +1618,7 @@ pub fn settings(s: Studio, pro: bool) -> View {
                 return view().into_element();
             }
             confirm_modal_overlay(
-                "开启云端学习辅助",
+                "开启云端学习上下文",
                 "开启后，云端智能处理会接收最多三条与当前文本直接相关、已脱敏的局部纠错，以及一条已确认的表达偏好。是否继续？",
                 "开启",
                 false,
@@ -1742,10 +1775,16 @@ fn learning_meta_label(record: &Record) -> Option<String> {
         "keyboard" => "键盘",
         _ => "",
     };
+    let label_t = crate::i18n::t(label);
     if src.is_empty() {
-        Some(label.to_owned())
+        Some(label_t.into_owned())
     } else {
-        Some(format!("{label}（{src}）"))
+        let src_t = crate::i18n::t(src);
+        if crate::i18n::current() == crate::i18n::Locale::En {
+            Some(format!("{label_t} ({src_t})"))
+        } else {
+            Some(format!("{label_t}（{src_t}）"))
+        }
     }
 }
 
@@ -1980,19 +2019,30 @@ fn learning(s: Studio) -> View {
                             .child(line(if active { "停用" } else { "启用" }, 12., t.muted)))
                             .child({
                                 let confirming = signal(false);
+                                let hovered = signal(false);
+                                let hover_bg = blend(t.bg, t.err, 14);
                                 view()
                                     .child(
                                         action("删除", move || confirming.set(true))
                                             .h(px(26.))
                                             .px(px(6.))
                                             .gap(px(4.))
-                                            .hover(move |v| v.bg(rgb(blend(t.bg, t.err, 10))))
-                                            .child(glyph(
-                                                "M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15",
-                                                t.err,
-                                                12.,
-                                            ))
-                                            .child(line("删除", 12., t.err)),
+                                            .on_mouse_enter(move |_: &MouseEvent| hovered.set(true))
+                                            .on_mouse_leave(move |_: &MouseEvent| hovered.set(false))
+                                            .hover(move |v| v.bg(rgb(hover_bg)))
+                                            .child(dynamic(move || {
+                                                let c = if hovered.get() { t.err } else { t.subtle };
+                                                view()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap(px(4.))
+                                                    .child(glyph(
+                                                        "M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15",
+                                                        c,
+                                                        12.,
+                                                    ))
+                                                    .child(line("删除", 12., c))
+                                            })),
                                     )
                                     .child(dynamic(move || {
                                         if !confirming.get() {
@@ -2393,10 +2443,14 @@ fn article(s: Studio, record: Record, draft: Draft) -> View {
                         }))
                     })
                     .when(!current.is_empty(), |v| {
+                        let retry_app = app_name.clone();
                         v.child(copy_button(move || copy.clone(), s.message))
                             .child(
                                 button("重新输入", false, move || {
-                                    s.retry_history_injection(retry_text.clone());
+                                    s.retry_history_injection(
+                                        retry_text.clone(),
+                                        retry_app.clone(),
+                                    );
                                 })
                                 .disabled(locked_status),
                             )

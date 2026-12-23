@@ -46,6 +46,7 @@ pub struct Session {
     pub active: Signal<bool>,
     pub recording: Stored<bool>,
     pub sync: Signal<bool>,
+    pub last_error: Signal<String>,
     current: Signal<Turn>,
     history: Signal<Vec<Turn>>,
     record: Stored<Arc<Record>>,
@@ -57,6 +58,7 @@ impl Session {
             active: signal(false),
             recording: stored(false),
             sync: signal(false),
+            last_error: signal(String::new()),
             current: signal(Turn::default()),
             history: signal(Vec::new()),
             record: stored(Arc::new(Record::default())),
@@ -64,6 +66,7 @@ impl Session {
         }
     }
     pub fn clear(self) {
+        self.last_error.set(String::new());
         self.current.set(Turn::default());
         self.history.set(Vec::new());
         self.record.replace(Arc::new(Record::default()));
@@ -202,6 +205,13 @@ impl Field {
                     return prefs
                         .interpreters()
                         .find(|m| m.id == p.model)
+                        .or_else(|| {
+                            p.model
+                                .trim()
+                                .is_empty()
+                                .then(|| prefs.interpreters().next())
+                                .flatten()
+                        })
                         .map(|m| m.label)
                         .unwrap_or_else(|| "选择同声传译模型".into());
                 }
@@ -624,7 +634,7 @@ pub fn stage(s: Studio, compact: bool) -> View {
         .child(view().flex_row().items_center().gap(px(8.)).pb(px(12.)).border_b_1().border_color(rgb(t.line))
           .child(dynamic(move||{
               let active=a.active.get();
-              let has_err = !active && !s.message.with(String::is_empty);
+              let has_err = !active && !a.last_error.with(String::is_empty);
               let status=if active{s.status.get()}else if has_err{"连接异常".into()}else{"就绪".into()};
               let dot_color = if active { t.success } else if has_err { t.err } else { t.faint };
               let ms = a.record.with(|r| r.audio_ms());

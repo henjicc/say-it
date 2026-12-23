@@ -921,6 +921,15 @@ pub(crate) fn show_permission_drag_helper(app: &tauri::AppHandle, kind: MacPermi
             sayit_macos_set_permission_granted_callback(on_permission_granted, ptr::null_mut());
         }
     }
+    show_permission_drag_helper_inner(kind);
+}
+
+#[cfg(sayit_nsh_native)]
+pub(crate) fn show_permission_drag_helper(kind: MacPermissionHelperKind) {
+    show_permission_drag_helper_inner(kind);
+}
+
+fn show_permission_drag_helper_inner(kind: MacPermissionHelperKind) {
     let copy = permission_helper_copy(kind);
     let Ok(title) = CString::new(copy.title) else { return };
     let Ok(subtitle) = CString::new(copy.subtitle) else { return };
@@ -1352,6 +1361,107 @@ pub(crate) fn press_return(process_id: u32) -> Result<(), String> {
     } else {
         Err(unsafe { take_string(error) }.unwrap_or_else(|| "macOS 模拟回车失败".into()))
     }
+}
+
+#[cfg(sayit_nsh_native)]
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CgPoint {
+    x: f64,
+    y: f64,
+}
+
+#[cfg(sayit_nsh_native)]
+unsafe extern "C" {
+    fn CGEventCreateMouseEvent(
+        source: *const c_void,
+        mouse_type: u32,
+        mouse_cursor_position: CgPoint,
+        mouse_button: u32,
+    ) -> *mut c_void;
+    fn CGEventCreateKeyboardEvent(
+        source: *const c_void,
+        virtual_key: u16,
+        key_down: bool,
+    ) -> *mut c_void;
+    fn CGEventSetFlags(event: *mut c_void, flags: u64);
+    fn CGEventPost(tap: u32, event: *mut c_void);
+    fn CFRelease(cf: *const c_void);
+}
+
+/// 在指定 Quartz 屏幕坐标转发一次左键点击，用于悬浮球点击穿透激活下方输入框。
+#[cfg(sayit_nsh_native)]
+pub(crate) fn post_left_click_at(x: f64, y: f64) -> Result<(), String> {
+    const CG_EVENT_LEFT_MOUSE_DOWN: u32 = 1;
+    const CG_EVENT_LEFT_MOUSE_UP: u32 = 2;
+    const CG_MOUSE_BUTTON_LEFT: u32 = 0;
+    const CG_HID_EVENT_TAP: u32 = 0;
+    let pt = CgPoint { x, y };
+    unsafe {
+        let down = CGEventCreateMouseEvent(
+            ptr::null(),
+            CG_EVENT_LEFT_MOUSE_DOWN,
+            pt,
+            CG_MOUSE_BUTTON_LEFT,
+        );
+        if down.is_null() {
+            return Err("无法创建鼠标按下事件".into());
+        }
+        let up = CGEventCreateMouseEvent(
+            ptr::null(),
+            CG_EVENT_LEFT_MOUSE_UP,
+            pt,
+            CG_MOUSE_BUTTON_LEFT,
+        );
+        if up.is_null() {
+            CFRelease(down);
+            return Err("无法创建鼠标抬起事件".into());
+        }
+        CGEventPost(CG_HID_EVENT_TAP, down);
+        CGEventPost(CG_HID_EVENT_TAP, up);
+        CFRelease(down);
+        CFRelease(up);
+    }
+    Ok(())
+}
+
+/// `select` 时按住 Shift 连续按 `steps` 次左方向键回选上一次输入，否则按一次右方向键收起选区。
+#[cfg(sayit_nsh_native)]
+pub(crate) fn move_caret(steps: usize, select: bool) -> Result<(), String> {
+    const KVK_LEFT_ARROW: u16 = 123;
+    const KVK_RIGHT_ARROW: u16 = 124;
+    const CG_EVENT_FLAG_MASK_SHIFT: u64 = 0x0002_0000;
+    const CG_HID_EVENT_TAP: u32 = 0;
+    let post_key = |vk: u16, flags: u64| -> Result<(), String> {
+        unsafe {
+            let down = CGEventCreateKeyboardEvent(ptr::null(), vk, true);
+            if down.is_null() {
+                return Err("无法创建按键按下事件".into());
+            }
+            CGEventSetFlags(down, flags);
+            let up = CGEventCreateKeyboardEvent(ptr::null(), vk, false);
+            if up.is_null() {
+                CFRelease(down);
+                return Err("无法创建按键抬起事件".into());
+            }
+            CGEventSetFlags(up, flags);
+            CGEventPost(CG_HID_EVENT_TAP, down);
+            CGEventPost(CG_HID_EVENT_TAP, up);
+            CFRelease(down);
+            CFRelease(up);
+        }
+        Ok(())
+    };
+    if !select {
+        return post_key(KVK_RIGHT_ARROW, 0);
+    }
+    for i in 0..steps {
+        post_key(KVK_LEFT_ARROW, CG_EVENT_FLAG_MASK_SHIFT)?;
+        if i % 16 == 15 {
+            std::thread::sleep(std::time::Duration::from_micros(600));
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn acquire_system_mute() -> Result<Option<MacSavedMute>, String> {

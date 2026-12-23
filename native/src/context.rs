@@ -7,6 +7,43 @@ use crate::{
 mod blocked;
 #[path = "../../src-tauri/src/active_app_context/redact.rs"]
 mod redact;
+#[path = "../../src-tauri/src/active_app_context/pointing.rs"]
+#[allow(dead_code)]
+mod pointing;
+pub(crate) mod dynamic {
+    pub(crate) use super::pointing::{PointerGesture, PointerTracker};
+
+    #[derive(Clone, Debug, PartialEq)]
+    pub(crate) struct DynamicEntry {
+        pub(crate) at_ms: u64,
+        pub(crate) kind: DynamicKind,
+    }
+
+    #[derive(Clone, Debug, PartialEq)]
+    pub(crate) enum DynamicKind {
+        #[allow(dead_code)]
+        Window {
+            switched: bool,
+            app_name: String,
+            window_title: Option<String>,
+            lines: Vec<String>,
+        },
+        Selection {
+            text: String,
+        },
+        Pointer {
+            text: String,
+            exact: bool,
+            intentional: bool,
+        },
+    }
+}
+#[path = "../../src-tauri/src/active_app_context/references.rs"]
+pub(crate) mod references;
+
+pub(crate) fn has_sensitive_content(text: &str) -> bool {
+    !text.is_empty() && redact::redact_sensitive_text(text) != text
+}
 mod model {
     pub(super) use crate::ocr::OcrTextBlock;
     pub(crate) const DEFAULT_MAX_CAPTURE_SIDE: u32 = 1_600;
@@ -681,20 +718,52 @@ pub(crate) struct ContextDebugCapture {
     pub app_name: String,
     pub pid: u32,
     pub window_title: String,
+    pub status: String,
     pub source: String,
     pub capture_ms: u128,
     pub uia_ms: u128,
+    pub model_init_ms: u128,
     pub ocr_ms: u128,
     pub total_ms: u128,
+    pub screenshot_width: u32,
+    pub screenshot_height: u32,
     pub selected_text: String,
     pub focused_text: String,
     pub caret_context: String,
     pub visible_text: String,
     pub document_text: String,
+    pub formatted_context: String,
+    pub diagnostics: Vec<String>,
     pub ocr_blocks: Vec<String>,
     pub preview_data_url: Option<String>,
     pub preview_aspect: f32,
     pub sensitive_blocked: bool,
+}
+
+fn format_debug_context(out: &ContextDebugCapture) -> String {
+    let mut lines = Vec::new();
+    if !out.app_name.is_empty() {
+        lines.push(format!("应用：{}", out.app_name));
+    }
+    if !out.window_title.is_empty() {
+        lines.push(format!("窗口：{}", out.window_title));
+    }
+    if !out.selected_text.is_empty() {
+        lines.push(format!("选中文本：{}", out.selected_text));
+    }
+    if !out.focused_text.is_empty() {
+        lines.push(format!("当前输入区域：{}", out.focused_text));
+    }
+    if !out.caret_context.is_empty() {
+        lines.push(format!("光标附近：{}", out.caret_context));
+    }
+    if !out.visible_text.is_empty() {
+        lines.push(format!("窗口可见文字：\n{}", out.visible_text));
+    }
+    if !out.document_text.is_empty() {
+        lines.push(format!("文档内容：{}", out.document_text));
+    }
+    lines.join("\n")
 }
 
 static DEBUG_HOTKEY_TX: std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedSender<()>>> =
@@ -704,6 +773,12 @@ pub(crate) fn set_context_debug_hotkey_tx(tx: Option<tokio::sync::mpsc::Unbounde
     if let Ok(mut guard) = DEBUG_HOTKEY_TX.lock() {
         *guard = tx;
     }
+}
+
+pub(crate) fn is_context_debug_hotkey_active() -> bool {
+    DEBUG_HOTKEY_TX
+        .lock()
+        .is_ok_and(|guard| guard.is_some())
 }
 
 pub(crate) fn try_trigger_context_debug_hotkey() -> bool {
@@ -782,7 +857,9 @@ pub(crate) fn debug_capture_window(
     };
     if sensitive(&app_name) || prefs.context_blocked(&app_name) {
         out.sensitive_blocked = true;
+        out.status = "blocked".into();
         out.source = "敏感保护已拦截".into();
+        out.diagnostics.push("敏感应用或隐私黑名单拦截".into());
         out.total_ms = started.elapsed().as_millis();
         return Ok(out);
     }
@@ -807,6 +884,20 @@ pub(crate) fn debug_capture_window(
     let captured = screen_capture::capture_window_with_policy(hwnd, None, Some(side), true)
         .map_err(|e| format!("窗口截图失败：{e}"))?;
     out.capture_ms = cap_start.elapsed().as_millis();
+    out.screenshot_width = captured.image.width();
+    out.screenshot_height = captured.image.height();
+    out.diagnostics.push(format!(
+        "UIA 读取耗时 {} ms（选区 {} 字 / 焦点 {} 字 / 光标 {} 字 / 文档 {} 字）",
+        out.uia_ms,
+        out.selected_text.chars().count(),
+        out.focused_text.chars().count(),
+        out.caret_context.chars().count(),
+        out.document_text.chars().count(),
+    ));
+    out.diagnostics.push(format!(
+        "窗口截图 {}×{}（长边上限 {}）耗时 {} ms",
+        out.screenshot_width, out.screenshot_height, side, out.capture_ms
+    ));
 
     let ocr_start = std::time::Instant::now();
     let effective_ocr = ocr_override
@@ -825,29 +916,39 @@ pub(crate) fn debug_capture_window(
         .map(|c| c.label)
         .unwrap_or_else(|| effective_ocr.to_owned());
     let cred_dir = crate::services::directory();
-    let blocks = if !effective_ocr.is_empty()
+    let (blocks, model_init_ms, ocr_ms) = if !effective_ocr.is_empty()
         && let Ok(Some(spec)) = eff_prefs.selected_plugin_ocr(cred_dir.as_deref())
     {
         let cancel = crate::cancellation::CancellationFlag::new(false);
         match crate::engine::cloud::recognize_plugin_ocr(&spec, &captured.image, &cancel) {
             Ok(b) => {
                 source_label.push_str(&plugin_label);
-                b
+                (b, 0, ocr_start.elapsed().as_millis())
             }
             Err(_) => {
                 source_label.push_str(crate::ocr::LABEL);
                 source_label.push_str("（插件失败已回退）");
-                crate::ocr::recognize(&captured.image)
+                crate::ocr::recognize_timed(&captured.image)
                     .map_err(|e| format!("文字识别失败：{e}"))?
             }
         }
     } else {
         source_label.push_str(crate::ocr::LABEL);
-        crate::ocr::recognize(&captured.image).map_err(|e| format!("文字识别失败：{e}"))?
+        crate::ocr::recognize_timed(&captured.image).map_err(|e| format!("文字识别失败：{e}"))?
     };
-    out.ocr_ms = ocr_start.elapsed().as_millis();
+    out.model_init_ms = model_init_ms;
+    out.ocr_ms = ocr_ms;
     out.source = source_label;
+    out.status = "captured".into();
     out.visible_text = clean(blocks_to_window_text(blocks.clone()).unwrap_or_default());
+    out.diagnostics.push(format!(
+        "OCR 引擎「{}」耗时 {} ms，识别 {} 块 / {} 字",
+        out.source,
+        out.ocr_ms,
+        blocks.len(),
+        out.visible_text.chars().count()
+    ));
+    out.formatted_context = format_debug_context(&out);
     out.ocr_blocks = blocks
         .iter()
         .map(|b| {
@@ -1094,7 +1195,9 @@ pub(crate) fn debug_capture_window(
         || crate::macos_native::focused_input_is_secure(info.process_id).unwrap_or(true)
     {
         out.sensitive_blocked = true;
+        out.status = "blocked".into();
         out.source = "敏感保护已拦截".into();
+        out.diagnostics.push("敏感应用、密码框或隐私黑名单拦截".into());
         out.total_ms = started.elapsed().as_millis();
         return Ok(out);
     }
@@ -1129,6 +1232,20 @@ pub(crate) fn debug_capture_window(
     let image = image::load_from_memory(&cap.png)
         .map_err(|e| format!("解码窗口截图失败：{e}"))?;
     out.capture_ms = cap_start.elapsed().as_millis();
+    out.screenshot_width = image.width();
+    out.screenshot_height = image.height();
+    out.diagnostics.push(format!(
+        "AX 读取耗时 {} ms（选区 {} 字 / 焦点 {} 字 / 光标 {} 字 / 文档 {} 字）",
+        out.uia_ms,
+        out.selected_text.chars().count(),
+        out.focused_text.chars().count(),
+        out.caret_context.chars().count(),
+        out.document_text.chars().count(),
+    ));
+    out.diagnostics.push(format!(
+        "窗口截图 {}×{}（长边上限 {}）耗时 {} ms",
+        out.screenshot_width, out.screenshot_height, side, out.capture_ms
+    ));
 
     let ocr_start = std::time::Instant::now();
     let effective_ocr = ocr_override
@@ -1147,29 +1264,39 @@ pub(crate) fn debug_capture_window(
         .map(|c| c.label)
         .unwrap_or_else(|| effective_ocr.to_owned());
     let cred_dir = crate::services::directory();
-    let blocks = if !effective_ocr.is_empty()
+    let (blocks, model_init_ms, ocr_ms) = if !effective_ocr.is_empty()
         && let Ok(Some(spec)) = eff_prefs.selected_plugin_ocr(cred_dir.as_deref())
     {
         let cancel = crate::cancellation::CancellationFlag::new(false);
         match crate::engine::cloud::recognize_plugin_ocr(&spec, &image, &cancel) {
             Ok(b) => {
                 source_label.push_str(&plugin_label);
-                b
+                (b, 0, ocr_start.elapsed().as_millis())
             }
             Err(_) => {
                 source_label.push_str(crate::ocr::LABEL);
                 source_label.push_str("（插件失败已回退）");
-                crate::ocr::recognize_png(&cap.png)
+                crate::ocr::recognize_png_timed(&cap.png)
                     .map_err(|e| format!("文字识别失败：{e}"))?
             }
         }
     } else {
         source_label.push_str(crate::ocr::LABEL);
-        crate::ocr::recognize_png(&cap.png).map_err(|e| format!("文字识别失败：{e}"))?
+        crate::ocr::recognize_png_timed(&cap.png).map_err(|e| format!("文字识别失败：{e}"))?
     };
-    out.ocr_ms = ocr_start.elapsed().as_millis();
+    out.model_init_ms = model_init_ms;
+    out.ocr_ms = ocr_ms;
     out.source = source_label;
+    out.status = "captured".into();
     out.visible_text = clean(blocks_to_window_text(blocks.clone()).unwrap_or_default());
+    out.diagnostics.push(format!(
+        "OCR 引擎「{}」耗时 {} ms，识别 {} 块 / {} 字",
+        out.source,
+        out.ocr_ms,
+        blocks.len(),
+        out.visible_text.chars().count()
+    ));
+    out.formatted_context = format_debug_context(&out);
     out.ocr_blocks = blocks
         .iter()
         .map(|b| {

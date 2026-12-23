@@ -129,7 +129,7 @@ pub fn guide_draft(
                 .px(px(6.))
                 .py(px(2.))
                 .child(
-                    text(if private { masked } else { visible })
+                    text(crate::i18n::t(if private { masked } else { visible }).into_owned())
                         .font_family(MONO_FONT)
                         .text_size(px(11.))
                         .text_color(rgb(fg)),

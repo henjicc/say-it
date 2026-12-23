@@ -69,9 +69,11 @@ pub struct Entry {
     pub path: String,
     pub size_bytes: u64,
     sha256: String,
+    #[serde(default)]
     download: Download,
 }
-#[derive(Deserialize, Clone)]
+#[derive(Deserialize, Default, Clone)]
+#[serde(default)]
 struct Download {
     url: String,
 }
@@ -207,7 +209,21 @@ pub(crate) fn is_version_newer(candidate: &str, current: &str) -> bool {
     semver_newer(candidate, current)
 }
 
-fn validate_extra_manifest(manifest: &Manifest) -> Result<(), String> {
+fn validate_entry_download_url(entry: &Entry) -> Result<(), String> {
+    let parsed = reqwest::Url::parse(&entry.download.url)
+        .map_err(|_| format!("模型文件 {} 的下载地址无效", entry.path))?;
+    if parsed.scheme() != "https"
+        || parsed.host_str().is_none_or(is_forbidden_redirect_host)
+    {
+        return Err(format!("拒绝不安全的模型下载地址：{}", entry.path));
+    }
+    Ok(())
+}
+
+fn validate_manifest_entries(
+    manifest: &Manifest,
+    existing_dir: Option<&Path>,
+) -> Result<(), String> {
     if !is_safe_pack_segment(&manifest.id) {
         return Err("模型包标识无效".into());
     }
@@ -225,15 +241,51 @@ fn validate_extra_manifest(manifest: &Manifest) -> Result<(), String> {
         {
             return Err(format!("模型文件 {} 清单校验失败", file.path));
         }
-        let parsed = reqwest::Url::parse(&file.download.url)
-            .map_err(|_| format!("模型文件 {} 的下载地址无效", file.path))?;
-        if parsed.scheme() != "https"
-            || parsed.host_str().is_none_or(is_forbidden_redirect_host)
-        {
-            return Err(format!("拒绝不安全的模型下载地址：{}", file.path));
+        let already_verified = existing_dir.is_some_and(|dir| {
+            let p = dir.join(&file.path);
+            p.is_file()
+                && fs::metadata(&p).is_ok_and(|m| m.len() == file.size_bytes)
+                && file_sha256_cached(&p).is_ok_and(|h| h.eq_ignore_ascii_case(&file.sha256))
+        });
+        if !already_verified {
+            validate_entry_download_url(file)?;
         }
     }
     Ok(())
+}
+
+fn seed_stage_from_existing(manifest: &Manifest, dest: &Path, stage: &Path) {
+    if !dest.is_dir() {
+        return;
+    }
+    for entry in &manifest.data.files {
+        if safe_model_file_path(&entry.path).is_none() {
+            continue;
+        }
+        let existing = dest.join(&entry.path);
+        let staged = stage.join(&entry.path);
+        if staged.is_file()
+            && fs::metadata(&staged).is_ok_and(|m| m.len() == entry.size_bytes)
+            && file_sha256_cached(&staged).is_ok_and(|h| h.eq_ignore_ascii_case(&entry.sha256))
+        {
+            continue;
+        }
+        if existing.is_file()
+            && fs::metadata(&existing).is_ok_and(|m| m.len() == entry.size_bytes)
+            && file_sha256_cached(&existing).is_ok_and(|h| h.eq_ignore_ascii_case(&entry.sha256))
+        {
+            if let Some(parent) = staged.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            if fs::hard_link(&existing, &staged).is_err() {
+                let _ = fs::copy(&existing, &staged);
+            }
+        }
+    }
+}
+
+fn validate_extra_manifest(manifest: &Manifest) -> Result<(), String> {
+    validate_manifest_entries(manifest, None)
 }
 
 pub(crate) fn partial_path(target: &Path) -> PathBuf {
@@ -980,6 +1032,9 @@ impl Manager {
         }
         manager
     }
+    pub fn refresh_extra_installed(self) {
+        self.extra_installed.set(scan_extra_installed());
+    }
     pub fn any_active(self) -> bool {
         !self.active.with(Vec::is_empty) || !self.extra_progress.with(BTreeMap::is_empty)
     }
@@ -1614,6 +1669,8 @@ fn install(
     let (manifest, raw_manifest_json): (Manifest, Option<String>) = if let Some((m, raw)) =
         job.verified
     {
+        let existing_dest = pack.installed_with(&m, &root);
+        validate_manifest_entries(&m, Some(&existing_dest))?;
         crate::engine::residency::release_pack_blocking(pack);
         (m, raw)
     } else if let Some(upd) = job.update {
@@ -1634,6 +1691,7 @@ fn install(
     fs::create_dir_all(&root).map_err(|e| e.to_string())?;
     let stage = root.join(format!(".part-{}-{}", pack.source().0, manifest.version));
     fs::create_dir_all(&stage).map_err(|e| e.to_string())?;
+    seed_stage_from_existing(&manifest, &dest, &stage);
     let result = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -1692,13 +1750,14 @@ fn install_extra_manifest(
     control: watch::Receiver<Command>,
     report: mpsc::UnboundedSender<u64>,
 ) -> Result<TransferOutcome, String> {
-    validate_extra_manifest(&manifest)?;
     let _write_guard = crate::settings_ext::try_enter_data_write()?;
     let root = model_packs_root().ok_or("无法定位测试版数据目录")?;
     let dest = root.join(format!("{}-{}", manifest.id, manifest.version));
+    validate_manifest_entries(&manifest, Some(&dest))?;
     fs::create_dir_all(&root).map_err(|e| e.to_string())?;
     let stage = root.join(format!(".part-{}-{}", manifest.id, manifest.version));
     fs::create_dir_all(&stage).map_err(|e| e.to_string())?;
+    seed_stage_from_existing(&manifest, &dest, &stage);
     let result = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -1806,6 +1865,7 @@ async fn transfer(
         if file_dest.exists() {
             let _ = fs::remove_file(&file_dest);
         }
+        validate_entry_download_url(entry)?;
         let part_dest = partial_path(&file_dest);
         let mut offset = fs::metadata(&part_dest).map(|m| m.len()).unwrap_or(0);
         if offset > entry.size_bytes {

@@ -419,7 +419,9 @@ fn execution_mode(s: Studio) -> View {
                 Local => {
                     let models = s.available();
                     let mut missing = Vec::new();
-                    if !models.speech.contains(&true) {
+                    if !models.speech.contains(&true)
+                        && !crate::engine::cloud::apple_speech_runtime_available()
+                    {
                         missing.push("本地语音识别");
                     }
                     if !models.text_engine || models.polish.iter().all(|m| *m == Model::Missing) {
@@ -1608,12 +1610,7 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
                                 s.start(Page::Transcript, Source::Live)
                             })
                             .h(px(28.))
-                            .disabled(
-                                busy.is_some()
-                                    || s.prefs.with(|p| {
-                                        p.online_asr(Recognition::File).is_err()
-                                    }),
-                            ),
+                            .disabled(busy.is_some()),
                         }),
                     )
                     .tooltip(line(MEETING_HINT, 12., t.fg)),

@@ -123,9 +123,29 @@ impl Preferences {
         {
             return Err("请重新选择目标语言与音色");
         }
-        self.interpreters()
-            .find(|m| m.id == p.model)
-            .ok_or("请选择可用的同传模型并配置密钥")
+        if let Some(found) = self.interpreters().find(|m| m.id == p.model) {
+            return Ok(found);
+        }
+        // 仅在尚未显式选过同传模型时回落到首个可用连接器；已显式绑定模型但不可用时必须拒绝，避免静默切换至另一家付费插件。
+        if p.model.trim().is_empty() {
+            return self
+                .interpreters()
+                .next()
+                .ok_or("请选择可用的同传模型并配置密钥");
+        }
+        if let Some(rest) = p.model.strip_prefix("plugin:") {
+            let mut parts = rest.splitn(3, ':');
+            if let (Some(ext_id), Some(pinned_digest), Some(_)) =
+                (parts.next(), parts.next(), parts.next())
+                && self
+                    .extensions
+                    .iter()
+                    .any(|e| e.id == ext_id && e.digest != pinned_digest)
+            {
+                return Err("同传插件版本已变化，请重新选择同传模型");
+            }
+        }
+        Err("所选同传模型不可用，请重新选择同传模型")
     }
 }
 
@@ -583,8 +603,9 @@ impl Record {
 mod tests {
     use super::*;
     #[test]
-    fn interpreter_requires_explicit_current_connector_and_cloud_permission() {
+    fn interpreter_auto_selects_default_and_guards_local_mode_and_digest_change() {
         let mut p = Preferences::default();
+        assert!(p.interpreter().is_err());
         p.extensions.push(cloud::wire::Extension {
             id: "example".into(),
             digest: "test".into(),
@@ -595,8 +616,8 @@ mod tests {
             }],
             ..Default::default()
         });
-        assert!(p.interpreter().is_err());
         let id = p.interpreters().next().unwrap().id;
+        assert_eq!(p.interpreter().unwrap().id, id);
         p.interpret.model = id;
         assert!(p.interpreter().is_ok());
         assert!(p.plugin_choices(None).next().is_none());
@@ -604,6 +625,9 @@ mod tests {
         assert!(p.interpreter().is_err());
         p.execution = crate::application::ExecutionMode::Custom;
         p.extensions[0].digest = "other".into();
+        assert!(p.interpreter().is_err());
+        // 原选插件被卸载且存在另一家插件时，绝不静默切换到未选定的付费插件。
+        p.extensions[0].id = "another-paid".into();
         assert!(p.interpreter().is_err());
     }
 

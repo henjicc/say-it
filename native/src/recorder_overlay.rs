@@ -19,6 +19,11 @@ use std::sync::{
 
 static ACTIONS: OnceLock<tokio::sync::mpsc::UnboundedSender<RecorderAction>> = OnceLock::new();
 static VISIBLE: AtomicBool = AtomicBool::new(false);
+static STOPPED_FROM_OVERLAY: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn take_stopped_from_overlay() -> bool {
+    STOPPED_FROM_OVERLAY.swap(false, Ordering::AcqRel)
+}
 
 pub(crate) struct RecorderWindow;
 impl OverlaySpec for RecorderWindow {
@@ -74,13 +79,20 @@ pub fn attach(s: Studio) {
             }
             match action {
                 RecorderAction::Stop => {
+                    if crate::developer::is_preview_recorder() {
+                        crate::developer::clear_preview_recorder();
+                        host::post_if_started::<RecorderWindow>(Command::Hide);
+                        continue;
+                    }
                     if s.busy.get_untracked() == Some((Page::Transcript, Activity::Mic)) {
+                        STOPPED_FROM_OVERLAY.store(true, Ordering::Release);
                         s.stop();
-                        let prefs = s.prefs.get_untracked();
-                        crate::indicator::show_notice(&prefs, "会议录音已停止，正在保存");
                     }
                 }
                 RecorderAction::Moved { x, y } => {
+                    if crate::developer::is_preview_recorder() {
+                        continue;
+                    }
                     s.prefs.update(|p| p.recorder_position = Some((x, y)));
                 }
             }

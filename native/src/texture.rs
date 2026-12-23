@@ -28,7 +28,7 @@ pub fn start(appearance: Memo<CaptionStyle>) {
         data["windowWidth"] = frame.width.into();
         data["windowHeight"] = frame.height.into();
         let anchor = ["bottom", "center", "top"][p.position.min(2)];
-        let offset_y = f64::from(p.offset) / 2.0;
+        let offset_y = (f64::from(area.height.0) * f64::from(p.offset) / 100.0).round();
         spout::set_config(data);
         spout::set_layout(frame.width.into(), frame.height.into(), anchor, offset_y);
     });

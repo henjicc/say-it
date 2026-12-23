@@ -306,9 +306,6 @@ impl Preferences {
                 _ => Recognition::for_source(page, false),
             };
             self.online_asr(usage)?;
-            if page == Page::Captions && matches!(source, Source::Live) && self.style.translate {
-                self.check_translation(true)?;
-            }
             if page == Page::Dictation
                 && self.polish
                 && (self.execution == crate::application::ExecutionMode::Cloud
@@ -397,6 +394,8 @@ pub struct ReplayMetrics {
 }
 
 pub enum Event {
+    SensitiveSession,
+    RawRecognized(String),
     Delivered(Option<crate::delivery::Previous>),
     ClipboardFallback(String),
     IdleStopped {
@@ -466,12 +465,13 @@ pub enum Event {
     Complete(Result<String, String>),
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq)]
 pub(crate) struct LiveTranslateState {
     pub enabled: bool,
     pub source: String,
     pub target: String,
     pub visible_lines: usize,
+    pub prefs: Arc<Preferences>,
 }
 
 impl Default for LiveTranslateState {
@@ -481,6 +481,7 @@ impl Default for LiveTranslateState {
             source: "auto".into(),
             target: "zh".into(),
             visible_lines: 2,
+            prefs: Arc::new(Preferences::default()),
         }
     }
 }
@@ -1383,15 +1384,21 @@ impl Job {
             return self.transform(*task, text);
         }
         if self.page == Page::Captions && matches!(self.source, Source::Live) {
-            if self.settings.style.translate && !self.settings.cloud_captions() {
-                if llm_model(&self.settings, self.settings.subtitle_model()).map(|v| v.1)
-                    != Ok(Model::Current)
-                {
-                    return Err(
-                        "实时翻译需要 SayIt Polish v2.2 模型，请在模型页选择或关闭实时翻译".into(),
-                    );
+            if self.settings.style.translate {
+                if let Err(err) = self.settings.check_translation(true) {
+                    let _ = self.send(Event::TranslationError(err.into()));
+                } else if !self.settings.cloud_captions() {
+                    if llm_model(&self.settings, self.settings.subtitle_model()).map(|v| v.1)
+                        != Ok(Model::Current)
+                    {
+                        let _ = self.send(Event::TranslationError(
+                            "实时翻译需要 SayIt Polish v2.2 模型，请在模型页选择或关闭实时翻译"
+                                .into(),
+                        ));
+                    } else if let Err(err) = engine_path() {
+                        let _ = self.send(Event::TranslationError(err));
+                    }
                 }
-                engine_path()?;
             }
             return std::thread::scope(|scope| {
                 let (tx, rx) = tokio::sync::mpsc::channel(64);
@@ -1429,9 +1436,14 @@ impl Job {
         Event::Complete(self.run())
     }
 
-    pub(crate) fn external(&self, context: DictationContext<'_>) -> Result<Output, String> {
+    pub(crate) fn external(
+        &self,
+        recording: Option<&mut trace::Recording>,
+        original: Option<&mut String>,
+        context: DictationContext<'_>,
+    ) -> Result<Output, String> {
         self.settings.check_source(self.page, &self.source)?;
-        self.recognize(None, None, None, Some(context))
+        self.recognize(None, recording, original, Some(context))
     }
 
     fn recognize(
@@ -1740,15 +1752,18 @@ impl Job {
                 }
                 samples += pcm.len() as u64;
                 let elapsed = samples * 1000 / TARGET_SAMPLE_RATE as u64;
-                if !pcm.is_empty() {
-                    if let Some((last_line, spoken)) = receive(
+                if !pcm.is_empty()
+                    || (self.page == Page::Captions
+                        && matches!(session, recognition::Session::Cloud(_)))
+                {
+                    if let Some((_last_line, spoken)) = receive(
                         session.accept(pcm, elapsed, &self.stop.capture)?,
                         &mut idle_watchdog,
                         elapsed,
                         true,
                     )? {
                         if let Some(cb) = note_transcript_cb {
-                            cb(elapsed, &last_line);
+                            cb(elapsed, &spoken);
                         }
                         if can_speculate_local && !self.stop.requested() {
                             let candidate = if is_local_asr {
@@ -1893,6 +1908,9 @@ impl Job {
         } else {
             raw_spoken.clone()
         };
+        if !raw.trim().is_empty() {
+            let _ = self.send(Event::RawRecognized(raw.clone()));
+        }
         if let Some(snippet) = self.settings.snippet_with_itn(&raw_spoken, is_local_asr) {
             return Ok(Output::Snippet(snippet));
         }
@@ -2076,6 +2094,15 @@ impl Job {
                         // 即使声卡短暂无采样回调，也定时推进空闲自动结束检查。
                         loop {
                             match rx.recv_timeout(Duration::from_millis(250)) {
+                                Ok(pcm) => feed(&mut session, &pcm)?,
+                                Err(mpsc::RecvTimeoutError::Timeout) => feed(&mut session, &[])?,
+                                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                            }
+                        }
+                    } else if self.page == Page::Captions && matches!(self.source, Source::Live) {
+                        // 系统回环静音期可能没有采样回调，仍需定时排空云端返回并推进静音断流计时。
+                        loop {
+                            match rx.recv_timeout(Duration::from_millis(100)) {
                                 Ok(pcm) => feed(&mut session, &pcm)?,
                                 Err(mpsc::RecvTimeoutError::Timeout) => feed(&mut session, &[])?,
                                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -3034,7 +3061,7 @@ impl Job {
             text
         }
     }
-    // 实时识别不能等待翻译。支持运行中动态开关/切换语种、partial 按子句提前分句翻译、
+    // 实时识别不能等待翻译。支持运行中动态开关/切换语种及模型路由、partial 按子句提前分句翻译、
     // 最多 MAX_ACTIVE=8 并发请求与滚出视野取消（对齐主分支 subtitles/translation_queue.rs）。
     fn translate_live(
         &self,
@@ -3042,6 +3069,7 @@ impl Job {
     ) {
         const MAX_ACTIVE: usize = 8;
         let cancel = &self.stop.translation;
+        let fallback_prefs = Arc::new(self.settings.clone());
         let read_state = || -> LiveTranslateState {
             self.stop
                 .live_translate
@@ -3052,96 +3080,142 @@ impl Job {
                     source: self.settings.caption_languages.source.clone(),
                     target: self.settings.caption_languages.target.clone(),
                     visible_lines: self.settings.style.lines.max(1) as usize,
+                    prefs: fallback_prefs.clone(),
                 })
         };
         let mut run = || -> Result<(), String> {
-            if self.settings.cloud_captions() {
-                let is_dedicated = self.settings.dedicated_translation().is_some();
-                if is_dedicated {
-                    // 专用翻译插件进程支持真流式 delta 回调；语言对变化时自动重建进程。
-                    let mut cached_pair: Option<(String, String)> = None;
-                    let mut translator: Option<cloud::Translator<'_>> = None;
-                    while let Some((at, source, kind)) = rx.blocking_recv() {
-                        if cancel.load(Ordering::Acquire) {
-                            break;
-                        }
-                        let st = read_state();
-                        if !st.enabled {
-                            continue;
-                        }
-                        let pair_key = (st.source.clone(), st.target.clone());
-                        if cached_pair.as_ref() != Some(&pair_key) {
-                            translator = None;
+            let dir = self.credentials.clone();
+            let tx_ev = self.tx.clone();
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .map_err(|e| e.to_string())?;
+            let sem = Arc::new(tokio::sync::Semaphore::new(MAX_ACTIVE));
+            let active_tokens: Arc<
+                Mutex<std::collections::VecDeque<(u64, Arc<crate::cancellation::CancellationFlag>)>>,
+            > = Arc::new(Mutex::new(std::collections::VecDeque::new()));
+            let root_cancel = cancel.clone();
+            let cancel_active = |tokens: &Arc<
+                Mutex<std::collections::VecDeque<(u64, Arc<crate::cancellation::CancellationFlag>)>>,
+            >| {
+                if let Ok(mut guard) = tokens.lock() {
+                    while let Some((_, tok)) = guard.pop_front() {
+                        tok.store(true, Ordering::Release);
+                    }
+                }
+            };
+            let sdk_translator: Arc<
+                Mutex<Option<((String, String, String), cloud::Translator<'static>)>>,
+            > = Arc::new(Mutex::new(None));
+            let mut local_client: Option<(PathBuf, LocalModel<'_>)> = None;
+            let mut last_llm_route: Option<(String, String, String)> = None;
+
+            rt.block_on(async {
+                while let Some((at, source, kind)) = rx.recv().await {
+                    if root_cancel.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let st = read_state();
+                    if !st.enabled {
+                        cancel_active(&active_tokens);
+                        last_llm_route = None;
+                        continue;
+                    }
+                    let prefs = &st.prefs;
+                    if prefs.cloud_captions() {
+                        local_client = None;
+                        if let Some(choice) = prefs.dedicated_translation() {
+                            cancel_active(&active_tokens);
+                            last_llm_route = None;
+                            let key = (choice.id, st.source.clone(), st.target.clone());
+                            let sdk_slot = sdk_translator.clone();
+                            let prefs_clone = Arc::clone(prefs);
+                            let dir_clone = dir.clone();
+                            let rc = root_cancel.clone();
+                            let ev = tx_ev.clone();
                             let langs = crate::templates::Languages {
                                 source: st.source,
                                 target: st.target,
                             };
-                            match cloud::Translator::open_with_languages(self, cancel, langs) {
-                                Ok(t) => {
-                                    cached_pair = Some(pair_key);
-                                    translator = Some(t);
+                            let mut sdk_job = tokio::task::spawn_blocking(move || -> Result<Option<String>, String> {
+                                let mut guard = sdk_slot.lock().map_err(|_| "翻译器状态锁定失败".to_owned())?;
+                                if guard.as_ref().map(|(k, _)| k) != Some(&key) {
+                                    *guard = None;
+                                    let tr = cloud::Translator::open_sdk_with_prefs(
+                                        &prefs_clone,
+                                        dir_clone.as_deref(),
+                                        &rc,
+                                        langs,
+                                        true,
+                                    )
+                                    .map_err(|e| format!("实时翻译配置无效：{e}"))?;
+                                    *guard = Some((key, tr));
                                 }
-                                Err(err) => {
-                                    let _ = self.send(Event::TranslationError(format!(
-                                        "实时翻译配置无效：{err}"
-                                    )));
-                                    continue;
+                                let Some((_, tr)) = guard.as_ref() else {
+                                    return Ok(None);
+                                };
+                                match tr.translate_streaming(&source, &rc, |partial| {
+                                    let line = partial.lines().collect::<Vec<_>>().join(" ");
+                                    let _ = ev.send(Event::TranslationPartial(at, line, kind));
+                                }) {
+                                    Ok(value) => Ok(Some(value.lines().collect::<Vec<_>>().join(" "))),
+                                    Err(err) => {
+                                        *guard = None;
+                                        Err(format!("单句翻译失败，后续将自动重试：{err}"))
+                                    }
                                 }
-                            }
-                        }
-                        if let Some(tr) = translator.as_ref() {
-                            match tr.translate_streaming(&source, cancel, |partial| {
-                                let line = partial.lines().collect::<Vec<_>>().join(" ");
-                                let _ = self.send(Event::TranslationPartial(at, line, kind));
-                            }) {
-                                Ok(value) => {
-                                    let text = value.lines().collect::<Vec<_>>().join(" ");
-                                    self.send(Event::Translation(at, text, kind))?;
+                            });
+                            let outcome = tokio::select! {
+                                biased;
+                                _ = root_cancel.cancelled() => break,
+                                res = &mut sdk_job => res,
+                            };
+                            match outcome {
+                                Ok(Ok(Some(text))) => {
+                                    if read_state().enabled && !root_cancel.load(Ordering::Acquire) {
+                                        let _ = tx_ev.send(Event::Translation(at, text, kind));
+                                    }
                                 }
-                                Err(err) if !cancel.load(Ordering::Acquire) => {
-                                    // 丢弃异常退出的专用翻译进程，下一句按需重建以真正恢复。
-                                    translator = None;
-                                    cached_pair = None;
-                                    let _ = self.send(Event::TranslationError(format!(
-                                        "单句翻译失败，后续将自动重试：{err}"
-                                    )));
+                                Ok(Ok(None)) => {}
+                                Ok(Err(err)) if !root_cancel.load(Ordering::Acquire) => {
+                                    let _ = tx_ev.send(Event::TranslationError(err));
                                 }
+                                Ok(Err(_)) => break,
                                 Err(_) => break,
                             }
-                        }
-                    }
-                    return Ok(());
-                }
-                // 在线 LLM 翻译支持最多 MAX_ACTIVE=8 并发执行，并取消滚出视野的过期任务；
-                // 服务解析延后到实际开启翻译且收到文本时执行，关闭翻译启动字幕时不会误报错。
-                let prefs = self.settings.clone();
-                let dir = self.credentials.clone();
-                let tx_ev = self.tx.clone();
-                let rt = tokio::runtime::Builder::new_multi_thread()
-                    .worker_threads(2)
-                    .enable_all()
-                    .build()
-                    .map_err(|e| e.to_string())?;
-                let sem = Arc::new(tokio::sync::Semaphore::new(MAX_ACTIVE));
-                let active_tokens: Arc<
-                    Mutex<std::collections::VecDeque<(u64, Arc<crate::cancellation::CancellationFlag>)>>,
-                > = Arc::new(Mutex::new(std::collections::VecDeque::new()));
-                let root_cancel = cancel.clone();
-                rt.block_on(async {
-                    while let Some((at, source, kind)) = rx.recv().await {
-                        if root_cancel.load(Ordering::Acquire) {
-                            break;
-                        }
-                        let st = read_state();
-                        if !st.enabled {
                             continue;
                         }
-                        let Some(svc) = self.settings.service(Task::Translate).cloned() else {
+                        if let Ok(mut guard) = sdk_translator.lock() {
+                            *guard = None;
+                        }
+                        let Some(svc) = prefs.service(Task::Translate).cloned() else {
+                            cancel_active(&active_tokens);
+                            last_llm_route = None;
                             let _ = tx_ev.send(Event::TranslationError("请先选择翻译服务".into()));
                             continue;
                         };
+                        let route_key = (svc.id.clone(), st.source.clone(), st.target.clone());
+                        if last_llm_route.as_ref() != Some(&route_key) {
+                            cancel_active(&active_tokens);
+                            last_llm_route = Some(route_key);
+                        }
+                        let supported = prefs.translation_targets(true);
+                        if st.source != "auto" && !supported.contains(&st.source.as_str()) {
+                            let _ = tx_ev.send(Event::TranslationError(
+                                "当前翻译模型不支持所选源语言，请重新选择".into(),
+                            ));
+                            continue;
+                        }
+                        if !supported.contains(&st.target.as_str()) {
+                            let _ = tx_ev.send(Event::TranslationError(
+                                "当前翻译模型不支持所选目标语言，请重新选择".into(),
+                            ));
+                            continue;
+                        }
                         let max_keep = (st.visible_lines.max(2) * 3).max(MAX_ACTIVE);
-                        let task_cancel = Arc::new(crate::cancellation::CancellationFlag::new(false));
+                        let task_cancel =
+                            Arc::new(crate::cancellation::CancellationFlag::new(false));
                         if let Ok(mut guard) = active_tokens.lock() {
                             while guard.len() >= max_keep {
                                 if let Some((_, old)) = guard.pop_front() {
@@ -3158,10 +3232,11 @@ impl Job {
                                 Err(_) => break,
                             }
                         };
-                        let p_clone = prefs.clone();
+                        let p_clone = Arc::clone(prefs);
                         let dir_clone = dir.clone();
                         let ev = tx_ev.clone();
                         let rc = root_cancel.clone();
+                        let state_check = self.stop.live_translate.clone();
                         let src_lang = st.source;
                         let dst_lang = st.target;
                         tokio::spawn(async move {
@@ -3189,7 +3264,14 @@ impl Job {
                                     &task_cancel,
                                 ) => r,
                             };
-                            if rc.load(Ordering::Acquire) || task_cancel.load(Ordering::Acquire) {
+                            let still_enabled = state_check
+                                .lock()
+                                .map(|g| g.enabled)
+                                .unwrap_or(false);
+                            if !still_enabled
+                                || rc.load(Ordering::Acquire)
+                                || task_cancel.load(Ordering::Acquire)
+                            {
                                 return;
                             }
                             match res {
@@ -3205,24 +3287,16 @@ impl Job {
                                 }
                             }
                         });
+                        continue;
                     }
-                    if let Ok(guard) = active_tokens.lock() {
-                        for (_, tok) in guard.iter() {
-                            tok.store(true, Ordering::Release);
-                        }
+                    // 本地实时翻译分支：动态检查最新本地模型与引擎，异常仅发 TranslationError 而不中止字幕。
+                    cancel_active(&active_tokens);
+                    last_llm_route = None;
+                    if let Ok(mut guard) = sdk_translator.lock() {
+                        *guard = None;
                     }
-                });
-                return Ok(());
-            }
-            let runtime = local_runtime()?;
-            let mut client: Option<LocalModel<'_>> = None;
-            runtime.block_on(async {
-                while let Some((start, source, kind)) = rx.recv().await {
-                    if cancel.load(Ordering::Acquire) {
-                        break;
-                    }
-                    let st = read_state();
-                    if !st.enabled {
+                    if prefs.execution == crate::application::ExecutionMode::Cloud {
+                        let _ = tx_ev.send(Event::TranslationError("请先选择可用的翻译模型".into()));
                         continue;
                     }
                     let langs = crate::templates::Languages {
@@ -3232,29 +3306,45 @@ impl Job {
                     let (from, to) = match langs.local_languages() {
                         Ok(pair) => pair,
                         Err(e) => {
-                            let _ = self.send(Event::TranslationError(e));
+                            let _ = tx_ev.send(Event::TranslationError(e));
                             continue;
                         }
                     };
-                    if client.is_none() {
-                        let (model, kind) = llm_model(&self.settings, self.settings.subtitle_model())?;
-                        if kind != Model::Current {
-                            let _ = self.send(Event::TranslationError(
-                                "实时翻译需要 SayIt Polish v2.2 模型".into(),
-                            ));
+                    let (model_path, model_kind) = match llm_model(prefs, prefs.subtitle_model()) {
+                        Ok(pair) => pair,
+                        Err(err) => {
+                            let _ = tx_ev.send(Event::TranslationError(err));
                             continue;
                         }
-                        client = Some(LocalModel::open(model, cancel).await?);
+                    };
+                    if model_kind != Model::Current {
+                        let _ = tx_ev.send(Event::TranslationError(
+                            "实时翻译需要 SayIt Polish v2.2 模型，请在模型页选择或关闭实时翻译"
+                                .into(),
+                        ));
+                        continue;
+                    }
+                    if local_client.as_ref().map(|(p, _)| p) != Some(&model_path) {
+                        local_client = None;
+                        match LocalModel::open(model_path.clone(), &root_cancel).await {
+                            Ok(client) => local_client = Some((model_path, client)),
+                            Err(err) if !root_cancel.load(Ordering::Acquire) => {
+                                let _ = tx_ev.send(Event::TranslationError(err));
+                                continue;
+                            }
+                            Err(_) => break,
+                        }
                     }
                     let (head, body, tail) = prompt::subtitle_translate_prompt(&source, from, to);
-                    if let Some(c) = client.as_mut() {
+                    if let Some((_, c)) = local_client.as_mut() {
                         match c.generate(&source, &head, &body, &tail).await {
                             Ok(value) => {
                                 let line = value.lines().collect::<Vec<_>>().join(" ");
-                                self.send(Event::Translation(start, line, kind))?;
+                                let _ = tx_ev.send(Event::Translation(at, line, kind));
                             }
-                            Err(err) if !cancel.load(Ordering::Acquire) => {
-                                let _ = self.send(Event::TranslationError(format!(
+                            Err(err) if !root_cancel.load(Ordering::Acquire) => {
+                                local_client = None;
+                                let _ = tx_ev.send(Event::TranslationError(format!(
                                     "单句翻译失败，后续将自动重试：{err}"
                                 )));
                             }
@@ -3262,8 +3352,13 @@ impl Job {
                         }
                     }
                 }
-                Ok::<(), String>(())
-            })
+                if let Ok(guard) = active_tokens.lock() {
+                    for (_, tok) in guard.iter() {
+                        tok.store(true, Ordering::Release);
+                    }
+                }
+            });
+            Ok(())
         };
         if let Err(error) = run()
             && !cancel.load(Ordering::Acquire)
@@ -3702,7 +3797,7 @@ mod tests {
         assert!(stop.requested());
     }
     #[test]
-    fn unsupported_live_translation_stops_before_audio_capture() {
+    fn unsupported_live_translation_reports_error_without_blocking_captions() {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let mut settings = Preferences::default();
         settings.models = std::env::temp_dir()
@@ -3726,8 +3821,19 @@ mod tests {
             tx,
         };
         job.stop.request();
-        assert!(job.run().unwrap_err().contains("v2.2"));
-        assert!(rx.try_recv().is_err());
+        let result = job.run();
+        if let Err(err) = result {
+            assert!(!err.contains("v2.2"), "翻译不可用不应直接阻断实时字幕: {err}");
+        }
+        let mut saw_translation_error = false;
+        while let Ok(ev) = rx.try_recv() {
+            if let Event::TranslationError(msg) = ev
+                && msg.contains("v2.2")
+            {
+                saw_translation_error = true;
+            }
+        }
+        assert!(saw_translation_error, "应通过 TranslationError 发出非阻塞提示");
     }
     #[test]
     #[ignore = "需要本机 Paraformer 文件和运行库"]

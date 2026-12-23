@@ -113,7 +113,6 @@ impl Preferences {
         ))
     }
     // 只在听写任务的设置副本上解析场景，不把进程名或路径带入模型请求。
-    #[cfg(any(windows, test))]
     pub fn apply_scene(&mut self, app: &str) {
         let scene = scene_apps::resolve_app_scene(app, Some(&self.scene_overrides));
         self.level = self.scene_level(Group::from_scene(scene));

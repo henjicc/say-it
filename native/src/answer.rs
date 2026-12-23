@@ -7,8 +7,8 @@ use crate::{
 use nsh_core::prelude::*;
 use sayit_overlay_core::{
     answer::{
-        Answer, AnswerAction, AnswerStep, AnswerView, Citation, Command, HistoryItem, MotionKind,
-        PermissionPrompt, StepState, Turn,
+        Answer, AnswerAction, AnswerStep, AnswerView, CapsuleAnchor, CapsulePhase, Citation,
+        Command, HistoryItem, MotionKind, PermissionPrompt, StepState, Turn,
     },
     assistant_dock::{
         AssistantDock, DockAction, DockBubble, DockCommand, DockEdge, DockStatus, MAX_BUBBLES,
@@ -56,16 +56,14 @@ impl OverlaySpec for Card {
     type Action = AnswerAction;
     type Model<T: TextEngine + 'static> = Answer<T::Layout>;
     fn model<T: TextEngine + 'static>(dpi: u32, look: &Look) -> Answer<T::Layout> {
-        Answer::new(dpi, look)
-            .with_voice_draft()
-            .with_draft_switch(|from, draft, to| {
-                ACTIVE_CARD.with(|id| id.replace(to.into()));
-                dispatch(Action::Switch {
-                    from: from.into(),
-                    draft: draft.into(),
-                    to: to.into(),
-                });
-            })
+        Answer::new(dpi, look).with_draft_switch(|from, draft, to| {
+            ACTIVE_CARD.with(|id| id.replace(to.into()));
+            dispatch(Action::Switch {
+                from: from.into(),
+                draft: draft.into(),
+                to: to.into(),
+            });
+        })
     }
     fn dispatch(action: AnswerAction) {
         dispatch(Action::Card(
@@ -98,7 +96,14 @@ fn post(command: Command) {
 fn hide_dock() {
     host::post_if_started::<Dock>(DockCommand::HideImmediate)
 }
-pub(crate) fn look(dark: bool, colors: crate::application::Colors) -> Look {
+fn set_dock_add_hidden(hidden: bool) {
+    host::post_if_started::<Dock>(DockCommand::SetAddHidden(hidden))
+}
+pub(crate) fn look(
+    dark: bool,
+    colors: crate::application::Colors,
+    orb: &crate::application::OrbAppearance,
+) -> Look {
     #[cfg(target_os = "macos")]
     let mut look = Look::MACOS_DEFAULT;
     #[cfg(not(target_os = "macos"))]
@@ -113,6 +118,21 @@ pub(crate) fn look(dark: bool, colors: crate::application::Colors) -> Look {
     look.theme.tone = if dark { Tone::Dark } else { Tone::Light };
     look.theme.accent = rgb(colors.accent);
     look.theme.custom_background = Some(rgb(crate::widgets::Theme::resolve(colors, dark).bg));
+    #[cfg(target_os = "macos")]
+    {
+        use sayit_overlay_core::look::{Glass, GlassMaterial};
+        look.glass = orb.glass_enabled.then(|| Glass {
+            material: match orb.glass_material.as_str() {
+                "underWindow" | "underWindowBackground" => GlassMaterial::UnderWindow,
+                "content" | "popover" => GlassMaterial::Content,
+                _ => GlassMaterial::Sidebar,
+            },
+            tint_percent: orb.glass_tint.clamp(0, 40) as u8,
+            border_percent: orb.glass_border.clamp(0, 30) as u8,
+        });
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = orb;
     look
 }
 
@@ -136,6 +156,7 @@ fn monitor() -> Result<Monitor, String> {
 enum Mode {
     #[default]
     Closed,
+    Capsule,
     Open,
     Folding,
     Folded,
@@ -153,6 +174,7 @@ enum Pending {
 struct Parked {
     view: AnswerView,
     unread: bool,
+    history_id: Option<uuid::Uuid>,
     service: Option<Service>,
     acp_session: Option<crate::engine::AcpResumeInfo>,
     screen_target: Option<crate::context::ScreenCaptureTarget>,
@@ -175,7 +197,9 @@ pub struct Session {
     steers: Vec<String>,
     view: AnswerView,
     unread: bool,
+    history_id: Option<uuid::Uuid>,
     voice_hotkey: bool,
+    capsule_from_dock_add: bool,
     last_anchor: Option<(i32, i32)>,
     service: Option<Service>,
     acp_session: Option<crate::engine::AcpResumeInfo>,
@@ -277,6 +301,7 @@ impl Session {
         self.parked.push(Parked {
             view: std::mem::take(&mut self.view),
             unread: std::mem::take(&mut self.unread),
+            history_id: self.history_id.take(),
             service: self.service.take(),
             acp_session: self.acp_session.take(),
             screen_target: self.screen_target.take(),
@@ -318,14 +343,24 @@ impl Session {
                 return;
             }
         };
-        let (tts, vision_supported, vision_authorized, web_supported) = s.prefs.with_untracked(|p| {
-            (
-                self.supports_speech(p),
-                self.supports_vision(p),
-                self.vision_authorized(p),
-                self.supports_web(p),
-            )
-        });
+        let (tts, vision_supported, vision_authorized, web_supported, hotkey) =
+            s.prefs.with_untracked(|p| {
+                let key = p
+                    .shortcuts
+                    .0
+                    .first()
+                    .map(|b| b.key.as_str())
+                    .filter(|k| !k.trim().is_empty())
+                    .map(crate::shortcuts::label);
+                (
+                    self.supports_speech(p),
+                    self.supports_vision(p),
+                    self.vision_authorized(p),
+                    self.supports_web(p),
+                    key,
+                )
+            });
+        self.view.hotkey = hotkey;
         self.view.tts_supported = tts;
         self.view.vision_supported = vision_supported;
         if !vision_authorized {
@@ -337,6 +372,8 @@ impl Session {
         }
         self.view.can_insert = self.compute_can_insert();
         self.unread = false;
+        self.capsule_from_dock_add = false;
+        set_dock_add_hidden(false);
         self.monitor = Some(m);
         let mut pointer = self.last_anchor.unwrap_or(m.pointer);
         let mut motion = MotionKind::Appear;
@@ -374,12 +411,91 @@ impl Session {
             self.history(s)
         }
     }
+    pub(crate) fn show_capsule(&mut self, s: Studio, phase: CapsulePhase, text: &str) {
+        if s.preview {
+            return;
+        }
+        if self.capsule_from_dock_add && self.mode == Mode::Capsule {
+            self.update_capsule(phase, text);
+            return;
+        }
+        let Ok(m) = monitor() else {
+            return;
+        };
+        self.monitor = Some(m);
+        self.mode = Mode::Capsule;
+        self.focused = false;
+        post(Command::ShowCapsule {
+            phase,
+            text: text.to_owned(),
+            pointer: m.pointer,
+            work: m.work,
+            anchor: CapsuleAnchor::CursorLeft,
+        });
+    }
+    pub(crate) fn show_capsule_from_dock_add(
+        &mut self,
+        s: Studio,
+        add_rect: PxRect,
+        grow_left: bool,
+    ) {
+        if s.preview {
+            return;
+        }
+        let center = (
+            add_rect.x + add_rect.width / 2,
+            add_rect.y + add_rect.height / 2,
+        );
+        let work = self
+            .monitor
+            .map(|m| m.work)
+            .or_else(|| monitor().ok().map(|m| m.work))
+            .unwrap_or_default();
+        if self.monitor.is_none()
+            && let Ok(m) = monitor()
+        {
+            self.monitor = Some(m);
+        }
+        self.mode = Mode::Capsule;
+        self.capsule_from_dock_add = true;
+        self.focused = false;
+        set_dock_add_hidden(true);
+        post(Command::ShowCapsule {
+            phase: CapsulePhase::Listening,
+            text: String::new(),
+            pointer: center,
+            work,
+            anchor: CapsuleAnchor::DockAdd {
+                add_rect,
+                grow_left,
+            },
+        });
+    }
+    pub(crate) fn update_capsule(&self, phase: CapsulePhase, text: &str) {
+        if self.mode == Mode::Capsule {
+            post(Command::UpdateCapsule {
+                phase,
+                text: text.to_owned(),
+            });
+        }
+    }
+    pub(crate) fn hide_capsule_if_active(&mut self) {
+        if self.mode == Mode::Capsule {
+            self.mode = Mode::Closed;
+            self.capsule_from_dock_add = false;
+            set_dock_add_hidden(false);
+            post(Command::Hide(MotionKind::Appear));
+        }
+    }
+    pub(crate) fn is_capsule(&self) -> bool {
+        self.mode == Mode::Capsule
+    }
     fn history(&self, s: Studio) {
         post(Command::SetHistory(s.history.questions()))
     }
     fn update(&self) {
         match self.mode {
-            Mode::Closed => (),
+            Mode::Closed | Mode::Capsule => (),
             Mode::Folded => self.sync_dock(),
             _ => post(Command::Update(self.view.clone())),
         }
@@ -429,6 +545,8 @@ impl Session {
         if self.mode != Mode::Open || self.pending == Pending::Voice || self.inserting {
             return;
         }
+        self.capsule_from_dock_add = false;
+        set_dock_add_hidden(false);
         if let Some(m) = self.monitor {
             self.mode = Mode::Folding;
             post(Command::FoldTo {
@@ -440,6 +558,8 @@ impl Session {
     fn close(&mut self, s: Studio) {
         self.cancel_pending_insert();
         self.stop_speech();
+        self.capsule_from_dock_add = false;
+        set_dock_add_hidden(false);
         if let Some(flag) = self.ask_cancel.take() {
             flag.store(true, std::sync::atomic::Ordering::Release);
             self.pending = Pending::None;
@@ -460,6 +580,7 @@ impl Session {
         self.acp_session = None;
         self.screen_target = None;
         self.insert_target = None;
+        self.history_id = None;
         self.previous = None;
         self.mode = Mode::Closed;
         self.view = AnswerView::default();
@@ -490,6 +611,7 @@ impl Session {
     ) {
         self.cancel_pending_insert();
         self.service = s.prefs.with_untracked(|p| p.service(Task::Ask).cloned());
+        self.history_id = None;
         self.acp_session = None;
         self.step_ids.clear();
         self.queued_permissions.clear();
@@ -499,6 +621,13 @@ impl Session {
         self.view.is_blank = true;
         self.view.can_follow_up = self.service.is_some();
         s.prefs.with_untracked(|p| {
+            self.view.hotkey = p
+                .shortcuts
+                .0
+                .first()
+                .map(|b| b.key.as_str())
+                .filter(|k| !k.trim().is_empty())
+                .map(crate::shortcuts::label);
             let vision = self.supports_vision(p);
             let vision_ok = self.vision_authorized(p);
             let web = self.supports_web(p);
@@ -582,7 +711,7 @@ impl Session {
             self.acp_session = Some(info);
         }
     }
-    pub fn step(&mut self, id: String, title: String, active: bool) {
+    pub fn step(&mut self, s: Option<Studio>, id: String, title: String, active: bool) {
         if !matches!(self.pending, Pending::Question | Pending::FollowUp) {
             return;
         }
@@ -612,7 +741,11 @@ impl Session {
             self.step_ids.push(key);
             self.view.steps.push(AnswerStep { label, state });
         }
-        if self.mode == Mode::Open || self.mode == Mode::Expanding {
+        if self.mode == Mode::Capsule {
+            if let Some(studio) = s {
+                self.show(studio, false, None);
+            }
+        } else if self.mode == Mode::Open || self.mode == Mode::Expanding {
             self.update();
         }
     }
@@ -630,10 +763,12 @@ impl Session {
         } else {
             self.queued_permissions.push_back(prompt);
         }
-        // 自动折叠为停靠气泡后收到敏感工具审批请求时，必须自动展开聚焦以便用户及时确认。
+        // 自动折叠为停靠气泡或仍在紧凑胶囊态收到敏感工具审批请求时，必须自动展开聚焦以便用户及时确认。
         if self.mode == Mode::Folded {
             let origin = self.monitor.map(|m| self.target(m));
             self.show(s, false, origin);
+        } else if self.mode == Mode::Capsule {
+            self.show(s, false, None);
         } else {
             self.update();
         }
@@ -683,19 +818,30 @@ impl Session {
         true
     }
 
-    pub fn manual(&mut self, s: Studio, text: &str) -> Result<(), String> {
+    pub fn manual(&mut self, s: Studio, text: &str, use_capsule: bool) -> Result<(), String> {
         let targets = s.take_pending_ask_targets();
-        self.park()?;
+        let was_capsule = self.mode == Mode::Capsule;
+        if !was_capsule {
+            self.park()?;
+        }
         if let Some((screen, insert)) = targets {
             self.blank_with_targets(s, screen, insert);
-        } else {
+        } else if !was_capsule {
             self.blank_with_targets(s, crate::context::capture_screen_target(), None);
         }
         self.view.is_blank = false;
         self.view.question = Some(text.into());
         self.view.streaming = true;
         self.pending = Pending::Question;
-        self.show(s, false, None);
+        if use_capsule || was_capsule {
+            if was_capsule {
+                self.update_capsule(CapsulePhase::Thinking, text);
+            } else {
+                self.show_capsule(s, CapsulePhase::Thinking, text);
+            }
+        } else {
+            self.show(s, false, None);
+        }
         Ok(())
     }
 
@@ -874,14 +1020,18 @@ impl Session {
         Ok(Source::Text(Task::Ask, prompt))
     }
 
-    pub fn append(&mut self, delta: &str, notes: &str) {
+    pub fn append(&mut self, s: Option<Studio>, delta: &str, notes: &str) {
         if matches!(self.pending, Pending::Question | Pending::FollowUp) {
             self.view.text.push_str(delta);
             self.view.reasoning.push_str(notes);
             if delta.contains("http") || delta.contains("](") || delta.contains(')') {
                 self.view.citations = extract_citations(&self.view.text);
             }
-            if self.mode == Mode::Open || self.mode == Mode::Expanding {
+            if self.mode == Mode::Capsule && (!delta.is_empty() || !notes.is_empty()) {
+                if let Some(studio) = s {
+                    self.show(studio, false, None);
+                }
+            } else if self.mode == Mode::Open || self.mode == Mode::Expanding {
                 self.update()
             }
         }
@@ -889,16 +1039,22 @@ impl Session {
 
     pub fn partial(&self, text: &str) {
         if self.pending == Pending::Voice {
-            post(Command::Voice {
-                active: true,
-                text: text.into(),
-                hotkey: self.voice_hotkey,
-            })
+            if self.mode == Mode::Capsule {
+                self.update_capsule(CapsulePhase::Listening, text);
+            } else {
+                post(Command::Voice {
+                    active: true,
+                    text: text.into(),
+                    hotkey: self.voice_hotkey,
+                })
+            }
+        } else if self.mode == Mode::Capsule {
+            self.update_capsule(CapsulePhase::Listening, text);
         }
     }
 
     pub fn level(&self, peak: f32) {
-        if self.pending == Pending::Voice {
+        if self.pending == Pending::Voice || self.mode == Mode::Capsule {
             post(Command::Level(peak))
         }
     }
@@ -930,11 +1086,14 @@ impl Session {
             Pending::Discard => return true,
             Pending::Voice => {
                 self.voice_hotkey = false;
-                post(Command::Voice {
-                    active: false,
-                    text: String::new(),
-                    hotkey: false,
-                });
+                let from_capsule = self.mode == Mode::Capsule;
+                if !from_capsule {
+                    post(Command::Voice {
+                        active: false,
+                        text: String::new(),
+                        hotkey: false,
+                    });
+                }
                 if !cancelled {
                     match result {
                         Ok(text) => {
@@ -944,6 +1103,19 @@ impl Session {
                                 && self.service.is_some()
                             {
                                 let followup = trimmed.to_owned();
+                                if from_capsule {
+                                    self.view.is_blank = false;
+                                    self.view.question = Some(followup.clone());
+                                    self.view.streaming = true;
+                                    self.pending = Pending::Question;
+                                    self.update_capsule(CapsulePhase::Thinking, &followup);
+                                    spawn(async move {
+                                        if !s.exiting.get() {
+                                            spawn_ask_for_active(s, s.prefs.get_untracked(), followup);
+                                        }
+                                    });
+                                    return true;
+                                }
                                 spawn(async move {
                                     if s.exiting.get() {
                                         return;
@@ -965,15 +1137,24 @@ impl Session {
                                         }
                                     }
                                 });
+                            } else if from_capsule {
+                                self.close(s);
                             } else {
                                 post(Command::Paste(text.clone()));
                             }
                         }
                         Err(e) => {
-                            self.view.error = Some(e.clone());
-                            self.update();
+                            if from_capsule {
+                                self.view.error = Some(e.clone());
+                                self.show(s, false, None);
+                            } else {
+                                self.view.error = Some(e.clone());
+                                self.update();
+                            }
                         }
                     }
+                } else if from_capsule {
+                    self.close(s);
                 }
                 return true;
             }
@@ -1029,7 +1210,11 @@ impl Session {
                         if let Ok(json) = serde_json::to_string(&meta) {
                             record.assistant_meta = json;
                         }
-                        s.history.insert(record, true, s.message);
+                        if let Some(existing_id) = self.history_id {
+                            record.id = existing_id;
+                        }
+                        let saved_id = s.history.upsert_record(record, true, s.message);
+                        self.history_id = Some(saved_id);
                     }
                     if self.view.tts_supported
                         && s.prefs.with_untracked(|p| p.auto_speak())
@@ -1044,11 +1229,20 @@ impl Session {
                     };
                     if let Some(draft) = self.failed(reason)
                         && self.mode != Mode::Closed
+                        && self.mode != Mode::Capsule
                     {
                         post(Command::RestoreDraft(draft))
                     }
                 }
-                self.update();
+                if self.mode == Mode::Capsule {
+                    if cancelled && result.is_err() {
+                        self.close(s);
+                    } else {
+                        self.show(s, false, None);
+                    }
+                } else {
+                    self.update();
+                }
                 return cancelled || result.is_ok() || pending == Pending::FollowUp;
             }
         }
@@ -1094,7 +1288,11 @@ impl Session {
                 self.mode = Mode::Open;
                 self.sync_dock();
             }
-            ExpandCapsule => {}
+            ExpandCapsule => {
+                if self.mode == Mode::Capsule {
+                    self.show(s, false, None);
+                }
+            }
             SetPinned(pinned) => {
                 self.view.pinned = pinned;
                 self.update();
@@ -1104,9 +1302,11 @@ impl Session {
                 let record = s.history.question(&id).ok_or("该条历史记录已不可用")?;
                 self.park()?;
                 self.blank(s);
+                self.history_id = Some(record.id);
                 self.view.is_blank = false;
                 self.view.question = Some(record.source);
                 self.view.text = record.text;
+                self.view.citations = extract_citations(&self.view.text);
                 let parsed_meta = (!record.assistant_meta.is_empty())
                     .then(|| {
                         serde_json::from_str::<crate::history::AssistantConversationMeta>(
@@ -1451,6 +1651,23 @@ impl Session {
         }
         Ok(None)
     }
+    pub fn pending_voice(&self) -> bool {
+        self.pending == Pending::Voice || self.mode == Mode::Capsule
+    }
+
+    pub fn cancel_voice_capsule(&mut self, s: Studio) {
+        if self.pending == Pending::Voice {
+            self.pending = Pending::None;
+        }
+        self.voice_hotkey = false;
+        self.hide_capsule_if_active();
+        set_dock_add_hidden(false);
+        if self.mode == Mode::Closed {
+            self.sync_dock();
+        }
+        let _ = s;
+    }
+
     fn dock(&mut self, s: Studio, action: DockAction) {
         match action {
             DockAction::BoundsChanged {
@@ -1480,9 +1697,14 @@ impl Session {
                 let count = self.parked.len() + usize::from(self.mode == Mode::Folded);
                 let rect = predict_dock_pill_screen_rect(pos, edge, m.work, count, i, m.scale);
                 let item = self.parked.remove(i);
-                let _ = self.park();
+                if let Err(err) = self.park() {
+                    self.parked.insert(i, item);
+                    s.message.set(err);
+                    return;
+                }
                 self.view = item.view;
                 self.unread = false;
+                self.history_id = item.history_id;
                 self.service = item.service;
                 self.acp_session = item.acp_session;
                 self.screen_target = item.screen_target;
@@ -1516,9 +1738,56 @@ impl Session {
                 self.drafts.remove(&id);
                 self.sync_dock();
             }
-            DockAction::NewSession { add_rect, .. }
-                if self.pending != Pending::Voice && !self.inserting =>
-            {
+            DockAction::NewSession {
+                add_rect,
+                anchored_left,
+            } if self.pending != Pending::Voice && !self.inserting => {
+                let can_voice = s.busy.get_untracked().is_none()
+                    && s.prefs.with_untracked(|p| {
+                        p.service(Task::Ask).is_some()
+                            && p.online_asr(Recognition::Dictation).is_ok()
+                    });
+                if can_voice {
+                    if let Err(e) = self.park() {
+                        s.message.set(e);
+                        return;
+                    }
+                    self.blank_with_targets(s, None, None);
+                    self.pending = Pending::Voice;
+                    self.voice_hotkey = false;
+                    self.show_capsule_from_dock_add(s, add_rect, !anchored_left);
+                    // 后台异步捕获原前台窗口与输入框身份，不阻塞胶囊原位变身和开麦录音。
+                    let sid = self.view.session_id.clone();
+                    spawn(async move {
+                        let targets = nsh_core::element::blocking(|| {
+                            (
+                                crate::context::capture_screen_target(),
+                                crate::delivery::capture_verified_input_target(),
+                            )
+                        })
+                        .await
+                        .unwrap_or((None, None));
+                        if s.exiting.get() {
+                            return;
+                        }
+                        s.answer.with(|c| {
+                            if c.view.session_id == sid {
+                                c.screen_target = targets.0;
+                                c.insert_target = targets.1;
+                                let vision_ok =
+                                    s.prefs.with_untracked(|p| c.vision_authorized(p));
+                                c.view.has_screen = vision_ok && c.screen_target.is_some();
+                                c.view.can_insert = c.compute_can_insert();
+                            }
+                        });
+                    });
+                    spawn(async move {
+                        if !s.exiting.get() {
+                            s.start(Page::Assistant, Source::Live);
+                        }
+                    });
+                    return;
+                }
                 // 停靠栏无焦点：切到后台 MTA 线程捕获外部前台控件身份与窗口目标，不阻塞主 UI 线程也避免 STA COM 冲突。
                 spawn(async move {
                     let targets = nsh_core::element::blocking(|| {
@@ -1565,12 +1834,12 @@ impl Session {
             match event {
                 Event::AnswerDelta { delta, notes } => {
                     if !cancelled {
-                        self.append(&delta, &notes);
+                        self.append(Some(s), &delta, &notes);
                     }
                 }
                 Event::AnswerStep { id, title, active } => {
                     if !cancelled {
-                        self.step(id, title, active);
+                        self.step(Some(s), id, title, active);
                     }
                 }
                 Event::AnswerPermission {
@@ -1646,18 +1915,49 @@ impl Session {
                 title,
                 detail,
             } if !cancelled => {
-                let p = &mut self.parked[idx];
                 let prompt = PermissionPrompt {
                     request_id,
                     title,
                     detail,
                 };
-                if p.view.pending_permission.is_none() {
-                    p.view.pending_permission = Some(prompt);
-                } else {
-                    p.queued_permissions.push_back(prompt);
+                {
+                    let p = &mut self.parked[idx];
+                    if p.view.pending_permission.is_none() {
+                        p.view.pending_permission = Some(prompt);
+                    } else {
+                        p.queued_permissions.push_back(prompt);
+                    }
+                    p.unread = true;
                 }
-                p.unread = true;
+                // 后台挂起气泡收到敏感工具审批请求时，只要前台未在录音/插入，立即切到前台展开审批窗（对齐主分支）。
+                if self.pending != Pending::Voice && !self.inserting {
+                    let origin = self.monitor.map(|m| {
+                        let (pos, edge) = self.dock.unwrap_or((None, DockEdge::Right));
+                        let count = self.parked.len() + usize::from(self.mode == Mode::Folded);
+                        predict_dock_pill_screen_rect(pos, edge, m.work, count, idx, m.scale)
+                    });
+                    let item = self.parked.remove(idx);
+                    if self.park().is_ok() {
+                        self.view = item.view;
+                        self.unread = false;
+                        self.history_id = item.history_id;
+                        self.service = item.service;
+                        self.acp_session = item.acp_session;
+                        self.screen_target = item.screen_target;
+                        self.insert_target = item.insert_target;
+                        self.pending = item.pending;
+                        self.ask_cancel = item.ask_cancel;
+                        self.active_request_id = item.request_id;
+                        self.previous = item.previous;
+                        self.steers = item.steers;
+                        self.step_ids = item.step_ids;
+                        self.queued_permissions = item.queued_permissions;
+                        self.acp_permission_tx = item.acp_permission_tx;
+                        self.show(s, false, origin);
+                        return;
+                    }
+                    self.parked.insert(idx, item);
+                }
                 need_dock_sync = true;
             }
             Event::AnswerAcpSession {
@@ -1734,7 +2034,11 @@ impl Session {
                             if let Ok(json) = serde_json::to_string(&meta) {
                                 record.assistant_meta = json;
                             }
-                            s.history.insert(record, true, s.message);
+                            if let Some(existing_id) = p.history_id {
+                                record.id = existing_id;
+                            }
+                            let saved_id = s.history.upsert_record(record, true, s.message);
+                            p.history_id = Some(saved_id);
                         }
                     }
                     Err(e) if !cancelled => {
@@ -2023,9 +2327,15 @@ pub fn attach(s: Studio) {
         })
     });
     effect(move || {
-        let (colors, locale) = s.prefs.with(|p| (p.colors, crate::i18n::resolve(&p.ui_locale)));
+        let (colors, orb, locale) = s.prefs.with(|p| {
+            (
+                p.colors,
+                p.orb.clone(),
+                crate::i18n::resolve(&p.ui_locale),
+            )
+        });
         crate::i18n::set_active(locale);
-        host::set_look(look(dark(), colors));
+        host::set_look(look(dark(), colors, &orb));
     });
     spawn(async move {
         while let Some(action) = rx.recv().await {
@@ -2114,7 +2424,7 @@ pub fn snapshot(
         },
         core::Interface,
     };
-    let look = look(dark, Default::default());
+    let look = look(dark, Default::default(), &Default::default());
     let graphics = SharedGraphics::for_current_thread()?;
     let work = PxRect::new(0, 0, 1920, 1080);
     let mut cx = Cx {
@@ -2413,10 +2723,10 @@ mod tests {
             mode: Mode::Folded,
             ..Default::default()
         };
-        session.append("前", "推理片段");
-        session.append("后", "");
+        session.append(None, "前", "推理片段");
+        session.append(None, "后", "");
         session.pending = Pending::Discard;
-        session.append("迟到的消息", "迟到");
+        session.append(None, "迟到的消息", "迟到");
         assert_eq!(session.view.reasoning, "推理片段");
         assert_eq!(session.view.text, "前后");
     }
@@ -2471,21 +2781,21 @@ mod tests {
             pending: Pending::Question,
             ..Default::default()
         };
-        session.step("screen".into(), "正在截图".into(), true);
-        session.step("screen".into(), String::new(), false);
+        session.step(None, "screen".into(), "正在截图".into(), true);
+        session.step(None, "screen".into(), String::new(), false);
         assert_eq!(session.view.steps.len(), 1);
         assert_eq!(session.view.steps[0].label, "正在截图");
         assert_eq!(session.view.steps[0].state, StepState::Done);
 
         // 空 ID 步骤不得互相覆盖。
-        session.step(String::new(), "步骤一".into(), true);
-        session.step(String::new(), "步骤二".into(), false);
+        session.step(None, String::new(), "步骤一".into(), true);
+        session.step(None, String::new(), "步骤二".into(), false);
         assert_eq!(session.view.steps.len(), 3);
 
         // supplement 后步骤与 step_ids 仍一一对应，新轮次再收到 "screen" 不错位覆盖「已融入补充」。
         supplement(&mut session.view, &mut session.step_ids, "更精简");
         assert_eq!(session.view.steps.len(), session.step_ids.len());
-        session.step("screen".into(), "已重新截图".into(), false);
+        session.step(None, "screen".into(), "已重新截图".into(), false);
         assert_eq!(session.view.steps[0].label, "已重新截图");
         assert!(
             session

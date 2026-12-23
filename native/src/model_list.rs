@@ -142,9 +142,9 @@ fn mode_control(s: Studio, pack: Pack) -> View {
                     .child(line(title,15.,t.fg).font_weight(FontWeight::SEMIBOLD)))
                 .child(view().px(px(20.)).py(px(16.)).child(line(prompt,13.,t.fg).line_height(nsh_core::LineHeight::Multiple(1.6))))
                 .child(view().flex_row().flex_wrap().justify_end().gap(px(8.)).px(px(20.)).py(px(12.)).border_t_1().border_color(rgb(t.line))
+                    .child(secondary("取消",close))
                     .child(secondary(if off {"仅停用"} else {"仅取消常驻"},move || apply(next,false)))
                     .child(button(if off {"停用并释放"} else {"立即释放"},true,move || apply(next,true)))
-                    .child(secondary("取消",close))
                 )
             ).into_element()
     }))
@@ -772,13 +772,22 @@ pub fn list(s: Studio, pro: bool) -> View {
                     .child(when(
                         move || open.get(),
                         move || {
+                            let extras = s
+                                .downloads
+                                .extra_catalog_packs()
+                                .into_iter()
+                                .filter(|u| infer_extra_category(u) == i)
+                                .collect::<Vec<_>>();
                             entrance(
-                                view().pb(px(8.)).children(
-                                    Pack::ALL
-                                        .into_iter()
-                                        .filter(|p| describe(*p).0 == i)
-                                        .map(|p| item(s, p, plan, false)),
-                                ),
+                                view()
+                                    .pb(px(8.))
+                                    .children(
+                                        Pack::ALL
+                                            .into_iter()
+                                            .filter(|p| describe(*p).0 == i)
+                                            .map(|p| item(s, p, plan, false)),
+                                    )
+                                    .children(extras.into_iter().map(|u| extra_item(s, u))),
                                 0.,
                             )
                         },

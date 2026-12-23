@@ -436,6 +436,21 @@ fn checks(s: Studio, orb_trigger: bool) -> Vec<Check> {
     {
         let ax_ok = crate::onboarding::mac_perm::accessibility_granted();
         let screen_ok = crate::onboarding::mac_perm::screen_recording_granted();
+        let im_ok = crate::onboarding::mac_perm::input_monitoring_granted();
+        let uses_caps = s.prefs.with(|p| {
+            let is_caps = |k: &str| {
+                matches!(
+                    k.trim().to_ascii_lowercase().as_str(),
+                    "capslock" | "caps_lock" | "caps lock"
+                )
+            };
+            p.shortcuts.0.iter().any(|b| is_caps(&b.key))
+                || p.profiles
+                    .iter()
+                    .any(|pr| pr.enabled && is_caps(&pr.shortcut_key))
+                || p.assistant_keys.iter().any(|k| is_caps(k))
+                || is_caps(&p.caption_key)
+        });
         items.push(Check {
             title: "辅助功能权限",
             ok: ax_ok,
@@ -450,16 +465,32 @@ fn checks(s: Studio, orb_trigger: bool) -> Vec<Check> {
         });
         items.push(Check {
             title: "屏幕录制权限",
-            ok: true,
+            ok: screen_ok,
             detail: if screen_ok {
                 "已授权，可使用看屏识词与智能助手看屏截图。".into()
             } else {
-                "开启看屏识词或智能助手看屏截图时按需授权。".into()
+                "未授权，将无法使用看屏识词与智能助手看屏截图。".into()
             },
             settings_url: (!screen_ok).then_some(
                 "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture",
             ),
         });
+        if uses_caps || !im_ok {
+            items.push(Check {
+                title: "输入监控权限",
+                ok: im_ok || !uses_caps,
+                detail: if im_ok {
+                    "已授权，可正常监听 Caps Lock 等系统按键。".into()
+                } else if uses_caps {
+                    "已绑定 Caps Lock，需要授权输入监控权限才能生效。".into()
+                } else {
+                    "仅绑定 Caps Lock 快捷键时需要授权。".into()
+                },
+                settings_url: (!im_ok).then_some(
+                    "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent",
+                ),
+            });
+        }
     }
     items
 }
@@ -477,9 +508,7 @@ pub fn readiness(s: Studio) -> View {
     if s.mic_status.get().is_none() {
         return view();
     }
-    let trigger = s.prefs.with(|p| p.orb.enabled);
-    #[cfg(windows)]
-    let trigger = trigger || s.prefs.with(|p| p.mouse_gesture.active());
+    let trigger = s.prefs.with(|p| p.orb.enabled || p.mouse_gesture.active());
     let pending = checks(s, trigger).iter().filter(|item| !item.ok).count();
     if pending == 0 {
         if pro {
@@ -526,7 +555,33 @@ pub fn readiness(s: Studio) -> View {
 
 pub fn environment(s: Studio) -> View {
     let t = theme();
-    let current = computed(move || checks(s, false));
+    let perm_tick = signal(0u64);
+    #[cfg(target_os = "macos")]
+    {
+        let alive = stored(true);
+        cleanup(move || {
+            alive.replace(false);
+        });
+        if !s.preview {
+            spawn(async move {
+                loop {
+                    timer(std::time::Duration::from_millis(1200)).await;
+                    if !alive.get() || s.exiting.get() {
+                        break;
+                    }
+                    if let Some(cur) = perm_tick.try_get() {
+                        let _ = perm_tick.try_set(cur.wrapping_add(1));
+                    } else {
+                        break;
+                    }
+                }
+            });
+        }
+    }
+    let current = computed(move || {
+        let _ = perm_tick.get();
+        checks(s, false)
+    });
     let checking = move || s.checking.get();
     view()
         .child(
@@ -592,9 +647,21 @@ pub fn environment(s: Studio) -> View {
                     )
                     .when_some(item.settings_url, |v, url| {
                         v.child(secondary("打开系统设置", move || {
-                            spawn(async move {
-                                let _ = nsh_core::element::open_url(url).await;
-                            });
+                            if url.ends_with("Privacy_Accessibility") {
+                                spawn(async move {
+                                    let _ =
+                                        crate::onboarding::mac_perm::request_accessibility_async()
+                                            .await;
+                                });
+                            } else if url.ends_with("Privacy_ScreenCapture") {
+                                crate::onboarding::mac_perm::open_screen_recording_settings();
+                            } else if url.ends_with("Privacy_ListenEvent") {
+                                crate::onboarding::mac_perm::open_input_monitoring_settings();
+                            } else {
+                                spawn(async move {
+                                    let _ = nsh_core::element::open_url(url).await;
+                                });
+                            }
                         }))
                     })
             }))

@@ -103,6 +103,9 @@ pub(crate) mod mac_perm {
         .unwrap_or_else(|_| accessibility_granted());
         if !ok {
             open_privacy_settings("Privacy_Accessibility");
+            crate::macos_native::show_permission_drag_helper(
+                crate::macos_native::MacPermissionHelperKind::Accessibility,
+            );
         }
         ok
     }
@@ -138,6 +141,9 @@ pub(crate) mod mac_perm {
             let _ = nsh_core::element::run_on_main_thread(|| unsafe {
                 let _ = CGRequestScreenCaptureAccess();
             });
+            crate::macos_native::show_permission_drag_helper(
+                crate::macos_native::MacPermissionHelperKind::ScreenRecording,
+            );
         }
         open_privacy_settings("Privacy_ScreenCapture");
     }
@@ -148,8 +154,15 @@ pub(crate) mod mac_perm {
             let _ = nsh_core::element::run_on_main_thread(|| unsafe {
                 let _ = CGRequestListenEventAccess();
             });
+            crate::macos_native::show_permission_drag_helper(
+                crate::macos_native::MacPermissionHelperKind::InputMonitoring,
+            );
         }
         open_privacy_settings("Privacy_ListenEvent");
+    }
+
+    pub(crate) fn request_input_monitoring() {
+        open_input_monitoring_settings();
     }
 }
 
@@ -1584,7 +1597,7 @@ impl Guide {
                                                     )),
                                             )
                                             .child(
-                                                text("约 650 MB")
+                                                text(crate::i18n::t("约 650 MB").into_owned())
                                                     .font_family(MONO_FONT)
                                                     .text_size(px(12.))
                                                     .text_color(rgb(t.muted)),
@@ -1681,11 +1694,12 @@ impl Guide {
                                             )
                                             .child(
                                                 text(move || {
-                                                    if self.asr_tier_17b.get() {
+                                                    crate::i18n::t(if self.asr_tier_17b.get() {
                                                         "约 4.0 GB"
                                                     } else {
                                                         "约 3.2 GB"
-                                                    }
+                                                    })
+                                                    .into_owned()
                                                 })
                                                 .font_family(MONO_FONT)
                                                 .text_size(px(12.))
@@ -1799,6 +1813,14 @@ impl Guide {
                                     })
                                 })
                                 .cursor_pointer()
+                                .role(AccessibilityRole::Radio)
+                                .focusable(true)
+                                .focus_visible(move |v| {
+                                    v.outline(px(1.5))
+                                        .outline_color(rgb(t.accent))
+                                        .outline_offset(px(2.))
+                                })
+                                .label(crate::i18n::t(spec.name).into_owned())
                                 .on_press(move || {
                                     self.cloud_idx.set(idx);
                                     self.cloud_key1.set(String::new());
@@ -1961,7 +1983,7 @@ impl Guide {
                         .rounded(px(7.))
                         .border_1()
                         .border_color(rgb(t.line))
-                        .bg(rgb(t.track))
+                        .bg(rgb(t.well))
                         .child(
                             action("在线识别 + 本地润色", move || {
                                 if !local_polish_blocked {
@@ -1993,15 +2015,18 @@ impl Guide {
                             .when(local_polish_blocked, |v| {
                                 v.tooltip(line(local_polish_vram_hint(rec), 12., t.fg))
                             })
-                            .child(line(
-                                "在线识别 + 本地润色",
-                                12.,
-                                if self.hybrid_online_asr.get_untracked() && !local_polish_blocked {
-                                    t.fg
-                                } else {
-                                    t.muted
-                                },
-                            )),
+                            .child(
+                                text(crate::i18n::t("在线识别 + 本地润色").into_owned())
+                                    .font_family(FONT)
+                                    .text_size(px(12.))
+                                    .text_color(move || {
+                                        rgb(if self.hybrid_online_asr.get() && !local_polish_blocked {
+                                            t.fg
+                                        } else {
+                                            t.muted
+                                        })
+                                    }),
+                            ),
                         )
                         .child(
                             action("本地识别 + 在线润色", move || {
@@ -2028,7 +2053,18 @@ impl Guide {
                                     rgba(0).into()
                                 }
                             })
-                            .child(line("本地识别 + 在线润色", 12., t.fg)),
+                            .child(
+                                text(crate::i18n::t("本地识别 + 在线润色").into_owned())
+                                    .font_family(FONT)
+                                    .text_size(px(12.))
+                                    .text_color(move || {
+                                        rgb(if !self.hybrid_online_asr.get() {
+                                            t.fg
+                                        } else {
+                                            t.muted
+                                        })
+                                    }),
+                            ),
                         ),
                 ),
             )
@@ -2072,6 +2108,14 @@ impl Guide {
                                     t.surface
                                 }))
                                 .cursor_pointer()
+                                .role(AccessibilityRole::Radio)
+                                .focusable(true)
+                                .focus_visible(move |v| {
+                                    v.outline(px(1.5))
+                                        .outline_color(rgb(t.accent))
+                                        .outline_offset(px(2.))
+                                })
+                                .label(crate::i18n::t(spec.name).into_owned())
                                 .on_press(move || {
                                     self.hybrid_idx.set(pos);
                                     self.hybrid_key.set(String::new());
@@ -2505,9 +2549,9 @@ impl Guide {
                                             self.assistant.prefs.with(|p| {
                                                 let s = p.assistant_keys[2].trim();
                                                 if s.is_empty() {
-                                                    "快捷键".to_owned()
+                                                    crate::i18n::t("快捷键").into_owned()
                                                 } else {
-                                                    s.to_owned()
+                                                    crate::shortcuts::label(s)
                                                 }
                                             })
                                         })
@@ -2622,7 +2666,7 @@ impl Guide {
                                     })
                                 })
                                 .child(
-                                    text(lbl)
+                                    text(crate::i18n::t(lbl).into_owned())
                                         .font_family(FONT)
                                         .text_size(px(11.))
                                         .text_color(move || {
@@ -2735,6 +2779,14 @@ impl Guide {
                                                     t.surface
                                                 }))
                                                 .cursor_pointer()
+                                                .role(AccessibilityRole::Radio)
+                                                .focusable(true)
+                                                .focus_visible(move |v| {
+                                                    v.outline(px(1.5))
+                                                        .outline_color(rgb(t.accent))
+                                                        .outline_offset(px(2.))
+                                                })
+                                                .label(crate::i18n::t(spec.name).into_owned())
                                                 .on_press(move || {
                                                     self.agent_idx.set(idx);
                                                     self.step_error.set(String::new());
@@ -2865,6 +2917,14 @@ impl Guide {
                                                     t.surface
                                                 }))
                                                 .cursor_pointer()
+                                                .role(AccessibilityRole::Radio)
+                                                .focusable(true)
+                                                .focus_visible(move |v| {
+                                                    v.outline(px(1.5))
+                                                        .outline_color(rgb(t.accent))
+                                                        .outline_offset(px(2.))
+                                                })
+                                                .label(crate::i18n::t(spec.name).into_owned())
                                                 .on_press(move || {
                                                     self.assistant_cloud_idx.set(idx);
                                                     self.assistant_cloud_key.set(String::new());
@@ -3228,6 +3288,17 @@ impl Guide {
                     let spec = ASSISTANT_AGENTS
                         [self.agent_idx.get_untracked().min(ASSISTANT_AGENTS.len() - 1)];
                     let kind = format!("acp:{}", spec.id);
+                    let need_login = p
+                        .custom_providers
+                        .iter()
+                        .find(|c| c.kind == kind)
+                        .and_then(|c| c.acp.as_ref())
+                        .is_some_and(|a| a.auth_required && !a.ready);
+                    if need_login && !s.preview {
+                        self.step_error
+                            .set(format!("{} 需要先完成登录授权", spec.name));
+                        return;
+                    }
                     let cid = if let Some(existing) =
                         p.custom_providers.iter().find(|c| c.kind == kind)
                     {
@@ -3296,9 +3367,8 @@ impl Guide {
                 p.session_vision_consent = None;
                 p.sync_vision_enabled_state();
             }
-            let was_first_setup = p.needs_setup;
             p.needs_setup = false;
-            if was_first_setup && !p.pro {
+            if !p.pro && !p.pro_mode_tip_dismissed {
                 p.pro_mode_tip_pending = true;
             }
             if !s.preview
@@ -3403,6 +3473,35 @@ impl Guide {
                 }
                 p.context = self.context.get_untracked().trim().into();
             }),
+            5 => {
+                // 进入第 7 步智能助手前按优先级自动挑选默认来源：已就绪 Agent > 已检测 Agent > 已配置云端 > 默认 Agent。
+                let prefs = s.prefs.get_untracked();
+                let presets = self.acp_presets.get_untracked();
+                let ready_agent = ASSISTANT_AGENTS.iter().position(|spec| {
+                    prefs
+                        .custom_providers
+                        .iter()
+                        .find(|c| c.kind == format!("acp:{}", spec.id))
+                        .and_then(|c| c.acp.as_ref())
+                        .is_some_and(|a| a.ready)
+                });
+                let detected_agent = ASSISTANT_AGENTS.iter().position(|spec| {
+                    presets.iter().any(|p| p.id == spec.id && p.detected)
+                });
+                let ready_cloud = ASSISTANT_CLOUDS
+                    .iter()
+                    .position(|spec| prefs.asr_keys.contains(spec.provider_id));
+                if let Some(idx) = ready_agent {
+                    self.assistant_source.set(0);
+                    self.agent_idx.set(idx);
+                } else if let Some(idx) = detected_agent {
+                    self.assistant_source.set(0);
+                    self.agent_idx.set(idx);
+                } else if let Some(idx) = ready_cloud {
+                    self.assistant_source.set(1);
+                    self.assistant_cloud_idx.set(idx);
+                }
+            }
             6 => {
                 self.finish(true);
                 return;
@@ -3475,18 +3574,25 @@ impl Guide {
         let action_state = computed(move || {
             let cur = step.get();
             let finish = cur == 6;
-            let agent_ready = if finish && self.assistant_source.get() == 0 {
+            let (agent_ready, agent_need_login) = if finish && self.assistant_source.get() == 0 {
                 let spec =
                     ASSISTANT_AGENTS[self.agent_idx.get().min(ASSISTANT_AGENTS.len() - 1)];
-                self.acp_presets
+                let snap = s.prefs.with(|p| {
+                    p.custom_providers
+                        .iter()
+                        .find(|c| c.kind == format!("acp:{}", spec.id))
+                        .and_then(|c| c.acp.clone())
+                });
+                let need_login = snap
+                    .as_ref()
+                    .is_some_and(|a| a.auth_required && !a.ready);
+                let detected_or_added = self
+                    .acp_presets
                     .with(|list| list.iter().any(|p| p.id == spec.id && p.detected))
-                    || s.prefs.with(|p| {
-                        p.custom_providers
-                            .iter()
-                            .any(|c| c.kind == format!("acp:{}", spec.id))
-                    })
+                    || snap.is_some();
+                (detected_or_added && !need_login, need_login)
             } else {
-                true
+                (true, false)
             };
             let cloud_ready = if finish && self.assistant_source.get() == 1 {
                 let spec = ASSISTANT_CLOUDS
@@ -3496,9 +3602,9 @@ impl Guide {
             } else {
                 true
             };
-            let plan_key_missing = if cur == 3 && !s.preview {
+            let missing_key_label: Option<String> = if cur == 3 && !s.preview {
                 match self.mode.get() {
-                    GuideMode::Local => false,
+                    GuideMode::Local => None,
                     GuideMode::Cloud => {
                         let spec = CLOUD_BUNDLES[self.cloud_idx.get().min(3)];
                         let k1_ok = s.prefs.with(|p| p.asr_keys.contains(spec.key1_owner))
@@ -3507,24 +3613,35 @@ impl Guide {
                             s.prefs.with(|p| p.asr_keys.contains(owner2))
                                 || !self.cloud_key2.with(|k| k.trim().is_empty())
                         });
-                        !(k1_ok && k2_ok)
+                        if !k1_ok {
+                            Some(spec.key1_label.to_owned())
+                        } else if !k2_ok {
+                            spec.key2.map(|(_, _, lbl2, _)| lbl2.to_owned())
+                        } else {
+                            None
+                        }
                     }
                     GuideMode::Hybrid => {
                         let online_asr = self.hybrid_online_asr.get();
                         let indices = hybrid_options(online_asr);
                         let sel = self.hybrid_idx.get().min(indices.len() - 1);
                         let spec = CLOUD_BUNDLES[indices[sel]];
-                        let (owner, ..) = hybrid_key_spec(spec, online_asr);
+                        let (owner, _, lbl, ..) = hybrid_key_spec(spec, online_asr);
                         let saved = s.prefs.with(|p| {
                             let eff = resolve_bundle_provider_id(p, owner);
                             p.asr_keys.contains(&eff)
                         });
-                        !(saved || !self.hybrid_key.with(|k| k.trim().is_empty()))
+                        if !(saved || !self.hybrid_key.with(|k| k.trim().is_empty())) {
+                            Some(lbl.to_owned())
+                        } else {
+                            None
+                        }
                     }
                 }
             } else {
-                false
+                None
             };
+            let plan_key_missing = missing_key_label.is_some();
             let mic_blocked = cur == 1 && self.mic_denied.get();
             let mac_ax_blocked = cfg!(target_os = "macos") && cur == 1 && !self.mac_ax_ok.get();
             let mac_caps_blocked = cfg!(target_os = "macos")
@@ -3539,24 +3656,40 @@ impl Guide {
                 || plan_key_missing
                 || s.recording_key.get().is_some()
                 || (finish && (!agent_ready || !cloud_ready));
-            let hint_text: Option<&'static str> = if mic_blocked {
-                Some("请先授予麦克风权限并确认设备可用")
+            let hint_text: Option<String> = if mic_blocked {
+                Some("请先授予麦克风权限并确认设备可用".into())
             } else if mac_ax_blocked {
-                Some("请先授予辅助功能权限，才能自动上屏")
+                Some("请先授予辅助功能权限，才能自动上屏".into())
             } else if mac_caps_blocked {
-                Some("使用 CapsLock 需授予输入监控权限，或改选其他按键")
+                Some("使用 CapsLock 需授予输入监控权限，或改选其他按键".into())
+            } else if let Some(lbl) = missing_key_label {
+                Some(format!("请先填写 {lbl}"))
             } else if missing.get() && !can_skip_local.get() {
-                if self.hybrid_online_asr.get() {
-                    Some("请先下载本地智能润色模型")
+                let req = self.required();
+                let downloading = s.downloads.any_active();
+                let has_dl_err = s
+                    .downloads
+                    .errors
+                    .with(|e| req.iter().any(|p| e.contains_key(p)));
+                if downloading {
+                    Some("正在下载本地模型…".into())
+                } else if has_dl_err {
+                    Some("模型下载失败，请重试".into())
+                } else if self.hybrid_online_asr.get() {
+                    Some("请先下载本地智能润色模型".into())
                 } else {
-                    Some("请先下载本地免费识别模型")
+                    Some("请先下载本地免费识别模型".into())
                 }
-            } else if plan_key_missing {
-                Some("填好密钥即可继续")
+            } else if finish && agent_need_login {
+                let spec =
+                    ASSISTANT_AGENTS[self.agent_idx.get().min(ASSISTANT_AGENTS.len() - 1)];
+                Some(format!("{} 需要先完成登录授权", spec.name))
             } else if finish && !agent_ready {
-                Some("请先安装或检测选中的 Agent")
+                Some("请先安装或检测选中的 Agent".into())
             } else if finish && !cloud_ready {
-                Some("填好密钥即可继续")
+                let spec = ASSISTANT_CLOUDS
+                    [self.assistant_cloud_idx.get().min(ASSISTANT_CLOUDS.len() - 1)];
+                Some(format!("请先填写 {}", spec.key_label))
             } else {
                 None
             };

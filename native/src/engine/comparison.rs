@@ -56,7 +56,7 @@ impl CompareSession {
     ) -> Result<recognition::Output, String> {
         match self {
             Self::Local(s) => s.accept(pcm, elapsed, stop),
-            Self::Cloud(s, _) => s.accept(pcm, elapsed),
+            Self::Cloud(s, _) => s.accept(pcm, elapsed, stop),
         }
     }
 

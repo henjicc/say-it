@@ -454,11 +454,17 @@ fn danger_hover_face(v: View) -> View {
 
 pub fn danger_text_button(label: &str, f: impl Fn() + 'static) -> View {
     let t = theme();
+    let hover_bg = blend(t.bg, t.err, 14);
     action(label, f)
         .h(px(26.))
         .px(px(8.))
-        .hover(move |v| v.bg(rgb(blend(t.bg, t.err, 10))))
-        .child(line(label, 12., t.err))
+        .text_color(rgb(t.subtle))
+        .hover(move |v| v.bg(rgb(hover_bg)).text_color(rgb(t.err)))
+        .child(
+            text(crate::i18n::t(label).into_owned())
+                .font_family(FONT)
+                .text_size(px(12.)),
+        )
 }
 
 pub fn link_button(label: &str, f: impl Fn() + 'static) -> View {
@@ -502,31 +508,22 @@ pub fn confirm_modal_overlay(
 ) -> AnyElement {
     let t = theme();
     let desc = description.into();
-    let footer = if danger {
-        view()
-            .flex_row()
-            .justify_end()
-            .items_center()
-            .gap(px(8.))
-            .px(px(20.))
-            .py(px(12.))
-            .border_t_1()
-            .border_color(rgb(t.line))
-            .child(danger_hover_button(confirm_label, on_confirm))
-            .child(cancel_primary_button("取消", true, on_cancel))
+    let confirm_btn = if danger {
+        danger_hover_button(confirm_label, on_confirm)
     } else {
-        view()
-            .flex_row()
-            .justify_end()
-            .items_center()
-            .gap(px(8.))
-            .px(px(20.))
-            .py(px(12.))
-            .border_t_1()
-            .border_color(rgb(t.line))
-            .child(secondary("取消", on_cancel))
-            .child(button(confirm_label, true, on_confirm))
+        secondary(confirm_label, on_confirm)
     };
+    let footer = view()
+        .flex_row()
+        .justify_end()
+        .items_center()
+        .gap(px(8.))
+        .px(px(20.))
+        .py(px(12.))
+        .border_t_1()
+        .border_color(rgb(t.line))
+        .child(confirm_btn)
+        .child(cancel_primary_button("取消", true, on_cancel));
     overlay()
         .on_cancel(on_cancel)
         .absolute()

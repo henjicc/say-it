@@ -300,7 +300,7 @@ fn studio_attributes() -> WindowAttributes {
     title.height = Some(px(42.));
     attrs.title_bar = Some(title);
     attrs.transparent = Some(true);
-    attrs.min_size = Some(Some(size(px(360.), px(360.))));
+    attrs.min_size = Some(Some(size(px(400.), px(360.))));
     attrs
 }
 
@@ -437,6 +437,17 @@ fn desktop_app() -> AnyElement {
         });
     };
     refresh_tray_mics();
+    spawn(async move {
+        loop {
+            timer(std::time::Duration::from_secs(10)).await;
+            if s.exiting.get() {
+                break;
+            }
+            if s.busy.get_untracked().is_none() {
+                refresh_tray_mics();
+            }
+        }
+    });
     let tray_state = computed(move || {
         let loc = i18n::resolve(&s.prefs.with(|p| p.ui_locale.clone()));
         let captions_running = s.busy.get() == Some((Page::Captions, Activity::Mic));
@@ -587,8 +598,10 @@ fn desktop_app() -> AnyElement {
             desk::MenuItem::separator(),
             desk::MenuItem::new(tr("转写录音…", "轉錄錄音…", "Transcribe Audio…"))
                 .on_select(move || open_page(Page::Transcript)),
-            desk::MenuItem::new(tr("历史记录", "歷史紀錄", "History"))
-                .on_select(move || open_page(Page::History)),
+            desk::MenuItem::new(tr("历史记录", "歷史紀錄", "History")).on_select(move || {
+                studio_window(s);
+                workspace::show_history(s);
+            }),
             desk::MenuItem::new(tr("设置…", "設定…", "Settings…"))
                 .on_select(move || open_page(Page::Settings)),
             desk::MenuItem::separator(),
@@ -657,7 +670,75 @@ fn desktop_app() -> AnyElement {
         subtitle_overlay::hide();
         recorder_overlay::hide();
     });
-    view().into_element()
+    view()
+        .child(dynamic(move || {
+            let Some(fb) = s.pending_fallback.get() else {
+                return view().into_element();
+            };
+            let t = widgets::theme();
+            let mut attrs = WindowAttributes::default();
+            let mut title = nsh_core::desktop::TitleBarOptions::default();
+            title.style = nsh_core::desktop::TitleBarStyle::Hidden;
+            title.height = Some(px(0.));
+            attrs.title_bar = Some(title);
+            attrs.level = Some(nsh_core::desktop::WindowLevel::Floating);
+            attrs.resizable = Some(false);
+            let err_msg = indicator::truncate_notice(&fb.error);
+            desk::window()
+                .id("dictation-raw-fallback")
+                .title(i18n::t("听写失败").into_owned())
+                .attributes(attrs)
+                .default_size(size(px(460.), px(64.)))
+                .open(true)
+                .on_open_change(move |e| {
+                    if !e.open {
+                        s.pending_fallback.set(None);
+                    }
+                })
+                .content(move || {
+                    effect(move || {
+                        if let Some(area) = desk::window_state()
+                            .and_then(|w| w.display)
+                            .and_then(desk::display)
+                            .map(|d| d.bounds)
+                        {
+                            let w = 460.;
+                            let h = 64.;
+                            desk::current_window().set_bounds(nsh_core::desktop::WindowFrame {
+                                x: Some(px(area.origin.x.0 + (area.size.width.0 - w) / 2.)),
+                                y: Some(px((area.origin.y.0 + area.size.height.0 - h - 96.).max(area.origin.y.0 + 24.))),
+                                width: Some(px(w)),
+                                height: Some(px(h)),
+                                animated: Some(false),
+                            });
+                        }
+                    });
+                    view()
+                        .flex_1()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(10.))
+                        .px(px(14.))
+                        .bg(rgb(t.overlay))
+                        .border_1()
+                        .border_color(rgb(t.edge))
+                        .child(
+                            widgets::raw_line(err_msg.clone(), 12.5, t.err)
+                                .flex_1()
+                                .truncate(),
+                        )
+                        .child(
+                            widgets::button("改用原文", true, move || s.apply_raw_fallback())
+                                .h(px(28.)),
+                        )
+                        .child(
+                            widgets::button("关闭", false, move || s.pending_fallback.set(None))
+                                .h(px(28.)),
+                        )
+                })
+                .into_element()
+        }))
+        .into_element()
 }
 
 #[cfg(any(windows, target_os = "macos"))]

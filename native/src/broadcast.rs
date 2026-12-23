@@ -344,8 +344,51 @@ pub fn route(s: Studio) -> Memo<bool> {
             return;
         }
         crate::texture::start(appearance);
+        // 直播实时字幕推送。
         stream(s, active, move |original, translation| {
-            crate::texture::publish(original, translation, &appearance.get())
+            if active.get_untracked() || !s.floating.get_untracked() {
+                crate::texture::publish(original, translation, &appearance.get());
+            }
+        });
+        // Spout2 样式预览：未处于实时字幕运行态且开启预览时，按 4 句确定性时间轴向 Spout2 输出。
+        let spout_preview_on = computed(move || {
+            !s.exiting.get() && mode.get() == 2 && s.floating.get() && !active.get()
+        });
+        let spout_gen = stored(0u64);
+        effect(move || {
+            let on = spout_preview_on.get();
+            let epoch = spout_gen.get().wrapping_add(1);
+            spout_gen.replace(epoch);
+            if !on {
+                if !active.get_untracked() {
+                    crate::texture::publish(String::new(), String::new(), &appearance.get_untracked());
+                }
+                return;
+            }
+            spawn(async move {
+                let start = std::time::Instant::now();
+                let mut last: Option<(String, String)> = None;
+                loop {
+                    if spout_gen.get() != epoch || s.exiting.get() || !spout_preview_on.get_untracked() {
+                        break;
+                    }
+                    let style = appearance.get_untracked();
+                    let (filter, locale) = s.prefs.with_untracked(|p| {
+                        (p.subtitle_filter.clone(), crate::i18n::resolve(&p.ui_locale))
+                    });
+                    let frame = demo::subtitle_preview_frame_at(
+                        start.elapsed().as_millis() as u64,
+                        &style,
+                        &filter,
+                        locale,
+                    );
+                    if last.as_ref() != Some(&frame) {
+                        crate::texture::publish(frame.0.clone(), frame.1.clone(), &style);
+                        last = Some(frame);
+                    }
+                    timer(Duration::from_millis(26)).await;
+                }
+            });
         });
     });
     // OBS 浏览器源刷新时会短暂断开 WebSocket，延迟 2 秒再回落桌面浮窗，避免闪屏。

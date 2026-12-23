@@ -152,6 +152,11 @@ pub fn attach(s: Studio, desktop_caption: Memo<bool>) {
             }
             match action {
                 SubtitleAction::Close => {
+                    if crate::developer::is_preview_subtitle() {
+                        crate::developer::clear_preview_subtitle();
+                        host::post_if_started::<SubtitleWindow>(Command::Hide);
+                        continue;
+                    }
                     if s.busy.get_untracked() == Some((Page::Captions, Activity::Mic)) {
                         s.stop();
                     } else {
@@ -162,6 +167,9 @@ pub fn attach(s: Studio, desktop_caption: Memo<bool>) {
                     }
                 }
                 SubtitleAction::SetClickThrough(enabled) => {
+                    if crate::developer::is_preview_subtitle() {
+                        continue;
+                    }
                     s.prefs.update(|p| p.style.click_through = enabled);
                 }
             }
@@ -174,10 +182,30 @@ pub fn attach(s: Studio, desktop_caption: Memo<bool>) {
             return;
         }
         let style = style_memo.get();
-        let (_, monitor, dpi) = host::primary_monitor_metrics();
-        let scale = f64::from(dpi.max(96)) / 96.0;
-        let screen_w = (f64::from(monitor.width) / scale).max(640.0);
-        let screen_h = (f64::from(monitor.height) / scale).max(360.0);
+        let (screen_w, screen_h) = {
+            #[cfg(target_os = "macos")]
+            {
+                if let Some((w, h)) = sayit_overlay_macos::reference_size() {
+                    (w.max(640.0), h.max(360.0))
+                } else {
+                    let (work, _, dpi) = host::primary_monitor_metrics();
+                    let scale = f64::from(dpi.max(96)) / 96.0;
+                    (
+                        (f64::from(work.width) / scale).max(640.0),
+                        (f64::from(work.height) / scale).max(360.0),
+                    )
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let (_, monitor, dpi) = host::primary_monitor_metrics();
+                let scale = f64::from(dpi.max(96)) / 96.0;
+                (
+                    (f64::from(monitor.width) / scale).max(640.0),
+                    (f64::from(monitor.height) / scale).max(360.0),
+                )
+            }
+        };
         let (width, height, anchor, offset_y, config) =
             build_presentation(&style, screen_w, screen_h);
         host::post::<SubtitleWindow>(Command::SetLayout {
@@ -191,7 +219,7 @@ pub fn attach(s: Studio, desktop_caption: Memo<bool>) {
             host::post::<SubtitleWindow>(Command::Show);
         }
     });
-    let preview_step = signal(0usize);
+    let preview_elapsed = signal(0u64);
     let preview_active = computed(move || {
         !s.exiting.get()
             && desktop_caption.get()
@@ -204,18 +232,17 @@ pub fn attach(s: Studio, desktop_caption: Memo<bool>) {
         let epoch = preview_gen.get().wrapping_add(1);
         preview_gen.replace(epoch);
         if !on {
-            preview_step.set(0);
+            preview_elapsed.set(0);
             return;
         }
-        // 本地样式预览启用 26ms 打字机循环动画，关闭或进入实时字幕后立即停止零空转。
+        // 本地样式预览启用 26ms 确定性时间轴（4 句循环 + 滚动累积 + 260ms 译文延迟），关闭或进入实时字幕后立即停止零空转。
         spawn(async move {
-            let mut step = 0usize;
+            let start = std::time::Instant::now();
             loop {
                 if preview_gen.get() != epoch || s.exiting.get() || !preview_active.get_untracked() {
                     break;
                 }
-                preview_step.set(step);
-                step = step.wrapping_add(1);
+                preview_elapsed.set(start.elapsed().as_millis() as u64);
                 timer(std::time::Duration::from_millis(26)).await;
             }
         });
@@ -233,18 +260,7 @@ pub fn attach(s: Studio, desktop_caption: Memo<bool>) {
             let (filter, locale) = s
                 .prefs
                 .with(|p| (p.subtitle_filter.clone(), crate::i18n::resolve(&p.ui_locale)));
-            let (full_src, full_tr) = demo::subtitle_preview_sample(&style, &filter, locale);
-            let src_chars: Vec<char> = full_src.chars().collect();
-            let tr_chars: Vec<char> = full_tr.chars().collect();
-            let total = src_chars.len().max(tr_chars.len()).max(1);
-            let cycle = total + 45; // 句末停顿约 1.2s 后重新循环
-            let pos = (preview_step.get() % cycle).min(total);
-            let src_take = (pos * src_chars.len()).div_ceil(total);
-            let tr_take = (pos * tr_chars.len()).div_ceil(total);
-            (
-                src_chars.into_iter().take(src_take).collect(),
-                tr_chars.into_iter().take(tr_take).collect(),
-            )
+            demo::subtitle_preview_frame_at(preview_elapsed.get(), &style, &filter, locale)
         };
         let (main, sub) = channel_texts(raw_source, raw_translation, &style);
         host::post_if_started::<SubtitleWindow>(Command::SetText {

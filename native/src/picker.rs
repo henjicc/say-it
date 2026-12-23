@@ -1126,9 +1126,14 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                 .enumerate()
                 .filter_map(|(i, v)| {
                     let source = source_ids.with(|ids| ids[i]);
+                    let src_name = source_name(source);
+                    let src_tr = crate::i18n::t(&src_name);
+                    let v_tr = crate::i18n::t(v);
                     ((filter.get() == 0 || filter.get() == category(v))
-                        && (source_name(source).to_lowercase().contains(&needle)
-                            || v.to_lowercase().contains(&needle)))
+                        && (src_name.to_lowercase().contains(&needle)
+                            || src_tr.to_lowercase().contains(&needle)
+                            || v.to_lowercase().contains(&needle)
+                            || v_tr.to_lowercase().contains(&needle)))
                     .then_some(i)
                 })
                 .collect::<Vec<_>>();
@@ -2033,7 +2038,24 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                                 })
                                 .when(!active, |v| v.hover(move |v| v.bg(rgb(t.hover))))
                                 .when(screen_text, |v| {
-                                    v.child(crate::provider::brand("local", 15.))
+                                    let opt_label = &items[i];
+                                    if opt_label == crate::ocr::LABEL {
+                                        v.child(crate::provider::brand("local", 15.))
+                                    } else {
+                                        let brand_id = s.prefs.with_untracked(|p| {
+                                            p.ocr_plugins().find(|c| c.label == *opt_label).map(|c| {
+                                                c.credential_provider
+                                                    .clone()
+                                                    .unwrap_or_else(|| c.provider.clone())
+                                            })
+                                        });
+                                        match brand_id.as_deref() {
+                                            Some(b) if !b.is_empty() => {
+                                                v.child(crate::provider::brand(b, 15.))
+                                            }
+                                            _ => v.child(glyph(crate::plugins::ICON, t.muted, 14.)),
+                                        }
+                                    }
                                 })
                                 .child(
                                     line(title, 13., if active { on_accent() } else { t.muted })
@@ -2201,7 +2223,12 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                             ),
                     )
                 });
-            let list = scroll().flex_1().min_h(px(0.)).child(list);
+            let list_scroll = element_ref();
+            let list = scroll()
+                .element_ref(&list_scroll)
+                .flex_1()
+                .min_h(px(0.))
+                .child(list);
             let panel = if !model {
                 panel.child(list)
             } else {
@@ -2218,12 +2245,15 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                                 return view();
                             }
                             let active = i == provider.get();
+                            let matched_len = count(i).len();
                             action(&source.name, move || {
                                 pending.set(None);
-                                provider.set(i)
+                                provider.set(i);
+                                list_scroll.scroll_to(point(px(0.), px(0.)), false);
                             })
                             .gap(px(8.))
                             .h(px(32.))
+                            .opacity(if matched_len == 0 && i != 0 { 0.5_f32 } else { 1.0_f32 })
                             .when(active, |v| v.bg(rgb(t.hover)))
                             .when(!compact, |v| {
                                 if source.tab == usize::MAX {

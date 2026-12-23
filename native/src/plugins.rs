@@ -66,6 +66,20 @@ fn request(
 #[derive(Clone)]
 enum Pending {
     Model(crate::packs::VerifiedOfficialPack),
+    LocalModelPack {
+        file: PathBuf,
+        id: String,
+        name: String,
+        version: String,
+        description: String,
+        trust: String,
+        signer: Option<String>,
+        digest: String,
+        has_embedded_weights: bool,
+        missing_weight_bytes: u64,
+        files: std::collections::BTreeMap<String, (u64, String)>,
+        manifest_json: Option<String>,
+    },
     Install(PathBuf, Inspection),
     Remove(Connector),
     Action {
@@ -769,14 +783,22 @@ impl Manager {
             }
             Ok(PackageResult::ModelPack {
                 id,
+                name,
                 version,
+                description,
+                trust,
+                official_signed,
+                signer,
+                digest,
+                has_embedded_weights,
+                missing_weight_bytes,
                 files,
                 manifest_json,
             }) => {
                 if let Some(file) = file {
                     if s.modal.get_untracked().is_some() {
                         self.pending_inspect.with(|q| q.push_front(file));
-                    } else {
+                    } else if !has_embedded_weights && official_signed {
                         match crate::packs::Pack::from_official_manifest(
                             &id,
                             &version,
@@ -815,7 +837,59 @@ impl Manager {
                                 self.errors.set(vec![e]);
                             }
                         }
+                    } else {
+                        self.open(
+                            s,
+                            Pending::LocalModelPack {
+                                file,
+                                id,
+                                name,
+                                version,
+                                description,
+                                trust,
+                                signer,
+                                digest,
+                                has_embedded_weights,
+                                missing_weight_bytes,
+                                files,
+                                manifest_json,
+                            },
+                        );
                     }
+                }
+            }
+            Ok(PackageResult::ModelInstalled {
+                id,
+                name,
+                version,
+                missing_download,
+                manifest_json,
+            }) => {
+                s.data_root_rev.update(|v| *v = v.wrapping_add(1));
+                s.downloads.refresh_extra_installed();
+                let display = if name.trim().is_empty() { id.as_str() } else { name.as_str() };
+                if missing_download
+                    && let Some(raw) = manifest_json.as_deref()
+                    && let Ok(parsed) = serde_json::from_str::<crate::packs::Manifest>(raw)
+                {
+                    if let Some(pack) = crate::packs::Pack::ALL
+                        .into_iter()
+                        .find(|p| p.manifest().id == id)
+                    {
+                        s.downloads
+                            .install_verified_known(pack, parsed, Some(raw.to_owned()));
+                    } else {
+                        s.downloads
+                            .install_verified_extra(parsed, raw.to_owned());
+                    }
+                    s.tab.set(1);
+                    s.message
+                        .set(format!("已安装 {display}，正在下载缺失的权重文件…"));
+                } else {
+                    s.message.set(format!(
+                        "已安装离线模型包 {display} {}",
+                        version_label(&version)
+                    ));
                 }
             }
             Ok(PackageResult::Preview(info)) => {
@@ -1987,7 +2061,7 @@ pub fn sample(s: Studio, mode: &str) {
 pub fn importing_model(s: Studio) -> bool {
     s.plugins
         .pending
-        .with(|p| matches!(p, Some(Pending::Model(_))))
+        .with(|p| matches!(p, Some(Pending::Model(_) | Pending::LocalModelPack { .. })))
 }
 
 pub fn removing(s: Studio) -> bool {
@@ -2013,6 +2087,7 @@ pub fn dialog(s: Studio) -> View {
     };
     enum SubmitAction {
         Model(crate::packs::VerifiedOfficialPack),
+        LocalModelInstall { id: String, pkg: Packages },
         Ready(Packages),
         DeferredAction(cloud::wire::Extension, String),
     }
@@ -2062,6 +2137,96 @@ pub fn dialog(s: Studio) -> View {
                 "下载并安装",
                 SubmitAction::Model(verified),
                 false,
+                false,
+                false,
+            )
+        }
+        Pending::LocalModelPack {
+            file,
+            id,
+            name,
+            version,
+            description,
+            trust: pack_trust,
+            signer,
+            digest,
+            has_embedded_weights,
+            missing_weight_bytes,
+            files,
+            ..
+        } => {
+            let consent = pack_trust != "trusted";
+            let total_bytes: u64 = files.values().map(|(sz, _)| *sz).sum();
+            body = body
+                .child(
+                    line(
+                        format!("{name}  {}", version_label(&version)),
+                        14.,
+                        t.fg,
+                    )
+                    .font_weight(FontWeight::MEDIUM),
+                )
+                .when(!description.is_empty(), |v| {
+                    v.child(line(&description, 12., t.muted))
+                })
+                .child(line(
+                    trust(&pack_trust),
+                    12.,
+                    if consent { RED } else { t.success },
+                ));
+            if let Some(s_info) = signer {
+                body = body.child(line(s_info, 12., t.muted));
+            }
+            let weight_note = if has_embedded_weights && missing_weight_bytes == 0 {
+                format!(
+                    "此离线包已内嵌全部模型权重（{}），确认后将校验并直接安装到本地模型目录。",
+                    crate::model_list::bytes(total_bytes)
+                )
+            } else if has_embedded_weights {
+                format!(
+                    "此包已内嵌部分模型权重，安装后还将下载 {} 的缺失文件。",
+                    crate::model_list::bytes(missing_weight_bytes)
+                )
+            } else {
+                format!(
+                    "此包仅含模型清单，还需下载 {} 的权重文件。",
+                    crate::model_list::bytes(missing_weight_bytes.max(total_bytes))
+                )
+            };
+            body = body.child(
+                line(weight_note, 13., t.muted)
+                    .line_height(nsh_core::LineHeight::Multiple(1.625)),
+            );
+            if consent {
+                let message = if pack_trust == "signed-untrusted" {
+                    "信任此签名密钥和今后由它签名的插件"
+                } else {
+                    "我了解运行未签名插件的风险，并允许本次安装"
+                };
+                body = body.child(row(
+                    message,
+                    checkbox(
+                        message,
+                        move || accepted.get(),
+                        move || accepted.update(|v| *v = !*v),
+                    ),
+                ));
+            }
+            (
+                if missing_weight_bytes > 0 {
+                    "安装并下载"
+                } else {
+                    "安装"
+                },
+                SubmitAction::LocalModelInstall {
+                    id,
+                    pkg: Packages::Install {
+                        file,
+                        digest,
+                        trust: pack_trust,
+                    },
+                },
+                consent,
                 false,
                 false,
             )
@@ -2175,6 +2340,24 @@ pub fn dialog(s: Studio) -> View {
                         s.tab.set(1);
                     }
                     SubmitAction::Ready(pkg) => manager.dispatch(pkg),
+                    SubmitAction::LocalModelInstall { id, pkg } => {
+                        if let Some(pack) = crate::packs::Pack::ALL
+                            .into_iter()
+                            .find(|p| p.manifest().id == id)
+                        {
+                            // 在后台释放可能占用的本机常驻权重句柄后再解包覆盖，避免 Windows rename 因句柄占用失败。
+                            let mgr = manager;
+                            spawn(async move {
+                                let _ = nsh_core::element::blocking(move || {
+                                    crate::engine::residency::release_pack_blocking(pack);
+                                })
+                                .await;
+                                mgr.dispatch(pkg);
+                            });
+                        } else {
+                            manager.dispatch(pkg);
+                        }
+                    }
                     SubmitAction::DeferredAction(ext, act) if act == "openLogin" => {
                         manager.open_login(s, ext);
                     }
