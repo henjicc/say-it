@@ -66,7 +66,6 @@ pub fn sections(page: Page) -> Vec<(usize, &'static str, &'static str)> {
         Dictation => vec![
             (0, "基础", icon_path(Settings)),
             (2, "悬浮球", ORB),
-            #[cfg(windows)]
             (6, "鼠标手势", POINTER),
             (1, "智能处理", icon_path(Assistant)),
             (3, "本地规则", "M13 5h8 M13 12h8 M13 19h8 M3 17l2 2 4-4 M3 7l2 2 4-4"),
@@ -515,14 +514,16 @@ fn uses(s: Studio, pro: bool) -> View {
             ]
             .map(|usage| dropdown(s, Picker::Asr(usage))),
         )
-        .when(pro && cfg!(windows), |v| {
-            #[cfg(windows)]
-            let v = v.child(dropdown(s, Picker::ScreenText).tooltip(line(
-                "使用内置 PP-OCRv6 Tiny 本地模型，模型仅在识别期间加载。",
+        .when(pro, |v| {
+            v.child(dropdown(s, Picker::ScreenText).tooltip(line(
+                if cfg!(windows) {
+                    "使用内置 PP-OCRv6 Tiny 本地模型，模型仅在识别期间加载。"
+                } else {
+                    "使用系统内置 Apple Vision 文字识别，模型仅在识别期间加载。"
+                },
                 12.,
                 theme().fg,
-            )));
-            v
+            )))
         })
         .child(group("文本处理"))
         .child(dropdown(s, Picker::DefaultModel))
@@ -584,6 +585,7 @@ pub fn model_actions(s: Studio) -> View {
                 }
                 scanning.set(true);
                 let prefs = s.prefs.get_untracked();
+                s.downloads.refresh_extra();
                 s.downloads.refresh_online_catalog();
                 spawn(async move {
                     let res = nsh_core::element::blocking(move || {
@@ -1028,7 +1030,6 @@ fn trigger(s: Studio, pro: bool) -> View {
         }))
 }
 
-#[cfg(windows)]
 fn auto_enter(s: Studio, pro: bool) -> View {
     let name = if pro {
         "自动回车"
@@ -1042,7 +1043,16 @@ fn auto_enter(s: Studio, pro: bool) -> View {
             move || s.prefs.with(|p| p.orb.auto_enter),
             move || s.prefs.update(|p| p.orb.auto_enter = !p.orb.auto_enter),
         )
-        .disabled(move || s.output.get().is_some()),
+        .disabled(move || {
+            #[cfg(windows)]
+            {
+                s.output.get().is_some()
+            }
+            #[cfg(not(windows))]
+            {
+                false
+            }
+        }),
     )
     .tooltip(line(
         "悬浮球或鼠标手势听写后，在可核验的空输入框中自动按回车，可能直接发送消息。",
@@ -1052,9 +1062,7 @@ fn auto_enter(s: Studio, pro: bool) -> View {
 }
 fn orb_options(s: Studio, pro: bool) -> View {
     let defaults = crate::application::OrbAppearance::default();
-    let body = view();
-    #[cfg(windows)]
-    let body = body.when(!pro, |v| {
+    let body = view().when(!pro, |v| {
         v.child(crate::gestures::controls(s, false))
             .child(auto_enter(s, false))
     });
@@ -1093,11 +1101,7 @@ fn orb_options(s: Studio, pro: bool) -> View {
                     1,
                     |n| format!("{n}%"),
                 ))
-                .when(pro, |v| {
-                    #[cfg(windows)]
-                    let v = v.child(auto_enter(s, true));
-                    v
-                })
+                .when(pro, |v| v.child(auto_enter(s, true)))
         },
     ))
 }
@@ -1113,15 +1117,13 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
                 v.child(dropdown(s, Picker::Asr(Recognition::Dictation)))
             })
             .child(dropdown(s, Picker::Microphone))
-            .when(cfg!(windows), |v| {
-                v.child(
-                    pref(s, "识别时静音电脑", |p| &mut p.mute_system_audio).tooltip(line(
-                        "听写录音期间临时静音电脑，停止或取消后恢复。原本已静音时保持静音。",
-                        12.,
-                        t.fg,
-                    )),
-                )
-            })
+            .child(
+                pref(s, "识别时静音电脑", |p| &mut p.mute_system_audio).tooltip(line(
+                    "听写录音期间临时静音电脑，停止或取消后恢复。原本已静音时保持静音。",
+                    12.,
+                    t.fg,
+                )),
+            )
             .when(pro, |v| {
                 v.child(dropdown(s, Picker::Asr(Recognition::Dictation)))
                     .child(dynamic(move || {
@@ -1181,7 +1183,7 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
                         }),
                     ))
             })
-            .when(pro && cfg!(windows), |v| {
+            .when(pro, |v| {
                 v.child(group("输出").pt(px(34.)).pb(px(10.))).child(
                     row(
                         "输入方式",
@@ -1220,7 +1222,6 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
         (Page::Dictation, 3) => crate::rule_panel::panel(s,true),
         (Page::Dictation, 4) => crate::snippet_panel::panel(s, false),
         (Page::Dictation, 5) => crate::profile_panel::panel(s),
-        #[cfg(windows)]
         (Page::Dictation, 6) => crate::gestures::controls(s, true),
         #[cfg(windows)]
         (Page::Dictation, crate::ime_panel::TAB) => crate::ime_panel::panel(s),

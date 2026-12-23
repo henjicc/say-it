@@ -27,7 +27,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -373,6 +373,29 @@ pub enum CaptionTranslationKind {
     FinalTail(u64),
 }
 
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct PromptBreakdown {
+    pub template_chars: usize,
+    pub input_chars: usize,
+    pub context_chars: usize,
+    pub hotwords_chars: usize,
+    pub learned_chars: usize,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ReplayMetrics {
+    pub variant: String,
+    pub fresh_ms: Option<u64>,
+    pub reused_ms: Option<u64>,
+    pub first_token_ms: Option<u64>,
+    pub first_visible_ms: Option<u64>,
+    pub prompt_tokens: Option<u64>,
+    pub completion_tokens: Option<u64>,
+    pub breakdown: PromptBreakdown,
+}
+
 pub enum Event {
     #[cfg(windows)]
     Delivered(Option<crate::delivery::Previous>),
@@ -391,6 +414,7 @@ pub enum Event {
     Interpret(interpreting::Turn, bool),
     Interpreted(Arc<interpreting::Record>),
     NextReplay,
+    ReplayMetrics(ReplayMetrics),
     Measured(usize, usize, bench::Measurement),
     CompareDuration(u64),
     Compared(String, Compared),
@@ -1032,6 +1056,117 @@ fn store_file_transcription_cache(key: &str, finals: &[(Cue, Vec<Cue>)]) {
 }
 
 impl Job {
+    fn compute_prompt_breakdown(&self, text: &str) -> PromptBreakdown {
+        let prompt = &self.settings.polish_templates.current().prompt;
+        let template_chars = prompt.chars().count();
+        let input_chars = text.chars().count();
+        let context_chars = if !self.dev_screen.is_empty()
+            && (prompt.contains("{{context}}")
+                || prompt.contains("{{active_app_context}}")
+                || self.settings.context_enabled())
+        {
+            self.dev_screen.chars().count()
+        } else {
+            0
+        };
+        let hotwords_chars: usize = self
+            .settings
+            .hotword_terms()
+            .iter()
+            .map(|w| w.chars().count())
+            .sum();
+        let learned_chars: usize = if self.settings.history_prefs.correction_learning {
+            self.corrections
+                .iter()
+                .map(|(a, b)| a.chars().count() + b.chars().count())
+                .sum()
+        } else {
+            0
+        };
+        PromptBreakdown {
+            template_chars,
+            input_chars,
+            context_chars,
+            hotwords_chars,
+            learned_chars,
+        }
+    }
+
+    fn probe_connection(&self) -> (Option<u64>, Option<u64>) {
+        let Some(svc) = self.settings.dictation_service() else {
+            return (None, None);
+        };
+        if svc.endpoint.starts_with("acp:") || svc.endpoint.starts_with("plugin:") {
+            return (None, None);
+        }
+        let Ok(url) = reqwest::Url::parse(&svc.endpoint) else {
+            return (None, None);
+        };
+        if !matches!(url.scheme(), "https" | "http") {
+            return (None, None);
+        }
+        let Ok(origin) = reqwest::Url::parse(&format!(
+            "{}://{}{}",
+            url.scheme(),
+            url.host_str().unwrap_or_default(),
+            url.port().map(|p| format!(":{p}")).unwrap_or_default()
+        )) else {
+            return (None, None);
+        };
+        let Ok(rt) = local_runtime() else {
+            return (None, None);
+        };
+        rt.block_on(async move {
+            let Ok(cli) = reqwest::Client::builder()
+                .timeout(Duration::from_secs(5))
+                .build()
+            else {
+                return (None, None);
+            };
+            let t0 = Instant::now();
+            let fresh = cli
+                .head(origin.clone())
+                .send()
+                .await
+                .ok()
+                .map(|_| t0.elapsed().as_millis() as u64);
+            let t1 = Instant::now();
+            let reused = cli
+                .head(origin)
+                .send()
+                .await
+                .ok()
+                .map(|_| t1.elapsed().as_millis() as u64);
+            (fresh, reused)
+        })
+    }
+
+    fn clone_for_replay_variant(&self, variant: &str) -> Self {
+        let mut settings = self.settings.clone();
+        let mut dev_screen = self.dev_screen.clone();
+        let mut corrections = self.corrections.clone();
+        if variant == "baseline" {
+            settings.hotwords.clear();
+            dev_screen.clear();
+            corrections.clear();
+        }
+        Self {
+            corrections,
+            page: self.page,
+            command: self.command.clone(),
+            dev_screen,
+            cue_dir: self.cue_dir.clone(),
+            mic: self.mic.clone(),
+            credentials: self.credentials.clone(),
+            source: Source::Text(Task::Polish, String::new()),
+            settings,
+            ask: AskRuntime::default(),
+            stop: self.stop.clone(),
+            cancel: self.cancel.clone(),
+            tx: self.tx.clone(),
+        }
+    }
+
     fn send(&self, event: Event) -> Result<(), String> {
         self.check_file_cancelled()?;
         self.tx.send(event).map_err(|_| "窗口已退出".into())
@@ -1062,14 +1197,73 @@ impl Job {
             return self.benchmark(request);
         }
         if let Source::Replay(text) = &self.source {
-            for _ in 1..3 {
-                self.transform(Task::Polish, text)?;
+            let (fresh_ms, reused_ms) = self.probe_connection();
+            let breakdown = self.compute_prompt_breakdown(text);
+            let mut last_out = String::new();
+            for (idx, variant) in ["baseline", "actual", "stream"].into_iter().enumerate() {
                 if self.cancel.load(Ordering::Acquire) {
                     return Err("已取消测试".into());
                 }
-                self.send(Event::NextReplay)?;
+                let variant_job = self.clone_for_replay_variant(variant);
+                let cur_breakdown = if variant == "baseline" {
+                    PromptBreakdown {
+                        template_chars: breakdown.template_chars,
+                        input_chars: breakdown.input_chars,
+                        ..Default::default()
+                    }
+                } else {
+                    breakdown.clone()
+                };
+                let prompt_chars = cur_breakdown.template_chars
+                    + cur_breakdown.input_chars
+                    + cur_breakdown.context_chars
+                    + cur_breakdown.hotwords_chars
+                    + cur_breakdown.learned_chars;
+                let est_prompt_toks = ((prompt_chars as f64) / 2.2).ceil() as u64;
+                let (out, first_token_ms, first_visible_ms, comp_toks) = if variant == "stream"
+                    && let Some(svc) = variant_job
+                        .settings
+                        .dictation_service()
+                        .filter(|s| !s.endpoint.starts_with("acp:") && !s.endpoint.starts_with("plugin:"))
+                        .cloned()
+                {
+                    let system = crate::services::polish_prompt(&variant_job.settings);
+                    let creds = variant_job.credentials.clone();
+                    let rt = local_runtime()?;
+                    let m = rt.block_on(bench::cloud(
+                        &svc,
+                        creds,
+                        &system,
+                        text,
+                        crate::services::Thinking::Off,
+                        |_, _, _| {},
+                    ))?;
+                    let toks = m
+                        .tokens
+                        .map(|t| t.round() as u64)
+                        .unwrap_or_else(|| ((m.output.chars().count() as f64) / 2.2).ceil() as u64);
+                    (m.output, m.first, m.visible, toks)
+                } else {
+                    let out = variant_job.transform(Task::Polish, text)?;
+                    let toks = ((out.chars().count() as f64) / 2.2).ceil() as u64;
+                    (out, None, None, toks)
+                };
+                let _ = self.send(Event::ReplayMetrics(ReplayMetrics {
+                    variant: variant.to_owned(),
+                    fresh_ms,
+                    reused_ms,
+                    first_token_ms,
+                    first_visible_ms,
+                    prompt_tokens: Some(est_prompt_toks),
+                    completion_tokens: Some(comp_toks),
+                    breakdown: cur_breakdown,
+                }));
+                last_out = out;
+                if idx < 2 {
+                    self.send(Event::NextReplay)?;
+                }
             }
-            return self.transform(Task::Polish, text);
+            return Ok(last_out);
         }
         if let Source::Text(Task::Optimize, text) = &self.source {
             return self.optimize(text);

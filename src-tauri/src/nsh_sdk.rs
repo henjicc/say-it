@@ -60,6 +60,9 @@ fn zeroize_json_strings(value: &mut serde_json::Value) {
 }
 
 pub(crate) fn run() {
+    if let Ok(pref) = std::env::var("SAYIT_UI_LOCALE") {
+        crate::i18n::set_preference(crate::i18n::LocalePreference::parse(Some(&pref)));
+    }
     if let Err(e) = dispatch() {
         if send(Reply::Error(e)).is_err() {
             std::process::exit(1)

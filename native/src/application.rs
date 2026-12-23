@@ -88,11 +88,19 @@ pub struct Preferences {
     #[serde(default)]
     pub pro_mode_tip_dismissed: bool,
     #[serde(default)]
+    pub pro_mode_tip_pending: bool,
+    #[serde(default)]
     pub ignored_model_updates: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    pub ignored_plugin_updates: std::collections::BTreeMap<String, String>,
     #[serde(default)]
     pub hidden_builtin_providers: Vec<String>,
     #[serde(default)]
     pub remote_llm_models: std::collections::BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    pub remote_missing_models: std::collections::BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    pub models_fetched_at: std::collections::BTreeMap<String, i64>,
     #[cfg(any(windows, target_os = "macos"))]
     #[serde(skip)]
     pub active_profile_context_note: Option<String>,
@@ -174,10 +182,8 @@ pub struct Preferences {
     pub save_history: bool,
     #[serde(default)]
     pub history_prefs: HistoryPrefs,
-    #[cfg(windows)]
     #[serde(default)]
     pub ocr_model: String,
-    #[cfg(windows)]
     #[serde(default)]
     pub ocr_approved_providers: Vec<String>,
     #[cfg(any(windows, target_os = "macos"))]
@@ -248,7 +254,7 @@ pub enum LocalModelMode {
     Pinned,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 pub enum Polish {
     Light,
     #[default]
@@ -303,6 +309,8 @@ pub struct ModelChoices {
     pub caption_model: Option<Polish>,
     pub shared_translation: bool,
     pub routes: std::collections::BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ocr_choice: Option<String>,
 }
 
 impl Polish {
@@ -553,6 +561,10 @@ impl SilenceDisconnect {
 pub struct UpdaterPrefs {
     pub channel: String,
     pub auto_check: bool,
+    #[serde(default)]
+    pub ignored_app_version: String,
+    #[serde(default)]
+    pub dismissed_update_signature: String,
 }
 
 impl Default for UpdaterPrefs {
@@ -560,6 +572,8 @@ impl Default for UpdaterPrefs {
         Self {
             channel: "stable".into(),
             auto_check: true,
+            ignored_app_version: String::new(),
+            dismissed_update_signature: String::new(),
         }
     }
 }
@@ -1250,7 +1264,7 @@ pub enum Recognition {
     File,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Default, serde::Serialize, serde::Deserialize)]
 pub enum SpeechModel {
     #[default]
     Paraformer,

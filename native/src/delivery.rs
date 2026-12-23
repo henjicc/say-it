@@ -2554,7 +2554,69 @@ pub fn trigger_assistant(s: Studio, tab: usize) {
     }
 }
 
+pub(crate) fn read_debug_uia_sections(hwnd: isize) -> (String, String, String, String) {
+    let _com = ComGuard::init();
+    let Some(uia) = create_uia_client() else {
+        return Default::default();
+    };
+    let mut target_pid = 0u32;
+    unsafe { WinGetWindowThreadProcessId(HWND(hwnd as *mut _), Some(&mut target_pid)) };
+    let target = Target {
+        window: hwnd as usize,
+        focus: 0,
+        process: target_pid,
+    };
+    // 仅采信归属目标窗口进程的焦点控件，防止读取到调试窗或后台受保护应用的焦点。
+    let focused_in_target = unsafe { uia.GetFocusedElement() }.ok().filter(|el| {
+        unsafe { el.CurrentProcessId() }
+            .ok()
+            .is_some_and(|pid| focused_process_matches(target, pid))
+    });
+    let elem = focused_in_target
+        .or_else(|| unsafe { uia.ElementFromHandle(HWND(hwnd as *mut _)) }.ok());
+    let Some(field) = elem else {
+        return Default::default();
+    };
+    if unsafe { field.CurrentIsPassword() }.is_ok_and(|p| p.as_bool()) {
+        return Default::default();
+    }
+    let mut selected = String::new();
+    let mut focused = String::new();
+    let mut caret = String::new();
+    let mut document = String::new();
+    if let Ok(pattern) = unsafe { field.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId) } {
+        if let Ok(arr) = unsafe { pattern.GetSelection() }
+            && let Ok(len) = unsafe { arr.Length() }
+            && len > 0
+            && let Ok(range) = unsafe { arr.GetElement(0) }
+            && let Ok(txt) = unsafe { range.GetText(500) }
+        {
+            selected = txt.to_string();
+        }
+        if let Ok(doc_range) = unsafe { pattern.DocumentRange() }
+            && let Ok(txt) = unsafe { doc_range.GetText(1500) }
+        {
+            document = txt.to_string();
+        }
+    }
+    if let Ok(val) = unsafe { field.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) }
+        && let Ok(txt) = unsafe { val.CurrentValue() }
+    {
+        focused = txt.to_string();
+    }
+    if focused.is_empty() && !document.is_empty() {
+        focused = document.chars().take(400).collect();
+    }
+    if let Some(vis) = visible_text(&field, 600) {
+        caret = vis;
+    }
+    (selected, focused, caret, document)
+}
+
 pub fn trigger(s: Studio, target: Option<Target>) {
+    if crate::context::try_trigger_context_debug_hotkey() {
+        return;
+    }
     trigger_with_profile(s, target, None);
 }
 

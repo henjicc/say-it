@@ -137,13 +137,14 @@ fn mode_control(s: Studio, pack: Pack) -> View {
         );
         overlay().on_cancel(close).absolute().inset(px(0.)).items_center().justify_center()
             .child(view().absolute().inset(px(0.)).bg(rgba(0x00000048)).on_press(close))
-            .child(view().w(px(440.)).max_w(relative(0.9)).rounded(px(10.)).p(px(18.)).gap(px(15.)).bg(rgb(t.overlay)).shadow(menu_shadow())
-                .child(line(title,15.,t.fg).font_weight(FontWeight::SEMIBOLD))
-                .child(line(prompt,13.,t.fg))
-                .child(view().flex_row().flex_wrap().justify_end().gap(px(8.))
-                    .child(secondary("取消",close))
+            .child(view().w(px(440.)).max_w(relative(0.9)).rounded(px(10.)).bg(rgb(t.overlay)).border_1().border_color(rgb(t.line)).shadow(menu_shadow())
+                .child(view().px(px(20.)).py(px(14.)).border_b_1().border_color(rgb(t.line))
+                    .child(line(title,15.,t.fg).font_weight(FontWeight::SEMIBOLD)))
+                .child(view().px(px(20.)).py(px(16.)).child(line(prompt,13.,t.fg).line_height(nsh_core::LineHeight::Multiple(1.6))))
+                .child(view().flex_row().flex_wrap().justify_end().gap(px(8.)).px(px(20.)).py(px(12.)).border_t_1().border_color(rgb(t.line))
                     .child(secondary(if off {"仅停用"} else {"仅取消常驻"},move || apply(next,false)))
                     .child(button(if off {"停用并释放"} else {"立即释放"},true,move || apply(next,true)))
+                    .child(secondary("取消",close))
                 )
             ).into_element()
     }))
@@ -186,6 +187,8 @@ fn status_line(s: Studio, pack: Pack) -> View {
     view().child(line(text, 12., color))
 }
 
+const TRASH_ICON: &str = "M4 6h16M9 6V3h6v3m-9 0 1 15h10l1-15m-8 4v7m4-7v7";
+
 pub fn item(s: Studio, pack: Pack, plan: residency::Recommendation, compact: bool) -> View {
     let t = theme();
     let manager = s.downloads;
@@ -193,15 +196,24 @@ pub fn item(s: Studio, pack: Pack, plan: residency::Recommendation, compact: boo
     let manifest = pack.manifest_for(&prefs);
     let external_manifest = pack.has_external_manifest(&prefs);
     let size = pack.size_for(&prefs);
-    let progress = computed(move || manager.progress.get().filter(|p| p.pack == pack));
+    let progress = computed(move || manager.progress_for(pack));
     let active = computed(move || progress.get().map(|p| p.command));
     let status = computed(move || pack.status(s.installed.get()));
     let present = computed(move || {
         status.get() != Model::Current && s.prefs.with_untracked(|p| pack.directory_present(p))
     });
+    let partial_bytes = computed(move || {
+        let _ = manager.partial_rev.get();
+        if status.get() == Model::Current || active.get().is_some() {
+            0
+        } else {
+            s.prefs.with_untracked(|p| pack.partial_bytes(p))
+        }
+    });
     let uninstall_confirm = signal(false);
     let uninstalling = signal(false);
     let pack_name = manifest.name.clone();
+    let cur_version = manifest.version.clone();
     let online_update = computed(move || {
         let installed = s.installed.get();
         s.prefs
@@ -240,7 +252,17 @@ pub fn item(s: Studio, pack: Pack, plan: residency::Recommendation, compact: boo
                                     line(&manifest.name, 13.5, t.fg)
                                         .font_weight(FontWeight::MEDIUM),
                                 )
-                                .child(line(format!("v{}", manifest.version), 12., t.muted))
+                                .child(dynamic(move || {
+                                    if let Some(upd) = online_update.get() {
+                                        line(
+                                            format!("v{cur_version} → v{}", upd.version),
+                                            12.,
+                                            t.accent,
+                                        )
+                                    } else {
+                                        line(format!("v{cur_version}"), 12., t.muted)
+                                    }
+                                }))
                                 .child(line(bytes(size), 12., t.muted))
                                 .child(when(
                                     move || plan.picks.contains(&Some(pack)),
@@ -267,30 +289,7 @@ pub fn item(s: Studio, pack: Pack, plan: residency::Recommendation, compact: boo
                         .child(when(
                             move || status.get() == Model::Legacy,
                             move || line("已安装旧版，仅支持润色", 12., warn_color()),
-                        ))
-                        .child(dynamic(move || {
-                            let Some(upd) = online_update.get() else {
-                                return view();
-                            };
-                            let ver = upd.version.clone();
-                            let pid = upd.id.clone();
-                            let upd_for_btn = upd.clone();
-                            view()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(8.))
-                                .child(line(format!("有新版本 v{ver}"), 12., t.accent))
-                                .child(button("更新", false, move || {
-                                    manager.update_pack(pack, upd_for_btn.clone())
-                                }))
-                                .child(button("忽略", false, move || {
-                                    let id = pid.clone();
-                                    let v = ver.clone();
-                                    s.prefs.update(|p| {
-                                        p.ignored_model_updates.insert(id, v);
-                                    });
-                                }))
-                        })),
+                        )),
                 )
                 .child(dynamic(move || {
                     if let Some(cmd) = active.get() {
@@ -300,23 +299,17 @@ pub fn item(s: Studio, pack: Pack, plan: residency::Recommendation, compact: boo
                             .gap(px(6.))
                             .child(button(
                                 if cmd == Command::Pause {
-                                    "继续"
+                                    "暂停中…"
                                 } else {
                                     "暂停"
                                 },
                                 false,
-                                move || {
-                                    manager.command(if cmd == Command::Pause {
-                                        Command::Run
-                                    } else {
-                                        Command::Pause
-                                    })
-                                },
+                                move || manager.pause_pack(pack),
                             ))
                             .child(button("取消", false, move || {
-                                manager.command(Command::Cancel)
+                                manager.cancel_pack(pack)
                             }))
-                            .disabled(move || cmd == Command::Cancel);
+                            .disabled(move || cmd != Command::Run);
                     }
                     if manager.queued.with(|q| q.contains(&pack)) {
                         return view()
@@ -331,10 +324,16 @@ pub fn item(s: Studio, pack: Pack, plan: residency::Recommendation, compact: boo
                     if status.get() == Model::Current {
                         let missing =
                             matches!(pack, Pack::Text(_)) && !s.installed.get().text_engine;
+                        let upd = online_update.get();
                         return view()
                             .flex_row()
                             .items_center()
                             .gap(px(6.))
+                            .when_some(upd, |v, upd_btn| {
+                                v.child(button("更新", false, move || {
+                                    manager.update_pack(pack, upd_btn.clone())
+                                }))
+                            })
                             .child(if missing {
                                 view().child(line("缺少整理引擎", 12., RED))
                             } else {
@@ -342,12 +341,10 @@ pub fn item(s: Studio, pack: Pack, plan: residency::Recommendation, compact: boo
                             })
                             .when(!compact, |v| {
                                 v.child(
-                                    action("卸载", move || uninstall_confirm.set(true))
-                                        .h(px(26.))
-                                        .px(px(8.))
-                                        .rounded(px(6.))
-                                        .disabled(move || s.busy.get().is_some() || uninstalling.get())
-                                        .child(line("卸载", 12., RED)),
+                                    tool("卸载本地模型", TRASH_ICON, move || {
+                                        uninstall_confirm.set(true)
+                                    })
+                                    .disabled(move || s.busy.get().is_some() || uninstalling.get()),
                                 )
                             });
                     }
@@ -358,13 +355,9 @@ pub fn item(s: Studio, pack: Pack, plan: residency::Recommendation, compact: boo
                             .gap(px(6.))
                             .child(line("已下载，版本待校验", 12., warn_color()))
                             .when(!compact, |v| {
-                                v.child(
-                                    action("卸载", move || uninstall_confirm.set(true))
-                                        .h(px(26.))
-                                        .px(px(8.))
-                                        .rounded(px(6.))
-                                        .child(line("卸载", 12., RED)),
-                                )
+                                v.child(tool("卸载本地模型", TRASH_ICON, move || {
+                                    uninstall_confirm.set(true)
+                                }))
                             });
                     }
                     if external_manifest {
@@ -373,6 +366,18 @@ pub fn item(s: Studio, pack: Pack, plan: residency::Recommendation, compact: boo
                             12.,
                             t.muted,
                         ));
+                    }
+                    if partial_bytes.get() > 0 {
+                        return view()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(
+                                action("继续下载", move || manager.download(&[pack]))
+                                    .child(glyph(DOWNLOAD, t.accent, 14.))
+                                    .child(line("继续下载", 12., t.accent)),
+                            )
+                            .child(button("取消", false, move || manager.cancel_pack(pack)));
                     }
                     let label = if status.get() == Model::Legacy {
                         "更新"
@@ -402,24 +407,42 @@ pub fn item(s: Studio, pack: Pack, plan: residency::Recommendation, compact: boo
                         .w(px(420.))
                         .max_w(relative(0.9))
                         .rounded(px(10.))
-                        .p(px(18.))
-                        .gap(px(14.))
                         .bg(rgb(t.overlay))
+                        .border_1()
+                        .border_color(rgb(t.line))
                         .shadow(menu_shadow())
-                        .child(line("卸载本地模型", 15., t.fg).font_weight(FontWeight::SEMIBOLD))
-                        .child(line(
-                            format!("确定要卸载「{name}」吗？卸载后会立即释放内存/显存并删除本地模型文件，下次使用需重新下载。"),
-                            13.,
-                            t.fg,
-                        ))
+                        .child(
+                            view()
+                                .px(px(20.))
+                                .py(px(14.))
+                                .border_b_1()
+                                .border_color(rgb(t.line))
+                                .child(line("卸载本地模型", 15., t.fg).font_weight(FontWeight::SEMIBOLD)),
+                        )
+                        .child(
+                            view()
+                                .px(px(20.))
+                                .py(px(16.))
+                                .child(
+                                    line(
+                                        format!("确定要卸载「{name}」吗？卸载后会立即释放内存/显存并删除本地模型文件，下次使用需重新下载。"),
+                                        13.,
+                                        t.fg,
+                                    )
+                                    .line_height(nsh_core::LineHeight::Multiple(1.6)),
+                                ),
+                        )
                         .child(
                             view()
                                 .flex_row()
                                 .justify_end()
                                 .gap(px(8.))
-                                .child(secondary("取消", close))
+                                .px(px(20.))
+                                .py(px(12.))
+                                .border_t_1()
+                                .border_color(rgb(t.line))
                                 .child(
-                                    action("确认卸载", move || {
+                                    secondary("确认卸载", move || {
                                         if uninstalling.get_untracked() {
                                             return;
                                         }
@@ -447,12 +470,9 @@ pub fn item(s: Studio, pack: Pack, plan: residency::Recommendation, compact: boo
                                             }
                                         });
                                     })
-                                    .h(px(28.))
-                                    .px(px(12.))
-                                    .rounded(px(6.))
-                                    .bg(rgb(RED))
-                                    .child(line("确认卸载", 12.5, 0xffffff)),
-                                ),
+                                    .hover(|v| v.border_color(rgb(RED))),
+                                )
+                                .child(button("取消", true, close)),
                         ),
                 )
                 .into_element()
@@ -465,9 +485,14 @@ pub fn item(s: Studio, pack: Pack, plan: residency::Recommendation, compact: boo
             }
         }))
         .child(when(
-            move || active.get().is_some(),
+            move || active.get().is_some() || partial_bytes.get() > 0,
             move || {
-                let count = move || progress.get().map_or(0, |p| p.bytes);
+                let count = move || {
+                    progress
+                        .get()
+                        .map(|p| p.bytes)
+                        .unwrap_or_else(|| partial_bytes.get())
+                };
                 entrance(
                     view()
                         .gap(px(4.))
@@ -480,7 +505,9 @@ pub fn item(s: Studio, pack: Pack, plan: residency::Recommendation, compact: boo
                                     .transition()
                                     .duration(duration(100.))
                                     .w(move || {
-                                        Length::from(relative(count() as f32 / size as f32))
+                                        Length::from(relative(
+                                            (count() as f32 / size.max(1) as f32).clamp(0., 1.),
+                                        ))
                                     }),
                             ),
                         )
@@ -490,10 +517,10 @@ pub fn item(s: Studio, pack: Pack, plan: residency::Recommendation, compact: boo
                                     "{} / {}    {:.0}%",
                                     bytes(count()),
                                     bytes(size),
-                                    100. * count() as f64 / size as f64
+                                    (100. * count() as f64 / size.max(1) as f64).clamp(0., 100.)
                                 )
                             })
-                            .font_family(FONT)
+                            .font_family(MONO_FONT)
                             .text_size(px(12.))
                             .text_color(rgb(t.muted)),
                         ),
@@ -502,9 +529,186 @@ pub fn item(s: Studio, pack: Pack, plan: residency::Recommendation, compact: boo
             },
         ))
         .child(dynamic(move || {
+            view().when_some(manager.error_for(pack), |v, e| v.child(line(e, 12., RED)))
+        }))
+}
+
+fn infer_extra_category(upd: &crate::packs::OnlineModelUpdate) -> usize {
+    let id = upd.id.to_ascii_lowercase();
+    if id.contains("polish") || id.contains("llama") {
+        1
+    } else if id.contains("punct") {
+        2
+    } else {
+        0
+    }
+}
+
+fn extra_item(s: Studio, upd: crate::packs::OnlineModelUpdate) -> View {
+    let t = theme();
+    let manager = s.downloads;
+    let id = upd.id.clone();
+    let ver = upd.version.clone();
+    let size = upd.size_bytes;
+    let id_inst = id.clone();
+    let id_prog = id.clone();
+    let id_err = id.clone();
+    let id_act = id.clone();
+    let ver_act = ver.clone();
+    let id_un = id.clone();
+    view()
+        .flex_col()
+        .py(px(12.))
+        .gap(px(5.))
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(8.))
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .gap(px(4.))
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .flex_wrap()
+                                .gap(px(8.))
+                                .child(
+                                    line(&upd.name, 13.5, t.fg).font_weight(FontWeight::MEDIUM),
+                                )
+                                .child(dynamic(move || {
+                                    let installed_ver = manager
+                                        .extra_installed
+                                        .with(|m| m.get(&id_inst).cloned());
+                                    if let Some(cur) = installed_ver {
+                                        if crate::packs::is_version_newer(&ver, &cur) {
+                                            line(format!("v{cur} → v{ver}"), 12., t.accent)
+                                        } else {
+                                            line(format!("v{cur}"), 12., t.muted)
+                                        }
+                                    } else {
+                                        line(format!("v{ver}"), 12., t.muted)
+                                    }
+                                }))
+                                .when(size > 0, |v| v.child(line(bytes(size), 12., t.muted))),
+                        )
+                        .when(!upd.description.is_empty(), |v| {
+                            v.child(line(&upd.description, 12., t.muted))
+                        }),
+                )
+                .child({
+                    let uninstall_confirm = signal(false);
+                    let extra_name = upd.name.clone();
+                    let id_rm_modal = id_un.clone();
+                    view()
+                        .child(dynamic(move || {
+                            let prog = manager.extra_progress.with(|m| m.get(&id_prog).copied());
+                            if prog.is_some() {
+                                let id_p = id_prog.clone();
+                                let id_c = id_prog.clone();
+                                return view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .child(button("暂停", false, move || manager.pause_extra(&id_p)))
+                                    .child(button("取消", false, move || manager.cancel_extra(&id_c)));
+                            }
+                            let installed_ver = manager
+                                .extra_installed
+                                .with(|m| m.get(&id_act).cloned());
+                            if let Some(cur) = installed_ver {
+                                let need_upd = crate::packs::is_version_newer(&ver_act, &cur);
+                                let id_dl = id_act.clone();
+                                let ver_dl = ver_act.clone();
+                                return view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .when(need_upd, |v| {
+                                        v.child(button("更新", false, move || {
+                                            manager.download_extra_catalog(id_dl.clone(), ver_dl.clone())
+                                        }))
+                                    })
+                                    .child(line("已下载", 12., t.success))
+                                    .child(
+                                        tool("卸载本地模型", TRASH_ICON, move || {
+                                            uninstall_confirm.set(true);
+                                        })
+                                        .disabled(move || s.busy.get().is_some()),
+                                    );
+                            }
+                            let id_dl = id_act.clone();
+                            let ver_dl = ver_act.clone();
+                            action("下载", move || {
+                                manager.download_extra_catalog(id_dl.clone(), ver_dl.clone())
+                            })
+                            .child(glyph(DOWNLOAD, t.accent, 14.))
+                            .child(line("下载", 12., t.accent))
+                        }))
+                        .child(dynamic(move || {
+                            if !uninstall_confirm.get() {
+                                return view().into_element();
+                            }
+                            let close = move || uninstall_confirm.set(false);
+                            let name = extra_name.clone();
+                            let id_rm = id_rm_modal.clone();
+                            confirm_modal_overlay(
+                                "卸载本地模型",
+                                format!("确定要卸载「{name}」吗？卸载后会删除本地模型文件，下次使用需重新下载。"),
+                                "确认卸载",
+                                true,
+                                move || {
+                                    uninstall_confirm.set(false);
+                                    if let Err(e) = manager.uninstall_extra_pack(id_rm.clone()) {
+                                        s.message.set(e);
+                                    } else {
+                                        s.message.set(format!("已卸载 {name}"));
+                                    }
+                                },
+                                close,
+                            )
+                        }))
+                }),
+        )
+        .child(dynamic(move || {
+            let Some((done, total)) = manager.extra_progress.with(|m| m.get(&id).copied()) else {
+                return view();
+            };
+            let ratio = if total > 0 {
+                (done as f32 / total as f32).clamp(0., 1.)
+            } else {
+                0.08
+            };
+            view()
+                .gap(px(4.))
+                .child(
+                    view()
+                        .h(px(4.))
+                        .rounded(px(2.))
+                        .bg(rgb(t.well))
+                        .child(view().h_full().rounded(px(2.)).bg(rgb(t.accent)).w(relative(ratio))),
+                )
+                .when(total > 0, |v| {
+                    v.child(
+                        text(format!(
+                            "{} / {}    {:.0}%",
+                            bytes(done),
+                            bytes(total),
+                            (100. * done as f64 / total as f64).clamp(0., 100.)
+                        ))
+                        .font_family(MONO_FONT)
+                        .text_size(px(12.))
+                        .text_color(rgb(t.muted)),
+                    )
+                })
+        }))
+        .child(dynamic(move || {
             view().when_some(
-                manager.error.get().filter(|(p, _)| *p == pack),
-                |v, (_, e)| v.child(line(e, 12., RED)),
+                manager.extra_errors.with(|m| m.get(&id_err).cloned()),
+                |v, e| v.child(line(e, 12., RED)),
             )
         }))
 }
@@ -596,8 +800,7 @@ pub fn list(s: Studio, pro: bool) -> View {
     let initial = 0;
     let initial = s
         .downloads
-        .progress
-        .get_untracked()
+        .first_active()
         .map_or(initial, |p| describe(p.pack).0);
     let kind = signal(initial);
     let filter = signal(0usize);
@@ -651,8 +854,17 @@ pub fn list(s: Studio, pro: bool) -> View {
                             })
                 })
                 .collect::<Vec<_>>();
+            let extras: Vec<_> = if category == 0 && selected.1 != 0 {
+                Vec::new()
+            } else {
+                s.downloads
+                    .extra_catalog_packs()
+                    .into_iter()
+                    .filter(|u| infer_extra_category(u) == category)
+                    .collect()
+            };
             let mut body = view().w_full();
-            if items.is_empty() {
+            if items.is_empty() && extras.is_empty() {
                 body = body.child(group("没有符合筛选条件的模型"))
             }
             for (ready, label) in [(true, "已下载"), (false, "可下载")] {
@@ -665,10 +877,22 @@ pub fn list(s: Studio, pro: bool) -> View {
                         downloaded == ready
                     })
                     .collect::<Vec<_>>();
-                if !group_items.is_empty() {
+                let group_extras = extras
+                    .iter()
+                    .filter(|u| {
+                        let installed = s
+                            .downloads
+                            .extra_installed
+                            .with(|m| m.contains_key(&u.id));
+                        installed == ready
+                    })
+                    .cloned()
+                    .collect::<Vec<_>>();
+                if !group_items.is_empty() || !group_extras.is_empty() {
                     body = body
                         .child(group(label))
                         .children(group_items.into_iter().map(|p| item(s, p, plan, false)))
+                        .children(group_extras.into_iter().map(|u| extra_item(s, u)))
                 }
             }
             // 首屏随检查器一起显示，只有切换筛选条件时才单独淡入。

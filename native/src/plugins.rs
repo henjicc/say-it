@@ -65,7 +65,7 @@ fn request(
 
 #[derive(Clone)]
 enum Pending {
-    Model(crate::packs::Pack),
+    Model(crate::packs::VerifiedOfficialPack),
     Install(PathBuf, Inspection),
     Remove(Connector),
     Action {
@@ -133,13 +133,17 @@ fn build_action_op(
     })
 }
 
-pub(crate) fn fetch_official_model_manifest(id: &str, version: &str) -> Result<String, String> {
+pub(crate) fn fetch_official_model_manifest(
+    id: &str,
+    version: &str,
+    cancel: Option<Arc<crate::cancellation::CancellationFlag>>,
+) -> Result<String, String> {
     match request(
         Packages::OfficialModelManifest {
             id: id.to_owned(),
             version: version.to_owned(),
         },
-        None,
+        cancel,
     )? {
         PackageResult::OfficialModelManifestJson(raw) => Ok(raw),
         _ => Err("无法获取已签名的官方模型清单".into()),
@@ -156,12 +160,13 @@ pub struct Manager {
     cancel: Stored<Arc<crate::cancellation::CancellationFlag>>,
     pending: Stored<Option<Pending>>,
     pending_inspect: Stored<std::collections::VecDeque<PathBuf>>,
+    pending_official: Stored<std::collections::VecDeque<(String, String)>>,
     login_session: Stored<Arc<std::sync::Mutex<Option<Arc<cloud::BrowserLoginHandle>>>>>,
     login_gen: Stored<u64>,
     login_open_for: Signal<Option<String>>,
     pub busy: Signal<bool>,
     status: Signal<&'static str>,
-    active: Signal<String>,
+    pub(crate) active: Signal<String>,
     tx: Stored<mpsc::UnboundedSender<Packages>>,
     rx: Stored<Option<mpsc::UnboundedReceiver<Packages>>>,
 }
@@ -185,6 +190,7 @@ impl Manager {
             cancel: stored(Arc::default()),
             pending: stored(None),
             pending_inspect: stored(std::collections::VecDeque::new()),
+            pending_official: stored(std::collections::VecDeque::new()),
             login_session: stored(login),
             login_gen: stored(0),
             login_open_for: signal(None),
@@ -468,27 +474,50 @@ impl Manager {
         });
     }
 
-    pub(crate) fn update_count(self) -> usize {
+    pub(crate) fn available_updates(
+        self,
+        p: &crate::application::Preferences,
+    ) -> Vec<(Connector, Connector)> {
         let installed = self.installed.get();
         let catalog = self.catalog.get();
         installed
-            .iter()
-            .filter(|p| {
-                catalog.iter().any(|e| {
-                    e.id == p.id && version::is_newer_model_version(&e.version, &p.version)
-                })
+            .into_iter()
+            .filter_map(|inst| {
+                let next = catalog.iter().find(|e| {
+                    e.id == inst.id
+                        && version::is_newer_model_version(&e.version, &inst.version)
+                        && p.ignored_plugin_updates.get(&e.id).map(String::as_str)
+                            != Some(e.version.as_str())
+                })?;
+                Some((inst, next.clone()))
             })
-            .count()
+            .collect()
     }
 
-    pub(crate) fn update_count_untracked(self) -> usize {
+    pub(crate) fn update_count(self, p: &crate::application::Preferences) -> usize {
+        self.available_updates(p).len()
+    }
+
+    pub(crate) fn installed_name(self, id: &str) -> Option<String> {
+        self.installed.with(|list| {
+            list.iter()
+                .find(|c| c.id == id)
+                .map(|c| c.name.clone())
+                .filter(|n| !n.trim().is_empty())
+        })
+    }
+
+    pub(crate) fn update_count_untracked(self, p: &crate::application::Preferences) -> usize {
         let installed = self.installed.get_untracked();
         let catalog = self.catalog.get_untracked();
         installed
             .iter()
-            .filter(|p| {
+            .filter(|inst| {
                 catalog.iter().any(|e| {
-                    e.id == p.id && version::is_newer_model_version(&e.version, &p.version)
+                    e.id == inst.id
+                        && version::is_newer_model_version(&e.version, &inst.version)
+                        && p.ignored_plugin_updates.get(&e.id).map(String::as_str)
+                            != Some(e.version.as_str())
                 })
             })
             .count()
@@ -515,6 +544,30 @@ impl Manager {
             }
         });
         self.pump_inspect(s);
+    }
+
+    pub(crate) fn install_all_official(self, items: Vec<(String, String)>) {
+        if items.is_empty() {
+            return;
+        }
+        self.pending_official.with(|q| {
+            for item in items {
+                if !q.contains(&item) {
+                    q.push_back(item);
+                }
+            }
+        });
+        self.pump_official();
+    }
+
+    fn pump_official(self) {
+        if self.busy.get_untracked() {
+            return;
+        }
+        let next = self.pending_official.with(|q| q.pop_front());
+        if let Some((id, version)) = next {
+            self.dispatch(Packages::Official { id, version });
+        }
     }
 
     fn pump_inspect(self, s: Studio) {
@@ -571,6 +624,7 @@ impl Manager {
                 self.busy.set(false);
                 self.active.set(String::new());
                 self.status.set("");
+                self.pump_official();
                 self.pump_inspect(s);
                 s.finish_exit();
             }
@@ -614,6 +668,13 @@ impl Manager {
     async fn handle(self, s: Studio, op: Packages) {
         let mut id = String::new();
         let mut removed_id: Option<String> = None;
+        let is_install_op = matches!(op, Packages::Install { .. } | Packages::Official { .. });
+        let prev_ids: std::collections::HashSet<String> = if is_install_op {
+            self.installed
+                .with_untracked(|items| items.iter().map(|p| p.id.clone()).collect())
+        } else {
+            std::collections::HashSet::new()
+        };
         let label = match &op {
             Packages::Scan => "正在扫描…",
             Packages::Inspect(_) => "正在校验插件包…",
@@ -692,22 +753,63 @@ impl Manager {
                         p.sync_provider_services();
                     });
                 }
+                let newly_installed_interpret = is_install_op
+                    && list.iter().any(|p| {
+                        !prev_ids.contains(&p.id)
+                            && p.enabled
+                            && p.capabilities.iter().any(|c| c == "speech-translation")
+                    });
                 self.installed.set(list);
                 self.errors.set(errors);
+                if newly_installed_interpret && s.try_go(Page::Assistant) {
+                    s.tab.set(3);
+                    s.message
+                        .set("已安装同声传译插件，可在同声传译页直接启用".into());
+                }
             }
-            Ok(PackageResult::ModelPack { id, version, files }) => {
+            Ok(PackageResult::ModelPack {
+                id,
+                version,
+                files,
+                manifest_json,
+            }) => {
                 if let Some(file) = file {
                     if s.modal.get_untracked().is_some() {
                         self.pending_inspect.with(|q| q.push_front(file));
                     } else {
-                        match crate::packs::Pack::from_official_manifest(&id, &version, &files) {
-                            Ok(pack)
-                                if pack.status(s.installed.get_untracked())
-                                    == engine::Model::Current =>
-                            {
-                                s.message.set(format!("{} 已安装", pack.manifest().name))
+                        match crate::packs::Pack::from_official_manifest(
+                            &id,
+                            &version,
+                            &files,
+                            manifest_json.as_deref(),
+                        ) {
+                            Ok(crate::packs::VerifiedOfficialPack::Known {
+                                pack,
+                                manifest,
+                                raw_json,
+                            }) => {
+                                let same_version = s
+                                    .prefs
+                                    .with_untracked(|p| pack.manifest_for(p).version == manifest.version);
+                                if same_version
+                                    && pack.status(s.installed.get_untracked())
+                                        == engine::Model::Current
+                                {
+                                    s.message.set(format!("{} 已安装", manifest.name))
+                                } else {
+                                    self.open(
+                                        s,
+                                        Pending::Model(crate::packs::VerifiedOfficialPack::Known {
+                                            pack,
+                                            manifest,
+                                            raw_json,
+                                        }),
+                                    )
+                                }
                             }
-                            Ok(pack) => self.open(s, Pending::Model(pack)),
+                            Ok(extra @ crate::packs::VerifiedOfficialPack::Extra { .. }) => {
+                                self.open(s, Pending::Model(extra))
+                            }
                             Err(e) => {
                                 s.message.set(e.clone());
                                 self.errors.set(vec![e]);
@@ -847,6 +949,15 @@ fn item(s: Studio, plugin: Connector, installed: bool, update: Option<Connector>
     let key = plugin.id.clone();
     let active = move || manager.active.with(|v| *v == key);
     let disabled = move || manager.busy.get() || s.busy.get().is_some();
+    let standalone_id = installed
+        .then(|| {
+            plugin
+                .extension
+                .as_ref()
+                .filter(|e| e.credential_provider.is_none())
+                .map(|e| format!("plugin:{}", e.id))
+        })
+        .flatten();
     let info = view()
         .flex_1()
         .min_w(px(0.))
@@ -857,6 +968,7 @@ fn item(s: Studio, plugin: Connector, installed: bool, update: Option<Connector>
                 .flex_wrap()
                 .items_center()
                 .gap(px(8.))
+                .child(crate::provider::brand(&format!("plugin:{}", plugin.id), 16.))
                 .child(line(plugin.name.clone(), 13.5, t.fg).font_weight(FontWeight::MEDIUM))
                 .child(line(version_label(&plugin.version), 12., t.faint))
                 .when(!installed, |v| {
@@ -865,7 +977,7 @@ fn item(s: Studio, plugin: Connector, installed: bool, update: Option<Connector>
                             view()
                                 .px(px(6.))
                                 .py(px(1.))
-                                .rounded(px(5.))
+                                .rounded(px(4.))
                                 .bg(rgb(t.surface))
                                 .child(line(capability(c), 11., t.muted))
                         }))
@@ -873,6 +985,13 @@ fn item(s: Studio, plugin: Connector, installed: bool, update: Option<Connector>
         )
         .when(!plugin.description.is_empty(), |v| {
             v.child(line(plugin.description.clone(), 12., t.muted))
+        })
+        .when(!plugin.permissions.is_empty(), |v| {
+            v.child(line(
+                format!("权限：{}", plugin.permissions.join("、")),
+                12.,
+                t.faint,
+            ))
         })
         .when(!plugin.hosts.is_empty(), |v| {
             v.child(line(
@@ -909,6 +1028,12 @@ fn item(s: Studio, plugin: Connector, installed: bool, update: Option<Connector>
                 .items_center()
                 .gap(px(8.))
                 .child(info)
+                .when_some(standalone_id.clone(), |v, key_cfg| {
+                    v.child(secondary("配置", move || {
+                        s.active_custom_provider.set(Some(key_cfg.clone()));
+                        s.tab.set(TAB);
+                    }))
+                })
                 .when_some(update, |v, next| v.child(install(next, "更新")))
                 .when(!installed, |v| v.child(install(plugin.clone(), "安装")))
                 .when(installed, |v| {
@@ -1059,9 +1184,7 @@ fn item(s: Studio, plugin: Connector, installed: bool, update: Option<Connector>
                         .children(declared_actions.into_iter().map(move |(code, lbl)| {
                             let e_clone = ext_for_actions.clone();
                             secondary(lbl, move || match code.as_str() {
-                                "openLogin" => manager.open_login(s, e_clone.clone()),
-                                "syncSession" => manager.sync_session(s, e_clone.clone()),
-                                "clearSession" => {
+                                "openLogin" | "syncSession" | "clearSession" => {
                                     manager.open(
                                         s,
                                         Pending::Action {
@@ -1232,8 +1355,379 @@ fn item(s: Studio, plugin: Connector, installed: bool, update: Option<Connector>
             section
         })
         .child(when(active, move || {
-            line(manager.status.get(), 12., t.muted)
+            view()
+                .pt(px(6.))
+                .gap(px(4.))
+                .child(line(manager.status.get(), 12., t.accent))
+                .child(
+                    view()
+                        .h(px(3.))
+                        .w_full()
+                        .rounded(px(2.))
+                        .bg(rgb(t.well))
+                        .child(view().h_full().w(relative(0.45)).rounded(px(2.)).bg(rgb(t.accent))),
+                )
         }))
+}
+
+fn standalone_plugin_view(s: Studio, plugin_id: String) -> View {
+    let t = theme();
+    let manager = s.plugins;
+    let query = signal(String::new());
+    let disabled = move || manager.busy.get() || s.busy.get().is_some();
+    let row_disabled = move || manager.busy.get() || s.mode_locked();
+    view().gap(px(14.)).child(dynamic(move || {
+        let Some(plugin) = manager
+            .installed
+            .with(|list| list.iter().find(|p| p.id == plugin_id).cloned())
+        else {
+            return view()
+                .gap(px(10.))
+                .child(line("该插件已卸载或不可用", 13., t.muted))
+                .child(secondary("返回插件管理", move || {
+                    s.active_custom_provider.set(None);
+                }));
+        };
+        let mut body = view().gap(px(10.));
+        body = body
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(line(version_label(&plugin.version), 12., t.faint))
+                            .when(!plugin.permissions.is_empty(), |v| {
+                                v.child(line(
+                                    format!("权限：{}", plugin.permissions.join("、")),
+                                    12.,
+                                    t.faint,
+                                ))
+                            }),
+                    )
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(secondary("返回全部插件", move || {
+                                s.active_custom_provider.set(None);
+                            }))
+                            .child({
+                                let id = plugin.id.clone();
+                                let ver = plugin.version.clone();
+                                let enabled = plugin.enabled;
+                                switch(
+                                    "启用插件",
+                                    move || enabled,
+                                    move || {
+                                        manager.dispatch(Packages::Enable {
+                                            id: id.clone(),
+                                            version: ver.clone(),
+                                            enabled: !enabled,
+                                        })
+                                    },
+                                )
+                                .disabled(disabled)
+                            })
+                            .child({
+                                let p_rm = plugin.clone();
+                                tool(
+                                    "卸载插件",
+                                    "M4 6h16M9 6V3h6v3m-9 0 1 15h10l1-15m-8 4v7m4-7v7",
+                                    move || manager.open(s, Pending::Remove(p_rm.clone())),
+                                )
+                                .disabled(disabled)
+                            }),
+                    ),
+            )
+            .when(!plugin.description.is_empty(), |v| {
+                v.child(line(plugin.description.clone(), 12.5, t.muted))
+            });
+        let Some(ext) = plugin.extension.clone() else {
+            return body.child(line("启用该插件后可配置密钥与模型", 12.5, t.subtle));
+        };
+        let config_key = format!("plugin:{}", ext.id);
+        if !ext.config_fields.is_empty() {
+            for field in &ext.config_fields {
+                if field.key == "model" {
+                    continue;
+                }
+                let label = if field.label.trim().is_empty() {
+                    field.key.clone()
+                } else {
+                    field.label.clone()
+                };
+                if field.secret {
+                    let acc = stored(ext.account_for(&field.key));
+                    body = body.child(crate::provider::secret_field(
+                        s,
+                        label,
+                        ext.credential_id_for(&field.key),
+                        move || acc.get(),
+                        None,
+                    ));
+                } else {
+                    body = body.child(crate::provider::config_field(
+                        s,
+                        config_key.clone(),
+                        field.key.clone(),
+                        label,
+                        field.field_type.clone(),
+                        String::new(),
+                    ));
+                }
+            }
+        } else {
+            for field in ext.secret_field_keys() {
+                let label = if field == "apiKey" {
+                    "API Key".to_owned()
+                } else {
+                    field.clone()
+                };
+                let acc = stored(ext.account_for(&field));
+                body = body.child(crate::provider::secret_field(
+                    s,
+                    label,
+                    ext.credential_id_for(&field),
+                    move || acc.get(),
+                    None,
+                ));
+            }
+        }
+        if ext.browser_session {
+            let cred_id = stored(ext.session_credential_id());
+            let pid_s = stored(ext.id.clone());
+            body = body.child(dynamic(move || {
+                let saved = s.prefs.with(|p| p.asr_keys.contains(&cred_id.get()));
+                let open = manager
+                    .login_open_for
+                    .with(|cur| cur.as_deref() == Some(pid_s.get().as_str()));
+                let (msg, color) = if saved {
+                    (
+                        "已保存受保护的浏览器登录会话",
+                        if dark() { t.success } else { 0x047857 },
+                    )
+                } else if open {
+                    ("登录窗口已打开，完成登录后请点击「获取并保护登录会话」", t.accent)
+                } else {
+                    ("需要浏览器登录会话，请先打开登录窗口完成登录", t.muted)
+                };
+                line(msg, 12., color)
+            }));
+        }
+        let declared_actions: Vec<(String, &'static str)> = ext
+            .actions
+            .iter()
+            .filter_map(|code| action_label(code).map(|lbl| (code.clone(), lbl)))
+            .collect();
+        if !declared_actions.is_empty() {
+            let ext_for_actions = ext.clone();
+            body = body.child(
+                view()
+                    .flex_row()
+                    .flex_wrap()
+                    .gap(px(8.))
+                    .children(declared_actions.into_iter().map(move |(code, lbl)| {
+                        let e_clone = ext_for_actions.clone();
+                        secondary(lbl, move || match code.as_str() {
+                            "openLogin" | "syncSession" | "clearSession" => {
+                                manager.open(
+                                    s,
+                                    Pending::Action {
+                                        ext: e_clone.clone(),
+                                        action: code.clone(),
+                                    },
+                                );
+                            }
+                            _ if !s.preview => match build_action_op(s, &e_clone, code.clone()) {
+                                Ok(op) => manager.dispatch(op),
+                                Err(err) => s.message.set(err),
+                            },
+                            _ => {}
+                        })
+                        .disabled(disabled)
+                    })),
+            );
+        }
+        if !ext.models.is_empty() || !ext.llm_models.is_empty() {
+            let ext_models = ext.models.clone();
+            let ext_llm = ext.llm_models.clone();
+            let ext_id_outer = ext.id.clone();
+            let ext_digest_outer = ext.digest.clone();
+            body = body
+                .child(editor(
+                    "筛选模型",
+                    "按名称或模型 ID 筛选…",
+                    32.,
+                    move || query.get(),
+                    move |v| query.set(v.into()),
+                ))
+                .child(dynamic(move || {
+                    let q = query.get().trim().to_lowercase();
+                    let matches_q = |id: &str, lbl: &str| {
+                        q.is_empty()
+                            || id.to_lowercase().contains(&q)
+                            || lbl.to_lowercase().contains(&q)
+                    };
+                    let mut list = view().gap(px(4.));
+                    let filtered_models: Vec<_> = ext_models
+                        .iter()
+                        .filter(|m| matches_q(&m.id, &m.label))
+                        .cloned()
+                        .collect();
+                    if !filtered_models.is_empty() {
+                        list = list.child(group("识别 / 翻译 / 同传 / 屏幕文字模型")).children(
+                            filtered_models.into_iter().map(|m| {
+                                let model_id = m.id.clone();
+                                let title_str = if m.label.trim().is_empty() {
+                                    m.id.clone()
+                                } else {
+                                    m.label.clone()
+                                };
+                                let badge = match m.category.as_str() {
+                                    "realtime" => "实时识别",
+                                    "file" => "文件识别",
+                                    "translation" => "翻译",
+                                    "liveInterpret" => "同声传译",
+                                    "ocr" => "屏幕识别",
+                                    _ => "扩展",
+                                };
+                                dynamic(move || {
+                                    let mid = model_id.clone();
+                                    let shown = s.prefs.with(|p| {
+                                        p.asr_visibility.get(&mid).copied().unwrap_or(true)
+                                    });
+                                    let mid_write = model_id.clone();
+                                    row(
+                                        &title_str,
+                                        view()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(8.))
+                                            .child(
+                                                view()
+                                                    .border_1()
+                                                    .border_color(rgb(t.line))
+                                                    .rounded(px(4.))
+                                                    .px(px(6.))
+                                                    .py(px(1.5))
+                                                    .child(line(badge, 11., t.subtle)),
+                                            )
+                                            .child(
+                                                switch(
+                                                    &title_str,
+                                                    move || shown,
+                                                    move || {
+                                                        if untracked(row_disabled) {
+                                                            return;
+                                                        }
+                                                        let key = mid_write.clone();
+                                                        s.prefs.update(|p| {
+                                                            p.asr_visibility.insert(key, !shown);
+                                                        });
+                                                    },
+                                                )
+                                                .disabled(row_disabled),
+                                            ),
+                                    )
+                                })
+                            }),
+                        );
+                    }
+                    let filtered_llm: Vec<_> = ext_llm
+                        .iter()
+                        .filter(|m| matches_q(&m.id, &m.label))
+                        .cloned()
+                        .collect();
+                    if !filtered_llm.is_empty() {
+                        let pid_str = format!("plugin:{ext_id_outer}");
+                        let ext_id = ext_id_outer.clone();
+                        let ext_digest = ext_digest_outer.clone();
+                        list = list.child(group("大模型")).children(filtered_llm.into_iter().map(
+                            move |m| {
+                                let pid_row = pid_str.clone();
+                                let svc_id = format!("plugin:{ext_id}:{ext_digest}:{}", m.id);
+                                dynamic(move || {
+                                    let vis_key =
+                                        crate::application::Preferences::llm_visibility_key(
+                                            &pid_row, &m.id,
+                                        );
+                                    let shown = s.prefs.with(|p| {
+                                        p.asr_visibility.get(&vis_key).copied().unwrap_or(true)
+                                    });
+                                    let title_str = if m.label.trim().is_empty() {
+                                        m.id.as_str()
+                                    } else {
+                                        m.label.as_str()
+                                    };
+                                    let svc_check = svc_id.clone();
+                                    let vis_write = vis_key.clone();
+                                    row(
+                                        title_str,
+                                        view()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(8.))
+                                            .when(shown && m.reasoning, |v| {
+                                                v.child(crate::provider::thinking_picker(
+                                                    s,
+                                                    pid_row.clone(),
+                                                    m.id.clone(),
+                                                    vec![
+                                                        ("zero".into(), "不思考".into()),
+                                                        ("low".into(), "思考：低".into()),
+                                                        ("high".into(), "思考：高".into()),
+                                                    ],
+                                                    "zero".into(),
+                                                    row_disabled,
+                                                ))
+                                            })
+                                            .child(
+                                                switch(
+                                                    title_str,
+                                                    move || shown,
+                                                    move || {
+                                                        if untracked(row_disabled) {
+                                                            return;
+                                                        }
+                                                        let is_default = shown
+                                                            && s.prefs.with_untracked(|p| {
+                                                                p.default_service()
+                                                                    .is_some_and(|svc| {
+                                                                        svc.id == svc_check
+                                                                    })
+                                                            });
+                                                        let key = vis_write.clone();
+                                                        s.update_models(|p| {
+                                                            p.asr_visibility.insert(key, !shown);
+                                                            p.sync_provider_services();
+                                                        });
+                                                        if is_default {
+                                                            s.message.set(
+                                                                "已隐藏原默认模型，可在插件页重新开启或在「用途」重选"
+                                                                    .into(),
+                                                            );
+                                                        }
+                                                    },
+                                                )
+                                                .disabled(row_disabled),
+                                            ),
+                                    )
+                                })
+                            },
+                        ));
+                    }
+                    list
+                }));
+        }
+        body
+    }))
 }
 
 pub fn panel(s: Studio) -> View {
@@ -1247,23 +1741,33 @@ pub fn panel(s: Studio) -> View {
         .on_file_drag_leave(move || drag.set(false))
         .on_file_drop(move |e: &FileDropEvent| {
             drag.set(false);
-            if manager.busy.get_untracked() || s.busy.get_untracked().is_some() {
-                s.message.set("请先结束当前任务".into());
+            let files: Vec<PathBuf> = e
+                .uris
+                .iter()
+                .filter_map(|u| nsh_core::access::file_url_path(u))
+                .filter(|p| {
+                    p.extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("sayit"))
+                })
+                .collect();
+            if files.is_empty() {
+                s.message.set("请拖入 .sayit 插件包或模型包".into());
                 return;
             }
-            if e.uris.len() == 1
-                && let Some(path) = nsh_core::access::file_url_path(&e.uris[0])
-            {
-                manager.dispatch(Packages::Inspect(path));
-            } else {
-                s.message.set("请一次选择一个 .sayit 包".into());
-            }
+            manager.enqueue_inspect(s, files);
         })
         .child(when(
             move || drag.get(),
             move || line("松开以预览 .sayit 包", 12., t.accent),
         ))
         .child(dynamic(move || {
+            if let Some(pid) = s
+                .active_custom_provider
+                .get()
+                .and_then(|k| k.strip_prefix("plugin:").map(str::to_owned))
+            {
+                return standalone_plugin_view(s, pid);
+            }
             let list = manager.installed.get();
             let catalog = manager.catalog.get();
             let available: Vec<_> = catalog
@@ -1275,6 +1779,28 @@ pub fn panel(s: Studio) -> View {
             let error = manager.catalog_error.get();
             let loading = manager.busy.get() && manager.active.with(String::is_empty);
             view()
+                .when(loading, |v| {
+                    v.child(
+                        view()
+                            .pb(px(10.))
+                            .gap(px(4.))
+                            .child(line(manager.status.get(), 12., t.accent))
+                            .child(
+                                view()
+                                    .h(px(3.))
+                                    .w_full()
+                                    .rounded(px(2.))
+                                    .bg(rgb(t.well))
+                                    .child(
+                                        view()
+                                            .h_full()
+                                            .w(relative(0.45))
+                                            .rounded(px(2.))
+                                            .bg(rgb(t.accent)),
+                                    ),
+                            ),
+                    )
+                })
                 .when(!list.is_empty(), |v| {
                     v.child(group("已安装").pt(px(4.)))
                         .children(list.into_iter().map(|p| {
@@ -1300,9 +1826,6 @@ pub fn panel(s: Studio) -> View {
                 })
                 .when(manager.refreshing.get() && !loading, |v| {
                     v.child(line("正在读取官方插件列表…", 12., t.faint))
-                })
-                .when(loading, |v| {
-                    v.child(line(manager.status.get(), 12., t.faint))
                 })
                 .when(!error.is_empty(), |v| {
                     v.child(
@@ -1430,7 +1953,15 @@ pub fn sample(s: Studio, mode: &str) {
     m.installed.set(vec![installed.clone()]);
     m.apply_catalog(Ok(PackageResult::Catalog(vec![entry.clone()])));
     if mode == "modelimport" {
-        m.open(s, Pending::Model(crate::packs::Pack::Punctuation));
+        let pack = crate::packs::Pack::Punctuation;
+        m.open(
+            s,
+            Pending::Model(crate::packs::VerifiedOfficialPack::Known {
+                pack,
+                manifest: pack.manifest().clone(),
+                raw_json: None,
+            }),
+        );
     }
     if mode == "pluginremove" {
         m.open(s, Pending::Remove(installed));
@@ -1481,7 +2012,7 @@ pub fn dialog(s: Studio) -> View {
         return body;
     };
     enum SubmitAction {
-        Model(crate::packs::Pack),
+        Model(crate::packs::VerifiedOfficialPack),
         Ready(Packages),
         DeferredAction(cloud::wire::Extension, String),
     }
@@ -1501,11 +2032,18 @@ pub fn dialog(s: Studio) -> View {
                 false,
             )
         }
-        Pending::Model(pack) => {
-            let m = pack.manifest();
+        Pending::Model(verified) => {
+            let (name, ver, total_bytes) = match &verified {
+                crate::packs::VerifiedOfficialPack::Known { manifest, .. }
+                | crate::packs::VerifiedOfficialPack::Extra { manifest, .. } => (
+                    manifest.name.clone(),
+                    manifest.version.clone(),
+                    manifest.data.files.iter().map(|f| f.size_bytes).sum::<u64>(),
+                ),
+            };
             body = body
                 .child(line(
-                    format!("{}  {}", m.name, version_label(&m.version)),
+                    format!("{name}  {}", version_label(&ver)),
                     14.,
                     t.fg,
                 ))
@@ -1513,14 +2051,20 @@ pub fn dialog(s: Studio) -> View {
                     line(
                         format!(
                             "此包仅含模型清单，还需下载 {} 的权重文件。",
-                            crate::model_list::bytes(pack.size())
+                            crate::model_list::bytes(total_bytes)
                         ),
                         13.,
                         t.muted,
                     )
                     .line_height(nsh_core::LineHeight::Multiple(1.625)),
                 );
-            ("下载并安装", SubmitAction::Model(pack), false, false, false)
+            (
+                "下载并安装",
+                SubmitAction::Model(verified),
+                false,
+                false,
+                false,
+            )
         }
         Pending::Remove(plugin) => {
             body = body.child(line(format!("确认卸载“{}”吗？插件代码和插件数据会被删除，非敏感配置和本地加密凭据会保留，重新安装后可继续使用。",plugin.name), 14., t.muted).line_height(nsh_core::LineHeight::Multiple(1.625)));
@@ -1617,11 +2161,26 @@ pub fn dialog(s: Studio) -> View {
             close();
             if !s.preview {
                 match pending_op {
-                    SubmitAction::Model(pack) => {
-                        s.downloads.download(&[pack]);
+                    SubmitAction::Model(verified) => {
+                        match verified {
+                            crate::packs::VerifiedOfficialPack::Known {
+                                pack,
+                                manifest,
+                                raw_json,
+                            } => s.downloads.install_verified_known(pack, manifest, raw_json),
+                            crate::packs::VerifiedOfficialPack::Extra { manifest, raw_json } => {
+                                s.downloads.install_verified_extra(manifest, raw_json)
+                            }
+                        }
                         s.tab.set(1);
                     }
                     SubmitAction::Ready(pkg) => manager.dispatch(pkg),
+                    SubmitAction::DeferredAction(ext, act) if act == "openLogin" => {
+                        manager.open_login(s, ext);
+                    }
+                    SubmitAction::DeferredAction(ext, act) if act == "syncSession" => {
+                        manager.sync_session(s, ext);
+                    }
                     SubmitAction::DeferredAction(ext, act) if act == "clearSession" => {
                         manager.clear_session(s, ext);
                     }
@@ -1635,15 +2194,18 @@ pub fn dialog(s: Studio) -> View {
     };
     let disabled =
         move || (consent && !accepted.get()) || s.busy.get().is_some() || manager.busy.get()
-            || s.resetting.get() || s.migrating_data_root.get()
-            || (model && s.downloads.progress.get().is_some());
+            || s.resetting.get() || s.migrating_data_root.get();
     let footer = view()
         .flex_row()
         .justify_end()
         .items_center()
         .gap(px(8.))
-        .mt(px(4.));
-    body.child(if remove {
+        .pt(px(12.))
+        .mt(px(4.))
+        .border_t_1()
+        .border_color(rgb(t.line));
+    let _ = model;
+    body.child(if remove || danger {
         footer
             .child(
                 secondary(label, submit)
@@ -1651,18 +2213,6 @@ pub fn dialog(s: Studio) -> View {
                     .disabled(disabled),
             )
             .child(button("取消", true, close))
-    } else if danger {
-        footer
-            .child(secondary("取消", close))
-            .child(
-                action(label, submit)
-                    .h(px(30.))
-                    .px(px(14.))
-                    .rounded(px(6.))
-                    .bg(rgb(RED))
-                    .disabled(disabled)
-                    .child(line(label, 13., 0xffffff)),
-            )
     } else {
         footer
             .child(secondary("取消", close))

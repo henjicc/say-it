@@ -290,6 +290,7 @@ pub fn panel(s: Studio) -> View {
                     move || {
                         dynamic(move || {
                             if let Some(path) = s.comparison.file.get() {
+                                let drag_over = signal(false);
                                 let name = path
                                     .file_name()
                                     .map(|n| n.to_string_lossy().into_owned())
@@ -307,8 +308,31 @@ pub fn panel(s: Studio) -> View {
                                     .py(px(10.))
                                     .rounded(px(8.))
                                     .border_1()
-                                    .border_color(rgb(t.line))
-                                    .bg(rgb(t.surface))
+                                    .border_color(move || {
+                                        rgb(if drag_over.get() { t.accent } else { t.line })
+                                    })
+                                    .bg(move || {
+                                        rgb(if drag_over.get() { t.soft } else { t.surface })
+                                    })
+                                    .on_file_drag_enter(move |_: &FileDragEvent| {
+                                        if !untracked(disabled) {
+                                            drag_over.set(true);
+                                        }
+                                    })
+                                    .on_file_drag_leave(move || drag_over.set(false))
+                                    .on_file_drop(move |e: &FileDropEvent| {
+                                        drag_over.set(false);
+                                        if untracked(disabled) {
+                                            return;
+                                        }
+                                        if let Some(file) = e
+                                            .uris
+                                            .first()
+                                            .and_then(|u| nsh_core::access::file_url_path(u))
+                                        {
+                                            s.select_media(Page::Models, file);
+                                        }
+                                    })
                                     .child(
                                         view()
                                             .flex_row()
@@ -334,8 +358,7 @@ pub fn panel(s: Studio) -> View {
                                     )
                                     .child(
                                         secondary("更换文件", move || {
-                                            s.comparison.file.set(None);
-                                            s.comparison.clear();
+                                            s.file(Page::Models);
                                         })
                                         .disabled(disabled),
                                     )

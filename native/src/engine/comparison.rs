@@ -68,8 +68,12 @@ impl CompareSession {
     }
 }
 
-fn resolve_cloud_choice(prefs: &Preferences, usage: Recognition, key: &str) -> Option<cloud::Choice> {
-    if let Some(m) = cloud::models().find(|m| m.id == key && prefs.offers_asr(m, usage)) {
+fn resolve_cloud_choice(prefs: &Preferences, key: &str) -> Option<cloud::Choice> {
+    if let Some(m) = cloud::models().find(|m| {
+        m.id == key
+            && (prefs.offers_asr(m, Recognition::Dictation)
+                || prefs.offers_asr(m, Recognition::File))
+    }) {
         return Some(cloud::Choice::builtin(
             &m.id,
             &m.label,
@@ -78,7 +82,12 @@ fn resolve_cloud_choice(prefs: &Preferences, usage: Recognition, key: &str) -> O
             m.supports_alignment_timestamps,
         ));
     }
-    prefs.plugin_choices(Some(usage)).find(|c| c.id == key)
+    for u in [Recognition::Dictation, Recognition::File] {
+        if let Some(c) = prefs.plugin_choices(Some(u)).find(|c| c.id == key) {
+            return Some(c);
+        }
+    }
+    None
 }
 // 只读容器中的时长。没有时长的音轨照常解码，界面只显示已处理时间。
 fn duration_ms(path: &Path) -> Result<Option<u64>, String> {
@@ -158,7 +167,7 @@ impl Job {
                         }
                         Err(e) => self.send(Event::Compared(key.clone(), Compared::Error(e)))?,
                     }
-                } else if let Some(choice) = resolve_cloud_choice(&self.settings, usage, key) {
+                } else if let Some(choice) = resolve_cloud_choice(&self.settings, key) {
                     if self.settings.execution == crate::application::ExecutionMode::Local
                         && !cloud::is_apple_speech_id(key)
                     {
@@ -197,27 +206,58 @@ impl Job {
             Ok(sessions)
         };
         let mut samples = 0u64;
+        let is_file_source = matches!(self.source, Source::File(..));
+        let mut pace_origin: Option<std::time::Instant> = None;
+        let chunk_100ms = (TARGET_SAMPLE_RATE as usize) / 10;
         let sessions = self.audio(
             open,
             |sessions, pcm| {
-                samples += pcm.len() as u64;
-                let elapsed = samples * 1000 / u64::from(TARGET_SAMPLE_RATE);
-                let mut i = 0;
-                while i < sessions.len() {
-                    let (model, session) = &mut sessions[i];
-                    match session.accept(pcm, elapsed, &self.stop.capture) {
-                        Ok(out) => {
-                            emit(self, model, out)?;
-                            i += 1;
-                        }
-                        Err(e) => {
-                            self.send(Event::Compared(model.clone(), Compared::Error(e)))?;
-                            sessions.swap_remove(i);
+                let needs_realtime_pace = is_file_source
+                    && sessions
+                        .iter()
+                        .any(|(_, s)| matches!(s, CompareSession::Cloud(_, false)));
+                if needs_realtime_pace && pace_origin.is_none() {
+                    pace_origin = Some(std::time::Instant::now());
+                }
+                let slices: Vec<&[f32]> = if needs_realtime_pace && pcm.len() > chunk_100ms {
+                    pcm.chunks(chunk_100ms).collect()
+                } else {
+                    vec![pcm]
+                };
+                'slices: for slice in slices {
+                    samples += slice.len() as u64;
+                    let elapsed = samples * 1000 / u64::from(TARGET_SAMPLE_RATE);
+                    if let Some(origin) = pace_origin
+                        && needs_realtime_pace
+                    {
+                        let target = Duration::from_millis(elapsed);
+                        while origin.elapsed() < target {
+                            if self.cancel.load(Ordering::Acquire)
+                                || self.stop.capture.load(Ordering::Acquire)
+                            {
+                                break 'slices;
+                            }
+                            let rem = target.saturating_sub(origin.elapsed());
+                            std::thread::sleep(rem.min(Duration::from_millis(15)));
                         }
                     }
-                }
-                if sessions.is_empty() {
-                    return Err("所有识别模型均已停止".into());
+                    let mut i = 0;
+                    while i < sessions.len() {
+                        let (model, session) = &mut sessions[i];
+                        match session.accept(slice, elapsed, &self.stop.capture) {
+                            Ok(out) => {
+                                emit(self, model, out)?;
+                                i += 1;
+                            }
+                            Err(e) => {
+                                self.send(Event::Compared(model.clone(), Compared::Error(e)))?;
+                                sessions.swap_remove(i);
+                            }
+                        }
+                    }
+                    if sessions.is_empty() {
+                        return Err("所有识别模型均已停止".into());
+                    }
                 }
                 Ok(())
             },

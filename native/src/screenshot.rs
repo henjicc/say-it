@@ -370,11 +370,11 @@ fn Preview() -> impl IntoElement {
         }
         Some("download") if page == Page::Models => {
             let pack = packs::Pack::Speech(application::SpeechModel::SenseVoice);
-            s.downloads.progress.set(Some(packs::Progress {
+            s.downloads.active.set(vec![packs::Progress {
                 pack,
                 bytes: (pack.size() as f32 * frame().unwrap_or(50.) / 100.) as u64,
                 command: packs::Command::Run,
-            }));
+            }]);
         }
         Some("setupmodel") => s.modal.set(Some(crate::onboarding::DIALOG)),
         Some(label @ ("sensevoice" | "funasr" | "cohere" | "qwen")) => s.prefs.update(|p| {

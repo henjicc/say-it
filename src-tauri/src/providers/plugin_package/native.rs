@@ -20,6 +20,7 @@ pub(crate) fn run(op: Packages) -> Result<PackageResult, String> {
                     description: p.description,
                     capabilities: p.capabilities,
                     hosts: p.allowed_hosts,
+                    notes: p.notes.unwrap_or_default(),
                     bytes: p.size_bytes,
                     ..Default::default()
                 })
@@ -570,6 +571,7 @@ fn execute(root: &Path, op: Packages) -> Result<PackageResult, String> {
                 description: p.description.unwrap_or_default(),
                 version: p.version,
                 capabilities: p.capabilities,
+                permissions: p.permissions,
                 trust: p.trust,
                 ..Default::default()
             })
@@ -820,10 +822,12 @@ fn prepare(
                     .iter()
                     .map(|f| (f.path.clone(), (f.size_bytes, f.sha256.clone())))
                     .collect::<std::collections::BTreeMap<_, _>>();
+                let manifest_json = fs::read_to_string(dir.join("manifest.json")).ok();
                 return Ok(Some(PackageResult::ModelPack {
                     id: manifest.id,
                     version: manifest.version,
                     files,
+                    manifest_json,
                 }));
             }
             let keys = read_trusted_keys(&root.join(TRUST_FILE))?;
@@ -847,7 +851,7 @@ fn prepare(
                         previous,
                         signer,
                         digest: format!("{:x}", Sha256::digest(bytes)),
-                        permissions: manifest.runtime.permissions,
+                        permissions: manifest.runtime.permissions.clone(),
                         credential_provider: manifest.provider.credential_provider_id,
                         plugin: Connector {
                             id: manifest.id,
@@ -856,6 +860,8 @@ fn prepare(
                             version: manifest.version,
                             capabilities: manifest.provider.capabilities,
                             hosts: manifest.runtime.network.allowed_hosts,
+                            permissions: manifest.runtime.permissions,
+                            notes: String::new(),
                             trust,
                             bytes: bytes.len() as u64,
                             enabled: false,

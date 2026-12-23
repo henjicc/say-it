@@ -45,13 +45,21 @@ fn about_info_rows(
                 "软件更新",
                 dynamic(move || {
                     let installed = s.installed.get();
-                    let model_n = s
-                        .prefs
-                        .with(|p| s.downloads.visible_update_count(p, installed));
-                    let count = model_n
-                        + s.plugins.update_count()
-                        + usize::from(s.update_check.with(|u| u.available.is_some()));
-                    if count > 0 {
+                    let snap = s.update_check.get();
+                    let (model_n, plugin_n, app_n) = s.prefs.with(|p| {
+                        let m = s.downloads.visible_update_count(p, installed);
+                        let pl = s.plugins.update_count(p);
+                        let app = usize::from(
+                            snap.available.as_ref().is_some_and(|rel| {
+                                p.updater.ignored_app_version != rel.version
+                            }),
+                        );
+                        (m, pl, app)
+                    });
+                    let count = model_n + plugin_n + app_n;
+                    if snap.checking {
+                        secondary("检查中…", || {}).disabled(true)
+                    } else if count > 0 {
                         button(&format!("查看 {count} 项更新"), true, move || {
                             s.modal.set(Some(crate::settings_ext::UPDATE_DIALOG));
                         })
@@ -130,6 +138,9 @@ fn tap_developer_icon(s: Studio, last: Stored<Option<(Instant, u8)>>, info: Sign
         _ => {
             last.replace(None);
             s.developer.set(true);
+            s.tools
+                .samples
+                .set(crate::developer::load_training_samples_enabled());
             crate::developer::set_api_enabled(true);
             s.prefs.update(|p| p.developer_mode = true);
             info.set("已开启开发者模式，可在专业模式中查看运行记录".into())
@@ -349,16 +360,7 @@ fn checks(s: Studio, orb_trigger: bool) -> Vec<Check> {
         .get()
         .unwrap_or_else(|| Err("正在检查环境…".into()));
     let key = shortcuts::key_label(s);
-    let mic_denied = {
-        #[cfg(windows)]
-        {
-            crate::onboarding::microphone_permission_denied()
-        }
-        #[cfg(not(windows))]
-        {
-            false
-        }
-    };
+    let mic_denied = crate::onboarding::microphone_permission_denied();
     let mic_ok = mic.is_ok() && !mic_denied;
     let mic_url = if !mic_ok {
         Some(if cfg!(windows) {

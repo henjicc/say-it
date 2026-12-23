@@ -456,7 +456,6 @@ pub struct Studio {
     pub shortcut_conflict: Signal<Option<String>>,
     /// 模型显示开关隐藏后的「撤销」提示动作：(asr_visibility_key, display_label)。
     pub toast_undo: Signal<Option<(String, String)>>,
-    #[cfg(windows)]
     pub pending_ocr_switch: Signal<Option<(String, String, String)>>,
     pub renaming_speaker: Signal<Option<String>>,
     pub active_custom_provider: Signal<Option<String>>,
@@ -1053,7 +1052,6 @@ impl Studio {
             pending_screen_notice: signal(None),
             shortcut_conflict: signal(None),
             toast_undo: signal(None),
-            #[cfg(windows)]
             pending_ocr_switch: signal(None),
             renaming_speaker: signal(None),
             active_custom_provider: signal(None),
@@ -1240,10 +1238,21 @@ impl Studio {
             }
         });
         effect(move || {
-            if s.downloads.progress.get().is_none() {
+            if !s.downloads.any_active() {
                 s.finish_exit()
             }
         });
+        if persist {
+            effect(move || {
+                let enabled = s.developer.get();
+                crate::developer::set_api_enabled(enabled);
+                if enabled {
+                    let _ = s.prefs.with(|_| {});
+                    let _ = s.installed.get();
+                    crate::developer::sync_dev_api_context(s);
+                }
+            });
+        }
         if persist {
             let models = computed(move || s.prefs.with(|p| p.models.clone()));
             effect(move || {
@@ -2133,8 +2142,8 @@ impl Studio {
         self.plugins.cancel_refresh();
         self.plugins.close_login_window_nonblocking(None);
         crate::settings_ext::cancel_update_download(self);
-        if self.downloads.progress.get_untracked().is_some() {
-            self.downloads.command(crate::packs::Command::Cancel);
+        if self.downloads.any_active_untracked() {
+            self.downloads.cancel_all();
         }
         self.finish_exit();
     }
@@ -2147,7 +2156,7 @@ impl Studio {
             && !self.resetting.get_untracked()
             && !self.migrating_data_root.get_untracked()
             && self.busy.get_untracked().is_none()
-            && self.downloads.progress.get_untracked().is_none()
+            && !self.downloads.any_active_untracked()
         {
             nsh_core::element::desktop::quit()
         }
@@ -2270,7 +2279,8 @@ impl Studio {
                 | Update::Sentence(..)
                 | Update::Processing(_)
                 | Update::Measured(..)
-                | Update::NextReplay => return,
+                | Update::NextReplay
+                | Update::ReplayMetrics(_) => return,
                 _ if activity == Activity::File => return,
                 other => other,
             }
@@ -2596,6 +2606,11 @@ impl Studio {
             Update::CompareDuration(ms) => self.comparison.duration.set(ms),
             Update::Compared(model, event) => self.comparison.receive(model, event),
             Update::Measured(row, round, sample) => self.tools.measure(row, round, sample),
+            Update::ReplayMetrics(metrics) => {
+                if self.developer.get_untracked() {
+                    self.tools.record_replay_metrics(metrics);
+                }
+            }
             Update::NextReplay => {
                 if self.developer.get_untracked() {
                     self.tools.finish("成功");
@@ -3566,6 +3581,11 @@ impl Studio {
                 return;
             }
             if self.busy.get_untracked().is_some() {
+                return;
+            }
+            const MAX_COMPARE_FILE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+            if std::fs::metadata(&path).is_ok_and(|m| m.len() > MAX_COMPARE_FILE_BYTES) {
+                self.message.set("音频文件体积不能超过 2 GB".into());
                 return;
             }
             self.comparison.clear();

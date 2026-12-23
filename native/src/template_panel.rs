@@ -849,7 +849,6 @@ pub fn controls(s: Studio, tab: usize, pro: bool) -> View {
                 ))
         });
     let body = body.when(tab == 2, |v| {
-        #[cfg(windows)]
         let v = v.child({
             let row_view = crate::panels::pref(s, "自动折叠为桌面挂起气泡", |p| {
                 &mut p.assistant.auto_fold
@@ -931,7 +930,6 @@ pub fn controls(s: Studio, tab: usize, pro: bool) -> View {
                     }
                 },
             ));
-        #[cfg(windows)]
         let v = v
             .child(when(
                 move || s.prefs.with(|p| p.voice().is_some()),
@@ -963,7 +961,12 @@ pub fn controls(s: Studio, tab: usize, pro: bool) -> View {
             .child(row(
                 "历史记录",
                 button("查看", false, move || {
-                    s.answer.with(|chat| chat.history_window(s))
+                    #[cfg(windows)]
+                    s.answer.with(|chat| chat.history_window(s));
+                    #[cfg(not(windows))]
+                    {
+                        let _ = s.try_go(Page::History);
+                    }
                 }),
             ));
         v

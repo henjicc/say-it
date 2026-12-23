@@ -321,11 +321,19 @@ impl Panel {
                 view()
                     .flex_row()
                     .items_center()
+                    .justify_between()
                     .gap(px(6.))
                     .pt(px(12.))
                     .pb(px(4.))
-                    .child(crate::provider::brand(&brand_key, 15.))
-                    .child(line(&pname, 12., t.muted).font_weight(FontWeight::MEDIUM)),
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(crate::provider::brand(&brand_key, 15.))
+                            .child(line(&pname, 12., t.muted).font_weight(FontWeight::MEDIUM)),
+                    )
+                    .child(line("每百万 token 输入 / 输出", 11., t.subtle)),
             );
             for service in svcs {
                 let title = service.title();
@@ -489,10 +497,7 @@ impl Panel {
             move || self.source.get() == 2,
             move || {
                 view()
-                    .child(when(
-                        move || self.local_enabled(s) && self.format.get() == 1,
-                        move || picker::dropdown(s, picker::Picker::BenchScene),
-                    ))
+                    .child(picker::dropdown(s, picker::Picker::BenchScene))
                     .child(
                         editor(
                             "测试文本",
@@ -589,13 +594,18 @@ impl Panel {
         }
         let best = BestMetrics {
             first: summaries.iter().filter_map(|v| v.first).min(),
+            max_first: summaries.iter().filter_map(|v| v.first).max().unwrap_or(1).max(1),
             visible: summaries.iter().filter_map(|v| v.visible).min(),
             rate: summaries
                 .iter()
                 .filter_map(|v| v.rate)
                 .max_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal)),
+            max_rate: summaries
+                .iter()
+                .filter_map(|v| v.rate)
+                .fold(0.0_f64, f64::max)
+                .max(1.0),
             total: summaries.iter().filter_map(|v| v.total).min(),
-            max_total: summaries.iter().filter_map(|v| v.total).max().unwrap_or(1).max(1),
         };
         let mut grid = view()
             .child(title)
@@ -636,6 +646,7 @@ impl Panel {
                 },
             )));
             if details.get() {
+                body = body.child(metric_line("模型 · 轮次", None, None, false));
                 for row in rows {
                     for (i, v) in row.samples.iter().enumerate() {
                         let label = format!("{} · {}", row.title, i + 1);
@@ -654,10 +665,11 @@ impl Panel {
 
 struct BestMetrics {
     first: Option<u64>,
+    max_first: u64,
     visible: Option<u64>,
     rate: Option<f64>,
+    max_rate: f64,
     total: Option<u64>,
-    max_total: u64,
 }
 
 fn service_brand_key(p: &application::Preferences, svc: &application::Service) -> String {
@@ -733,10 +745,14 @@ fn metric_line(
     } else {
         ["首字", "正文首字", "token/秒", "总耗时", "输出 token"].map(str::to_string)
     };
-    let ratio = sample
-        .and_then(|v| v.total)
-        .zip(best.map(|b| b.max_total))
-        .map(|(tot, max)| (tot as f32 / max as f32).clamp(0.05, 1.0));
+    let first_ratio = sample
+        .and_then(|v| v.first)
+        .zip(best.map(|b| b.max_first))
+        .map(|(cur, max)| (cur as f32 / max as f32).clamp(0.06, 1.0));
+    let rate_ratio = sample
+        .and_then(|v| v.rate)
+        .zip(best.map(|b| b.max_rate))
+        .map(|(cur, max)| (cur as f32 / max as f32).clamp(0.06, 1.0));
     let mut grid = view()
         .flex_row()
         .items_center()
@@ -749,24 +765,7 @@ fn metric_line(
             view()
                 .flex_1()
                 .min_w(px(0.))
-                .gap(px(4.))
-                .child(line(label, 13., t.fg).truncate())
-                .when_some(ratio, |v, r| {
-                    v.child(
-                        view()
-                            .h(px(4.))
-                            .w_full()
-                            .rounded_full()
-                            .bg(rgb(t.strong))
-                            .child(
-                                view()
-                                    .h_full()
-                                    .w(relative(r))
-                                    .rounded_full()
-                                    .bg(rgb(t.accent)),
-                            ),
-                    )
-                }),
+                .child(line(label, 13., t.fg).truncate()),
         );
     for (i, v) in values.into_iter().enumerate() {
         if compare && (i == 1 || i == 4) {
@@ -779,14 +778,36 @@ fn metric_line(
             3 => m.total.is_some() && m.total == b.total,
             _ => false,
         });
+        let col_bar = match i {
+            0 => first_ratio,
+            2 => rate_ratio,
+            _ => None,
+        };
         grid = grid.child(
             view()
                 .items_end()
+                .gap(px(3.))
                 .w(relative(if compare { 0.17 } else { 0.133 }))
                 .child(
-                    line(v, 12., if is_best { t.accent } else { t.muted })
+                    line(v, 12., if is_best { t.fg } else { t.muted })
                         .when(is_best, |el| el.font_weight(FontWeight::SEMIBOLD)),
-                ),
+                )
+                .when_some(col_bar, |cell, r| {
+                    cell.child(
+                        view()
+                            .h(px(3.))
+                            .w_full()
+                            .rounded_full()
+                            .bg(rgb(t.strong))
+                            .child(
+                                view()
+                                    .h_full()
+                                    .w(relative(r))
+                                    .rounded_full()
+                                    .bg(rgb(if is_best { t.accent } else { t.subtle })),
+                            ),
+                    )
+                }),
         )
     }
     grid

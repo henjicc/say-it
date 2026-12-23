@@ -78,7 +78,6 @@ pub enum Picker {
     PolishTiming,
     PolishTemplate,
     FilterMask,
-    #[cfg(windows)]
     ScreenText,
     Microphone,
     CueHold,
@@ -91,9 +90,7 @@ pub enum Picker {
     TargetLanguage(Page),
     Template(usize),
     Reasoning,
-    #[cfg(windows)]
     ClickCount,
-    #[cfg(windows)]
     GestureMode,
     #[cfg(windows)]
     ImeScheme,
@@ -184,7 +181,6 @@ impl Picker {
     pub(crate) fn title(self) -> &'static str {
         match self {
             Self::Interpret(field) => field.title(),
-            #[cfg(windows)]
             Self::ScreenText => "屏幕文字",
             Self::Microphone => "麦克风",
             Self::Ignored(..) => "从运行中或本地软件添加",
@@ -199,9 +195,7 @@ impl Picker {
             Self::Fade => "淡入曲线",
             Self::SourceLanguage(_) => "源语言",
             Self::TargetLanguage(_) => "目标语言",
-            #[cfg(windows)]
             Self::ClickCount => "连击次数",
-            #[cfg(windows)]
             Self::GestureMode => "唤出后",
             #[cfg(windows)]
             Self::ImeScheme => "拼音方案",
@@ -260,7 +254,6 @@ impl Picker {
                 }
             }),
             Self::MicHold => s.prefs.with(|p| p.mic_hold.label().into()),
-            #[cfg(windows)]
             Self::ScreenText => s.prefs.with(|p| {
                 if p.execution != crate::application::ExecutionMode::Local
                     && !p.ocr_model.is_empty()
@@ -304,9 +297,7 @@ impl Picker {
                     format!("{name}（当前模型不支持）")
                 }
             }),
-            #[cfg(windows)]
             Self::ClickCount => format!("连击 {} 次", s.prefs.with(|p| p.mouse_gesture.count)),
-            #[cfg(windows)]
             Self::GestureMode => {
                 gestures::MODES[s.prefs.with(|p| p.mouse_gesture.direct) as usize].into()
             }
@@ -337,8 +328,10 @@ impl Picker {
                 if let Some(m) = engine::cloud::models().find(|m| m.id == key) {
                     return m.label.clone();
                 }
-                if let Some(c) = p.plugin_choices(Some(usage)).find(|c| c.id == key) {
-                    return c.label;
+                for u in [Recognition::Dictation, Recognition::File] {
+                    if let Some(c) = p.plugin_choices(Some(u)).find(|c| c.id == key) {
+                        return c.label;
+                    }
                 }
                 key.to_owned()
             }),
@@ -425,7 +418,6 @@ impl Picker {
             Self::MicHold => Ok(application::MicHold::ALL
                 .map(|v| v.label().to_owned())
                 .to_vec()),
-            #[cfg(windows)]
             Self::ScreenText => Ok(s.prefs.with(|p| {
                 let mut opts = vec![crate::ocr::LABEL.to_owned()];
                 if p.execution != crate::application::ExecutionMode::Local {
@@ -454,12 +446,10 @@ impl Picker {
             Self::SourceLanguage(_) | Self::TargetLanguage(_) => {
                 unreachable!("语种菜单保留语言代码")
             }
-            #[cfg(windows)]
             Self::ClickCount => Ok((gestures::MIN_MOUSE_RAPID_CLICK_COUNT
                 ..=gestures::MAX_MOUSE_RAPID_CLICK_COUNT)
                 .map(|n| format!("连击 {n} 次"))
                 .collect()),
-            #[cfg(windows)]
             Self::GestureMode => Ok(gestures::MODES.map(String::from).to_vec()),
             #[cfg(windows)]
             Self::ImeScheme => Ok(crate::ime_panel::PINYIN_SCHEMES
@@ -497,10 +487,19 @@ impl Picker {
                 {
                     return Ok(list);
                 }
-                list.insert(0, services::FOLLOW.into());
+                let exclude_acp = matches!(task, engine::Task::Optimize | engine::Task::Translate);
+                if !exclude_acp
+                    || s.prefs.with(|p| {
+                        p.default_service()
+                            .is_none_or(|svc| !svc.endpoint.starts_with("acp:"))
+                    })
+                {
+                    list.insert(0, services::FOLLOW.into());
+                }
                 list.extend(s.prefs.with(|p| {
                     p.services
                         .iter()
+                        .filter(|svc| !exclude_acp || !svc.endpoint.starts_with("acp:"))
                         .map(application::Service::title)
                         .collect::<Vec<_>>()
                 }));
@@ -517,20 +516,28 @@ impl Picker {
             }
             Self::Compare(_) => {
                 let usage = s.prefs.with_untracked(|p| p.comparison.usage());
-                let mut entries: Vec<String> = s.prefs.with(|p| {
-                    local_asr(s, usage)
-                        .chain(
-                            p.offered_local_builtin_asr_models(usage)
-                                .into_iter()
-                                .map(|m| m.label.clone()),
-                        )
-                        .chain(
-                            p.offered_cloud_asr_models(usage)
-                                .into_iter()
-                                .map(|m| m.label.clone()),
-                        )
-                        .chain(p.plugin_choices(Some(usage)).map(|m| m.label))
-                        .collect()
+                let mut entries: Vec<String> = Vec::new();
+                let mut push_unique = |label: String| {
+                    if !entries.iter().any(|existing| existing == &label) {
+                        entries.push(label);
+                    }
+                };
+                s.prefs.with(|p| {
+                    for label in local_asr(s, usage) {
+                        push_unique(label);
+                    }
+                    // 合并提供实时与文件两类 ASR 模型，允许录音与上传文件对比跨模式混测（对齐主分支）。
+                    for u in [Recognition::Dictation, Recognition::File] {
+                        for m in p.offered_local_builtin_asr_models(u) {
+                            push_unique(m.label.clone());
+                        }
+                        for m in p.offered_cloud_asr_models(u) {
+                            push_unique(m.label.clone());
+                        }
+                        for m in p.plugin_choices(Some(u)) {
+                            push_unique(m.label);
+                        }
+                    }
                 });
                 entries.insert(0, "不选择模型".into());
                 Ok(entries)
@@ -563,7 +570,6 @@ impl Picker {
     ) {
         match self {
             Self::Interpret(field) => field.choose(s, index, devices),
-            #[cfg(windows)]
             Self::ScreenText => {
                 if index == 0 {
                     s.prefs.update(|p| p.ocr_model.clear());
@@ -652,11 +658,9 @@ impl Picker {
                 .prefs
                 .update(|p| p.style.font = entries.with_untracked(|items| items[index].clone())),
             Self::SourceLanguage(_) | Self::TargetLanguage(_) => unreachable!("语种使用代码提交"),
-            #[cfg(windows)]
             Self::ClickCount => s.prefs.update(|p| {
                 p.mouse_gesture.count = index as u8 + gestures::MIN_MOUSE_RAPID_CLICK_COUNT
             }),
-            #[cfg(windows)]
             Self::GestureMode => s.prefs.update(|p| p.mouse_gesture.direct = index == 1),
             #[cfg(windows)]
             Self::ImeScheme => {
@@ -872,11 +876,15 @@ impl Picker {
                     .find(|m| m.title(usage) == name)
                 {
                     Some(m.key().to_owned())
-                } else if let Some(m) =
-                    engine::cloud::by_label(&name).filter(|m| p.offers_asr(m, usage))
-                {
+                } else if let Some(m) = engine::cloud::by_label(&name).filter(|m| {
+                    p.offers_asr(m, Recognition::Dictation) || p.offers_asr(m, Recognition::File)
+                }) {
                     Some(m.id.clone())
-                } else if let Some(c) = p.plugin_choices(Some(usage)).find(|c| c.label == name) {
+                } else if let Some(c) = p
+                    .plugin_choices(Some(Recognition::Dictation))
+                    .chain(p.plugin_choices(Some(Recognition::File)))
+                    .find(|c| c.label == name)
+                {
                     Some(c.id)
                 } else {
                     return;
@@ -907,10 +915,8 @@ impl Picker {
     }
 }
 
-#[cfg(windows)]
 pub const OCR_CONFIRM_DIALOG: (Page, usize) = (Page::Models, 19);
 
-#[cfg(windows)]
 pub fn ocr_confirm_dialog(s: Studio) -> View {
     let t = theme();
     let close = move || {
@@ -940,6 +946,9 @@ pub fn ocr_confirm_dialog(s: Studio) -> View {
                 .flex_row()
                 .justify_end()
                 .gap(px(8.))
+                .pt(px(12.))
+                .border_t_1()
+                .border_color(rgb(t.line))
                 .child(secondary("取消", close))
                 .child(button("确认并使用", true, move || {
                     let chosen_id = mid.get();
@@ -990,16 +999,21 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
         _ => kind.title(),
     };
     let plugin_category = move |name: &str| {
-        let usage = match kind {
-            Picker::Asr(usage) => Some(usage),
-            Picker::Compare(_) => Some(s.prefs.with_untracked(|p| p.comparison.usage())),
-            Picker::Usage(engine::Task::Translate) | Picker::SubtitleModel => None,
-            _ => return None,
-        };
-        s.prefs.with(|p| {
-            p.plugin_choices(usage)
+        s.prefs.with(|p| match kind {
+            Picker::Asr(usage) => p
+                .plugin_choices(Some(usage))
                 .find(|m| m.label == name)
-                .map(|m| m.category)
+                .map(|m| m.category),
+            Picker::Compare(_) => p
+                .plugin_choices(Some(Recognition::Dictation))
+                .chain(p.plugin_choices(Some(Recognition::File)))
+                .find(|m| m.label == name)
+                .map(|m| m.category),
+            Picker::Usage(engine::Task::Translate) | Picker::SubtitleModel => p
+                .plugin_choices(None)
+                .find(|m| m.label == name)
+                .map(|m| m.category),
+            _ => None,
         })
     };
     let category = move |v: &str| {
@@ -1013,16 +1027,21 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
             if usage.uses_file_audio() && v != SpeechModel::Paraformer.title(usage) {
                 return 2;
             }
+        } else if matches!(kind, Picker::Compare(_)) {
+            if let Some(m) = engine::cloud::by_label(v) {
+                return if m.category == "file" { 2 } else { 1 };
+            }
+            if let Some(category) = plugin_category(v) {
+                return if category == "file" { 2 } else { 1 };
+            }
         }
         1
     };
-    #[cfg(windows)]
     let screen_text = kind == Picker::ScreenText;
-    #[cfg(not(windows))]
-    let screen_text = false;
-    let inline = matches!(kind, Picker::Template(_) | Picker::PolishTemplate);
-    #[cfg(windows)]
-    let inline = inline || kind == Picker::ClickCount;
+    let inline = matches!(
+        kind,
+        Picker::Template(_) | Picker::PolishTemplate | Picker::ClickCount
+    );
     let compare = matches!(kind, Picker::Compare(_));
     let standalone = compare
         || (matches!(kind, Picker::UiLocale | Picker::Microphone)

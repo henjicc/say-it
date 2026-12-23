@@ -89,6 +89,37 @@ impl Recording {
     }
 }
 
+fn is_google_ai_service(svc: &crate::application::Service) -> bool {
+    let pid = svc
+        .provider_id
+        .as_deref()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let ep = svc.endpoint.to_ascii_lowercase();
+    let model = svc.model.to_ascii_lowercase();
+    pid.contains("gemini")
+        || pid.contains("vertex")
+        || pid.contains("google")
+        || ep.contains("googleapis.com")
+        || ep.contains("generativelanguage")
+        || ep.contains("aiplatform")
+        || ep.contains("vertex")
+        || model.starts_with("gemini")
+}
+
+fn append_private_jsonl(path: &Path, line: &str) -> Result<(), String> {
+    use std::io::Write;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path).map_err(|e| e.to_string())?;
+    writeln!(file, "{line}").map_err(|e| e.to_string())
+}
+
 impl Job {
     pub(crate) fn trial_dictation_event(&self, trace: Trace) -> Event {
         if let Err(e) = self.settings.check_source(self.page, &self.source) {
@@ -103,8 +134,9 @@ impl Job {
         if let Ok(super::Output::IdleStopped(text)) = output {
             return Event::IdleStopped { text };
         }
+        let is_snippet = matches!(&output, Ok(super::Output::Snippet(_)));
         let result = output.and_then(super::Output::text);
-        Event::Complete(self.finish_trial_dictation(trace, record, raw, result))
+        Event::Complete(self.finish_trial_dictation(trace, record, raw, is_snippet, result))
     }
 
     fn finish_trial_dictation(
@@ -112,6 +144,7 @@ impl Job {
         trace: Trace,
         record: Option<Recording>,
         raw: String,
+        is_snippet: bool,
         result: Result<String, String>,
     ) -> Result<String, String> {
         let active =
@@ -131,28 +164,50 @@ impl Job {
         let mut errors = Vec::new();
         let polished =
             self.settings.should_polish(&raw) && self.settings.supports_polish_template();
-        if trace.samples
-            && !(polished && self.settings.dictation_service().is_some())
-            && matches!(self.settings.online_asr(Recognition::Dictation), Ok(None))
-            && !raw.is_empty()
-            && let Ok(text) = &result
-        {
-            let path = trace_dir.join("samples");
+        // 合规红线：严禁将 Google Cloud / Vertex AI / Gemini API 的生成结果写入训练样本数据集。
+        let google_ai_blocked = polished
+            && self
+                .settings
+                .dictation_service()
+                .is_some_and(is_google_ai_service);
+        if trace.samples && !is_snippet && !google_ai_blocked && !raw.is_empty() && let Ok(text) = &result {
+            let asr_model = match self.settings.online_asr(Recognition::Dictation) {
+                Ok(Some(c)) => c.id,
+                _ => self.settings.speech_model(Recognition::Dictation).key().to_owned(),
+            };
+            let smart_model = if polished {
+                self.settings
+                    .dictation_service()
+                    .map(|s| s.model.clone())
+                    .unwrap_or_else(|| self.settings.selection.local_polish.key().to_owned())
+            } else {
+                String::new()
+            };
+            let template_id = self.settings.polish_templates.current().id.clone();
             let sample = json!({
-                "time":time,"traceId":id,"rawText":raw,"outputText":text,
-                "asrModel":self.settings.speech_model(Recognition::Dictation),
-                "smartApplied":polished
+                "time": time,
+                "traceId": id,
+                "rawText": raw,
+                "outputText": text,
+                "asrModel": asr_model,
+                "smartApplied": polished,
+                "smartModel": smart_model,
+                "templateId": template_id,
+                "scene": self.settings.dictation_scene,
+                "contextUsed": self.settings.context_enabled(),
+                "autoIntent": self.settings.auto_intent,
+                "executionMode": format!("{:?}", self.settings.execution),
+                "level": self.settings.level,
             });
-            let write = std::fs::create_dir_all(&path)
+            let write = std::fs::create_dir_all(&trace_dir)
                 .map_err(|e| e.to_string())
                 .and_then(|_| {
-                    let line = format!("{sample}\n");
                     if !active() {
                         return Ok(());
                     }
-                    write_private_file_atomically(
-                        &path.join(format!("{id}.jsonl")),
-                        line.as_bytes(),
+                    append_private_jsonl(
+                        &trace_dir.join("training-samples.jsonl"),
+                        &sample.to_string(),
                     )
                 });
             if let Err(e) = write {
@@ -192,4 +247,32 @@ fn dev_recording_preserves_input_and_recognition_sample_rates() {
             .unwrap(),
         [1, -1]
     );
+}
+
+#[cfg(test)]
+#[test]
+fn google_ai_services_are_blocked_from_training_samples() {
+    let gemini = crate::application::Service {
+        id: "provider:llm-gemini:gemini-2.5-flash".into(),
+        provider_id: Some("llm-gemini".into()),
+        endpoint: "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions".into(),
+        model: "gemini-2.5-flash".into(),
+        ..Default::default()
+    };
+    let vertex = crate::application::Service {
+        id: "custom-vertex".into(),
+        endpoint: "https://us-central1-aiplatform.googleapis.com/v1/chat/completions".into(),
+        model: "custom".into(),
+        ..Default::default()
+    };
+    let deepseek = crate::application::Service {
+        id: "provider:llm-deepseek:deepseek-chat".into(),
+        provider_id: Some("llm-deepseek".into()),
+        endpoint: "https://api.deepseek.com/v1/chat/completions".into(),
+        model: "deepseek-chat".into(),
+        ..Default::default()
+    };
+    assert!(is_google_ai_service(&gemini));
+    assert!(is_google_ai_service(&vertex));
+    assert!(!is_google_ai_service(&deepseek));
 }

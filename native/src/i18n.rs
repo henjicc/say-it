@@ -37,6 +37,14 @@ pub fn set_active(locale: Locale) {
     ACTIVE.store(locale as u8, Ordering::Relaxed);
 }
 
+pub fn active_tag() -> &'static str {
+    match current() {
+        Locale::ZhHans => "zh-CN",
+        Locale::ZhHant => "zh-TW",
+        Locale::En => "en",
+    }
+}
+
 pub fn resolve(pref: &str) -> Locale {
     let normalized = pref.trim();
     if normalized.is_empty() || normalized.eq_ignore_ascii_case("system") {

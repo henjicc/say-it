@@ -206,6 +206,15 @@ fn input_meter(s: Studio, threshold: Option<Signal<f32>>) -> View {
     let level = signal(0.);
     let speaking = signal(false);
     let error = signal(String::new());
+    let mic_denied = signal(false);
+    if !s.preview {
+        effect(move || {
+            let _ = s.foreground.get();
+            let _ = s.page.get();
+            let _ = s.tab.get();
+            mic_denied.set(crate::onboarding::microphone_permission_denied());
+        });
+    }
     if s.preview {
         #[cfg(windows)]
         if std::env::args_os().nth(11).is_some_and(|v| v == "meter") {
@@ -224,6 +233,7 @@ fn input_meter(s: Studio, threshold: Option<Signal<f32>>) -> View {
                 s.modal.get() == Some(crate::onboarding::DIALOG)
             };
             (s.busy.get().is_none()
+                && !mic_denied.get()
                 && shown
                 && s.foreground.get()
                 && lifecycle() != Lifecycle::Background)
@@ -279,46 +289,81 @@ fn input_meter(s: Studio, threshold: Option<Signal<f32>>) -> View {
             });
         });
     }
-    view()
-        .child(row(
-            "输入电平",
-            view()
+    view().child(dynamic(move || {
+        if mic_denied.get() {
+            return view()
+                .my(px(4.))
+                .rounded(px(6.))
+                .border_1()
+                .border_color(rgb(t.err))
+                .bg(rgb(blend(t.surface, t.err, 8)))
+                .px(px(12.))
+                .py(px(10.))
                 .flex_row()
                 .items_center()
-                .gap(px(12.))
-                .max_w(relative(0.7))
+                .justify_between()
+                .gap(px(10.))
                 .child(
-                    view()
-                        .w(px(176.))
-                        .min_w(px(42.))
-                        .h(px(6.))
-                        .rounded_full()
-                        .bg(rgb(t.line))
-                        .child(
-                            view()
-                                .h_full()
-                                .w(move || Length::from(relative(level.get())))
-                                .rounded_full()
-                                .bg(rgb(t.success))
-                                .transition()
-                                .duration(duration(80.)),
-                        ),
+                    line(
+                        "麦克风权限已被系统拒绝，当前无法录制声音。",
+                        12.5,
+                        t.err,
+                    )
+                    .flex_1()
+                    .min_w(px(0.)),
                 )
-                .child(
-                    view()
-                        .w(px(56.))
-                        .flex_none()
-                        .items_end()
-                        .child(dynamic(move || {
-                            if speaking.get() {
-                                line("收音正常", 12., t.success)
-                            } else {
-                                line("等待收音", 12., t.muted)
-                            }
-                        })),
-                ),
-        ))
-        .child(message(error))
+                .child(secondary("打开系统设置", move || {
+                    let url = if cfg!(windows) {
+                        "ms-settings:privacy-microphone"
+                    } else {
+                        "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone"
+                    };
+                    spawn(async move {
+                        let _ = nsh_core::element::open_url(url).await;
+                    });
+                }));
+        }
+        view()
+            .child(row(
+                "输入电平",
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(12.))
+                    .max_w(relative(0.7))
+                    .child(
+                        view()
+                            .w(px(176.))
+                            .min_w(px(42.))
+                            .h(px(6.))
+                            .rounded_full()
+                            .bg(rgb(t.line))
+                            .child(
+                                view()
+                                    .h_full()
+                                    .w(move || Length::from(relative(level.get())))
+                                    .rounded_full()
+                                    .bg(rgb(t.success))
+                                    .transition()
+                                    .duration(duration(80.)),
+                            ),
+                    )
+                    .child(
+                        view()
+                            .w(px(56.))
+                            .flex_none()
+                            .items_end()
+                            .child(dynamic(move || {
+                                if speaking.get() {
+                                    line("收音正常", 12., t.success)
+                                } else {
+                                    line("等待收音", 12., t.muted)
+                                }
+                            })),
+                    ),
+            ))
+            .child(message(error))
+    }))
 }
 fn message(error: Signal<String>) -> AnyElement {
     dynamic(move || {

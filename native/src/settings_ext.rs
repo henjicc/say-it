@@ -1400,7 +1400,7 @@ fn migration_blocker(s: Studio) -> Option<&'static str> {
         }
     };
     if s.busy.get_untracked().is_some()
-        || s.downloads.progress.get_untracked().is_some()
+        || s.downloads.any_active_untracked()
         || s.plugins.busy.get_untracked()
         || s.broadcast.busy.get_untracked()
         || s.update_check
@@ -2308,7 +2308,7 @@ fn install_downloaded_update(s: Studio) {
     }
     #[cfg(windows)]
     if s.busy.get_untracked().is_some()
-        || s.downloads.progress.get_untracked().is_some()
+        || s.downloads.any_active_untracked()
         || s.plugins.busy.get_untracked()
         || s.broadcast.busy.get_untracked()
     {
@@ -3287,10 +3287,19 @@ pub fn update_section(s: Studio) -> View {
         .child(dynamic(move || {
             let snap = s.update_check.get();
             let installed = s.installed.get();
-            let model_updates = s
-                .prefs
-                .with(|p| s.downloads.visible_update_count(p, installed));
-            let plugin_updates = s.plugins.update_count();
+            let (model_updates, plugin_updates, app_available) = s.prefs.with(|p| {
+                let m = s.downloads.visible_update_count(p, installed);
+                let pl = s.plugins.update_count(p);
+                let app = snap
+                    .available
+                    .clone()
+                    .filter(|rel| {
+                        p.updater.ignored_app_version != rel.version
+                            || snap.downloading
+                            || snap.ready_path.is_some()
+                    });
+                (m, pl, app)
+            });
             let extra_count = model_updates + plugin_updates;
             let extra_text = {
                 let mut parts = Vec::new();
@@ -3320,11 +3329,11 @@ pub fn update_section(s: Studio) -> View {
                                 .py(px(1.))
                                 .child(line("测试版", 11., t.muted)),
                         )
-                        .child(if let Some(rel) = snap.available.clone() {
+                        .child(if let Some(rel) = app_available.clone() {
                             let label = if snap.ready_path.is_some() {
                                 format!("安装 v{}", rel.version)
                             } else if snap.downloading {
-                                "下载中…".into()
+                                "查看下载进度".into()
                             } else {
                                 format!("更新 v{}", rel.version)
                             };
@@ -3346,6 +3355,9 @@ pub fn update_section(s: Studio) -> View {
                             )
                             .disabled(snap.checking)
                         })
+                        .when(snap.downloading, |v| {
+                            v.child(secondary("取消下载", move || cancel_update_download(s)))
+                        })
                         .when(!NSH_UPDATER_INSTALL_SUPPORTED, |v| {
                             v.child(secondary("发布页", move || {
                                 spawn(async move {
@@ -3356,11 +3368,32 @@ pub fn update_section(s: Studio) -> View {
                             }))
                         }),
                 ))
+                .when(snap.downloading, |v| {
+                    let ratio = if snap.total_bytes > 0 {
+                        (snap.downloaded_bytes as f32 / snap.total_bytes as f32).clamp(0.03, 1.0)
+                    } else {
+                        0.12
+                    };
+                    v.child(
+                        view()
+                            .h(px(4.))
+                            .my(px(4.))
+                            .rounded_full()
+                            .bg(rgb(t.strong))
+                            .child(
+                                view()
+                                    .h_full()
+                                    .w(relative(ratio))
+                                    .rounded_full()
+                                    .bg(rgb(t.accent)),
+                            ),
+                    )
+                })
                 .when(!snap.error.is_empty(), |v| {
                     v.child(line(snap.error.clone(), 12., t.err))
                 })
                 .when(
-                    snap.error.is_empty() && extra_count > 0 && snap.available.is_none(),
+                    snap.error.is_empty() && extra_count > 0 && app_available.is_none(),
                     |v| {
                         v.child(line(
                             format!("发现 {extra_text} 可更新，点击「查看更新」前往升级"),
@@ -3372,7 +3405,7 @@ pub fn update_section(s: Studio) -> View {
                 .when(
                     snap.error.is_empty()
                         && snap.checked
-                        && snap.available.is_none()
+                        && app_available.is_none()
                         && extra_count == 0,
                     |v| v.child(line("全部已是最新版本", 12., t.subtle)),
                 )
@@ -3391,7 +3424,7 @@ pub fn update_section(s: Studio) -> View {
                 })
                 .when_some(
                     (NSH_UPDATER_INSTALL_SUPPORTED && snap.error.is_empty())
-                        .then_some(snap.available)
+                        .then_some(app_available)
                         .flatten(),
                     |v, rel| {
                         let hint = if snap.ready_path.is_some() {
@@ -3469,9 +3502,40 @@ pub fn update_dialog(s: Studio) -> View {
     let close = move || s.modal.set(None);
     view().child(dynamic(move || {
         let snap = s.update_check.get();
-        let mut body = view().gap(px(14.));
-        if let Some(rel) = snap.available.clone() {
+        let installed = s.installed.get();
+        let _ = s.downloads.partial_rev.get();
+        let (app_rel, model_updates, extra_model_updates, plugin_updates) = s.prefs.with(|p| {
+            let rel = snap.available.clone().filter(|r| {
+                p.updater.ignored_app_version != r.version
+                    || snap.downloading
+                    || snap.ready_path.is_some()
+            });
+            let models = s.downloads.visible_updates(p, installed);
+            let extra_models = s.downloads.visible_extra_updates(p);
+            let plugins = s.plugins.available_updates(p);
+            (rel, models, extra_models, plugins)
+        });
+        let show_app = app_rel.is_some();
+        let show_models = !model_updates.is_empty() || !extra_model_updates.is_empty();
+        let show_plugins = !plugin_updates.is_empty();
+        let has_secondary = show_models || show_plugins;
+        let bg_busy = snap.downloading || s.downloads.any_active() || s.plugins.busy.get();
+
+        let mut body = view().gap(px(16.));
+        if !show_app && !show_models && !show_plugins {
+            body = body.child(
+                view()
+                    .py(px(18.))
+                    .items_center()
+                    .gap(px(4.))
+                    .child(line("全部已是最新版本", 14., t.fg).font_weight(FontWeight::MEDIUM))
+                    .child(line(format!("当前版本 v{version}"), 12., t.subtle)),
+            );
+        }
+
+        if let Some(rel) = app_rel.clone() {
             let url = rel.html_url.clone();
+            let ver_ignore = rel.version.clone();
             let has_package = snap.wire_available.is_some();
             let size_text = snap
                 .wire_available
@@ -3483,28 +3547,67 @@ pub fn update_dialog(s: Studio) -> View {
                 "github" => "GitHub",
                 other => other,
             });
-            body = body
+            let mut app_sec = view().gap(px(10.));
+            if has_secondary {
+                app_sec = app_sec.child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.))
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.))
+                                .child(
+                                    line("软件本体", 12.5, t.fg)
+                                        .font_weight(FontWeight::SEMIBOLD),
+                                )
+                                .when(rel.prerelease, |v| {
+                                    v.child(
+                                        view()
+                                            .rounded(px(4.))
+                                            .border_1()
+                                            .border_color(rgb(t.line))
+                                            .bg(rgb(t.surface))
+                                            .px(px(6.))
+                                            .py(px(1.))
+                                            .child(line("测试版", 11., t.muted)),
+                                    )
+                                }),
+                        )
+                        .child(line(
+                            format!("v{version} → v{}", rel.version),
+                            12.,
+                            t.subtle,
+                        )),
+                );
+            }
+            app_sec = app_sec
                 .child(
                     view()
                         .flex_row()
                         .flex_wrap()
                         .items_center()
                         .gap(px(8.))
-                        .child(
-                            line(format!("当前 v{version} → v{}", rel.version), 13.5, t.fg)
-                                .font_weight(FontWeight::MEDIUM),
-                        )
-                        .when(rel.prerelease, |v| {
+                        .when(!has_secondary, |v| {
                             v.child(
-                                view()
-                                    .rounded(px(4.))
-                                    .border_1()
-                                    .border_color(rgb(t.line))
-                                    .bg(rgb(t.surface))
-                                    .px(px(6.))
-                                    .py(px(1.))
-                                    .child(line("测试版", 11., t.muted)),
+                                line(format!("当前 v{version} → v{}", rel.version), 13.5, t.fg)
+                                    .font_weight(FontWeight::MEDIUM),
                             )
+                            .when(rel.prerelease, |v| {
+                                v.child(
+                                    view()
+                                        .rounded(px(4.))
+                                        .border_1()
+                                        .border_color(rgb(t.line))
+                                        .bg(rgb(t.surface))
+                                        .px(px(6.))
+                                        .py(px(1.))
+                                        .child(line("测试版", 11., t.muted)),
+                                )
+                            })
                         })
                         .when(!rel.published_at.is_empty(), |v| {
                             v.child(line(format!("发布于 {}", rel.published_at), 12., t.subtle))
@@ -3542,7 +3645,7 @@ pub fn update_dialog(s: Studio) -> View {
                 } else {
                     "正在连接下载镜像…".into()
                 };
-                body = body.child(
+                app_sec = app_sec.child(
                     view()
                         .gap(px(6.))
                         .child(line(status_text, 12., t.muted))
@@ -3561,7 +3664,7 @@ pub fn update_dialog(s: Studio) -> View {
                         ),
                 );
             } else if snap.ready_path.is_some() {
-                body = body.child(line(
+                app_sec = app_sec.child(line(
                     if NSH_UPDATER_INSTALL_SUPPORTED {
                         "安装包已完成 SHA-256 完整性校验，点击「立即安装」启动安装程序。"
                     } else {
@@ -3577,35 +3680,53 @@ pub fn update_dialog(s: Studio) -> View {
                     },
                 ));
             } else if !snap.error.is_empty() {
-                body = body.child(
+                app_sec = app_sec.child(
                     line(snap.error.clone(), 12., RED)
                         .line_height(nsh_core::LineHeight::Multiple(1.5)),
                 );
             }
 
-            let mut footer = view()
+            let left_links = view()
                 .flex_row()
-                .justify_end()
                 .items_center()
-                .gap(px(8.));
-
-            if snap.downloading {
-                footer = footer
-                    .child(secondary("后台继续", close))
-                    .child(secondary("取消下载", move || cancel_update_download(s)));
-            } else if let Some(ready) = snap.ready_path.clone() {
-                let dir = ready.parent().map(Path::to_path_buf);
-                footer = footer
-                    .child(secondary("稍后", close))
-                    .when_some(dir, |v, folder| {
+                .gap(px(6.))
+                .when(!snap.downloading && snap.ready_path.is_none(), |v| {
+                    v.child(secondary("忽略此版本", move || {
+                        let ver = ver_ignore.clone();
+                        s.prefs.update(|p| p.updater.ignored_app_version = ver);
+                    }))
+                })
+                .when_some(
+                    snap.ready_path
+                        .as_ref()
+                        .and_then(|p| p.parent().map(Path::to_path_buf)),
+                    |v, folder| {
                         v.child(secondary("打开目录", move || {
                             let target = folder.clone();
                             spawn(async move {
                                 let _ = nsh_core::element::open_path(target).await;
                             });
                         }))
-                    })
-                    .when(NSH_UPDATER_INSTALL_SUPPORTED, |v| {
+                    },
+                )
+                .child(secondary("网页下载", move || {
+                    let link = url.clone();
+                    spawn(async move {
+                        if !nsh_core::element::open_url(&link).await {
+                            s.message.set("无法打开发布页面".into());
+                        }
+                    });
+                }));
+            let right_btns = view()
+                .flex_row()
+                .items_center()
+                .gap(px(8.))
+                .when(snap.downloading, |v| {
+                    v.child(secondary("取消下载", move || cancel_update_download(s)))
+                })
+                .when(
+                    !snap.downloading && snap.ready_path.is_some() && NSH_UPDATER_INSTALL_SUPPORTED,
+                    |v| {
                         v.child(
                             button(
                                 if snap.installing {
@@ -3618,78 +3739,476 @@ pub fn update_dialog(s: Studio) -> View {
                             )
                             .disabled(snap.installing),
                         )
-                    });
-            } else {
-                let web_url = url.clone();
-                footer = footer
-                    .child(secondary("关闭", close))
-                    .child(secondary("网页下载", move || {
-                        let link = web_url.clone();
-                        spawn(async move {
-                            if !nsh_core::element::open_url(&link).await {
-                                s.message.set("无法打开发布页面".into());
-                            }
-                        });
-                    }))
-                    .when(NSH_UPDATER_INSTALL_SUPPORTED && has_package, |v| {
-                        v.child(button("下载更新", true, move || start_update_download(s)))
-                    });
-            }
-            body = body.child(footer);
-        } else {
-            let installed = s.installed.get();
-            let model_count = s
-                .prefs
-                .with(|p| s.downloads.visible_update_count(p, installed));
-            let plugin_count = s.plugins.update_count();
-            if model_count == 0 && plugin_count == 0 {
-                body = body.child(line("全部已是最新版本", 14., t.fg));
-            } else {
-                if model_count > 0 {
-                    body = body.child(
-                        row(
-                            "本地模型更新",
-                            view()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(8.))
-                                .child(line(format!("{model_count} 个模型有新版本"), 12.5, t.muted))
-                                .child(button("前往更新", true, move || {
-                                    close();
-                                    s.page.set(Page::Models);
-                                    s.tab.set(1);
-                                })),
-                        ),
-                    );
-                }
-                if plugin_count > 0 {
-                    body = body.child(
-                        row(
-                            "官方插件更新",
-                            view()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(8.))
-                                .child(line(format!("{plugin_count} 个插件有新版本"), 12.5, t.muted))
-                                .child(button("前往更新", true, move || {
-                                    close();
-                                    s.page.set(Page::Models);
-                                    s.tab.set(crate::plugins::TAB);
-                                })),
-                        ),
-                    );
-                }
-            }
+                    },
+                )
+                .when(
+                    !snap.downloading
+                        && snap.ready_path.is_none()
+                        && NSH_UPDATER_INSTALL_SUPPORTED
+                        && has_package,
+                    |v| {
+                        v.child(button("下载更新", true, move || {
+                            start_update_download(s)
+                        }))
+                    },
+                );
             body = body.child(
-                view()
-                    .flex_row()
-                    .justify_end()
-                    .gap(px(8.))
-                    .child(secondary("重新检查", move || check_updates_now(s, true)))
-                    .child(button("关闭", true, close)),
+                app_sec.child(
+                    view()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.))
+                        .pt(px(2.))
+                        .child(left_links)
+                        .child(right_btns),
+                ),
             );
         }
-        body
+
+        if show_models {
+            let all_models = model_updates.clone();
+            let all_extra = extra_model_updates.clone();
+            let total_model_updates = all_models.len() + all_extra.len();
+            let mut sec = view()
+                .gap(px(10.))
+                .when(show_app, |v| {
+                    v.pt(px(14.)).border_t_1().border_color(rgb(t.line))
+                })
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.))
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(
+                                    line("本地模型", 12.5, t.fg)
+                                        .font_weight(FontWeight::SEMIBOLD),
+                                )
+                                .child(line("独立下载与校验，无需重启", 12., t.subtle)),
+                        )
+                        .when(total_model_updates > 1, |v| {
+                            v.child(
+                                action("全部更新", move || {
+                                    for (pack, upd) in &all_models {
+                                        s.downloads.update_pack(*pack, upd.clone());
+                                    }
+                                    for (_, upd) in &all_extra {
+                                        s.downloads.download_extra_catalog(
+                                            upd.id.clone(),
+                                            upd.version.clone(),
+                                        );
+                                    }
+                                })
+                                .child(line("全部更新", 12., t.accent)),
+                            )
+                        }),
+                );
+            for (pack, upd) in model_updates {
+                let cur_ver = s.prefs.with(|p| pack.manifest_for(p).version);
+                let name = pack.manifest().name.clone();
+                let next_ver = upd.version.clone();
+                let upd_id = upd.id.clone();
+                let size_bytes = upd.size_bytes;
+                let notes = upd.notes.clone();
+                let prog = s.downloads.progress_for(pack);
+                let is_queued = s.downloads.queued.with(|q| q.contains(&pack));
+                let row_err = s.downloads.error_for(pack);
+                let upd_for_btn = upd.clone();
+                let mut item_view = view()
+                    .gap(px(6.))
+                    .py(px(8.))
+                    .border_t_1()
+                    .border_color(rgb(t.line))
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(10.))
+                            .child(
+                                view()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .gap(px(3.))
+                                    .child(
+                                        view()
+                                            .flex_row()
+                                            .flex_wrap()
+                                            .items_center()
+                                            .gap(px(8.))
+                                            .child(
+                                                line(name, 13., t.fg)
+                                                    .font_weight(FontWeight::MEDIUM),
+                                            )
+                                            .child(line(
+                                                format!("v{cur_ver} → v{next_ver}"),
+                                                12.,
+                                                t.accent,
+                                            ))
+                                            .when(size_bytes > 0, |v| {
+                                                v.child(line(
+                                                    crate::model_list::bytes(size_bytes),
+                                                    12.,
+                                                    t.subtle,
+                                                ))
+                                            }),
+                                    )
+                                    .when(!notes.is_empty(), |v| {
+                                        v.child(line(notes, 12., t.muted))
+                                    }),
+                            )
+                            .child(if let Some(p) = prog {
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .child(
+                                        secondary("暂停", move || s.downloads.pause_pack(pack))
+                                            .disabled(p.command != crate::packs::Command::Run),
+                                    )
+                                    .child(
+                                        secondary("取消", move || s.downloads.cancel_pack(pack))
+                                            .disabled(p.command != crate::packs::Command::Run),
+                                    )
+                            } else if is_queued {
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .child(line("排队中", 12., t.muted))
+                                    .child(secondary("取消", move || {
+                                        s.downloads.cancel_queued(pack)
+                                    }))
+                            } else {
+                                let id_ign = upd_id.clone();
+                                let ver_ign = next_ver.clone();
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .child(secondary("忽略", move || {
+                                        let id = id_ign.clone();
+                                        let v = ver_ign.clone();
+                                        s.prefs.update(|p| {
+                                            p.ignored_model_updates.insert(id, v);
+                                        });
+                                    }))
+                                    .child(button("更新", true, move || {
+                                        s.downloads.update_pack(pack, upd_for_btn.clone())
+                                    }))
+                            }),
+                    );
+                if let Some(p) = prog {
+                    let denom = size_bytes.max(pack.size()).max(1);
+                    let ratio = (p.bytes as f32 / denom as f32).clamp(0.02, 1.0);
+                    item_view = item_view
+                        .child(
+                            view()
+                                .h(px(4.))
+                                .rounded_full()
+                                .bg(rgb(t.well))
+                                .child(
+                                    view()
+                                        .h_full()
+                                        .w(relative(ratio))
+                                        .rounded_full()
+                                        .bg(rgb(t.accent)),
+                                ),
+                        )
+                        .child(
+                            text(format!(
+                                "{} / {} ({:.0}%)",
+                                crate::model_list::bytes(p.bytes),
+                                crate::model_list::bytes(denom),
+                                (100. * p.bytes as f64 / denom as f64).clamp(0., 100.)
+                            ))
+                            .font_family(MONO_FONT)
+                            .text_size(px(11.5))
+                            .text_color(rgb(t.muted)),
+                        );
+                }
+                if let Some(err) = row_err {
+                    item_view = item_view.child(line(err, 12., t.err));
+                }
+                sec = sec.child(item_view);
+            }
+            for (cur_ver, upd) in extra_model_updates {
+                let eid = upd.id.clone();
+                let next_ver = upd.version.clone();
+                let size_bytes = upd.size_bytes;
+                let notes = upd.notes.clone();
+                let prog = s.downloads.extra_progress.with(|m| m.get(&eid).copied());
+                let row_err = s.downloads.extra_errors.with(|m| m.get(&eid).cloned());
+                let eid_p = eid.clone();
+                let eid_c = eid.clone();
+                let eid_ign = eid.clone();
+                let ver_ign = next_ver.clone();
+                let eid_dl = eid.clone();
+                let ver_dl = next_ver.clone();
+                let mut item_view = view()
+                    .gap(px(6.))
+                    .py(px(8.))
+                    .border_t_1()
+                    .border_color(rgb(t.line))
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(10.))
+                            .child(
+                                view()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .gap(px(3.))
+                                    .child(
+                                        view()
+                                            .flex_row()
+                                            .flex_wrap()
+                                            .items_center()
+                                            .gap(px(8.))
+                                            .child(
+                                                line(upd.name.clone(), 13., t.fg)
+                                                    .font_weight(FontWeight::MEDIUM),
+                                            )
+                                            .child(line(
+                                                format!("v{cur_ver} → v{next_ver}"),
+                                                12.,
+                                                t.accent,
+                                            ))
+                                            .when(size_bytes > 0, |v| {
+                                                v.child(line(
+                                                    crate::model_list::bytes(size_bytes),
+                                                    12.,
+                                                    t.subtle,
+                                                ))
+                                            }),
+                                    )
+                                    .when(!notes.is_empty(), |v| {
+                                        v.child(line(notes, 12., t.muted))
+                                    }),
+                            )
+                            .child(if prog.is_some() {
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .child(secondary("暂停", move || {
+                                        s.downloads.pause_extra(&eid_p)
+                                    }))
+                                    .child(secondary("取消", move || {
+                                        s.downloads.cancel_extra(&eid_c)
+                                    }))
+                            } else {
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .child(secondary("忽略", move || {
+                                        let id = eid_ign.clone();
+                                        let v = ver_ign.clone();
+                                        s.prefs.update(|p| {
+                                            p.ignored_model_updates.insert(id, v);
+                                        });
+                                    }))
+                                    .child(button("更新", true, move || {
+                                        s.downloads
+                                            .download_extra_catalog(eid_dl.clone(), ver_dl.clone())
+                                    }))
+                            }),
+                    );
+                if let Some((done, total)) = prog {
+                    let denom = total.max(size_bytes).max(1);
+                    let ratio = (done as f32 / denom as f32).clamp(0.02, 1.0);
+                    item_view = item_view
+                        .child(
+                            view()
+                                .h(px(4.))
+                                .rounded_full()
+                                .bg(rgb(t.well))
+                                .child(
+                                    view()
+                                        .h_full()
+                                        .w(relative(ratio))
+                                        .rounded_full()
+                                        .bg(rgb(t.accent)),
+                                ),
+                        )
+                        .child(
+                            text(format!(
+                                "{} / {} ({:.0}%)",
+                                crate::model_list::bytes(done),
+                                crate::model_list::bytes(denom),
+                                (100. * done as f64 / denom as f64).clamp(0., 100.)
+                            ))
+                            .font_family(MONO_FONT)
+                            .text_size(px(11.5))
+                            .text_color(rgb(t.muted)),
+                        );
+                }
+                if let Some(err) = row_err {
+                    item_view = item_view.child(line(err, 12., t.err));
+                }
+                sec = sec.child(item_view);
+            }
+            body = body.child(sec);
+        }
+
+        if show_plugins {
+            let all_plugins = plugin_updates.clone();
+            let mut sec = view()
+                .gap(px(10.))
+                .when(show_app || show_models, |v| {
+                    v.pt(px(14.)).border_t_1().border_color(rgb(t.line))
+                })
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.))
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(
+                                    line("官方插件", 12.5, t.fg)
+                                        .font_weight(FontWeight::SEMIBOLD),
+                                )
+                                .child(line("支持一键在线升级", 12., t.subtle)),
+                        )
+                        .when(all_plugins.len() > 1, |v| {
+                            v.child(
+                                action("全部更新", move || {
+                                    let items = all_plugins
+                                        .iter()
+                                        .map(|(_, next)| (next.id.clone(), next.version.clone()))
+                                        .collect();
+                                    s.plugins.install_all_official(items);
+                                })
+                                .child(line("全部更新", 12., t.accent)),
+                            )
+                        }),
+                );
+            for (inst, next) in plugin_updates {
+                let pid = next.id.clone();
+                let next_ver = next.version.clone();
+                let cur_ver = inst.version.clone();
+                let is_busy = s.plugins.active.with(|a| *a == pid);
+                let pid_ign = pid.clone();
+                let ver_ign = next_ver.clone();
+                let pid_upd = pid.clone();
+                let ver_upd = next_ver.clone();
+                sec = sec.child(
+                    view()
+                        .gap(px(6.))
+                        .py(px(8.))
+                        .border_t_1()
+                        .border_color(rgb(t.line))
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(10.))
+                                .child(
+                                    view()
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .gap(px(3.))
+                                        .child(
+                                            view()
+                                                .flex_row()
+                                                .flex_wrap()
+                                                .items_center()
+                                                .gap(px(8.))
+                                                .child(
+                                                    line(inst.name.clone(), 13., t.fg)
+                                                        .font_weight(FontWeight::MEDIUM),
+                                                )
+                                                .child(line(
+                                                    format!("v{cur_ver} → v{next_ver}"),
+                                                    12.,
+                                                    t.accent,
+                                                ))
+                                                .when(next.bytes > 0, |v| {
+                                                    v.child(line(
+                                                        crate::model_list::bytes(next.bytes),
+                                                        12.,
+                                                        t.subtle,
+                                                    ))
+                                                }),
+                                        )
+                                        .when(!next.notes.is_empty(), |v| {
+                                            v.child(line(next.notes.clone(), 12., t.muted))
+                                        }),
+                                )
+                                .child(if is_busy {
+                                    view().child(line("更新中…", 12., t.accent))
+                                } else {
+                                    view()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(6.))
+                                        .child(secondary("忽略", move || {
+                                            let id = pid_ign.clone();
+                                            let v = ver_ign.clone();
+                                            s.prefs.update(|p| {
+                                                p.ignored_plugin_updates.insert(id, v);
+                                            });
+                                        }))
+                                        .child(
+                                            button("更新", true, move || {
+                                                s.plugins.dispatch(
+                                                    crate::engine::cloud::wire::Packages::Official {
+                                                        id: pid_upd.clone(),
+                                                        version: ver_upd.clone(),
+                                                    },
+                                                );
+                                            })
+                                            .disabled(move || s.plugins.busy.get()),
+                                        )
+                                }),
+                        ),
+                );
+            }
+            body = body.child(sec);
+        }
+
+        body.child(
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.))
+                .pt(px(12.))
+                .border_t_1()
+                .border_color(rgb(t.line))
+                .child(if bg_busy {
+                    line("关闭弹窗后下载将在后台继续", 12., t.subtle)
+                } else {
+                    line("", 12., t.subtle)
+                })
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(
+                            secondary("重新检查", move || check_updates_now(s, true))
+                                .disabled(snap.checking),
+                        )
+                        .child(button("关闭", true, close)),
+                ),
+        )
     }))
 }
 
@@ -4033,105 +4552,124 @@ pub fn diagnostics_panel(s: Studio) -> View {
                         if !ctx_debug_open.get() || s.preview {
                             return view().into_element();
                         }
-                        let cap_text = signal(String::from("点击下方「立即抓拍」或在目标软件激活后延时抓拍前台上下文。"));
-                        let cap_meta = signal(String::new());
+                        let cap_result = signal(None::<crate::context::ContextDebugCapture>);
+                        let cap_error = signal(String::new());
+                        let cap_status = signal(String::new());
                         let cap_busy = signal(false);
                         let cap_delay = signal(true);
-                        let trigger_capture = move || {
+                        let cap_hotkey = signal(false);
+                        let cap_ocr_override = signal(String::new());
+                        let cap_max_side = signal(1600u32);
+                        let run_capture = move |delay_ms: u64| {
                             if cap_busy.get_untracked() {
                                 return;
                             }
                             cap_busy.set(true);
-                            let wait_ms = if cap_delay.get_untracked() { 2000 } else { 0 };
-                            if wait_ms > 0 {
-                                cap_meta.set("2 秒后抓拍前台窗口，请切换到目标软件…".into());
+                            cap_error.set(String::new());
+                            if delay_ms > 0 {
+                                cap_status.set("2 秒后抓拍前台窗口，请切换到目标软件…".into());
                             } else {
-                                cap_meta.set("正在抓拍前台软件上下文…".into());
+                                cap_status.set("正在抓拍前台软件上下文…".into());
                             }
                             let prefs = s.prefs.get_untracked();
+                            let ocr_ovr = cap_ocr_override.get_untracked();
+                            let side = cap_max_side.get_untracked();
                             spawn(async move {
-                                if wait_ms > 0 {
-                                    timer(Duration::from_millis(wait_ms)).await;
+                                if delay_ms > 0 {
+                                    timer(Duration::from_millis(delay_ms)).await;
                                 }
-                                let started = Instant::now();
                                 let res = nsh_core::element::blocking(move || {
                                     #[cfg(windows)]
                                     {
-                                        let Some((hwnd, app)) = crate::context::top_external_window() else {
+                                        let Some((hwnd, _)) = crate::context::top_external_window() else {
                                             return Err("未检测到外部前台窗口".to_owned());
                                         };
-                                        let app_name = app.unwrap_or_else(|| "未知软件".into());
-                                        if crate::context::sensitive(&app_name)
-                                            || prefs.context_blocked(&app_name)
-                                        {
-                                            return Ok((app_name, String::new()));
-                                        }
-                                        let raw = match crate::context::capture_or_recognize_window(
+                                        let ovr = match ocr_ovr.as_str() {
+                                            "" => None,
+                                            "__builtin__" => Some(""),
+                                            other => Some(other),
+                                        };
+                                        crate::context::debug_capture_window(
                                             hwnd,
-                                            &app_name,
-                                            false,
-                                            || true,
-                                        )? {
-                                            crate::context::WindowOcrStage::Ready(t) => {
-                                                t.unwrap_or_default()
-                                            }
-                                            crate::context::WindowOcrStage::DeferredPlugin(_) => {
-                                                String::new()
-                                            }
-                                        };
-                                        let text = if prefs.allow_unredacted || raw.is_empty() {
-                                            raw
-                                        } else {
-                                            redact_diag_line(&raw)
-                                        };
-                                        Ok((app_name, text))
+                                            &prefs,
+                                            ovr,
+                                            side,
+                                        )
                                     }
                                     #[cfg(not(windows))]
                                     {
-                                        let _ = prefs;
+                                        let _ = (prefs, ocr_ovr, side);
                                         Err("当前平台暂不支持前台上下文实时抓拍".to_owned())
                                     }
                                 })
                                 .await;
                                 cap_busy.try_set(false);
-                                let ms = started.elapsed().as_millis();
+                                cap_status.try_set(String::new());
                                 match res {
-                                    Ok(Ok((app_name, body))) => {
-                                        cap_meta.try_set(format!(
-                                            "来源：{app_name} · 耗时 {ms} ms · {} 字符",
-                                            body.chars().count()
-                                        ));
-                                        cap_text.try_set(if body.trim().is_empty() {
-                                            "（未提取到可见文本或命中敏感窗口保护）".into()
-                                        } else {
-                                            body
-                                        });
+                                    Ok(Ok(data)) => {
+                                        cap_result.try_set(Some(data));
                                     }
                                     Ok(Err(e)) => {
-                                        cap_meta.try_set(format!("抓拍失败：{e}"));
+                                        cap_error.try_set(format!("抓拍失败：{e}"));
                                     }
                                     Err(e) => {
-                                        cap_meta.try_set(format!("抓拍任务异常：{e}"));
+                                        cap_error.try_set(format!("抓拍任务异常：{e}"));
                                     }
                                 }
                             });
                         };
+                        let trigger_capture = move || {
+                            let wait_ms = if cap_delay.get_untracked() { 2000 } else { 0 };
+                            run_capture(wait_ms);
+                        };
+                        effect(move || {
+                            if cap_hotkey.get() {
+                                let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+                                crate::context::set_context_debug_hotkey_tx(Some(tx));
+                                spawn(async move {
+                                    while rx.recv().await.is_some() {
+                                        run_capture(0);
+                                    }
+                                });
+                            } else {
+                                crate::context::set_context_debug_hotkey_tx(None);
+                            }
+                        });
+                        cleanup(|| {
+                            crate::context::set_context_debug_hotkey_tx(None);
+                        });
                         let mut attrs = WindowAttributes::default();
                         attrs.level = Some(nsh_core::desktop::WindowLevel::Floating);
                         attrs.resizable = Some(true);
                         desk::window()
                             .id("active-app-context-debug")
-                            .title(crate::i18n::t("当前软件上下文调试").into_owned())
+                            .title(move || {
+                                let loc = crate::i18n::resolve(&s.prefs.with(|p| p.ui_locale.clone()));
+                                crate::i18n::t_for(loc, "当前软件上下文调试").into_owned()
+                            })
                             .attributes(attrs)
-                            .default_size(size(px(520.), px(460.)))
+                            .default_size(size(px(620.), px(620.)))
                             .open(true)
                             .on_open_change(move |e| {
                                 if !e.open {
+                                    crate::context::set_context_debug_hotkey_tx(None);
                                     ctx_debug_open.set(false);
                                 }
                             })
                             .content(move || {
                                 let wt = theme();
+                                let ocr_opts = s.prefs.with(|p| {
+                                    let mut opts = vec![
+                                        (String::new(), "跟随全局设置".to_owned()),
+                                        ("__builtin__".to_owned(), crate::ocr::LABEL.to_owned()),
+                                    ];
+                                    for c in p.ocr_plugins() {
+                                        opts.push((c.id, c.label));
+                                    }
+                                    opts
+                                });
+                                let ocr_opts_stored = stored(ocr_opts);
+                                let side_vals: [u32; 5] = [1600, 2000, 2400, 3200, 4000];
                                 view()
                                     .flex_1()
                                     .flex_col()
@@ -4141,6 +4679,7 @@ pub fn diagnostics_panel(s: Studio) -> View {
                                     .child(
                                         view()
                                             .flex_row()
+                                            .flex_wrap()
                                             .items_center()
                                             .justify_between()
                                             .gap(px(8.))
@@ -4153,13 +4692,17 @@ pub fn diagnostics_panel(s: Studio) -> View {
                                                     .flex_row()
                                                     .items_center()
                                                     .gap(px(8.))
-                                                    .child(
-                                                        checkbox(
-                                                            "延时 2 秒切窗",
-                                                            move || cap_delay.get(),
-                                                            move || cap_delay.update(|v| *v = !*v),
-                                                        ),
-                                                    )
+                                                    .child(checkbox(
+                                                        "快捷键抓拍",
+                                                        move || cap_hotkey.get(),
+                                                        move || cap_hotkey.update(|v| *v = !*v),
+                                                    ))
+                                                    .child(line("快捷键抓拍", 12., wt.muted))
+                                                    .child(checkbox(
+                                                        "延时 2 秒切窗",
+                                                        move || cap_delay.get(),
+                                                        move || cap_delay.update(|v| *v = !*v),
+                                                    ))
                                                     .child(line("延时 2 秒切窗", 12., wt.muted))
                                                     .child(
                                                         button("立即抓拍", true, trigger_capture)
@@ -4168,12 +4711,71 @@ pub fn diagnostics_panel(s: Studio) -> View {
                                                     ),
                                             ),
                                     )
+                                    .child(
+                                        view()
+                                            .flex_row()
+                                            .flex_wrap()
+                                            .items_center()
+                                            .gap(px(12.))
+                                            .child(
+                                                view()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap(px(6.))
+                                                    .child(line("OCR 模型", 12., wt.muted))
+                                                    .child(crate::profile_panel::popup_select(
+                                                        "OCR 临时覆盖",
+                                                        180.,
+                                                        move || {
+                                                            let cur = cap_ocr_override.get();
+                                                            ocr_opts_stored
+                                                                .with(|opts| {
+                                                                    opts.iter()
+                                                                        .find(|(k, _)| *k == cur)
+                                                                        .map(|(_, l)| l.clone())
+                                                                })
+                                                                .unwrap_or_else(|| "跟随全局设置".into())
+                                                        },
+                                                        move || ocr_opts_stored.get(),
+                                                        move || cap_ocr_override.get(),
+                                                        move |v| {
+                                                            cap_ocr_override.set(v);
+                                                        },
+                                                    )),
+                                            )
+                                            .child(
+                                                view()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap(px(6.))
+                                                    .child(line("截图长边上限", 12., wt.muted))
+                                                    .child(
+                                                        segments(
+                                                            &["1600", "2000", "2400", "3200", "4000"],
+                                                            move || {
+                                                                let cur = cap_max_side.get();
+                                                                side_vals
+                                                                    .iter()
+                                                                    .position(|&v| v == cur)
+                                                                    .unwrap_or(0)
+                                                            },
+                                                            move |i| {
+                                                                cap_max_side.set(side_vals[i]);
+                                                            },
+                                                        )
+                                                        .w(px(240.)),
+                                                    ),
+                                            ),
+                                    )
                                     .child(dynamic(move || {
-                                        let m = cap_meta.get();
-                                        if m.is_empty() {
-                                            view().into_element()
+                                        let st = cap_status.get();
+                                        let err = cap_error.get();
+                                        if !err.is_empty() {
+                                            line(err, 12., wt.err).into_element()
+                                        } else if !st.is_empty() {
+                                            line(st, 12., wt.accent).into_element()
                                         } else {
-                                            line(m, 12., wt.muted).into_element()
+                                            view().into_element()
                                         }
                                     }))
                                     .child(
@@ -4184,12 +4786,105 @@ pub fn diagnostics_panel(s: Studio) -> View {
                                             .border_1()
                                             .border_color(rgb(wt.line))
                                             .bg(rgb(wt.surface))
-                                            .child(view().p(px(12.)).child(dynamic(move || {
-                                                text(cap_text.get())
-                                                    .font_family(MONO_FONT)
-                                                    .text_size(px(12.))
-                                                    .text_color(rgb(wt.fg))
-                                            }))),
+                                            .child(view().p(px(12.)).gap(px(12.)).child(dynamic(
+                                                move || {
+                                                    let Some(data) = cap_result.get() else {
+                                                        return view().child(line(
+                                                            "点击上方「立即抓拍」或开启「快捷键抓拍」捕获前台窗口的 UIA 与 OCR 结构化上下文。",
+                                                            12.5,
+                                                            wt.muted,
+                                                        ));
+                                                    };
+                                                    let section = |title: &str, content: &str| {
+                                                        view()
+                                                            .gap(px(4.))
+                                                            .pt(px(8.))
+                                                            .border_t_1()
+                                                            .border_color(rgb(wt.line))
+                                                            .child(
+                                                                line(
+                                                                    format!(
+                                                                        "{title}（{} 字符）",
+                                                                        content.chars().count()
+                                                                    ),
+                                                                    11.5,
+                                                                    wt.subtle,
+                                                                )
+                                                                .font_weight(FontWeight::MEDIUM),
+                                                            )
+                                                            .child(
+                                                                text(content.to_owned())
+                                                                    .font_family(MONO_FONT)
+                                                                    .text_size(px(11.5))
+                                                                    .text_color(rgb(wt.fg)),
+                                                            )
+                                                    };
+                                                    let mut panel = view().gap(px(8.)).child(
+                                                        text(format!(
+                                                            "进程：{} (PID {}) · 标题：{}\n来源：{} · 总耗时 {} ms（UIA {} ms / 截图 {} ms / OCR {} ms）",
+                                                            data.app_name,
+                                                            data.pid,
+                                                            if data.window_title.is_empty() {
+                                                                "—"
+                                                            } else {
+                                                                &data.window_title
+                                                            },
+                                                            data.source,
+                                                            data.total_ms,
+                                                            data.uia_ms,
+                                                            data.capture_ms,
+                                                            data.ocr_ms,
+                                                        ))
+                                                        .font_family(MONO_FONT)
+                                                        .text_size(px(11.5))
+                                                        .text_color(rgb(wt.muted)),
+                                                    );
+                                                    if data.sensitive_blocked {
+                                                        return panel.child(line(
+                                                            "命中敏感窗口或隐私黑名单保护，已跳过上下文与截图读取。",
+                                                            12.5,
+                                                            wt.warn,
+                                                        ));
+                                                    }
+                                                    if let Some(url) = data.preview_data_url {
+                                                        panel = panel.child(
+                                                            view()
+                                                                .w_full()
+                                                                .max_h(px(240.))
+                                                                .aspect_ratio(data.preview_aspect)
+                                                                .rounded(px(6.))
+                                                                .overflow_hidden()
+                                                                .border_1()
+                                                                .border_color(rgb(wt.line))
+                                                                .child(
+                                                                    image(url).w_full().h_full(),
+                                                                ),
+                                                        );
+                                                    }
+                                                    for (title, body_txt) in [
+                                                        ("selectedText（当前选中）", &data.selected_text),
+                                                        ("focusedText（焦点输入）", &data.focused_text),
+                                                        ("caretContext（光标邻近）", &data.caret_context),
+                                                        ("visibleText（窗口 OCR 正文）", &data.visible_text),
+                                                        ("documentText（文档正文）", &data.document_text),
+                                                    ] {
+                                                        if !body_txt.trim().is_empty() {
+                                                            panel = panel.child(section(title, body_txt));
+                                                        }
+                                                    }
+                                                    if !data.ocr_blocks.is_empty() {
+                                                        let joined = data.ocr_blocks.join("\n");
+                                                        panel = panel.child(section(
+                                                            &format!(
+                                                                "ocrBlocks（{} 个识别块）",
+                                                                data.ocr_blocks.len()
+                                                            ),
+                                                            &joined,
+                                                        ));
+                                                    }
+                                                    panel
+                                                },
+                                            ))),
                                     )
                             })
                             .into_element()
@@ -4416,6 +5111,7 @@ pub fn reset_data_dialog(s: Studio) -> View {
                                     crate::lexicon_panel::invalidate_binding(s, true);
                                     s.plugins.rescan();
                                     s.plugins.refresh_catalog(s);
+                                    s.downloads.refresh_extra();
                                     s.installed.set(models);
                                     s.developer.set(false);
                                     s.diag_log.set(Vec::new());

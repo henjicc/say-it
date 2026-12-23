@@ -1,6 +1,8 @@
 use super::*;
+#[cfg(windows)]
 use crate::delivery::{Origin, Target};
 pub use crate::application::MouseGestureOptions as Options;
+#[cfg(windows)]
 use std::{
     collections::VecDeque,
     sync::{
@@ -15,9 +17,12 @@ pub const MIN_MOUSE_RAPID_CLICK_COUNT: u8 = 3;
 pub const MAX_MOUSE_RAPID_CLICK_COUNT: u8 = 10;
 pub const MODES: [&str; 2] = ["显示悬浮球，点击后开始", "直接开始或停止"];
 
-include!("../../src-tauri/src/desktop/mouse_gesture/recognition.rs");
-#[path = "../../src-tauri/src/desktop/mouse_gesture/windows.rs"]
-mod platform;
+#[cfg(windows)]
+mod runtime {
+    use super::*;
+    include!("../../src-tauri/src/desktop/mouse_gesture/recognition.rs");
+    #[path = "../../../../src-tauri/src/desktop/mouse_gesture/windows.rs"]
+    mod platform;
 
 enum Event {
     Sample(PointerSample),
@@ -288,6 +293,10 @@ fn handle(s: Studio, event: Trigger) {
     }
     crate::orb::show_transient_armed(s, event.position, target, event.origin, event.options);
 }
+}
+
+#[cfg(windows)]
+pub use runtime::bind;
 
 pub fn controls(s: Studio, pro: bool) -> View {
     use picker::{Picker, dropdown};

@@ -690,6 +690,224 @@ pub(crate) fn window_text(
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct ContextDebugCapture {
+    pub app_name: String,
+    pub pid: u32,
+    pub window_title: String,
+    pub source: String,
+    pub capture_ms: u128,
+    pub uia_ms: u128,
+    pub ocr_ms: u128,
+    pub total_ms: u128,
+    pub selected_text: String,
+    pub focused_text: String,
+    pub caret_context: String,
+    pub visible_text: String,
+    pub document_text: String,
+    pub ocr_blocks: Vec<String>,
+    pub preview_data_url: Option<String>,
+    pub preview_aspect: f32,
+    pub sensitive_blocked: bool,
+}
+
+static DEBUG_HOTKEY_TX: std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedSender<()>>> =
+    std::sync::Mutex::new(None);
+
+pub(crate) fn set_context_debug_hotkey_tx(tx: Option<tokio::sync::mpsc::UnboundedSender<()>>) {
+    if let Ok(mut guard) = DEBUG_HOTKEY_TX.lock() {
+        *guard = tx;
+    }
+}
+
+pub(crate) fn try_trigger_context_debug_hotkey() -> bool {
+    if let Ok(mut guard) = DEBUG_HOTKEY_TX.lock()
+        && let Some(tx) = guard.as_ref()
+    {
+        if tx.send(()).is_ok() {
+            return true;
+        }
+        *guard = None;
+    }
+    false
+}
+
+#[cfg(windows)]
+fn draw_ocr_boxes(rgba: &mut image::RgbaImage, blocks: &[crate::ocr::OcrTextBlock]) {
+    let (w, h) = rgba.dimensions();
+    if w < 4 || h < 4 {
+        return;
+    }
+    let color = image::Rgba([37, 99, 235, 225]);
+    let fill = image::Rgba([37, 99, 235, 28]);
+    for block in blocks {
+        let b = block.bounds.clamped();
+        let x0 = ((b.left * w as f32).round() as u32).min(w - 1);
+        let y0 = ((b.top * h as f32).round() as u32).min(h - 1);
+        let x1 = ((b.right * w as f32).round() as u32).clamp(x0, w - 1);
+        let y1 = ((b.bottom * h as f32).round() as u32).clamp(y0, h - 1);
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                let border = x <= x0 + 1 || x + 1 >= x1 || y <= y0 + 1 || y + 1 >= y1;
+                let dst = rgba.get_pixel_mut(x, y);
+                let src = if border { color } else { fill };
+                let a = src[3] as f32 / 255.0;
+                for c in 0..3 {
+                    dst[c] = (dst[c] as f32 * (1.0 - a) + src[c] as f32 * a).round() as u8;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn window_title_of(hwnd: isize) -> String {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowTextW;
+    let mut buf = [0u16; 512];
+    let len = unsafe { GetWindowTextW(HWND(hwnd as *mut _), &mut buf) };
+    if len <= 0 {
+        String::new()
+    } else {
+        String::from_utf16_lossy(&buf[..len as usize])
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn debug_capture_window(
+    hwnd: isize,
+    prefs: &Preferences,
+    ocr_override: Option<&str>,
+    max_side: u32,
+) -> Result<ContextDebugCapture, String> {
+    let started = std::time::Instant::now();
+    let (pid, app_raw) =
+        resolve_window_pid_and_name(windows::Win32::Foundation::HWND(hwnd as *mut _));
+    let app_name = if app_raw.trim().is_empty() {
+        "未知软件".into()
+    } else {
+        app_raw
+    };
+    let window_title = window_title_of(hwnd);
+    let mut out = ContextDebugCapture {
+        app_name: app_name.clone(),
+        pid,
+        preview_aspect: 16.0 / 9.0,
+        ..Default::default()
+    };
+    if sensitive(&app_name) || prefs.context_blocked(&app_name) {
+        out.sensitive_blocked = true;
+        out.source = "敏感保护已拦截".into();
+        out.total_ms = started.elapsed().as_millis();
+        return Ok(out);
+    }
+    let clean = |raw: String| {
+        if prefs.allow_unredacted || raw.is_empty() {
+            raw
+        } else {
+            redact::redact_sensitive_text(&raw)
+        }
+    };
+    out.window_title = clean(window_title);
+    let uia_start = std::time::Instant::now();
+    let (sel, foc, caret, doc) = crate::delivery::read_debug_uia_sections(hwnd);
+    out.uia_ms = uia_start.elapsed().as_millis();
+    out.selected_text = clean(sel);
+    out.focused_text = clean(foc);
+    out.caret_context = clean(caret);
+    out.document_text = clean(doc);
+
+    let cap_start = std::time::Instant::now();
+    let side = max_side.clamp(1600, 4000);
+    let captured = screen_capture::capture_window_with_policy(hwnd, None, Some(side), true)
+        .map_err(|e| format!("窗口截图失败：{e}"))?;
+    out.capture_ms = cap_start.elapsed().as_millis();
+
+    let ocr_start = std::time::Instant::now();
+    let effective_ocr = ocr_override
+        .map(str::trim)
+        .unwrap_or(prefs.ocr_model.trim());
+    let mut source_label = if !out.focused_text.is_empty() || !out.selected_text.is_empty() {
+        "UIA + ".to_owned()
+    } else {
+        String::new()
+    };
+    let mut eff_prefs = prefs.clone();
+    eff_prefs.ocr_model = effective_ocr.to_owned();
+    let plugin_label = eff_prefs
+        .ocr_plugins()
+        .find(|c| c.id == effective_ocr)
+        .map(|c| c.label)
+        .unwrap_or_else(|| effective_ocr.to_owned());
+    let cred_dir = crate::services::directory();
+    let blocks = if !effective_ocr.is_empty()
+        && let Ok(Some(spec)) = eff_prefs.selected_plugin_ocr(cred_dir.as_deref())
+    {
+        let cancel = crate::cancellation::CancellationFlag::new(false);
+        match crate::engine::cloud::recognize_plugin_ocr(&spec, &captured.image, &cancel) {
+            Ok(b) => {
+                source_label.push_str(&plugin_label);
+                b
+            }
+            Err(_) => {
+                source_label.push_str(crate::ocr::LABEL);
+                source_label.push_str("（插件失败已回退）");
+                crate::ocr::recognize(&captured.image)
+                    .map_err(|e| format!("文字识别失败：{e}"))?
+            }
+        }
+    } else {
+        source_label.push_str(crate::ocr::LABEL);
+        crate::ocr::recognize(&captured.image).map_err(|e| format!("文字识别失败：{e}"))?
+    };
+    out.ocr_ms = ocr_start.elapsed().as_millis();
+    out.source = source_label;
+    out.visible_text = clean(blocks_to_window_text(blocks.clone()).unwrap_or_default());
+    out.ocr_blocks = blocks
+        .iter()
+        .map(|b| {
+            format!(
+                "[{:.2},{:.2}→{:.2},{:.2}] ({:.0}%) {}",
+                b.bounds.left,
+                b.bounds.top,
+                b.bounds.right,
+                b.bounds.bottom,
+                b.confidence * 100.0,
+                clean(b.text.clone())
+            )
+        })
+        .collect();
+
+    let thumb = if captured.image.width().max(captured.image.height()) > 960 {
+        captured
+            .image
+            .resize(960, 960, image::imageops::FilterType::Triangle)
+    } else {
+        captured.image.clone()
+    };
+    let mut rgba = thumb.to_rgba8();
+    out.preview_aspect = (rgba.width() as f32 / rgba.height().max(1) as f32).clamp(0.5, 3.0);
+    draw_ocr_boxes(&mut rgba, &blocks);
+    let mut png = Vec::new();
+    let encoder = image::codecs::png::PngEncoder::new_with_quality(
+        &mut png,
+        image::codecs::png::CompressionType::Fast,
+        image::codecs::png::FilterType::Adaptive,
+    );
+    if image::DynamicImage::ImageRgba8(rgba)
+        .write_with_encoder(encoder)
+        .is_ok()
+    {
+        use base64::Engine;
+        out.preview_data_url = Some(format!(
+            "data:image/png;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(&png)
+        ));
+    }
+    out.total_ms = started.elapsed().as_millis();
+    Ok(out)
+}
+
 #[cfg(all(windows, test))]
 mod tests {
     use super::*;

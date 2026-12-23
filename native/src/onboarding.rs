@@ -1152,16 +1152,20 @@ impl Guide {
                     .filter(|p| p.status(models) != Model::Current)
                     .collect::<Vec<_>>();
                 let all_ready = needed.is_empty();
-                let prog = s.downloads.progress.get();
-                let downloading = prog.is_some();
-                let paused = prog
-                    .as_ref()
-                    .is_some_and(|p| p.command == crate::packs::Command::Pause);
+                let _ = s.downloads.partial_rev.get();
+                let active_list = s.downloads.active.get();
+                let queued_list = s.downloads.queued.get();
+                let downloading = req.iter().any(|p| {
+                    active_list.iter().any(|a| a.pack == *p) || queued_list.contains(p)
+                });
+                let has_partial = !downloading
+                    && s.prefs
+                        .with(|p| needed.iter().any(|pack| pack.partial_bytes(p) > 0));
                 let locked = restart_locked.get();
                 let has_err = s
                     .downloads
-                    .error
-                    .with(|e| e.as_ref().is_some_and(|(p, _)| req.contains(p)));
+                    .errors
+                    .with(|e| req.iter().any(|p| e.contains_key(p)));
                 view()
                     .flex_row()
                     .items_center()
@@ -1172,7 +1176,9 @@ impl Guide {
                             if all_ready {
                                 "所需模型已就绪"
                             } else if downloading {
-                                if paused { "下载已暂停" } else { "正在下载模型" }
+                                "正在下载模型"
+                            } else if has_partial {
+                                "下载已暂停"
                             } else {
                                 heading_idle
                             },
@@ -1189,33 +1195,31 @@ impl Guide {
                             .child(glyph(CHECK, t.success, 14.))
                             .child(line("已就绪", 12., t.success).font_weight(FontWeight::MEDIUM))
                     } else if downloading {
+                        let req_pause = req.clone();
+                        let req_cancel = req.clone();
                         view()
                             .flex_row()
                             .items_center()
                             .gap(px(4.))
                             .child(
-                                line(if paused { "已暂停" } else { "下载中" }, 12., t.accent)
+                                line("下载中", 12., t.accent)
                                     .font_weight(FontWeight::MEDIUM)
                                     .mr(px(4.)),
                             )
                             .child(
-                                tool(
-                                    if paused { "继续下载" } else { "暂停下载" },
-                                    if paused { PLAY_ICON } else { PAUSE_ICON },
-                                    move || {
-                                        s.downloads.command(if paused {
-                                            crate::packs::Command::Run
-                                        } else {
-                                            crate::packs::Command::Pause
-                                        });
-                                    },
-                                )
+                                tool("暂停下载", PAUSE_ICON, move || {
+                                    for &pack in &req_pause {
+                                        s.downloads.pause_pack(pack);
+                                    }
+                                })
                                 .w(px(26.))
                                 .h(px(26.)),
                             )
                             .child(
                                 tool("取消下载", CLOSE, move || {
-                                    s.downloads.command(crate::packs::Command::Cancel);
+                                    for &pack in &req_cancel {
+                                        s.downloads.cancel_pack(pack);
+                                    }
                                 })
                                 .w(px(26.))
                                 .h(px(26.)),
@@ -1226,6 +1230,8 @@ impl Guide {
                                 "重启后下载"
                             } else if has_err {
                                 "重新下载"
+                            } else if has_partial {
+                                "继续下载"
                             } else {
                                 "开始下载"
                             },
@@ -1237,8 +1243,10 @@ impl Guide {
                     })
             }))
             .child(dynamic(move || {
+                let _ = s.downloads.partial_rev.get();
                 let models = s.installed.get();
-                let prog = s.downloads.progress.get();
+                let active_list = s.downloads.active.get();
+                let queued_list = s.downloads.queued.get();
                 let packs = self.required();
                 let mut rows = view().gap(px(8.));
                 for chunk in packs.chunks(2) {
@@ -1248,7 +1256,13 @@ impl Guide {
                         let total_bytes: u64 =
                             manifest.data.files.iter().map(|f| f.size_bytes).sum();
                         let ready = pack.status(models) == Model::Current;
-                        let active = prog.as_ref().filter(|p| p.pack == pack);
+                        let active = active_list.iter().find(|p| p.pack == pack);
+                        let is_queued = queued_list.contains(&pack);
+                        let partial = if ready || active.is_some() {
+                            0
+                        } else {
+                            s.prefs.with_untracked(|p| pack.partial_bytes(p))
+                        };
                         let pct: u64 = if ready {
                             100
                         } else if let Some(p) = active {
@@ -1259,19 +1273,21 @@ impl Guide {
                             } else {
                                 0
                             }
+                        } else if partial > 0 && total_bytes > 0 {
+                            ((partial as f64 / total_bytes as f64) * 100.0)
+                                .round()
+                                .clamp(1.0, 99.0) as u64
                         } else {
                             0
                         };
-                        let paused = active
-                            .is_some_and(|p| p.command == crate::packs::Command::Pause);
                         let status_text = if ready {
                             "已完成".to_owned()
                         } else if active.is_some() {
-                            if paused {
-                                format!("已暂停 {pct}%")
-                            } else {
-                                format!("{pct}%")
-                            }
+                            format!("{pct}%")
+                        } else if is_queued {
+                            "排队中".to_owned()
+                        } else if partial > 0 {
+                            format!("已暂停 {pct}%")
                         } else {
                             format_pack_bytes(total_bytes)
                         };
@@ -1344,11 +1360,9 @@ impl Guide {
             ))
             .child(dynamic(move || {
                 let req = self.required();
-                if let Some((_, err)) = s
-                    .downloads
-                    .error
-                    .with(|e| e.as_ref().filter(|(p, _)| req.contains(p)).cloned())
-                {
+                if let Some(err) = s.downloads.errors.with(|e| {
+                    req.iter().find_map(|p| e.get(p).cloned())
+                }) {
                     view().child(line(err, 12., t.err))
                 } else {
                     view()
@@ -1429,7 +1443,7 @@ impl Guide {
                                     .px(px(4.))
                                     .h(px(22.))
                                     .disabled(move || {
-                                        s.downloads.progress.get().is_some()
+                                        s.downloads.any_active()
                                             || self.data_root.with(|st| st.restart_required)
                                     })
                                     .child(line("更改", 12., t.accent)),
@@ -3086,7 +3100,7 @@ impl Guide {
                                 move || can_skip_local.get(),
                                 move || {
                                     button("跳过下载", false, move || self.next())
-                                        .disabled(move || s.downloads.progress.get().is_some())
+                                        .disabled(move || s.downloads.any_active())
                                 },
                             ))
                             .child(when(

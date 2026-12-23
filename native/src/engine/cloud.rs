@@ -457,6 +457,7 @@ pub(crate) fn command() -> Result<Command, String> {
         cmd.creation_flags(0x08000000);
     }
     cmd.arg(wire::ARG)
+        .env("SAYIT_UI_LOCALE", crate::i18n::active_tag())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());

@@ -28,12 +28,72 @@ fn capture_accepts_global_and_trial_dictation() {
     assert!(!trial_source(Page::Captions, Page::Captions, false));
 }
 
+fn training_samples_off_file() -> Option<std::path::PathBuf> {
+    directory().map(|d| d.join("training-samples.off"))
+}
+
+pub(crate) fn load_training_samples_enabled() -> bool {
+    training_samples_off_file().is_some_and(|p| !p.exists())
+}
+
+fn persist_training_samples_enabled(enabled: bool) {
+    let Some(path) = training_samples_off_file() else {
+        return;
+    };
+    let Ok(_guard) = crate::settings_ext::try_enter_data_write() else {
+        return;
+    };
+    if enabled {
+        let _ = std::fs::remove_file(path);
+    } else {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(path, b"off\n");
+    }
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let trimmed = host.trim().to_ascii_lowercase();
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        return rest
+            .split_once(']')
+            .is_some_and(|(h, tail)| {
+                h == "::1"
+                    && (tail.is_empty()
+                        || tail
+                            .strip_prefix(':')
+                            .is_some_and(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit())))
+            });
+    }
+    let (hostname, port_ok) = match trimmed.split_once(':') {
+        Some((h, p)) => (h, !p.is_empty() && p.chars().all(|c| c.is_ascii_digit())),
+        None => (trimmed.as_str(), true),
+    };
+    port_ok && matches!(hostname, "127.0.0.1" | "localhost")
+}
+
 #[derive(Clone, Default, serde::Serialize)]
 struct DevApiSnapshot {
     runs: Vec<Run>,
     samples_enabled: bool,
     audio_enabled: bool,
     data_dir: String,
+    models: serde_json::Value,
+    bench_snapshot: serde_json::Value,
+    pointer_probe: serde_json::Value,
+    prefs: Option<crate::application::Preferences>,
 }
 
 struct DevApiHandle {
@@ -86,6 +146,31 @@ fn sync_dev_api_runs(runs: &[Run], samples: bool, audio: bool) {
     }
 }
 
+pub(crate) fn sync_dev_api_context(s: Studio) {
+    if let Ok(mut guard) = api_snapshot().lock() {
+        let p = s.prefs.get_untracked();
+        let installed = s.installed.get_untracked();
+        guard.models = serde_json::json!({
+            "executionMode": format!("{:?}", p.execution),
+            "dictationAsr": p.asr_label(crate::application::Recognition::Dictation),
+            "defaultModel": p.default_service().map(|svc| svc.title()),
+            "dictationPolish": p.dictation_service().map(|svc| svc.title()),
+            "localSpeech": crate::application::SpeechModel::ALL
+                .into_iter()
+                .filter(|&m| installed.has(m))
+                .map(|m| m.key())
+                .collect::<Vec<_>>(),
+            "services": p.services.iter().map(|svc| serde_json::json!({
+                "id": svc.id,
+                "model": svc.model,
+                "title": svc.title(),
+                "endpoint": svc.endpoint,
+            })).collect::<Vec<_>>(),
+        });
+        guard.prefs = Some(p);
+    }
+}
+
 fn ensure_dev_api_started() -> Option<(String, String)> {
     if !DEV_API_ENABLED.load(Ordering::Acquire) {
         return None;
@@ -108,9 +193,9 @@ fn ensure_dev_api_started() -> Option<(String, String)> {
     rt.spawn(async move {
         use axum::{
             Json, Router,
-            extract::State,
+            extract::{Path as AxumPath, State},
             http::{HeaderMap, StatusCode},
-            routing::get,
+            routing::{get, post},
         };
         #[derive(Clone)]
         struct AppCtx {
@@ -121,11 +206,18 @@ fn ensure_dev_api_started() -> Option<(String, String)> {
             if !DEV_API_ENABLED.load(Ordering::Acquire) {
                 return Err(StatusCode::FORBIDDEN);
             }
+            if !headers
+                .get("host")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(is_loopback_host)
+            {
+                return Err(StatusCode::FORBIDDEN);
+            }
             let ok = headers
                 .get("authorization")
                 .and_then(|v| v.to_str().ok())
                 .and_then(|s| s.strip_prefix("Bearer "))
-                .is_some_and(|tok| tok == expected);
+                .is_some_and(|tok| constant_time_eq(tok.as_bytes(), expected.as_bytes()));
             if ok {
                 Ok(())
             } else {
@@ -145,6 +237,11 @@ fn ensure_dev_api_started() -> Option<(String, String)> {
                 "audioEnabled": snap.audio_enabled,
                 "dataDir": snap.data_dir,
                 "runCount": snap.runs.len(),
+                "endpoints": [
+                    "GET /", "GET /runs", "GET /runs/{id}", "GET /stats", "GET /models",
+                    "POST /smart-test", "POST /smart-eval",
+                    "GET/POST /model-bench", "GET/POST /pointer-probe"
+                ],
             })))
         }
         async fn runs_ep(
@@ -158,6 +255,19 @@ fn ensure_dev_api_started() -> Option<(String, String)> {
                 .map(|g| g.runs.clone())
                 .unwrap_or_default();
             Ok(Json(runs))
+        }
+        async fn run_by_id_ep(
+            State(ctx): State<AppCtx>,
+            headers: HeaderMap,
+            AxumPath(id): AxumPath<u64>,
+        ) -> Result<Json<Run>, StatusCode> {
+            authorized(&headers, &ctx.token)?;
+            let run = ctx
+                .state
+                .lock()
+                .ok()
+                .and_then(|g| g.runs.iter().find(|r| r.id == id).cloned());
+            run.map(Json).ok_or(StatusCode::NOT_FOUND)
         }
         async fn stats_ep(
             State(ctx): State<AppCtx>,
@@ -183,10 +293,291 @@ fn ensure_dev_api_started() -> Option<(String, String)> {
                 "totalMs": { "p50": tot_p50, "p90": tot_p90 },
             })))
         }
+        async fn models_ep(
+            State(ctx): State<AppCtx>,
+            headers: HeaderMap,
+        ) -> Result<Json<serde_json::Value>, StatusCode> {
+            authorized(&headers, &ctx.token)?;
+            let models = ctx
+                .state
+                .lock()
+                .map(|g| g.models.clone())
+                .unwrap_or_else(|_| serde_json::json!({}));
+            Ok(Json(models))
+        }
+        async fn smart_test_ep(
+            State(ctx): State<AppCtx>,
+            headers: HeaderMap,
+            Json(payload): Json<serde_json::Value>,
+        ) -> Result<Json<serde_json::Value>, StatusCode> {
+            authorized(&headers, &ctx.token)?;
+            let text = payload
+                .get("text")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let dev_ctx = payload
+                .get("context")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            if text.trim().is_empty() {
+                return Err(StatusCode::BAD_REQUEST);
+            }
+            let prefs = ctx
+                .state
+                .lock()
+                .ok()
+                .and_then(|g| g.prefs.clone())
+                .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+            let started = Instant::now();
+            let res = tokio::task::spawn_blocking(move || {
+                let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+                let job = engine::Job {
+                    corrections: Vec::new(),
+                    page: Page::Developer,
+                    command: String::new(),
+                    dev_screen: dev_ctx,
+                    cue_dir: None,
+                    mic: Default::default(),
+                    credentials: crate::services::directory(),
+                    source: Source::Text(Task::Polish, text),
+                    settings: prefs,
+                    ask: engine::AskRuntime::default(),
+                    stop: Arc::new(engine::Stop::default()),
+                    cancel: Arc::new(crate::cancellation::CancellationFlag::new(false)),
+                    tx,
+                };
+                job.run()
+            })
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            let elapsed_ms = started.elapsed().as_millis() as u64;
+            match res {
+                Ok(output) => Ok(Json(serde_json::json!({
+                    "ok": true,
+                    "output": output,
+                    "elapsedMs": elapsed_ms,
+                }))),
+                Err(error) => Ok(Json(serde_json::json!({
+                    "ok": false,
+                    "error": error,
+                    "elapsedMs": elapsed_ms,
+                }))),
+            }
+        }
+        async fn smart_eval_ep(
+            State(ctx): State<AppCtx>,
+            headers: HeaderMap,
+            Json(payload): Json<serde_json::Value>,
+        ) -> Result<Json<serde_json::Value>, StatusCode> {
+            authorized(&headers, &ctx.token)?;
+            let items = payload
+                .get("items")
+                .and_then(serde_json::Value::as_array)
+                .cloned()
+                .ok_or(StatusCode::BAD_REQUEST)?;
+            let prefs = ctx
+                .state
+                .lock()
+                .ok()
+                .and_then(|g| g.prefs.clone())
+                .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+            let mut results = Vec::with_capacity(items.len());
+            for item in items.into_iter().take(20) {
+                let text = item
+                    .get("text")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let dev_ctx = item
+                    .get("context")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let p_clone = prefs.clone();
+                let started = Instant::now();
+                let out = tokio::task::spawn_blocking(move || {
+                    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+                    let job = engine::Job {
+                        corrections: Vec::new(),
+                        page: Page::Developer,
+                        command: String::new(),
+                        dev_screen: dev_ctx,
+                        cue_dir: None,
+                        mic: Default::default(),
+                        credentials: crate::services::directory(),
+                        source: Source::Text(Task::Polish, text.clone()),
+                        settings: p_clone,
+                        ask: engine::AskRuntime::default(),
+                        stop: Arc::new(engine::Stop::default()),
+                        cancel: Arc::new(crate::cancellation::CancellationFlag::new(false)),
+                        tx,
+                    };
+                    let res = job.run();
+                    (text, res)
+                })
+                .await
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+                let elapsed_ms = started.elapsed().as_millis() as u64;
+                match out.1 {
+                    Ok(val) => results.push(serde_json::json!({
+                        "input": out.0,
+                        "output": val,
+                        "elapsedMs": elapsed_ms,
+                    })),
+                    Err(err) => results.push(serde_json::json!({
+                        "input": out.0,
+                        "error": err,
+                        "elapsedMs": elapsed_ms,
+                    })),
+                }
+            }
+            Ok(Json(serde_json::json!({ "results": results })))
+        }
+        async fn model_bench_get_ep(
+            State(ctx): State<AppCtx>,
+            headers: HeaderMap,
+        ) -> Result<Json<serde_json::Value>, StatusCode> {
+            authorized(&headers, &ctx.token)?;
+            let snap = ctx
+                .state
+                .lock()
+                .map(|g| g.bench_snapshot.clone())
+                .unwrap_or_else(|_| serde_json::json!({}));
+            Ok(Json(snap))
+        }
+        async fn model_bench_post_ep(
+            State(ctx): State<AppCtx>,
+            headers: HeaderMap,
+            Json(payload): Json<serde_json::Value>,
+        ) -> Result<Json<serde_json::Value>, StatusCode> {
+            authorized(&headers, &ctx.token)?;
+            let prefs = ctx
+                .state
+                .lock()
+                .ok()
+                .and_then(|g| g.prefs.clone())
+                .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+            let prompt_text = payload
+                .get("text")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(engine::bench::STANDARD)
+                .to_owned();
+            let requested_ids: Vec<String> = payload
+                .get("services")
+                .and_then(serde_json::Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(serde_json::Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let targets: Vec<crate::application::Service> = if requested_ids.is_empty() {
+                prefs.default_service().cloned().into_iter().collect()
+            } else {
+                prefs
+                    .services
+                    .iter()
+                    .filter(|svc| requested_ids.iter().any(|id| id == &svc.id || id == &svc.model))
+                    .cloned()
+                    .collect()
+            };
+            if targets.is_empty() {
+                return Err(StatusCode::BAD_REQUEST);
+            }
+            let system = crate::services::polish_prompt(&prefs);
+            let mut rows = Vec::new();
+            for svc in targets.into_iter().take(6) {
+                let svc_title = svc.title();
+                let svc_id = svc.id.clone();
+                let svc_model = svc.model.clone();
+                let creds = crate::services::directory();
+                let sys = system.clone();
+                let txt = prompt_text.clone();
+                let res = engine::bench::cloud(
+                    &svc,
+                    creds,
+                    &sys,
+                    &txt,
+                    crate::services::Thinking::Off,
+                    |_, _, _| {},
+                )
+                .await;
+                match res {
+                    Ok(m) => rows.push(serde_json::json!({
+                        "id": svc_id,
+                        "title": svc_title,
+                        "model": svc_model,
+                        "firstMs": m.first,
+                        "visibleMs": m.visible,
+                        "totalMs": m.total,
+                        "tokens": m.tokens,
+                        "rate": m.rate,
+                    })),
+                    Err(err) => rows.push(serde_json::json!({
+                        "id": svc_id,
+                        "title": svc_title,
+                        "model": svc_model,
+                        "error": err,
+                    })),
+                }
+            }
+            let res = serde_json::json!({
+                "status": "completed",
+                "results": rows,
+                "timestamp": chrono::Utc::now().timestamp_millis(),
+            });
+            if let Ok(mut guard) = ctx.state.lock() {
+                guard.bench_snapshot = res.clone();
+            }
+            Ok(Json(res))
+        }
+        async fn pointer_probe_get_ep(
+            State(ctx): State<AppCtx>,
+            headers: HeaderMap,
+        ) -> Result<Json<serde_json::Value>, StatusCode> {
+            authorized(&headers, &ctx.token)?;
+            let snap = ctx
+                .state
+                .lock()
+                .map(|g| g.pointer_probe.clone())
+                .unwrap_or_else(|_| serde_json::json!({}));
+            Ok(Json(snap))
+        }
+        async fn pointer_probe_post_ep(
+            State(ctx): State<AppCtx>,
+            headers: HeaderMap,
+            Json(payload): Json<serde_json::Value>,
+        ) -> Result<Json<serde_json::Value>, StatusCode> {
+            authorized(&headers, &ctx.token)?;
+            let res = serde_json::json!({
+                "status": "recorded",
+                "payload": payload,
+                "timestamp": chrono::Utc::now().timestamp_millis(),
+            });
+            if let Ok(mut guard) = ctx.state.lock() {
+                guard.pointer_probe = res.clone();
+            }
+            Ok(Json(res))
+        }
         let app = Router::new()
+            .route("/", get(status_ep))
             .route("/status", get(status_ep))
             .route("/runs", get(runs_ep))
+            .route("/runs/{id}", get(run_by_id_ep))
             .route("/stats", get(stats_ep))
+            .route("/models", get(models_ep))
+            .route("/smart-test", post(smart_test_ep))
+            .route("/smart-eval", post(smart_eval_ep))
+            .route("/model-bench", get(model_bench_get_ep).post(model_bench_post_ep))
+            .route(
+                "/pointer-probe",
+                get(pointer_probe_get_ep).post(pointer_probe_post_ep),
+            )
             .with_state(AppCtx {
                 state: shared,
                 token: token_srv,
@@ -249,24 +640,30 @@ fn collect(s: Studio) -> View {
     let t = theme();
     let tools = s.tools;
     let active = move || tools.collection().is_some();
+    if !s.preview {
+        sync_dev_api_context(s);
+    }
     let api_info = if s.preview {
         Some(("http://127.0.0.1:48912".to_owned(), "dev-preview-token".to_owned()))
     } else {
         ensure_dev_api_started()
     };
     let mut body = view();
-    for (label, value, hint) in [
+    for (idx, (label, value, hint)) in [
         (
             "保存训练样本",
             tools.samples,
-            "保存听写原文、处理结果和识别模型，不保存快捷短语。样本不会自动清理。",
+            "将非敏感听写样本（含云端与本地模型）追加保存到 training-samples.jsonl，不保存快捷短语。",
         ),
         (
             "保存语音输入录音",
             tools.audio,
             "保存原始声音和识别音频，最长 10 分钟。保活时含最多 300 毫秒预录。存满 40 次后暂停。",
         ),
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
         body = body.child(
             toggle(
                 label,
@@ -280,6 +677,9 @@ fn collect(s: Studio) -> View {
                         return;
                     }
                     value.update(|v| *v = !*v);
+                    if idx == 0 {
+                        persist_training_samples_enabled(value.get_untracked());
+                    }
                     sync_dev_api_runs(
                         &tools.runs.get_untracked(),
                         tools.samples.get_untracked(),
@@ -288,7 +688,7 @@ fn collect(s: Studio) -> View {
                 },
             )
             .disabled(move || s.busy.get().is_some())
-            .tooltip(line(format!("{hint} 仅本次运行生效。"), 12., t.fg).max_w(px(280.))),
+            .tooltip(line(hint, 12., t.fg).max_w(px(280.))),
         );
     }
     let dir_display = if s.preview {
@@ -303,7 +703,7 @@ fn collect(s: Studio) -> View {
     let api_tok_copy = api_token.clone();
     body.child(when(active, move || {
         line(
-            "仅本次运行生效，采集全局快捷键、悬浮球与试说区发起的语音输入，文件保存在本机。",
+            "训练样本开关会持久化保存在本机；录音采集仅本次运行生效。文件均保存在本机。",
             12.,
             t.muted,
         )
@@ -397,6 +797,13 @@ pub struct Run {
     pub timeline: Vec<(String, u64)>,
     pub fresh_ms: Option<u64>,
     pub reused_ms: Option<u64>,
+    pub variant: String,
+    pub first_token_ms: Option<u64>,
+    pub first_visible_ms: Option<u64>,
+    pub prompt_tokens: Option<u64>,
+    pub completion_tokens: Option<u64>,
+    pub prompt_breakdown: Option<engine::PromptBreakdown>,
+    pub bench_rows: Vec<(String, Option<u64>, Option<f64>, Option<u64>)>,
 }
 
 impl Run {
@@ -426,7 +833,7 @@ impl Pending {
 
 #[derive(Clone, Copy)]
 pub struct Tools {
-    samples: Signal<bool>,
+    pub(crate) samples: Signal<bool>,
     audio: Signal<bool>,
     permit: Stored<Arc<AtomicBool>>,
     pub active: Signal<Option<bool>>,
@@ -451,12 +858,13 @@ impl Tools {
         } else {
             Vec::new()
         };
+        let initial_samples = persistent && developer_enabled && load_training_samples_enabled();
         if persistent {
             set_api_enabled(developer_enabled);
-            sync_dev_api_runs(&initial_runs, false, false);
+            sync_dev_api_runs(&initial_runs, initial_samples, false);
         }
         Self {
-            samples: signal(false),
+            samples: signal(initial_samples),
             audio: signal(false),
             permit: stored(Arc::new(AtomicBool::new(true))),
             active: signal(None),
@@ -467,8 +875,14 @@ impl Tools {
             pending: stored(None),
             runs: signal(initial_runs),
             selected: signal(String::new()),
-            input: signal("嗯，我我觉得这个方案其实可以再简单一点，然后明天发给大家。".into()),
-            context: signal(String::new()),
+            input: signal(
+                crate::i18n::t("嗯，我我觉得这个方案其实可以再简单一点，然后明天发给大家。")
+                    .into_owned(),
+            ),
+            context: signal(
+                crate::i18n::t("应用：Visual Studio Code\n窗口：方案说明.md\n窗口可见文字：Tauri；OCR；上下文捕获")
+                    .into_owned(),
+            ),
             output: signal(String::new()),
             custom: signal(false),
             source: signal(String::new()),
@@ -570,6 +984,20 @@ impl Tools {
         };
         current.mark(if live { "准备录音" } else { "准备模型" });
         self.pending.replace(Some(current));
+    }
+    pub fn record_replay_metrics(self, metrics: engine::ReplayMetrics) {
+        self.pending.with(|p| {
+            if let Some(p) = p {
+                p.run.variant = metrics.variant;
+                p.run.fresh_ms = metrics.fresh_ms;
+                p.run.reused_ms = metrics.reused_ms;
+                p.run.first_token_ms = metrics.first_token_ms;
+                p.run.first_visible_ms = metrics.first_visible_ms;
+                p.run.prompt_tokens = metrics.prompt_tokens;
+                p.run.completion_tokens = metrics.completion_tokens;
+                p.run.prompt_breakdown = Some(metrics.breakdown);
+            }
+        });
     }
     pub fn record_llm_meta(
         self,
@@ -905,6 +1333,7 @@ fn detail(run: Run) -> View {
         .child(group("耗时"))
         .children(run.phases.iter().map(|(name, n)| {
             let n = *n;
+            let waiting = !matches!(name.as_str(), "准备录音" | "录音" | "准备模型");
             row(
                 name,
                 view()
@@ -912,21 +1341,24 @@ fn detail(run: Run) -> View {
                     .max_w(relative(0.65))
                     .flex_row()
                     .items_center()
+                    .justify_end()
                     .gap(px(12.))
-                    .child(
-                        view()
-                            .flex_1()
-                            .h(px(6.))
-                            .rounded_full()
-                            .bg(rgb(t.strong))
-                            .child(
-                                view()
-                                    .rounded_full()
-                                    .h_full()
-                                    .bg(rgb(t.subtle))
-                                    .w(relative(n as f32 / max as f32)),
-                            ),
-                    )
+                    .when(waiting, |v| {
+                        v.child(
+                            view()
+                                .flex_1()
+                                .h(px(6.))
+                                .rounded_full()
+                                .bg(rgb(t.strong))
+                                .child(
+                                    view()
+                                        .rounded_full()
+                                        .h_full()
+                                        .bg(rgb(t.subtle))
+                                        .w(relative(n as f32 / max as f32)),
+                                ),
+                        )
+                    })
                     .child(
                         view()
                             .w(px(80.))
@@ -949,10 +1381,53 @@ fn detail(run: Run) -> View {
                 ),
             ))
         })
+        .when_some(run.prompt_breakdown.clone(), |v, pb| {
+            let total_chars = (pb.template_chars
+                + pb.input_chars
+                + pb.context_chars
+                + pb.hotwords_chars
+                + pb.learned_chars)
+                .max(1);
+            let pct = |c: usize| (c * 100) / total_chars;
+            v.child(group("Prompt 字符拆分"))
+                .child(row(
+                    "模板 / 原文",
+                    line(
+                        format!(
+                            "{}（{}%） / {}（{}%）",
+                            pb.template_chars,
+                            pct(pb.template_chars),
+                            pb.input_chars,
+                            pct(pb.input_chars)
+                        ),
+                        12.,
+                        t.muted,
+                    ),
+                ))
+                .child(row(
+                    "上下文 / 热词 / 学习",
+                    line(
+                        format!(
+                            "{}（{}%） / {}（{}%） / {}（{}%）",
+                            pb.context_chars,
+                            pct(pb.context_chars),
+                            pb.hotwords_chars,
+                            pct(pb.hotwords_chars),
+                            pb.learned_chars,
+                            pct(pb.learned_chars)
+                        ),
+                        12.,
+                        t.muted,
+                    ),
+                ))
+        })
         .when(has_llm, |v| {
             let mut card = view()
                 .gap(px(4.))
                 .child(group("大模型调用明细"))
+                .when(!run.variant.is_empty(), |c| {
+                    c.child(row("测试变体", line(run.variant.clone(), 12.5, t.accent)))
+                })
                 .when(!run.model.is_empty(), |c| {
                     c.child(row(
                         "模型",
@@ -973,6 +1448,34 @@ fn detail(run: Run) -> View {
                 .when_some(run.temperature, |c, temp| {
                     c.child(row("温度", line(format!("{temp:.2}"), 12.5, t.muted)))
                 })
+                .when(run.first_token_ms.is_some() || run.first_visible_ms.is_some(), |c| {
+                    c.child(row(
+                        "首字 / 正文首字",
+                        line(
+                            format!(
+                                "{} / {}",
+                                run.first_token_ms.map_or_else(|| "—".into(), ms),
+                                run.first_visible_ms.map_or_else(|| "—".into(), ms)
+                            ),
+                            12.5,
+                            t.muted,
+                        ),
+                    ))
+                })
+                .when(run.prompt_tokens.is_some() || run.completion_tokens.is_some(), |c| {
+                    c.child(row(
+                        "输入 / 输出 token",
+                        line(
+                            format!(
+                                "{} / {}",
+                                run.prompt_tokens.map_or_else(|| "—".into(), |n| n.to_string()),
+                                run.completion_tokens.map_or_else(|| "—".into(), |n| n.to_string()),
+                            ),
+                            12.5,
+                            t.muted,
+                        ),
+                    ))
+                })
                 .child(row(
                     "输入 / 输出字符",
                     line(
@@ -992,16 +1495,38 @@ fn detail(run: Run) -> View {
             }
             v.child(card)
         })
+        .when(!run.bench_rows.is_empty(), |v| {
+            v.child(group("模型测速回放")).children(run.bench_rows.iter().map(
+                |(name, first, rate, total)| {
+                    row(
+                        name,
+                        line(
+                            format!(
+                                "首字 {} · 速率 {} tok/s · 总计 {}",
+                                first.map_or_else(|| "—".into(), ms),
+                                rate.map_or_else(|| "—".into(), |r| format!("{r:.0}")),
+                                total.map_or_else(|| "—".into(), ms),
+                            ),
+                            12.,
+                            t.muted,
+                        ),
+                    )
+                },
+            ))
+        })
         .when(!run.timeline.is_empty(), |v| {
-            v.child(group("事件时间线")).children(run.timeline.iter().map(|(ev, at)| {
-                row(
-                    ev,
-                    text(format!("+{at} ms"))
-                        .font_family(MONO_FONT)
-                        .text_size(px(12.))
-                        .text_color(rgb(t.subtle)),
-                )
-            }))
+            let timeline_json = serde_json::to_string_pretty(&run.timeline).unwrap_or_default();
+            v.child(group("事件时间线"))
+                .children(run.timeline.iter().map(|(ev, at)| {
+                    row(
+                        ev,
+                        text(format!("+{at} ms"))
+                            .font_family(MONO_FONT)
+                            .text_size(px(12.))
+                            .text_color(rgb(t.subtle)),
+                    )
+                }))
+                .child(expandable_block("时间线原始 JSON", timeline_json))
         })
 }
 
@@ -1083,16 +1608,19 @@ fn smart(s: Studio) -> View {
                 .child(run(false)),
         )
         .child(dynamic(move || {
-            let (label, is_cloud) = s.prefs.with(|p| match p.dictation_service() {
-                Some(svc) => (svc.title(), true),
-                None => (p.selection.local_polish.label().to_owned(), false),
+            let (tpl_name, model_label, is_cloud) = s.prefs.with(|p| {
+                let tpl = p.polish_templates.current().label();
+                match p.dictation_service() {
+                    Some(svc) => (tpl, svc.title(), true),
+                    None => (tpl, p.selection.local_polish.label().to_owned(), false),
+                }
             });
             let message = if !model_ready() {
                 "请先在「模型与服务」中配置在线润色模型或安装本地润色模型。".to_owned()
             } else if is_cloud {
-                format!("用当前语音输入智能模型「{label}」试运行润色模板（云端请求可能产生费用）。")
+                format!("当前模板「{tpl_name}」· 模型「{model_label}」（云端请求可能产生费用）。")
             } else {
-                format!("用当前语音输入智能模型「{label}」处理下面的原文，仅在本机运行。")
+                format!("当前模板「{tpl_name}」· 模型「{model_label}」，仅在本机运行。")
             };
             line(message, 12., t.muted).mx(px(14.)).mt(px(12.))
         }))
@@ -1646,4 +2174,18 @@ pub fn sample(s: Studio) {
 #[test]
 fn timing_uses_nearest_rank_for_wait_percentiles() {
     assert_eq!(percentiles(vec![320, 280, 200, 180, 640]), [280, 640]);
+}
+
+#[cfg(test)]
+#[test]
+fn dev_api_host_and_token_guards_reject_rebinding_and_mismatch() {
+    assert!(is_loopback_host("127.0.0.1:43210"));
+    assert!(is_loopback_host("localhost:8080"));
+    assert!(is_loopback_host("[::1]:8080"));
+    assert!(!is_loopback_host("evil.com:8080"));
+    assert!(!is_loopback_host("[::1]evil.com"));
+    assert!(!is_loopback_host("127.0.0.1:abc"));
+    assert!(constant_time_eq(b"secret123", b"secret123"));
+    assert!(!constant_time_eq(b"secret123", b"secret124"));
+    assert!(!constant_time_eq(b"secret123", b"secret12"));
 }

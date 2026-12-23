@@ -165,6 +165,29 @@ pub fn running_apps() -> Result<Vec<String>, String> {
     Ok(names)
 }
 
+#[cfg(target_os = "macos")]
+pub fn running_apps() -> Result<Vec<String>, String> {
+    let out = std::process::Command::new("lsappinfo")
+        .arg("visibleProcessList")
+        .output()
+        .map_err(|e| format!("读取正在运行的软件失败：{e}"))?;
+    let raw = String::from_utf8_lossy(&out.stdout);
+    let mut names = std::collections::BTreeSet::new();
+    for segment in raw.split('"') {
+        let trimmed = segment.trim();
+        if !trimmed.is_empty()
+            && !trimmed.starts_with("ASN:")
+            && !trimmed.eq_ignore_ascii_case("SayIt")
+            && !trimmed.eq_ignore_ascii_case("sayit-nsh")
+        {
+            names.insert(trimmed.to_owned());
+        }
+    }
+    let mut list: Vec<String> = names.into_iter().collect();
+    list.sort_by_cached_key(|n| n.to_lowercase());
+    Ok(list)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

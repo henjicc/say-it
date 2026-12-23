@@ -192,7 +192,7 @@ fn summarize(prefs: &Preferences, p: &Profile) -> String {
 }
 
 /// 独立浮层下拉选择器：仅在展开且非退场时挂载 `overlay()`，支持窗口底边自动上翻、方向键/回车选择与点外部关闭。
-fn popup_select(
+pub(crate) fn popup_select(
     aria_label: &'static str,
     width: f32,
     current_label: impl Fn() -> String + Copy + 'static,
@@ -1041,18 +1041,16 @@ fn profile_item(
                                                         .border_1()
                                                         .border_color(rgb(t.line)),
                                                     )
-                                                    .when(cfg!(windows), |v| {
-                                                        v.child(
-                                                            tool(
-                                                                "刷新正在运行的软件",
-                                                                crate::scenes::REFRESH,
-                                                                refresh_apps,
-                                                            )
-                                                            .border_1()
-                                                            .border_color(rgb(t.line))
-                                                            .disabled(move || apps_loading.get()),
+                                                    .child(
+                                                        tool(
+                                                            "刷新正在运行的软件",
+                                                            crate::scenes::REFRESH,
+                                                            refresh_apps,
                                                         )
-                                                    }),
+                                                        .border_1()
+                                                        .border_color(rgb(t.line))
+                                                        .disabled(move || apps_loading.get()),
+                                                    ),
                                             )
                                             .child(
                                                 view()
@@ -1142,10 +1140,9 @@ fn profile_item(
                                                         .gap(px(8.))
                                                         .child(when(
                                                             move || {
-                                                                cfg!(windows)
-                                                                    && read_profile().is_some_and(
-                                                                        |p| p.has_shortcut(),
-                                                                    )
+                                                                read_profile().is_some_and(
+                                                                    |p| p.has_shortcut(),
+                                                                )
                                                             },
                                                             move || {
                                                                 segments(

@@ -6,8 +6,9 @@ use nsh_core::prelude::*;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{
+    collections::{BTreeMap, VecDeque},
     fs,
-    io::Write,
+    io::{Read, Seek, SeekFrom, Write},
     path::{Component, Path, PathBuf},
     sync::LazyLock,
     time::{Duration, Instant},
@@ -18,7 +19,7 @@ fn model_packs_root() -> Option<PathBuf> {
     crate::settings_ext::cached_effective_data_dir().map(|d| d.join("model-packs"))
 }
 
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub enum Pack {
     Speech(SpeechModel),
     Text(Polish),
@@ -164,11 +165,160 @@ impl Pack {
         });
         &CATALOG[Self::ALL.iter().position(|p| *p == self).unwrap()]
     }
+}
+
+#[derive(Clone)]
+pub enum VerifiedOfficialPack {
+    Known {
+        pack: Pack,
+        manifest: Manifest,
+        raw_json: Option<String>,
+    },
+    Extra {
+        manifest: Manifest,
+        raw_json: String,
+    },
+}
+
+fn is_safe_pack_segment(segment: &str) -> bool {
+    !segment.is_empty()
+        && segment != "."
+        && segment != ".."
+        && !segment.contains("..")
+        && segment
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// 严格匹配指定模型包的目录名，防止如 `cohere-transcribe-2.0` 与 `cohere-transcribe-2.0-nano` 前缀碰撞。
+fn pack_dir_matches(path: &Path, dir_name: &str, prefix: &str, expected_id: &str) -> bool {
+    let Some(rest) = dir_name.strip_prefix(prefix) else {
+        return false;
+    };
+    if let Ok(bytes) = fs::read(path.join("manifest.json"))
+        && let Ok(parsed) = serde_json::from_slice::<Manifest>(&bytes)
+    {
+        return parsed.id == expected_id;
+    }
+    rest.chars().next().is_some_and(|c| c.is_ascii_digit())
+}
+
+pub(crate) fn is_version_newer(candidate: &str, current: &str) -> bool {
+    semver_newer(candidate, current)
+}
+
+fn validate_extra_manifest(manifest: &Manifest) -> Result<(), String> {
+    if !is_safe_pack_segment(&manifest.id) {
+        return Err("模型包标识无效".into());
+    }
+    if !is_safe_pack_segment(&manifest.version)
+        || manifest.data.files.is_empty()
+        || !manifest.data.params.is_object()
+    {
+        return Err("模型包清单内容不完整".into());
+    }
+    for file in &manifest.data.files {
+        if safe_model_file_path(&file.path).is_none()
+            || file.size_bytes == 0
+            || file.sha256.len() != 64
+            || !file.sha256.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Err(format!("模型文件 {} 清单校验失败", file.path));
+        }
+        let parsed = reqwest::Url::parse(&file.download.url)
+            .map_err(|_| format!("模型文件 {} 的下载地址无效", file.path))?;
+        if parsed.scheme() != "https"
+            || parsed.host_str().is_none_or(is_forbidden_redirect_host)
+        {
+            return Err(format!("拒绝不安全的模型下载地址：{}", file.path));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn partial_path(target: &Path) -> PathBuf {
+    let mut os = target.as_os_str().to_os_string();
+    os.push(".part");
+    PathBuf::from(os)
+}
+
+fn scan_extra_installed() -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    let Some(root) = model_packs_root() else {
+        return out;
+    };
+    let Ok(entries) = fs::read_dir(&root) else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if !name.ends_with(".manifest.json") {
+            continue;
+        }
+        let Ok(bytes) = fs::read(&path) else {
+            continue;
+        };
+        let Ok(manifest) = serde_json::from_slice::<Manifest>(&bytes) else {
+            continue;
+        };
+        if Pack::ALL.into_iter().any(|p| p.manifest().id == manifest.id) {
+            continue;
+        }
+        let dir = root.join(format!("{}-{}", manifest.id, manifest.version));
+        let complete = manifest.data.files.iter().all(|f| {
+            dir.join(&f.path)
+                .metadata()
+                .is_ok_and(|m| m.is_file() && m.len() == f.size_bytes)
+        });
+        if complete {
+            out.insert(manifest.id, manifest.version);
+        }
+    }
+    out
+}
+
+impl Pack {
     pub fn from_official_manifest(
         id: &str,
         version: &str,
-        files: &std::collections::BTreeMap<String, (u64, String)>,
-    ) -> Result<Self, String> {
+        files: &BTreeMap<String, (u64, String)>,
+        manifest_json: Option<&str>,
+    ) -> Result<VerifiedOfficialPack, String> {
+        if let Some(raw) = manifest_json {
+            let parsed: Manifest =
+                serde_json::from_str(raw).map_err(|e| format!("解析官方模型清单失败：{e}"))?;
+            if parsed.id != id || parsed.version != version {
+                return Err("模型清单标识或版本与包内信息不一致".into());
+            }
+            let files_match = files.len() == parsed.data.files.len()
+                && parsed.data.files.iter().all(|f| {
+                    files.get(&f.path).is_some_and(|(bytes, hash)| {
+                        *bytes == f.size_bytes && hash.eq_ignore_ascii_case(&f.sha256)
+                    })
+                });
+            if !files_match {
+                return Err("模型清单文件哈希与验签信息不一致".into());
+            }
+            if let Some(pack) = Self::ALL.into_iter().find(|p| p.manifest().id == id) {
+                validate_remote_manifest(pack, &parsed, version)?;
+                return Ok(VerifiedOfficialPack::Known {
+                    pack,
+                    manifest: parsed,
+                    raw_json: Some(raw.to_owned()),
+                });
+            }
+            validate_extra_manifest(&parsed)?;
+            return Ok(VerifiedOfficialPack::Extra {
+                manifest: parsed,
+                raw_json: raw.to_owned(),
+            });
+        }
         Self::ALL
             .into_iter()
             .find(|pack| {
@@ -182,9 +332,66 @@ impl Pack {
                         })
                     })
             })
+            .map(|pack| VerifiedOfficialPack::Known {
+                pack,
+                manifest: pack.manifest().clone(),
+                raw_json: None,
+            })
             .ok_or_else(|| {
                 "模型版本或权重与内置目录不一致，请在「本地模型」中选择支持的版本".into()
             })
+    }
+    pub fn stage_dir_for(self, version: &str) -> Option<PathBuf> {
+        model_packs_root().map(|r| r.join(format!(".part-{}-{version}", self.source().0)))
+    }
+    pub fn partial_bytes_for(self, manifest: &Manifest) -> u64 {
+        let Some(stage) = self.stage_dir_for(&manifest.version) else {
+            return 0;
+        };
+        if !stage.is_dir() {
+            return 0;
+        }
+        let mut bytes = 0u64;
+        for entry in &manifest.data.files {
+            let dest = stage.join(&entry.path);
+            if dest
+                .metadata()
+                .is_ok_and(|m| m.is_file() && m.len() == entry.size_bytes)
+            {
+                bytes = bytes.saturating_add(entry.size_bytes);
+                continue;
+            }
+            if let Ok(meta) = fs::metadata(partial_path(&dest))
+                && meta.is_file()
+            {
+                bytes = bytes.saturating_add(meta.len().min(entry.size_bytes));
+            }
+        }
+        bytes
+    }
+    pub fn partial_bytes(self, p: &Preferences) -> u64 {
+        self.partial_bytes_for(&self.manifest_for(p))
+    }
+    pub fn clear_partial(self, p: &Preferences) {
+        let Some(root) = model_packs_root() else {
+            return;
+        };
+        let prefix = format!(".part-{}-", self.source().0);
+        let expected_id = self.manifest().id.as_str();
+        if let Ok(entries) = fs::read_dir(&root) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir()
+                    && entry
+                        .file_name()
+                        .to_str()
+                        .is_some_and(|n| pack_dir_matches(&path, n, &prefix, expected_id))
+                {
+                    let _ = fs::remove_dir_all(path);
+                }
+            }
+        }
+        let _ = p;
     }
     pub fn size(self) -> u64 {
         self.manifest()
@@ -326,13 +533,14 @@ impl Pack {
             && let Ok(entries) = fs::read_dir(pr)
         {
             let prefix = format!("{}-", self.source().0);
+            let expected_id = self.manifest().id.as_str();
             for entry in entries.flatten() {
                 let path = entry.path();
                 if path.is_dir()
                     && entry
                         .file_name()
                         .to_str()
-                        .is_some_and(|n| n.starts_with(&prefix))
+                        .is_some_and(|n| pack_dir_matches(&path, n, &prefix, expected_id))
                     && !targets.contains(&path)
                 {
                     targets.push(path);
@@ -372,6 +580,8 @@ impl Pack {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OnlineModelUpdate {
     pub id: String,
+    pub name: String,
+    pub description: String,
     pub version: String,
     pub size_bytes: u64,
     pub notes: String,
@@ -608,6 +818,10 @@ async fn fetch_online_catalog_updates() -> Result<std::collections::BTreeMap<Str
     #[serde(rename_all = "camelCase")]
     struct RemotePack {
         id: String,
+        #[serde(default)]
+        name: String,
+        #[serde(default)]
+        description: String,
         version: String,
         #[serde(default)]
         size_bytes: u64,
@@ -648,19 +862,27 @@ async fn fetch_online_catalog_updates() -> Result<std::collections::BTreeMap<Str
     if catalog.format_version != 1 {
         return Err("官方模型目录格式已更新，请升级软件".into());
     }
-    let mut updates = std::collections::BTreeMap::new();
+    let mut updates = BTreeMap::new();
     for remote in catalog.packs {
-        if Pack::ALL.into_iter().any(|p| p.manifest().id == remote.id) {
-            updates.insert(
-                remote.id.clone(),
-                OnlineModelUpdate {
-                    id: remote.id,
-                    version: remote.version,
-                    size_bytes: remote.size_bytes,
-                    notes: remote.notes.unwrap_or_default(),
-                },
-            );
+        if remote.id.trim().is_empty() || remote.version.trim().is_empty() {
+            continue;
         }
+        let name = if remote.name.trim().is_empty() {
+            remote.id.clone()
+        } else {
+            remote.name
+        };
+        updates.insert(
+            remote.id.clone(),
+            OnlineModelUpdate {
+                id: remote.id,
+                name,
+                description: remote.description,
+                version: remote.version,
+                size_bytes: remote.size_bytes,
+                notes: remote.notes.unwrap_or_default(),
+            },
+        );
     }
     Ok(updates)
 }
@@ -682,11 +904,19 @@ pub(crate) fn safe_model_file_path(value: &str) -> Option<&Path> {
     Some(path)
 }
 
+pub const MAX_PARALLEL_DOWNLOADS: usize = 3;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Command {
     Run,
     Pause,
     Cancel,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum TransferOutcome {
+    Completed,
+    Paused,
+    Cancelled,
 }
 #[derive(Clone, Copy, PartialEq)]
 pub struct Progress {
@@ -695,21 +925,30 @@ pub struct Progress {
     pub command: Command,
 }
 
-#[derive(Clone, PartialEq, Debug)]
+#[derive(Clone)]
 struct DownloadJob {
     pack: Pack,
     update: Option<OnlineModelUpdate>,
+    verified: Option<(Manifest, Option<String>)>,
 }
 
 #[derive(Clone, Copy)]
 pub struct Manager {
-    pub progress: Signal<Option<Progress>>,
+    pub active: Signal<Vec<Progress>>,
     pub queued: Signal<Vec<Pack>>,
-    pub error: Signal<Option<(Pack, String)>>,
-    pub online_updates: Signal<std::collections::BTreeMap<String, OnlineModelUpdate>>,
-    pending_jobs: Stored<std::collections::VecDeque<DownloadJob>>,
-    start: Stored<mpsc::UnboundedSender<DownloadJob>>,
-    control: Stored<watch::Sender<Command>>,
+    pub errors: Signal<BTreeMap<Pack, String>>,
+    pub online_updates: Signal<BTreeMap<String, OnlineModelUpdate>>,
+    pub extra_installed: Signal<BTreeMap<String, String>>,
+    pub extra_progress: Signal<BTreeMap<String, (u64, u64)>>,
+    pub extra_errors: Signal<BTreeMap<String, String>>,
+    pub partial_rev: Signal<u64>,
+    pending_jobs: Stored<VecDeque<DownloadJob>>,
+    controls: Stored<BTreeMap<Pack, watch::Sender<Command>>>,
+    extra_controls: Stored<BTreeMap<String, watch::Sender<Command>>>,
+    extra_cancels: Stored<BTreeMap<String, std::sync::Arc<crate::cancellation::CancellationFlag>>>,
+    available: Signal<engine::Models>,
+    prefs: Signal<Preferences>,
+    persist: bool,
 }
 impl Manager {
     pub fn new(
@@ -717,61 +956,50 @@ impl Manager {
         available: Signal<engine::Models>,
         prefs: Signal<Preferences>,
     ) -> Self {
-        let (tx, mut rx) = mpsc::unbounded_channel::<DownloadJob>();
-        let (control, _) = watch::channel(Command::Run);
         let manager = Self {
-            progress: signal(None),
+            active: signal(Vec::new()),
             queued: signal(Vec::new()),
-            error: signal(None),
-            online_updates: signal(std::collections::BTreeMap::new()),
-            pending_jobs: stored(std::collections::VecDeque::new()),
-            start: stored(tx),
-            control: stored(control),
+            errors: signal(BTreeMap::new()),
+            online_updates: signal(BTreeMap::new()),
+            extra_installed: signal(BTreeMap::new()),
+            extra_progress: signal(BTreeMap::new()),
+            extra_errors: signal(BTreeMap::new()),
+            partial_rev: signal(0),
+            pending_jobs: stored(VecDeque::new()),
+            controls: stored(BTreeMap::new()),
+            extra_controls: stored(BTreeMap::new()),
+            extra_cancels: stored(BTreeMap::new()),
+            available,
+            prefs,
+            persist,
         };
         if persist {
             let _ = crate::settings_ext::effective_data_dir();
+            manager.extra_installed.set(scan_extra_installed());
             manager.refresh_online_catalog();
-            // 任务属于托盘应用，切页或关掉主窗口后继续接收进度。
-            spawn(async move {
-                while let Some(job) = rx.recv().await {
-                    let pack = job.pack;
-                    let control = manager.control.with(|tx| tx.subscribe());
-                    let (report, mut updates) = mpsc::unbounded_channel();
-                    let work = nsh_core::element::blocking(move || install(job, control, report));
-                    tokio::pin!(work);
-                    let result = loop {
-                        tokio::select! {
-                            Some(bytes)=updates.recv()=>manager.progress.update(|p|if let Some(p)=p{p.bytes=bytes}),
-                            done=&mut work=>break done.map_err(|e|e.to_string()).and_then(|r|r)
-                        }
-                    };
-                    if matches!(result, Ok(true)) {
-                        available.set(engine::Models::detect(&prefs.get_untracked()));
-                    }
-                    let next_job = manager.pending_jobs.with(|jobs| {
-                        if !matches!(result, Ok(true)) {
-                            jobs.clear();
-                            None
-                        } else {
-                            jobs.pop_front()
-                        }
-                    });
-                    let queued_packs: Vec<Pack> = manager
-                        .pending_jobs
-                        .with(|jobs| jobs.iter().map(|j| j.pack).collect());
-                    manager.queued.set(queued_packs);
-                    if let Some(next) = next_job {
-                        manager.begin(next);
-                        continue;
-                    }
-                    if let Err(e) = result {
-                        manager.error.set(Some((pack, e)))
-                    }
-                    manager.progress.set(None);
-                }
-            });
         }
         manager
+    }
+    pub fn any_active(self) -> bool {
+        !self.active.with(Vec::is_empty) || !self.extra_progress.with(BTreeMap::is_empty)
+    }
+    pub fn any_active_untracked(self) -> bool {
+        !self.active.with_untracked(Vec::is_empty)
+            || !self.extra_progress.with_untracked(BTreeMap::is_empty)
+    }
+    pub fn try_any_active(self) -> bool {
+        self.active.try_get().is_some_and(|v| !v.is_empty())
+            || self.extra_progress.try_get().is_some_and(|v| !v.is_empty())
+    }
+    pub fn progress_for(self, pack: Pack) -> Option<Progress> {
+        self.active
+            .with(|list| list.iter().copied().find(|p| p.pack == pack))
+    }
+    pub fn error_for(self, pack: Pack) -> Option<String> {
+        self.errors.with(|m| m.get(&pack).cloned())
+    }
+    pub fn first_active(self) -> Option<Progress> {
+        self.active.with_untracked(|list| list.first().copied())
     }
     pub fn visible_update_for(
         self,
@@ -796,18 +1024,78 @@ impl Manager {
             Some(upd.clone())
         })
     }
-    pub fn visible_update_count(self, p: &Preferences, installed: engine::Models) -> usize {
+    pub fn visible_updates(
+        self,
+        p: &Preferences,
+        installed: engine::Models,
+    ) -> Vec<(Pack, OnlineModelUpdate)> {
         Pack::ALL
             .into_iter()
+            .filter_map(|pack| {
+                self.visible_update_for(pack, p, installed)
+                    .map(|upd| (pack, upd))
+            })
+            .collect()
+    }
+    pub fn extra_catalog_packs(self) -> Vec<OnlineModelUpdate> {
+        self.online_updates.with(|map| {
+            map.values()
+                .filter(|u| !Pack::ALL.into_iter().any(|p| p.manifest().id == u.id))
+                .cloned()
+                .collect()
+        })
+    }
+    pub fn visible_extra_updates(self, p: &Preferences) -> Vec<(String, OnlineModelUpdate)> {
+        self.extra_installed.with(|inst| {
+            self.online_updates.with(|map| {
+                inst.iter()
+                    .filter_map(|(id, cur_ver)| {
+                        let upd = map.get(id)?;
+                        if !semver_newer(&upd.version, cur_ver) {
+                            return None;
+                        }
+                        if p.ignored_model_updates.get(id).map(String::as_str)
+                            == Some(upd.version.as_str())
+                        {
+                            return None;
+                        }
+                        Some((cur_ver.clone(), upd.clone()))
+                    })
+                    .collect()
+            })
+        })
+    }
+    pub(crate) fn refresh_extra(self) {
+        if self.persist {
+            let _ = self.extra_installed.try_set(scan_extra_installed());
+        }
+    }
+    pub fn visible_update_count(self, p: &Preferences, installed: engine::Models) -> usize {
+        let known = Pack::ALL
+            .into_iter()
             .filter(|&pack| self.visible_update_for(pack, p, installed).is_some())
-            .count()
+            .count();
+        let extra = self.extra_installed.with(|inst| {
+            self.online_updates.with(|map| {
+                inst.iter()
+                    .filter(|(id, cur_ver)| {
+                        map.get(*id).is_some_and(|upd| {
+                            semver_newer(&upd.version, cur_ver)
+                                && p.ignored_model_updates.get(*id).map(String::as_str)
+                                    != Some(upd.version.as_str())
+                        })
+                    })
+                    .count()
+            })
+        });
+        known + extra
     }
     pub fn visible_update_count_untracked(
         self,
         p: &Preferences,
         installed: engine::Models,
     ) -> usize {
-        Pack::ALL
+        let known = Pack::ALL
             .into_iter()
             .filter(|&pack| {
                 if pack.status(installed) != Model::Current {
@@ -822,7 +1110,21 @@ impl Manager {
                     })
                 })
             })
-            .count()
+            .count();
+        let extra = self.extra_installed.with_untracked(|inst| {
+            self.online_updates.with_untracked(|map| {
+                inst.iter()
+                    .filter(|(id, cur_ver)| {
+                        map.get(*id).is_some_and(|upd| {
+                            semver_newer(&upd.version, cur_ver)
+                                && p.ignored_model_updates.get(*id).map(String::as_str)
+                                    != Some(upd.version.as_str())
+                        })
+                    })
+                    .count()
+            })
+        });
+        known + extra
     }
     pub fn refresh_online_catalog(self) {
         spawn(async move {
@@ -840,41 +1142,35 @@ impl Manager {
         });
     }
     fn enqueue_jobs(self, jobs: Vec<DownloadJob>) {
-        let mut iter = jobs.into_iter();
-        let Some(first) = iter.next() else {
-            return;
-        };
-        if let Some(active) = self.progress.get_untracked() {
-            // 已在下载中时把新请求的模型包追加进队列，不丢弃用户点击（对齐主分支）。
-            let queued_packs = self.pending_jobs.with(|q| {
-                for job in std::iter::once(first).chain(iter) {
-                    if job.pack != active.pack && !q.iter().any(|x| x.pack == job.pack) {
-                        q.push_back(job);
-                    }
-                }
-                q.iter().map(|j| j.pack).collect::<Vec<_>>()
-            });
-            self.queued.set(queued_packs);
+        if !self.persist {
             return;
         }
-        self.error.set(None);
         let queued_packs = self.pending_jobs.with(|q| {
-            q.clear();
-            for job in iter {
-                if job.pack != first.pack && !q.iter().any(|x| x.pack == job.pack) {
+            let active_packs: Vec<Pack> = self
+                .active
+                .with_untracked(|list| list.iter().map(|p| p.pack).collect());
+            for job in jobs {
+                if !active_packs.contains(&job.pack) && !q.iter().any(|x| x.pack == job.pack) {
+                    self.errors.update(|m| {
+                        m.remove(&job.pack);
+                    });
                     q.push_back(job);
                 }
             }
             q.iter().map(|j| j.pack).collect::<Vec<_>>()
         });
         self.queued.set(queued_packs);
-        self.begin(first)
+        self.pump();
     }
     pub fn download(self, packs: &[Pack]) {
         let jobs = packs
             .iter()
             .copied()
-            .map(|pack| DownloadJob { pack, update: None })
+            .map(|pack| DownloadJob {
+                pack,
+                update: None,
+                verified: None,
+            })
             .collect();
         self.enqueue_jobs(jobs);
     }
@@ -882,7 +1178,218 @@ impl Manager {
         self.enqueue_jobs(vec![DownloadJob {
             pack,
             update: Some(update),
+            verified: None,
         }]);
+    }
+    pub fn install_verified_known(self, pack: Pack, manifest: Manifest, raw_json: Option<String>) {
+        self.enqueue_jobs(vec![DownloadJob {
+            pack,
+            update: None,
+            verified: Some((manifest, raw_json)),
+        }]);
+    }
+    pub fn install_verified_extra(self, manifest: Manifest, raw_json: String) {
+        if !self.persist {
+            return;
+        }
+        let id = manifest.id.clone();
+        if self.extra_progress.with_untracked(|m| m.contains_key(&id)) {
+            return;
+        }
+        let total: u64 = manifest.data.files.iter().map(|f| f.size_bytes).sum();
+        let (tx, rx) = watch::channel(Command::Run);
+        self.extra_controls.with(|m| {
+            m.insert(id.clone(), tx);
+        });
+        self.extra_errors.update(|m| {
+            m.remove(&id);
+        });
+        self.extra_progress.update(|m| {
+            m.insert(id.clone(), (0, total));
+        });
+        spawn(async move {
+            let (report, mut updates) = mpsc::unbounded_channel();
+            let id_done = id.clone();
+            let work = nsh_core::element::blocking(move || {
+                install_extra_manifest(manifest, raw_json, rx, report)
+            });
+            tokio::pin!(work);
+            let result = loop {
+                tokio::select! {
+                    Some(bytes) = updates.recv() => {
+                        self.extra_progress.update(|m| {
+                            if let Some(slot) = m.get_mut(&id_done) {
+                                slot.0 = bytes;
+                            }
+                        });
+                    }
+                    done = &mut work => break done.map_err(|e| e.to_string()).and_then(|r| r),
+                }
+            };
+            self.extra_controls.with(|m| {
+                m.remove(&id_done);
+            });
+            self.extra_progress.update(|m| {
+                m.remove(&id_done);
+            });
+            match result {
+                Ok(TransferOutcome::Completed) => {
+                    let _ = self.extra_installed.try_set(scan_extra_installed());
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    self.extra_errors.update(|m| {
+                        m.insert(id_done, e);
+                    });
+                }
+            }
+        });
+    }
+    pub fn download_extra_catalog(self, id: String, version: String) {
+        if !self.persist || self.extra_progress.with_untracked(|m| m.contains_key(&id)) {
+            return;
+        }
+        if !is_safe_pack_segment(&id) || !is_safe_pack_segment(&version) {
+            self.extra_errors.update(|m| {
+                m.insert(id, "模型包标识或版本无效".into());
+            });
+            return;
+        }
+        let size = self
+            .online_updates
+            .with_untracked(|m| m.get(&id).map_or(0, |u| u.size_bytes));
+        let cancel = std::sync::Arc::new(crate::cancellation::CancellationFlag::new(false));
+        self.extra_cancels.with(|m| {
+            m.insert(id.clone(), cancel.clone());
+        });
+        self.extra_errors.update(|m| {
+            m.remove(&id);
+        });
+        self.extra_progress.update(|m| {
+            m.insert(id.clone(), (0, size));
+        });
+        spawn(async move {
+            let id_fetch = id.clone();
+            let ver_fetch = version.clone();
+            let cancel_fetch = cancel.clone();
+            let manifest_res = nsh_core::element::blocking(move || {
+                let raw = crate::plugins::fetch_official_model_manifest(
+                    &id_fetch,
+                    &ver_fetch,
+                    Some(cancel_fetch),
+                )?;
+                let parsed: Manifest = serde_json::from_str(&raw)
+                    .map_err(|e| format!("解析官方模型清单失败：{e}"))?;
+                if parsed.id != id_fetch || parsed.version != ver_fetch {
+                    return Err("远端模型清单标识或版本不匹配".into());
+                }
+                validate_extra_manifest(&parsed)?;
+                Ok::<_, String>((parsed, raw))
+            })
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|r| r);
+            self.extra_cancels.with(|m| {
+                m.remove(&id);
+            });
+            self.extra_progress.update(|m| {
+                m.remove(&id);
+            });
+            if cancel.load(std::sync::atomic::Ordering::Acquire) {
+                return;
+            }
+            match manifest_res {
+                Ok((manifest, raw)) => self.install_verified_extra(manifest, raw),
+                Err(e) => {
+                    self.extra_errors.update(|m| {
+                        m.insert(id, e);
+                    });
+                }
+            }
+        });
+    }
+    pub fn pause_extra(self, id: &str) {
+        self.extra_cancels.with(|m| {
+            if let Some(flag) = m.get(id) {
+                flag.store(true, std::sync::atomic::Ordering::Release);
+            }
+        });
+        self.extra_controls.with(|m| {
+            if let Some(tx) = m.get(id) {
+                tx.send_replace(Command::Pause);
+            }
+        });
+    }
+    pub fn cancel_extra(self, id: &str) {
+        self.extra_cancels.with(|m| {
+            if let Some(flag) = m.get(id) {
+                flag.store(true, std::sync::atomic::Ordering::Release);
+            }
+        });
+        let was_active = self.extra_controls.with(|m| {
+            if let Some(tx) = m.get(id) {
+                tx.send_replace(Command::Cancel);
+                true
+            } else {
+                false
+            }
+        });
+        if !was_active && is_safe_pack_segment(id) && let Some(root) = model_packs_root() {
+            let part_prefix = format!(".part-{id}-");
+            if let Ok(canon_root) = fs::canonicalize(&root)
+                && let Ok(entries) = fs::read_dir(&root)
+            {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.is_dir()
+                        && entry
+                            .file_name()
+                            .to_str()
+                            .is_some_and(|n| pack_dir_matches(&path, n, &part_prefix, id))
+                        && fs::canonicalize(&path)
+                            .is_ok_and(|c| c.starts_with(&canon_root) && c != canon_root)
+                    {
+                        let _ = fs::remove_dir_all(path);
+                    }
+                }
+            }
+        }
+    }
+    pub fn uninstall_extra_pack(self, id: String) -> Result<(), String> {
+        if !is_safe_pack_segment(&id) {
+            return Err("模型包标识无效".into());
+        }
+        if self.extra_progress.with_untracked(|m| m.contains_key(&id)) {
+            return Err("该模型正在下载，请先取消下载".into());
+        }
+        let _write_guard = crate::settings_ext::try_enter_data_write()?;
+        let root = model_packs_root().ok_or("无法定位模型目录")?;
+        let canon_root = fs::canonicalize(&root).map_err(|e| e.to_string())?;
+        let prefix = format!("{id}-");
+        let part_prefix = format!(".part-{id}-");
+        if let Ok(entries) = fs::read_dir(&root) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let name = entry.file_name();
+                let Some(s) = name.to_str() else { continue };
+                if path.is_dir()
+                    && (pack_dir_matches(&path, s, &prefix, &id)
+                        || pack_dir_matches(&path, s, &part_prefix, &id))
+                    && fs::canonicalize(&path)
+                        .is_ok_and(|c| c.starts_with(&canon_root) && c != canon_root)
+                {
+                    let _ = fs::remove_dir_all(path);
+                }
+            }
+        }
+        let mpath = root.join(format!("{id}.manifest.json"));
+        if mpath.is_file()
+            && fs::canonicalize(&mpath).is_ok_and(|c| c.starts_with(&canon_root))
+        {
+            let _ = fs::remove_file(mpath);
+        }
+        let _ = self.extra_installed.try_set(scan_extra_installed());
+        Ok(())
     }
     pub fn cancel_queued(self, pack: Pack) {
         let queued_packs = self.pending_jobs.with(|q| {
@@ -891,40 +1398,188 @@ impl Manager {
         });
         self.queued.set(queued_packs);
     }
-    fn begin(self, job: DownloadJob) {
-        let pack = job.pack;
-        self.control.with(|c| c.send_replace(Command::Run));
-        self.progress.set(Some(Progress {
-            pack,
-            bytes: 0,
-            command: Command::Run,
-        }));
-        if self.start.with(|tx| tx.send(job)).is_err() {
-            self.pending_jobs.with(|q| q.clear());
-            self.queued.set(Vec::new());
-            self.progress.set(None);
-            self.error.set(Some((pack, "下载任务不可用".into())))
+    pub fn pause_pack(self, pack: Pack) {
+        if self.queued.with_untracked(|q| q.contains(&pack)) {
+            self.cancel_queued(pack);
+            return;
+        }
+        self.controls.with(|map| {
+            if let Some(tx) = map.get(&pack) {
+                tx.send_replace(Command::Pause);
+            }
+        });
+        self.active.update(|list| {
+            if let Some(p) = list.iter_mut().find(|p| p.pack == pack) {
+                p.command = Command::Pause;
+            }
+        });
+    }
+    pub fn cancel_pack(self, pack: Pack) {
+        if self.queued.with_untracked(|q| q.contains(&pack)) {
+            self.cancel_queued(pack);
+            return;
+        }
+        let was_active = self.controls.with(|map| {
+            if let Some(tx) = map.get(&pack) {
+                tx.send_replace(Command::Cancel);
+                true
+            } else {
+                false
+            }
+        });
+        if was_active {
+            self.active.update(|list| {
+                if let Some(p) = list.iter_mut().find(|p| p.pack == pack) {
+                    p.command = Command::Cancel;
+                }
+            });
+        } else {
+            let p = self.prefs.get_untracked();
+            pack.clear_partial(&p);
+            self.errors.update(|m| {
+                m.remove(&pack);
+            });
+            self.partial_rev.update(|v| *v = v.wrapping_add(1));
         }
     }
-    pub fn command(self, cmd: Command) {
-        if cmd == Command::Cancel {
-            self.pending_jobs.with(|q| q.clear());
-            self.queued.set(Vec::new())
-        }
-        self.control.with(|c| c.send_replace(cmd));
-        self.progress.update(|p| {
-            if let Some(p) = p {
-                p.command = cmd
+    pub fn cancel_all(self) {
+        self.pending_jobs.with(|q| q.clear());
+        self.queued.set(Vec::new());
+        // 退出应用时按暂停方式收尾，保留磁盘 `.part` 断点以便下次续传。
+        self.controls.with(|map| {
+            for tx in map.values() {
+                tx.send_replace(Command::Pause);
             }
-        })
+        });
+        self.extra_cancels.with(|map| {
+            for flag in map.values() {
+                flag.store(true, std::sync::atomic::Ordering::Release);
+            }
+        });
+        self.extra_controls.with(|map| {
+            for tx in map.values() {
+                tx.send_replace(Command::Pause);
+            }
+        });
+        self.active.update(|list| {
+            for p in list.iter_mut() {
+                p.command = Command::Pause;
+            }
+        });
+    }
+    pub fn command_for(self, pack: Pack, cmd: Command) {
+        match cmd {
+            Command::Pause => self.pause_pack(pack),
+            Command::Cancel => self.cancel_pack(pack),
+            Command::Run => self.download(&[pack]),
+        }
+    }
+    fn pump(self) {
+        loop {
+            let active_count = self.active.with_untracked(Vec::len);
+            if active_count >= MAX_PARALLEL_DOWNLOADS {
+                break;
+            }
+            let next = self.pending_jobs.with(|q| q.pop_front());
+            let Some(job) = next else {
+                break;
+            };
+            let queued_packs: Vec<Pack> = self
+                .pending_jobs
+                .with(|q| q.iter().map(|j| j.pack).collect());
+            self.queued.set(queued_packs);
+            self.spawn_job(job);
+        }
+    }
+    fn spawn_job(self, job: DownloadJob) {
+        let pack = job.pack;
+        let initial_bytes = if let Some((ref m, _)) = job.verified {
+            pack.partial_bytes_for(m)
+        } else if let Some(ref upd) = job.update {
+            model_packs_root()
+                .map(|root| root.join(format!(".part-{}-{}", pack.source().0, upd.version)))
+                .filter(|d| d.is_dir())
+                .map(|dir| {
+                    let mut sum = 0u64;
+                    let mut stack = vec![dir];
+                    while let Some(cur) = stack.pop() {
+                        if let Ok(rd) = fs::read_dir(cur) {
+                            for e in rd.flatten() {
+                                let p = e.path();
+                                if p.is_dir() {
+                                    stack.push(p);
+                                } else if p.is_file()
+                                    && let Ok(meta) = e.metadata()
+                                {
+                                    sum = sum.saturating_add(meta.len());
+                                }
+                            }
+                        }
+                    }
+                    sum
+                })
+                .unwrap_or(0)
+        } else {
+            let prefs = self.prefs.get_untracked();
+            pack.partial_bytes(&prefs)
+        };
+        let (tx, control) = watch::channel(Command::Run);
+        self.controls.with(|map| {
+            map.insert(pack, tx);
+        });
+        self.active.update(|list| {
+            list.retain(|p| p.pack != pack);
+            list.push(Progress {
+                pack,
+                bytes: initial_bytes,
+                command: Command::Run,
+            });
+        });
+        spawn(async move {
+            let (report, mut updates) = mpsc::unbounded_channel();
+            let work = nsh_core::element::blocking(move || install(job, control, report));
+            tokio::pin!(work);
+            let result = loop {
+                tokio::select! {
+                    Some(bytes) = updates.recv() => {
+                        self.active.update(|list| {
+                            if let Some(p) = list.iter_mut().find(|p| p.pack == pack) {
+                                p.bytes = bytes;
+                            }
+                        });
+                    }
+                    done = &mut work => break done.map_err(|e| e.to_string()).and_then(|r| r),
+                }
+            };
+            self.controls.with(|map| {
+                map.remove(&pack);
+            });
+            self.active.update(|list| {
+                list.retain(|p| p.pack != pack);
+            });
+            match result {
+                Ok(TransferOutcome::Completed) => {
+                    let prefs = self.prefs.get_untracked();
+                    let _ = self.available.try_set(engine::Models::detect(&prefs));
+                    self.errors.update(|m| {
+                        m.remove(&pack);
+                    });
+                }
+                Ok(TransferOutcome::Paused | TransferOutcome::Cancelled) => {}
+                Err(e) => {
+                    self.errors.update(|m| {
+                        m.insert(pack, e);
+                    });
+                }
+            }
+            self.partial_rev.update(|v| *v = v.wrapping_add(1));
+            self.pump();
+        });
     }
 }
 
 #[cfg(test)]
-fn advance(pending: &mut Vec<Pack>, result: &Result<bool, String>) -> Option<Pack> {
-    if !matches!(result, Ok(true)) {
-        pending.clear()
-    }
+fn advance(pending: &mut Vec<Pack>, _result: &Result<bool, String>) -> Option<Pack> {
     if pending.is_empty() {
         None
     } else {
@@ -952,12 +1607,17 @@ fn install(
     job: DownloadJob,
     control: watch::Receiver<Command>,
     report: mpsc::UnboundedSender<u64>,
-) -> Result<bool, String> {
+) -> Result<TransferOutcome, String> {
     let pack = job.pack;
     let _write_guard = crate::settings_ext::try_enter_data_write()?;
     let root = model_packs_root().ok_or("无法定位测试版数据目录")?;
-    let (manifest, raw_manifest_json): (Manifest, Option<String>) = if let Some(upd) = job.update {
-        let raw = crate::plugins::fetch_official_model_manifest(&upd.id, &upd.version)?;
+    let (manifest, raw_manifest_json): (Manifest, Option<String>) = if let Some((m, raw)) =
+        job.verified
+    {
+        crate::engine::residency::release_pack_blocking(pack);
+        (m, raw)
+    } else if let Some(upd) = job.update {
+        let raw = crate::plugins::fetch_official_model_manifest(&upd.id, &upd.version, None)?;
         let parsed: Manifest =
             serde_json::from_str(&raw).map_err(|e| format!("解析官方模型清单失败：{e}"))?;
         validate_remote_manifest(pack, &parsed, &upd.version)?;
@@ -969,18 +1629,18 @@ fn install(
     };
     let dest = pack.installed_with(&manifest, &root);
     if raw_manifest_json.is_none() && pack.complete_with(&manifest, &dest) {
-        return Ok(true);
+        return Ok(TransferOutcome::Completed);
     }
     fs::create_dir_all(&root).map_err(|e| e.to_string())?;
-    let stage = root.join(format!(".part-{}", uuid::Uuid::new_v4()));
-    fs::create_dir(&stage).map_err(|e| e.to_string())?;
+    let stage = root.join(format!(".part-{}-{}", pack.source().0, manifest.version));
+    fs::create_dir_all(&stage).map_err(|e| e.to_string())?;
     let result = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|e| e.to_string())
         .and_then(|rt| rt.block_on(transfer(&manifest, &stage, control, report)))
-        .and_then(|ready| {
-            if ready {
+        .and_then(|outcome| {
+            if outcome == TransferOutcome::Completed {
                 // 损坏的版本保留在同一模型目录，只有新文件全部校验通过才切换。
                 if dest.try_exists().map_err(|e| e.to_string())? {
                     let backup = root.join(format!(".incomplete-{}", uuid::Uuid::new_v4()));
@@ -1001,6 +1661,7 @@ fn install(
                     crate::services::write_private_file_atomically(&mpath, raw_json.as_bytes())?;
                     // 清理同模型包的旧版本目录，释放磁盘空间。
                     let prefix = format!("{}-", pack.source().0);
+                    let expected_id = pack.manifest().id.as_str();
                     if let Ok(entries) = fs::read_dir(&root) {
                         for entry in entries.flatten() {
                             let path = entry.path();
@@ -1009,7 +1670,7 @@ fn install(
                                 && entry
                                     .file_name()
                                     .to_str()
-                                    .is_some_and(|n| n.starts_with(&prefix))
+                                    .is_some_and(|n| pack_dir_matches(&path, n, &prefix, expected_id))
                             {
                                 let _ = fs::remove_dir_all(path);
                             }
@@ -1017,10 +1678,69 @@ fn install(
                     }
                 }
             }
-            Ok(ready)
+            Ok(outcome)
         });
-    if !matches!(result, Ok(true)) {
-        fs::remove_dir_all(&stage).map_err(|e| format!("清理未完成的下载失败：{e}"))?;
+    if matches!(result, Ok(TransferOutcome::Cancelled)) {
+        let _ = fs::remove_dir_all(&stage);
+    }
+    result
+}
+
+fn install_extra_manifest(
+    manifest: Manifest,
+    raw_json: String,
+    control: watch::Receiver<Command>,
+    report: mpsc::UnboundedSender<u64>,
+) -> Result<TransferOutcome, String> {
+    validate_extra_manifest(&manifest)?;
+    let _write_guard = crate::settings_ext::try_enter_data_write()?;
+    let root = model_packs_root().ok_or("无法定位测试版数据目录")?;
+    let dest = root.join(format!("{}-{}", manifest.id, manifest.version));
+    fs::create_dir_all(&root).map_err(|e| e.to_string())?;
+    let stage = root.join(format!(".part-{}-{}", manifest.id, manifest.version));
+    fs::create_dir_all(&stage).map_err(|e| e.to_string())?;
+    let result = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())
+        .and_then(|rt| rt.block_on(transfer(&manifest, &stage, control, report)))
+        .and_then(|outcome| {
+            if outcome == TransferOutcome::Completed {
+                if dest.try_exists().map_err(|e| e.to_string())? {
+                    let backup = root.join(format!(".incomplete-{}", uuid::Uuid::new_v4()));
+                    fs::rename(&dest, &backup).map_err(|e| e.to_string())?;
+                    if let Err(error) = fs::rename(&stage, &dest) {
+                        fs::rename(&backup, &dest)
+                            .map_err(|restore| format!("安装失败：{error}，恢复失败：{restore}"))?;
+                        return Err(error.to_string());
+                    }
+                    let _ = fs::remove_dir_all(&backup);
+                } else {
+                    fs::rename(&stage, &dest).map_err(|e| e.to_string())?;
+                }
+                let mpath = root.join(format!("{}.manifest.json", manifest.id));
+                crate::services::write_private_file_atomically(&mpath, raw_json.as_bytes())?;
+                // 清理同一额外模型包的旧版本目录，防止更新遗留 GB 级旧权重。
+                let prefix = format!("{}-", manifest.id);
+                if let Ok(entries) = fs::read_dir(&root) {
+                    for entry in entries.flatten() {
+                        let path = entry.path();
+                        if path.is_dir()
+                            && path != dest
+                            && entry
+                                .file_name()
+                                .to_str()
+                                .is_some_and(|n| pack_dir_matches(&path, n, &prefix, &manifest.id))
+                        {
+                            let _ = fs::remove_dir_all(path);
+                        }
+                    }
+                }
+            }
+            Ok(outcome)
+        });
+    if matches!(result, Ok(TransferOutcome::Cancelled)) {
+        let _ = fs::remove_dir_all(&stage);
     }
     result
 }
@@ -1042,12 +1762,12 @@ fn checked_write(
 }
 fn verify(entry: &Entry, offset: u64, hasher: Sha256) -> Result<(), String> {
     if offset != entry.size_bytes
-        || hasher
+        || !hasher
             .finalize()
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect::<String>()
-            != entry.sha256
+            .eq_ignore_ascii_case(&entry.sha256)
     {
         return Err(format!("{} 校验失败，请重新下载", entry.path));
     }
@@ -1059,25 +1779,86 @@ async fn transfer(
     stage: &Path,
     mut control: watch::Receiver<Command>,
     report: mpsc::UnboundedSender<u64>,
-) -> Result<bool, String> {
+) -> Result<TransferOutcome, String> {
     let mut client = build_download_client(false)?;
     let mut direct_fallback = false;
-    let mut total = 0;
+    let mut total = 0u64;
     let mut last = Instant::now();
     for entry in &manifest.data.files {
+        match *control.borrow() {
+            Command::Pause => return Ok(TransferOutcome::Paused),
+            Command::Cancel => return Ok(TransferOutcome::Cancelled),
+            Command::Run => {}
+        }
         let file_dest = stage.join(&entry.path);
         if let Some(parent) = file_dest.parent() {
             fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
-        let mut output = fs::File::create_new(&file_dest).map_err(|e| e.to_string())?;
-        let mut hash = Sha256::new();
-        let mut offset = 0;
-        // 暂停时释放连接，恢复时保留本地校验状态。服务端不支持 Range 时从头重读当前文件。
-        'resume: loop {
-            if control.wait_for(|c| *c != Command::Pause).await.is_err()
-                || *control.borrow() == Command::Cancel
+        if file_dest.is_file()
+            && fs::metadata(&file_dest).is_ok_and(|m| m.len() == entry.size_bytes)
+            && file_sha256_cached(&file_dest)
+                .is_ok_and(|h| h.eq_ignore_ascii_case(&entry.sha256))
+        {
+            total += entry.size_bytes;
+            let _ = report.send(total);
+            continue;
+        }
+        if file_dest.exists() {
+            let _ = fs::remove_file(&file_dest);
+        }
+        let part_dest = partial_path(&file_dest);
+        let mut offset = fs::metadata(&part_dest).map(|m| m.len()).unwrap_or(0);
+        if offset > entry.size_bytes {
+            let _ = fs::remove_file(&part_dest);
+            offset = 0;
+        }
+        if offset > 0 && offset == entry.size_bytes {
+            if file_sha256_cached(&part_dest)
+                .is_ok_and(|h| h.eq_ignore_ascii_case(&entry.sha256))
             {
-                return Ok(false);
+                fs::rename(&part_dest, &file_dest).map_err(|e| e.to_string())?;
+                total += entry.size_bytes;
+                let _ = report.send(total);
+                continue;
+            }
+            let _ = fs::remove_file(&part_dest);
+            offset = 0;
+        }
+        let mut output = fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(&part_dest)
+            .map_err(|e| e.to_string())?;
+        let mut hash = Sha256::new();
+        if offset > 0 {
+            let mut buf = vec![0u8; 256 * 1024];
+            let mut remaining = offset;
+            while remaining > 0 {
+                let to_read = (remaining as usize).min(buf.len());
+                let n = output.read(&mut buf[..to_read]).map_err(|e| e.to_string())?;
+                if n == 0 {
+                    offset -= remaining;
+                    output.set_len(offset).map_err(|e| e.to_string())?;
+                    break;
+                }
+                hash.update(&buf[..n]);
+                remaining -= n as u64;
+            }
+            output
+                .seek(SeekFrom::Start(offset))
+                .map_err(|e| e.to_string())?;
+            let _ = report.send(total + offset);
+        }
+        // 断点续传：暂停或网络失败时保留磁盘 `.part` 文件；仅显式取消时清理。
+        'resume: loop {
+            match *control.borrow() {
+                Command::Pause => {
+                    let _ = output.sync_data();
+                    return Ok(TransferOutcome::Paused);
+                }
+                Command::Cancel => return Ok(TransferOutcome::Cancelled),
+                Command::Run => {}
             }
             if offset == entry.size_bytes {
                 break;
@@ -1111,7 +1892,7 @@ async fn transfer(
             match res.status() {
                 reqwest::StatusCode::OK if offset > 0 => {
                     output.set_len(0).map_err(|e| e.to_string())?;
-                    std::io::Seek::rewind(&mut output).map_err(|e| e.to_string())?;
+                    output.rewind().map_err(|e| e.to_string())?;
                     offset = 0;
                     hash = Sha256::new()
                 }
@@ -1134,18 +1915,22 @@ async fn transfer(
         }
         verify(entry, offset, hash)?;
         output.sync_all().map_err(|e| e.to_string())?;
+        drop(output);
+        fs::rename(&part_dest, &file_dest).map_err(|e| e.to_string())?;
         total += offset;
+        let _ = report.send(total);
     }
-    Ok(control
-        .wait_for(|v| *v != Command::Pause)
-        .await
-        .is_ok_and(|v| *v == Command::Run))
+    Ok(match *control.borrow() {
+        Command::Run => TransferOutcome::Completed,
+        Command::Pause => TransferOutcome::Paused,
+        Command::Cancel => TransferOutcome::Cancelled,
+    })
 }
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
-    fn queue_only_starts_the_next_pack_after_success() {
+    fn queue_continues_remaining_packs_after_single_failure_or_cancel() {
         let mut pending = vec![Pack::Speech(SpeechModel::SenseVoice), Pack::Punctuation];
         assert_eq!(
             advance(&mut pending, &Ok(true)),
@@ -1154,12 +1939,12 @@ mod tests {
         assert_eq!(pending, [Pack::Punctuation]);
         for end in [Ok(false), Err("校验失败".into())] {
             let mut tail = pending.clone();
-            assert_eq!(advance(&mut tail, &end), None);
+            assert_eq!(advance(&mut tail, &end), Some(Pack::Punctuation));
             assert!(tail.is_empty());
         }
     }
     #[test]
-    fn official_manifest_requires_catalog_identity_and_exact_weights() {
+    fn official_manifest_accepts_verified_newer_version_and_rejects_bad_hash() {
         let pack = Pack::Punctuation;
         let m = pack.manifest();
         let mut files = m
@@ -1168,12 +1953,41 @@ mod tests {
             .iter()
             .map(|f| (f.path.clone(), (f.size_bytes, f.sha256.clone())))
             .collect::<std::collections::BTreeMap<_, _>>();
-        assert_eq!(
-            Pack::from_official_manifest(&m.id, &m.version, &files).unwrap(),
-            pack
+        assert!(matches!(
+            Pack::from_official_manifest(&m.id, &m.version, &files, None).unwrap(),
+            VerifiedOfficialPack::Known { pack: p, .. } if p == pack
+        ));
+        let newer_json = serde_json::json!({
+            "id": m.id,
+            "name": m.name,
+            "version": "9.9.9",
+            "models": [],
+            "modelPack": {
+                "engine": m.data.engine,
+                "params": m.data.params,
+                "files": [{
+                    "path": "model.onnx",
+                    "sizeBytes": 128,
+                    "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+                    "download": { "url": "https://modelscope.cn/models/henjicc/sayit-models/resolve/master/model.onnx" }
+                }]
+            }
+        })
+        .to_string();
+        let mut newer_files = BTreeMap::new();
+        newer_files.insert(
+            "model.onnx".into(),
+            (
+                128,
+                "0000000000000000000000000000000000000000000000000000000000000000".into(),
+            ),
         );
+        assert!(matches!(
+            Pack::from_official_manifest(&m.id, "9.9.9", &newer_files, Some(&newer_json)).unwrap(),
+            VerifiedOfficialPack::Known { pack: p, manifest, .. } if p == pack && manifest.version == "9.9.9"
+        ));
         files.values_mut().next().unwrap().1.clear();
-        assert!(Pack::from_official_manifest(&m.id, &m.version, &files).is_err());
+        assert!(Pack::from_official_manifest(&m.id, &m.version, &files, None).is_err());
     }
 
     #[test]
@@ -1270,25 +2084,20 @@ mod tests {
         );
     }
     #[tokio::test]
-    async fn cancelling_paused_download_does_not_connect_or_install() {
+    async fn paused_download_exits_without_connecting_and_preserves_stage() {
         let stage = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
         fs::create_dir(&stage).unwrap();
-        let (tx, control) = watch::channel(Command::Pause);
+        let (_tx, control) = watch::channel(Command::Pause);
         let (report, _) = mpsc::unbounded_channel();
-        let (result, _) = tokio::join!(
-            transfer(
-                Pack::Speech(SpeechModel::SenseVoice).manifest(),
-                &stage,
-                control,
-                report
-            ),
-            async {
-                tokio::task::yield_now().await;
-                tx.send(Command::Cancel).unwrap();
-            }
-        );
+        let result = transfer(
+            Pack::Speech(SpeechModel::SenseVoice).manifest(),
+            &stage,
+            control,
+            report,
+        )
+        .await;
         fs::remove_dir_all(&stage).unwrap();
-        assert!(!result.unwrap());
+        assert_eq!(result.unwrap(), TransferOutcome::Paused);
     }
 
     #[test]
@@ -1313,5 +2122,64 @@ mod tests {
         }
         assert!(!is_forbidden_redirect_host("modelscope.cn"));
         assert!(!is_forbidden_redirect_host("cdn.example.com"));
+    }
+
+    #[test]
+    fn pack_dir_matching_avoids_cohere_and_cohere_nano_collision() {
+        let tmp = std::env::temp_dir().join(format!("sayit-pack-match-{}", uuid::Uuid::new_v4()));
+        let cohere = tmp.join("cohere-transcribe-2.0-1.0.0");
+        let nano = tmp.join("cohere-transcribe-2.0-nano-1.0.0");
+        let _ = fs::create_dir_all(&cohere);
+        let _ = fs::create_dir_all(&nano);
+        assert!(pack_dir_matches(
+            &cohere,
+            "cohere-transcribe-2.0-1.0.0",
+            "cohere-transcribe-2.0-",
+            "cohere-transcribe-2.0"
+        ));
+        assert!(!pack_dir_matches(
+            &nano,
+            "cohere-transcribe-2.0-nano-1.0.0",
+            "cohere-transcribe-2.0-",
+            "cohere-transcribe-2.0"
+        ));
+        assert!(!pack_dir_matches(
+            &nano,
+            ".part-cohere-transcribe-2.0-nano-1.0.0",
+            ".part-cohere-transcribe-2.0-",
+            "cohere-transcribe-2.0"
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn extra_manifest_rejects_traversal_and_verify_ignores_hex_case() {
+        assert!(!is_safe_pack_segment(""));
+        assert!(!is_safe_pack_segment("."));
+        assert!(!is_safe_pack_segment(".."));
+        assert!(!is_safe_pack_segment("../evil"));
+        assert!(!is_safe_pack_segment("foo/bar"));
+        assert!(is_safe_pack_segment("1.2.3-beta_1"));
+
+        let mut hasher = Sha256::new();
+        hasher.update(b"abc");
+        let upper = format!(
+            "{}",
+            hasher
+                .clone()
+                .finalize()
+                .iter()
+                .map(|b| format!("{b:02X}"))
+                .collect::<String>()
+        );
+        let entry = Entry {
+            path: "model.bin".into(),
+            size_bytes: 3,
+            sha256: upper,
+            download: Download {
+                url: "https://cdn.example.com/model.bin".into(),
+            },
+        };
+        assert!(verify(&entry, 3, hasher).is_ok());
     }
 }

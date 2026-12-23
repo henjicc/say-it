@@ -311,7 +311,10 @@ fn studio_window(s: Studio) {
     let attrs = studio_attributes();
     let window = desk::window()
         .id("studio")
-        .title(i18n::t("说吧！测试版").into_owned())
+        .title(move || {
+            let loc = i18n::resolve(&s.prefs.with(|p| p.ui_locale.clone()));
+            i18n::t_for(loc, "说吧！测试版").into_owned()
+        })
         .default_size(studio_default_size())
         .restore_bounds(true)
         .attributes(attrs)
@@ -356,9 +359,9 @@ fn toggle_dictation(s: Studio) {
 
 #[cfg(windows)]
 mod delivery;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 mod gestures;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 mod ocr;
 #[cfg(windows)]
 mod pointer;
@@ -438,12 +441,17 @@ fn desktop_app() -> AnyElement {
         });
         let mics = tray_mics.get();
         let installed = s.installed.get();
-        let model_updates = s
-            .prefs
-            .with(|p| s.downloads.visible_update_count(p, installed));
-        let plugin_updates = s.plugins.update_count();
-        let app_update = s.update_check.with(|u| u.available.is_some());
-        let update_total = usize::from(app_update) + model_updates + plugin_updates;
+        let (model_updates, plugin_updates, app_updates) = s.prefs.with(|p| {
+            let m = s.downloads.visible_update_count(p, installed);
+            let pl = s.plugins.update_count(p);
+            let app = usize::from(s.update_check.with(|u| {
+                u.available
+                    .as_ref()
+                    .is_some_and(|rel| p.updater.ignored_app_version != rel.version)
+            }));
+            (m, pl, app)
+        });
+        let update_total = app_updates + model_updates + plugin_updates;
         (
             loc,
             captions_running,
@@ -543,26 +551,7 @@ fn desktop_app() -> AnyElement {
             };
             items.push(desk::MenuItem::new(label).on_select(move || {
                 studio_window(s);
-                let app_avail = s.update_check.with_untracked(|u| u.available.is_some());
-                let plugin_n = s.plugins.update_count_untracked();
-                let installed = s.installed.get_untracked();
-                let model_n = s
-                    .prefs
-                    .with_untracked(|p| s.downloads.visible_update_count_untracked(p, installed));
-                if app_avail {
-                    s.modal.set(Some(crate::settings_ext::UPDATE_DIALOG));
-                } else if plugin_n > 0 {
-                    if s.try_go(Page::Models) {
-                        s.tab.set(crate::plugins::TAB);
-                    }
-                } else if model_n > 0 {
-                    if s.try_go(Page::Models) {
-                        s.tab.set(1);
-                    }
-                } else {
-                    let _ = s.try_go(Page::Settings);
-                    crate::settings_ext::check_updates_now(s, true);
-                }
+                s.modal.set(Some(crate::settings_ext::UPDATE_DIALOG));
             }));
         }
         items.extend([
@@ -679,7 +668,10 @@ fn desktop_app() -> AnyElement {
     panel.resizable = Some(false);
     let caption = desk::window()
         .id("captions")
-        .title(i18n::t("实时字幕 · 测试版").into_owned())
+        .title(move || {
+            let loc = i18n::resolve(&s.prefs.with(|p| p.ui_locale.clone()));
+            i18n::t_for(loc, "实时字幕 · 测试版").into_owned()
+        })
         .kind(WindowKind::Panel)
         .attributes(panel.clone())
         .default_size(size(px(720.), px(118.)))
@@ -706,7 +698,10 @@ fn desktop_app() -> AnyElement {
     recorder_panel.max_size = recorder_panel.min_size;
     let recorder = desk::window()
         .id("meeting-recorder")
-        .title(i18n::t("会议录制 · 测试版").into_owned())
+        .title(move || {
+            let loc = i18n::resolve(&s.prefs.with(|p| p.ui_locale.clone()));
+            i18n::t_for(loc, "会议录制 · 测试版").into_owned()
+        })
         .kind(WindowKind::Panel)
         .attributes(recorder_panel)
         .default_size(size(px(208.), px(36.)))
@@ -725,7 +720,10 @@ fn desktop_app() -> AnyElement {
     });
     let orb = desk::window()
         .id("orb")
-        .title(i18n::t("说吧！悬浮球 · 测试版").into_owned())
+        .title(move || {
+            let loc = i18n::resolve(&s.prefs.with(|p| p.ui_locale.clone()));
+            i18n::t_for(loc, "说吧！悬浮球 · 测试版").into_owned()
+        })
         .kind(WindowKind::Panel)
         .attributes(panel)
         .default_size(size(px(56.), px(56.)))

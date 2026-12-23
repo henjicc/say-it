@@ -166,6 +166,10 @@ pub(crate) struct Connector {
     pub version: String,
     pub capabilities: Vec<String>,
     pub hosts: Vec<String>,
+    #[serde(default)]
+    pub permissions: Vec<String>,
+    #[serde(default)]
+    pub notes: String,
     pub trust: String,
     pub enabled: bool,
     pub bytes: u64,
@@ -190,6 +194,8 @@ pub(crate) enum PackageResult {
         id: String,
         version: String,
         files: std::collections::BTreeMap<String, (u64, String)>,
+        #[serde(default)]
+        manifest_json: Option<String>,
     },
     OfficialModelManifestJson(String),
     Action(serde_json::Value),

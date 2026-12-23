@@ -580,7 +580,6 @@ impl Preferences {
         self.assistant
             .vision_consented_scopes
             .retain(|s| !matches_scope(s));
-        #[cfg(windows)]
         self.revoke_ocr_approval_for_account(account_key);
         self.sync_vision_enabled_state();
     }
@@ -595,11 +594,9 @@ impl Preferences {
         self.assistant
             .vision_consented_scopes
             .retain(|s| s.provider_id != provider_id);
-        #[cfg(windows)]
         self.revoke_ocr_approval_for_provider(provider_id);
         self.sync_vision_enabled_state();
     }
-    #[cfg(windows)]
     fn revoke_ocr_approval_for_account(&mut self, account_key: &str) {
         if let Some(rest) = account_key.strip_prefix("credential:v1:plugin:") {
             if let Some((scope, _field)) = rest.rsplit_once(':') {
@@ -618,7 +615,6 @@ impl Preferences {
             self.revoke_ocr_approval_for_provider(provider);
         }
     }
-    #[cfg(windows)]
     fn revoke_ocr_approval_for_provider(&mut self, provider_id: &str) {
         let suffix = format!(":{provider_id}");
         self.ocr_approved_providers
@@ -681,7 +677,6 @@ impl Preferences {
         self.assistant
             .vision_consented_scopes
             .retain(|s| !matches_plugin(s));
-        #[cfg(windows)]
         {
             let ocr_prefix = match digest {
                 Some(d) => format!("plugin:{plugin_id}:{d}:"),
@@ -695,7 +690,6 @@ impl Preferences {
         }
         self.sync_vision_enabled_state();
     }
-    #[cfg(windows)]
     pub(crate) fn voice(&self) -> Option<(engine::cloud::wire::VoiceProvider, String)> {
         use engine::cloud::wire::VoiceProvider::*;
         let service = self.service(Task::Ask)?;
@@ -720,7 +714,6 @@ impl Preferences {
             _ => None,
         }
     }
-    #[cfg(windows)]
     pub(crate) fn auto_speak(&self) -> bool {
         (self.assistant.auto_speak_enabled
             || self
@@ -736,8 +729,21 @@ impl Preferences {
             return None;
         }
         match self.route(Task::Translate)? {
-            FOLLOW => self.default_service().map(|s| s.id.as_str()),
-            id => Some(id),
+            FOLLOW => self
+                .default_service()
+                .filter(|s| !s.endpoint.starts_with("acp:"))
+                .map(|s| s.id.as_str()),
+            id => {
+                if self
+                    .services
+                    .iter()
+                    .any(|s| s.id == id && s.endpoint.starts_with("acp:"))
+                {
+                    None
+                } else {
+                    Some(id)
+                }
+            }
         }
     }
 
@@ -801,6 +807,7 @@ impl Preferences {
             return;
         }
         let active = std::mem::replace(&mut self.execution, target);
+        self.selection.ocr_choice = Some(self.ocr_model.clone());
         self.saved_choices
             .insert(active, std::mem::take(&mut self.selection));
         self.selection = self.saved_choices.remove(&target).unwrap_or_else(|| {
@@ -810,14 +817,48 @@ impl Preferences {
                 .unwrap_or_default()
         });
         match target {
-            ExecutionMode::Custom => {}
+            ExecutionMode::Custom => {
+                if let Some(saved) = self.selection.ocr_choice.clone() {
+                    self.ocr_model = saved;
+                }
+            }
             ExecutionMode::Cloud => {
+                if let Some(saved) = self.selection.ocr_choice.clone() {
+                    self.ocr_model = saved;
+                }
                 if !self.selection.routes.contains_key(DEFAULT_MODEL)
                     && let Some(service) = self.services.first()
                 {
                     self.selection
                         .routes
                         .insert(DEFAULT_MODEL.into(), service.id.clone());
+                }
+                // 字幕优化与实时翻译禁止路由到 ACP Agent，即便默认模型是 ACP 也自动选择首个非 ACP 服务。
+                for slot in [Task::Optimize.usage(), Task::Translate.usage()] {
+                    let existing_acp = self
+                        .selection
+                        .routes
+                        .get(slot)
+                        .and_then(|id| self.resolve_service(id))
+                        .is_some_and(|s| s.endpoint.starts_with("acp:"));
+                    if existing_acp
+                        || (!self.selection.routes.contains_key(slot)
+                            && self
+                                .default_service()
+                                .is_some_and(|s| s.endpoint.starts_with("acp:")))
+                    {
+                        if let Some(non_acp) = self
+                            .services
+                            .iter()
+                            .find(|s| !s.endpoint.starts_with("acp:"))
+                        {
+                            self.selection
+                                .routes
+                                .insert(slot.to_owned(), non_acp.id.clone());
+                        } else {
+                            self.selection.routes.remove(slot);
+                        }
+                    }
                 }
                 // 切到全云端时：保留已记住且仍可用的云端听写模型（包括 DeepSeek 等仅支持整段识别的模型）；
                 // 未记住或不可用时优先选实时模型，其次回退到仅提供整段识别的供应商模型。
@@ -842,6 +883,7 @@ impl Preferences {
                 }
             }
             ExecutionMode::Local => {
+                self.ocr_model.clear();
                 self.selection.routes.clear();
                 self.selection
                     .online_asr
@@ -960,7 +1002,19 @@ impl Preferences {
         self.resolve_service(self.dictation_route()?)
     }
     pub fn service(&self, task: Task) -> Option<&Service> {
-        self.resolve_service(self.route(task)?)
+        let svc = self.resolve_service(self.route(task)?);
+        if matches!(task, Task::Optimize | Task::Translate)
+            && svc.is_some_and(|s| s.endpoint.starts_with("acp:"))
+        {
+            return if self.execution == ExecutionMode::Cloud {
+                self.services
+                    .iter()
+                    .find(|s| !s.endpoint.starts_with("acp:"))
+            } else {
+                None
+            };
+        }
+        svc
     }
     fn resolve_service(&self, id: &str) -> Option<&Service> {
         if id == FOLLOW {
@@ -972,7 +1026,6 @@ impl Preferences {
         if let Some(removed) = self.services.iter().find(|v| v.id == id).cloned() {
             self.revoke_vision_consent_for_service(&removed);
         }
-        #[cfg(windows)]
         if self.assistant.auto_speak.as_deref() == Some(id) {
             self.assistant.auto_speak = None;
         }
@@ -1101,7 +1154,11 @@ impl Preferences {
                     });
                 }
             }
-            if let Some(remote) = self.remote_llm_models.get(pid) {
+            let remote_lists = [
+                self.remote_llm_models.get(pid),
+                self.remote_missing_models.get(pid),
+            ];
+            for remote in remote_lists.into_iter().flatten() {
                 for model_id in remote {
                     let trimmed = model_id.trim();
                     if trimmed.is_empty()
@@ -2447,7 +2504,11 @@ pub fn form(s: Studio, height: Signal<f32>) -> View {
         }
     };
 
+    let submitting = signal(false);
     let can_submit = move || {
+        if submitting.get() {
+            return false;
+        }
         if tab.get() == 0 {
             let p = &CLOUD_PRESETS[preset_idx.get()];
             let endpoint_ok = p.adapter != "custom" || endpoint(&addr.get()).is_ok();
@@ -2859,18 +2920,21 @@ pub fn form(s: Studio, height: Signal<f32>) -> View {
                 .border_color(rgb(t.line))
                 .px(px(20.))
                 .py(px(12.))
-                .child(secondary("取消", move || s.modal.set(None)))
+                .child(secondary("取消", move || s.modal.set(None)).disabled(move || submitting.get()))
                 .child(
                     action("提交添加", move || {
                         if !untracked(can_submit) {
                             return;
                         }
+                        submitting.set(true);
                         if tab.get_untracked() == 0 {
                             if let Err(e) = submit_cloud() {
                                 error.set(e);
+                                submitting.set(false);
                             }
                         } else {
                             submit_agent();
+                            submitting.set(false);
                         }
                     })
                     .h(px(30.))
@@ -2881,7 +2945,13 @@ pub fn form(s: Studio, height: Signal<f32>) -> View {
                     .opacity(move || if can_submit() { 1.0_f32 } else { 0.45 })
                     .child(
                         text(move || {
-                            crate::i18n::t(if tab.get() == 1 {
+                            crate::i18n::t(if submitting.get() {
+                                if tab.get() == 1 {
+                                    "正在连接 Agent…"
+                                } else {
+                                    "正在添加…"
+                                }
+                            } else if tab.get() == 1 {
                                 "添加并连接"
                             } else {
                                 "添加"
@@ -3027,6 +3097,40 @@ pub(crate) mod tests {
                 .insert(Task::Translate.usage().into(), "example".into());
         }));
         assert!(!p.style.translate);
+    }
+
+    #[test]
+    fn switch_execution_preserves_ocr_choice_and_excludes_acp_from_subtitles() {
+        let mut p = Preferences::default();
+        p.ocr_model = "plugin:ocr-demo:abc:default".into();
+        p.services.push(Service {
+            id: "acp-agent".into(),
+            endpoint: "acp:codex".into(),
+            model: "codex".into(),
+            ..Default::default()
+        });
+        p.services.push(Service {
+            id: "cloud-llm".into(),
+            endpoint: "https://example.org/v1".into(),
+            model: "demo".into(),
+            ..Default::default()
+        });
+        p.selection
+            .routes
+            .insert(DEFAULT_MODEL.into(), "acp-agent".into());
+        p.switch_execution(ExecutionMode::Local, INSTALLED);
+        assert!(p.ocr_model.is_empty());
+        p.switch_execution(ExecutionMode::Custom, INSTALLED);
+        assert_eq!(p.ocr_model, "plugin:ocr-demo:abc:default");
+        p.switch_execution(ExecutionMode::Cloud, INSTALLED);
+        assert_eq!(
+            p.service(Task::Translate).map(|s| s.id.as_str()),
+            Some("cloud-llm")
+        );
+        assert_eq!(
+            p.service(Task::Optimize).map(|s| s.id.as_str()),
+            Some("cloud-llm")
+        );
     }
     #[test]
     fn execution_cloud_pauses_recording_and_never_falls_back_to_local() {

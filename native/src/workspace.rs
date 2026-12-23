@@ -583,7 +583,50 @@ fn workspace_body(
                                 .items_center()
                                 .mb(px(20.))
                                 .child(search::mark(
-                                    if page == Models && selected == crate::provider::CUSTOM_TAB {
+                                    if page == Models && selected == crate::plugins::TAB {
+                                        view().child(dynamic(move || {
+                                            if let Some(pid) = s
+                                                .active_custom_provider
+                                                .get()
+                                                .and_then(|k| k.strip_prefix("plugin:").map(str::to_owned))
+                                            {
+                                                let name = s
+                                                    .prefs
+                                                    .with(|p| {
+                                                        p.extensions
+                                                            .iter()
+                                                            .find(|e| e.id == pid)
+                                                            .map(|e| {
+                                                                if !e.display_name.trim().is_empty()
+                                                                {
+                                                                    e.display_name.clone()
+                                                                } else {
+                                                                    e.provider.clone()
+                                                                }
+                                                            })
+                                                    })
+                                                    .or_else(|| {
+                                                        s.plugins.installed_name(&pid)
+                                                    })
+                                                    .unwrap_or_else(|| pid.clone());
+                                                return view()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap(px(12.))
+                                                    .child(crate::provider::brand(
+                                                        &format!("plugin:{pid}"),
+                                                        18.,
+                                                    ))
+                                                    .child(
+                                                        raw_line(name, 18., theme().fg)
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .min_w(px(0.))
+                                                            .truncate(),
+                                                    );
+                                            }
+                                            view().child(heading(panels::title(page, selected, true)))
+                                        }))
+                                    } else if page == Models && selected == crate::provider::CUSTOM_TAB {
                                         view().child(dynamic(move || {
                                             let current = s.active_custom_provider.get().and_then(|cid| {
                                                 s.prefs.with(|p| {
@@ -689,6 +732,24 @@ fn workspace_body(
                                         },
                                     ))
                                 })
+                                .when(
+                                    page == Models
+                                        && crate::provider::provider(selected).is_some_and(
+                                            |(id, _)| crate::provider::is_removable_builtin(id),
+                                        ),
+                                    |v| {
+                                        let id = crate::provider::provider(selected).unwrap().0;
+                                        v.child(tool(
+                                            "移除供应商",
+                                            "M4 6h16M9 6V3h6v3m-9 0 1 15h10l1-15m-8 4v7m4-7v7",
+                                            move || {
+                                                s.pending_remove_provider.set(Some(id.to_owned()));
+                                                s.modal
+                                                    .set(Some(crate::provider::REMOVE_DIALOG));
+                                            },
+                                        ))
+                                    },
+                                )
                                 .when(page == Dictation && selected == 3, |v| {
                                     v.child(switch("本地规则",move||s.prefs.with(|p|p.rules),move||s.prefs.update(|p|p.rules=!p.rules)))
                                 })
@@ -715,7 +776,13 @@ fn workspace_body(
                                     }))
                                 })
                                 .when(page == Models && selected == crate::plugins::TAB, |v| {
-                                    v.child(crate::plugins::actions(s))
+                                    v.child(when(
+                                        move || {
+                                            s.active_custom_provider
+                                                .with(|k| !k.as_deref().is_some_and(|s| s.starts_with("plugin:")))
+                                        },
+                                        move || crate::plugins::actions(s),
+                                    ))
                                 })
                                 .when(page == Models && selected == 1, |v| {
                                     v.child(panels::model_actions(s))
@@ -1089,12 +1156,19 @@ fn is_error_toast(msg: &str) -> bool {
 }
 
 fn unified_update_counts(s: Studio) -> (bool, usize, usize) {
-    let app_avail = s.update_check.with(|u| u.available.is_some());
+    let snap = s.update_check.get();
+    let app_avail = s.prefs.with(|p| {
+        snap.available.as_ref().is_some_and(|r| {
+            p.updater.ignored_app_version != r.version
+                || snap.downloading
+                || snap.ready_path.is_some()
+        })
+    });
     let installed = s.installed.get();
     let model_n = s
         .prefs
         .with(|p| s.downloads.visible_update_count(p, installed));
-    let plugin_n = s.plugins.update_count();
+    let plugin_n = s.prefs.with(|p| s.plugins.update_count(p));
     (app_avail, model_n, plugin_n)
 }
 
@@ -1314,17 +1388,9 @@ fn update_floating_card(s: Studio, dismissed: Signal<bool>) -> AnyElement {
                     .justify_end()
                     .gap(px(6.))
                     .child(secondary("稍后", move || dismissed.set(true)))
-                    .child(button("去查看", true, move || {
+                    .child(button("查看更新", true, move || {
                         dismissed.set(true);
-                        if app_avail {
-                            s.modal.set(Some(crate::settings_ext::UPDATE_DIALOG));
-                        } else if plugin_n > 0 {
-                            if s.try_go(Models) {
-                                s.tab.set(crate::plugins::TAB);
-                            }
-                        } else if s.try_go(Models) {
-                            s.tab.set(1);
-                        }
+                        s.modal.set(Some(crate::settings_ext::UPDATE_DIALOG));
                     })),
             )
             .into_element()
@@ -1585,15 +1651,7 @@ fn toolbar(s: Studio, page: Page, mode: Layout, _short: bool) -> View {
                             .when(has_upd, |v| {
                                 v.child(
                                     action("有更新", move || {
-                                        if app_avail {
-                                            s.modal.set(Some(crate::settings_ext::UPDATE_DIALOG));
-                                        } else if plugin_n > 0 {
-                                            if s.try_go(Models) {
-                                                s.tab.set(crate::plugins::TAB);
-                                            }
-                                        } else if s.try_go(Models) {
-                                            s.tab.set(1);
-                                        }
+                                        s.modal.set(Some(crate::settings_ext::UPDATE_DIALOG));
                                     })
                                     .h(px(24.))
                                     .px(px(8.))
@@ -1833,7 +1891,12 @@ fn nodes(
                                             name,
                                             active,
                                             glyph(art, color, 15.),
-                                            move || select(id),
+                                            move || {
+                                                if page == Models && id == crate::plugins::TAB {
+                                                    s.active_custom_provider.set(None);
+                                                }
+                                                select(id)
+                                            },
                                         )
                                         .when(cfg!(windows) && page == Dictation && id == 7, |v| {
                                             #[cfg(windows)]
@@ -2548,10 +2611,7 @@ pub fn dialog(s: Studio) -> AnyElement {
         let reset_data_modal = (page, tab) == crate::settings_ext::RESET_DATA_DIALOG;
         let delete_profile_modal = (page, tab) == crate::profile_panel::DELETE_DIALOG;
         let trial_perm_modal = (page, tab) == crate::demo::TRIAL_PERM_DIALOG;
-        #[cfg(windows)]
         let ocr_confirm_modal = (page, tab) == crate::picker::OCR_CONFIRM_DIALOG;
-        #[cfg(not(windows))]
-        let ocr_confirm_modal = false;
         let title = match (page, tab) {
             (Settings, 1) => "环境状态",
             (Settings, 2) => "选择提示音",
@@ -2563,7 +2623,6 @@ pub fn dialog(s: Studio) -> AnyElement {
             crate::settings_ext::RESET_DATA_DIALOG => "确认重置全部数据",
             crate::profile_panel::DELETE_DIALOG => "确认删除听写方案",
             crate::demo::TRIAL_PERM_DIALOG => "开启权限即可试说",
-            #[cfg(windows)]
             crate::picker::OCR_CONFIRM_DIALOG => "确认使用第三方 OCR",
             (Captions, 6) => "请在 OBS 中调整字幕位置",
             (Captions, 4) => "实时字幕词语过滤",
@@ -2788,14 +2847,7 @@ pub fn dialog(s: Studio) -> AnyElement {
                                     } else if trial_perm_modal {
                                         crate::demo::trial_permission_dialog(s)
                                     } else if ocr_confirm_modal {
-                                        #[cfg(windows)]
-                                        {
-                                            crate::picker::ocr_confirm_dialog(s)
-                                        }
-                                        #[cfg(not(windows))]
-                                        {
-                                            view()
-                                        }
+                                        crate::picker::ocr_confirm_dialog(s)
                                     } else if page == Settings {
                                         about::environment(s)
                                     } else if guide {

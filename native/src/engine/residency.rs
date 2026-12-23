@@ -629,7 +629,7 @@ pub(crate) fn watch(s: Studio) {
                 break;
             }
             let busy = s.busy.try_get().flatten().is_some()
-                || s.downloads.progress.try_get().flatten().is_some();
+                || s.downloads.try_any_active();
             if busy && plan.releases.is_empty() && RELEASE.lock().expect("释放队列锁").is_empty()
             {
                 continue;

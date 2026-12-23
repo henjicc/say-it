@@ -89,20 +89,17 @@ pub fn refresh_apps(
         );
         return;
     }
-    #[cfg(windows)]
-    {
-        loading.set(true);
-        error.set(String::new());
-        spawn(async move {
-            let result = nsh_core::element::blocking(crate::scene_settings::running_apps).await;
-            loading.set(false);
-            match result {
-                Ok(Ok(names)) => apply(names),
-                Ok(Err(e)) => error.set(e),
-                Err(e) => error.set(format!("读取正在运行的软件失败：{e:?}")),
-            }
-        });
-    }
+    loading.set(true);
+    error.set(String::new());
+    spawn(async move {
+        let result = nsh_core::element::blocking(crate::scene_settings::running_apps).await;
+        loading.set(false);
+        match result {
+            Ok(Ok(names)) => apply(names),
+            Ok(Err(e)) => error.set(e),
+            Err(e) => error.set(format!("读取正在运行的软件失败：{e:?}")),
+        }
+    });
 }
 
 pub fn browse_app(s: Studio, error: Signal<String>, apply: impl FnOnce(&str) + 'static) {
@@ -531,16 +528,14 @@ pub fn dialog(s: Studio) -> View {
                         .child(glyph(FOLDER, t.fg, 14.))
                         .child(line("选择程序", 12., t.fg)),
                 )
-                .when(cfg!(windows), |v| {
-                    v.child(
-                        tool("刷新正在运行的软件", REFRESH, move || {
-                            edit.refresh()
-                        })
-                        .w(px(26.))
-                        .h(px(26.))
-                        .disabled(move || edit.loading.get()),
-                    )
-                })
+                .child(
+                    tool("刷新正在运行的软件", REFRESH, move || {
+                        edit.refresh()
+                    })
+                    .w(px(26.))
+                    .h(px(26.))
+                    .disabled(move || edit.loading.get()),
+                )
                 .child(when(
                     move || s.prefs.with(|p| !p.scene_overrides.is_empty()),
                     move || button("恢复默认", false, move || reset.set(true)),
