@@ -136,55 +136,67 @@ jobs:
             .join('&');
 
           const emptyHash = crypto.createHash('sha256').update('').digest('hex');
-          const acsHeaders = {
-            'x-acs-action': 'PurgeCaches',
-            'x-acs-content-sha256': emptyHash,
-            'x-acs-date': new Date().toISOString().replace(/\.\d{3}Z$/, 'Z'),
-            'x-acs-signature-nonce': crypto.randomUUID(),
-            'x-acs-version': '2024-09-10',
-          };
-          const signedMap = { host, ...acsHeaders };
-          const headerKeys = Object.keys(signedMap).sort();
-          const canonicalHeaders = headerKeys.map((k) => `${k}:${signedMap[k]}\n`).join('');
-          const signedHeaders = headerKeys.join(';');
-          const canonicalRequest = [
-            'POST',
-            '/',
-            canonicalQuery,
-            canonicalHeaders,
-            signedHeaders,
-            emptyHash,
-          ].join('\n');
-          const stringToSign =
-            'ACS3-HMAC-SHA256\n' +
-            crypto.createHash('sha256').update(canonicalRequest, 'utf8').digest('hex');
-          const signature = crypto
-            .createHmac('sha256', accessKeySecret)
-            .update(stringToSign, 'utf8')
-            .digest('hex');
+          const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
           (async () => {
-            const res = await fetch(`https://${host}/?${canonicalQuery}`, {
-              method: 'POST',
-              headers: {
-                ...acsHeaders,
-                Accept: 'application/json',
-                Authorization: `ACS3-HMAC-SHA256 Credential=${accessKeyId},SignedHeaders=${signedHeaders},Signature=${signature}`,
-              },
-              signal: AbortSignal.timeout(15000),
-            });
-            const text = await res.text();
-            if (!res.ok) {
-              console.error(`ESA PurgeCaches failed (${res.status}): ${text}`);
-              process.exit(1);
+            for (let attempt = 1; attempt <= 3; attempt++) {
+              const acsHeaders = {
+                'x-acs-action': 'PurgeCaches',
+                'x-acs-content-sha256': emptyHash,
+                'x-acs-date': new Date().toISOString().replace(/\.\d{3}Z$/, 'Z'),
+                'x-acs-signature-nonce': crypto.randomUUID(),
+                'x-acs-version': '2024-09-10',
+              };
+              const signedMap = { host, ...acsHeaders };
+              const headerKeys = Object.keys(signedMap).sort();
+              const canonicalHeaders = headerKeys.map((k) => `${k}:${signedMap[k]}\n`).join('');
+              const signedHeaders = headerKeys.join(';');
+              const canonicalRequest = [
+                'POST',
+                '/',
+                canonicalQuery,
+                canonicalHeaders,
+                signedHeaders,
+                emptyHash,
+              ].join('\n');
+              const stringToSign =
+                'ACS3-HMAC-SHA256\n' +
+                crypto.createHash('sha256').update(canonicalRequest, 'utf8').digest('hex');
+              const signature = crypto
+                .createHmac('sha256', accessKeySecret)
+                .update(stringToSign, 'utf8')
+                .digest('hex');
+
+              try {
+                const res = await fetch(`https://${host}/?${canonicalQuery}`, {
+                  method: 'POST',
+                  headers: {
+                    ...acsHeaders,
+                    Accept: 'application/json',
+                    Authorization: `ACS3-HMAC-SHA256 Credential=${accessKeyId},SignedHeaders=${signedHeaders},Signature=${signature}`,
+                  },
+                  signal: AbortSignal.timeout(15000),
+                });
+                const text = await res.text();
+                if (res.ok) {
+                  const data = JSON.parse(text);
+                  console.log(`ESA 缓存刷新已提交：TaskId=${data.TaskId || ''} RequestId=${data.RequestId || ''}`);
+                  await sleep(3000);
+                  return;
+                }
+                if (res.status < 500 && res.status !== 429) {
+                  console.error(`ESA PurgeCaches failed (${res.status}): ${text}`);
+                  process.exit(1);
+                }
+                console.warn(`ESA PurgeCaches attempt ${attempt} HTTP ${res.status}: ${text}`);
+              } catch (err) {
+                console.warn(`ESA PurgeCaches attempt ${attempt} error:`, err?.cause?.code || err?.message || err);
+              }
+              if (attempt < 3) await sleep(attempt * 2000);
             }
-            const data = JSON.parse(text);
-            console.log(`ESA 缓存刷新已提交：TaskId=${data.TaskId || ''} RequestId=${data.RequestId || ''}`);
-            await new Promise((r) => setTimeout(r, 3000));
-          })().catch((err) => {
-            console.error('ESA PurgeCaches error:', err);
+            console.error('ESA PurgeCaches failed after 3 attempts');
             process.exit(1);
-          });
+          })();
           EOF
 
       - name: 预热 ESA 边缘与静态资源缓存
