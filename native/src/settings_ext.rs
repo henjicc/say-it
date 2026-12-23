@@ -4583,28 +4583,20 @@ pub fn diagnostics_panel(s: Studio) -> View {
                                     timer(Duration::from_millis(delay_ms)).await;
                                 }
                                 let res = nsh_core::element::blocking(move || {
-                                    #[cfg(windows)]
-                                    {
-                                        let Some((hwnd, _)) = crate::context::top_external_window() else {
-                                            return Err("未检测到外部前台窗口".to_owned());
-                                        };
-                                        let ovr = match ocr_ovr.as_str() {
-                                            "" => None,
-                                            "__builtin__" => Some(""),
-                                            other => Some(other),
-                                        };
-                                        crate::context::debug_capture_window(
-                                            hwnd,
-                                            &prefs,
-                                            ovr,
-                                            side,
-                                        )
-                                    }
-                                    #[cfg(not(windows))]
-                                    {
-                                        let _ = (prefs, ocr_ovr, side);
-                                        Err("当前平台暂不支持前台上下文实时抓拍".to_owned())
-                                    }
+                                    let Some((hwnd, _)) = crate::context::top_external_window() else {
+                                        return Err("未检测到外部前台窗口".to_owned());
+                                    };
+                                    let ovr = match ocr_ovr.as_str() {
+                                        "" => None,
+                                        "__builtin__" => Some(""),
+                                        other => Some(other),
+                                    };
+                                    crate::context::debug_capture_window(
+                                        hwnd,
+                                        &prefs,
+                                        ovr,
+                                        side,
+                                    )
                                 })
                                 .await;
                                 cap_busy.try_set(false);
@@ -4630,6 +4622,14 @@ pub fn diagnostics_panel(s: Studio) -> View {
                             if cap_hotkey.get() {
                                 let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
                                 crate::context::set_context_debug_hotkey_tx(Some(tx));
+                                #[cfg(target_os = "macos")]
+                                let _ = desk::register_global_shortcut("ctrl+shift+f8", move || {
+                                    if !s.exiting.get()
+                                        && s.recording_key.get_untracked().is_none()
+                                    {
+                                        let _ = crate::context::try_trigger_context_debug_hotkey();
+                                    }
+                                });
                                 spawn(async move {
                                     while rx.recv().await.is_some() {
                                         run_capture(0);

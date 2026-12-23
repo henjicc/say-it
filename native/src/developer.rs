@@ -105,28 +105,22 @@ static DEV_API_STATE: OnceLock<Arc<Mutex<DevApiSnapshot>>> = OnceLock::new();
 static DEV_API_HANDLE: OnceLock<DevApiHandle> = OnceLock::new();
 static DEV_API_ENABLED: AtomicBool = AtomicBool::new(false);
 
-#[cfg(windows)]
 pub(crate) const PREVIEW_ANSWER_SESSION_ID: &str = "__sayit_dev_preview__";
-#[cfg(windows)]
 static PREVIEW_ORB: AtomicBool = AtomicBool::new(false);
-#[cfg(windows)]
 static PREVIEW_ORB_MENU: AtomicBool = AtomicBool::new(false);
 
 pub(crate) fn set_api_enabled(enabled: bool) {
     DEV_API_ENABLED.store(enabled, Ordering::Release);
 }
 
-#[cfg(windows)]
 pub(crate) fn is_orb_preview() -> bool {
     PREVIEW_ORB.load(Ordering::Acquire)
 }
 
-#[cfg(windows)]
 pub(crate) fn is_orb_menu_preview() -> bool {
     PREVIEW_ORB_MENU.load(Ordering::Acquire)
 }
 
-#[cfg(windows)]
 pub(crate) fn clear_orb_menu_preview() {
     PREVIEW_ORB_MENU.store(false, Ordering::Release);
 }
@@ -902,9 +896,6 @@ impl Tools {
         self.audio.set(true);
     }
     pub fn trace(self, s: Studio, page: Page) -> Option<engine::trace::Trace> {
-        #[cfg(not(windows))]
-        let external = false;
-        #[cfg(windows)]
         let external = s.output.get_untracked().is_some();
         if s.preview
             || !s.developer.get_untracked()
@@ -1658,10 +1649,9 @@ fn smart(s: Studio) -> View {
         }))
 }
 
-#[cfg(windows)]
 mod native_preview {
     use super::*;
-    use crate::native_win::host;
+    use crate::overlay_host as host;
     use sayit_overlay_core::{
         answer::{AnswerView, Command as AnswerCommand, MotionKind, Turn},
         geom::PxRect,
@@ -1704,7 +1694,7 @@ mod native_preview {
         }
         stop_all(s);
         let round = TEST_ROUND.fetch_add(1, Ordering::AcqRel) + 1;
-        let (_mon, work, dpi) = crate::orb::primary_monitor_metrics();
+        let (work, _mon, dpi) = crate::orb::primary_monitor_metrics();
         let scale = (dpi as f32 / 96.0).max(1.0);
         match window {
             "indicator" => {
@@ -1996,7 +1986,6 @@ fn windows(s: Studio) -> View {
     let showing = signal(None::<(&'static str, &'static str)>);
     let err_msg = signal(String::new());
 
-    #[cfg(windows)]
     cleanup(move || {
         if !s.preview {
             native_preview::stop_all(s);
@@ -2011,126 +2000,44 @@ fn windows(s: Studio) -> View {
             .child(line(grp.hint, 12., t.subtle).pb(px(8.)))
             .child(
                 view().flex_row().flex_wrap().gap(px(8.)).children(
-                    grp.scenes
-                        .iter()
-                        .filter(|(sc, _)| cfg!(windows) || win_key != "recorder" || *sc != "systemLost")
-                        .map(move |&(scene_key, label)| {
-                            dynamic(move || {
-                                let select = move || {
-                                    err_msg.set(String::new());
-                                    #[cfg(windows)]
-                                    if !s.preview {
-                                        if let Err(e) = native_preview::show(s, win_key, scene_key) {
-                                            err_msg.set(e);
-                                            return;
-                                        }
+                    grp.scenes.iter().map(move |&(scene_key, label)| {
+                        dynamic(move || {
+                            let select = move || {
+                                err_msg.set(String::new());
+                                if !s.preview {
+                                    if let Err(e) = native_preview::show(s, win_key, scene_key) {
+                                        err_msg.set(e);
+                                        return;
                                     }
-                                    showing.set(Some((win_key, scene_key)));
-                                };
-                                if showing.get() == Some((win_key, scene_key)) {
-                                    button(label, true, select).h(px(28.))
-                                } else {
-                                    secondary(label, select).h(px(28.))
                                 }
-                            })
-                        }),
+                                showing.set(Some((win_key, scene_key)));
+                            };
+                            if showing.get() == Some((win_key, scene_key)) {
+                                button(label, true, select).h(px(28.))
+                            } else {
+                                secondary(label, select).h(px(28.))
+                            }
+                        })
+                    }),
                 ),
             );
     }
-    body = body
-        .child(when(
-            move || !err_msg.with(String::is_empty),
-            move || line(err_msg.get(), 12., t.err).mt(px(12.)),
-        ))
-        .child(
-            view()
-                .items_start()
-                .mt(px(20.))
-                .child(button("收起", false, move || {
-                    err_msg.set(String::new());
-                    showing.set(None);
-                    #[cfg(windows)]
-                    if !s.preview {
-                        native_preview::stop_all(s);
-                    }
-                })),
-        );
-
-    #[cfg(windows)]
-    {
-        body
-    }
-    #[cfg(not(windows))]
-    {
-        if s.preview {
-            return body;
-        }
-        body.child(dynamic(move || {
-            let Some((win_key, scene_key)) = showing.get() else {
-                return view().into_element();
-            };
-            let (w, h) = match win_key {
-                "indicator" => (160., 36.),
-                "orb" => (48., 48.),
-                "subtitle" => (720., 120.),
-                "recorder" => (208., 36.),
-                "answer" => (420., 320.),
-                _ => (280., 320.),
-            };
-            let mut attrs = WindowAttributes::default();
-            attrs.level = Some(WindowLevel::Floating);
-            attrs.activate = Some(false);
-            attrs.transparent = Some(true);
-            attrs.resizable = Some(false);
-            let mut bar = nsh_core::desktop::TitleBarOptions::default();
-            bar.style = nsh_core::desktop::TitleBarStyle::Hidden;
-            attrs.title_bar = Some(bar);
-            desk::window()
-                .id(format!("preview-{win_key}-{scene_key}"))
-                .title(crate::i18n::t("窗口测试").into_owned())
-                .kind(WindowKind::Panel)
-                .attributes(attrs)
-                .default_size(size(px(w), px(h)))
-                .open(true)
-                .on_open_change(move |e| {
-                    if !e.open && showing.get_untracked() == Some((win_key, scene_key)) {
-                        showing.set(None)
-                    }
-                })
-                .content(move || {
-                    let sample = Studio::new(false);
-                    sample.prefs.set(s.prefs.get_untracked());
-                    sample
-                        .peaks
-                        .set(std::array::from_fn(|i| (i * 7 % 11) as f32 / 14.));
-                    sample.elapsed.set(75200);
-                    sample.prefs.update(|p| p.style.translate = scene_key == "translated");
-                    let child = match win_key {
-                        "indicator" => demo::live_capsule(sample),
-                        "orb" => orb_button(sample, 44., scene_key == "recording", move || {
-                            showing.set(None)
-                        }),
-                        "subtitle" => workspace::caption(sample),
-                        "recorder" => workspace::recorder(sample).pointer_events(PointerEvents::None),
-                        _ => view()
-                            .p(px(14.))
-                            .rounded(px(10.))
-                            .border_1()
-                            .border_color(rgb(theme().edge))
-                            .bg(rgb(theme().overlay))
-                            .child(line(format!("{win_key} · {scene_key}"), 13., theme().fg)),
-                    };
-                    view()
-                        .flex_1()
-                        .items_center()
-                        .justify_center()
-                        .window_drag(true)
-                        .on_press(move || showing.set(None))
-                        .child(child)
-                })
-                .into_element()
-        }))
-    }
+    body.child(when(
+        move || !err_msg.with(String::is_empty),
+        move || line(err_msg.get(), 12., t.err).mt(px(12.)),
+    ))
+    .child(
+        view()
+            .items_start()
+            .mt(px(20.))
+            .child(button("收起", false, move || {
+                err_msg.set(String::new());
+                showing.set(None);
+                if !s.preview {
+                    native_preview::stop_all(s);
+                }
+            })),
+    )
 }
 
 pub fn page(s: Studio, tab: usize) -> View {

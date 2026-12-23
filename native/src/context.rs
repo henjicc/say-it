@@ -3,21 +3,16 @@ use crate::{
     smart_prompt::ACTIVE_APP_CONTEXT_PLACEHOLDER,
 };
 
-#[cfg(windows)]
 #[path = "../../src-tauri/src/active_app_context/blocked.rs"]
 mod blocked;
-#[cfg(windows)]
 #[path = "../../src-tauri/src/active_app_context/redact.rs"]
 mod redact;
-#[cfg(windows)]
 mod model {
     pub(super) use crate::ocr::OcrTextBlock;
     pub(crate) const DEFAULT_MAX_CAPTURE_SIDE: u32 = 1_600;
 }
-#[cfg(windows)]
 #[path = "../../src-tauri/src/active_app_context/cursor_overlay.rs"]
 mod cursor_overlay;
-#[cfg(windows)]
 #[path = "../../src-tauri/src/active_app_context/ocr_layout.rs"]
 mod ocr_layout;
 #[cfg(windows)]
@@ -49,7 +44,6 @@ impl Preferences {
             }
         }
     }
-    #[cfg(windows)]
     pub fn extend_context_blocks<'a>(&mut self, apps: impl Iterator<Item = &'a str>) {
         for name in apps.map(blocked::normalized_app_stem) {
             if !self.context_blocked(&name) {
@@ -58,7 +52,6 @@ impl Preferences {
         }
     }
 
-    #[cfg(windows)]
     pub(crate) fn context_blocked(&self, app: &str) -> bool {
         if app.trim().is_empty() {
             return true;
@@ -69,7 +62,6 @@ impl Preferences {
         blocked::is_blocked_app_name(app, &self.context_blocked_apps)
     }
 
-    #[cfg(windows)]
     pub(crate) fn permits_window_ocr(&self, app: &str) -> bool {
         matches!(
             self.read_context,
@@ -100,7 +92,6 @@ impl Preferences {
     }
 }
 
-#[cfg(windows)]
 pub(crate) fn sensitive(app: &str) -> bool {
     app.trim().is_empty() || blocked::is_blocked_app_name(app, &[])
 }
@@ -247,7 +238,6 @@ pub(crate) fn top_external_window() -> Option<(isize, Option<String>)> {
     state.found
 }
 
-#[cfg(windows)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ScreenCaptureTarget {
     pub hwnd: isize,
@@ -591,13 +581,11 @@ pub(crate) fn capture_screen_data_url(
     )))
 }
 
-#[cfg(windows)]
 pub(crate) enum WindowOcrStage {
     Ready(Option<String>),
     DeferredPlugin(image::DynamicImage),
 }
 
-#[cfg(windows)]
 fn blocks_to_window_text(blocks: Vec<crate::ocr::OcrTextBlock>) -> Option<String> {
     let lines = ocr_layout::finalize_blocks(blocks);
     let mut text = String::new();
@@ -647,7 +635,6 @@ pub(crate) fn capture_or_recognize_window(
     ))
 }
 
-#[cfg(windows)]
 pub(crate) fn finalize_plugin_window_ocr(
     spec: &crate::engine::cloud::PluginOcrSpec,
     image: &image::DynamicImage,
@@ -668,7 +655,6 @@ pub(crate) fn finalize_plugin_window_ocr(
     }
 }
 
-#[cfg(windows)]
 pub(crate) fn window_text(
     p: &Preferences,
     app: &str,
@@ -732,7 +718,6 @@ pub(crate) fn try_trigger_context_debug_hotkey() -> bool {
     false
 }
 
-#[cfg(windows)]
 fn draw_ocr_boxes(rgba: &mut image::RgbaImage, blocks: &[crate::ocr::OcrTextBlock]) {
     let (w, h) = rgba.dimensions();
     if w < 4 || h < 4 {
@@ -884,6 +869,326 @@ pub(crate) fn debug_capture_window(
             .resize(960, 960, image::imageops::FilterType::Triangle)
     } else {
         captured.image.clone()
+    };
+    let mut rgba = thumb.to_rgba8();
+    out.preview_aspect = (rgba.width() as f32 / rgba.height().max(1) as f32).clamp(0.5, 3.0);
+    draw_ocr_boxes(&mut rgba, &blocks);
+    let mut png = Vec::new();
+    let encoder = image::codecs::png::PngEncoder::new_with_quality(
+        &mut png,
+        image::codecs::png::CompressionType::Fast,
+        image::codecs::png::FilterType::Adaptive,
+    );
+    if image::DynamicImage::ImageRgba8(rgba)
+        .write_with_encoder(encoder)
+        .is_ok()
+    {
+        use base64::Engine;
+        out.preview_data_url = Some(format!(
+            "data:image/png;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(&png)
+        ));
+    }
+    out.total_ms = started.elapsed().as_millis();
+    Ok(out)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn top_external_window() -> Option<(isize, Option<String>)> {
+    let own = std::process::id();
+    if let Ok(front) = crate::macos_native::frontmost_window()
+        && front.process_id != own
+        && front.window_id != 0
+    {
+        let name = if !front.app_name.trim().is_empty() {
+            front.app_name
+        } else {
+            front.process_name
+        };
+        return Some((front.window_id as isize, (!name.is_empty()).then_some(name)));
+    }
+    let list = crate::macos_native::running_apps().ok()?;
+    for w in list {
+        if w.process_id != own && w.window_id != 0 {
+            let name = if !w.app_name.trim().is_empty() {
+                w.app_name
+            } else {
+                w.process_name
+            };
+            return Some((w.window_id as isize, (!name.is_empty()).then_some(name)));
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn is_mac_window_sensitive(info: &crate::macos_native::MacWindowInfo) -> bool {
+    sensitive(&info.app_name)
+        || sensitive(&info.process_name)
+        || info.bundle_id.as_deref().is_some_and(sensitive)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn screen_target_from_hwnd(
+    window_id_raw: isize,
+    cursor: Option<(i32, i32)>,
+) -> Option<ScreenCaptureTarget> {
+    let wid = u32::try_from(window_id_raw).ok()?;
+    if wid == 0 {
+        return None;
+    }
+    let info = crate::macos_native::window_info(wid, 0).ok()?;
+    if info.process_id == 0 || info.process_id == std::process::id() {
+        return None;
+    }
+    if is_mac_window_sensitive(&info) {
+        return None;
+    }
+    let app_name = if !info.app_name.trim().is_empty() {
+        info.app_name
+    } else {
+        info.process_name
+    };
+    Some(ScreenCaptureTarget {
+        hwnd: wid as isize,
+        pid: info.process_id,
+        app_name,
+        cursor,
+    })
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn capture_screen_target() -> Option<ScreenCaptureTarget> {
+    let cursor = crate::macos_native::input_state()
+        .map(|st| (st.x.round() as i32, st.y.round() as i32));
+    if let Ok(front) = crate::macos_native::frontmost_window()
+        && front.process_id != std::process::id()
+        && front.window_id != 0
+        && let Some(t) = screen_target_from_hwnd(front.window_id as isize, cursor)
+    {
+        return Some(t);
+    }
+    top_external_window().and_then(|(wid, _)| screen_target_from_hwnd(wid, cursor))
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn capture_screen_data_url(
+    target: &ScreenCaptureTarget,
+) -> Result<Option<String>, String> {
+    let Ok(wid) = u32::try_from(target.hwnd) else {
+        return Ok(None);
+    };
+    if wid == 0 || target.pid == 0 {
+        return Ok(None);
+    }
+    let Ok(info) = crate::macos_native::window_info(wid, target.pid) else {
+        return Ok(None);
+    };
+    let live_name = if !info.app_name.trim().is_empty() {
+        &info.app_name
+    } else {
+        &info.process_name
+    };
+    if info.process_id != target.pid
+        || !live_name.eq_ignore_ascii_case(&target.app_name)
+        || is_mac_window_sensitive(&info)
+    {
+        return Ok(None);
+    }
+    if crate::macos_native::focused_input_is_secure(info.process_id).unwrap_or(true) {
+        return Ok(None);
+    }
+    let cap = crate::macos_native::capture_window(wid, 1280)?;
+    let img = image::load_from_memory(&cap.png)
+        .map_err(|e| format!("解码 macOS 窗口截图失败：{e}"))?;
+    let mut rgba = img.into_rgba8();
+    if let (Some((cx, cy)), Some(bounds)) = (target.cursor, crate::macos_native::window_bounds(wid))
+        && let Some((img_x, img_y)) = cursor_overlay::map_cursor_to_image(
+            (cx as f64, cy as f64),
+            bounds.x,
+            bounds.y,
+            bounds.width,
+            bounds.height,
+            rgba.width(),
+            rgba.height(),
+        )
+    {
+        cursor_overlay::draw_cursor_highlight_backdrop(&mut rgba, img_x, img_y);
+        cursor_overlay::draw_arrow_cursor(&mut rgba, img_x, img_y);
+    }
+    let mut png = Vec::new();
+    let encoder = image::codecs::png::PngEncoder::new_with_quality(
+        &mut png,
+        image::codecs::png::CompressionType::Fast,
+        image::codecs::png::FilterType::Adaptive,
+    );
+    image::DynamicImage::ImageRgba8(rgba)
+        .write_with_encoder(encoder)
+        .map_err(|e| format!("编码窗口截图失败：{e}"))?;
+    use base64::Engine;
+    Ok(Some(format!(
+        "data:image/png;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(&png)
+    )))
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn capture_or_recognize_window(
+    window_id_raw: isize,
+    app: &str,
+    defer_plugin: bool,
+    valid: impl Fn() -> bool,
+) -> Result<WindowOcrStage, &'static str> {
+    let Some(target) = screen_target_from_hwnd(window_id_raw, None) else {
+        return Ok(WindowOcrStage::Ready(None));
+    };
+    if !target.app_name.eq_ignore_ascii_case(app) || !valid() {
+        return Ok(WindowOcrStage::Ready(None));
+    }
+    let Ok(wid) = u32::try_from(window_id_raw) else {
+        return Ok(WindowOcrStage::Ready(None));
+    };
+    let cap = crate::macos_native::capture_window(wid, model::DEFAULT_MAX_CAPTURE_SIDE)
+        .map_err(|_| "无法读取当前窗口，已跳过看屏识词")?;
+    if !valid() || screen_target_from_hwnd(window_id_raw, None).as_ref() != Some(&target) {
+        return Ok(WindowOcrStage::Ready(None));
+    }
+    if defer_plugin {
+        let img = image::load_from_memory(&cap.png)
+            .map_err(|_| "解码窗口截图失败，已跳过看屏识词")?;
+        return Ok(WindowOcrStage::DeferredPlugin(img));
+    }
+    let blocks = crate::ocr::recognize_png(&cap.png)
+        .map_err(|_| "Apple Vision 识别失败，请检查屏幕录制权限")?;
+    Ok(WindowOcrStage::Ready(
+        blocks_to_window_text(blocks).filter(|_| valid()),
+    ))
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn debug_capture_window(
+    window_id_raw: isize,
+    prefs: &Preferences,
+    ocr_override: Option<&str>,
+    max_side: u32,
+) -> Result<ContextDebugCapture, String> {
+    let started = std::time::Instant::now();
+    let wid = u32::try_from(window_id_raw).map_err(|_| "无效窗口 ID")?;
+    let info = crate::macos_native::window_info(wid, 0)?;
+    let app_name = if !info.app_name.trim().is_empty() {
+        info.app_name.clone()
+    } else if !info.process_name.trim().is_empty() {
+        info.process_name.clone()
+    } else {
+        "未知软件".into()
+    };
+    let mut out = ContextDebugCapture {
+        app_name: app_name.clone(),
+        pid: info.process_id,
+        preview_aspect: 16.0 / 9.0,
+        ..Default::default()
+    };
+    if is_mac_window_sensitive(&info)
+        || prefs.context_blocked(&app_name)
+        || (!info.process_name.trim().is_empty() && prefs.context_blocked(&info.process_name))
+        || crate::macos_native::focused_input_is_secure(info.process_id).unwrap_or(true)
+    {
+        out.sensitive_blocked = true;
+        out.source = "敏感保护已拦截".into();
+        out.total_ms = started.elapsed().as_millis();
+        return Ok(out);
+    }
+    let clean = |raw: String| {
+        if prefs.allow_unredacted || raw.is_empty() {
+            raw
+        } else {
+            redact::redact_sensitive_text(&raw)
+        }
+    };
+    out.window_title = clean(info.window_title.unwrap_or_default());
+    let ax_start = std::time::Instant::now();
+    if let Ok(ax) = crate::macos_native::accessibility_context(info.process_id, 1200, true) {
+        if ax.secure {
+            out.sensitive_blocked = true;
+            out.source = "敏感保护已拦截".into();
+            out.uia_ms = ax_start.elapsed().as_millis();
+            out.total_ms = started.elapsed().as_millis();
+            return Ok(out);
+        }
+        out.selected_text = clean(ax.selected_text.unwrap_or_default());
+        out.focused_text = clean(ax.focused_text.unwrap_or_default());
+        out.caret_context = clean(ax.caret_context.unwrap_or_default());
+        out.document_text = clean(ax.visible_text.join("\n"));
+    }
+    out.uia_ms = ax_start.elapsed().as_millis();
+
+    let cap_start = std::time::Instant::now();
+    let side = max_side.clamp(1600, 4000);
+    let cap = crate::macos_native::capture_window(wid, side)
+        .map_err(|e| format!("窗口截图失败：{e}"))?;
+    let image = image::load_from_memory(&cap.png)
+        .map_err(|e| format!("解码窗口截图失败：{e}"))?;
+    out.capture_ms = cap_start.elapsed().as_millis();
+
+    let ocr_start = std::time::Instant::now();
+    let effective_ocr = ocr_override
+        .map(str::trim)
+        .unwrap_or(prefs.ocr_model.trim());
+    let mut source_label = if !out.focused_text.is_empty() || !out.selected_text.is_empty() {
+        "AX + ".to_owned()
+    } else {
+        String::new()
+    };
+    let mut eff_prefs = prefs.clone();
+    eff_prefs.ocr_model = effective_ocr.to_owned();
+    let plugin_label = eff_prefs
+        .ocr_plugins()
+        .find(|c| c.id == effective_ocr)
+        .map(|c| c.label)
+        .unwrap_or_else(|| effective_ocr.to_owned());
+    let cred_dir = crate::services::directory();
+    let blocks = if !effective_ocr.is_empty()
+        && let Ok(Some(spec)) = eff_prefs.selected_plugin_ocr(cred_dir.as_deref())
+    {
+        let cancel = crate::cancellation::CancellationFlag::new(false);
+        match crate::engine::cloud::recognize_plugin_ocr(&spec, &image, &cancel) {
+            Ok(b) => {
+                source_label.push_str(&plugin_label);
+                b
+            }
+            Err(_) => {
+                source_label.push_str(crate::ocr::LABEL);
+                source_label.push_str("（插件失败已回退）");
+                crate::ocr::recognize_png(&cap.png)
+                    .map_err(|e| format!("文字识别失败：{e}"))?
+            }
+        }
+    } else {
+        source_label.push_str(crate::ocr::LABEL);
+        crate::ocr::recognize_png(&cap.png).map_err(|e| format!("文字识别失败：{e}"))?
+    };
+    out.ocr_ms = ocr_start.elapsed().as_millis();
+    out.source = source_label;
+    out.visible_text = clean(blocks_to_window_text(blocks.clone()).unwrap_or_default());
+    out.ocr_blocks = blocks
+        .iter()
+        .map(|b| {
+            format!(
+                "[{:.2},{:.2}→{:.2},{:.2}] ({:.0}%) {}",
+                b.bounds.left,
+                b.bounds.top,
+                b.bounds.right,
+                b.bounds.bottom,
+                b.confidence * 100.0,
+                clean(b.text.clone())
+            )
+        })
+        .collect();
+
+    let thumb = if image.width().max(image.height()) > 960 {
+        image.resize(960, 960, image::imageops::FilterType::Triangle)
+    } else {
+        image
     };
     let mut rgba = thumb.to_rgba8();
     out.preview_aspect = (rgba.width() as f32 / rgba.height().max(1) as f32).clamp(0.5, 3.0);

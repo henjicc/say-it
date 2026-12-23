@@ -2441,9 +2441,7 @@ pub fn recorder(s: Studio) -> View {
                 .rounded_full()
                 .bg(move || -> AdaptiveColor {
                     rgb(
-                        if s.meters
-                            .with(|m| m[0].is_none() || cfg!(windows) && m[1].is_none())
-                        {
+                        if s.meters.with(|m| m[0].is_none() || m[1].is_none()) {
                             WARN
                         } else {
                             ERROR
@@ -2461,12 +2459,10 @@ pub fn recorder(s: Studio) -> View {
                 .flex_1(),
         )
         .child(meter(0, icon_path(Dictation)))
-        .when(cfg!(windows), |v| {
-            v.child(meter(
-                1,
-                "M11 5L6 9H2v6h4l5 4V5M15.54 8.46a5 5 0 0 1 0 7.07",
-            ))
-        })
+        .child(meter(
+            1,
+            "M11 5L6 9H2v6h4l5 4V5M15.54 8.46a5 5 0 0 1 0 7.07",
+        ))
         .child(
             action("停止录制", move || {
                 if s.busy.get_untracked() == Some((Transcript, Activity::Mic)) {
@@ -2532,10 +2528,9 @@ fn empty_media(s: Studio, page: Page, tab: usize) -> View {
     let hint = match (page, tab) {
         (Captions, 2) => "导入已有 SRT / VTT 字幕直接精修",
         (Captions, _) => "选择音视频后即可生成带时间轴的 SRT / VTT 字幕",
-        _ if recording && cfg!(windows) => {
+        _ if recording => {
             "正在录制会议音频（麦克风 + 系统音频），停止后将自动转写并呈现对话稿"
         }
-        _ if recording => "正在录制会议音频（麦克风），停止后将自动转写并呈现对话稿",
         _ => "上传会议/电话录音或开始实时录制，转写完成后可声文同步回听并生成 AI 纪要",
     };
     view()

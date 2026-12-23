@@ -1035,7 +1035,7 @@ fn profile_item(
                         };
                         let summary_text = s.prefs.with(|p| summarize(p, &prof));
                         let key_lbl = crate::shortcuts::format_key(&prof.shortcut_key);
-                        let mode_lbl = if cfg!(windows) && prof.shortcut_hold {
+                        let mode_lbl = if prof.shortcut_hold {
                             "长按"
                         } else {
                             "单击"
@@ -1252,7 +1252,7 @@ fn profile_item(
                                 }
                                 let key_lbl = crate::shortcuts::format_key(&prof.shortcut_key);
                                 if !key_lbl.is_empty() {
-                                    let mode = if cfg!(windows) && prof.shortcut_hold {
+                                    let mode = if prof.shortcut_hold {
                                         "长按"
                                     } else {
                                         "单击"

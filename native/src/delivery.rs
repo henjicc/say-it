@@ -1,9 +1,10 @@
-//! 外部窗口听写与助手文本交付：对齐正式版焦点校验（仅拦截密码框与已确认的非输入/只读控件，
-//! 对未暴露 ValuePattern/TextPattern 的 Electron/Chromium/自绘编辑器保守放行）与剪贴板兜底。
+//! 跨平台外部窗口听写与助手文本交付：对齐正式版焦点校验（仅拦截密码框与已确认的非输入/只读控件，
+//! 对未暴露辅助功能可写属性的 Electron/Chromium/自绘编辑器保守放行）与剪贴板兜底。
 use super::*;
 use crate::engine::{Event, Job};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
+#[cfg(windows)]
 use windows::{
     Win32::{
         Foundation::{BOOL, HWND, POINT, RECT},
@@ -40,15 +41,22 @@ use windows::{
     core::Interface,
 };
 
+#[cfg(windows)]
 const UIA_TIMEOUT_MS: u32 = 400;
+#[cfg(windows)]
 const MODIFIER_RELEASE_WAIT: Duration = Duration::from_millis(250);
+#[cfg(windows)]
 const MODIFIER_RELEASE_POLL: Duration = Duration::from_millis(10);
+#[cfg(windows)]
 const RAPID_CLICK_ANCESTOR_DEPTH: usize = 3;
+#[cfg(windows)]
 const RAPID_CLICK_RECT_TOLERANCE_PX: i32 = 8;
+#[cfg(windows)]
 const HIDDEN_PROXY_MAX_SIDE_PX: i32 = 12;
 
 /// 能确定不是输入框的纯交互控件；窗口、面板、文档、分组、文本、组合框与自定义控件中
 /// 可能承载自绘编辑器或终端（如 Electron/Chromium contenteditable、Monaco、TermControl），不判为不可输入。
+#[cfg(windows)]
 const NON_INPUT_CONTROL_TYPES: [UIA_CONTROLTYPE_ID; 19] = [
     UIA_ButtonControlTypeId,
     UIA_CheckBoxControlTypeId,
@@ -71,6 +79,7 @@ const NON_INPUT_CONTROL_TYPES: [UIA_CONTROLTYPE_ID; 19] = [
     UIA_TreeItemControlTypeId,
 ];
 
+#[cfg(windows)]
 const RAPID_CLICK_CHROME_CONTROL_TYPES: [UIA_CONTROLTYPE_ID; 6] = [
     UIA_HeaderControlTypeId,
     UIA_MenuBarControlTypeId,
@@ -112,6 +121,17 @@ fn should_trigger_rapid_click_input(verdict: InputHitEditability, cursor_is_ibea
     }
 }
 
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "macos")]
+pub use macos::{
+    assistant, capture_verified_input_target, local_window, reactivate_and_insert_verified, run,
+    submit_enter,
+};
+#[cfg(target_os = "macos")]
+pub(crate) use macos::{probe_target_editability, reinject_text, spawn_draft_observer};
+
+#[cfg(windows)]
 pub fn local_window() -> bool {
     let mut pid = 0;
     unsafe {
@@ -120,6 +140,7 @@ pub fn local_window() -> bool {
     pid == std::process::id()
 }
 
+#[cfg(windows)]
 fn is_own_overlay_window(window: HWND, process_id: u32) -> bool {
     if process_id != std::process::id() {
         return false;
@@ -128,12 +149,15 @@ fn is_own_overlay_window(window: HWND, process_id: u32) -> bool {
     (ex_style & (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0)) != 0
 }
 
+#[cfg(windows)]
 struct ComGuard(bool);
+#[cfg(windows)]
 impl ComGuard {
     fn init() -> Self {
         Self(unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() })
     }
 }
+#[cfg(windows)]
 impl Drop for ComGuard {
     fn drop(&mut self) {
         if self.0 {
@@ -142,6 +166,7 @@ impl Drop for ComGuard {
     }
 }
 
+#[cfg(windows)]
 fn create_uia_client() -> Option<IUIAutomation> {
     unsafe {
         if let Ok(automation2) =
@@ -157,11 +182,13 @@ fn create_uia_client() -> Option<IUIAutomation> {
     }
 }
 
+#[cfg(windows)]
 fn target_is_hung(target: Target) -> bool {
     let window = HWND(target.window as *mut _);
     !window.0.is_null() && unsafe { IsHungAppWindow(window).as_bool() }
 }
 
+#[cfg(windows)]
 fn target_window_has_win32_caret(target: Target) -> bool {
     let window = HWND(target.window as *mut _);
     if window.0.is_null() {
@@ -186,6 +213,7 @@ fn target_window_has_win32_caret(target: Target) -> bool {
     blinking || has_rect
 }
 
+#[cfg(windows)]
 fn live_focus_child_pid(window: HWND) -> Option<u32> {
     if window.0.is_null() {
         return None;
@@ -207,6 +235,7 @@ fn live_focus_child_pid(window: HWND) -> Option<u32> {
     (pid != 0).then_some(pid)
 }
 
+#[cfg(windows)]
 fn focused_process_matches(target: Target, focused_process_id: i32) -> bool {
     if focused_process_id <= 0 {
         return false;
@@ -232,6 +261,7 @@ fn focused_process_matches(target: Target, focused_process_id: i32) -> bool {
     resolved_pid != 0 && resolved_pid == focused_pid
 }
 
+#[cfg(windows)]
 fn focused_element_editability(target: Target, focused: &IUIAutomationElement) -> Option<bool> {
     unsafe {
         if !focused.CurrentIsEnabled().ok()?.as_bool() {
@@ -278,6 +308,7 @@ fn focused_element_editability(target: Target, focused: &IUIAutomationElement) -
 /// 单次 UIA 焦点探测：同时产出注入安全裁决与可选的焦点控件句柄，避免重复跨进程 COM 查询；
 /// UIA 初始化、焦点读取或 `CurrentIsPassword` 报错/超时一律闭锁返回 `Err`（交由剪贴板兜底），
 /// 仅在确认非密码框后对未暴露 `ValuePattern`/`TextPattern` 的自绘控件返回 `editable: None` 保守放行。
+#[cfg(windows)]
 fn probe_target_uia(
     target: Target,
 ) -> Result<
@@ -333,10 +364,12 @@ fn probe_target_uia(
     }
 }
 
+#[cfg(windows)]
 fn inspect_target_for_injection(target: Target) -> Result<TargetInjectionCheck, &'static str> {
     probe_target_uia(target).map(|(check, _)| check)
 }
 
+#[cfg(windows)]
 fn focus_field(client: &IUIAutomation, target: Target) -> Option<IUIAutomationElement> {
     unsafe {
         let field = client.GetFocusedElement().ok()?;
@@ -352,10 +385,12 @@ fn focus_field(client: &IUIAutomation, target: Target) -> Option<IUIAutomationEl
     }
 }
 
+#[cfg(windows)]
 fn inspect_focus_field(target: Target) -> Option<(IUIAutomation, IUIAutomationElement, ComGuard)> {
     probe_target_uia(target).ok().and_then(|(_, field)| field)
 }
 
+#[cfg(windows)]
 fn rect_contains_with_tolerance(rect: [i32; 4], x: i32, y: i32, tolerance: i32) -> bool {
     rect[2] > rect[0]
         && rect[3] > rect[1]
@@ -365,6 +400,7 @@ fn rect_contains_with_tolerance(rect: [i32; 4], x: i32, y: i32, tolerance: i32) 
         && y <= rect[3].saturating_add(tolerance)
 }
 
+#[cfg(windows)]
 fn rect_is_hidden_proxy(rect: [i32; 4], window_rect: Option<[i32; 4]>) -> bool {
     let width = rect[2] - rect[0];
     let height = rect[3] - rect[1];
@@ -383,6 +419,7 @@ fn rect_is_hidden_proxy(rect: [i32; 4], window_rect: Option<[i32; 4]>) -> bool {
     false
 }
 
+#[cfg(windows)]
 fn target_window_rect(target: Target) -> Option<[i32; 4]> {
     let window = HWND(target.window as *mut _);
     if window.0.is_null() {
@@ -394,6 +431,7 @@ fn target_window_rect(target: Target) -> Option<[i32; 4]> {
         .then_some([rect.left, rect.top, rect.right, rect.bottom])
 }
 
+#[cfg(windows)]
 fn rapid_click_element_editability(element: &IUIAutomationElement) -> Option<bool> {
     unsafe {
         if element.CurrentIsPassword().ok()?.as_bool() {
@@ -439,6 +477,7 @@ fn rapid_click_element_editability(element: &IUIAutomationElement) -> Option<boo
     }
 }
 
+#[cfg(windows)]
 fn resolve_focused_with_shallow_ancestors(
     automation: &IUIAutomation,
     focused: &IUIAutomationElement,
@@ -474,6 +513,7 @@ fn resolve_focused_with_shallow_ancestors(
     (None, None)
 }
 
+#[cfg(windows)]
 fn rapid_click_input_verdict(target: Target, position: (i32, i32)) -> InputHitEditability {
     if target_is_hung(target) {
         return InputHitEditability::Unknown;
@@ -573,6 +613,7 @@ fn delivered_text(text: &str) -> &str {
     text.trim_end_matches(['\r', '\n'])
 }
 
+#[cfg(windows)]
 fn field_value(field: &IUIAutomationElement, max_chars: usize) -> Option<String> {
     unsafe {
         let value = field
@@ -587,6 +628,7 @@ fn field_value(field: &IUIAutomationElement, max_chars: usize) -> Option<String>
     }
 }
 
+#[cfg(windows)]
 fn field_is(field: &IUIAutomationElement, expected: &str) -> bool {
     unsafe {
         field
@@ -596,6 +638,7 @@ fn field_is(field: &IUIAutomationElement, expected: &str) -> bool {
     }
 }
 
+#[cfg(windows)]
 pub(crate) fn spawn_draft_observer(
     epoch: std::sync::Arc<std::sync::atomic::AtomicU64>,
     expected_epoch: u64,
@@ -660,11 +703,13 @@ pub(crate) fn spawn_draft_observer(
         });
 }
 // UIA 范围和 COM 对象只在录音线程使用。只读取主动触发时的一段选区。
+#[cfg(windows)]
 struct Selection {
     range: IUIAutomationTextRange,
     text: String,
 }
 
+#[cfg(windows)]
 impl Selection {
     fn read(field: &IUIAutomationElement) -> Result<Self, &'static str> {
         const LIMIT: i32 = 12000;
@@ -694,6 +739,7 @@ impl Selection {
 }
 
 // 运行时 ID 区分共用 HWND 的输入框。只保留整数，COM 对象不跨录音线程。
+#[cfg(windows)]
 fn runtime_id(field: &IUIAutomationElement) -> Option<Vec<i32>> {
     use windows::Win32::System::Ole::*;
     let array = unsafe { field.GetRuntimeId().ok()? };
@@ -731,6 +777,7 @@ struct Anchor {
     field: Vec<i32>,
     offset: i32,
 }
+#[cfg(windows)]
 impl Anchor {
     fn read(
         field: &IUIAutomationElement,
@@ -789,6 +836,7 @@ impl Previous {
             && self.start.offset == anchor.offset
             && self.digest == <[u8; 32]>::from(Sha256::digest(text.as_bytes()))
     }
+    #[cfg(windows)]
     fn before(
         &self,
         target: Target,
@@ -822,6 +870,7 @@ impl Previous {
         Ok(Selection { range, text })
     }
 }
+#[cfg(windows)]
 fn remember(job: &Job, anchor: Option<Anchor>, text: &str) -> Result<(), String> {
     if let Some(previous) = anchor.and_then(|start| Previous::new(start, text, job.settings.paste))
     {
@@ -832,6 +881,7 @@ fn remember(job: &Job, anchor: Option<Anchor>, text: &str) -> Result<(), String>
     Ok(())
 }
 
+#[cfg(windows)]
 fn fallback_to_clipboard(job: &Job, delivered: &str, inject_error: &str) -> Result<bool, String> {
     if job.cancel.load(Ordering::Acquire) {
         return Err("已取消处理".into());
@@ -847,6 +897,7 @@ fn fallback_to_clipboard(job: &Job, delivered: &str, inject_error: &str) -> Resu
     }
 }
 
+#[cfg(windows)]
 fn deliver_or_fallback(
     job: &Job,
     target: Target,
@@ -863,6 +914,7 @@ fn deliver_or_fallback(
     }
 }
 
+#[cfg(windows)]
 pub(crate) fn probe_target_editability(target: Target) -> Option<bool> {
     let (check, _) = probe_target_uia(target).ok()?;
     if check.is_sensitive {
@@ -873,6 +925,7 @@ pub(crate) fn probe_target_editability(target: Target) -> Option<bool> {
 
 /// 浏览器 / Electron / PDF 等应用常不暴露 UIA TextPattern，在显式触发助手提问/选区编辑时
 /// 退回瞬态 `Ctrl+C` 抓取选区并在读取后立即恢复原剪贴板（对齐主分支 `capture_selection_for_target`）。
+#[cfg(windows)]
 fn capture_selection_via_clipboard(target: Target, cancel: &crate::cancellation::CancellationFlag) -> Option<String> {
     use windows_nsh::Win32::System::DataExchange::{
         CloseClipboard, GetClipboardData, GetClipboardSequenceNumber, OpenClipboard,
@@ -971,6 +1024,7 @@ fn capture_selection_via_clipboard(target: Target, cancel: &crate::cancellation:
     captured.filter(|s| !s.trim().is_empty())
 }
 
+#[cfg(windows)]
 pub fn assistant(
     mut job: Job,
     target: Target,
@@ -1208,6 +1262,7 @@ pub fn assistant(
 }
 
 // 只使用已验证编辑框的可见文字范围，不回退到剪贴板、全窗口或截图。
+#[cfg(windows)]
 fn visible_text(field: &IUIAutomationElement, budget: usize) -> Option<String> {
     unsafe {
         let ranges = field
@@ -1243,6 +1298,7 @@ fn visible_text(field: &IUIAutomationElement, budget: usize) -> Option<String> {
 
 // 只传递窗口和控件身份，UIA 接口始终留在创建它的线程。
 // 目标程序不响应 PrintWindow 时，下一次听写跳过 OCR，避免堆积等待线程。
+#[cfg(windows)]
 struct WindowRead {
     result: std::sync::mpsc::Receiver<Result<crate::context::WindowOcrStage, &'static str>>,
     ready_cache: std::sync::Arc<std::sync::Mutex<Option<String>>>,
@@ -1251,6 +1307,7 @@ struct WindowRead {
     _active: std::sync::Arc<()>,
 }
 
+#[cfg(windows)]
 impl WindowRead {
     fn try_ready(&self) -> Option<String> {
         self.ready_cache.lock().ok().and_then(|g| g.clone())
@@ -1353,6 +1410,7 @@ impl WindowRead {
     }
 }
 
+#[cfg(windows)]
 pub fn run(
     mut job: Job,
     target: Target,
@@ -1822,6 +1880,7 @@ pub fn run(
     Ok(Event::Complete(Ok(text)))
 }
 
+#[cfg(windows)]
 use windows_nsh::Win32::UI::{
     Input::KeyboardAndMouse::{
         GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
@@ -1867,6 +1926,7 @@ fn sha256_text(text: &str) -> [u8; 32] {
     Sha256::digest(text.as_bytes()).into()
 }
 
+#[cfg(windows)]
 fn current_cursor_pos() -> Option<(i32, i32)> {
     let mut pt = POINT::default();
     unsafe { GetCursorPos(&mut pt) }
@@ -1874,6 +1934,7 @@ fn current_cursor_pos() -> Option<(i32, i32)> {
         .map(|()| (pt.x, pt.y))
 }
 
+#[cfg(windows)]
 fn capture_verified_from_field(
     target: Target,
     field: &IUIAutomationElement,
@@ -1897,6 +1958,7 @@ fn capture_verified_from_field(
     })
 }
 
+#[cfg(windows)]
 fn capture_verified_for_target(target: Target) -> Option<VerifiedInputTarget> {
     if !Target::foreground().is_some_and(|now| now.same_window(target)) {
         return None;
@@ -1922,6 +1984,7 @@ fn capture_verified_for_target(target: Target) -> Option<VerifiedInputTarget> {
 }
 
 /// 在独立 MTA 线程记录当前前台外部非密码输入目标的身份，避免在 STA 线程上触发 `RPC_E_CHANGED_MODE`。
+#[cfg(windows)]
 pub fn capture_verified_input_target() -> Option<VerifiedInputTarget> {
     std::thread::Builder::new()
         .name("sayit-uia-probe".into())
@@ -1935,6 +1998,7 @@ pub fn capture_verified_input_target() -> Option<VerifiedInputTarget> {
         .flatten()
 }
 
+#[cfg(windows)]
 fn modifiers_pressed_impl(check_ctrl: bool) -> bool {
     if check_ctrl && unsafe { GetAsyncKeyState(i32::from(VK_CONTROL.0)) } < 0 {
         return true;
@@ -1944,10 +2008,12 @@ fn modifiers_pressed_impl(check_ctrl: bool) -> bool {
         .any(|key| unsafe { GetAsyncKeyState(i32::from(key.0)) } < 0)
 }
 
+#[cfg(windows)]
 fn modifiers_pressed() -> bool {
     modifiers_pressed_impl(true)
 }
 
+#[cfg(windows)]
 fn wait_modifiers_released(
     cancel: &crate::cancellation::CancellationFlag,
     check_ctrl: bool,
@@ -2018,6 +2084,7 @@ fn verify_live_target(
     Ok(())
 }
 
+#[cfg(windows)]
 fn probe_live_target(expected: &VerifiedInputTarget) -> LiveTargetProbe {
     let hwnd = HWND(expected.target.window as *mut _);
     let window_alive = !hwnd.0.is_null() && unsafe { IsWindow(hwnd).as_bool() };
@@ -2067,6 +2134,7 @@ fn probe_live_target(expected: &VerifiedInputTarget) -> LiveTargetProbe {
 
 /// 智能助手回答插回原输入框：在独立 MTA 线程复用全局听写上屏同一套剪贴板备份/延迟渲染保护与 UIA 控件身份复核。
 /// 无法确认仍是原窗口、原进程、原控件（含同 HWND 下的标签页/输入框/选区）时取消插入，不破坏剪贴板。
+#[cfg(windows)]
 pub fn reactivate_and_insert_verified(
     expected: VerifiedInputTarget,
     text: String,
@@ -2080,6 +2148,7 @@ pub fn reactivate_and_insert_verified(
         .map_err(|_| "插入校验线程异常退出，回答已保留，请手动复制".to_owned())?
 }
 
+#[cfg(windows)]
 fn reactivate_and_insert_verified_mta(
     expected: &VerifiedInputTarget,
     text: &str,
@@ -2144,7 +2213,10 @@ impl Target {
     pub fn is_own_process(self) -> bool {
         self.process == std::process::id()
     }
+}
 
+#[cfg(windows)]
+impl Target {
     pub fn foreground() -> Option<Self> {
         // 对齐正式版 active_app_context::windows::activation_target：
         // 仅排除本进程悬浮窗（WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE），允许本进程常规主窗口的任意输入框；
@@ -2321,6 +2393,7 @@ impl Target {
 }
 
 /// 悬浮球听写完成后的快捷回车：切回原输入目标（非密码框/非不可写控件）并发送一次 Enter。
+#[cfg(windows)]
 pub fn submit_enter(target: Target) -> Result<(), String> {
     let cancel = crate::cancellation::CancellationFlag::new(false);
     target
@@ -2334,6 +2407,7 @@ pub fn submit_enter(target: Target) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(windows)]
 fn return_events() -> [INPUT; 2] {
     use windows_nsh::Win32::UI::Input::KeyboardAndMouse::VK_RETURN;
     [Default::default(), KEYEVENTF_KEYUP].map(|flags| INPUT {
@@ -2352,6 +2426,7 @@ fn multiline(text: &str) -> bool {
     text.contains(['\r', '\n', '\u{2028}', '\u{2029}'])
 }
 
+#[cfg(windows)]
 pub(crate) fn reinject_text(text: &str, paste_mode: bool) -> Result<(), String> {
     if text.trim().is_empty() {
         return Err("这条记录没有可重试注入的结果".into());
@@ -2400,6 +2475,7 @@ fn paste_value(text: &str) -> Result<String, &'static str> {
         .replace('\n', "\r\n"))
 }
 
+#[cfg(windows)]
 fn unicode_events(text: &str) -> Result<Vec<INPUT>, &'static str> {
     use windows_nsh::Win32::UI::Input::KeyboardAndMouse::{VK_RETURN, VK_TAB};
     let normalized = text
@@ -2554,6 +2630,7 @@ pub fn trigger_assistant(s: Studio, tab: usize) {
     }
 }
 
+#[cfg(windows)]
 pub(crate) fn read_debug_uia_sections(hwnd: isize) -> (String, String, String, String) {
     let _com = ComGuard::init();
     let Some(uia) = create_uia_client() else {
@@ -2782,6 +2859,7 @@ mod tests {
         assert!(multiline("文\u{2028}字"));
         assert!(paste_value("前\0后").is_err());
     }
+    #[cfg(windows)]
     #[test]
     fn text_input_preserves_surrogate_pairs_without_submitting() {
         let events = unicode_events("说🎤\r\n").unwrap();

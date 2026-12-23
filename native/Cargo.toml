@@ -34,13 +34,13 @@ ebur128 = "0.1"
 audiopus = "0.2.0"
 symphonia = { version = "0.6.0", features = ["all"] }
 rusqlite = { version = "0.43", features = ["bundled", "fallible_uint"] }
+png = "0.18"
+image = { version = "0.25", default-features = false, features = ["png"] }
+sayit-overlay-core = { path = "../src-tauri/crates/overlay-core" }
 
 [target.'cfg(windows)'.dependencies]
 transcribe-cpp = { git = "https://github.com/henjicc/transcribe.cpp.git", rev = "d26e83911a12888872a93607a3aa84363a13619c", default-features = false, features = ["vulkan", "dynamic-backends"] }
-png = "0.18"
-image = { version = "0.25", default-features = false, features = ["png"] }
 ocr-rs = { path = "../src-tauri/vendor/ocr-rs", default-features = false, features = ["mnn-static"] }
-sayit-overlay-core = { path = "../src-tauri/crates/overlay-core" }
 winreg = "0.52"
 windows = { version = "0.58", features = ["Win32_Graphics_Dwm","Win32_Graphics_DirectComposition","Win32_UI_Input_Ime","Win32_Graphics_Direct2D","Win32_Graphics_Direct2D_Common","Win32_Graphics_Direct3D","Win32_Graphics_Direct3D11","Win32_Graphics_DirectWrite","Win32_Graphics_Dxgi","Win32_Graphics_Dxgi_Common","Win32_UI_HiDpi","Win32_System_SystemInformation","Win32_System_Memory","Win32_System_ProcessStatus","Win32_System_DataExchange","Win32_System_Com_StructuredStorage","Foundation_Numerics","Win32_UI_Input_KeyboardAndMouse","Win32_UI_WindowsAndMessaging","Win32_System_LibraryLoader","Win32_Graphics_Gdi","Win32_UI_Accessibility","Win32_Media_Audio_Endpoints","Win32_System_Ole","Win32_System_Com","Win32_Security_Authorization","Win32_System_Threading","Win32_Storage_FileSystem"] }
 windows_nsh = { package = "windows", version = "0.62", features = ["Win32_Storage_FileSystem", "Win32_Graphics_Gdi", "Win32_Graphics_Dwm", "Win32_Storage_Xps", "Win32_UI_WindowsAndMessaging", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_Ole"] }
@@ -48,8 +48,12 @@ nsh-platform-windows = { version = "=0.9.0", default-features = false, features 
 
 [target.'cfg(target_os = "macos")'.dependencies]
 libc = "0.2"
+sayit-overlay-macos = { path = "../src-tauri/crates/overlay-macos" }
 transcribe-cpp = { git = "https://github.com/henjicc/transcribe.cpp.git", rev = "d26e83911a12888872a93607a3aa84363a13619c", default-features = false, features = ["metal"] }
 nsh-macos-app = { version = "=0.9.0", default-features = false, features = ["svg"] }
+
+[target.'cfg(target_os = "macos")'.build-dependencies]
+cc = "1"
 
 [profile.dev]
 debug = 1

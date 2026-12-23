@@ -13,24 +13,29 @@ pub(crate) use std::eprintln as dlog;
 pub mod cancellation;
 #[cfg(any(windows, target_os = "macos"))]
 pub mod engine;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[path = "../../src-tauri/src/desktop/system_mute.rs"]
 mod system_mute;
 #[cfg(windows)]
 #[path = "../../src-tauri/src/windows_native.rs"]
 mod windows_native;
+#[cfg(target_os = "macos")]
+#[path = "../../src-tauri/src/macos_native.rs"]
+mod macos_native;
+#[cfg(any(windows, target_os = "macos"))]
+mod overlay_host;
 
 #[cfg(any(windows, target_os = "macos"))]
 mod about;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 mod answer;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 mod indicator;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 mod orb;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 mod recorder_overlay;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 mod subtitle_overlay;
 #[cfg(any(windows, target_os = "macos"))]
 mod audio_dsp;
@@ -153,8 +158,6 @@ use nsh_core::{
     desktop::{QuitMode, WindowAttributes},
     element::desktop as desk,
 };
-#[cfg(target_os = "macos")]
-use nsh_core::desktop::{WindowKind, WindowLevel};
 #[cfg(any(windows, target_os = "macos"))]
 use state::{Activity, Studio};
 use widgets::*;
@@ -324,7 +327,10 @@ fn studio_window(s: Studio) {
             #[cfg(windows)]
             crate::win_hotkey::set_capturing(false);
             #[cfg(target_os = "macos")]
-            set_macos_dock_visibility(false);
+            {
+                crate::shortcuts::set_macos_capturing(false);
+                set_macos_dock_visibility(false);
+            }
         })
         .content(move || {
             engine::residency::studio_opened();
@@ -357,7 +363,7 @@ fn toggle_dictation(s: Studio) {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 mod delivery;
 #[cfg(any(windows, target_os = "macos"))]
 mod gestures;
@@ -388,9 +394,8 @@ fn desktop_app() -> AnyElement {
     i18n::set_active(i18n::resolve(
         &s.prefs.with_untracked(|p| p.ui_locale.clone()),
     ));
-    #[cfg(windows)]
+    overlay_host::start();
     answer::attach(s);
-    #[cfg(windows)]
     cleanup(system_mute::restore_system_mute_if_active);
     engine::residency::watch(s);
     cues::configure(s);
@@ -641,185 +646,19 @@ fn desktop_app() -> AnyElement {
         s.plugins.enqueue_inspect(s, cli_sayit_files);
     }
     let desktop_caption = broadcast::route(s);
-    #[cfg(windows)]
-    {
-        orb::attach(s);
-        orb_menu::attach(s);
-        subtitle_overlay::attach(s, desktop_caption);
-        recorder_overlay::attach(s);
-        gestures::bind(s);
-        cleanup(|| {
-            indicator::finish(None);
-            orb::shutdown();
-            subtitle_overlay::hide();
-            recorder_overlay::hide();
-        });
-        return view().into_element();
-    }
-    #[cfg(not(windows))]
-    {
-    let mut panel = WindowAttributes::default();
-    panel.level = Some(WindowLevel::Floating);
-    let mut bar = nsh_core::desktop::TitleBarOptions::default();
-    bar.style = nsh_core::desktop::TitleBarStyle::Hidden;
-    panel.title_bar = Some(bar);
-    panel.transparent = Some(true);
-    panel.activate = Some(false);
-    panel.resizable = Some(false);
-    let caption = desk::window()
-        .id("captions")
-        .title(move || {
-            let loc = i18n::resolve(&s.prefs.with(|p| p.ui_locale.clone()));
-            i18n::t_for(loc, "实时字幕 · 测试版").into_owned()
-        })
-        .kind(WindowKind::Panel)
-        .attributes(panel.clone())
-        .default_size(size(px(720.), px(118.)))
-        .open(desktop_caption)
-        .on_open_change(move |e| {
-            if !e.open && desktop_caption.get_untracked() {
-                s.floating.set(false)
-            }
-        })
-        .content(move || workspace::caption(s));
-    let position = desk::displays()
-        .into_iter()
-        .find(|d| d.primary)
-        .map(|d| {
-            let b = d.visible_bounds;
-            nsh_core::desktop::WindowPosition::At(point(
-                b.origin.x + px((b.size.width.0 - 208.) / 2.),
-                b.origin.y + px(24.),
-            ))
-        })
-        .unwrap_or(nsh_core::desktop::WindowPosition::Center);
-    let mut recorder_panel = panel.clone();
-    recorder_panel.min_size = Some(Some(size(px(208.), px(36.))));
-    recorder_panel.max_size = recorder_panel.min_size;
-    let recorder = desk::window()
-        .id("meeting-recorder")
-        .title(move || {
-            let loc = i18n::resolve(&s.prefs.with(|p| p.ui_locale.clone()));
-            i18n::t_for(loc, "会议录制 · 测试版").into_owned()
-        })
-        .kind(WindowKind::Panel)
-        .attributes(recorder_panel)
-        .default_size(size(px(208.), px(36.)))
-        .default_position(position)
-        .restore_bounds(true)
-        .open(move || s.busy.get() == Some((Page::Transcript, Activity::Mic)))
-        .on_open_change(move |e| {
-            if !e.open && s.busy.get_untracked() == Some((Page::Transcript, Activity::Mic)) {
-                s.stop()
-            }
-        })
-        .content(move || workspace::recorder(s));
-    let orb_open = computed(move || {
-        s.prefs.with(|p| p.orb.enabled && !p.needs_setup)
-            && s.modal.get() != Some(crate::onboarding::DIALOG)
+    orb::attach(s);
+    orb_menu::attach(s);
+    subtitle_overlay::attach(s, desktop_caption);
+    recorder_overlay::attach(s);
+    gestures::bind(s);
+    cleanup(|| {
+        indicator::finish(None);
+        orb::shutdown();
+        subtitle_overlay::hide();
+        recorder_overlay::hide();
     });
-    let orb = desk::window()
-        .id("orb")
-        .title(move || {
-            let loc = i18n::resolve(&s.prefs.with(|p| p.ui_locale.clone()));
-            i18n::t_for(loc, "说吧！悬浮球 · 测试版").into_owned()
-        })
-        .kind(WindowKind::Panel)
-        .attributes(panel)
-        .default_size(size(px(56.), px(56.)))
-        .open(orb_open)
-        .restore_bounds(true)
-        .on_open_change(move |e| {
-            if !s.exiting.get()
-                && (e.open
-                    || (!s.prefs.with_untracked(|p| p.needs_setup)
-                        && s.modal.get_untracked() != Some(crate::onboarding::DIALOG)))
-            {
-                s.prefs.update(|p| p.orb.enabled = e.open);
-            }
-        })
-        .content(move || {
-            let display = computed(move || desk::window_state().and_then(|w| w.display));
-            let extent = computed(move || {
-                let short = display
-                    .get()
-                    .and_then(desk::display)
-                    .map(|d| d.bounds.size.width.0.min(d.bounds.size.height.0))
-                    .unwrap_or(1080.);
-                application::orb_extent_dip(s.prefs.with(|p| p.orb.size), short)
-            });
-            effect(move || {
-                let side = extent.get();
-                desk::current_window().set_bounds(nsh_core::desktop::WindowFrame {
-                    x: None,
-                    y: None,
-                    width: Some(px(side)),
-                    height: Some(px(side)),
-                    animated: Some(false),
-                });
-            });
-            dynamic(move || {
-                let side = extent.get();
-                let active = matches!(s.busy.get(), Some((Page::Dictation, Activity::Mic)));
-                orb_button(s, side, active, move || {
-                    toggle_dictation(s)
-                })
-            })
-        });
-    view()
-        .child(caption)
-        .child(recorder)
-        .child(orb)
-        .into_element()
-    }
+    view().into_element()
 }
 
 #[cfg(any(windows, target_os = "macos"))]
 mod orb_menu;
-
-#[cfg(any(windows, target_os = "macos"))]
-fn orb_button(s: Studio, side: f32, active: bool, start: impl Fn() + 'static) -> View {
-    let (accent_color, orb) = s.prefs.with(|p| (p.colors.accent, p.orb.clone()));
-    let control = Control::new(accent_color);
-    let face = if active { RED } else { control.bg };
-    let border_alpha = if orb.glass_enabled && orb.glass_border > 0 {
-        ((orb.glass_border as f32 / 30.0) * 180.0).round() as u32
-    } else {
-        0
-    };
-    let glass_alpha = if orb.glass_enabled && !active {
-        let base_a = (orb.opacity as f32 / 100.0).clamp(0.4, 1.0);
-        let tint_factor = 0.55 + (orb.glass_tint as f32 / 40.0) * 0.45;
-        (base_a * tint_factor).clamp(0.35, 1.0)
-    } else {
-        orb.opacity as f32 / 100.
-    };
-    action("开始或结束听写", start)
-        .window_drag(true)
-        .focusable(false)
-        .px(px(0.))
-        .w(px(side))
-        .h(px(side))
-        .rounded_full()
-        .bg(rgb(face))
-        .when(border_alpha > 0, |v| {
-            v.border_1()
-                .border_color(rgba((0xffffff << 8) | border_alpha))
-        })
-        .hover(move |v| v.bg(rgb(face)))
-        .opacity(glass_alpha)
-        .on_context_menu(move |_: &ContextMenuEvent| {
-            if active {
-                if s.busy.get_untracked() == Some((Page::Dictation, Activity::Mic)) {
-                    s.cancel_active();
-                }
-            } else {
-                orb_menu::open(s);
-            }
-        })
-        .child(icon(
-            Page::Dictation,
-            if active { 0xffffff } else { control.fg },
-            side * 0.48,
-        ))
-}

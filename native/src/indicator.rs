@@ -1,9 +1,9 @@
-//! Windows 听写指示器。窗口线程只持有当前录音的停止和取消令牌。
+//! 跨平台原生听写指示器。窗口线程只持有当前录音的停止和取消令牌。
 use crate::{
     application::{Page, Preferences},
     cancellation::CancellationFlag,
     engine::{Event, Job, Stage, Stop},
-    native_win::host,
+    overlay_host as host,
 };
 use sayit_overlay_core::{
     canvas::TextEngine,
@@ -17,7 +17,6 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
 };
 use std::time::Duration;
-use windows::Win32::{Foundation::POINT, UI::WindowsAndMessaging::GetCursorPos};
 
 const CLIPBOARD_FALLBACK_NOTICE_MS: u64 = 3200;
 static SESSION_EPOCH: AtomicU64 = AtomicU64::new(0);
@@ -95,9 +94,10 @@ pub fn truncate_notice(error: &str) -> String {
 }
 
 fn prepare_anchor(p: &Preferences) -> Option<PlacementAnchor> {
-    let mut point = POINT::default();
-    (p.indicator_cursor && unsafe { GetCursorPos(&mut point) }.is_ok())
-        .then(|| PlacementAnchor::new(point.x, point.y))
+    if !p.indicator_cursor {
+        return None;
+    }
+    host::cursor_anchor()
 }
 
 pub fn begin(job: &Job) {

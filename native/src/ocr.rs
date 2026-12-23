@@ -2,9 +2,14 @@
 mod types;
 pub(crate) use types::NormalizedRegion;
 pub(crate) use types::OcrTextBlock;
+#[cfg(target_os = "macos")]
+pub(crate) use types::normalize_text;
 #[cfg(windows)]
 #[path = "../../src-tauri/src/ocr/engine.rs"]
 mod engine;
+#[cfg(target_os = "macos")]
+#[path = "../../src-tauri/src/ocr/macos.rs"]
+mod macos_ocr;
 
 #[cfg(windows)]
 pub(crate) const LABEL: &str = "PP-OCRv6 Tiny（内置）";
@@ -43,4 +48,18 @@ pub(crate) fn verify() -> Result<(), String> {
 pub(crate) fn recognize(image: &image::DynamicImage) -> Result<Vec<OcrTextBlock>, String> {
     let model = engine::build_engine_at(&resources()?)?;
     engine::recognize_full_window(&model.engine, image)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn recognize_png(png: &[u8]) -> Result<Vec<OcrTextBlock>, String> {
+    macos_ocr::recognize_png(png)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn recognize(image: &image::DynamicImage) -> Result<Vec<OcrTextBlock>, String> {
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    image
+        .write_to(&mut bytes, image::ImageFormat::Png)
+        .map_err(|e| format!("编码 OCR 图像失败：{e}"))?;
+    macos_ocr::recognize_png(&bytes.into_inner())
 }

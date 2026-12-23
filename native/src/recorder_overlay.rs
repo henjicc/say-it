@@ -1,8 +1,8 @@
-//! Windows 原生 Direct2D 会议录制条（复用 `sayit_overlay_core::recorder::Recorder`）。
+//! 跨平台原生会议录制条（复用 `sayit_overlay_core::recorder::Recorder`）。
 //! 显示实时录制时长、麦克风与系统声音双路电平、断开警告与停止按钮，支持拖动并记忆屏幕坐标。
 use crate::{
     application::Page,
-    native_win::host,
+    overlay_host as host,
     state::{Activity, Studio},
 };
 use nsh_core::prelude::*;

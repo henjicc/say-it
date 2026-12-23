@@ -1,9 +1,9 @@
-//! Windows 原生 Direct2D 实时字幕条（复用 `sayit_overlay_core::subtitle::Subtitle`）。
+//! 跨平台原生实时字幕条（Windows Direct2D / macOS CoreGraphics，复用 `sayit_overlay_core::subtitle::Subtitle`）。
 //! 支持原文/译文双轨稳定前缀增量淡入、滚动/替换定位、悬停控制条（鼠标穿透/锁定/重置/关闭）及拖拽重定位。
 use crate::{
     application::{CaptionStyle, Page},
     demo,
-    native_win::host,
+    overlay_host as host,
     state::{Activity, Studio},
 };
 use nsh_core::prelude::*;
@@ -75,7 +75,11 @@ pub(crate) fn build_presentation(
     let config = SubtitleConfig {
         display_mode: if p.scroll == 1 { "scroll" } else { "replace" }.into(),
         font_family: if p.font.trim().is_empty() {
-            "Microsoft YaHei".into()
+            if cfg!(target_os = "macos") {
+                "PingFang SC".into()
+            } else {
+                "Microsoft YaHei".into()
+            }
         } else {
             p.font.clone()
         },
@@ -170,7 +174,7 @@ pub fn attach(s: Studio, desktop_caption: Memo<bool>) {
             return;
         }
         let style = style_memo.get();
-        let (_, monitor, dpi) = crate::orb::primary_monitor_metrics();
+        let (_, monitor, dpi) = host::primary_monitor_metrics();
         let scale = f64::from(dpi.max(96)) / 96.0;
         let screen_w = (f64::from(monitor.width) / scale).max(640.0);
         let screen_h = (f64::from(monitor.height) / scale).max(360.0);

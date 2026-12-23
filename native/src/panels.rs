@@ -7,16 +7,9 @@ use crate::{
 };
 use nsh_core::{file_dialog::OpenDialog, prelude::*};
 
-pub const MEETING_AUDIO: &str = if cfg!(windows) {
-    "麦克风 + 系统音频"
-} else {
-    "麦克风"
-};
-const MEETING_HINT: &str = if cfg!(windows) {
-    "同时录下麦克风和电脑播放的声音，建议戴耳机避免回声。停止录制后自动保存 WAV 并转写。"
-} else {
-    "录下麦克风的声音。停止录制后自动保存 WAV 并转写。"
-};
+pub const MEETING_AUDIO: &str = "麦克风 + 系统音频";
+const MEETING_HINT: &str =
+    "同时录下麦克风和电脑播放的声音，建议戴耳机避免回声。停止录制后自动保存 WAV 并转写。";
 
 pub fn tabs(page: Page) -> &'static [&'static str] {
     match page {
@@ -1043,16 +1036,7 @@ fn auto_enter(s: Studio, pro: bool) -> View {
             move || s.prefs.with(|p| p.orb.auto_enter),
             move || s.prefs.update(|p| p.orb.auto_enter = !p.orb.auto_enter),
         )
-        .disabled(move || {
-            #[cfg(windows)]
-            {
-                s.output.get().is_some()
-            }
-            #[cfg(not(windows))]
-            {
-                false
-            }
-        }),
+        .disabled(move || s.output.get().is_some()),
     )
     .tooltip(line(
         "悬浮球或鼠标手势听写后，在可核验的空输入框中自动按回车，可能直接发送消息。",
@@ -1767,7 +1751,6 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
                                         move || s.assistant.has_previous(),
                                         move || {
                                             button("切换草稿", false, move || {
-                                                #[cfg(windows)]
                                                 s.clear_pending_ask_targets();
                                                 s.assistant.swap();
                                                 s.edited_assistant()
@@ -2273,11 +2256,7 @@ pub fn more(s: Studio) -> View {
                         .child(card(
                             1,
                             "选区编辑",
-                            if cfg!(windows) {
-                                "选中文本后说出改写、润色或排版指令，即时替换。"
-                            } else {
-                                "粘贴原文，说出修改要求，确认后查看改写结果。"
-                            },
+                            "选中文本后说出改写、润色或排版指令，即时替换。",
                             EDIT,
                         )),
                 )

@@ -1,7 +1,7 @@
 use crate::{
     application::{Page, Recognition, Service},
     engine::{Source, Task},
-    native_win::host,
+    overlay_host as host,
     state::Studio,
 };
 use nsh_core::prelude::*;
@@ -20,14 +20,6 @@ use sayit_overlay_core::{
     spec::{OverlaySpec, Placement},
 };
 use std::sync::OnceLock;
-use windows::Win32::{
-    Foundation::POINT,
-    Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint},
-    UI::{
-        HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI},
-        WindowsAndMessaging::GetCursorPos,
-    },
-};
 
 enum Action {
     Card(String, AnswerAction),
@@ -107,6 +99,9 @@ fn hide_dock() {
     host::post_if_started::<Dock>(DockCommand::HideImmediate)
 }
 pub(crate) fn look(dark: bool, colors: crate::application::Colors) -> Look {
+    #[cfg(target_os = "macos")]
+    let mut look = Look::MACOS_DEFAULT;
+    #[cfg(not(target_os = "macos"))]
     let mut look = Look::WINDOWS_LEGACY;
     use sayit_overlay_core::look::Locale;
     look.locale = match crate::i18n::current() {
@@ -128,26 +123,12 @@ struct Monitor {
     scale: f64,
 }
 fn monitor() -> Result<Monitor, String> {
-    let mut cursor = POINT::default();
-    let mut info = MONITORINFO {
-        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-        ..Default::default()
-    };
-    let (mut dpi, mut y) = (0, 0);
-    unsafe {
-        GetCursorPos(&mut cursor).map_err(|e| e.to_string())?;
-        let monitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
-        if !GetMonitorInfoW(monitor, &mut info).as_bool() {
-            return Err("无法获取回答窗显示区域".into());
-        }
-        GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut y)
-            .map_err(|e| e.to_string())?;
-    }
-    let r = info.rcWork;
+    let anchor = host::cursor_anchor().ok_or("无法获取鼠标位置")?;
+    let (work, _, dpi) = host::monitor_metrics_for_anchor(anchor);
     Ok(Monitor {
-        pointer: (cursor.x, cursor.y),
-        work: PxRect::new(r.left, r.top, r.right - r.left, r.bottom - r.top),
-        scale: f64::from(dpi) / 96.,
+        pointer: anchor.px,
+        work,
+        scale: f64::from(dpi.max(96)) / 96.,
     })
 }
 
@@ -1244,10 +1225,17 @@ impl Session {
             Paste => {
                 let id = self.view.session_id.clone();
                 spawn(async move {
-                    if nsh_core::element::blocking(crate::windows_native::wait_clipboard_restored)
-                        .await
-                        .is_err()
-                    {
+                    #[cfg(windows)]
+                    let wait = nsh_core::element::blocking(
+                        crate::windows_native::wait_clipboard_restored,
+                    )
+                    .await;
+                    #[cfg(target_os = "macos")]
+                    let wait = nsh_core::element::blocking(
+                        crate::macos_native::wait_clipboard_restored,
+                    )
+                    .await;
+                    if wait.is_err() {
                         s.message.set("等待剪贴板恢复失败".into());
                         return;
                     }
@@ -1277,14 +1265,21 @@ impl Session {
                         }
                     });
                 } else {
-                    let path_str = trimmed
-                        .strip_prefix("file:///")
-                        .or_else(|| trimmed.strip_prefix("file://"))
-                        .unwrap_or(trimmed);
-                    if path_str.starts_with(r"\\") || path_str.starts_with("//") {
-                        return Err("不支持打开网络共享路径".into());
-                    }
-                    let raw_path = std::path::PathBuf::from(path_str);
+                    let raw_path = if trimmed.starts_with("file:") {
+                        let parsed = reqwest::Url::parse(trimmed)
+                            .map_err(|_| "无效的文件链接".to_owned())?;
+                        if parsed.host_str().is_some_and(|h| !h.is_empty() && h != "localhost") {
+                            return Err("不支持打开网络共享路径".into());
+                        }
+                        parsed
+                            .to_file_path()
+                            .map_err(|()| "无法解析本地文件路径".to_owned())?
+                    } else {
+                        if trimmed.starts_with(r"\\") || trimmed.starts_with("//") {
+                            return Err("不支持打开网络共享路径".into());
+                        }
+                        std::path::PathBuf::from(trimmed)
+                    };
                     let resolved = if raw_path.is_absolute() {
                         raw_path.exists().then_some(raw_path)
                     } else {
@@ -1845,23 +1840,37 @@ pub(crate) fn spawn_ask_for_active(
 }
 
 fn foreground_is_screen_capture() -> bool {
-    let hwnd = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
-    if hwnd.0.is_null() {
-        return false;
+    #[cfg(windows)]
+    {
+        let hwnd = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
+        if hwnd.0.is_null() {
+            return false;
+        }
+        let (_, app) = crate::context::resolve_window_pid_and_name(hwnd);
+        let lower = app.to_ascii_lowercase();
+        matches!(
+            lower.as_str(),
+            "snippingtool.exe"
+                | "screenclippinghost.exe"
+                | "snipaste.exe"
+                | "pixpin.exe"
+                | "sharex.exe"
+                | "flameshot.exe"
+                | "faststonecapture.exe"
+                | "wechatocr.exe"
+        )
     }
-    let (_, app) = crate::context::resolve_window_pid_and_name(hwnd);
-    let lower = app.to_ascii_lowercase();
-    matches!(
-        lower.as_str(),
-        "snippingtool.exe"
-            | "screenclippinghost.exe"
-            | "snipaste.exe"
-            | "pixpin.exe"
-            | "sharex.exe"
-            | "flameshot.exe"
-            | "faststonecapture.exe"
-            | "wechatocr.exe"
-    )
+    #[cfg(target_os = "macos")]
+    {
+        let Ok(front) = crate::macos_native::frontmost_window() else {
+            return false;
+        };
+        let lower = front.process_name.to_ascii_lowercase();
+        matches!(
+            lower.as_str(),
+            "screencaptureui" | "snipaste" | "cleanshot x" | "shottr" | "xnapper" | "flameshot"
+        )
+    }
 }
 
 fn extract_citations(markdown: &str) -> Vec<Citation> {
@@ -2083,6 +2092,7 @@ pub fn attach(s: Studio) {
 }
 
 // 用虚拟帧时钟和内存 DC 驱动与桌面相同的模型，不创建 HWND、不派发用户操作。
+#[cfg(windows)]
 pub fn snapshot(
     indicator: bool,
     dark: bool,

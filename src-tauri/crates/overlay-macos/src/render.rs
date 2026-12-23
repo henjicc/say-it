@@ -191,10 +191,15 @@ pub(crate) fn start() {
             render_loop(rx, initial, screens::snapshot)
         })
         .expect("start overlay render thread");
-    dispatch2::DispatchQueue::main().exec_async(|| {
-        screens::observe(objc2::MainThreadMarker::new().expect("main queue"));
+    if let Some(mtm) = objc2::MainThreadMarker::new() {
+        screens::observe(mtm);
         area_changed();
-    });
+    } else {
+        dispatch2::DispatchQueue::main().exec_async(|| {
+            screens::observe(objc2::MainThreadMarker::new().expect("main queue"));
+            area_changed();
+        });
+    }
 }
 
 /// 悬浮窗的动画不能排在后台工作后面：听写一开始往往同时在加载模型、截图和识别屏幕文字，

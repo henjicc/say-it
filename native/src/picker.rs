@@ -1165,12 +1165,7 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
             || matches!(kind, Picker::Interpret(Field::Target) | Picker::Ignored(..))
             || matches!(kind, Picker::Microphone | Picker::CaptionSource)
                 && entries.with(|items| {
-                    items.len()
-                        > 5 + if kind == Picker::CaptionSource && cfg!(windows) {
-                            2
-                        } else {
-                            1
-                        }
+                    items.len() > 5 + if kind == Picker::CaptionSource { 2 } else { 1 }
                 })
     });
     let pending = signal(None::<usize>);
@@ -1314,7 +1309,7 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                         list.insert(1, engine::Device::Output(String::new()));
                         list.push(engine::Device::Output("测试扬声器".into()));
                     }
-                    if input && cfg!(windows) {
+                    if input {
                         list.insert(1, engine::Device::Output(String::new()));
                     }
                     if output {
@@ -1334,7 +1329,7 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                             return engine::interpreting::outputs();
                         }
                         let mut list = engine::devices(kind == Picker::CaptionSource)?;
-                        if input && cfg!(windows) {
+                        if input {
                             list.insert(1, engine::Device::Output(String::new()));
                         }
                         Ok(list)
@@ -1574,7 +1569,6 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
         .when(screen_text, |v| {
             v.child(dynamic(move || {
                 let id = selected.with(|name| {
-                    #[cfg(windows)]
                     if name != crate::ocr::LABEL
                         && let Some(c) =
                             s.prefs.with(|p| p.ocr_plugins().find(|c| &c.label == name))

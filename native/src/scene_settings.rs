@@ -167,20 +167,23 @@ pub fn running_apps() -> Result<Vec<String>, String> {
 
 #[cfg(target_os = "macos")]
 pub fn running_apps() -> Result<Vec<String>, String> {
-    let out = std::process::Command::new("lsappinfo")
-        .arg("visibleProcessList")
-        .output()
-        .map_err(|e| format!("读取正在运行的软件失败：{e}"))?;
-    let raw = String::from_utf8_lossy(&out.stdout);
+    let windows = crate::macos_native::running_apps()?;
+    let self_pid = std::process::id();
     let mut names = std::collections::BTreeSet::new();
-    for segment in raw.split('"') {
-        let trimmed = segment.trim();
-        if !trimmed.is_empty()
-            && !trimmed.starts_with("ASN:")
-            && !trimmed.eq_ignore_ascii_case("SayIt")
-            && !trimmed.eq_ignore_ascii_case("sayit-nsh")
+    for info in windows {
+        if info.process_id == self_pid {
+            continue;
+        }
+        let candidate = if !info.app_name.trim().is_empty() {
+            info.app_name.trim()
+        } else {
+            info.process_name.trim()
+        };
+        if !candidate.is_empty()
+            && !candidate.eq_ignore_ascii_case("SayIt")
+            && !candidate.eq_ignore_ascii_case("sayit-nsh")
         {
-            names.insert(trimmed.to_owned());
+            names.insert(candidate.to_owned());
         }
     }
     let mut list: Vec<String> = names.into_iter().collect();

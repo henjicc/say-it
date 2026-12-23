@@ -1,15 +1,14 @@
-//! 常驻悬浮球与手势待命球的原生菜单。
-//! Windows 上直接复用 `sayit_overlay_core::orb_menu::OrbMenu`（Direct2D 分层窗口）；
-//! 非 Windows 平台及离屏截图沿用 NSH 面板实现。
+//! 常驻悬浮球与手势待命球的跨平台原生菜单。
+//! Windows（Direct2D）与 macOS（CoreGraphics / NSPanel）统一复用 `sayit_overlay_core::orb_menu::OrbMenu`；
+//! 离屏截图测试辅助保留下方 NSH 面板视图。
 use super::*;
 use crate::application::{
     DEFAULT_ORB_SIZE_PERCENT, ORB_SIZE_PERCENT_MAX, ORB_SIZE_PERCENT_MIN, OrbAppearance,
 };
 
-#[cfg(windows)]
 mod native_d2d {
     use super::*;
-    use crate::native_win::host;
+    use crate::overlay_host as host;
     use sayit_overlay_core::{
         canvas::TextEngine,
         look::Look,
@@ -208,29 +207,28 @@ mod native_d2d {
     }
 }
 
-#[cfg(windows)]
 pub(crate) use native_d2d::{OrbMenuWindow, view_for as menu_view_for};
 
-#[cfg(windows)]
 pub(crate) fn attach(s: Studio) {
     native_d2d::attach(s);
 }
 
-#[cfg(windows)]
 pub(crate) fn hide() {
     native_d2d::hide_menu(None);
 }
 
-#[cfg(windows)]
 pub(super) fn open(s: Studio) {
     native_d2d::open_menu(s);
 }
 
+#[cfg(any(windows, test))]
 const WIDTH: f32 = 280.;
+#[cfg(any(windows, test))]
 const HEIGHT: f32 = 448.;
+#[cfg(test)]
 const GAP: f32 = 8.;
 
-#[cfg(any(not(windows), test))]
+#[cfg(test)]
 fn position(orb: Bounds<Points>, work: Bounds<Points>) -> Point<Points> {
     let right = orb.origin.x.0 + orb.size.width.0 + GAP;
     let max_x = work.origin.x.0 + work.size.width.0 - WIDTH;
@@ -247,68 +245,7 @@ fn position(orb: Bounds<Points>, work: Bounds<Points>) -> Point<Points> {
     )
 }
 
-#[cfg(not(windows))]
-pub(super) fn open(s: Studio) {
-    if s.preview || s.orb_menu.get_untracked() {
-        return;
-    }
-    let source = desk::current_window();
-    let Some(w) = source.state() else {
-        return;
-    };
-    let Some(display) = w.display.and_then(desk::display) else {
-        return;
-    };
-    let mut attrs = WindowAttributes::default();
-    let mut bar = nsh_core::desktop::TitleBarOptions::default();
-    bar.style = nsh_core::desktop::TitleBarStyle::Hidden;
-    attrs.title_bar = Some(bar);
-    attrs.transparent = Some(true);
-    attrs.resizable = Some(false);
-    attrs.activate = Some(true);
-    attrs.level = Some(WindowLevel::Floating);
-    let menu = desk::window()
-        .id("orb-settings")
-        .title(i18n::t("悬浮球设置").into_owned())
-        .kind(WindowKind::Panel)
-        .attributes(attrs)
-        .default_size(size(px(WIDTH), px(HEIGHT)))
-        .default_position(nsh_core::desktop::WindowPosition::At(position(
-            w.bounds,
-            display.visible_bounds,
-        )))
-        .content(move || {
-            let window = desk::current_window();
-            let blur = window.clone();
-            window.on_focus_change(move |focused| {
-                if !focused {
-                    blur.close()
-                }
-            });
-            on_key("escape", move |_| window.close());
-            cleanup(move || {
-                s.orb_menu.try_set(false);
-            });
-            let owner = source.clone();
-            entrance(
-                body(
-                    s,
-                    || desk::current_window().close(),
-                    move || {
-                        s.prefs.update(|p| p.orb.enabled = false);
-                        owner.close();
-                    },
-                ),
-                0.,
-            )
-        });
-    s.orb_menu.set(true);
-    if desk::open_window(menu).is_none() {
-        s.orb_menu.set(false);
-        s.message.set("无法打开悬浮球设置".into());
-    }
-}
-
+#[cfg(windows)]
 fn menu_item(
     name: &'static str,
     hint: &'static str,
@@ -334,6 +271,7 @@ fn menu_item(
         )
 }
 
+#[cfg(windows)]
 pub(super) fn body(
     s: Studio,
     close: impl Fn() + Copy + 'static,

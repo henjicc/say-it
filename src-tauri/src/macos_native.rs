@@ -5,6 +5,7 @@ use std::process::{Command, Stdio};
 use std::ptr;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
+#[cfg(not(sayit_nsh_native))]
 use tauri::Emitter;
 use tokio::sync::mpsc;
 
@@ -891,8 +892,10 @@ fn permission_helper_copy(kind: MacPermissionHelperKind) -> PermissionHelperCopy
     }
 }
 
+#[cfg(not(sayit_nsh_native))]
 static PERMISSION_HELPER_APP: OnceLock<tauri::AppHandle> = OnceLock::new();
 
+#[cfg(not(sayit_nsh_native))]
 unsafe extern "C" fn on_permission_granted(_context: *mut c_void, kind: u32) {
     let Some(app) = PERMISSION_HELPER_APP.get() else {
         return;
@@ -911,6 +914,7 @@ unsafe extern "C" fn on_permission_granted(_context: *mut c_void, kind: u32) {
 }
 
 /// 在系统设置窗口旁显示非激活悬浮拖拽小窗，方便用户直接把应用拖进权限列表。
+#[cfg(not(sayit_nsh_native))]
 pub(crate) fn show_permission_drag_helper(app: &tauri::AppHandle, kind: MacPermissionHelperKind) {
     if PERMISSION_HELPER_APP.set(app.clone()).is_ok() {
         unsafe {

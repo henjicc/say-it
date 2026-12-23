@@ -1,4 +1,5 @@
 fn main() {
+    println!("cargo:rustc-check-cfg=cfg(sayit_nsh_native)");
     build_sdk_runtime_bridge();
     #[cfg(target_os = "macos")]
     build_macos_native_bridge();

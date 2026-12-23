@@ -864,12 +864,7 @@ pub fn controls(s: Studio, tab: usize, pro: bool) -> View {
             .child(row(
                 "历史记录",
                 button("查看", false, move || {
-                    #[cfg(windows)]
                     s.answer.with(|chat| chat.history_window(s));
-                    #[cfg(not(windows))]
-                    {
-                        let _ = s.try_go(Page::History);
-                    }
                 }),
             ));
         v

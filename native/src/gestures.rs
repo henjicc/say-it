@@ -1,8 +1,8 @@
 use super::*;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 use crate::delivery::{Origin, Target};
 pub use crate::application::MouseGestureOptions as Options;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 use std::{
     collections::VecDeque,
     sync::{
@@ -17,12 +17,60 @@ pub const MIN_MOUSE_RAPID_CLICK_COUNT: u8 = 3;
 pub const MAX_MOUSE_RAPID_CLICK_COUNT: u8 = 10;
 pub const MODES: [&str; 2] = ["显示悬浮球，点击后开始", "直接开始或停止"];
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 mod runtime {
     use super::*;
     include!("../../src-tauri/src/desktop/mouse_gesture/recognition.rs");
+    #[cfg(windows)]
     #[path = "../../../../src-tauri/src/desktop/mouse_gesture/windows.rs"]
     mod platform;
+    #[cfg(target_os = "macos")]
+    mod platform {
+        use std::ffi::c_void;
+        use std::sync::{Mutex, OnceLock};
+
+        type Callback = fn(f64, f64, bool, bool, bool, u8, bool);
+        static CALLBACK: OnceLock<Callback> = OnceLock::new();
+        static HANDLE: Mutex<Option<usize>> = Mutex::new(None);
+
+        unsafe extern "C" fn receive(
+            _context: *mut c_void,
+            x: f64,
+            y: f64,
+            button_down: bool,
+            left_pressed: bool,
+            left_released: bool,
+            click_count: u8,
+        ) {
+            if let Some(callback) = CALLBACK.get() {
+                let ibeam = (left_pressed || left_released) && crate::macos_native::cursor_is_ibeam();
+                callback(x, y, button_down, left_pressed, left_released, click_count, ibeam);
+            }
+        }
+
+        pub(super) fn start(callback: Callback) -> Result<(), String> {
+            let _ = CALLBACK.set(callback);
+            let handle = crate::macos_native::start_mouse_monitor(receive)?;
+            *HANDLE.lock().map_err(|_| "macOS 鼠标监听状态锁失败")? = Some(handle);
+            Ok(())
+        }
+
+        pub(super) fn stop() {
+            if let Ok(mut handle) = HANDLE.lock()
+                && let Some(handle) = handle.take()
+            {
+                crate::macos_native::stop_mouse_monitor(handle);
+            }
+        }
+
+        pub(super) fn ensure_enabled() -> Result<(), String> {
+            let handle = HANDLE
+                .lock()
+                .map_err(|_| "macOS 鼠标监听状态锁失败")?
+                .ok_or_else(|| "macOS 全局鼠标监听未启动".to_string())?;
+            crate::macos_native::ensure_mouse_monitor_enabled(handle)
+        }
+    }
 
 enum Event {
     Sample(PointerSample),
@@ -237,6 +285,13 @@ fn handle(s: Studio, event: Trigger) {
     if !event.options.direct && crate::orb::cursor_over_orb() {
         return;
     }
+    #[cfg(target_os = "macos")]
+    let orb_pos = crate::overlay_host::quartz_to_desktop_px(
+        event.position.0 as f64,
+        event.position.1 as f64,
+    );
+    #[cfg(windows)]
+    let orb_pos = event.position;
     if let Some((page, activity)) = s.busy.get_untracked() {
         if event.options.direct
             && page == Page::Dictation
@@ -252,7 +307,7 @@ fn handle(s: Studio, event: Trigger) {
         {
             s.stop()
         } else {
-            crate::orb::show_busy_at(s, event.position);
+            crate::orb::show_busy_at(s, orb_pos);
         }
         return;
     }
@@ -279,7 +334,7 @@ fn handle(s: Studio, event: Trigger) {
         if target.is_some() {
             crate::orb::prepare_transient_direct(
                 s,
-                event.position,
+                orb_pos,
                 target,
                 event.origin,
                 event.options,
@@ -291,11 +346,11 @@ fn handle(s: Studio, event: Trigger) {
         }
         return;
     }
-    crate::orb::show_transient_armed(s, event.position, target, event.origin, event.options);
+    crate::orb::show_transient_armed(s, orb_pos, target, event.origin, event.options);
 }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub use runtime::bind;
 
 pub fn controls(s: Studio, pro: bool) -> View {

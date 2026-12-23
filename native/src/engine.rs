@@ -397,16 +397,12 @@ pub struct ReplayMetrics {
 }
 
 pub enum Event {
-    #[cfg(windows)]
     Delivered(Option<crate::delivery::Previous>),
-    #[cfg(windows)]
     ClipboardFallback(String),
     IdleStopped {
         text: String,
     },
-    #[cfg(windows)]
     Assistant(intent::AssistantOutput),
-    #[cfg(windows)]
     AskTargets {
         screen: Option<crate::context::ScreenCaptureTarget>,
         insert: Option<crate::delivery::VerifiedInputTarget>,
@@ -426,19 +422,16 @@ pub enum Event {
         delta: String,
         notes: String,
     },
-    #[cfg(windows)]
     AnswerStep {
         id: String,
         title: String,
         active: bool,
     },
-    #[cfg(windows)]
     AnswerPermission {
         request_id: String,
         title: String,
         detail: String,
     },
-    #[cfg(windows)]
     AnswerAcpSession {
         session_id: String,
         cwd: String,
@@ -455,7 +448,6 @@ pub enum Event {
         input: String,
         raw_output: String,
     },
-    #[cfg(windows)]
     ObserveDraft {
         target: crate::delivery::Target,
         field_runtime_id: Vec<i32>,
@@ -463,7 +455,6 @@ pub enum Event {
         suffix: String,
         injected: String,
     },
-    #[cfg(windows)]
     ObservedDraftEdit {
         record_id: uuid::Uuid,
         final_text: String,
@@ -503,7 +494,6 @@ pub(crate) struct Stop {
     pub(crate) live_translate: Arc<Mutex<LiveTranslateState>>,
 }
 impl Stop {
-    #[cfg(windows)]
     pub(crate) fn skip_smart(&self) {
         self.skip.store(true, Ordering::Release);
     }
@@ -624,7 +614,6 @@ pub struct AcpResumeInfo {
 #[derive(Default)]
 pub struct AskRuntime {
     pub capture_screen: bool,
-    #[cfg(windows)]
     pub screen_target: Option<crate::context::ScreenCaptureTarget>,
     pub acp_resume: Option<AcpResumeInfo>,
     pub acp_user_prompt: Option<String>,
@@ -779,13 +768,135 @@ struct Capture {
     rx: mpsc::Receiver<Result<Chunk, String>>,
     overrun: Arc<AtomicBool>,
 }
+#[cfg(target_os = "macos")]
+struct MacSystemAudioCtx {
+    tx: mpsc::SyncSender<Result<Chunk, String>>,
+    overrun: Arc<AtomicBool>,
+}
+
+#[cfg(target_os = "macos")]
+struct MacSystemAudioGuard {
+    handle: usize,
+    ctx: *mut MacSystemAudioCtx,
+}
+
+#[cfg(target_os = "macos")]
+unsafe impl Send for MacSystemAudioGuard {}
+
+#[cfg(target_os = "macos")]
+impl Drop for MacSystemAudioGuard {
+    fn drop(&mut self) {
+        crate::macos_native::stop_system_audio(self.handle);
+        unsafe {
+            drop(Box::from_raw(self.ctx));
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+unsafe extern "C" fn on_mac_system_audio_samples(
+    ctx: *mut std::ffi::c_void,
+    samples: *const f32,
+    count: usize,
+) {
+    if ctx.is_null() || samples.is_null() || count == 0 {
+        return;
+    }
+    let inner = unsafe { &*(ctx as *const MacSystemAudioCtx) };
+    let data = unsafe { std::slice::from_raw_parts(samples, count) }.to_vec();
+    match inner.tx.try_send(Ok(Chunk {
+        at: std::time::Instant::now(),
+        samples: data,
+    })) {
+        Ok(()) | Err(mpsc::TrySendError::Disconnected(_)) => {}
+        Err(mpsc::TrySendError::Full(_)) => {
+            inner.overrun.store(true, Ordering::Release);
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+unsafe extern "C" fn on_mac_system_audio_error(
+    ctx: *mut std::ffi::c_void,
+    message: *const std::ffi::c_char,
+) {
+    if ctx.is_null() {
+        return;
+    }
+    let inner = unsafe { &*(ctx as *const MacSystemAudioCtx) };
+    let msg = if message.is_null() {
+        "macOS 系统音频采集意外停止".to_owned()
+    } else {
+        unsafe { std::ffi::CStr::from_ptr(message) }
+            .to_string_lossy()
+            .into_owned()
+    };
+    let _ = inner
+        .tx
+        .try_send(Err(format!("macOS 系统音频采集已停止：{msg}")));
+}
+
+enum CaptureStream {
+    Cpal(cpal::Stream),
+    #[cfg(target_os = "macos")]
+    MacSystemAudio(MacSystemAudioGuard),
+}
+
+impl CaptureStream {
+    fn play(&self) -> Result<(), String> {
+        match self {
+            Self::Cpal(stream) => stream.play().map_err(|e| e.to_string()),
+            #[cfg(target_os = "macos")]
+            Self::MacSystemAudio(_) => Ok(()),
+        }
+    }
+}
+
 impl Device {
     pub fn check_input(&self) -> Result<(), String> {
+        #[cfg(target_os = "macos")]
+        if matches!(self, Self::Output(_)) {
+            return Ok(());
+        }
         self.config().map(|_| ())
     }
-    fn capture(&self) -> Result<(cpal::Stream, Capture), String> {
+    fn capture(&self) -> Result<(CaptureStream, Capture), String> {
+        #[cfg(target_os = "macos")]
+        if matches!(self, Self::Output(_)) {
+            let rate = 16_000u32;
+            let converter = MonoResampler::new(rate)?;
+            let (tx, rx) = mpsc::sync_channel(100);
+            let overrun = Arc::new(AtomicBool::new(false));
+            let ctx = Box::into_raw(Box::new(MacSystemAudioCtx {
+                tx,
+                overrun: overrun.clone(),
+            }));
+            let handle = match unsafe {
+                crate::macos_native::start_system_audio(
+                    on_mac_system_audio_samples,
+                    on_mac_system_audio_error,
+                    ctx.cast(),
+                )
+            } {
+                Ok(h) => h,
+                Err(err) => {
+                    unsafe { drop(Box::from_raw(ctx)) };
+                    return Err(err);
+                }
+            };
+            return Ok((
+                CaptureStream::MacSystemAudio(MacSystemAudioGuard { handle, ctx }),
+                Capture {
+                    rate,
+                    converter,
+                    rx,
+                    overrun,
+                },
+            ));
+        }
         let (device, fmt) = self.config()?;
-        Self::open_stream(&device, fmt)
+        let (stream, capture) = Self::open_stream(&device, fmt)?;
+        Ok((CaptureStream::Cpal(stream), capture))
     }
     fn open_stream(
         device: &cpal::Device,
@@ -879,7 +990,7 @@ impl Device {
 pub fn devices(captions: bool) -> Result<Vec<Device>, String> {
     let host = cpal::default_host();
     let mut devices = vec![Device::Input(String::new())];
-    if captions && cfg!(windows) {
+    if captions {
         devices.push(Device::Output(String::new()));
     }
     for input in host.input_devices().map_err(|e| e.to_string())? {
@@ -1318,7 +1429,6 @@ impl Job {
         Event::Complete(self.run())
     }
 
-    #[cfg(windows)]
     pub(crate) fn external(&self, context: DictationContext<'_>) -> Result<Output, String> {
         self.settings.check_source(self.page, &self.source)?;
         self.recognize(None, None, None, Some(context))
@@ -2076,14 +2186,10 @@ impl Job {
             }
         };
         let started = play(0);
-        #[cfg(windows)]
         let mut mute = (dictation && self.settings.mute_system_audio)
             .then(|| crate::cues::DelayedMute::new(started));
-        #[cfg(not(windows))]
-        drop(started);
         self.send(Event::Recording)?;
         while !self.stop.requested() {
-            #[cfg(windows)]
             if let Some(mute) = &mut mute {
                 mute.poll();
             }
@@ -2121,7 +2227,6 @@ impl Job {
         }
         drop(stream);
         drop(session);
-        #[cfg(windows)]
         drop(mute);
         drop(play(1));
         self.send(Event::Status("正在收尾"))?;
@@ -2522,7 +2627,6 @@ impl Job {
         }
         let mut images = Vec::new();
 
-        #[cfg(windows)]
         if self.ask.capture_screen && !self.cancel.load(Ordering::Acquire) {
             if !p.screen_vision_authorized(service) {
                 let _ = self.tx.send(Event::AnswerStep {
@@ -2581,7 +2685,6 @@ impl Job {
             }
         }
 
-        #[cfg(windows)]
         if web_search && !caps.is_acp {
             let _ = self.tx.send(Event::AnswerStep {
                 id: "web".into(),
@@ -2657,7 +2760,6 @@ impl Job {
                         });
                     }
                     cloud::AskEvent::ToolStep { id, title, status } => {
-                        #[cfg(windows)]
                         let _ = self.tx.send(Event::AnswerStep {
                             id,
                             title,
@@ -2666,27 +2768,21 @@ impl Job {
                                 "completed" | "failed" | "done" | "cancelled" | "canceled"
                             ),
                         });
-                        #[cfg(not(windows))]
-                        let _ = (id, title, status);
                     }
                     cloud::AskEvent::Permission {
                         request_id,
                         title,
                         detail,
                     } => {
-                        #[cfg(windows)]
                         let _ = self.tx.send(Event::AnswerPermission {
                             request_id,
                             title,
                             detail,
                         });
-                        #[cfg(not(windows))]
-                        let _ = (request_id, title, detail);
                     }
                     cloud::AskEvent::Started => {}
                 },
             )?;
-            #[cfg(windows)]
             if interactive_acp
                 && let (Some(session_id), Some(cwd)) = (res.acp_session_id, res.acp_cwd)
             {

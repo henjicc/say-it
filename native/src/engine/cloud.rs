@@ -606,7 +606,6 @@ impl Process {
     }
 }
 
-#[cfg(windows)]
 pub(crate) fn read_aloud(
     provider: wire::VoiceProvider,
     account: String,
@@ -1082,7 +1081,6 @@ pub(crate) fn send_acp_permission(
     tx.try_send(bytes).map_err(|_| "ACP 权限通道已关闭".into())
 }
 
-#[cfg(windows)]
 #[derive(Clone)]
 pub(crate) struct PluginOcrSpec {
     pub plugin_id: String,
@@ -1095,7 +1093,6 @@ pub(crate) struct PluginOcrSpec {
     pub provider_config: serde_json::Map<String, serde_json::Value>,
 }
 
-#[cfg(windows)]
 impl Preferences {
     pub(crate) fn selected_plugin_ocr(
         &self,
@@ -1141,7 +1138,6 @@ impl Preferences {
     }
 }
 
-#[cfg(windows)]
 pub(crate) fn recognize_plugin_ocr(
     spec: &PluginOcrSpec,
     image: &image::DynamicImage,
@@ -2530,7 +2526,6 @@ mod tests {
         assert!(p.plugin_choices(Some(Recognition::Dictation)).next().is_none());
     }
 
-    #[cfg(windows)]
     #[test]
     fn plugin_ocr_requires_non_local_mode_and_provider_approval() {
         let mut p = Preferences::default();

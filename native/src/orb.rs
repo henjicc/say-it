@@ -1,10 +1,10 @@
-//! Windows 原生 Direct2D 悬浮球（常驻悬浮球 + 鼠标手势待命球统一复用 `sayit_overlay_core::orb::Orb`）。
+//! 跨平台原生悬浮球（常驻悬浮球 + 鼠标手势待命球统一复用 `sayit_overlay_core::orb::Orb`）。
 //! 对齐正式版视觉、运行模式微标、实时波形、快捷回车（5 秒窗口）与拖动位置记忆。
 use crate::{
     application::{ExecutionMode, MouseGestureOptions, Page, Preferences, orb_extent_dip},
     delivery::{Origin, Target},
     engine::{Event, Stage},
-    native_win::host,
+    overlay_host as host,
     state::{Activity, Studio},
 };
 use nsh_core::prelude::*;
@@ -21,17 +21,6 @@ use sayit_overlay_core::{
 use std::cell::RefCell;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
-use windows::Win32::{
-    Foundation::POINT,
-    Graphics::Gdi::{
-        GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL,
-        MONITORINFO, MonitorFromPoint,
-    },
-    UI::{
-        HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI},
-        WindowsAndMessaging::GetCursorPos,
-    },
-};
 
 const ORB_SUBMIT_ENTER_WINDOW_MS: u64 = 5000;
 const ORB_SUBMIT_ENTER_PRE_DELAY_MS: u64 = 40;
@@ -122,61 +111,15 @@ pub(crate) fn execution_mode_from_orb(mode: OrbExecutionMode) -> ExecutionMode {
 }
 
 pub(crate) fn monitor_metrics_at(x: i32, y: i32) -> (PxRect, PxRect, u32) {
-    let mut info = MONITORINFO {
-        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-        ..Default::default()
-    };
-    let mut dpi = 96u32;
-    let mut dpi_y = 96u32;
-    unsafe {
-        let hmon = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
-        if GetMonitorInfoW(hmon, &mut info).as_bool() {
-            let _ = GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi, &mut dpi_y);
-            let w = info.rcWork;
-            let m = info.rcMonitor;
-            return (
-                PxRect::new(w.left, w.top, w.right - w.left, w.bottom - w.top),
-                PxRect::new(m.left, m.top, m.right - m.left, m.bottom - m.top),
-                dpi.max(96),
-            );
-        }
-    }
-    (
-        PxRect::new(0, 0, 1920, 1080),
-        PxRect::new(0, 0, 1920, 1080),
-        96,
-    )
+    host::monitor_metrics_at(x, y)
 }
 
 pub(crate) fn primary_monitor_metrics() -> (PxRect, PxRect, u32) {
-    let mut info = MONITORINFO {
-        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-        ..Default::default()
-    };
-    let mut dpi = 96u32;
-    let mut dpi_y = 96u32;
-    unsafe {
-        let hmon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
-        if GetMonitorInfoW(hmon, &mut info).as_bool() {
-            let _ = GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi, &mut dpi_y);
-            let w = info.rcWork;
-            let m = info.rcMonitor;
-            return (
-                PxRect::new(w.left, w.top, w.right - w.left, w.bottom - w.top),
-                PxRect::new(m.left, m.top, m.right - m.left, m.bottom - m.top),
-                dpi.max(96),
-            );
-        }
-    }
-    (
-        PxRect::new(0, 0, 1920, 1080),
-        PxRect::new(0, 0, 1920, 1080),
-        96,
-    )
+    host::primary_monitor_metrics()
 }
 
 pub(crate) fn point_on_any_monitor(x: i32, y: i32) -> bool {
-    unsafe { !MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONULL).is_invalid() }
+    host::point_on_any_monitor(x, y)
 }
 
 fn orb_physical_size(size_percent: i32, monitor: PxRect, dpi: u32) -> i32 {
@@ -239,11 +182,10 @@ pub(crate) fn cursor_over_orb() -> bool {
     if !MIRRORS.is_visible() {
         return false;
     }
-    let mut pt = POINT::default();
-    if unsafe { GetCursorPos(&mut pt) }.is_err() {
+    let Some((px, py)) = host::cursor_pos() else {
         return false;
-    }
-    pt.x >= x && pt.x < x + size && pt.y >= y && pt.y < y + size
+    };
+    px >= x && px < x + size && py >= y && py < y + size
 }
 
 pub(crate) fn current_rect_and_work() -> Option<(PxRect, PxRect)> {
@@ -767,15 +709,19 @@ fn handle_action(s: Studio, action: OrbAction) {
                 if s.exiting.get() || s.busy.get_untracked().is_some() {
                     return;
                 }
-                let should_forward = match editability {
-                    Some(true) => false,
-                    Some(false) => true,
-                    None => !matches!(
-                        (initial_target, recent),
-                        (Some(cur), Some((prev, at)))
-                            if at.elapsed() <= Duration::from_secs(ORB_RECENT_INJECTED_WINDOW_SECS)
-                                && cur.same_window(prev)
-                    ),
+                let should_forward = if cfg!(windows) {
+                    match editability {
+                        Some(true) => false,
+                        Some(false) => true,
+                        None => !matches!(
+                            (initial_target, recent),
+                            (Some(cur), Some((prev, at)))
+                                if at.elapsed() <= Duration::from_secs(ORB_RECENT_INJECTED_WINDOW_SECS)
+                                    && cur.same_window(prev)
+                        ),
+                    }
+                } else {
+                    false
                 };
                 let target = if should_forward {
                     set_orb_phase(OrbPhase::Moving, false, false, false);
@@ -1033,21 +979,24 @@ pub fn attach(s: Studio) {
 }
 
 fn forward_left_click_at_cursor() {
-    use windows_nsh::Win32::UI::Input::KeyboardAndMouse::{
-        INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEINPUT,
-        SendInput,
-    };
-    let inputs = [MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP].map(|flags| INPUT {
-        r#type: INPUT_MOUSE,
-        Anonymous: INPUT_0 {
-            mi: MOUSEINPUT {
-                dwFlags: flags,
-                dwExtraInfo: crate::windows_native::INTERNAL_EXTRA_INFO,
-                ..Default::default()
+    #[cfg(windows)]
+    {
+        use windows_nsh::Win32::UI::Input::KeyboardAndMouse::{
+            INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEINPUT,
+            SendInput,
+        };
+        let inputs = [MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP].map(|flags| INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dwFlags: flags,
+                    dwExtraInfo: crate::windows_native::INTERNAL_EXTRA_INFO,
+                    ..Default::default()
+                },
             },
-        },
-    });
-    let _ = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
+        });
+        let _ = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
+    }
 }
 
 #[cfg(test)]

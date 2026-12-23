@@ -173,7 +173,6 @@ impl Job {
             Device::Output(String::new()),
         ];
         let (mut streams, mut inputs): (Vec<_>, Vec<_>) = sources
-            [..if cfg!(windows) { 2 } else { 1 }]
             .iter()
             .map(|source| {
                 source

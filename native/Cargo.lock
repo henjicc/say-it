@@ -3706,6 +3706,7 @@ dependencies = [
  "auto-launch",
  "axum",
  "base64 0.22.1",
+ "cc",
  "chrono",
  "cpal",
  "ebur128",
@@ -3726,6 +3727,7 @@ dependencies = [
  "reqwest",
  "rusqlite",
  "sayit-overlay-core",
+ "sayit-overlay-macos",
  "serde",
  "serde_json",
  "sha2 0.11.3",
@@ -3748,6 +3750,22 @@ dependencies = [
  "image",
  "pulldown-cmark",
  "serde",
+]
+
+[[package]]
+name = "sayit-overlay-macos"
+version = "0.0.0"
+dependencies = [
+ "block2",
+ "dispatch2",
+ "objc2",
+ "objc2-app-kit",
+ "objc2-core-foundation",
+ "objc2-core-graphics",
+ "objc2-core-text",
+ "objc2-foundation",
+ "objc2-quartz-core",
+ "sayit-overlay-core",
 ]
 
 [[package]]

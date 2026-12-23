@@ -117,9 +117,6 @@ impl Preferences {
             return Err("纯本地模式下无法使用云端同传");
         }
         let p = &self.interpret;
-        if p.system && !cfg!(windows) {
-            return Err("请选择麦克风输入");
-        }
         if !TARGETS.iter().any(|e| e.0 == p.target)
             || !VOICES.iter().any(|e| e.0 == p.voice)
             || !PRESETS.contains(&p.preset.as_str())
@@ -144,7 +141,6 @@ pub struct Turn {
     bytes: u64,
 }
 impl Turn {
-    #[cfg(windows)]
     pub fn example(source: &str, translation: &str) -> Self {
         Self {
             source: source.into(),

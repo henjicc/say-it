@@ -441,11 +441,8 @@ pub struct Studio {
     align_file: Stored<Option<String>>,
     optimization: Stored<Option<Draft>>,
     pub assistant: Document,
-    #[cfg(windows)]
     pub answer: Stored<crate::answer::Session>,
-    #[cfg(windows)]
     restart_answer: Stored<bool>,
-    #[cfg(windows)]
     pending_ask_targets: Stored<
         Option<(
             Option<crate::context::ScreenCaptureTarget>,
@@ -529,7 +526,6 @@ pub struct Studio {
     pending_dictation_audio: Stored<Vec<i16>>,
     pending_smart_trace: Stored<Option<(String, String)>>,
     pending_applied_rules: Stored<Vec<(uuid::Uuid, String, String)>>,
-    #[cfg(windows)]
     pending_draft_observe:
         Stored<Option<(crate::delivery::Target, Vec<i32>, String, String, String)>>,
     draft_observe_epoch: Stored<Arc<std::sync::atomic::AtomicU64>>,
@@ -551,15 +547,10 @@ pub struct Studio {
     pub downloads: crate::packs::Manager,
     pub installed: Signal<crate::engine::Models>,
     pub exiting: Stored<bool>,
-    #[cfg(windows)]
     pub output: Signal<Option<(crate::delivery::Target, crate::delivery::Origin)>>,
-    #[cfg(windows)]
     previous: Stored<Option<crate::delivery::Previous>>,
-    #[cfg(windows)]
     external_clipboard_fallback: Stored<bool>,
-    #[cfg(windows)]
     external_notice: Stored<Option<String>>,
-    #[cfg(windows)]
     external_ask_followup: Stored<bool>,
     pub recording_key: Signal<Option<usize>>,
 
@@ -931,12 +922,10 @@ impl Studio {
         }
     }
 
-    #[cfg(windows)]
     pub(crate) fn clear_pending_ask_targets(self) {
         self.pending_ask_targets.replace(None);
     }
 
-    #[cfg(windows)]
     pub(crate) fn take_pending_ask_targets(
         self,
     ) -> Option<(
@@ -990,7 +979,6 @@ impl Studio {
             _ => self.local_status(Some(task)) == crate::engine::Model::Current,
         }
     }
-    #[cfg(windows)]
     pub fn external_ready(self, index: usize) -> bool {
         self.prefs
             .with(|p| match p.online_asr(Recognition::Dictation) {
@@ -1045,11 +1033,8 @@ impl Studio {
             pending_input: stored(false),
             pending_command: stored(false),
             assistant: Document::new(),
-            #[cfg(windows)]
             answer: stored(Default::default()),
-            #[cfg(windows)]
             restart_answer: stored(false),
-            #[cfg(windows)]
             pending_ask_targets: stored(None),
             interpreting: crate::interpret::Session::new(),
             responses: std::array::from_fn(|_| Document::new()),
@@ -1146,7 +1131,6 @@ impl Studio {
             pending_dictation_audio: stored(Vec::new()),
             pending_smart_trace: stored(None),
             pending_applied_rules: stored(Vec::new()),
-            #[cfg(windows)]
             pending_draft_observe: stored(None),
             draft_observe_epoch: stored(Arc::new(std::sync::atomic::AtomicU64::new(0))),
             draft_event_tx: stored(tx.clone()),
@@ -1171,15 +1155,10 @@ impl Studio {
             composing: signal(false),
 
             exiting: stored(false),
-            #[cfg(windows)]
             output: signal(None),
-            #[cfg(windows)]
             previous: stored(None),
-            #[cfg(windows)]
             external_clipboard_fallback: stored(false),
-            #[cfg(windows)]
             external_notice: stored(None),
-            #[cfg(windows)]
             external_ask_followup: stored(false),
             recording_key: signal(None),
             installed,
@@ -1273,7 +1252,6 @@ impl Studio {
                 s.installed.set(crate::engine::Models::detect(&p));
             });
         }
-        #[cfg(windows)]
         effect(move || {
             if !crate::delivery::Origin::Assistant(1).enabled(s) {
                 s.previous.replace(None);
@@ -1595,7 +1573,6 @@ impl Studio {
         if self.prefs.with(|p| p.needs_setup) {
             return false;
         }
-        #[cfg(windows)]
         if self.prefs.with(|p| p.mouse_gesture.active())
             || self
                 .prefs
@@ -1652,13 +1629,11 @@ impl Studio {
     pub fn edited_assistant(self) {
         let has_text = self.assistant.text.with_untracked(|v| !v.trim().is_empty());
         self.pending_input.replace(has_text);
-        #[cfg(windows)]
         if !has_text {
             self.pending_ask_targets.replace(None);
         }
     }
     fn assistant_draft(self, text: String) {
-        #[cfg(windows)]
         self.pending_ask_targets.replace(None);
         self.assistant.replace(text);
         self.edited_assistant();
@@ -1743,7 +1718,6 @@ impl Studio {
             const BUSY_MSG: &str = "正在迁移或重置数据目录，请等待完成后再试";
             self.active_profile_id.replace(None);
             self.voice.replace(None);
-            #[cfg(windows)]
             {
                 let was_external = self.output.get_untracked().is_some()
                     || self.external_ask_followup.replace(false);
@@ -1766,10 +1740,7 @@ impl Studio {
             self.message.set("请先结束当前任务".into());
             return;
         }
-        #[cfg(windows)]
         let is_external = self.output.get_untracked().is_some();
-        #[cfg(not(windows))]
-        let is_external = false;
         let shortcut_profile_id = if page == Page::Dictation {
             self.active_profile_id.replace(None)
         } else {
@@ -1791,15 +1762,11 @@ impl Studio {
                     .profiles
                     .iter()
                     .any(|p| p.enabled && p.has_matchers()));
-        #[cfg(windows)]
         let external_ask = self.external_ask_followup.replace(false);
-        #[cfg(not(windows))]
-        let external_ask = false;
         if !defer_external_check
             && let Err(reason) = job_settings.check_source(page, &source)
         {
             self.voice.replace(None);
-            #[cfg(windows)]
             {
                 let was_external = self.output.get_untracked().is_some() || external_ask;
                 self.output.set(None);
@@ -1836,7 +1803,6 @@ impl Studio {
             Source::Live | Source::Interpret(_) => Activity::Mic,
             Source::File(..) => Activity::File,
         };
-        #[cfg(windows)]
         let speaker = matches!(source, Source::Live | Source::Interpret(_))
             .then(|| self.answer.with(|c| c.before_capture()));
         let meeting = if activity == Activity::Preparing {
@@ -1874,26 +1840,15 @@ impl Studio {
                     } else {
                         0
                     };
-                    #[cfg(windows)]
-                    {
-                        match self.output.get_untracked() {
-                            Some((_, crate::delivery::Origin::Assistant(i))) => i,
-                            _ => current,
-                        }
-                    }
-                    #[cfg(not(windows))]
-                    {
-                        current
+                    match self.output.get_untracked() {
+                        Some((_, crate::delivery::Origin::Assistant(i))) => i,
+                        _ => current,
                     }
                 }
             };
-            #[cfg(windows)]
             let follow_up = self.answer.with(|chat| chat.active_voice());
-            #[cfg(not(windows))]
-            let follow_up = false;
             self.job_tab.replace(if follow_up { 2 } else { tab });
             if trial.is_none() && !follow_up && matches!(source, Source::Text(..)) {
-                #[cfg(windows)]
                 if let Source::Text(Task::Ask, question) = &source {
                     if let Err(err) = self.answer.with(|chat| chat.manual(self, question)) {
                         if external_ask {
@@ -1930,16 +1885,12 @@ impl Studio {
             } else {
                 None
             });
-        #[cfg(windows)]
         let external_start = self.output.get_untracked().is_some() || external_ask;
-        #[cfg(not(windows))]
-        let external_start = false;
         self.waveform.replace(Vec::new());
         self.cues.with(Vec::clear);
         self.recent.replace(CaptionBuffer::default());
         self.pending_dictation_audio.replace(Vec::new());
         self.pending_smart_trace.replace(None);
-        #[cfg(windows)]
         {
             self.pending_draft_observe.replace(None);
             self.external_clipboard_fallback.replace(false);
@@ -1997,36 +1948,19 @@ impl Studio {
             stop: stop.clone(),
             cancel: cancel.clone(),
         });
-        let ask_runtime = {
-            #[cfg(windows)]
-            {
-                if page == Page::Assistant
-                    && matches!(source, Source::Text(Task::Ask, _))
-                    && self.answer.with(|c| c.active())
-                {
-                    self.answer.with(|c| c.build_ask_runtime(&job_settings))
-                } else {
-                    crate::engine::AskRuntime::default()
-                }
-            }
-            #[cfg(not(windows))]
-            {
-                crate::engine::AskRuntime::default()
-            }
+        let ask_runtime = if page == Page::Assistant
+            && matches!(source, Source::Text(Task::Ask, _))
+            && self.answer.with(|c| c.active())
+        {
+            self.answer.with(|c| c.build_ask_runtime(&job_settings))
+        } else {
+            crate::engine::AskRuntime::default()
         };
-        let target_app_hint = {
-            #[cfg(windows)]
-            {
-                self.output
-                    .get_untracked()
-                    .and_then(|(t, _)| t.app_name())
-                    .unwrap_or_default()
-            }
-            #[cfg(not(windows))]
-            {
-                String::new()
-            }
-        };
+        let target_app_hint = self
+            .output
+            .get_untracked()
+            .and_then(|(t, _)| t.app_name())
+            .unwrap_or_default();
         let active_rules = if matches!(page, Page::Dictation | Page::Assistant)
             && self
                 .prefs
@@ -2060,7 +1994,6 @@ impl Studio {
             mic: self.input.get(),
             cancel,
             settings: {
-                #[cfg(windows)]
                 if page == Page::Assistant
                     && matches!(source, Source::Text(Task::Ask, _))
                     && self.answer.with(|c| c.active())
@@ -2075,12 +2008,9 @@ impl Studio {
             stop,
             tx: self.tx.get(),
         };
-        #[cfg(windows)]
         let output = self.output.get_untracked();
-        #[cfg(windows)]
         let orb_driven = !self.preview
             && output.is_some_and(|(_, origin)| crate::orb::should_drive_orb(self, origin));
-        #[cfg(windows)]
         if let Some((target, _origin)) = output
             && !self.preview
         {
@@ -2090,23 +2020,19 @@ impl Studio {
                 crate::indicator::begin(&job);
             }
         }
-        #[cfg(windows)]
         let remember = untracked(|| crate::delivery::Origin::Assistant(1).enabled(self));
-        #[cfg(windows)]
         let previous =
             if remember && matches!(output, Some((_, crate::delivery::Origin::Assistant(1)))) {
                 self.previous.get()
             } else {
                 None
             };
-        #[cfg(windows)]
         let enter = orb_driven && self.prefs.with_untracked(|p| p.orb.auto_enter);
         let result = std::thread::Builder::new()
             .name("sayit-local".into())
             .spawn(move || {
                 let tx = job.tx.clone();
                 // 等朗读进程释放音频输出后再启动采集，避免录入朗读尾音。只在工作线程等待。
-                #[cfg(windows)]
                 if let Some(speaker) = speaker {
                     drop(speaker.lock().unwrap_or_else(|e| e.into_inner()));
                 }
@@ -2119,7 +2045,6 @@ impl Studio {
                         }
                     },
                     (None, Some(trace)) => job.trial_dictation_event(trace),
-                    #[cfg(windows)]
                     (None, None) => match output {
                         Some((target, crate::delivery::Origin::Assistant(tab))) => {
                             crate::delivery::assistant(job, target, tab, previous, remember)
@@ -2138,8 +2063,6 @@ impl Studio {
                         }
                         None => job.run_event(),
                     },
-                    #[cfg(not(windows))]
-                    (None, None) => job.run_event(),
                 };
                 let _ = tx.send(event);
             });
@@ -2157,16 +2080,14 @@ impl Studio {
         }
         crate::engine::cloud::acp_shutdown_daemon();
         crate::engine::residency::shutdown();
+        self.pending_ask_targets.replace(None);
+        self.answer.with(|c| {
+            c.cancel_all_asks();
+            c.cancel_pending_insert();
+            c.stop_speech();
+        });
         #[cfg(windows)]
-        {
-            self.pending_ask_targets.replace(None);
-            self.answer.with(|c| {
-                c.cancel_all_asks();
-                c.cancel_pending_insert();
-                c.stop_speech();
-            });
-            self.ime.stop_nonblocking();
-        }
+        self.ime.stop_nonblocking();
         self.plugins.cancel_refresh();
         self.plugins.close_login_window_nonblocking(None);
         crate::settings_ext::cancel_update_download(self);
@@ -2191,7 +2112,6 @@ impl Studio {
     }
 
     // 旧请求的完成消息是流的分界，收到后才能复用当前任务通道。
-    #[cfg(windows)]
     pub fn interrupt_answer(self) -> Result<(), String> {
         if self.busy.get_untracked() != Some((Page::Assistant, Activity::Processing))
             || self.exiting.get()
@@ -2216,7 +2136,6 @@ impl Studio {
     }
 
     pub fn stop(self) {
-        #[cfg(windows)]
         self.restart_answer.replace(false);
         if self
             .busy
@@ -2258,13 +2177,11 @@ impl Studio {
         self.draft_observe_epoch
             .with(|e| e.fetch_add(1, Ordering::AcqRel));
     }
-    #[cfg(windows)]
     pub(crate) fn clear_previous_delivery(self) {
         self.previous.replace(None);
     }
 
     fn receive(self, event: Update) {
-        #[cfg(windows)]
         if let Update::ObservedDraftEdit {
             record_id,
             final_text,
@@ -2315,13 +2232,8 @@ impl Studio {
         } else {
             event
         };
-        #[cfg(windows)]
         let external_job = self.output.get_untracked().is_some();
-        #[cfg(not(windows))]
-        let external_job = false;
-        #[cfg(windows)]
         let external = !self.preview && external_job;
-        #[cfg(windows)]
         if external {
             let orb_active = crate::orb::is_session_active();
             match &event {
@@ -2390,13 +2302,11 @@ impl Studio {
             self.document(page)
         };
         match event {
-            #[cfg(windows)]
             Update::Delivered(previous) => {
                 if untracked(|| crate::delivery::Origin::Assistant(1).enabled(self)) {
                     self.previous.replace(previous);
                 }
             }
-            #[cfg(windows)]
             Update::ClipboardFallback(reason) => {
                 crate::settings_ext::record_diag(
                     self,
@@ -2412,7 +2322,6 @@ impl Studio {
                 self.busy.set(None);
                 self.status.set(String::new());
                 self.partial.set(String::new());
-                #[cfg(windows)]
                 let target_app = {
                     let app = self
                         .output
@@ -2424,8 +2333,6 @@ impl Studio {
                     self.external_notice.replace(None);
                     app
                 };
-                #[cfg(not(windows))]
-                let target_app = String::new();
                 if self.exiting.get() {
                     self.cues.with(Vec::clear);
                     self.finish_exit();
@@ -2462,7 +2369,6 @@ impl Studio {
                     ),
                     None,
                 );
-                #[cfg(windows)]
                 if external_job {
                     if external {
                         if crate::orb::is_session_active() {
@@ -2478,13 +2384,11 @@ impl Studio {
                 self.message.set(notice.into());
                 return;
             }
-            #[cfg(windows)]
             Update::AskTargets { screen, insert } => {
                 if !self.exiting.get() && !self.cancelled() {
                     self.pending_ask_targets.replace(Some((screen, insert)));
                 }
             }
-            #[cfg(windows)]
             Update::Assistant(reply) => {
                 use crate::engine::intent::AssistantOutput;
                 self.cues.with(Vec::clear);
@@ -2588,7 +2492,6 @@ impl Studio {
                 self.status.set("正在保存录音…".into());
             }
             Update::MeetingLevel(levels, ms) => {
-                #[cfg(windows)]
                 if !self.preview {
                     crate::recorder_overlay::update_levels(levels);
                 }
@@ -2605,7 +2508,6 @@ impl Studio {
                 })
             }
             Update::Notice(message) => {
-                #[cfg(windows)]
                 if external_job {
                     self.external_notice.replace(Some(message));
                     return;
@@ -2618,7 +2520,6 @@ impl Studio {
             Update::SmartTrace { input, raw_output } => {
                 self.pending_smart_trace.replace(Some((input, raw_output)));
             }
-            #[cfg(windows)]
             Update::ObserveDraft {
                 target,
                 field_runtime_id,
@@ -2629,7 +2530,6 @@ impl Studio {
                 self.pending_draft_observe
                     .replace(Some((target, field_runtime_id, prefix, suffix, injected)));
             }
-            #[cfg(windows)]
             Update::ObservedDraftEdit { .. } => {}
             Update::CompareDuration(ms) => self.comparison.duration.set(ms),
             Update::Compared(model, event) => self.comparison.receive(model, event),
@@ -2653,7 +2553,6 @@ impl Studio {
                 self.status.set(stage.status().into())
             }
             Update::Level(peak, time) => {
-                #[cfg(windows)]
                 if page == Page::Assistant && !self.interpreting.active.get_untracked() {
                     self.answer.with(|c| c.level(peak));
                 }
@@ -2685,20 +2584,15 @@ impl Studio {
             }
             Update::AnswerDelta { delta, notes } => {
                 if !self.cancelled() {
-                    #[cfg(windows)]
                     self.answer.with(|c| c.append(&delta, &notes));
-                    #[cfg(not(windows))]
-                    let _ = notes;
                     self.partial.update(|s| s.push_str(&delta));
                 }
             }
-            #[cfg(windows)]
             Update::AnswerStep { id, title, active } => {
                 if !self.cancelled() {
                     self.answer.with(|c| c.step(id, title, active));
                 }
             }
-            #[cfg(windows)]
             Update::AnswerPermission {
                 request_id,
                 title,
@@ -2709,7 +2603,6 @@ impl Studio {
                         .with(|c| c.permission(self, request_id, title, detail));
                 }
             }
-            #[cfg(windows)]
             Update::AnswerAcpSession {
                 session_id,
                 cwd,
@@ -2728,7 +2621,6 @@ impl Studio {
                 }
             }
             Update::Partial(text) => {
-                #[cfg(windows)]
                 if external && !crate::orb::is_session_active() {
                     let confirmed = if matches!(page, Page::Dictation | Page::Assistant) {
                         self.cues.with(|items| {
@@ -2743,7 +2635,6 @@ impl Studio {
                     };
                     crate::indicator::text(&confirmed, &text);
                 }
-                #[cfg(windows)]
                 if page == Page::Assistant {
                     let preview = self.cues.with(|items| {
                         if items.is_empty() {
@@ -2777,11 +2668,9 @@ impl Studio {
                         .collect::<Vec<_>>()
                         .join(" ")
                 });
-                #[cfg(windows)]
                 if external && !crate::orb::is_session_active() {
                     crate::indicator::text(&confirmed, "");
                 }
-                #[cfg(windows)]
                 self.answer.with(|c| c.partial(&confirmed));
                 self.partial.set(confirmed)
             }
@@ -2810,7 +2699,6 @@ impl Studio {
                     }
                 }
                 self.cues.with(|v| v.push(cue));
-                #[cfg(windows)]
                 if external && !crate::orb::is_session_active() {
                     let confirmed = self.cues.with(|items| {
                         items
@@ -2886,7 +2774,6 @@ impl Studio {
                             .collect::<Vec<_>>()
                             .join(" ")
                     }));
-                    #[cfg(windows)]
                     if let Some((target, _)) = self.output.get_untracked() {
                         if let Some(app) = target.app_name() {
                             self.tools.latest_app.set(app);
@@ -2948,7 +2835,6 @@ impl Studio {
                 self.busy.set(None);
                 self.status.set(String::new());
                 self.partial.set(String::new());
-                #[cfg(windows)]
                 let target_app = {
                     let external_output = self.output.get_untracked();
                     let app = external_output
@@ -2958,9 +2844,6 @@ impl Studio {
                     self.output.set(None);
                     app
                 };
-                #[cfg(not(windows))]
-                let target_app = String::new();
-                #[cfg(windows)]
                 if page == Page::Assistant {
                     if self.restart_answer.replace(false) && !self.exiting.get() {
                         let replacement = self.answer.with(|c| c.resume(self));
@@ -3120,36 +3003,26 @@ impl Studio {
         if self.preview || text.trim().is_empty() {
             return;
         }
-        #[cfg(windows)]
-        {
-            let paste_mode = self.prefs.with_untracked(|p| p.paste);
-            let win = nsh_core::element::desktop::current_window();
-            win.hide();
-            spawn(async move {
-                let result = nsh_core::element::blocking(move || {
-                    crate::delivery::reinject_text(&text, paste_mode)
-                })
-                .await
-                .map_err(|e| e.to_string())
-                .and_then(|r| r);
-                match result {
-                    Ok(()) => {
-                        let _ = self.message.try_set("已重新输入".into());
-                    }
-                    Err(err) => {
-                        win.show();
-                        let _ = self.message.try_set(err);
-                    }
+        let paste_mode = self.prefs.with_untracked(|p| p.paste);
+        let win = nsh_core::element::desktop::current_window();
+        win.hide();
+        spawn(async move {
+            let result = nsh_core::element::blocking(move || {
+                crate::delivery::reinject_text(&text, paste_mode)
+            })
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|r| r);
+            match result {
+                Ok(()) => {
+                    let _ = self.message.try_set("已重新输入".into());
                 }
-            });
-        }
-        #[cfg(not(windows))]
-        {
-            spawn(async move {
-                let _ = nsh_core::element::set_clipboard_text(text).await;
-                let _ = self.message.try_set("已复制到剪贴板，请直接粘贴".into());
-            });
-        }
+                Err(err) => {
+                    win.show();
+                    let _ = self.message.try_set(err);
+                }
+            }
+        });
     }
 
     fn remember_with_app(
@@ -3165,7 +3038,6 @@ impl Studio {
         let audio_pcm = self.pending_dictation_audio.replace(Vec::new());
         let smart_trace = self.pending_smart_trace.replace(None);
         let candidate_rules = self.pending_applied_rules.replace(Vec::new());
-        #[cfg(windows)]
         let draft_obs = self.pending_draft_observe.replace(None);
         let session_raw = if dictation {
             let from_cues = self.cues.with(|items| {
@@ -3259,7 +3131,6 @@ impl Studio {
                 retention_days,
                 self.message,
             );
-            #[cfg(windows)]
             if dictation && status == "已完成" && observe_edits {
                 if let Some((target, field_runtime_id, prefix, suffix, injected)) = draft_obs {
                     let epoch_arc = self.draft_observe_epoch.get();
@@ -3794,11 +3665,8 @@ mod tests {
             s.prefs.update(|p| p.shortcuts.0[0].key = "mod+shift+d".into());
             assert_eq!(s.microphone().1, MicHold::Minute);
             s.prefs.update(|p| p.shortcuts.0[0].key.clear());
-            #[cfg(windows)]
-            {
-                s.prefs
-                    .update(|p| p.assistant_keys[0] = "ctrl+shift+u".into());
-            }
+            s.prefs
+                .update(|p| p.assistant_keys[0] = "ctrl+shift+u".into());
             assert_eq!(s.microphone().1, MicHold::Off);
             s.prefs.update(|p| p.mic_hold = MicHold::Always);
             assert_eq!(s.microphone().1, MicHold::Always);
@@ -3834,7 +3702,6 @@ mod tests {
         assert!(FINISHED.load(Ordering::Acquire), "离屏断言未执行完毕");
     }
 
-    #[cfg(windows)]
     #[test]
     fn interpretation_keeps_its_own_result_across_page_changes() {
         static FINISHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -3875,7 +3742,6 @@ mod tests {
         assert!(FINISHED.load(Ordering::Acquire), "离屏断言未执行完毕");
     }
 
-    #[cfg(windows)]
     #[test]
     fn answer_replacement_rechecks_model_and_respects_explicit_stop() {
         static FINISHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -4248,7 +4114,6 @@ mod tests {
         owner.dispose();
     }
 
-    #[cfg(windows)]
     #[test]
     fn external_dictation_keeps_main_window_message_and_trial_draft_isolated() {
         static FINISHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

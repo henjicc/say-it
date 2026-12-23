@@ -111,6 +111,67 @@ pub fn reference_size() -> Option<(f64, f64)> {
         .map(|s| (s.visible.width, s.visible.height))
 }
 
+/// 将 Quartz 全局逻辑点坐标（左上原点）转换为 DesktopPx 物理坐标。
+pub fn quartz_to_desktop_px(x: f64, y: f64) -> (i32, i32) {
+    let snap = snapshot();
+    let q = screen::QPoint { x, y };
+    let target = screen::screen_for_point(&snap.list, q, None);
+    let scale = target.map_or(1.0, |s| s.scale);
+    ((q.x * scale).round() as i32, (q.y * scale).round() as i32)
+}
+
+/// 查询带 `screen_id` 锚点所在屏的工作区（visibleFrame）、整屏与有效 DPI（多屏混 DPI 消歧）。
+pub fn monitor_metrics_for_anchor(anchor: PlacementAnchor) -> (PxRect, PxRect, u32) {
+    let snap = snapshot();
+    let (_, id) = screen::px_to_pts(&snap.list, anchor.px, anchor.screen_id);
+    let target = snap
+        .list
+        .iter()
+        .find(|s| s.id == id)
+        .or_else(|| snap.area_screen());
+    if let Some(s) = target {
+        let work = screen::rect_pts_to_px(&snap.list, s.visible, Some(s.id));
+        let full = screen::screen_px_rect(s);
+        let dpi = screen::dpi_for_scale(s.scale);
+        return (work, full, dpi);
+    }
+    (
+        PxRect::new(0, 0, 1920, 1080),
+        PxRect::new(0, 0, 1920, 1080),
+        96,
+    )
+}
+
+/// 查询 DesktopPx 坐标所在屏的工作区（visibleFrame）、整屏与有效 DPI。
+pub fn monitor_metrics_at(x: i32, y: i32) -> (PxRect, PxRect, u32) {
+    monitor_metrics_for_anchor(PlacementAnchor::new(x, y))
+}
+
+/// 主屏的工作区、整屏与有效 DPI。
+pub fn primary_monitor_metrics() -> (PxRect, PxRect, u32) {
+    let snap = snapshot();
+    if let Some(s) = snap.list.first() {
+        let work = screen::rect_pts_to_px(&snap.list, s.visible, Some(s.id));
+        let full = screen::screen_px_rect(s);
+        let dpi = screen::dpi_for_scale(s.scale);
+        return (work, full, dpi);
+    }
+    (
+        PxRect::new(0, 0, 1920, 1080),
+        PxRect::new(0, 0, 1920, 1080),
+        96,
+    )
+}
+
+/// DesktopPx 坐标是否落在任意一块物理显示器矩形内。
+pub fn point_on_any_monitor(x: i32, y: i32) -> bool {
+    let snap = snapshot();
+    snap.list.iter().any(|s| {
+        let r = screen::screen_px_rect(s);
+        x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height
+    })
+}
+
 /// 输入是模型相对 visibleFrame 排好的帧（含入退场位移），只修正底部 Dock 锚点。
 pub(crate) fn indicator_placement(screen: &ScreenInfo, requested: PxRect) -> PxRect {
     let visible = screen::rect_pts_to_px(&[*screen], screen.visible, Some(screen.id));
@@ -136,7 +197,14 @@ fn store() -> &'static RwLock<Arc<Screens>> {
 }
 
 pub(crate) fn snapshot() -> Arc<Screens> {
-    store().read().expect("overlay screens poisoned").clone()
+    let snap = store().read().expect("overlay screens poisoned").clone();
+    if snap.list.is_empty() {
+        if let Some(mtm) = MainThreadMarker::new() {
+            refresh(mtm);
+            return store().read().expect("overlay screens poisoned").clone();
+        }
+    }
+    snap
 }
 
 /// 进入 AppKit/CA 的几何边界；拒绝非有限值，尺寸与坐标限制到可表示范围。

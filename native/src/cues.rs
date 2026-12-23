@@ -106,13 +106,11 @@ pub fn play(dir: Option<&Path>, id: &str, slot: usize) -> Result<Option<Started>
     Ok(Some(rx))
 }
 
-#[cfg(windows)]
 pub struct DelayedMute {
     started: Option<Started>,
     deadline: Option<Instant>,
     guard: Option<crate::system_mute::SystemMuteGuard>,
 }
-#[cfg(windows)]
 impl DelayedMute {
     pub fn new(started: Option<Started>) -> Self {
         let wait = started.is_some() && crate::system_mute::system_mute_affects_own_cues();
