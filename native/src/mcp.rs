@@ -544,7 +544,8 @@ fn write_history(
                 } else {
                     output_text.clone()
                 };
-                let smart_processing_applied = !r.source.is_empty() && r.source != output_text;
+                let smart_processing_applied = r.smart_processing_applied
+                    || (!r.source.is_empty() && r.source != output_text);
                 NshHistoryEntry {
                     created_at: r.created_at,
                     app_name: r.app_name.clone(),

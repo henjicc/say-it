@@ -55,6 +55,8 @@ mod developer;
 mod formal_migration;
 #[cfg(any(windows, target_os = "macos"))]
 mod history;
+#[cfg(any(windows, target_os = "macos"))]
+mod history_db;
 pub mod i18n;
 #[cfg(windows)]
 mod ime_panel;

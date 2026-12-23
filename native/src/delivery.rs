@@ -2121,6 +2121,41 @@ fn multiline(text: &str) -> bool {
     text.contains(['\r', '\n', '\u{2028}', '\u{2029}'])
 }
 
+pub(crate) fn reinject_text(text: &str, paste_mode: bool) -> Result<(), String> {
+    if text.trim().is_empty() {
+        return Err("这条记录没有可重试注入的结果".into());
+    }
+    // 给系统留出时间将焦点从已隐藏的主窗口交还给先前应用窗口。
+    std::thread::sleep(Duration::from_millis(180));
+    let hwnd = unsafe { GetForegroundWindow() };
+    if hwnd.0.is_null() {
+        return Err("没有可输入的目标窗口".into());
+    }
+    let (pid, app_name) =
+        crate::context::resolve_window_pid_and_name(windows::Win32::Foundation::HWND(hwnd.0));
+    if pid == 0 || pid == std::process::id() {
+        return Err("请先聚焦到目标输入框再重试输入".into());
+    }
+    if crate::context::sensitive(&app_name) {
+        return Err("目标窗口属于受保护应用，请手动复制粘贴".into());
+    }
+    if paste_mode {
+        let value = paste_value(text)?;
+        crate::windows_native::paste_text(&value)?;
+        Ok(())
+    } else {
+        let events = unicode_events(text)?;
+        if events.is_empty() {
+            return Ok(());
+        }
+        let sent = unsafe { SendInput(&events, std::mem::size_of::<INPUT>() as i32) };
+        if sent as usize != events.len() {
+            return Err("无法自动输入，请复制后手动粘贴".into());
+        }
+        Ok(())
+    }
+}
+
 fn paste_value(text: &str) -> Result<String, &'static str> {
     if text
         .chars()

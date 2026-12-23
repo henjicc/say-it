@@ -7,9 +7,10 @@ use crate::{
 use chrono::{Local, TimeZone};
 use nsh_core::{prelude::*, storage::Storage};
 use serde::{Deserialize, Serialize};
+use similar::{ChangeTag, TextDiff};
 use uuid::Uuid;
 
-use crate::correction::classify_correction;
+use crate::correction::{classify_correction, has_sensitive_content};
 #[path = "expression.rs"]
 mod expression;
 #[cfg(windows)]
@@ -17,23 +18,31 @@ pub(crate) fn preview_learning(s: Studio, mode: &str) {
     expression::preview(s, mode)
 }
 
-#[derive(Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, Default)]
 enum Learning {
     #[default]
     None,
     Pending,
+    Candidate,
     Active,
     Disabled,
+    Rejected,
 }
 
 const KEY: &str = "dictation-history";
 const USAGE_KEY: &str = "sayit-usage-totals";
 const LEARNING_KEY: &str = "sayit-learning-memory";
-const LIMIT: usize = 100;
 const PAGE_SIZE: usize = 30;
+const AUTO_DISABLE_NEGATIVE_THRESHOLD: u32 = 2;
+const GREEN: u32 = 0x16a34a;
 
 fn cutoff_ts(retention_days: u32) -> i64 {
     Local::now().timestamp() - i64::from(retention_days.clamp(1, 3650)) * 86_400
+}
+
+fn history_dir() -> Option<std::path::PathBuf> {
+    crate::settings_ext::cached_effective_data_dir()
+        .or_else(crate::settings_ext::effective_data_dir)
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -76,10 +85,10 @@ impl UsageTotals {
         for e in records.iter().filter(|r| {
             !r.stats_excluded && r.kind == Page::Dictation.name() && r.status == "已完成"
         }) {
-            let text = if e.original.is_empty() {
-                &e.text
-            } else {
+            let text = if e.text.trim().is_empty() {
                 &e.original
+            } else {
+                &e.text
             };
             totals.add(text, e.spoken_ms);
         }
@@ -88,16 +97,114 @@ impl UsageTotals {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub(crate) struct LearnedRule {
     pub id: Uuid,
     pub record_id: Option<Uuid>,
     pub pairs: Vec<(String, String)>,
+    pub app_name: String,
+    pub scope: String,
+    pub origin: String,
     pub active: bool,
+    pub evidence_count: u32,
+    pub confirmed_count: u32,
+    pub negative_count: u32,
     pub created_at: i64,
+    pub last_used_at: Option<i64>,
+    pub seen_apps: Vec<String>,
+}
+
+impl Default for LearnedRule {
+    fn default() -> Self {
+        Self {
+            id: Uuid::new_v4(),
+            record_id: None,
+            pairs: Vec::new(),
+            app_name: String::new(),
+            scope: "app".into(),
+            origin: "observed".into(),
+            active: true,
+            evidence_count: 1,
+            confirmed_count: 1,
+            negative_count: 0,
+            created_at: Local::now().timestamp(),
+            last_used_at: None,
+            seen_apps: Vec::new(),
+        }
+    }
+}
+
+impl LearnedRule {
+    pub fn effective_ts(&self) -> i64 {
+        self.last_used_at.unwrap_or(self.created_at)
+    }
+
+    pub fn matches_app(&self, app_name: &str) -> bool {
+        if self.scope == "global" || self.app_name.trim().is_empty() || app_name.trim().is_empty() {
+            return true;
+        }
+        self.app_name.eq_ignore_ascii_case(app_name.trim())
+    }
+
+    pub fn hotword_suggestion(&self) -> Option<&str> {
+        if self.evidence_count < 3 {
+            return None;
+        }
+        self.pairs.iter().find_map(|(_, after)| {
+            let trimmed = after.trim();
+            (!trimmed.is_empty()
+                && trimmed.chars().count() <= 32
+                && trimmed.chars().any(|c| c.is_alphanumeric())
+                && !has_sensitive_content(trimmed))
+            .then_some(trimmed)
+        })
+    }
+
+    fn note_app(&mut self, app_name: &str) {
+        let app = app_name.trim();
+        if app.is_empty() {
+            return;
+        }
+        if self.app_name.is_empty() {
+            self.app_name = app.to_owned();
+        }
+        if !self.seen_apps.iter().any(|a| a.eq_ignore_ascii_case(app)) {
+            self.seen_apps.push(app.to_owned());
+        }
+        // 在至少两个不同应用中反复出现时自动提升为全局规则（对齐主分支）。
+        if self.seen_apps.len() >= 2 {
+            self.scope = "global".into();
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", default)]
+pub(crate) struct AssistantConversationTurn {
+    pub question: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub user_payload: String,
+    pub assistant: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", default)]
+pub(crate) struct AssistantConversationMeta {
+    pub turns: Vec<AssistantConversationTurn>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub service_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub acp_session_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub acp_cwd: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub acp_permission_mode: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub acp_allow_web: Option<bool>,
 }
 
 fn history_audio_dir() -> Option<std::path::PathBuf> {
-    crate::settings_ext::effective_data_dir().map(|d| d.join("history-audio"))
+    history_dir().map(|d| d.join("history-audio"))
 }
 
 pub(crate) fn save_history_wav(record_id: Uuid, pcm: &[i16]) -> Option<String> {
@@ -148,7 +255,47 @@ fn stop_history_playback() {
     AUDIO_PLAYBACK_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
 }
 
-fn play_history_wav(filename: &str, playing: Signal<Option<Uuid>>, id: Uuid, message: Signal<String>) {
+fn build_playback_stream<T: cpal::SizedSample + cpal::FromSample<f32>>(
+    dev: &cpal::Device,
+    config: &cpal::StreamConfig,
+    samples: Vec<f32>,
+    channels: usize,
+    step: f64,
+    my_gen: u64,
+    done_tx: std::sync::mpsc::SyncSender<()>,
+) -> Result<cpal::Stream, cpal::BuildStreamError> {
+    use cpal::traits::DeviceTrait;
+    let mut at = 0.0f64;
+    dev.build_output_stream(
+        config,
+        move |buf: &mut [T], _| {
+            if at as usize >= samples.len()
+                || AUDIO_PLAYBACK_GEN.load(std::sync::atomic::Ordering::Acquire) != my_gen
+            {
+                buf.fill(T::from_sample(0.0f32));
+                let _ = done_tx.try_send(());
+                return;
+            }
+            for frame in buf.chunks_exact_mut(channels) {
+                let i = at as usize;
+                let a = samples.get(i).copied().unwrap_or(0.0);
+                let b = samples.get(i + 1).copied().unwrap_or(a);
+                let sample = T::from_sample((a + (b - a) * at.fract() as f32).clamp(-1.0, 1.0));
+                frame.fill(sample);
+                at += step;
+            }
+        },
+        |_| {},
+        None,
+    )
+}
+
+fn play_history_wav(
+    filename: &str,
+    playing: Signal<Option<Uuid>>,
+    id: Uuid,
+    message: Signal<String>,
+) {
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
     let Some(path) = history_audio_dir().map(|d| d.join(filename)) else {
         message.set("找不到历史录音目录".into());
@@ -181,38 +328,24 @@ fn play_history_wav(filename: &str, playing: Signal<Option<Uuid>>, id: Uuid, mes
             let supported = device
                 .default_output_config()
                 .map_err(|e| format!("读取音频输出配置失败：{e}"))?;
-            let config: cpal::StreamConfig = supported.clone().into();
+            let fmt = supported.sample_format();
+            let config: cpal::StreamConfig = supported.into();
             let channels = config.channels as usize;
             let step = wav_rate as f64 / config.sample_rate.0 as f64;
-            let mut at = 0.0f64;
             let (done_tx, done_rx) = std::sync::mpsc::sync_channel::<()>(1);
-            let build_f32 = |dev: &cpal::Device| {
-                let tx = done_tx.clone();
-                let pcm = samples.clone();
-                dev.build_output_stream(
-                    &config,
-                    move |buf: &mut [f32], _| {
-                        if at as usize >= pcm.len()
-                            || AUDIO_PLAYBACK_GEN.load(std::sync::atomic::Ordering::Acquire)
-                                != my_gen
-                        {
-                            buf.fill(0.0);
-                            let _ = tx.try_send(());
-                            return;
-                        }
-                        for frame in buf.chunks_exact_mut(channels) {
-                            let i = at as usize;
-                            let a = pcm.get(i).copied().unwrap_or(0.0);
-                            let b = pcm.get(i + 1).copied().unwrap_or(a);
-                            frame.fill((a + (b - a) * at.fract() as f32).clamp(-1.0, 1.0));
-                            at += step;
-                        }
-                    },
-                    |_| {},
-                    None,
-                )
-            };
-            let stream = build_f32(&device).map_err(|e| format!("播放历史录音失败：{e}"))?;
+            let stream = match fmt {
+                cpal::SampleFormat::F32 => {
+                    build_playback_stream::<f32>(&device, &config, samples, channels, step, my_gen, done_tx)
+                }
+                cpal::SampleFormat::I16 => {
+                    build_playback_stream::<i16>(&device, &config, samples, channels, step, my_gen, done_tx)
+                }
+                cpal::SampleFormat::U16 => {
+                    build_playback_stream::<u16>(&device, &config, samples, channels, step, my_gen, done_tx)
+                }
+                other => return Err(format!("不支持的音频输出格式：{other:?}")),
+            }
+            .map_err(|e| format!("播放历史录音失败：{e}"))?;
             stream
                 .play()
                 .map_err(|e| format!("启动录音回放失败：{e}"))?;
@@ -236,27 +369,42 @@ fn play_history_wav(filename: &str, playing: Signal<Option<Uuid>>, id: Uuid, mes
     });
 }
 
-#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Record {
     pub(crate) id: Uuid,
-    kind: String,
-    status: String,
+    pub(crate) kind: String,
+    pub(crate) status: String,
     pub text: String,
     pub created_at: i64,
     pub spoken_ms: u64,
     pub source: String,
     pub original: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub app_name: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub audio_file: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub smart_input: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub smart_output: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub error: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub smart_processing_applied: bool,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub final_text_confidence: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub final_text_source: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub correction_kind: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub assistant_meta: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub applied_rule_ids: Vec<Uuid>,
     learning: Learning,
     pairs: Vec<(String, String)>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     stats_excluded: bool,
     #[serde(skip)]
     transient: bool,
@@ -264,6 +412,13 @@ pub struct Record {
     #[serde(skip)]
     pub question_service: Option<crate::application::Service>,
 }
+
+impl Default for Record {
+    fn default() -> Self {
+        Self::new("语音输入", "已完成", String::new())
+    }
+}
+
 impl Record {
     pub fn new(kind: &str, status: &str, text: String) -> Self {
         Self {
@@ -279,6 +434,13 @@ impl Record {
             audio_file: String::new(),
             smart_input: String::new(),
             smart_output: String::new(),
+            error: String::new(),
+            smart_processing_applied: false,
+            final_text_confidence: String::new(),
+            final_text_source: String::new(),
+            correction_kind: String::new(),
+            assistant_meta: String::new(),
+            applied_rule_ids: Vec::new(),
             learning: Learning::None,
             pairs: vec![],
             stats_excluded: false,
@@ -287,6 +449,12 @@ impl Record {
             question_service: None,
         }
     }
+    pub(crate) fn is_transient(&self) -> bool {
+        self.transient
+    }
+    pub(crate) fn mark_persisted_loaded(&mut self) {
+        self.transient = false;
+    }
     pub(crate) fn is_persisted_dictation(&self) -> bool {
         !self.transient && self.kind == Page::Dictation.name() && self.status == "已完成"
     }
@@ -294,10 +462,36 @@ impl Record {
     pub(crate) fn mark_persisted(&mut self) {
         self.transient = false;
     }
+    pub(crate) fn is_learnable_kind(&self) -> bool {
+        self.kind == Page::Dictation.name() || self.kind == crate::engine::Task::Edit.usage()
+    }
     pub fn edit(&mut self, next: String) {
         self.edit_with_learning(next, true);
     }
     pub fn edit_with_learning(&mut self, next: String, allow_learning: bool) {
+        self.apply_edit_inner(next, "keyboard", "high", allow_learning, false);
+    }
+    pub fn edit_manual(&mut self, next: String, allow_learning: bool) {
+        self.apply_edit_inner(next, "manual", "confirmed", allow_learning, true);
+    }
+    fn apply_edit_inner(
+        &mut self,
+        next: String,
+        source: &str,
+        confidence: &str,
+        allow_learning: bool,
+        manual_confirm: bool,
+    ) {
+        if self.text == next && !self.original.is_empty() {
+            if manual_confirm {
+                self.final_text_source = "manual".into();
+                self.final_text_confidence = "confirmed".into();
+                if allow_learning && !self.pairs.is_empty() {
+                    self.learning = Learning::Active;
+                }
+            }
+            return;
+        }
         if self.text == next {
             return;
         }
@@ -306,23 +500,48 @@ impl Record {
         }
         self.text = next;
         if self.original == self.text {
-            self.original.clear()
+            self.original.clear();
+            self.final_text_confidence.clear();
+            self.final_text_source.clear();
+            self.correction_kind.clear();
+            self.learning = Learning::None;
+            self.pairs.clear();
+            return;
         }
+        self.final_text_source = source.into();
+        self.final_text_confidence = confidence.into();
         self.learning = Learning::None;
         self.pairs.clear();
+        self.correction_kind.clear();
         if allow_learning
-            && self.kind == Page::Dictation.name()
+            && self.is_learnable_kind()
             && !self.original.is_empty()
             && self.original.len().max(self.text.len()) <= 4096
         {
             let result = classify_correction(&self.original, &self.text);
+            self.correction_kind = result.kind.to_owned();
             if result.kind == "lexical" {
                 self.pairs = result
                     .candidates
                     .into_iter()
                     .map(|c| (c.before, c.after))
                     .collect();
-                self.learning = Learning::Pending;
+                self.learning = if manual_confirm && !self.pairs.is_empty() {
+                    Learning::Active
+                } else if !self.pairs.is_empty() {
+                    Learning::Candidate
+                } else {
+                    Learning::Pending
+                };
+            } else if matches!(
+                result.kind,
+                "punctuation" | "format" | "style" | "rewrite"
+            ) {
+                self.learning = if manual_confirm {
+                    Learning::Active
+                } else {
+                    Learning::Pending
+                };
             }
         }
     }
@@ -330,7 +549,7 @@ impl Record {
         (kind == 0 || self.kind == HISTORY_TYPES[kind])
             && (status == 0 || self.status == HISTORY_STATUS[status])
             && (query.is_empty()
-                || [&self.text, &self.source, &self.original]
+                || [&self.text, &self.source, &self.original, &self.app_name, &self.error]
                     .iter()
                     .any(|s| s.to_lowercase().contains(query)))
     }
@@ -341,27 +560,30 @@ pub struct History {
     items: Signal<Vec<Record>>,
     learned: Signal<Vec<LearnedRule>>,
     totals: Signal<UsageTotals>,
+    recovery_notice: Signal<Option<String>>,
     playing_audio: Signal<Option<Uuid>>,
     prefs: Signal<crate::application::Preferences>,
     profile: expression::Profile,
     writable: bool,
 }
+
+#[cfg(test)]
 fn encode(entries: &[Record]) -> Result<String, String> {
     let saved: Vec<_> = entries.iter().filter(|e| !e.transient).collect();
-    let data = serde_json::to_string(&saved).map_err(|e| e.to_string())?;
-    // NSH 的整个应用共用 5 MiB，给词库和其他偏好留出空间。
-    if data.len() > 2 * 1024 * 1024 {
-        return Err("听写历史已满，请先清理部分记录".into());
-    }
-    Ok(data)
+    serde_json::to_string(&saved).map_err(|e| e.to_string())
 }
+
 impl History {
     #[cfg(windows)]
     pub fn questions(self) -> Vec<sayit_overlay_core::answer::HistoryItem> {
         self.items.with_untracked(|items| {
             items
                 .iter()
-                .filter(|r| r.question_service.is_some() && !r.text.is_empty())
+                .filter(|r| {
+                    r.kind == crate::engine::Task::Ask.usage()
+                        && r.status == "已完成"
+                        && !r.text.is_empty()
+                })
                 .map(|r| sayit_overlay_core::answer::HistoryItem {
                     id: r.id.to_string(),
                     time_label: Local
@@ -381,7 +603,11 @@ impl History {
         self.items.with_untracked(|items| {
             items
                 .iter()
-                .find(|r| r.id == id && r.question_service.is_some())
+                .find(|r| {
+                    r.id == id
+                        && r.kind == crate::engine::Task::Ask.usage()
+                        && !r.text.is_empty()
+                })
                 .cloned()
         })
     }
@@ -393,109 +619,145 @@ impl History {
         prefs: Signal<crate::application::Preferences>,
         message: Signal<String>,
     ) -> Self {
-        let loaded = if persist {
-            Storage::get_item(KEY)
-        } else {
-            None
-        };
-        let (mut items, writable) = match loaded.map(|raw| serde_json::from_str(&raw)).transpose() {
-            Ok(entries) => (entries.unwrap_or_default(), persist),
-            Err(e) => {
-                message.set(format!("无法读取听写历史，已暂停保存：{e}"));
-                (Vec::new(), false)
-            }
-        };
         let (retention_days, learning_days) = prefs.with_untracked(|p| {
             (
                 p.history_prefs.retention_days,
                 p.history_prefs.learning_retention_days,
             )
         });
-        let totals = if persist {
-            match Storage::get_item(USAGE_KEY)
-                .and_then(|raw| serde_json::from_str::<UsageTotals>(&raw).ok())
-            {
-                Some(saved) => saved,
-                None => {
-                    let seeded = UsageTotals::seed_from(&items);
-                    if writable && seeded != UsageTotals::default() {
-                        if let Ok(json) = serde_json::to_string(&seeded) {
-                            let _ = Storage::set_item(USAGE_KEY, json);
+        let mut items: Vec<Record> = Vec::new();
+        let mut learned: Vec<LearnedRule> = Vec::new();
+        let mut totals = UsageTotals::default();
+        let mut recovery_notice: Option<String> = None;
+        let mut writable = false;
+        let mut dirty_records = false;
+        let mut dirty_rules = false;
+        let mut dirty_totals = false;
+
+        if persist {
+            if let Some(dir) = history_dir() {
+                let db = crate::history_db::load_from(&dir);
+                writable = db.writable;
+                recovery_notice = db.recovery_notice;
+                items = db.records;
+                learned = db.learned;
+                if let Some(saved_totals) = db.totals {
+                    totals = saved_totals;
+                } else if !items.is_empty() {
+                    totals = UsageTotals::seed_from(&items);
+                    dirty_totals = true;
+                }
+                // 首次从旧 NSH Storage 一次性平滑迁移至 SQLite WAL。
+                if writable && items.is_empty() && learned.is_empty() {
+                    if let Some(raw) = Storage::get_item(KEY)
+                        && let Ok(mut old_items) = serde_json::from_str::<Vec<Record>>(&raw)
+                    {
+                        for item in &mut old_items {
+                            item.mark_persisted_loaded();
+                        }
+                        if !old_items.is_empty() {
+                            items = old_items;
+                            dirty_records = true;
                         }
                     }
-                    seeded
-                }
-            }
-        } else {
-            UsageTotals::default()
-        };
-        let mut learned: Vec<LearnedRule> = if persist {
-            match Storage::get_item(LEARNING_KEY)
-                .and_then(|raw| serde_json::from_str::<Vec<LearnedRule>>(&raw).ok())
-            {
-                Some(saved) => saved,
-                None => {
-                    let seeded: Vec<LearnedRule> = items
-                        .iter()
-                        .filter(|e| {
-                            matches!(e.learning, Learning::Active | Learning::Disabled)
-                                && !e.pairs.is_empty()
-                        })
-                        .map(|e| LearnedRule {
-                            id: e.id,
-                            record_id: Some(e.id),
-                            pairs: e.pairs.clone(),
-                            active: e.learning == Learning::Active,
-                            created_at: e.created_at,
-                        })
-                        .collect();
-                    if writable && !seeded.is_empty() {
-                        if let Ok(json) = serde_json::to_string(&seeded) {
-                            let _ = Storage::set_item(LEARNING_KEY, json);
+                    if let Some(raw) = Storage::get_item(LEARNING_KEY)
+                        && let Ok(old_rules) = serde_json::from_str::<Vec<LearnedRule>>(&raw)
+                    {
+                        if !old_rules.is_empty() {
+                            learned = old_rules;
+                            dirty_rules = true;
                         }
                     }
-                    seeded
+                    if db.totals.is_none() {
+                        if let Some(raw) = Storage::get_item(USAGE_KEY)
+                            && let Ok(old_totals) = serde_json::from_str::<UsageTotals>(&raw)
+                        {
+                            totals = old_totals;
+                            dirty_totals = true;
+                        } else if !items.is_empty() {
+                            totals = UsageTotals::seed_from(&items);
+                            dirty_totals = true;
+                        }
+                    }
                 }
-            }
-        } else {
-            Vec::new()
-        };
-        if writable {
-            let cutoff = cutoff_ts(retention_days);
-            let before_len = items.len();
-            items.retain(|r| {
-                let expired = !r.transient && r.created_at > 0 && r.created_at < cutoff;
-                if expired {
-                    delete_history_wav(&r.audio_file);
+                // 启动恢复：上次异常退出遗留的“已识别/已处理”记录收口为失败，避免永久锁死编辑和重试。
+                for rec in &mut items {
+                    if matches!(rec.status.as_str(), "已识别" | "已处理") {
+                        rec.status = "失败".into();
+                        if rec.error.is_empty() {
+                            rec.error = "上次任务因应用退出中断".into();
+                        }
+                        dirty_records = true;
+                    }
                 }
-                !expired
-            });
-            if items.len() != before_len
-                && let Ok(data) = encode(&items)
-            {
-                let _ = Storage::set_item(KEY, data);
-            }
-            let learn_cutoff = cutoff_ts(learning_days);
-            let before_learn = learned.len();
-            learned.retain(|r| r.created_at <= 0 || r.created_at >= learn_cutoff);
-            if learned.len() != before_learn
-                && let Ok(json) = serde_json::to_string(&learned)
-            {
-                let _ = Storage::set_item(LEARNING_KEY, json);
+                // 过期清理
+                if writable {
+                    let cutoff = cutoff_ts(retention_days);
+                    let before_len = items.len();
+                    items.retain(|r| {
+                        let expired = !r.transient && r.created_at > 0 && r.created_at < cutoff;
+                        if expired {
+                            delete_history_wav(&r.audio_file);
+                        }
+                        !expired
+                    });
+                    if items.len() != before_len {
+                        dirty_records = true;
+                    }
+                    let learn_cutoff = cutoff_ts(learning_days);
+                    let before_learn = learned.len();
+                    learned.retain(|r| r.effective_ts() <= 0 || r.effective_ts() >= learn_cutoff);
+                    if learned.len() != before_learn {
+                        dirty_rules = true;
+                    }
+                    if dirty_records {
+                        let _ = crate::history_db::save_all_records(&dir, &items);
+                    }
+                    if dirty_rules {
+                        let _ = crate::history_db::save_all_rules(&dir, &learned);
+                    }
+                    if dirty_totals {
+                        let _ = crate::history_db::save_totals(&dir, totals);
+                    }
+                }
+            } else {
+                message.set("无法解析历史数据目录，已暂停持久化".into());
             }
         }
+
         let items = signal(items);
         let learned = signal(learned);
         let totals = signal(totals);
-        Self {
+        let recovery_notice = signal(recovery_notice);
+        let history = Self {
             items,
             learned,
             totals,
+            recovery_notice,
             playing_audio: signal(None),
             prefs,
             profile: expression::Profile::new(items, learned, prefs, message),
             writable,
+        };
+        if persist && writable {
+            // 每 24 小时自动清理过期历史与过期学习规则（对齐主分支）。
+            spawn(async move {
+                loop {
+                    timer(std::time::Duration::from_secs(24 * 3600)).await;
+                    let Some((ret, lret)) = prefs.try_get().map(|p| {
+                        (
+                            p.history_prefs.retention_days,
+                            p.history_prefs.learning_retention_days,
+                        )
+                    }) else {
+                        break;
+                    };
+                    history.prune_expired(ret, message);
+                    history.prune_learned(lret, message);
+                }
+            });
         }
+        history
     }
     pub(super) fn evidence_untracked(self, retention_days: u32) -> expression::Evidence {
         self.items.with_untracked(|v| {
@@ -515,10 +777,11 @@ impl History {
                 message.set("学习记忆不可写，未修改已有规则".into());
                 return false;
             }
-            let res = serde_json::to_string(rules)
-                .map_err(|e| e.to_string())
-                .and_then(|json| Storage::set_item(LEARNING_KEY, json).map_err(|e| e.to_string()));
-            if let Err(e) = res {
+            let Some(dir) = history_dir() else {
+                message.set("找不到历史数据目录".into());
+                return false;
+            };
+            if let Err(e) = crate::history_db::save_all_rules(&dir, rules) {
                 message.set(format!("学习记忆保存失败：{e}"));
                 return false;
             }
@@ -531,9 +794,11 @@ impl History {
                 message.set("听写历史不可写，未修改已有记录".into());
                 return false;
             }
-            if let Err(e) = encode(&items)
-                .and_then(|data| Storage::set_item(KEY, data).map_err(|e| e.to_string()))
-            {
+            let Some(dir) = history_dir() else {
+                message.set("找不到历史数据目录".into());
+                return false;
+            };
+            if let Err(e) = crate::history_db::save_all_records(&dir, &items) {
                 message.set(format!("历史保存失败：{e}"));
                 return false;
             }
@@ -559,8 +824,8 @@ impl History {
         let mut next = self.totals.get_untracked();
         next.add(text, spoken_ms);
         if persist && self.writable {
-            if let Ok(json) = serde_json::to_string(&next) {
-                let _ = Storage::set_item(USAGE_KEY, json);
+            if let Some(dir) = history_dir() {
+                let _ = crate::history_db::save_totals(&dir, next);
             }
         }
         self.totals.set(next);
@@ -582,28 +847,27 @@ impl History {
         entry.transient = !persist;
         let cutoff = cutoff_ts(retention_days);
         let mut items = self.items.get_untracked();
+        let entry_for_db = entry.clone();
         items.insert(0, entry);
-        let items_are_transient = !persist;
-        let mut count = 0;
+        let mut pruned_any = false;
         items.retain(|record| {
-            if !record.transient && record.created_at > 0 && record.created_at < cutoff {
+            let expired = !record.transient && record.created_at > 0 && record.created_at < cutoff;
+            if expired {
                 delete_history_wav(&record.audio_file);
-                return false;
+                pruned_any = true;
             }
-            if record.transient != items_are_transient {
-                return true;
-            }
-            count += 1;
-            let keep = count <= LIMIT;
-            if !keep {
-                delete_history_wav(&record.audio_file);
-            }
-            keep
+            !expired
         });
-        if !self.commit(items, persist, message)
-            && let Some(failed) = self.items.with_untracked(|v| v.first().cloned())
-        {
-            let _ = failed;
+        if persist && self.writable && !pruned_any {
+            if let Some(dir) = history_dir() {
+                if let Err(e) = crate::history_db::upsert_record(&dir, &entry_for_db) {
+                    message.set(format!("历史保存失败：{e}"));
+                    return id;
+                }
+            }
+            self.items.set(items);
+        } else {
+            let _ = self.commit(items, persist, message);
         }
         id
     }
@@ -627,7 +891,7 @@ impl History {
         let cutoff = cutoff_ts(learning_retention_days);
         let mut rules = self.learned.get_untracked();
         let before = rules.len();
-        rules.retain(|r| r.created_at <= 0 || r.created_at >= cutoff);
+        rules.retain(|r| r.effective_ts() <= 0 || r.effective_ts() >= cutoff);
         if rules.len() != before && self.save_learned(&rules, self.writable, message) {
             self.learned.set(rules);
         }
@@ -643,10 +907,36 @@ impl History {
         let Some(idx) = items.iter().position(|e| e.id == record_id) else {
             return;
         };
-        items[idx].edit_with_learning(final_text, allow_learning);
+        let applied_ids = items[idx].applied_rule_ids.clone();
+        let app_name = items[idx].app_name.clone();
+        items[idx].edit_with_learning(final_text.clone(), allow_learning);
         let save = !items[idx].transient;
         let candidate_pairs = items[idx].pairs.clone();
         let created_at = items[idx].created_at;
+
+        // 负反馈检测：若用户把自动应用过的规则又改回原词，累计 negative_count，达 2 次自动停用。
+        if !applied_ids.is_empty() {
+            let mut rules = self.learned.get_untracked();
+            let mut changed = false;
+            for rule in rules.iter_mut().filter(|r| applied_ids.contains(&r.id)) {
+                let reverted = rule.pairs.iter().any(|(before, after)| {
+                    !before.is_empty()
+                        && final_text.contains(before.as_str())
+                        && !final_text.contains(after.as_str())
+                });
+                if reverted {
+                    rule.negative_count = rule.negative_count.saturating_add(1);
+                    if rule.negative_count >= AUTO_DISABLE_NEGATIVE_THRESHOLD {
+                        rule.active = false;
+                    }
+                    changed = true;
+                }
+            }
+            if changed && self.save_learned(&rules, save, message) {
+                self.learned.set(rules);
+            }
+        }
+
         let repeated = allow_learning
             && !candidate_pairs.is_empty()
             && items.iter().enumerate().any(|(i, other)| {
@@ -662,13 +952,25 @@ impl History {
             return;
         }
         if repeated {
-            self.upsert_learned_rule(record_id, candidate_pairs, true, created_at, save, message);
+            self.upsert_learned_rule(
+                record_id,
+                candidate_pairs,
+                &app_name,
+                "observed",
+                true,
+                created_at,
+                save,
+                message,
+            );
         }
     }
+    #[allow(clippy::too_many_arguments)]
     fn upsert_learned_rule(
         self,
         record_id: Uuid,
         pairs: Vec<(String, String)>,
+        app_name: &str,
+        origin: &str,
         active: bool,
         created_at: i64,
         write: bool,
@@ -678,23 +980,40 @@ impl History {
             return true;
         }
         let mut rules = self.learned.get_untracked();
+        // 优先合并相同词对的既有规则（累积证据次数并在跨 >=2 应用时自动升级全局）。
         if let Some(existing) = rules
             .iter_mut()
-            .find(|r| r.record_id == Some(record_id) || r.id == record_id)
+            .find(|r| r.pairs == pairs || r.record_id == Some(record_id) || r.id == record_id)
         {
             existing.pairs = pairs;
             existing.active = active;
+            existing.evidence_count = existing.evidence_count.saturating_add(1);
+            if origin == "manual" {
+                existing.confirmed_count = existing.confirmed_count.saturating_add(1);
+            }
+            existing.note_app(app_name);
         } else {
-            rules.insert(
-                0,
-                LearnedRule {
-                    id: record_id,
-                    record_id: Some(record_id),
-                    pairs,
-                    active,
-                    created_at,
+            let mut rule = LearnedRule {
+                id: record_id,
+                record_id: Some(record_id),
+                pairs,
+                app_name: app_name.trim().to_owned(),
+                scope: if app_name.trim().is_empty() {
+                    "global".into()
+                } else {
+                    "app".into()
                 },
-            );
+                origin: origin.into(),
+                active,
+                evidence_count: if origin == "observed" { 2 } else { 1 },
+                confirmed_count: if origin == "manual" { 1 } else { 0 },
+                negative_count: 0,
+                created_at,
+                last_used_at: None,
+                seen_apps: Vec::new(),
+            };
+            rule.note_app(app_name);
+            rules.insert(0, rule);
         }
         if self.save_learned(&rules, write, message) {
             self.learned.set(rules);
@@ -722,22 +1041,33 @@ impl History {
         })
     }
     pub fn active_within(self, retention_days: u32) -> Vec<(String, String)> {
+        self.active_rules_for_app("", retention_days)
+            .into_iter()
+            .map(|(_, a, b)| (a, b))
+            .collect()
+    }
+    pub fn active_rules_for_app(
+        self,
+        app_name: &str,
+        retention_days: u32,
+    ) -> Vec<(Uuid, String, String)> {
         let cutoff = cutoff_ts(retention_days);
         self.learned.with_untracked(|learned| {
             self.items.with_untracked(|items| {
                 let mut seen = std::collections::HashSet::new();
                 let mut seen_records = std::collections::HashSet::new();
                 let mut out = Vec::new();
-                for r in learned
-                    .iter()
-                    .filter(|r| r.active && (r.created_at <= 0 || r.created_at >= cutoff))
-                {
+                for r in learned.iter().filter(|r| {
+                    r.active
+                        && r.matches_app(app_name)
+                        && (r.effective_ts() <= 0 || r.effective_ts() >= cutoff)
+                }) {
                     if let Some(rid) = r.record_id {
                         seen_records.insert(rid);
                     }
                     for pair in &r.pairs {
                         if seen.insert(pair.0.clone()) {
-                            out.push(pair.clone());
+                            out.push((r.id, pair.0.clone(), pair.1.clone()));
                         }
                     }
                 }
@@ -745,10 +1075,13 @@ impl History {
                     !seen_records.contains(&e.id)
                         && e.learning == Learning::Active
                         && (e.created_at <= 0 || e.created_at >= cutoff)
+                        && (app_name.is_empty()
+                            || e.app_name.is_empty()
+                            || e.app_name.eq_ignore_ascii_case(app_name))
                 }) {
                     for pair in &e.pairs {
                         if seen.insert(pair.0.clone()) {
-                            out.push(pair.clone());
+                            out.push((e.id, pair.0.clone(), pair.1.clone()));
                         }
                     }
                 }
@@ -756,18 +1089,34 @@ impl History {
             })
         })
     }
+    pub fn mark_rules_used(self, used_ids: &[Uuid], message: Signal<String>) {
+        if used_ids.is_empty() {
+            return;
+        }
+        let now = Local::now().timestamp();
+        let mut rules = self.learned.get_untracked();
+        let mut changed = false;
+        for rule in &mut rules {
+            if used_ids.contains(&rule.id) {
+                rule.last_used_at = Some(now);
+                changed = true;
+            }
+        }
+        if changed && self.save_learned(&rules, self.writable, message) {
+            self.learned.set(rules);
+        }
+    }
     pub fn clear_usage_stats(self, message: Signal<String>) -> bool {
         if !self.writable {
             message.set("使用统计不可写，未清空统计".into());
             return false;
         }
         let zero = UsageTotals::default();
-        if let Err(e) = serde_json::to_string(&zero)
-            .map_err(|e| e.to_string())
-            .and_then(|json| Storage::set_item(USAGE_KEY, json).map_err(|e| e.to_string()))
-        {
-            message.set(format!("清空使用统计失败：{e}"));
-            return false;
+        if let Some(dir) = history_dir() {
+            if let Err(e) = crate::history_db::save_totals(&dir, zero) {
+                message.set(format!("清空使用统计失败：{e}"));
+                return false;
+            }
         }
         let mut items = self.items.get_untracked();
         let mut write_items = false;
@@ -810,6 +1159,16 @@ impl History {
         if let Some(entry) = items.iter_mut().find(|e| e.id == id) {
             f(entry);
             let save = !entry.transient;
+            if save && self.writable {
+                if let Some(dir) = history_dir() {
+                    if let Err(e) = crate::history_db::upsert_record(&dir, entry) {
+                        message.set(format!("历史保存失败：{e}"));
+                        return false;
+                    }
+                }
+                self.items.set(items);
+                return true;
+            }
             return self.commit(items, save, message);
         }
         false
@@ -833,7 +1192,15 @@ impl History {
         if rules.len() != before_rules && !self.save_learned(&rules, write, message) {
             return false;
         }
-        if !self.commit(items, write, message) {
+        if write && self.writable {
+            if let Some(dir) = history_dir() {
+                if let Err(e) = crate::history_db::delete_record(&dir, id) {
+                    message.set(format!("删除历史失败：{e}"));
+                    return false;
+                }
+            }
+            self.items.set(items);
+        } else if !self.commit(items, write, message) {
             return false;
         }
         if rules.len() != before_rules {
@@ -862,7 +1229,11 @@ impl History {
         Storage::remove_item(KEY);
         Storage::remove_item(USAGE_KEY);
         Storage::remove_item(LEARNING_KEY);
+        if let Some(dir) = history_dir() {
+            crate::history_db::reset_files(&dir);
+        }
         clear_all_history_wavs();
+        self.recovery_notice.set(None);
         self.profile.draft.set(String::new());
         self.learned.set(Vec::new());
         self.totals.set(UsageTotals::default());
@@ -1303,6 +1674,107 @@ fn duration_text(ms: u64) -> String {
         format!("{} 小时 {} 分", minutes / 60, minutes % 60)
     }
 }
+
+fn learning_meta_label(record: &Record) -> Option<String> {
+    let label = match record.learning {
+        Learning::Active => "已学习",
+        Learning::Candidate => "候选规则",
+        Learning::Pending => {
+            if record.final_text_confidence == "medium" {
+                "待确认"
+            } else {
+                "已捕获"
+            }
+        }
+        Learning::Rejected => "不用于学习",
+        _ => match record.final_text_confidence.as_str() {
+            "confirmed" => "已确认",
+            "high" => "已捕获",
+            "medium" => "待确认",
+            _ => "",
+        },
+    };
+    if label.is_empty() {
+        return None;
+    }
+    let src = match record.final_text_source.as_str() {
+        "manual" => "手动编辑",
+        "click" => "点击",
+        "autoEnter" => "自动回车",
+        "keyboard" => "键盘",
+        _ => "",
+    };
+    if src.is_empty() {
+        Some(label.to_owned())
+    } else {
+        Some(format!("{label}（{src}）"))
+    }
+}
+
+fn correction_kind_label(kind: &str) -> Option<&'static str> {
+    match kind {
+        "lexical" => Some("字词纠错"),
+        "punctuation" => Some("标点修正"),
+        "format" => Some("格式调整"),
+        "style" => Some("风格改写"),
+        "rewrite" => Some("整句改写"),
+        "sensitive" => Some("含敏感信息"),
+        _ => None,
+    }
+}
+
+fn render_diff_box(before: &str, after: &str) -> View {
+    let t = theme();
+    let diff = TextDiff::from_chars(before, after);
+    let mut spans: Vec<View> = Vec::new();
+    let mut cur_tag: Option<ChangeTag> = None;
+    let mut buf = String::new();
+    let flush = |tag: ChangeTag, text: String, spans: &mut Vec<View>| {
+        if text.is_empty() {
+            return;
+        }
+        let chip = match tag {
+            ChangeTag::Delete => view()
+                .px(px(2.))
+                .rounded(px(3.))
+                .bg(rgba((RED << 8) | 0x24))
+                .child(raw_line(text, 13., RED)),
+            ChangeTag::Insert => view()
+                .px(px(2.))
+                .rounded(px(3.))
+                .bg(rgba((GREEN << 8) | 0x24))
+                .child(raw_line(text, 13., GREEN)),
+            ChangeTag::Equal => view().child(raw_line(text, 13., t.subtle)),
+        };
+        spans.push(chip);
+    };
+    for change in diff.iter_all_changes() {
+        if cur_tag == Some(change.tag()) {
+            buf.push_str(change.value());
+        } else {
+            if let Some(prev) = cur_tag {
+                flush(prev, std::mem::take(&mut buf), &mut spans);
+            }
+            cur_tag = Some(change.tag());
+            buf.push_str(change.value());
+        }
+    }
+    if let Some(prev) = cur_tag {
+        flush(prev, buf, &mut spans);
+    }
+    view()
+        .p(px(10.))
+        .rounded(px(6.))
+        .border_1()
+        .border_color(rgb(t.line))
+        .bg(rgb(t.bg))
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap(px(2.))
+        .children(spans)
+}
+
 fn learning(s: Studio) -> View {
     let t = theme();
     view().gap(px(8.)).child(dynamic(move || {
@@ -1312,74 +1784,43 @@ fn learning(s: Studio) -> View {
             s.history.learned.with(|learned| {
                 let pending = items
                     .iter()
-                    .filter(|e| e.learning == Learning::Pending)
+                    .filter(|e| matches!(e.learning, Learning::Pending | Learning::Candidate))
                     .count();
                 let evidence =
                     expression::Evidence::collect_from(items, learned, retention_days);
                 let (samples, entries) = (evidence.samples, evidence.entries);
-                let mut seen = std::collections::HashSet::new();
-                let mut seen_ids = std::collections::HashSet::new();
-                let mut rules = Vec::new();
+                let mut rules_view = Vec::new();
                 let mut active_count = 0usize;
                 for r in learned
                     .iter()
-                    .filter(|r| r.created_at <= 0 || r.created_at >= cutoff)
+                    .filter(|r| r.effective_ts() <= 0 || r.effective_ts() >= cutoff)
                 {
-                    if let Some(rid) = r.record_id {
-                        seen_ids.insert(rid);
+                    if r.active {
+                        active_count += r.pairs.len().max(1);
                     }
-                    seen_ids.insert(r.id);
-                    let mut contributes = false;
-                    let label = r
-                        .pairs
-                        .iter()
-                        .map(|(before, after)| {
-                            if r.active {
-                                if seen.insert(before.clone()) {
-                                    contributes = true;
-                                    format!("{before} → {after}")
-                                } else {
-                                    format!("{before} → {after}（以较新记录为准）")
-                                }
-                            } else {
-                                format!("{before} → {after}")
-                            }
-                        })
-                        .collect::<Vec<_>>()
-                        .join("、");
-                    if r.active && contributes {
-                        active_count += r.pairs.len();
-                    }
-                    rules.push((r.id, r.active, label));
-                }
-                for e in items.iter().filter(|e| {
-                    !seen_ids.contains(&e.id)
-                        && matches!(e.learning, Learning::Active | Learning::Disabled)
-                        && (e.created_at <= 0 || e.created_at >= cutoff)
-                }) {
-                    let is_active = e.learning == Learning::Active;
-                    let label = e
-                        .pairs
-                        .iter()
-                        .map(|(before, after)| {
-                            if is_active {
-                                if seen.insert(before.clone()) {
-                                    active_count += 1;
-                                    format!("{before} → {after}")
-                                } else {
-                                    format!("{before} → {after}（以较新记录为准）")
-                                }
-                            } else {
-                                format!("{before} → {after}")
-                            }
-                        })
-                        .collect::<Vec<_>>()
-                        .join("、");
-                    rules.push((e.id, is_active, label));
+                    let label = pair_text(&r.pairs);
+                    let scope_label = if r.scope == "global" {
+                        "全局".to_owned()
+                    } else if !r.app_name.is_empty() {
+                        r.app_name.clone()
+                    } else {
+                        "当前应用".to_owned()
+                    };
+                    let status_label = if r.active { "生效中" } else { "已停用" };
+                    let meta = format!("{scope_label} · {} 次 · {status_label}", r.evidence_count.max(1));
+                    let hotword = r.hotword_suggestion().map(str::to_owned);
+                    rules_view.push((
+                        r.id,
+                        r.active,
+                        r.scope == "global",
+                        label,
+                        meta,
+                        hotword,
+                    ));
                 }
                 (
                     format!("{active_count} 条生效规则   ·   {pending} 条待处理   ·   {samples} 条有效证据 / {entries} 次语音输入"),
-                    rules,
+                    rules_view,
                 )
             })
         });
@@ -1405,60 +1846,129 @@ fn learning(s: Studio) -> View {
                     )),
             )
             .child(expression::panel(s))
-            .children(rules.into_iter().map(move |(id, active, pairs)| {
-                view()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(8.))
-                    .child(raw_line(pairs, 13., t.fg).min_w(px(0.)).flex_1())
-                    .child(button(
-                        if active { "停用" } else { "启用" },
-                        false,
-                        move || {
-                            let next_active = !active;
-                            let mut rules = s.history.learned.get_untracked();
-                            let mut updated = false;
-                            if let Some(r) = rules
-                                .iter_mut()
-                                .find(|r| r.id == id || r.record_id == Some(id))
-                            {
-                                r.active = next_active;
-                                updated = true;
-                            }
-                            if updated {
-                                if s.history.save_learned(&rules, s.history.writable, s.message) {
-                                    s.history.learned.set(rules);
-                                } else {
-                                    return;
+            .children(
+                rules
+                    .into_iter()
+                    .map(move |(id, active, is_global, pairs, meta, hotword)| {
+                        view()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(8.))
+                            .py(px(6.))
+                            .border_t_1()
+                            .border_color(rgb(t.line))
+                            .child(raw_line(pairs, 13., t.fg).min_w(px(120.)).flex_1())
+                            .child(line(meta, 12., t.subtle))
+                            .when_some(hotword, |v, word| {
+                                v.child(button("加入热词", false, move || {
+                                    let exists = s.prefs.with_untracked(|p| {
+                                        p.hotwords.iter().any(|h| {
+                                            h.text.trim().eq_ignore_ascii_case(word.trim())
+                                        })
+                                    });
+                                    if exists {
+                                        s.message.set("该词已在热词库中".into());
+                                        return;
+                                    }
+                                    let full = s.prefs.with_untracked(|p| {
+                                        p.hotwords.len() >= crate::application::MAX_HOTWORDS
+                                    });
+                                    if full {
+                                        s.message.set("热词数量已达上限".into());
+                                        return;
+                                    }
+                                    s.prefs.update(|p| {
+                                        p.hotwords.push(crate::application::Hotword {
+                                            text: word.clone(),
+                                            weight: crate::application::DEFAULT_HOTWORD_WEIGHT,
+                                        });
+                                    });
+                                    s.message.set(format!("已加入热词：{word}"));
+                                }))
+                            })
+                            .when(active, |v| {
+                                v.child(button(
+                                    if is_global { "仅限此应用" } else { "设为全局" },
+                                    false,
+                                    move || {
+                                        let mut rules = s.history.learned.get_untracked();
+                                        if let Some(r) = rules.iter_mut().find(|r| r.id == id) {
+                                            r.scope = if is_global {
+                                                "app".into()
+                                            } else {
+                                                "global".into()
+                                            };
+                                            if s.history.save_learned(
+                                                &rules,
+                                                s.history.writable,
+                                                s.message,
+                                            ) {
+                                                s.history.learned.set(rules);
+                                            }
+                                        }
+                                    },
+                                ))
+                            })
+                            .child(button(if active { "停用" } else { "启用" }, false, move || {
+                                let next_active = !active;
+                                let mut rules = s.history.learned.get_untracked();
+                                if let Some(r) = rules
+                                    .iter_mut()
+                                    .find(|r| r.id == id || r.record_id == Some(id))
+                                {
+                                    r.active = next_active;
+                                    if next_active {
+                                        r.negative_count = 0;
+                                    }
+                                    if s.history.save_learned(
+                                        &rules,
+                                        s.history.writable,
+                                        s.message,
+                                    ) {
+                                        s.history.learned.set(rules);
+                                    } else {
+                                        return;
+                                    }
                                 }
-                            }
-                            let _ = s.history.update(id, s.message, |entry| {
-                                entry.learning = if next_active {
-                                    Learning::Active
-                                } else {
-                                    Learning::Disabled
-                                };
-                            });
-                        },
-                    ))
-                    .child(button("移除规则", false, move || {
-                        let mut rules = s.history.learned.get_untracked();
-                        let before = rules.len();
-                        rules.retain(|r| r.id != id && r.record_id != Some(id));
-                        if rules.len() != before {
-                            if s.history.save_learned(&rules, s.history.writable, s.message) {
-                                s.history.learned.set(rules);
-                            } else {
-                                return;
-                            }
-                        }
-                        let _ = s.history.update(id, s.message, |e| {
-                            e.learning = Learning::Pending;
-                        });
-                    }))
-            }))
+                                let _ = s.history.update(id, s.message, |entry| {
+                                    entry.learning = if next_active {
+                                        Learning::Active
+                                    } else {
+                                        Learning::Disabled
+                                    };
+                                });
+                            }))
+                            .child(
+                                action("删除规则", move || {
+                                    let mut rules = s.history.learned.get_untracked();
+                                    let before = rules.len();
+                                    rules.retain(|r| r.id != id && r.record_id != Some(id));
+                                    if rules.len() != before {
+                                        if s.history.save_learned(
+                                            &rules,
+                                            s.history.writable,
+                                            s.message,
+                                        ) {
+                                            s.history.learned.set(rules);
+                                        } else {
+                                            return;
+                                        }
+                                    }
+                                    let _ = s.history.update(id, s.message, |e| {
+                                        e.learning = Learning::Pending;
+                                    });
+                                })
+                                .h(px(26.))
+                                .px(px(8.))
+                                .rounded(px(6.))
+                                .child(line("删除", 12., RED)),
+                            )
+                    }),
+            )
     }))
 }
+
 fn pair_text(pairs: &[(String, String)]) -> String {
     pairs
         .iter()
@@ -1505,6 +2015,7 @@ struct Draft {
     id: Signal<Option<Uuid>>,
     text: Signal<String>,
 }
+
 fn article(s: Studio, record: Record, draft: Draft) -> View {
     let t = theme();
     let id = record.id;
@@ -1516,19 +2027,43 @@ fn article(s: Studio, record: Record, draft: Draft) -> View {
         .single()
         .map(|v| v.format("%Y/%m/%d %H:%M").to_string())
         .unwrap_or_default();
-    let kind = record.kind;
+    let kind = record.kind.clone();
     let question = kind == crate::engine::Task::Ask.usage();
-    let status = record.status;
-    let original = record.original;
-    let source = record.source;
-    let audio_file = record.audio_file;
-    let smart_input = record.smart_input;
-    let smart_output = record.smart_output;
+    let status = record.status.clone();
+    let locked_status = matches!(status.as_str(), "已识别" | "已处理");
+    let original = record.original.clone();
+    let source = record.source.clone();
+    let app_name = record.app_name.clone();
+    let audio_file = record.audio_file.clone();
+    let smart_input = record.smart_input.clone();
+    let smart_output = record.smart_output.clone();
+    let err_text = record.error.clone();
     let pairs_for_confirm = record.pairs.clone();
     let created_at = record.created_at;
     let transient = record.transient;
-    let pending = record.learning == Learning::Pending;
+    let is_medium = record.final_text_confidence == "medium";
+    let is_candidate = record.learning == Learning::Candidate;
+    let is_pending_non_medium = record.learning == Learning::Pending && !is_medium;
     let description = pair_text(&record.pairs);
+
+    let mut meta_parts: Vec<String> = vec![
+        crate::i18n::t(&kind).into_owned(),
+        crate::i18n::t(&status).into_owned(),
+    ];
+    if record.smart_processing_applied {
+        meta_parts.push(crate::i18n::t("智能处理").into_owned());
+    }
+    if let Some(m) = learning_meta_label(&record) {
+        meta_parts.push(m);
+    }
+    if let Some(ck) = correction_kind_label(&record.correction_kind) {
+        meta_parts.push(crate::i18n::t(ck).into_owned());
+    }
+    if !app_name.is_empty() {
+        meta_parts.push(app_name.clone());
+    }
+    let meta_header = meta_parts.join("   ·   ");
+
     view()
         .py(px(12.))
         .gap(px(8.))
@@ -1540,20 +2075,13 @@ fn article(s: Studio, record: Record, draft: Draft) -> View {
                 .flex_wrap()
                 .items_center()
                 .justify_between()
-                .child(raw_line(
-                    format!(
-                        "{}   ·   {}",
-                        crate::i18n::t(&kind),
-                        crate::i18n::t(&status)
-                    ),
-                    12.,
-                    t.subtle,
-                ))
+                .child(raw_line(meta_header, 12., t.subtle))
                 .child(line(timestamp, 12., t.subtle)),
         )
         .child(dynamic(move || {
             if editing.get() == Some(id) {
                 let old = current.clone();
+                let app_for_save = app_name.clone();
                 return view()
                     .gap(px(8.))
                     .child(editor(
@@ -1572,15 +2100,28 @@ fn article(s: Studio, record: Record, draft: Draft) -> View {
                                     let allow_learning = s
                                         .prefs
                                         .with_untracked(|p| p.history_prefs.correction_learning);
+                                    let mut learned_pairs = Vec::new();
                                     let mut remove_rule = false;
                                     if s.history.update(id, s.message, |e| {
-                                        e.edit_with_learning(
-                                            value.get_untracked(),
-                                            allow_learning,
-                                        );
-                                        remove_rule = e.learning != Learning::Active;
+                                        e.edit_manual(value.get_untracked(), allow_learning);
+                                        if e.learning == Learning::Active && !e.pairs.is_empty() {
+                                            learned_pairs = e.pairs.clone();
+                                        } else {
+                                            remove_rule = true;
+                                        }
                                     }) {
-                                        if remove_rule {
+                                        if !learned_pairs.is_empty() {
+                                            s.history.upsert_learned_rule(
+                                                id,
+                                                learned_pairs,
+                                                &app_for_save,
+                                                "manual",
+                                                true,
+                                                created_at,
+                                                !transient,
+                                                s.message,
+                                            );
+                                        } else if remove_rule {
                                             let mut rules = s.history.learned.get_untracked();
                                             let before = rules.len();
                                             rules.retain(|r| {
@@ -1608,8 +2149,10 @@ fn article(s: Studio, record: Record, draft: Draft) -> View {
                     );
             }
             let copy = current.clone();
-            let send = current.clone();
+            let retry_text = current.clone();
             let edit = current.clone();
+            let err_copy = err_text.clone();
+            let app_for_confirm = app_name.clone();
             let mut body = view().gap(px(6.)).child(line(
                 if current.is_empty() {
                     "未获得识别文字".into()
@@ -1619,7 +2162,13 @@ fn article(s: Studio, record: Record, draft: Draft) -> View {
                 13.,
                 t.fg,
             ));
-            if !original.is_empty() {
+            if !original.is_empty() && original != current {
+                body = body.child(render_diff_box(&original, &current));
+            }
+            if !err_text.is_empty() {
+                body = body.child(raw_line(err_text.clone(), 12., RED));
+            }
+            if !original.is_empty() && original != current {
                 body = body.child(disclosure(s, "系统输出", original.clone()));
             }
             if !source.is_empty() && source != current && source != original {
@@ -1635,37 +2184,99 @@ fn article(s: Studio, record: Record, draft: Draft) -> View {
             if !smart_output.is_empty() && smart_output != current {
                 body = body.child(disclosure(s, "模型原始输出", smart_output.clone()));
             }
-            if pending {
-                let confirm_pairs = pairs_for_confirm.clone();
-                body = body.child(line(description.clone(), 13., t.subtle)).child(
+            if is_medium {
+                let confirm_text = current.clone();
+                let confirm_app = app_for_confirm.clone();
+                body = body.child(
                     view()
                         .flex_row()
                         .flex_wrap()
                         .gap(px(6.))
-                        .child(
-                            button("确认学习", true, move || {
-                                if s.history.upsert_learned_rule(
+                        .child(button("确认并学习", true, move || {
+                            let allow_learning = s
+                                .prefs
+                                .with_untracked(|p| p.history_prefs.correction_learning);
+                            let mut learned_pairs = Vec::new();
+                            if s.history.update(id, s.message, |e| {
+                                e.edit_manual(confirm_text.clone(), allow_learning);
+                                if e.learning == Learning::Active && !e.pairs.is_empty() {
+                                    learned_pairs = e.pairs.clone();
+                                }
+                            }) && !learned_pairs.is_empty()
+                            {
+                                s.history.upsert_learned_rule(
                                     id,
-                                    confirm_pairs.clone(),
+                                    learned_pairs,
+                                    &confirm_app,
+                                    "manual",
                                     true,
                                     created_at,
                                     !transient,
                                     s.message,
-                                ) {
-                                    s.history
-                                        .update(id, s.message, |e| e.learning = Learning::Active);
+                                );
+                            }
+                        }))
+                        .child(button("忽略", false, move || {
+                            s.history.update(id, s.message, |e| {
+                                if !e.original.is_empty() {
+                                    e.text = std::mem::take(&mut e.original);
                                 }
-                            })
-                            .tooltip(line(
-                                "在以后的本机听写中应用上面的替换。",
-                                12.,
-                                t.fg,
-                            )),
-                        )
-                        .child(button("仅保留记录", false, move || {
-                            s.history
-                                .update(id, s.message, |e| e.learning = Learning::None);
+                                e.final_text_confidence.clear();
+                                e.final_text_source.clear();
+                                e.correction_kind.clear();
+                                e.learning = Learning::None;
+                                e.pairs.clear();
+                            });
                         })),
+                );
+            } else if is_candidate {
+                let confirm_pairs = pairs_for_confirm.clone();
+                let confirm_app = app_for_confirm.clone();
+                body = body
+                    .when(!description.is_empty(), |v| {
+                        v.child(line(description.clone(), 13., t.subtle))
+                    })
+                    .child(
+                        view()
+                            .flex_row()
+                            .flex_wrap()
+                            .gap(px(6.))
+                            .child(
+                                button("确认学习", true, move || {
+                                    if s.history.upsert_learned_rule(
+                                        id,
+                                        confirm_pairs.clone(),
+                                        &confirm_app,
+                                        "manual",
+                                        true,
+                                        created_at,
+                                        !transient,
+                                        s.message,
+                                    ) {
+                                        s.history.update(id, s.message, |e| {
+                                            e.learning = Learning::Active;
+                                        });
+                                    }
+                                })
+                                .tooltip(line(
+                                    "在以后的本机听写中应用上面的替换。",
+                                    12.,
+                                    t.fg,
+                                )),
+                            )
+                            .child(button("仅保留记录", false, move || {
+                                s.history.update(id, s.message, |e| {
+                                    e.learning = Learning::Rejected;
+                                });
+                            })),
+                    );
+            } else if is_pending_non_medium {
+                body = body.child(
+                    view().flex_row().gap(px(6.)).child(button("不用于学习", false, move || {
+                        s.history.update(id, s.message, |e| {
+                            e.learning = Learning::Rejected;
+                        });
+                    })),
                 );
             }
             body.child(
@@ -1675,19 +2286,6 @@ fn article(s: Studio, record: Record, draft: Draft) -> View {
                     .gap(px(6.))
                     .items_center()
                     .pt(px(4.))
-                    .when(!current.is_empty(), |v| {
-                        v.child(copy_button(move || copy.clone(), s.message))
-                            .child(
-                                tool("编辑", crate::panels::EDIT, move || {
-                                    value.set(edit.clone());
-                                    editing.set(Some(id))
-                                })
-                                .disabled(move || editing.get().is_some()),
-                            )
-                            .child(button("交给助手", false, move || {
-                                s.assistant_input(send.clone());
-                            }))
-                    })
                     .when(!audio_file.is_empty(), |v| {
                         let wav = audio_file.clone();
                         let playing = s.history.playing_audio;
@@ -1695,8 +2293,8 @@ fn article(s: Studio, record: Record, draft: Draft) -> View {
                             let is_playing = playing.get() == Some(id);
                             let wav_name = wav.clone();
                             button(
-                                if is_playing { "停止回放" } else { "播放录音" },
-                                false,
+                                if is_playing { "停止" } else { "回放" },
+                                is_playing,
                                 move || {
                                     if is_playing {
                                         stop_history_playback();
@@ -1706,6 +2304,31 @@ fn article(s: Studio, record: Record, draft: Draft) -> View {
                                     }
                                 },
                             )
+                        }))
+                    })
+                    .when(!current.is_empty(), |v| {
+                        v.child(copy_button(move || copy.clone(), s.message))
+                            .child(
+                                button("重新输入", false, move || {
+                                    s.retry_history_injection(retry_text.clone());
+                                })
+                                .disabled(locked_status),
+                            )
+                            .child(
+                                tool("编辑", crate::panels::EDIT, move || {
+                                    value.set(edit.clone());
+                                    editing.set(Some(id))
+                                })
+                                .disabled(move || locked_status || editing.get().is_some()),
+                            )
+                    })
+                    .when(!err_copy.is_empty(), |v| {
+                        v.child(button("复制报错", false, move || {
+                            let text = err_copy.clone();
+                            spawn(async move {
+                                let _ = set_clipboard_text(text).await;
+                                s.message.set("已复制报错".into());
+                            });
                         }))
                     })
                     .child(deletion(s, id)),
@@ -1770,6 +2393,28 @@ pub fn page(s: Studio) -> View {
                 t.fg,
             )),
         )
+        .child(dynamic(move || {
+            let Some(notice) = s.history.recovery_notice.get() else {
+                return view();
+            };
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(10.))
+                .px(px(14.))
+                .py(px(10.))
+                .rounded(px(6.))
+                .border_1()
+                .border_color(rgba((0xd97706u32 << 8) | 0x66))
+                .bg(rgba((0xd97706u32 << 8) | 0x1a))
+                .child(raw_line(notice, 13., t.fg).flex_1().min_w(px(0.)))
+                .child(button("知道了", false, move || {
+                    if let Some(dir) = history_dir() {
+                        crate::history_db::dismiss_recovery_notice(&dir);
+                    }
+                    s.history.recovery_notice.set(None);
+                }))
+        }))
         .child(learning(s))
         .child(
             view()
@@ -1919,6 +2564,19 @@ mod tests {
             crate::engine::correct(&active_rules(&records), "侧试".into()),
             "侧试"
         )
+    }
+    #[test]
+    fn learned_rule_promotes_to_global_across_apps_and_suggests_hotword() {
+        let mut rule = LearnedRule {
+            pairs: vec![("侧试".into(), "测试".into())],
+            evidence_count: 3,
+            ..Default::default()
+        };
+        rule.note_app("Code.exe");
+        assert_eq!(rule.scope, "app");
+        rule.note_app("WeChat.exe");
+        assert_eq!(rule.scope, "global");
+        assert_eq!(rule.hotword_suggestion(), Some("测试"));
     }
     #[test]
     fn history_prefs_normalize_dependencies_and_match_excluded_apps() {

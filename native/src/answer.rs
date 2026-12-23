@@ -940,6 +940,32 @@ impl Session {
                             crate::history::Record::new(Task::Ask.usage(), "已完成", text.clone());
                         record.source = self.view.question.clone().unwrap_or_default();
                         record.question_service = self.service.clone();
+                        let meta = crate::history::AssistantConversationMeta {
+                            turns: self
+                                .view
+                                .earlier
+                                .iter()
+                                .map(|turn| crate::history::AssistantConversationTurn {
+                                    question: turn.question.clone(),
+                                    user_payload: String::new(),
+                                    assistant: turn.answer.clone(),
+                                })
+                                .collect(),
+                            service_id: self.service.as_ref().map(|svc| svc.id.clone()),
+                            acp_session_id: self
+                                .acp_session
+                                .as_ref()
+                                .map(|info| info.session_id.clone()),
+                            acp_cwd: self.acp_session.as_ref().map(|info| info.cwd.clone()),
+                            acp_permission_mode: self
+                                .acp_session
+                                .as_ref()
+                                .map(|info| info.permission_mode.clone()),
+                            acp_allow_web: self.acp_session.as_ref().map(|info| info.allow_web),
+                        };
+                        if let Ok(json) = serde_json::to_string(&meta) {
+                            record.assistant_meta = json;
+                        }
                         s.history.insert(record, true, s.message);
                     }
                     if self.view.tts_supported
@@ -1012,12 +1038,46 @@ impl Session {
                 self.view.is_blank = false;
                 self.view.question = Some(record.source);
                 self.view.text = record.text;
-                if self.service != record.question_service {
-                    // 模型切换后仍允许用当前问答模型继续追问（对齐主分支），仅清理旧 ACP 会话。
+                let parsed_meta = (!record.assistant_meta.is_empty())
+                    .then(|| {
+                        serde_json::from_str::<crate::history::AssistantConversationMeta>(
+                            &record.assistant_meta,
+                        )
+                        .ok()
+                    })
+                    .flatten();
+                if let Some(meta) = parsed_meta {
+                    self.view.earlier = meta
+                        .turns
+                        .into_iter()
+                        .map(|t| Turn {
+                            question: t.question,
+                            answer: t.assistant,
+                        })
+                        .collect();
+                    let same_service = self.service.as_ref().map(|svc| svc.id.as_str())
+                        == meta.service_id.as_deref();
+                    if same_service
+                        && let (Some(sid), Some(cwd)) = (meta.acp_session_id, meta.acp_cwd)
+                    {
+                        self.acp_session = Some(crate::engine::AcpResumeInfo {
+                            session_id: sid,
+                            cwd,
+                            permission_mode: meta
+                                .acp_permission_mode
+                                .unwrap_or_else(|| "auto".into()),
+                            allow_web: meta.acp_allow_web.unwrap_or(false),
+                        });
+                    } else {
+                        self.acp_session = None;
+                    }
+                } else if self.service != record.question_service {
                     self.acp_session = None;
-                    self.service = s.prefs.with_untracked(|p| p.service(Task::Ask).cloned());
-                    self.view.can_follow_up = self.service.is_some();
                 }
+                if self.service.is_none() {
+                    self.service = s.prefs.with_untracked(|p| p.service(Task::Ask).cloned());
+                }
+                self.view.can_follow_up = self.service.is_some();
                 self.show(s, false, None);
             }
             NewSession if !busy => {

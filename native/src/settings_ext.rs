@@ -45,6 +45,10 @@ const MIGRATABLE_FILES: &[&str] = &[
     crate::mcp::MCP_CONFIG_FILE,
     crate::mcp::PROPOSAL_FILE,
     "subtitle-filter.json",
+    crate::history_db::HISTORY_DB_FILE,
+    crate::history_db::HISTORY_DB_WAL_FILE,
+    crate::history_db::HISTORY_DB_SHM_FILE,
+    crate::history_db::RECOVERY_NOTICE_FILE,
 ];
 const MIGRATABLE_DIRS: &[&str] = &[
     "model-packs",
@@ -1058,6 +1062,7 @@ fn migrate_test_data_root_impl(
     }
 
     let target = resolve_target_root(picked, &canon_default, &canon_active)?;
+    crate::history_db::wal_checkpoint_truncate(&canon_active);
 
     let mut total_files = 0usize;
     let mut total_bytes = 0u64;

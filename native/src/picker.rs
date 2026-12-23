@@ -118,19 +118,14 @@ pub enum Picker {
     DefaultModel,
     Usage(engine::Task),
 }
-pub const HISTORY_TYPES: [&str; 10] = [
+pub const HISTORY_TYPES: [&str; 5] = [
     "全部类型",
     "语音输入",
     "翻译输入",
     "选区编辑",
     "智能助手",
-    "字幕工具",
-    "录音转写",
-    "智能润色",
-    "会议纪要",
-    "字幕 AI 优化",
 ];
-pub const HISTORY_STATUS: [&str; 4] = ["全部状态", "已完成", "失败", "已取消"];
+pub const HISTORY_STATUS: [&str; 6] = ["全部状态", "已识别", "已处理", "已完成", "失败", "已取消"];
 const ANCHORS: [&str; 3] = ["屏幕底部", "屏幕中部", "屏幕顶部"];
 const CURVES: [&str; 4] = ["缓出（先快后慢）", "缓入缓出", "匀速", "缓入（先慢后快）"];
 

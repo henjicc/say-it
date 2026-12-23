@@ -1894,6 +1894,44 @@ impl Job {
         let web_search =
             p.assistant.web_search_enabled && p.supports_web_search_for(service);
         let mut system = p.assistant.system_with_web(Task::Ask, &self.command, web_search);
+        if p.history
+            && p.history_prefs.correction_learning
+            && (p.history_prefs.cloud_learning
+                || reqwest::Url::parse(&service.endpoint)
+                    .ok()
+                    .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+                    .is_some_and(|h| matches!(h.as_str(), "localhost" | "127.0.0.1" | "::1" | "[::1]")))
+        {
+            let exact: Vec<serde_json::Value> = self
+                .corrections
+                .iter()
+                .filter(|(before, after)| {
+                    !before.is_empty()
+                        && text.contains(before.as_str())
+                        && !crate::correction::has_sensitive_content(before)
+                        && !crate::correction::has_sensitive_content(after)
+                })
+                .take(3)
+                .map(|(before, after)| {
+                    serde_json::json!({
+                        "before": before,
+                        "after": after,
+                        "scope": "global",
+                    })
+                })
+                .collect();
+            let summary = (!p.expression.trim().is_empty()
+                && !crate::correction::has_sensitive_content(&p.expression))
+            .then(|| p.expression.trim());
+            if !exact.is_empty() || summary.is_some() {
+                let ctx = serde_json::json!({
+                    "exactCorrections": exact,
+                    "preferenceSummary": summary,
+                });
+                system.push_str("\n\n已确认的个性化学习上下文（仅在当前内容相关时采用，JSON）：\n");
+                system.push_str(&ctx.to_string());
+            }
+        }
         let mut images = Vec::new();
 
         #[cfg(windows)]
@@ -2534,6 +2572,22 @@ fn complete_text(reply: &Value) -> Result<String, String> {
         .filter(|v| !v.is_empty())
         .map(str::to_owned)
         .ok_or_else(|| "本地模型未返回文本".to_owned())
+}
+
+pub(crate) fn complete_local_prompt(
+    p: &Preferences,
+    system: &str,
+    user: &str,
+    cancel: &Arc<crate::cancellation::CancellationFlag>,
+) -> Result<String, String> {
+    let (model, _) = llm_model(p, p.local_model(None))?;
+    let runtime = local_runtime()?;
+    let head = format!("<|im_start|>system\n{system}<|im_end|>\n<|im_start|>user\n");
+    let tail = "<|im_end|>\n<|im_start|>assistant\n".to_owned();
+    runtime.block_on(async {
+        let mut client = LocalModel::open(model, cancel).await?;
+        client.generate(user, &head, user, &tail).await
+    })
 }
 
 pub(crate) fn correct(rules: &[(String, String)], text: String) -> String {

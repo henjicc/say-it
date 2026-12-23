@@ -33,6 +33,7 @@ nnnoiseless = { version = "0.5", default-features = false }
 ebur128 = "0.1"
 audiopus = "0.2.0"
 symphonia = { version = "0.6.0", features = ["all"] }
+rusqlite = { version = "0.43", features = ["bundled", "fallible_uint"] }
 
 [target.'cfg(windows)'.dependencies]
 transcribe-cpp = { git = "https://github.com/henjicc/transcribe.cpp.git", rev = "d26e83911a12888872a93607a3aa84363a13619c", default-features = false, features = ["vulkan", "dynamic-backends"] }

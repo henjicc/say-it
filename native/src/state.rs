@@ -471,6 +471,7 @@ pub struct Studio {
     save_record: Stored<bool>,
     pending_dictation_audio: Stored<Vec<i16>>,
     pending_smart_trace: Stored<Option<(String, String)>>,
+    pending_applied_rules: Stored<Vec<(uuid::Uuid, String, String)>>,
     #[cfg(windows)]
     pending_draft_observe:
         Stored<Option<(crate::delivery::Target, Vec<i32>, String, String, String)>>,
@@ -947,6 +948,7 @@ impl Studio {
             save_record: stored(false),
             pending_dictation_audio: stored(Vec::new()),
             pending_smart_trace: stored(None),
+            pending_applied_rules: stored(Vec::new()),
             #[cfg(windows)]
             pending_draft_observe: stored(None),
             draft_observe_epoch: stored(Arc::new(std::sync::atomic::AtomicU64::new(0))),
@@ -1680,7 +1682,8 @@ impl Studio {
             self.cancel_draft_observer();
         }
         self.save_record.replace(
-            page == Page::Dictation && self.prefs.with_untracked(|p| p.history && p.save_history),
+            matches!(page, Page::Dictation | Page::Assistant)
+                && self.prefs.with_untracked(|p| p.history && p.save_history),
         );
         self.task_name.replace(match &source {
             Source::Text(task, _) if page != Page::Captions || *task == Task::Optimize => {
@@ -1742,19 +1745,38 @@ impl Studio {
                 crate::engine::AskRuntime::default()
             }
         };
-        let job = Job {
-            corrections: if page == Page::Dictation
-                && self
-                    .prefs
-                    .with_untracked(|p| p.history && p.history_prefs.correction_learning)
+        let target_app_hint = {
+            #[cfg(windows)]
             {
-                self.history.active_within(
-                    self.prefs
-                        .with_untracked(|p| p.history_prefs.learning_retention_days),
-                )
-            } else {
-                Vec::new()
-            },
+                self.output
+                    .get_untracked()
+                    .and_then(|(t, _)| t.app_name())
+                    .unwrap_or_default()
+            }
+            #[cfg(not(windows))]
+            {
+                String::new()
+            }
+        };
+        let active_rules = if matches!(page, Page::Dictation | Page::Assistant)
+            && self
+                .prefs
+                .with_untracked(|p| p.history && p.history_prefs.correction_learning)
+        {
+            self.history.active_rules_for_app(
+                &target_app_hint,
+                self.prefs
+                    .with_untracked(|p| p.history_prefs.learning_retention_days),
+            )
+        } else {
+            Vec::new()
+        };
+        self.pending_applied_rules.replace(active_rules.clone());
+        let job = Job {
+            corrections: active_rules
+                .into_iter()
+                .map(|(_, before, after)| (before, after))
+                .collect(),
             page,
             command: trial.map_or_else(|| self.command.get_untracked(), |v| v.1),
             credentials: crate::services::directory(),
@@ -2140,7 +2162,7 @@ impl Studio {
                             && !p.history_prefs.is_app_excluded(&target_app)
                     });
                     if allowed {
-                        self.remember_with_app("已识别", trimmed.clone(), target_app, external_job);
+                        self.remember_with_app("已识别", trimmed.clone(), target_app, external_job, None);
                     }
                     allowed
                 } else {
@@ -2669,6 +2691,7 @@ impl Studio {
                                 String::new(),
                                 target_app,
                                 external_job,
+                                (!cancelled).then(|| e.clone()),
                             );
                             self.message.set(e)
                         }
@@ -2706,7 +2729,7 @@ impl Studio {
                             }
                         }
                         if align.is_none() {
-                            self.remember_with_app("已完成", text, target_app, external_job)
+                            self.remember_with_app("已完成", text, target_app, external_job, None)
                         }
                     }
                     Err(e) => {
@@ -2723,7 +2746,13 @@ impl Studio {
                             &format!("end page={} status={status_kind} err={e}", page.name()),
                             None,
                         );
-                        self.remember_with_app(status_kind, String::new(), target_app, external_job);
+                        self.remember_with_app(
+                            status_kind,
+                            String::new(),
+                            target_app,
+                            external_job,
+                            (status_kind == "失败").then(|| e.clone()),
+                        );
                         if !external_job {
                             self.message.set(e)
                         }
@@ -2754,7 +2783,43 @@ impl Studio {
     }
 
     fn remember(self, status: &'static str, text: String) {
-        self.remember_with_app(status, text, String::new(), false)
+        self.remember_with_app(status, text, String::new(), false, None)
+    }
+
+    pub fn retry_history_injection(self, text: String) {
+        if self.preview || text.trim().is_empty() {
+            return;
+        }
+        #[cfg(windows)]
+        {
+            let paste_mode = self.prefs.with_untracked(|p| p.paste);
+            let win = nsh_core::element::desktop::current_window();
+            win.hide();
+            spawn(async move {
+                let result = nsh_core::element::blocking(move || {
+                    crate::delivery::reinject_text(&text, paste_mode)
+                })
+                .await
+                .map_err(|e| e.to_string())
+                .and_then(|r| r);
+                match result {
+                    Ok(()) => {
+                        let _ = self.message.try_set("已重新输入".into());
+                    }
+                    Err(err) => {
+                        win.show();
+                        let _ = self.message.try_set(err);
+                    }
+                }
+            });
+        }
+        #[cfg(not(windows))]
+        {
+            spawn(async move {
+                let _ = nsh_core::element::set_clipboard_text(text).await;
+                let _ = self.message.try_set("已复制到剪贴板，请直接粘贴".into());
+            });
+        }
     }
 
     fn remember_with_app(
@@ -2763,11 +2828,13 @@ impl Studio {
         text: String,
         app_name: String,
         external_job: bool,
+        error: Option<String>,
     ) {
         let kind = self.task_name.get();
         let dictation = kind == Page::Dictation.name();
         let audio_pcm = self.pending_dictation_audio.replace(Vec::new());
         let smart_trace = self.pending_smart_trace.replace(None);
+        let candidate_rules = self.pending_applied_rules.replace(Vec::new());
         #[cfg(windows)]
         let draft_obs = self.pending_draft_observe.replace(None);
         let session_raw = if dictation {
@@ -2788,19 +2855,40 @@ impl Studio {
         } else {
             String::new()
         };
+        // 按最终处理输出文本和录音音频时长累计使用统计（对齐主分支）。
         if dictation && status == "已完成" {
-            let counted = if !session_raw.is_empty() {
-                &session_raw
-            } else {
+            let counted = if !text.trim().is_empty() {
                 &text
+            } else {
+                &session_raw
             };
             self.history
                 .record_usage(counted, self.elapsed.get_untracked(), self.can_save);
         }
+        // 识别出本次确实命中的学习规则，刷新其 last_used_at 并绑定到记录以支持负反馈自动停用。
+        let applied_rule_ids: Vec<uuid::Uuid> = if dictation && status == "已完成" {
+            let mut ids = Vec::new();
+            for (rid, before, after) in &candidate_rules {
+                if !before.is_empty()
+                    && !after.is_empty()
+                    && session_raw.contains(before.as_str())
+                    && text.contains(after.as_str())
+                    && !ids.contains(rid)
+                {
+                    ids.push(*rid);
+                }
+            }
+            if !ids.is_empty() {
+                self.history.mark_rules_used(&ids, self.message);
+            }
+            ids
+        } else {
+            Vec::new()
+        };
         if self.prefs.with_untracked(|p| {
             p.history && p.save_history && !p.history_prefs.is_app_excluded(&app_name)
         }) {
-            let (persisted, retention_days, save_audio, save_smart, observe_edits) =
+            let (persisted, retention_days, save_audio, save_smart, observe_edits, smart_applied) =
                 self.prefs.with_untracked(|p| {
                     (
                         self.save_record.get() && p.save_history,
@@ -2808,12 +2896,18 @@ impl Studio {
                         p.history_prefs.save_audio,
                         p.history_prefs.save_smart_input,
                         p.history_prefs.observe_edits,
+                        dictation && p.polish && (smart_trace.is_some() || (!session_raw.is_empty() && session_raw != text)),
                     )
                 });
             let mut record = crate::history::Record::new(kind, status, text);
+            record.app_name = app_name;
+            if let Some(err) = error {
+                record.error = err;
+            }
+            record.smart_processing_applied = smart_applied;
+            record.applied_rule_ids = applied_rule_ids;
             if dictation && status == "已完成" {
                 record.spoken_ms = self.elapsed.get_untracked();
-                record.app_name = app_name;
                 if !session_raw.is_empty() && session_raw != record.text {
                     record.source = session_raw;
                 }
