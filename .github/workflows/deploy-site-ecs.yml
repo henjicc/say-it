@@ -90,3 +90,18 @@ jobs:
           rsync -rlpzc --omit-dir-times --delay-updates --delete-delay --chmod=D755,F644 \
             -e "ssh -i $ssh_dir/deploy_key -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$ssh_dir/known_hosts -o ConnectTimeout=20 -o ServerAliveInterval=15" \
             site/dist/ "${ECS_USER}@${ECS_HOST}:${remote_dir}"
+
+      - name: 通知 IndexNow 更新索引
+        continue-on-error: true
+        shell: bash
+        run: |
+          curl -fsS -m 15 -X POST "https://api.indexnow.org/indexnow" \
+            -H "Content-Type: application/json; charset=utf-8" \
+            -d '{
+              "host": "henjicc.com",
+              "key": "49a25c37d2cea74f931c5f14f3c7f8ee",
+              "keyLocation": "https://henjicc.com/49a25c37d2cea74f931c5f14f3c7f8ee.txt",
+              "urlList": [
+                "https://henjicc.com/t/sayit/"
+              ]
+            }' && echo "IndexNow 推送成功"
