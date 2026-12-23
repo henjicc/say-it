@@ -1789,7 +1789,11 @@ impl Session {
         } else {
             let proc = Process::start(req.clone())?;
             if !matches!(
-                proc.next(&cancel, Instant::now() + Duration::from_secs(25))?,
+                proc.next_with_stop(
+                    &cancel,
+                    Some(&job.stop.capture),
+                    Instant::now() + Duration::from_secs(25),
+                )?,
                 Reply::Ready
             ) {
                 return Err("云端连接失败".into());
@@ -1856,7 +1860,7 @@ impl Session {
         let mut last_err = initial_err;
         while *reconnect_attempts < MAX_RECONNECT_ATTEMPTS {
             *reconnect_attempts += 1;
-            let delay_ms = (500u64 << (*reconnect_attempts - 1).min(4)).min(8000);
+            let delay_ms = (300u64 * u64::from(*reconnect_attempts)).min(2000);
             if let Some(tx) = status_tx {
                 let _ = tx.send(Event::Status("重连中…"));
             }
@@ -1899,14 +1903,6 @@ impl Session {
             }
         }
         Err(last_err)
-    }
-
-    fn connect_live(
-        req: &Request,
-        cancel: &Arc<crate::cancellation::CancellationFlag>,
-        preroll: &mut std::collections::VecDeque<Vec<f32>>,
-    ) -> Result<Process, String> {
-        Self::connect_live_with_stop(req, cancel, None, preroll)
     }
 
     fn connect_live_with_stop(
@@ -1976,11 +1972,30 @@ impl Session {
             } => {
                 if let Some(active) = proc.as_mut() {
                     let mut stream_err: Option<String> = None;
-                    while let Ok(reply) = active.replies.try_recv() {
-                        if let Err(err) = consume(&mut out, &mut self.start, elapsed, reply) {
-                            stream_err = Some(err);
-                            break;
+                    loop {
+                        match active.replies.try_recv() {
+                            Ok(reply) => {
+                                if let Err(err) =
+                                    consume(&mut out, &mut self.start, elapsed, reply)
+                                {
+                                    stream_err = Some(err);
+                                    break;
+                                }
+                            }
+                            Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                                stream_err = Some("云端识别连接已断开".into());
+                                break;
+                            }
                         }
+                    }
+                    if !out.finals.is_empty()
+                        || out
+                            .partial
+                            .as_deref()
+                            .is_some_and(|p| !p.trim().is_empty())
+                    {
+                        *reconnect_attempts = 0;
                     }
                     if let Some(err) = stream_err {
                         if *is_captions {
@@ -2061,15 +2076,22 @@ impl Session {
                         .as_mut()
                         .is_none_or(|gate| gate.is_voice(pcm));
                     if voice {
-                        let connected = Self::connect_live(req, &self.cancel, preroll)?;
-                        *proc = Some(connected);
-                        *connected_since = Some(Instant::now());
-                        if let Some(gate) = self.silence.as_mut() {
-                            gate.reset_silence();
-                        }
-                        if self.waiting_reported {
-                            self.waiting_reported = false;
-                            out.waiting_for_voice = Some(false);
+                        match Self::connect_live_with_stop(req, &self.cancel, Some(stop), preroll) {
+                            Ok(connected) => {
+                                *proc = Some(connected);
+                                *connected_since = Some(Instant::now());
+                                if let Some(gate) = self.silence.as_mut() {
+                                    gate.reset_silence();
+                                }
+                                if self.waiting_reported {
+                                    self.waiting_reported = false;
+                                    out.waiting_for_voice = Some(false);
+                                }
+                            }
+                            Err(_) if stop.load(Ordering::Acquire) && !self.cancel.load(Ordering::Acquire) => {
+                                return Ok(out);
+                            }
+                            Err(err) => return Err(err),
                         }
                     }
                 }
@@ -2323,6 +2345,11 @@ impl<'a> Translator<'a> {
         let p = &job.settings;
         let captions = job.page == Page::Captions;
         if p.dedicated_translation().is_none() && p.service(Task::Translate).is_none() {
+            if p.is_acp_route(Task::Translate) {
+                return Err(
+                    "实时字幕翻译不支持 Agent（ACP），请在设置中改选云端或本地大模型".into(),
+                );
+            }
             return Err("请先选择可用的翻译模型".into());
         }
         let supported = p.translation_targets(captions);

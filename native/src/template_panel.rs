@@ -136,20 +136,16 @@ fn picker_row(s: Studio, tab: usize, confirm: Option<Signal<Option<Confirm>>>) -
                 .gap(px(6.))
                 .child(dropdown(s, Picker::Template(tab)).min_w(px(0.)))
                 .child(if let Some(confirm) = confirm {
-                    action("删除当前模板", move || {
-                        confirm.set(Some(Confirm::Delete))
-                    })
-                    .tooltip(line("删除当前模板", 12., theme().fg))
+                    crate::widgets::danger_icon_button(
+                        "删除当前模板",
+                        "M3 6H21M9 6V3H15V6M5 6L6 21H18L19 6M10 10V17M14 10V17",
+                        14.,
+                        move || confirm.set(Some(Confirm::Delete)),
+                    )
                     .flex_none()
                     .w(px(28.))
                     .h(px(28.))
-                    .px(px(0.))
                     .disabled(move || c() <= 1)
-                    .child(glyph(
-                        "M3 6H21M9 6V3H15V6M5 6L6 21H18L19 6M10 10V17M14 10V17",
-                        theme().muted,
-                        14.,
-                    ))
                 } else {
                     button("管理", false, move || {
                         s.modal.set(Some((Page::Assistant, tab)))

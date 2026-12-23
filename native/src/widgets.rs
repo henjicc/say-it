@@ -467,6 +467,75 @@ pub fn danger_text_button(label: &str, f: impl Fn() + 'static) -> View {
         )
 }
 
+pub fn danger_text_dynamic(
+    aria_label: &str,
+    label: impl Fn() -> &'static str + 'static,
+    f: impl Fn() + 'static,
+) -> View {
+    let t = theme();
+    let hover_bg = blend(t.bg, t.err, 14);
+    action(aria_label, f)
+        .h(px(26.))
+        .px(px(8.))
+        .text_color(rgb(t.subtle))
+        .hover(move |v| v.bg(rgb(hover_bg)).text_color(rgb(t.err)))
+        .child(
+            text(move || crate::i18n::t(label()).into_owned())
+                .font_family(FONT)
+                .text_size(px(12.)),
+        )
+}
+
+/// 对齐 Button `dangerText` 的纯图标危险操作按钮：静息中性灰，悬停变红并浮现 14% 红底。
+pub fn danger_icon_button(
+    label: &str,
+    path: &'static str,
+    size: f32,
+    f: impl Fn() + 'static,
+) -> View {
+    let t = theme();
+    let hover_bg = blend(t.bg, t.err, 14);
+    let hovered = signal(false);
+    action(label, f)
+        .tooltip(line(label, 12., t.fg))
+        .px(px(0.))
+        .w(px(30.))
+        .on_mouse_enter(move |_: &MouseEvent| hovered.set(true))
+        .on_mouse_leave(move |_: &MouseEvent| hovered.set(false))
+        .hover(move |v| v.bg(rgb(hover_bg)))
+        .child(dynamic(move || {
+            glyph(path, if hovered.get() { t.err } else { t.subtle }, size)
+        }))
+}
+
+/// 对齐 Button `dangerText` 的图标+文字危险操作按钮：静息中性灰，悬停图标与文字同步变红并浮现 14% 红底。
+pub fn danger_icon_text_button(
+    label: &str,
+    path: &'static str,
+    size: f32,
+    f: impl Fn() + 'static,
+) -> View {
+    let t = theme();
+    let hover_bg = blend(t.bg, t.err, 14);
+    let hovered = signal(false);
+    let label_owned = crate::i18n::t(label).into_owned();
+    action(label, f)
+        .h(px(28.))
+        .px(px(8.))
+        .text_color(rgb(t.subtle))
+        .on_mouse_enter(move |_: &MouseEvent| hovered.set(true))
+        .on_mouse_leave(move |_: &MouseEvent| hovered.set(false))
+        .hover(move |v| v.bg(rgb(hover_bg)).text_color(rgb(t.err)))
+        .child(dynamic(move || {
+            glyph(path, if hovered.get() { t.err } else { t.subtle }, size)
+        }))
+        .child(
+            text(label_owned)
+                .font_family(FONT)
+                .text_size(px(12.)),
+        )
+}
+
 pub fn link_button(label: &str, f: impl Fn() + 'static) -> View {
     let t = theme();
     action(label, f)
@@ -511,7 +580,7 @@ pub fn confirm_modal_overlay(
     let confirm_btn = if danger {
         danger_hover_button(confirm_label, on_confirm)
     } else {
-        secondary(confirm_label, on_confirm)
+        button(confirm_label, true, on_confirm)
     };
     let footer = view()
         .flex_row()

@@ -359,8 +359,8 @@ impl Manager {
                         })
                     }))
                     .child(
-                        action_icon("删除", DELETE, |m, i| {
-                            m.pending.set(Some(Confirm::Delete(i)))
+                        crate::widgets::danger_icon_text_button("删除", DELETE, 14., move || {
+                            self.pending.set(Some(Confirm::Delete(current())))
                         })
                         .disabled(move || self.read(|c| c.items.len() == 1)),
                     ),

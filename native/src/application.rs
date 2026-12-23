@@ -1213,6 +1213,13 @@ impl Profile {
         }
     }
     pub fn preset_private_chat() -> Self {
+        Self::preset_private_chat_with(None, None)
+    }
+
+    pub fn preset_private_chat_with(
+        installed_asr: Option<SpeechModel>,
+        installed_polish: Option<Polish>,
+    ) -> Self {
         Self {
             id: uuid::Uuid::new_v4().to_string(),
             name: "私密聊天".into(),
@@ -1222,8 +1229,8 @@ impl Profile {
             } else {
                 vec!["Weixin.exe".into(), "QQ.exe".into()]
             },
-            asr_model: Some(SpeechModel::FunAsr.key().into()),
-            llm_route: Some(Polish::Balanced.key().into()),
+            asr_model: installed_asr.map(|m| m.key().into()),
+            llm_route: installed_polish.map(|m| m.key().into()),
             screen_context: Some(false),
             processing_mode: ProfileProcessingMode::SmartAndLocal,
             polish_level: Some(1),
@@ -1237,7 +1244,7 @@ impl Profile {
             name: "正式文档".into(),
             enabled: true,
             matchers: if cfg!(target_os = "macos") {
-                vec!["Microsoft Word".into(), "Notion".into()]
+                vec!["Pages".into(), "Notion".into()]
             } else {
                 vec!["WINWORD.EXE".into(), "Notion.exe".into()]
             },

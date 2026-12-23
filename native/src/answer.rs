@@ -12,7 +12,7 @@ use sayit_overlay_core::{
     },
     assistant_dock::{
         AssistantDock, DockAction, DockBubble, DockCommand, DockEdge, DockStatus, MAX_BUBBLES,
-        predict_dock_pill_screen_rect,
+        compute_dock_bounds, predict_dock_pill_screen_rect, snap_dock_to_nearest_edge,
     },
     canvas::TextEngine,
     geom::PxRect,
@@ -40,9 +40,30 @@ fn dispatch(action: Action) {
     }
 }
 
-// 动作归属取自真正显示在悬浮窗线程上的会话，避免两个消息队列交错时串发。
+// 动作归属取自真正显示在悬浮窗线程上的会话，避免两个消息队列交错时串发；
+// 紧凑胶囊态不触发 `with_draft_switch`，由 `CAPSULE_SESSION_ID` 同步当前胶囊会话 ID。
 thread_local! {
     static ACTIVE_CARD:std::cell::RefCell<String>=const{std::cell::RefCell::new(String::new())};
+}
+static CAPSULE_SESSION_ID: OnceLock<std::sync::Mutex<String>> = OnceLock::new();
+fn set_capsule_session_id(id: &str) {
+    if let Ok(mut guard) = CAPSULE_SESSION_ID
+        .get_or_init(|| std::sync::Mutex::new(String::new()))
+        .lock()
+    {
+        guard.clear();
+        guard.push_str(id);
+    }
+}
+fn clear_capsule_session_id() {
+    set_capsule_session_id("");
+}
+fn capsule_session_id() -> String {
+    CAPSULE_SESSION_ID
+        .get()
+        .and_then(|m| m.lock().ok())
+        .map(|g| g.clone())
+        .unwrap_or_default()
 }
 pub(crate) struct Card;
 impl OverlaySpec for Card {
@@ -66,10 +87,23 @@ impl OverlaySpec for Card {
         })
     }
     fn dispatch(action: AnswerAction) {
-        dispatch(Action::Card(
-            ACTIVE_CARD.with(|id| id.borrow().clone()),
+        let id = if matches!(
             action,
-        ));
+            AnswerAction::CapsuleTakenOver
+                | AnswerAction::ExpandCapsule
+                | AnswerAction::StopVoice
+                | AnswerAction::CancelVoice
+        ) {
+            let cap = capsule_session_id();
+            if !cap.is_empty() {
+                cap
+            } else {
+                ACTIVE_CARD.with(|id| id.borrow().clone())
+            }
+        } else {
+            ACTIVE_CARD.with(|id| id.borrow().clone())
+        };
+        dispatch(Action::Card(id, action));
     }
 }
 struct Dock;
@@ -179,6 +213,8 @@ struct Parked {
     acp_session: Option<crate::engine::AcpResumeInfo>,
     screen_target: Option<crate::context::ScreenCaptureTarget>,
     insert_target: Option<crate::delivery::VerifiedInputTarget>,
+    app_name: String,
+    sensitive: bool,
     pending: Pending,
     ask_cancel: Option<std::sync::Arc<crate::cancellation::CancellationFlag>>,
     request_id: u64,
@@ -201,10 +237,15 @@ pub struct Session {
     voice_hotkey: bool,
     capsule_from_dock_add: bool,
     last_anchor: Option<(i32, i32)>,
+    last_bounds: Option<PxRect>,
+    user_dragged: bool,
+    pending_dock_anchor: std::cell::Cell<Option<((i32, i32), DockEdge, PxRect)>>,
     service: Option<Service>,
     acp_session: Option<crate::engine::AcpResumeInfo>,
     screen_target: Option<crate::context::ScreenCaptureTarget>,
     insert_target: Option<crate::delivery::VerifiedInputTarget>,
+    app_name: String,
+    sensitive: bool,
     insert_gen: u64,
     insert_cancel: Option<std::sync::Arc<crate::cancellation::CancellationFlag>>,
     inserting: bool,
@@ -306,6 +347,8 @@ impl Session {
             acp_session: self.acp_session.take(),
             screen_target: self.screen_target.take(),
             insert_target: self.insert_target.take(),
+            app_name: std::mem::take(&mut self.app_name),
+            sensitive: std::mem::take(&mut self.sensitive),
             pending: std::mem::take(&mut self.pending),
             ask_cancel: self.ask_cancel.take(),
             request_id: std::mem::take(&mut self.active_request_id),
@@ -318,6 +361,7 @@ impl Session {
                 std::sync::Arc::new(std::sync::Mutex::new(None)),
             ),
         });
+        self.mode = Mode::Closed;
         Ok(())
     }
     fn save_draft(&mut self, id: String, text: String) {
@@ -398,6 +442,7 @@ impl Session {
             self.focused = false;
         }
 
+        clear_capsule_session_id();
         post(Command::Show {
             view: self.view.clone(),
             pointer,
@@ -419,12 +464,23 @@ impl Session {
             self.update_capsule(phase, text);
             return;
         }
+        if self.mode != Mode::Capsule && self.mode != Mode::Closed {
+            if let Err(err) = self.park() {
+                s.message.set(err);
+                return;
+            }
+            self.sync_dock();
+        }
+        if self.view.session_id.is_empty() {
+            self.blank_with_targets(s, None, None, String::new(), false);
+        }
         let Ok(m) = monitor() else {
             return;
         };
         self.monitor = Some(m);
         self.mode = Mode::Capsule;
         self.focused = false;
+        set_capsule_session_id(&self.view.session_id);
         post(Command::ShowCapsule {
             phase,
             text: text.to_owned(),
@@ -459,7 +515,7 @@ impl Session {
         self.mode = Mode::Capsule;
         self.capsule_from_dock_add = true;
         self.focused = false;
-        set_dock_add_hidden(true);
+        set_capsule_session_id(&self.view.session_id);
         post(Command::ShowCapsule {
             phase: CapsulePhase::Listening,
             text: String::new(),
@@ -483,6 +539,7 @@ impl Session {
         if self.mode == Mode::Capsule {
             self.mode = Mode::Closed;
             self.capsule_from_dock_add = false;
+            clear_capsule_session_id();
             set_dock_add_hidden(false);
             post(Command::Hide(MotionKind::Appear));
         }
@@ -522,6 +579,33 @@ impl Session {
             ..Default::default()
         }
     }
+    fn seed_dock_anchor_from_last_answer(&mut self, bubble_count: usize) {
+        if !self.parked.is_empty() && !self.user_dragged {
+            return;
+        }
+        let Some(visual_rect) = self.last_bounds else {
+            return;
+        };
+        if self.dock.is_some() && !self.user_dragged {
+            return;
+        }
+        let Some(m) = self.monitor else {
+            return;
+        };
+        let template =
+            compute_dock_bounds(None, DockEdge::Right, m.work, bubble_count.max(1), m.scale);
+        let candidate = PxRect::new(
+            visual_rect.x + (visual_rect.width - template.width) / 2,
+            visual_rect.y + (visual_rect.height - template.height) / 2,
+            template.width,
+            template.height,
+        );
+        let (snapped, edge) = snap_dock_to_nearest_edge(candidate, m.work, m.scale);
+        let pos = (snapped.x, snapped.y);
+        self.dock = Some((Some(pos), edge));
+        self.pending_dock_anchor.set(Some((pos, edge, m.work)));
+        self.user_dragged = false;
+    }
     fn sync_dock(&self) {
         let Some(m) = self.monitor else { return };
         let mut bubbles: Vec<_> = self
@@ -535,6 +619,13 @@ impl Session {
         if bubbles.is_empty() {
             hide_dock()
         } else {
+            if let Some((custom_pos, edge, work)) = self.pending_dock_anchor.take() {
+                host::post::<Dock>(DockCommand::SetAnchor {
+                    custom_pos,
+                    edge,
+                    work,
+                });
+            }
             host::post::<Dock>(DockCommand::Sync {
                 bubbles,
                 work: m.work,
@@ -547,6 +638,7 @@ impl Session {
         }
         self.capsule_from_dock_add = false;
         set_dock_add_hidden(false);
+        self.seed_dock_anchor_from_last_answer(self.parked.len() + 1);
         if let Some(m) = self.monitor {
             self.mode = Mode::Folding;
             post(Command::FoldTo {
@@ -580,12 +672,15 @@ impl Session {
         self.acp_session = None;
         self.screen_target = None;
         self.insert_target = None;
+        self.app_name.clear();
+        self.sensitive = false;
         self.history_id = None;
         self.previous = None;
         self.mode = Mode::Closed;
         self.view = AnswerView::default();
         self.service = None;
         self.focused = false;
+        clear_capsule_session_id();
         post(Command::Hide(MotionKind::Appear));
         self.sync_dock();
     }
@@ -600,7 +695,13 @@ impl Session {
 
     fn blank(&mut self, s: Studio) {
         // 仅在主窗或已聚焦回答窗内打开空白会话时调用：前台已是本进程，不触发跨进程 UIA 探测。
-        self.blank_with_targets(s, crate::context::capture_screen_target(), None);
+        let screen = crate::context::capture_screen_target();
+        let app = screen
+            .as_ref()
+            .map(|t| t.app_name.clone())
+            .unwrap_or_default();
+        let sens = crate::context::sensitive(&app);
+        self.blank_with_targets(s, screen, None, app, sens);
     }
 
     fn blank_with_targets(
@@ -608,6 +709,8 @@ impl Session {
         s: Studio,
         screen_target: Option<crate::context::ScreenCaptureTarget>,
         insert_target: Option<crate::delivery::VerifiedInputTarget>,
+        app_name: String,
+        sensitive: bool,
     ) {
         self.cancel_pending_insert();
         self.service = s.prefs.with_untracked(|p| p.service(Task::Ask).cloned());
@@ -615,6 +718,18 @@ impl Session {
         self.acp_session = None;
         self.step_ids.clear();
         self.queued_permissions.clear();
+        let resolved_app = if !app_name.trim().is_empty() {
+            app_name
+        } else {
+            insert_target
+                .as_ref()
+                .map(|t| t.app_name.clone())
+                .filter(|a| !a.trim().is_empty())
+                .or_else(|| screen_target.as_ref().map(|t| t.app_name.clone()))
+                .unwrap_or_default()
+        };
+        self.sensitive = sensitive || crate::context::sensitive(&resolved_app);
+        self.app_name = resolved_app;
         self.screen_target = screen_target;
         self.insert_target = insert_target;
         self.view = fresh("智能助手");
@@ -802,19 +917,35 @@ impl Session {
         Ok(true)
     }
 
+    fn capsule_recording_voice(&self, s: Studio) -> bool {
+        self.mode == Mode::Capsule
+            && self.pending != Pending::Question
+            && s.busy.get_untracked() == Some((Page::Assistant, crate::Activity::Mic))
+    }
+
     pub fn stop_voice_from_hotkey(&mut self, s: Studio, cancel: bool) -> bool {
-        if self.pending != Pending::Voice {
+        let capsule_voice = self.capsule_recording_voice(s);
+        if self.pending != Pending::Voice && !capsule_voice {
             return false;
         }
         if cancel {
-            self.pending = Pending::Discard;
-            post(Command::Voice {
-                active: false,
-                text: String::new(),
-                hotkey: false,
-            });
+            if self.pending == Pending::Voice {
+                self.pending = Pending::Discard;
+            }
+            if capsule_voice {
+                self.hide_capsule_if_active();
+                self.sync_dock();
+            } else {
+                post(Command::Voice {
+                    active: false,
+                    text: String::new(),
+                    hotkey: false,
+                });
+            }
+            s.cancel_active();
+        } else {
+            s.stop();
         }
-        s.stop();
         true
     }
 
@@ -824,10 +955,16 @@ impl Session {
         if !was_capsule {
             self.park()?;
         }
-        if let Some((screen, insert)) = targets {
-            self.blank_with_targets(s, screen, insert);
-        } else if !was_capsule {
-            self.blank_with_targets(s, crate::context::capture_screen_target(), None);
+        if let Some((screen, insert, app, sens)) = targets {
+            self.blank_with_targets(s, screen, insert, app, sens);
+        } else if !was_capsule || self.service.is_none() {
+            let screen = crate::context::capture_screen_target();
+            let app = screen
+                .as_ref()
+                .map(|t| t.app_name.clone())
+                .unwrap_or_default();
+            let sens = crate::context::sensitive(&app);
+            self.blank_with_targets(s, screen, None, app, sens);
         }
         self.view.is_blank = false;
         self.view.question = Some(text.into());
@@ -835,6 +972,7 @@ impl Session {
         self.pending = Pending::Question;
         if use_capsule || was_capsule {
             if was_capsule {
+                set_capsule_session_id(&self.view.session_id);
                 self.update_capsule(CapsulePhase::Thinking, text);
             } else {
                 self.show_capsule(s, CapsulePhase::Thinking, text);
@@ -1027,9 +1165,19 @@ impl Session {
             if delta.contains("http") || delta.contains("](") || delta.contains(')') {
                 self.view.citations = extract_citations(&self.view.text);
             }
-            if self.mode == Mode::Capsule && (!delta.is_empty() || !notes.is_empty()) {
-                if let Some(studio) = s {
-                    self.show(studio, false, None);
+            if self.mode == Mode::Capsule {
+                if !delta.is_empty() {
+                    if let Some(studio) = s {
+                        self.show(studio, false, None);
+                    }
+                } else if !notes.is_empty() {
+                    let label = self
+                        .view
+                        .question
+                        .as_deref()
+                        .filter(|q| !q.trim().is_empty())
+                        .unwrap_or("深度思考中…");
+                    self.update_capsule(CapsulePhase::Thinking, label);
                 }
             } else if self.mode == Mode::Open || self.mode == Mode::Expanding {
                 self.update()
@@ -1083,7 +1231,15 @@ impl Session {
         let pending = std::mem::take(&mut self.pending);
         match pending {
             Pending::None => return false,
-            Pending::Discard => return true,
+            Pending::Discard => {
+                self.voice_hotkey = false;
+                self.hide_capsule_if_active();
+                set_dock_add_hidden(false);
+                if self.mode == Mode::Closed {
+                    self.sync_dock();
+                }
+                return true;
+            }
             Pending::Voice => {
                 self.voice_hotkey = false;
                 let from_capsule = self.mode == Mode::Capsule;
@@ -1179,10 +1335,17 @@ impl Session {
                     if pending == Pending::Question {
                         s.responses[2].replace(text.clone());
                     }
-                    if s.prefs.with_untracked(|p| p.history) {
+                    let should_save = s.prefs.with_untracked(|p| {
+                        p.history
+                            && p.save_history
+                            && !self.sensitive
+                            && !p.history_prefs.is_app_excluded(&self.app_name)
+                    });
+                    if should_save {
                         let mut record =
                             crate::history::Record::new(Task::Ask.usage(), "已完成", text.clone());
                         record.source = self.view.question.clone().unwrap_or_default();
+                        record.app_name = self.app_name.clone();
                         record.question_service = self.service.clone();
                         let meta = crate::history::AssistantConversationMeta {
                             turns: self
@@ -1285,8 +1448,9 @@ impl Session {
                 self.sync_dock();
             }
             CapsuleTakenOver => {
-                self.mode = Mode::Open;
-                self.sync_dock();
+                if self.mode == Mode::Capsule && self.capsule_from_dock_add {
+                    set_dock_add_hidden(true);
+                }
             }
             ExpandCapsule => {
                 if self.mode == Mode::Capsule {
@@ -1404,16 +1568,41 @@ impl Session {
                 });
                 return Ok(Some(Source::Live));
             }
-            StopVoice | CancelVoice if self.pending == Pending::Voice => {
+            StopVoice | CancelVoice
+                if self.pending == Pending::Voice
+                    || self.capsule_recording_voice(s)
+                    || (matches!(action, CancelVoice)
+                        && self.mode == Mode::Capsule
+                        && self.pending == Pending::Question) =>
+            {
                 if matches!(action, CancelVoice) {
-                    self.pending = Pending::Discard;
-                    post(Command::Voice {
-                        active: false,
-                        text: String::new(),
-                        hotkey: false,
-                    });
+                    if self.mode == Mode::Capsule && self.pending == Pending::Question {
+                        if let Some(flag) = self.ask_cancel.take() {
+                            flag.store(true, std::sync::atomic::Ordering::Release);
+                        }
+                        self.pending = Pending::None;
+                        self.view.streaming = false;
+                        self.hide_capsule_if_active();
+                        self.sync_dock();
+                    } else {
+                        if self.pending == Pending::Voice {
+                            self.pending = Pending::Discard;
+                        }
+                        if self.mode == Mode::Capsule {
+                            self.hide_capsule_if_active();
+                            self.sync_dock();
+                        } else {
+                            post(Command::Voice {
+                                active: false,
+                                text: String::new(),
+                                hotkey: false,
+                            });
+                        }
+                        s.cancel_active();
+                    }
+                } else {
+                    s.stop();
                 }
-                s.stop();
             }
             Copy(value) => {
                 spawn(async move {
@@ -1528,6 +1717,8 @@ impl Session {
             }
             Dragged { bounds, work, .. } => {
                 self.last_anchor = Some((bounds.x, bounds.y));
+                self.last_bounds = Some(bounds);
+                self.user_dragged = true;
                 if let Some(m) = &mut self.monitor {
                     m.work = work;
                 }
@@ -1709,6 +1900,8 @@ impl Session {
                 self.acp_session = item.acp_session;
                 self.screen_target = item.screen_target;
                 self.insert_target = item.insert_target;
+                self.app_name = item.app_name;
+                self.sensitive = item.sensitive;
                 self.pending = item.pending;
                 self.ask_cancel = item.ask_cancel;
                 self.active_request_id = item.request_id;
@@ -1752,7 +1945,7 @@ impl Session {
                         s.message.set(e);
                         return;
                     }
-                    self.blank_with_targets(s, None, None);
+                    self.blank_with_targets(s, None, None, String::new(), false);
                     self.pending = Pending::Voice;
                     self.voice_hotkey = false;
                     self.show_capsule_from_dock_add(s, add_rect, !anchored_left);
@@ -1760,13 +1953,24 @@ impl Session {
                     let sid = self.view.session_id.clone();
                     spawn(async move {
                         let targets = nsh_core::element::blocking(|| {
-                            (
-                                crate::context::capture_screen_target(),
-                                crate::delivery::capture_verified_input_target(),
-                            )
+                            let screen = crate::context::capture_screen_target();
+                            let insert = crate::delivery::capture_verified_input_target();
+                            let fg_app = insert
+                                .as_ref()
+                                .map(|t| t.app_name.clone())
+                                .filter(|a| !a.trim().is_empty())
+                                .or_else(|| screen.as_ref().map(|t| t.app_name.clone()))
+                                .filter(|a| !a.trim().is_empty())
+                                .or_else(|| {
+                                    crate::delivery::Target::foreground()
+                                        .and_then(|t| t.app_name())
+                                })
+                                .unwrap_or_default();
+                            let sens = crate::context::sensitive(&fg_app);
+                            (screen, insert, fg_app, sens)
                         })
                         .await
-                        .unwrap_or((None, None));
+                        .unwrap_or((None, None, String::new(), false));
                         if s.exiting.get() {
                             return;
                         }
@@ -1774,6 +1978,8 @@ impl Session {
                             if c.view.session_id == sid {
                                 c.screen_target = targets.0;
                                 c.insert_target = targets.1;
+                                c.app_name = targets.2;
+                                c.sensitive = targets.3;
                                 let vision_ok =
                                     s.prefs.with_untracked(|p| c.vision_authorized(p));
                                 c.view.has_screen = vision_ok && c.screen_target.is_some();
@@ -1791,13 +1997,23 @@ impl Session {
                 // 停靠栏无焦点：切到后台 MTA 线程捕获外部前台控件身份与窗口目标，不阻塞主 UI 线程也避免 STA COM 冲突。
                 spawn(async move {
                     let targets = nsh_core::element::blocking(|| {
-                        (
-                            crate::context::capture_screen_target(),
-                            crate::delivery::capture_verified_input_target(),
-                        )
+                        let screen = crate::context::capture_screen_target();
+                        let insert = crate::delivery::capture_verified_input_target();
+                        let fg_app = insert
+                            .as_ref()
+                            .map(|t| t.app_name.clone())
+                            .filter(|a| !a.trim().is_empty())
+                            .or_else(|| screen.as_ref().map(|t| t.app_name.clone()))
+                            .filter(|a| !a.trim().is_empty())
+                            .or_else(|| {
+                                crate::delivery::Target::foreground().and_then(|t| t.app_name())
+                            })
+                            .unwrap_or_default();
+                        let sens = crate::context::sensitive(&fg_app);
+                        (screen, insert, fg_app, sens)
                     })
                     .await
-                    .unwrap_or((None, None));
+                    .unwrap_or((None, None, String::new(), false));
                     if s.exiting.get() {
                         return;
                     }
@@ -1809,7 +2025,7 @@ impl Session {
                             s.message.set(e);
                             return;
                         }
-                        c.blank_with_targets(s, targets.0, targets.1);
+                        c.blank_with_targets(s, targets.0, targets.1, targets.2, targets.3);
                         c.show(s, false, Some(add_rect));
                     });
                 });
@@ -2000,10 +2216,17 @@ impl Session {
                         if pending == Pending::Question {
                             s.responses[2].replace(text.clone());
                         }
-                        if s.prefs.with_untracked(|prefs| prefs.history) {
+                        let should_save = s.prefs.with_untracked(|prefs| {
+                            prefs.history
+                                && prefs.save_history
+                                && !p.sensitive
+                                && !prefs.history_prefs.is_app_excluded(&p.app_name)
+                        });
+                        if should_save {
                             let mut record =
                                 crate::history::Record::new(Task::Ask.usage(), "已完成", text);
                             record.source = p.view.question.clone().unwrap_or_default();
+                            record.app_name = p.app_name.clone();
                             record.question_service = p.service.clone();
                             let meta = crate::history::AssistantConversationMeta {
                                 turns: p

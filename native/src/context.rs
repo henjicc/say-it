@@ -1340,6 +1340,99 @@ pub(crate) fn debug_capture_window(
     Ok(out)
 }
 
+#[cfg(windows)]
+pub(crate) fn pointer_crop_ocr_windows(hwnd: isize, cx: i32, cy: i32) -> Option<String> {
+    use windows::Win32::Foundation::{HWND, RECT};
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
+    let mut rect = RECT::default();
+    unsafe { GetWindowRect(HWND(hwnd as *mut _), &mut rect) }.ok()?;
+    let win_w = (rect.right - rect.left).max(1);
+    let win_h = (rect.bottom - rect.top).max(1);
+    if cx < rect.left || cx > rect.right || cy < rect.top || cy > rect.bottom {
+        return None;
+    }
+    let captured = screen_capture::capture_window_with_policy(hwnd, None, Some(1280), true).ok()?;
+    let img = captured.image;
+    let img_w = img.width().max(1);
+    let img_h = img.height().max(1);
+    let px = (((cx - rect.left) as f32 / win_w as f32) * img_w as f32).round() as u32;
+    let py = (((cy - rect.top) as f32 / win_h as f32) * img_h as f32).round() as u32;
+    let crop_w = 360u32.min(img_w);
+    let crop_h = 120u32.min(img_h);
+    let x0 = px.saturating_sub(crop_w / 2).min(img_w.saturating_sub(crop_w));
+    let y0 = py.saturating_sub(crop_h / 2).min(img_h.saturating_sub(crop_h));
+    let cropped = img.crop_imm(x0, y0, crop_w, crop_h);
+    let blocks = crate::ocr::recognize(&cropped).ok()?;
+    let joined = blocks_to_window_text(blocks).unwrap_or_default();
+    let trimmed = joined.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+#[cfg(windows)]
+pub(crate) fn window_thumbnail_hash_windows(hwnd: isize) -> Option<u64> {
+    let captured = screen_capture::capture_window_with_policy(hwnd, None, Some(320), true).ok()?;
+    let tiny = captured.image.resize_exact(16, 16, image::imageops::FilterType::Nearest).to_luma8();
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for &b in tiny.as_raw() {
+        // 量化到 4-bit 减少渲染微抖动误报，同时灵敏捕获滚动与内容切换。
+        hash ^= u64::from(b >> 4);
+        hash = hash.wrapping_mul(0x100_0000_01b3);
+    }
+    Some(hash)
+}
+
+#[cfg(windows)]
+pub(crate) fn quick_window_ocr_windows(hwnd: isize) -> Option<String> {
+    let captured = screen_capture::capture_window_with_policy(hwnd, None, Some(1280), true).ok()?;
+    let blocks = crate::ocr::recognize(&captured.image).ok()?;
+    let joined = blocks_to_window_text(blocks).unwrap_or_default();
+    let trimmed = joined.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn pointer_crop_ocr_macos(wid: u32, cx: f64, cy: f64) -> Option<String> {
+    if wid == 0 {
+        return None;
+    }
+    let info = crate::macos_native::frontmost_window().ok()?;
+    if info.window_id != wid {
+        return None;
+    }
+    let cap = crate::macos_native::capture_window(wid, 1280).ok()?;
+    let img = image::load_from_memory(&cap.png).ok()?;
+    let img_w = img.width().max(1);
+    let img_h = img.height().max(1);
+    let (px, py) = if info.width > 1.0 && info.height > 1.0 {
+        let rx = ((cx - info.x) / info.width).clamp(0.0, 1.0);
+        let ry = ((cy - info.y) / info.height).clamp(0.0, 1.0);
+        ((rx * img_w as f64).round() as u32, (ry * img_h as f64).round() as u32)
+    } else {
+        (img_w / 2, img_h / 2)
+    };
+    let crop_w = 360u32.min(img_w);
+    let crop_h = 120u32.min(img_h);
+    let x0 = px.saturating_sub(crop_w / 2).min(img_w.saturating_sub(crop_w));
+    let y0 = py.saturating_sub(crop_h / 2).min(img_h.saturating_sub(crop_h));
+    let cropped = img.crop_imm(x0, y0, crop_w, crop_h);
+    let blocks = crate::ocr::recognize(&cropped).ok()?;
+    let joined = blocks_to_window_text(blocks).unwrap_or_default();
+    let trimmed = joined.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn quick_window_ocr_macos(wid: u32) -> Option<String> {
+    if wid == 0 {
+        return None;
+    }
+    let cap = crate::macos_native::capture_window(wid, 1280).ok()?;
+    let blocks = crate::ocr::recognize_png(&cap.png).ok()?;
+    let joined = blocks_to_window_text(blocks).unwrap_or_default();
+    let trimmed = joined.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
 #[cfg(all(windows, test))]
 mod tests {
     use super::*;

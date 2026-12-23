@@ -242,7 +242,7 @@ pub(crate) async fn cloud(
     cloud_with_options(service, dir, system, text, &[], thinking, false, None, progress).await
 }
 
-pub(super) async fn cloud_with_options(
+pub(crate) async fn cloud_with_options(
     service: &Service,
     dir: Option<PathBuf>,
     system: &str,

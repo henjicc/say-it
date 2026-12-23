@@ -106,7 +106,7 @@ impl Item {
             .child(action(title,flip).px(px(2.)).child(line(title,12.,theme().muted)))
     }
     fn remove(self)->View{
-        tool("删除规则","M4 6h16M9 6V3h6v3m-9 0 1 15h10l1-15M10 10v7m4-7v7",move||{
+        crate::widgets::danger_icon_button("删除规则","M4 6h16M9 6V3h6v3m-9 0 1 15h10l1-15M10 10v7m4-7v7",16.,move||{
             let id = self.id.get();
             self.list.reset();
             self.list.s.prefs.update(|p|{

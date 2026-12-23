@@ -790,24 +790,86 @@ impl Timeline {
                 reveal();
             }
         };
-        let field = move |name: &'static str, k| {
-            editor(
-                name,
-                "毫秒",
-                28.,
-                move || {
-                    draft.with(|d| {
-                        if k == 0 {
-                            d.start.clone()
-                        } else {
-                            d.end.clone()
+        let draft_time_control = move |label: &'static str, k: usize| {
+            let text_draft = signal(None::<String>);
+            let reference = element_ref();
+            let current_ms = move || -> u64 {
+                draft.with(|d| {
+                    let raw = if k == 0 { &d.start } else { &d.end };
+                    raw.trim().parse::<u64>().unwrap_or(if k == 0 { c.start } else { c.end })
+                })
+            };
+            let set_ms = move |ms: u64| {
+                let clamped = ms.min(359_999_999);
+                update(k, &clamped.to_string());
+            };
+            let commit = move || {
+                if let Some(raw) = text_draft.get_untracked() {
+                    text_draft.set(None);
+                    if let Some(ms) = parse_clock(&raw) {
+                        set_ms(ms);
+                    } else {
+                        self.s
+                            .message
+                            .set("请输入有效的字幕时间，例如 00:01.250".into());
+                    }
+                }
+            };
+            view()
+                .flex_row()
+                .gap(px(2.))
+                .items_center()
+                .child(
+                    editor(
+                        label,
+                        "00:00.000",
+                        28.,
+                        move || text_draft.get().unwrap_or_else(|| precise_clock(current_ms())),
+                        move |v| text_draft.set(Some(v.into())),
+                    )
+                    .element_ref(&reference)
+                    .select_text_on_focus(true)
+                    .w(px(92.))
+                    .px(px(4.))
+                    .py(px(3.))
+                    .rounded(px(4.))
+                    .text_center()
+                    .text_size(px(12.))
+                    .text_color(rgb(t.muted))
+                    .on_submit(move |_: &str| reference.blur())
+                    .on_blur(commit)
+                    .on_key_down(move |e: &KeyEvent| {
+                        if e.key.as_ref() == "Escape" {
+                            text_draft.set(None);
+                            reference.blur();
                         }
-                    })
-                },
-                move |s| update(k, s),
-            )
-            .w(px(82.))
-            .text_size(px(12.))
+                    }),
+                )
+                .children(
+                    [
+                        (
+                            "设为播放头",
+                            "M12 2v5m0 10v5M2 12h5m10 0h5M19 12a7 7 0 1 1-14 0 7 7 0 0 1 14 0",
+                            0i64,
+                        ),
+                        ("提前 100 毫秒", "M5 12h14", -100),
+                        ("推后 100 毫秒", "M5 12h14M12 5v14", 100),
+                    ]
+                    .into_iter()
+                    .map(move |(name, path, delta)| {
+                        tool(&format!("{label}{name}"), path, move || {
+                            text_draft.set(None);
+                            let next = if delta == 0 {
+                                self.position.get_untracked()
+                            } else {
+                                current_ms().saturating_add_signed(delta)
+                            };
+                            set_ms(next);
+                        })
+                        .w(px(24.))
+                        .h(px(28.))
+                    }),
+                )
         };
         view()
             .px(px(if self.full { 16. } else { 10. }))
@@ -842,9 +904,9 @@ impl Timeline {
                         .child(self.time_control(i, false, c.end))
                     })
                     .when(!self.full || inserting, |v| {
-                        v.child(field("开始时间（毫秒）", 0))
-                            .child(line("–", 12., t.muted))
-                            .child(field("结束时间（毫秒）", 1))
+                        v.child(draft_time_control("开始时间", 0))
+                            .child(line("→", 12., t.faint))
+                            .child(draft_time_control("结束时间", 1))
                     })
                     .child(view().flex_1())
                     .child(
@@ -1070,6 +1132,57 @@ impl Timeline {
                                                     .h(px(self.row_height()))
                                                     .disabled(inserting.is_some());
                                             }
+                                            let hovered = signal(false);
+                                            let actions_hovered = signal(false);
+                                            let action_focused = signal(false);
+                                            let has_bilingual = c.text.contains('\u{2028}');
+                                            let row_text = c.text.replace('\u{2028}', " ");
+                                            let bilingual_parts: Option<(String, String)> =
+                                                has_bilingual.then(|| {
+                                                    let mut parts = c.text.splitn(2, '\u{2028}');
+                                                    (
+                                                        parts.next().unwrap_or_default().to_owned(),
+                                                        parts.next().unwrap_or_default().to_owned(),
+                                                    )
+                                                });
+                                            let inline_draft = signal(None::<String>);
+                                            let inline_caret = stored(0u32);
+                                            let inline_ref = element_ref();
+                                            let c_end = c.end;
+                                            let quick_commit = move |change: Change| {
+                                                if doc.edit.with_untracked(|e| {
+                                                    e.as_ref().is_some_and(|v| v.insert)
+                                                }) || !self.s.finish_caption()
+                                                {
+                                                    return;
+                                                }
+                                                let txt = inline_draft
+                                                    .get_untracked()
+                                                    .unwrap_or_else(|| {
+                                                        doc.track
+                                                            .with_untracked(|v| {
+                                                                v.get(i)
+                                                                    .map(|cue| {
+                                                                        cue.text.replace(
+                                                                            '\u{2028}', "\n",
+                                                                        )
+                                                                    })
+                                                                    .unwrap_or_default()
+                                                            })
+                                                    });
+                                                doc.edit.set(Some(CueEdit {
+                                                    insert: false,
+                                                    index: i,
+                                                    start: start.to_string(),
+                                                    end: c_end.to_string(),
+                                                    text: txt,
+                                                }));
+                                                if doc.commit_cue(change, self.s.message) {
+                                                    inline_draft.set(None);
+                                                    self.selected.set(None);
+                                                    reveal();
+                                                }
+                                            };
                                             view()
                                                 .absolute()
                                                 .top(px(y))
@@ -1079,19 +1192,26 @@ impl Timeline {
                                                 .items_center()
                                                 .border_b_1()
                                                 .border_color(rgb(t.line))
-                                                .gap(px(12.))
-                                                .px(px(20.))
+                                                .gap(px(10.))
+                                                .px(px(16.))
                                                 .bg(move || {
                                                     rgb(if playing.get() == Some(i) {
                                                         t.soft
+                                                    } else if hovered.get() {
+                                                        t.well
                                                     } else {
                                                         t.bg
                                                     })
                                                 })
-                                                .hover(move |v| v.bg(rgb(t.well)))
+                                                .on_mouse_enter(move |_: &MouseEvent| {
+                                                    hovered.set(true)
+                                                })
+                                                .on_mouse_leave(move |_: &MouseEvent| {
+                                                    hovered.set(false)
+                                                })
                                                 .child(
                                                     action("跳转到字幕", move || {
-                                                        self.seek(start);
+                                                        self.select(i, start, false);
                                                         self.ruler.scroll_to(
                                                             point(
                                                                 px((start as f32 * self.scale()
@@ -1107,11 +1227,16 @@ impl Timeline {
                                                     .h(px(22.))
                                                     .bg(rgb(t.well))
                                                     .rounded(px(4.))
+                                                    .tooltip(line(
+                                                        "点击调整起止时间或跳转到播放位置",
+                                                        12.,
+                                                        t.fg,
+                                                    ))
                                                     .child(line(
                                                         format!(
                                                             "{} – {}",
                                                             short_clock(start),
-                                                            short_clock(c.end)
+                                                            short_clock(c_end)
                                                         ),
                                                         11.,
                                                         t.muted,
@@ -1130,31 +1255,92 @@ impl Timeline {
                                                     });
                                                     let asr_badge =
                                                         meta.is_some_and(|m| m.asr_replaced);
+                                                    let initial_text = row_text.clone();
                                                     view()
                                                         .flex_1()
                                                         .flex_row()
                                                         .items_center()
                                                         .gap(px(6.))
                                                         .min_w(px(0.))
-                                                        .child(
-                                                            action("编辑字幕", move || {
-                                                                self.select(i, start, false)
+                                                        .child(if let Some((top_line, bottom_line)) = bilingual_parts {
+                                                            // 双语字幕含 \u{2028} 分隔符，点击后进入无损多行编辑态，避免单行输入框压扁双语结构。
+                                                            action("编辑双语字幕", move || {
+                                                                self.select(i, start, false);
                                                             })
                                                             .flex_1()
                                                             .min_w(px(0.))
+                                                            .h(px(40.))
+                                                            .px(px(4.))
                                                             .justify_start()
-                                                            .px(px(6.))
-                                                            .h(px(36.))
                                                             .child(
-                                                                line(
-                                                                    c.text.replace('\u{2028}', " "),
-                                                                    14.,
-                                                                    t.fg,
-                                                                )
-                                                                .truncate()
-                                                                .flex_1(),
-                                                            ),
-                                                        )
+                                                                view()
+                                                                    .flex_1()
+                                                                    .min_w(px(0.))
+                                                                    .gap(px(1.))
+                                                                    .child(
+                                                                        raw_line(top_line, 13., t.fg)
+                                                                            .truncate(),
+                                                                    )
+                                                                    .child(
+                                                                        raw_line(
+                                                                            bottom_line,
+                                                                            11.5,
+                                                                            t.subtle,
+                                                                        )
+                                                                        .truncate(),
+                                                                    ),
+                                                            )
+                                                            .into_element()
+                                                        } else {
+                                                            editor(
+                                                                "字幕内容",
+                                                                "字幕内容",
+                                                                30.,
+                                                                move || {
+                                                                    inline_draft
+                                                                        .get()
+                                                                        .unwrap_or_else(|| {
+                                                                            initial_text.clone()
+                                                                        })
+                                                                },
+                                                                move |v| {
+                                                                    inline_draft
+                                                                        .set(Some(v.into()))
+                                                                },
+                                                            )
+                                                            .element_ref(&inline_ref)
+                                                            .flex_1()
+                                                            .min_w(px(0.))
+                                                            .h(px(30.))
+                                                            .border_color(rgba(0))
+                                                            .bg(rgba(0))
+                                                            .px(px(4.))
+                                                            .text_size(px(14.))
+                                                            .on_selection_change(
+                                                                move |e: &nsh_core::element::Selection| {
+                                                                    inline_caret.replace(e.start);
+                                                                },
+                                                            )
+                                                            .on_submit(move |_: &str| {
+                                                                inline_ref.blur();
+                                                            })
+                                                            .on_blur(move || {
+                                                                if !actions_hovered.get_untracked()
+                                                                    && inline_draft
+                                                                        .get_untracked()
+                                                                        .is_some()
+                                                                {
+                                                                    quick_commit(Change::Save);
+                                                                }
+                                                            })
+                                                            .on_key_down(move |e: &KeyEvent| {
+                                                                if e.key.as_ref() == "Escape" {
+                                                                    inline_draft.set(None);
+                                                                    inline_ref.blur();
+                                                                }
+                                                            })
+                                                            .into_element()
+                                                        })
                                                         .when_some(warn_badge, |v, m| {
                                                             let lbl = if m.interpolated {
                                                                 "插值".to_owned()
@@ -1206,6 +1392,126 @@ impl Timeline {
                                                                     )),
                                                             )
                                                         })
+                                                        .child(
+                                                            view()
+                                                                .flex_none()
+                                                                .flex_row()
+                                                                .items_center()
+                                                                .gap(px(2.))
+                                                                .on_mouse_enter(move |_: &MouseEvent| {
+                                                                    actions_hovered.set(true)
+                                                                })
+                                                                .on_mouse_leave(move |_: &MouseEvent| {
+                                                                    actions_hovered.set(false)
+                                                                })
+                                                                .opacity(move || {
+                                                                    if hovered.get()
+                                                                        || action_focused.get()
+                                                                    {
+                                                                        1.0_f32
+                                                                    } else {
+                                                                        0.0_f32
+                                                                    }
+                                                                })
+                                                                .when_some(
+                                                                    self.player,
+                                                                    |v, p| {
+                                                                        v.child(
+                                                                            tool(
+                                                                                "回听",
+                                                                                "M6 4l13 8-13 8z",
+                                                                                move || {
+                                                                                    p.play_from(start)
+                                                                                },
+                                                                            )
+                                                                            .on_focus(move || {
+                                                                                action_focused
+                                                                                    .set(true)
+                                                                            })
+                                                                            .on_blur(move || {
+                                                                                action_focused
+                                                                                    .set(false)
+                                                                            })
+                                                                            .focus_visible(|v| {
+                                                                                v.opacity(1.0)
+                                                                            }),
+                                                                        )
+                                                                    },
+                                                                )
+                                                                .child(
+                                                                    tool(
+                                                                        "拆分字幕",
+                                                                        SPLIT,
+                                                                        move || {
+                                                                            quick_commit(
+                                                                                Change::Split {
+                                                                                    caret: inline_caret
+                                                                                        .get(),
+                                                                                    playhead: self
+                                                                                        .position
+                                                                                        .get_untracked(
+                                                                                        ),
+                                                                                },
+                                                                            )
+                                                                        },
+                                                                    )
+                                                                    .on_focus(move || {
+                                                                        action_focused.set(true)
+                                                                    })
+                                                                    .on_blur(move || {
+                                                                        action_focused.set(false)
+                                                                    })
+                                                                    .focus_visible(|v| {
+                                                                        v.opacity(1.0)
+                                                                    }),
+                                                                )
+                                                                .child(
+                                                                    tool(
+                                                                        "合并下一条",
+                                                                        "M3 4h3l6 7v10m6-17h3m-3 0-6 7",
+                                                                        move || {
+                                                                            quick_commit(
+                                                                                Change::Join,
+                                                                            )
+                                                                        },
+                                                                    )
+                                                                    .on_focus(move || {
+                                                                        action_focused.set(true)
+                                                                    })
+                                                                    .on_blur(move || {
+                                                                        action_focused.set(false)
+                                                                    })
+                                                                    .focus_visible(|v| {
+                                                                        v.opacity(1.0)
+                                                                    })
+                                                                    .disabled(move || {
+                                                                        doc.track.with(|v| {
+                                                                            i + 1 >= v.len()
+                                                                        })
+                                                                    }),
+                                                                )
+                                                                .child(
+                                                                    crate::widgets::danger_icon_button(
+                                                                        "删除字幕",
+                                                                        "M3 6h18M9 3h6M5 6l1 15h12l1-15",
+                                                                        16.,
+                                                                        move || {
+                                                                            quick_commit(
+                                                                                Change::Delete,
+                                                                            )
+                                                                        },
+                                                                    )
+                                                                    .on_focus(move || {
+                                                                        action_focused.set(true)
+                                                                    })
+                                                                    .on_blur(move || {
+                                                                        action_focused.set(false)
+                                                                    })
+                                                                    .focus_visible(|v| {
+                                                                        v.opacity(1.0)
+                                                                    }),
+                                                                ),
+                                                        )
                                                 })
                                         })
                                         .collect::<Vec<_>>(),

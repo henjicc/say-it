@@ -369,7 +369,7 @@ fn dictation_profiles_migrate_legacy_snapshots_and_resolve_priority_safely() {
     p.rules = true;
     p.paste = true;
     p.execution = ExecutionMode::Custom;
-    let mut p1 = Profile::preset_private_chat();
+    let mut p1 = Profile::preset_private_chat_with(Some(SpeechModel::FunAsr), Some(Polish::Balanced));
     p1.id = "p-chat".into();
     p1.matchers = vec!["Weixin.exe".into()];
     let mut p2 = Profile::preset_raw();

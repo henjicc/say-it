@@ -772,11 +772,12 @@ pub(crate) fn spawn_draft_observer(
             let baseline = initial_after;
             let deadline = Instant::now() + Duration::from_secs(120);
             let mut last_nonempty = baseline.clone();
-            let mut candidate: Option<(Instant, Duration, String)> = None;
+            let mut candidate: Option<(Instant, Duration, String, &'static str, &'static str)> =
+                None;
             // 先读一次清除历史黏滞位（bit 0），后续以高位+低位联合检测，避免短于轮询周期的按键/点击漏检。
             let mut prev_return = unsafe { GetAsyncKeyState(i32::from(VK_RETURN.0)) } < 0;
             let mut prev_click = unsafe { GetAsyncKeyState(i32::from(VK_LBUTTON.0)) } < 0;
-            let mut confirmed: Option<String> = None;
+            let mut confirmed: Option<(String, &'static str, &'static str)> = None;
 
             while Instant::now() < deadline && epoch.load(Ordering::Acquire) == expected_epoch {
                 std::thread::sleep(Duration::from_millis(40));
@@ -794,59 +795,63 @@ pub(crate) fn spawn_draft_observer(
                         Instant::now(),
                         Duration::from_secs(2),
                         last_nonempty.clone(),
+                        "keyboard",
+                        "high",
                     ));
                 } else if click_pressed {
                     candidate = Some((
                         Instant::now(),
                         Duration::from_secs(3),
                         last_nonempty.clone(),
+                        "click",
+                        "medium",
                     ));
                 }
                 prev_return = ret_down;
                 prev_click = click_down;
 
                 if !Target::foreground().is_some_and(|now| now.same_window(target)) {
-                    if let Some((at, win, val)) = candidate.as_ref()
+                    if let Some((at, win, val, src, _)) = candidate.as_ref()
                         && at.elapsed() <= *win
                     {
-                        confirmed = Some(val.clone());
+                        confirmed = Some((val.clone(), *src, "medium"));
                     }
                     break;
                 }
                 let Some(field) = focus_field(&client, target) else {
-                    if let Some((at, win, val)) = candidate.as_ref()
+                    if let Some((at, win, val, src, _)) = candidate.as_ref()
                         && at.elapsed() <= *win
                     {
-                        confirmed = Some(val.clone());
+                        confirmed = Some((val.clone(), *src, "medium"));
                     }
                     break;
                 };
                 if runtime_id(&field).as_ref() != Some(&field_runtime_id) {
-                    if let Some((at, win, val)) = candidate.as_ref()
+                    if let Some((at, win, val, src, _)) = candidate.as_ref()
                         && at.elapsed() <= *win
                     {
-                        confirmed = Some(val.clone());
+                        confirmed = Some((val.clone(), *src, "medium"));
                     }
                     break;
                 }
                 let Some(current) = field_value(&field, 6000) else {
-                    if let Some((at, win, val)) = candidate.as_ref()
+                    if let Some((at, win, val, src, _)) = candidate.as_ref()
                         && at.elapsed() <= *win
                     {
-                        confirmed = Some(val.clone());
+                        confirmed = Some((val.clone(), *src, "medium"));
                     }
                     break;
                 };
                 if current.trim().is_empty() {
-                    if let Some((at, win, val)) = candidate.as_ref()
+                    if let Some((at, win, val, src, conf)) = candidate.as_ref()
                         && at.elapsed() <= *win
                     {
-                        confirmed = Some(val.clone());
+                        confirmed = Some((val.clone(), *src, *conf));
                     }
                     break;
                 }
                 last_nonempty = current;
-                if let Some((at, win, val)) = candidate.as_mut()
+                if let Some((at, win, val, _, _)) = candidate.as_mut()
                     && at.elapsed() <= *win
                 {
                     *val = last_nonempty.clone();
@@ -855,7 +860,7 @@ pub(crate) fn spawn_draft_observer(
             if epoch.load(Ordering::Acquire) != expected_epoch {
                 return;
             }
-            let Some(full) = confirmed else {
+            let Some((full, source, confidence)) = confirmed else {
                 return;
             };
             if full == baseline {
@@ -872,6 +877,8 @@ pub(crate) fn spawn_draft_observer(
                 let _ = tx.send(Event::ObservedDraftEdit {
                     record_id,
                     final_text: segment.to_owned(),
+                    source: source.to_owned(),
+                    confidence: confidence.to_owned(),
                 });
             }
         });
@@ -1632,10 +1639,17 @@ pub fn run(
         job.settings.save_history = false;
         let _ = job.tx.send(Event::SensitiveSession);
     }
-    let matched_profile = job
-        .settings
-        .select_dictation_profile(profile_id.as_deref(), app.as_deref())
-        .cloned();
+    let matched_profile = if let Some(pid) = profile_id.as_deref() {
+        match job.settings.select_dictation_profile(Some(pid), None).cloned() {
+            Some(found) => Some(found),
+            // 失效或已停用方案的专属快捷键直接静默忽略，不回落全局默认听写（对齐主分支 dictation.rs:182-193）。
+            None => return Err("已取消处理".into()),
+        }
+    } else {
+        job.settings
+            .select_dictation_profile(None, app.as_deref())
+            .cloned()
+    };
     if let Some(profile) = &matched_profile {
         job.settings.apply_dictation_profile(profile);
     }
@@ -1650,8 +1664,9 @@ pub fn run(
             job.settings.apply_scene(name);
         }
         let force_intent = matched_profile.as_ref().and_then(|p| p.auto_intent) == Some(true);
-        if (!force_intent
-            && (job.settings.intent_scope.ignores(name) || job.settings.context_blocked(name)))
+        let force_context = matched_profile.as_ref().and_then(|p| p.screen_context) == Some(true);
+        if (!force_intent && job.settings.intent_scope.ignores(name))
+            || (!force_context && job.settings.context_blocked(name))
             || crate::context::sensitive(name)
         {
             job.settings.auto_intent = false;
@@ -1713,6 +1728,7 @@ pub fn run(
     let session_t0 = Instant::now();
     let permits_dynamic = !own_window
         && !no_target_window
+        && !target_is_sensitive
         && app
             .as_deref()
             .is_some_and(|name| job.settings.permits_window_ocr(name));
@@ -1738,6 +1754,7 @@ pub fn run(
                     };
                     let mut tracker = PointerTracker::new(current_cursor_pos().unwrap_or((0, 0)));
                     let mut last_hwnd = base_target.window;
+                    let mut last_scroll_hash: u64 = 0;
                     let mut last_pointer = String::new();
                     let mut last_sel = String::new();
                     let mut tick_count: u32 = 0;
@@ -1773,7 +1790,7 @@ pub fn run(
                         let mut pointer_captured = false;
                         if let Some((_, kind)) = gesture {
                             let intentional = kind == PointerGesture::Circle;
-                            if let Some((pointed, _)) =
+                            if let Some((pointed, exact)) =
                                 crate::pointer::probe_cursor_text_for_foreground(fg.window as isize)
                                 && !pointed.trim().is_empty()
                             {
@@ -1786,7 +1803,7 @@ pub fn run(
                                         at_ms,
                                         kind: DynamicKind::Pointer {
                                             text: clean_pt.clone(),
-                                            exact: true,
+                                            exact,
                                             intentional,
                                         },
                                     });
@@ -1807,12 +1824,24 @@ pub fn run(
                             }
                         }
                         if pending_ref > 0 && !pointer_captured
-                            && let Some((pointed, _)) =
+                            && let Some((pointed, exact)) =
                                 crate::pointer::probe_cursor_text_for_foreground(fg.window as isize)
                             && !pointed.trim().is_empty()
                         {
                             let ref_at = pending_ref.saturating_sub(1);
                             let clean_pt = pointed.trim().chars().take(200).collect::<String>();
+                            if let Ok(mut rl) = ref_log.lock()
+                                && rl.len() < 16
+                            {
+                                rl.push(DynamicEntry {
+                                    at_ms: ref_at,
+                                    kind: DynamicKind::Pointer {
+                                        text: clean_pt.clone(),
+                                        exact,
+                                        intentional: true,
+                                    },
+                                });
+                            }
                             if let Ok(mut guard) = log.lock()
                                 && guard.len() < 16
                                 && !guard.iter().any(|(_, _, _, raw)| raw == &clean_pt)
@@ -1829,31 +1858,70 @@ pub fn run(
                         if !poll_slow {
                             continue;
                         }
+                        let uia_probe = probe_target_uia(fg).ok();
+                        let fg_sensitive = uia_probe
+                            .as_ref()
+                            .is_some_and(|(chk, _)| chk.is_sensitive);
                         if fg.window != last_hwnd {
                             last_hwnd = fg.window;
-                            let summary = probe_target_uia(fg)
-                                .ok()
-                                .and_then(|(_, f)| f)
-                                .and_then(|(_, f, _)| visible_text(&f, 400))
-                                .unwrap_or_default();
-                            let trimmed = summary.trim().to_owned();
-                            let entry = if trimmed.is_empty() {
-                                format!("切换到窗口：{app_name}")
-                            } else {
-                                format!("切换到窗口 {app_name}：{trimmed}")
-                            };
-                            let raw_key = if trimmed.is_empty() {
-                                app_name.clone()
-                            } else {
-                                trimmed
-                            };
-                            if let Ok(mut guard) = log.lock()
-                                && guard.len() < 16
+                            last_scroll_hash = 0;
+                            if !fg_sensitive {
+                                let mut summary = uia_probe
+                                    .as_ref()
+                                    .and_then(|(_, f)| f.as_ref())
+                                    .and_then(|(_, f, _)| visible_text(f, 400))
+                                    .unwrap_or_default();
+                                if summary.trim().is_empty() {
+                                    summary = crate::context::quick_window_ocr_windows(fg.window as isize)
+                                        .unwrap_or_default()
+                                        .chars()
+                                        .take(400)
+                                        .collect();
+                                }
+                                let trimmed = summary.trim().to_owned();
+                                let entry = if trimmed.is_empty() {
+                                    format!("切换到窗口：{app_name}")
+                                } else {
+                                    format!("切换到窗口 {app_name}：{trimmed}")
+                                };
+                                let raw_key = if trimmed.is_empty() {
+                                    app_name.clone()
+                                } else {
+                                    trimmed
+                                };
+                                if let Ok(mut guard) = log.lock()
+                                    && guard.len() < 16
+                                {
+                                    guard.push((at_ms, "window", entry, raw_key));
+                                }
+                            }
+                        } else if tick_count % 12 == 0 && !fg_sensitive {
+                            // 每约 480ms 检测前台窗口视觉滚动变化，内容变动时补充最新视野 OCR。
+                            if let Some(h) =
+                                crate::context::window_thumbnail_hash_windows(fg.window as isize)
                             {
-                                guard.push((at_ms, "window", entry, raw_key));
+                                let prev = std::mem::replace(&mut last_scroll_hash, h);
+                                if prev != 0
+                                    && prev != h
+                                    && let Some(scrolled_ocr) =
+                                        crate::context::quick_window_ocr_windows(fg.window as isize)
+                                {
+                                    let excerpt: String = scrolled_ocr.chars().take(400).collect();
+                                    if let Ok(mut guard) = log.lock()
+                                        && guard.len() < 16
+                                        && !guard.iter().any(|(_, _, _, raw)| raw == &excerpt)
+                                    {
+                                        guard.push((
+                                            at_ms,
+                                            "scroll",
+                                            format!("页面滚动后可见内容：{excerpt}"),
+                                            excerpt,
+                                        ));
+                                    }
+                                }
                             }
                         }
-                        if let Ok((chk, Some((_, field, _)))) = probe_target_uia(fg)
+                        if let Some((chk, Some((_, field, _)))) = uia_probe
                             && !chk.is_sensitive
                             && let Ok(sel) = Selection::read(&field)
                         {
@@ -1905,19 +1973,24 @@ pub fn run(
         );
         (!redacted.trim().is_empty()).then_some(redacted)
     };
-    let note_transcript = |at_ms: u64, text: &str| {
+    let note_transcript = |_audio_ms: u64, text: &str| {
         if permits_dynamic && !text.trim().is_empty() {
+            // 统一采用墙钟 session_t0，与 PointerTracker 指向事件处于同一时钟基准。
+            let wall_ms = session_t0.elapsed().as_millis() as u64;
             if let Ok(mut tl) = spoken_timeline.lock()
                 && tl.len() < 256
             {
-                tl.push((at_ms, text.chars().count()));
+                let chars = text.chars().count();
+                if tl.last().is_none_or(|(_, prev)| chars >= *prev) {
+                    tl.push((wall_ms, chars));
+                }
             }
             if text.contains("这个")
                 || text.contains("这里")
                 || text.contains("这段")
                 || text.contains("上面")
             {
-                ref_request_ms.store(at_ms.saturating_add(1), Ordering::Release);
+                ref_request_ms.store(wall_ms.saturating_add(1), Ordering::Release);
             }
         }
     };
@@ -2056,7 +2129,7 @@ pub fn run(
     drop(pending);
     let annotate_if_needed = |candidate: String, force_ask: bool| -> String {
         let allow_scene = force_ask
-            || matches!(job.settings.dictation_scene, Some("ai_chat" | "terminal"));
+            || matches!(job.settings.dictation_scene, Some("AI 对话" | "终端"));
         if !allow_scene || raw_spoken.trim().is_empty() {
             return candidate;
         }
@@ -2077,9 +2150,31 @@ pub fn run(
         engine::intent::Output::Text(text) => (annotate_if_needed(text, false), false),
         engine::intent::Output::Snippet(text) => (text, true),
         engine::intent::Output::IdleStopped(text) => {
+            if let Some(trace) = trace {
+                let _ = job.finish_dictation_trace(
+                    trace,
+                    trace_record,
+                    raw_spoken,
+                    false,
+                    app.as_deref(),
+                    target_is_sensitive,
+                    Ok(text.clone()),
+                );
+            }
             return Ok(Event::IdleStopped { text });
         }
         engine::intent::Output::Assistant(mut result) => {
+            if let Some(trace) = trace {
+                let _ = job.finish_dictation_trace(
+                    trace,
+                    trace_record,
+                    raw_spoken.clone(),
+                    false,
+                    app.as_deref(),
+                    target_is_sensitive,
+                    Ok(String::new()),
+                );
+            }
             if job.cancel.load(Ordering::Acquire)
                 || !Target::foreground().is_some_and(|now| now.same_window(target))
                 || selected.is_some()
@@ -2708,13 +2803,24 @@ impl Target {
     }
 }
 
-/// 悬浮球听写完成后的快捷回车：切回原输入目标（非密码框/非不可写控件）并发送一次 Enter。
+/// 悬浮球听写完成后的快捷回车：仅在仍处于原目标窗或本应用悬浮球时发回车；若用户已切到其他外部窗口则拒发。
 #[cfg(windows)]
 pub fn submit_enter(target: Target) -> Result<(), String> {
+    let fg = Target::foreground();
+    if let Some(now) = fg
+        && !now.same_window(target)
+        && !now.is_own_process()
+    {
+        return Err("已切换到其他窗口，取消发送回车".into());
+    }
     let cancel = crate::cancellation::CancellationFlag::new(false);
-    target
-        .prepare_for_injection(true, true, &cancel)
-        .map_err(String::from)?;
+    target.ensure_foreground(true).map_err(String::from)?;
+    wait_modifiers_released(&cancel, true).map_err(String::from)?;
+    let (check, _) = probe_target_uia(target).map_err(String::from)?;
+    if check.is_sensitive || check.editable == Some(false) {
+        return Err("当前输入控件不可写或为密码框，取消发送回车".into());
+    }
+    target.ensure_foreground(false).map_err(String::from)?;
     let events = return_events();
     let sent = unsafe { SendInput(&events, size_of::<INPUT>() as i32) };
     if sent as usize != events.len() {
@@ -2802,12 +2908,11 @@ pub(crate) fn inject_raw_fallback(
     if delivered.trim().is_empty() {
         return Err("没有可用的识别原文".into());
     }
+    // 浮窗已隐藏，留出 120ms 给系统交还焦点并主动激活原目标窗（对齐主分支 dictation.rs::use_pending_fallback）。
+    std::thread::sleep(Duration::from_millis(120));
+    let cancel = crate::cancellation::CancellationFlag::new(false);
     let can_inject = target.is_some_and(|t| {
-        !t.is_own_process()
-            && Target::foreground().is_some_and(|now| now.same_window(t))
-            && probe_target_uia(t)
-                .ok()
-                .is_some_and(|(chk, _)| validate_injection_target(chk).is_ok())
+        !t.is_own_process() && t.prepare_for_injection(true, !paste_mode, &cancel).is_ok()
     });
     if can_inject {
         if paste_mode {

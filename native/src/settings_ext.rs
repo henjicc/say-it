@@ -4329,7 +4329,6 @@ pub fn diagnostics_panel(s: Studio) -> View {
         let left = deadline.checked_duration_since(Instant::now())?;
         Some(left.as_secs())
     };
-    let ctx_debug_open = signal(false);
 
     view()
         .gap(px(22.))
@@ -4480,7 +4479,18 @@ pub fn diagnostics_panel(s: Studio) -> View {
                         row(
                             "当前软件上下文",
                             secondary("打开调试窗口", move || {
-                                ctx_debug_open.set(true);
+                                #[cfg(target_os = "macos")]
+                                {
+                                    if !crate::onboarding::mac_perm::accessibility_granted() {
+                                        spawn(async move {
+                                            let _ = crate::onboarding::mac_perm::request_accessibility_async().await;
+                                        });
+                                    }
+                                    if !crate::onboarding::mac_perm::screen_recording_granted() {
+                                        crate::onboarding::mac_perm::open_screen_recording_settings();
+                                    }
+                                }
+                                s.ctx_debug_open.set(true);
                             }),
                         )
                         .tooltip(line(
@@ -4489,405 +4499,6 @@ pub fn diagnostics_panel(s: Studio) -> View {
                             t.fg,
                         )),
                     )
-                    .child(dynamic(move || {
-                        if !ctx_debug_open.get() || s.preview {
-                            return view().into_element();
-                        }
-                        let cap_result = signal(None::<crate::context::ContextDebugCapture>);
-                        let cap_error = signal(String::new());
-                        let cap_status = signal(String::new());
-                        let cap_busy = signal(false);
-                        let cap_delay = signal(true);
-                        let cap_hotkey = signal(false);
-                        let cap_ocr_override = signal(String::new());
-                        let cap_max_side = signal(1600u32);
-                        let run_capture = move |delay_ms: u64| {
-                            if cap_busy.get_untracked() {
-                                return;
-                            }
-                            cap_busy.set(true);
-                            cap_error.set(String::new());
-                            if delay_ms > 0 {
-                                cap_status.set("2 秒后抓拍前台窗口，请切换到目标软件…".into());
-                            } else {
-                                cap_status.set("正在抓拍前台软件上下文…".into());
-                            }
-                            let prefs = s.prefs.get_untracked();
-                            let ocr_ovr = cap_ocr_override.get_untracked();
-                            let side = cap_max_side.get_untracked();
-                            spawn(async move {
-                                if delay_ms > 0 {
-                                    timer(Duration::from_millis(delay_ms)).await;
-                                }
-                                let res = nsh_core::element::blocking(move || {
-                                    let Some((hwnd, _)) = crate::context::top_external_window() else {
-                                        return Err("未检测到外部前台窗口".to_owned());
-                                    };
-                                    let ovr = match ocr_ovr.as_str() {
-                                        "" => None,
-                                        "__builtin__" => Some(""),
-                                        other => Some(other),
-                                    };
-                                    crate::context::debug_capture_window(
-                                        hwnd,
-                                        &prefs,
-                                        ovr,
-                                        side,
-                                    )
-                                })
-                                .await;
-                                cap_busy.try_set(false);
-                                cap_status.try_set(String::new());
-                                match res {
-                                    Ok(Ok(data)) => {
-                                        cap_result.try_set(Some(data));
-                                    }
-                                    Ok(Err(e)) => {
-                                        cap_error.try_set(format!("抓拍失败：{e}"));
-                                    }
-                                    Err(e) => {
-                                        cap_error.try_set(format!("抓拍任务异常：{e}"));
-                                    }
-                                }
-                            });
-                        };
-                        let trigger_capture = move || {
-                            let wait_ms = if cap_delay.get_untracked() { 2000 } else { 0 };
-                            run_capture(wait_ms);
-                        };
-                        effect(move || {
-                            if cap_hotkey.get() {
-                                let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-                                crate::context::set_context_debug_hotkey_tx(Some(tx));
-                                #[cfg(target_os = "macos")]
-                                let _ = desk::register_global_shortcut("ctrl+shift+f8", move || {
-                                    if !s.exiting.get()
-                                        && s.recording_key.get_untracked().is_none()
-                                    {
-                                        let _ = crate::context::try_trigger_context_debug_hotkey();
-                                    }
-                                });
-                                spawn(async move {
-                                    while rx.recv().await.is_some() {
-                                        run_capture(0);
-                                    }
-                                });
-                            } else {
-                                crate::context::set_context_debug_hotkey_tx(None);
-                                #[cfg(target_os = "macos")]
-                                desk::unregister_global_shortcut("ctrl+shift+f8");
-                            }
-                        });
-                        cleanup(|| {
-                            crate::context::set_context_debug_hotkey_tx(None);
-                            #[cfg(target_os = "macos")]
-                            desk::unregister_global_shortcut("ctrl+shift+f8");
-                        });
-                        let mut attrs = WindowAttributes::default();
-                        attrs.level = Some(nsh_core::desktop::WindowLevel::Floating);
-                        attrs.resizable = Some(true);
-                        desk::window()
-                            .id("active-app-context-debug")
-                            .title(move || {
-                                let loc = crate::i18n::resolve(&s.prefs.with(|p| p.ui_locale.clone()));
-                                crate::i18n::t_for(loc, "当前软件上下文调试").into_owned()
-                            })
-                            .attributes(attrs)
-                            .default_size(size(px(620.), px(620.)))
-                            .open(true)
-                            .on_open_change(move |e| {
-                                if !e.open {
-                                    crate::context::set_context_debug_hotkey_tx(None);
-                                    #[cfg(target_os = "macos")]
-                                    desk::unregister_global_shortcut("ctrl+shift+f8");
-                                    ctx_debug_open.set(false);
-                                }
-                            })
-                            .content(move || {
-                                let wt = theme();
-                                let ocr_opts = s.prefs.with(|p| {
-                                    let mut opts = vec![
-                                        (String::new(), "跟随全局设置".to_owned()),
-                                        ("__builtin__".to_owned(), crate::ocr::LABEL.to_owned()),
-                                    ];
-                                    for c in p.ocr_plugins() {
-                                        opts.push((c.id, c.label));
-                                    }
-                                    opts
-                                });
-                                let ocr_opts_stored = stored(ocr_opts);
-                                let side_vals: [u32; 5] = [1600, 2200, 2800, 3400, 4000];
-                                view()
-                                    .flex_1()
-                                    .flex_col()
-                                    .p(px(16.))
-                                    .gap(px(10.))
-                                    .bg(rgb(wt.bg))
-                                    .child(
-                                        view()
-                                            .flex_row()
-                                            .flex_wrap()
-                                            .items_center()
-                                            .justify_between()
-                                            .gap(px(8.))
-                                            .child(
-                                                line("当前软件上下文实时调试", 14., wt.fg)
-                                                    .font_weight(FontWeight::SEMIBOLD),
-                                            )
-                                            .child(
-                                                view()
-                                                    .flex_row()
-                                                    .items_center()
-                                                    .gap(px(8.))
-                                                    .child(checkbox(
-                                                        "快捷键抓拍",
-                                                        move || cap_hotkey.get(),
-                                                        move || cap_hotkey.update(|v| *v = !*v),
-                                                    ))
-                                                    .child(line("快捷键抓拍", 12., wt.muted))
-                                                    .child(checkbox(
-                                                        "延时 2 秒切窗",
-                                                        move || cap_delay.get(),
-                                                        move || cap_delay.update(|v| *v = !*v),
-                                                    ))
-                                                    .child(line("延时 2 秒切窗", 12., wt.muted))
-                                                    .child(
-                                                        button("立即抓拍", true, trigger_capture)
-                                                            .h(px(28.))
-                                                            .disabled(move || cap_busy.get()),
-                                                    )
-                                                    .child(
-                                                        secondary("清空结果", move || {
-                                                            cap_result.set(None);
-                                                            cap_error.set(String::new());
-                                                            cap_status.set(String::new());
-                                                        })
-                                                        .h(px(28.))
-                                                        .disabled(move || {
-                                                            cap_busy.get()
-                                                                || (cap_result.with(Option::is_none)
-                                                                    && cap_error.with(String::is_empty))
-                                                        }),
-                                                    ),
-                                            ),
-                                    )
-                                    .child(
-                                        view()
-                                            .flex_row()
-                                            .flex_wrap()
-                                            .items_center()
-                                            .gap(px(12.))
-                                            .child(
-                                                view()
-                                                    .flex_row()
-                                                    .items_center()
-                                                    .gap(px(6.))
-                                                    .child(line("OCR 模型", 12., wt.muted))
-                                                    .child(crate::profile_panel::popup_select(
-                                                        "OCR 临时覆盖",
-                                                        180.,
-                                                        move || {
-                                                            let cur = cap_ocr_override.get();
-                                                            ocr_opts_stored
-                                                                .with(|opts| {
-                                                                    opts.iter()
-                                                                        .find(|(k, _)| *k == cur)
-                                                                        .map(|(_, l)| l.clone())
-                                                                })
-                                                                .unwrap_or_else(|| "跟随全局设置".into())
-                                                        },
-                                                        move || ocr_opts_stored.get(),
-                                                        move || cap_ocr_override.get(),
-                                                        move |v| {
-                                                            cap_ocr_override.set(v);
-                                                        },
-                                                    )),
-                                            )
-                                            .child(
-                                                view()
-                                                    .flex_row()
-                                                    .items_center()
-                                                    .gap(px(6.))
-                                                    .child(line("截图长边上限", 12., wt.muted))
-                                                    .child(
-                                                        segments(
-                                                            &["1600", "2200", "2800", "3400", "4000"],
-                                                            move || {
-                                                                let cur = cap_max_side.get();
-                                                                side_vals
-                                                                    .iter()
-                                                                    .position(|&v| v == cur)
-                                                                    .unwrap_or(0)
-                                                            },
-                                                            move |i| {
-                                                                cap_max_side.set(side_vals[i]);
-                                                            },
-                                                        )
-                                                        .w(px(240.)),
-                                                    ),
-                                            ),
-                                    )
-                                    .child(dynamic(move || {
-                                        let st = cap_status.get();
-                                        let err = cap_error.get();
-                                        if !err.is_empty() {
-                                            line(err, 12., wt.err).into_element()
-                                        } else if !st.is_empty() {
-                                            line(st, 12., wt.accent).into_element()
-                                        } else {
-                                            view().into_element()
-                                        }
-                                    }))
-                                    .child(
-                                        scroll()
-                                            .flex_1()
-                                            .min_h(px(0.))
-                                            .rounded(px(6.))
-                                            .border_1()
-                                            .border_color(rgb(wt.line))
-                                            .bg(rgb(wt.surface))
-                                            .child(view().p(px(12.)).gap(px(12.)).child(dynamic(
-                                                move || {
-                                                    let Some(data) = cap_result.get() else {
-                                                        return view().child(line(
-                                                            "点击上方「立即抓拍」或开启「快捷键抓拍」捕获前台窗口的 UIA 与 OCR 结构化上下文。",
-                                                            12.5,
-                                                            wt.muted,
-                                                        ));
-                                                    };
-                                                    let section = |title: &str, content: &str| {
-                                                        let label = crate::i18n::t(title);
-                                                        view()
-                                                            .gap(px(4.))
-                                                            .pt(px(8.))
-                                                            .border_t_1()
-                                                            .border_color(rgb(wt.line))
-                                                            .child(
-                                                                raw_line(
-                                                                    format!(
-                                                                        "{label} ({})",
-                                                                        content.chars().count()
-                                                                    ),
-                                                                    11.5,
-                                                                    wt.subtle,
-                                                                )
-                                                                .font_weight(FontWeight::MEDIUM),
-                                                            )
-                                                            .child(
-                                                                text(content.to_owned())
-                                                                    .font_family(MONO_FONT)
-                                                                    .text_size(px(11.5))
-                                                                    .text_color(rgb(wt.fg)),
-                                                            )
-                                                    };
-                                                    let status_label = if data.status.is_empty() {
-                                                        "captured"
-                                                    } else {
-                                                        &data.status
-                                                    };
-                                                    let dims = if data.screenshot_width > 0
-                                                        && data.screenshot_height > 0
-                                                    {
-                                                        format!(
-                                                            "{}×{}",
-                                                            data.screenshot_width,
-                                                            data.screenshot_height
-                                                        )
-                                                    } else {
-                                                        "—".to_owned()
-                                                    };
-                                                    let mut panel = view().gap(px(8.)).child(
-                                                        text(format!(
-                                                            "{}: {} (PID {}) · {}: {} · {}: {}\n{}: {} · {}: {} · {} ms (UIA/AX {} ms / {} {} ms / init {} ms / OCR {} ms)",
-                                                            crate::i18n::t("进程"),
-                                                            data.app_name,
-                                                            data.pid,
-                                                            crate::i18n::t("标题"),
-                                                            if data.window_title.is_empty() {
-                                                                "—"
-                                                            } else {
-                                                                &data.window_title
-                                                            },
-                                                            crate::i18n::t("状态"),
-                                                            status_label,
-                                                            crate::i18n::t("来源"),
-                                                            data.source,
-                                                            crate::i18n::t("截图尺寸"),
-                                                            dims,
-                                                            data.total_ms,
-                                                            data.uia_ms,
-                                                            crate::i18n::t("截图"),
-                                                            data.capture_ms,
-                                                            data.model_init_ms,
-                                                            data.ocr_ms,
-                                                        ))
-                                                        .font_family(MONO_FONT)
-                                                        .text_size(px(11.5))
-                                                        .text_color(rgb(wt.muted)),
-                                                    );
-                                                    if data.sensitive_blocked {
-                                                        return panel.child(line(
-                                                            "命中敏感窗口或隐私黑名单保护，已跳过上下文与截图读取。",
-                                                            12.5,
-                                                            wt.warn,
-                                                        ));
-                                                    }
-                                                    if let Some(url) = data.preview_data_url {
-                                                        panel = panel.child(
-                                                            view()
-                                                                .w_full()
-                                                                .max_h(px(240.))
-                                                                .aspect_ratio(data.preview_aspect)
-                                                                .rounded(px(6.))
-                                                                .overflow_hidden()
-                                                                .border_1()
-                                                                .border_color(rgb(wt.line))
-                                                                .child(
-                                                                    image(url).w_full().h_full(),
-                                                                ),
-                                                        );
-                                                    }
-                                                    if !data.formatted_context.trim().is_empty() {
-                                                        panel = panel.child(section(
-                                                            "formattedContext（最终上下文）",
-                                                            &data.formatted_context,
-                                                        ));
-                                                    }
-                                                    for (title, body_txt) in [
-                                                        ("selectedText（当前选中）", &data.selected_text),
-                                                        ("focusedText（焦点输入）", &data.focused_text),
-                                                        ("caretContext（光标邻近）", &data.caret_context),
-                                                        ("visibleText（窗口 OCR 正文）", &data.visible_text),
-                                                        ("documentText（文档正文）", &data.document_text),
-                                                    ] {
-                                                        if !body_txt.trim().is_empty() {
-                                                            panel = panel.child(section(title, body_txt));
-                                                        }
-                                                    }
-                                                    if !data.diagnostics.is_empty() {
-                                                        let joined = data.diagnostics.join("\n");
-                                                        panel = panel.child(section(
-                                                            "diagnostics（诊断明细）",
-                                                            &joined,
-                                                        ));
-                                                    }
-                                                    if !data.ocr_blocks.is_empty() {
-                                                        let joined = data.ocr_blocks.join("\n");
-                                                        panel = panel.child(section(
-                                                            &format!(
-                                                                "ocrBlocks ({})",
-                                                                data.ocr_blocks.len()
-                                                            ),
-                                                            &joined,
-                                                        ));
-                                                    }
-                                                    panel
-                                                },
-                                            ))),
-                                    )
-                            })
-                            .into_element()
-                    }))
                     .child(dynamic(move || {
                         let busy = s.busy.get();
                         let recording = busy == Some((Page::Dictation, Activity::Mic));
@@ -4971,6 +4582,396 @@ pub fn diagnostics_panel(s: Studio) -> View {
         )
 }
 
+/// 独立置顶的当前软件上下文实时调试窗口，挂在全局根组件下，不随主窗口切页或隐藏而被销毁。
+pub(crate) fn context_debug_window(s: Studio) -> AnyElement {
+    dynamic(move || {
+        if !s.ctx_debug_open.get() || s.preview {
+            return view().into_element();
+        }
+        let cap_result = signal(None::<crate::context::ContextDebugCapture>);
+        let cap_error = signal(String::new());
+        let cap_status = signal(String::new());
+        let cap_busy = signal(false);
+        let cap_delay = signal(true);
+        // 打开即默认启用 Ctrl+Shift+F8 快捷键抓拍（对齐主分支 context_debug.rs:55-91）。
+        let cap_hotkey = signal(true);
+        let cap_ocr_override = signal(String::new());
+        let cap_max_side = signal(1600u32);
+        let run_capture = move |delay_ms: u64| {
+            if cap_busy.get_untracked() {
+                return;
+            }
+            cap_busy.set(true);
+            cap_error.set(String::new());
+            if delay_ms > 0 {
+                cap_status.set("2 秒后抓拍前台窗口，请切换到目标软件…".into());
+            } else {
+                cap_status.set("正在抓拍前台软件上下文…".into());
+            }
+            let prefs = s.prefs.get_untracked();
+            let ocr_ovr = cap_ocr_override.get_untracked();
+            let side = cap_max_side.get_untracked();
+            spawn(async move {
+                if delay_ms > 0 {
+                    timer(Duration::from_millis(delay_ms)).await;
+                }
+                let res = nsh_core::element::blocking(move || {
+                    let Some((hwnd, _)) = crate::context::top_external_window() else {
+                        return Err("未检测到外部前台窗口".to_owned());
+                    };
+                    let ovr = match ocr_ovr.as_str() {
+                        "" => None,
+                        "__builtin__" => Some(""),
+                        other => Some(other),
+                    };
+                    crate::context::debug_capture_window(hwnd, &prefs, ovr, side)
+                })
+                .await;
+                cap_busy.try_set(false);
+                cap_status.try_set(String::new());
+                match res {
+                    Ok(Ok(data)) => {
+                        cap_result.try_set(Some(data));
+                    }
+                    Ok(Err(e)) => {
+                        cap_error.try_set(format!("抓拍失败：{e}"));
+                    }
+                    Err(e) => {
+                        cap_error.try_set(format!("抓拍任务异常：{e}"));
+                    }
+                }
+            });
+        };
+        let trigger_capture = move || {
+            let wait_ms = if cap_delay.get_untracked() { 2000 } else { 0 };
+            run_capture(wait_ms);
+        };
+        effect(move || {
+            if cap_hotkey.get() {
+                let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+                crate::context::set_context_debug_hotkey_tx(Some(tx));
+                #[cfg(target_os = "macos")]
+                let _ = desk::register_global_shortcut("ctrl+shift+f8", move || {
+                    if !s.exiting.get() && s.recording_key.get_untracked().is_none() {
+                        let _ = crate::context::try_trigger_context_debug_hotkey();
+                    }
+                });
+                spawn(async move {
+                    while rx.recv().await.is_some() {
+                        run_capture(0);
+                    }
+                });
+            } else {
+                crate::context::set_context_debug_hotkey_tx(None);
+                #[cfg(target_os = "macos")]
+                desk::unregister_global_shortcut("ctrl+shift+f8");
+            }
+        });
+        cleanup(|| {
+            crate::context::set_context_debug_hotkey_tx(None);
+            #[cfg(target_os = "macos")]
+            desk::unregister_global_shortcut("ctrl+shift+f8");
+        });
+        let mut attrs = WindowAttributes::default();
+        attrs.level = Some(nsh_core::desktop::WindowLevel::Floating);
+        attrs.resizable = Some(true);
+        desk::window()
+            .id("active-app-context-debug")
+            .title(move || {
+                let loc = crate::i18n::resolve(&s.prefs.with(|p| p.ui_locale.clone()));
+                crate::i18n::t_for(loc, "当前软件上下文调试").into_owned()
+            })
+            .attributes(attrs)
+            .default_size(size(px(620.), px(620.)))
+            .open(true)
+            .on_open_change(move |e| {
+                if !e.open {
+                    crate::context::set_context_debug_hotkey_tx(None);
+                    #[cfg(target_os = "macos")]
+                    desk::unregister_global_shortcut("ctrl+shift+f8");
+                    s.ctx_debug_open.set(false);
+                }
+            })
+            .content(move || {
+                let wt = theme();
+                let ocr_opts = s.prefs.with(|p| {
+                    let mut opts = vec![
+                        (String::new(), "跟随全局设置".to_owned()),
+                        ("__builtin__".to_owned(), crate::ocr::LABEL.to_owned()),
+                    ];
+                    for c in p.ocr_plugins() {
+                        opts.push((c.id, c.label));
+                    }
+                    opts
+                });
+                let ocr_opts_stored = stored(ocr_opts);
+                let side_vals: [u32; 5] = [1600, 2200, 2800, 3400, 4000];
+                view()
+                    .flex_1()
+                    .flex_col()
+                    .p(px(16.))
+                    .gap(px(10.))
+                    .bg(rgb(wt.bg))
+                    .child(
+                        view()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.))
+                            .child(
+                                line("当前软件上下文实时调试", 14., wt.fg)
+                                    .font_weight(FontWeight::SEMIBOLD),
+                            )
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .child(checkbox(
+                                        "快捷键抓拍",
+                                        move || cap_hotkey.get(),
+                                        move || cap_hotkey.update(|v| *v = !*v),
+                                    ))
+                                    .child(line("快捷键抓拍", 12., wt.muted))
+                                    .child(checkbox(
+                                        "延时 2 秒切窗",
+                                        move || cap_delay.get(),
+                                        move || cap_delay.update(|v| *v = !*v),
+                                    ))
+                                    .child(line("延时 2 秒切窗", 12., wt.muted))
+                                    .child(
+                                        button("立即抓拍", true, trigger_capture)
+                                            .h(px(28.))
+                                            .disabled(move || cap_busy.get()),
+                                    )
+                                    .child(
+                                        secondary("清空结果", move || {
+                                            cap_result.set(None);
+                                            cap_error.set(String::new());
+                                            cap_status.set(String::new());
+                                        })
+                                        .h(px(28.))
+                                        .disabled(move || {
+                                            cap_busy.get()
+                                                || (cap_result.with(Option::is_none)
+                                                    && cap_error.with(String::is_empty))
+                                        }),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        view()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(12.))
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .child(line("OCR 模型", 12., wt.muted))
+                                    .child(crate::profile_panel::popup_select(
+                                        "OCR 临时覆盖",
+                                        180.,
+                                        move || {
+                                            let cur = cap_ocr_override.get();
+                                            ocr_opts_stored
+                                                .with(|opts| {
+                                                    opts.iter()
+                                                        .find(|(k, _)| *k == cur)
+                                                        .map(|(_, l)| l.clone())
+                                                })
+                                                .unwrap_or_else(|| "跟随全局设置".into())
+                                        },
+                                        move || ocr_opts_stored.get(),
+                                        move || cap_ocr_override.get(),
+                                        move |v| {
+                                            cap_ocr_override.set(v);
+                                        },
+                                    )),
+                            )
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .child(line("截图长边上限", 12., wt.muted))
+                                    .child(
+                                        segments(
+                                            &["1600", "2200", "2800", "3400", "4000"],
+                                            move || {
+                                                let cur = cap_max_side.get();
+                                                side_vals
+                                                    .iter()
+                                                    .position(|&v| v == cur)
+                                                    .unwrap_or(0)
+                                            },
+                                            move |i| {
+                                                cap_max_side.set(side_vals[i]);
+                                            },
+                                        )
+                                        .w(px(240.)),
+                                    ),
+                            ),
+                    )
+                    .child(dynamic(move || {
+                        let st = cap_status.get();
+                        let err = cap_error.get();
+                        if !err.is_empty() {
+                            line(err, 12., wt.err).into_element()
+                        } else if !st.is_empty() {
+                            line(st, 12., wt.accent).into_element()
+                        } else {
+                            view().into_element()
+                        }
+                    }))
+                    .child(
+                        scroll()
+                            .flex_1()
+                            .min_h(px(0.))
+                            .rounded(px(6.))
+                            .border_1()
+                            .border_color(rgb(wt.line))
+                            .bg(rgb(wt.surface))
+                            .child(view().p(px(12.)).gap(px(12.)).child(dynamic(move || {
+                                let Some(data) = cap_result.get() else {
+                                    return view().child(line(
+                                        "点击上方「立即抓拍」或按 Ctrl+Shift+F8 捕获前台窗口的 UIA 与 OCR 结构化上下文。",
+                                        12.5,
+                                        wt.muted,
+                                    ));
+                                };
+                                let section = |title: &str, content: &str| {
+                                    let label = crate::i18n::t(title);
+                                    view()
+                                        .gap(px(4.))
+                                        .pt(px(8.))
+                                        .border_t_1()
+                                        .border_color(rgb(wt.line))
+                                        .child(
+                                            raw_line(
+                                                format!(
+                                                    "{label} ({})",
+                                                    content.chars().count()
+                                                ),
+                                                11.5,
+                                                wt.subtle,
+                                            )
+                                            .font_weight(FontWeight::MEDIUM),
+                                        )
+                                        .child(
+                                            text(content.to_owned())
+                                                .font_family(MONO_FONT)
+                                                .text_size(px(11.5))
+                                                .text_color(rgb(wt.fg)),
+                                        )
+                                };
+                                let status_label = if data.status.is_empty() {
+                                    "captured"
+                                } else {
+                                    &data.status
+                                };
+                                let dims = if data.screenshot_width > 0
+                                    && data.screenshot_height > 0
+                                {
+                                    format!(
+                                        "{}×{}",
+                                        data.screenshot_width, data.screenshot_height
+                                    )
+                                } else {
+                                    "—".to_owned()
+                                };
+                                let mut panel = view().gap(px(8.)).child(
+                                    text(format!(
+                                        "{}: {} (PID {}) · {}: {} · {}: {}\n{}: {} · {}: {} · {} ms (UIA/AX {} ms / {} {} ms / init {} ms / OCR {} ms)",
+                                        crate::i18n::t("进程"),
+                                        data.app_name,
+                                        data.pid,
+                                        crate::i18n::t("标题"),
+                                        if data.window_title.is_empty() {
+                                            "—"
+                                        } else {
+                                            &data.window_title
+                                        },
+                                        crate::i18n::t("状态"),
+                                        status_label,
+                                        crate::i18n::t("来源"),
+                                        data.source,
+                                        crate::i18n::t("截图尺寸"),
+                                        dims,
+                                        data.total_ms,
+                                        data.uia_ms,
+                                        crate::i18n::t("截图"),
+                                        data.capture_ms,
+                                        data.model_init_ms,
+                                        data.ocr_ms,
+                                    ))
+                                    .font_family(MONO_FONT)
+                                    .text_size(px(11.5))
+                                    .text_color(rgb(wt.muted)),
+                                );
+                                if data.sensitive_blocked {
+                                    return panel.child(line(
+                                        "命中敏感窗口或隐私黑名单保护，已跳过上下文与截图读取。",
+                                        12.5,
+                                        wt.warn,
+                                    ));
+                                }
+                                if let Some(url) = data.preview_data_url {
+                                    panel = panel.child(
+                                        view()
+                                            .w_full()
+                                            .max_h(px(240.))
+                                            .aspect_ratio(data.preview_aspect)
+                                            .rounded(px(6.))
+                                            .overflow_hidden()
+                                            .border_1()
+                                            .border_color(rgb(wt.line))
+                                            .child(image(url).w_full().h_full()),
+                                    );
+                                }
+                                if !data.formatted_context.trim().is_empty() {
+                                    panel = panel.child(section(
+                                        "formattedContext（最终上下文）",
+                                        &data.formatted_context,
+                                    ));
+                                }
+                                for (title, body_txt) in [
+                                    ("selectedText（当前选中）", &data.selected_text),
+                                    ("focusedText（焦点输入）", &data.focused_text),
+                                    ("caretContext（光标邻近）", &data.caret_context),
+                                    ("visibleText（窗口 OCR 正文）", &data.visible_text),
+                                    ("documentText（文档正文）", &data.document_text),
+                                ] {
+                                    if !body_txt.trim().is_empty() {
+                                        panel = panel.child(section(title, body_txt));
+                                    }
+                                }
+                                if !data.diagnostics.is_empty() {
+                                    let joined = data.diagnostics.join("\n");
+                                    panel = panel.child(section(
+                                        "diagnostics（诊断明细）",
+                                        &joined,
+                                    ));
+                                }
+                                if !data.ocr_blocks.is_empty() {
+                                    let joined = data.ocr_blocks.join("\n");
+                                    panel = panel.child(section(
+                                        &format!("ocrBlocks ({})", data.ocr_blocks.len()),
+                                        &joined,
+                                    ));
+                                }
+                                panel
+                            }))),
+                    )
+            })
+            .into_element()
+    })
+    .into_element()
+}
+
 pub fn content_diag_dialog(s: Studio) -> View {
     let t = theme();
     let close = move || s.modal.set(None);
@@ -4989,7 +4990,7 @@ pub fn content_diag_dialog(s: Studio) -> View {
                 .pt(px(12.))
                 .border_t_1()
                 .border_color(rgb(t.line))
-                .child(secondary("开启 30 分钟", move || {
+                .child(button("开启 30 分钟", true, move || {
                     s.content_diag_until
                         .set(Some(Instant::now() + CONTENT_DIAG_DURATION));
                     close();

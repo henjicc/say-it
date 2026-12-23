@@ -420,7 +420,7 @@ fn execution_mode(s: Studio) -> View {
                     let models = s.available();
                     let mut missing = Vec::new();
                     if !models.speech.contains(&true)
-                        && !crate::engine::cloud::apple_speech_runtime_available()
+                        && !s.prefs.with(|p| p.apple_speech_enabled())
                     {
                         missing.push("本地语音识别");
                     }
@@ -469,7 +469,7 @@ fn execution_mode(s: Studio) -> View {
                             || p.plugin_choices(Some(Recognition::Dictation))
                                 .next()
                                 .is_some();
-                        (asr, p.default_service().is_some())
+                        (asr, !p.services.is_empty())
                     });
                     let mut missing = Vec::new();
                     if !has_asr {

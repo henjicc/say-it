@@ -1,5 +1,7 @@
 use crate::{
-    application::{CustomProvider, ExecutionMode, Layout, Page, Polish, Recognition, SpeechModel},
+    application::{
+        self, CustomProvider, ExecutionMode, Layout, Page, Polish, Recognition, SpeechModel,
+    },
     demo,
     engine::{self, Model, Task},
     packs::Pack,
@@ -11,6 +13,7 @@ use crate::{
     state::Studio,
     widgets::*,
 };
+use nsh_core::Checked;
 use nsh_core::prelude::*;
 use std::path::PathBuf;
 
@@ -127,7 +130,7 @@ pub(crate) mod mac_perm {
 
     #[cfg(target_os = "macos")]
     pub(crate) fn input_monitoring_granted() -> bool {
-        unsafe { CGPreflightListenEventAccess() }
+        crate::macos_native::input_monitoring_granted()
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -151,8 +154,8 @@ pub(crate) mod mac_perm {
     pub(crate) fn open_input_monitoring_settings() {
         #[cfg(target_os = "macos")]
         {
-            let _ = nsh_core::element::run_on_main_thread(|| unsafe {
-                let _ = CGRequestListenEventAccess();
+            let _ = nsh_core::element::run_on_main_thread(|| {
+                let _ = crate::macos_native::request_input_monitoring();
             });
             crate::macos_native::show_permission_drag_helper(
                 crate::macos_native::MacPermissionHelperKind::InputMonitoring,
@@ -479,6 +482,7 @@ struct Guide {
     agent_idx: Signal<usize>,
     acp_presets: Signal<Vec<engine::cloud::wire::AcpPresetInfo>>,
     acp_busy: Signal<bool>,
+    acp_submitting: Signal<bool>,
     assistant_cloud_idx: Signal<usize>,
     assistant_cloud_key: Signal<String>,
     context: Signal<String>,
@@ -562,7 +566,15 @@ fn choice(
         .transition_colors()
         .duration(duration(160.))
         .hover(move |v| v.border_color(rgb(t.accent)))
-        .role(AccessibilityRole::Button)
+        .role(AccessibilityRole::Radio)
+        .accessibility_state(move || AccessibilityState {
+            checked: Some(if selected.get() {
+                Checked::True
+            } else {
+                Checked::False
+            }),
+            ..Default::default()
+        })
         .focusable(true)
         .cursor_pointer()
         .focus_visible(move |v| {
@@ -1096,7 +1108,7 @@ impl Guide {
         ];
         view()
             .child(title("选择使用方式", "后续可在设置中进行更细致的调整"))
-            .child(columns(s).children(cards.into_iter().map(
+            .child(columns(s).role(AccessibilityRole::Radiogroup).children(cards.into_iter().map(
                 move |(kind, name, sub, code, rec, pros, notes)| {
                     choice(
                         s,
@@ -1282,11 +1294,16 @@ impl Guide {
                                 .h(px(26.)),
                             )
                             .child(
-                                tool("取消下载", CLOSE, move || {
-                                    for &pack in &req_cancel {
-                                        s.downloads.cancel_pack(pack);
-                                    }
-                                })
+                                crate::widgets::danger_icon_button(
+                                    "取消下载",
+                                    CLOSE,
+                                    16.,
+                                    move || {
+                                        for &pack in &req_cancel {
+                                            s.downloads.cancel_pack(pack);
+                                        }
+                                    },
+                                )
                                 .w(px(26.))
                                 .h(px(26.)),
                             )
@@ -1542,6 +1559,7 @@ impl Guide {
             })
             .child(
                 columns(s)
+                    .role(AccessibilityRole::Radiogroup)
                     .child(
                         cell(s)
                             .p(px(18.))
@@ -1561,7 +1579,15 @@ impl Guide {
                             .transition_colors()
                             .duration(duration(160.))
                             .hover(move |v| v.border_color(rgb(t.accent)))
-                            .role(AccessibilityRole::Button)
+                            .role(AccessibilityRole::Radio)
+                            .accessibility_state(move || AccessibilityState {
+                                checked: Some(if !self.full.get() {
+                                    Checked::True
+                                } else {
+                                    Checked::False
+                                }),
+                                ..Default::default()
+                            })
                             .focusable(true)
                             .focus_visible(move |v| {
                                 v.outline(px(1.5))
@@ -1653,7 +1679,15 @@ impl Guide {
                                 v.hover(move |hv| hv.border_color(rgb(t.accent)))
                                     .cursor_pointer()
                             })
-                            .role(AccessibilityRole::Button)
+                            .role(AccessibilityRole::Radio)
+                            .accessibility_state(move || AccessibilityState {
+                                checked: Some(if !full_disabled && self.full.get() {
+                                    Checked::True
+                                } else {
+                                    Checked::False
+                                }),
+                                ..Default::default()
+                            })
                             .focusable(!full_disabled)
                             .focus_visible(move |v| {
                                 v.outline(px(1.5))
@@ -1784,6 +1818,7 @@ impl Guide {
             ))
             .child(
                 view()
+                    .role(AccessibilityRole::Radiogroup)
                     .gap(px(10.))
                     .children([0usize, 2].into_iter().map(move |row_start| {
                         columns(s).children((row_start..row_start + 2).map(move |idx| {
@@ -1814,6 +1849,14 @@ impl Guide {
                                 })
                                 .cursor_pointer()
                                 .role(AccessibilityRole::Radio)
+                                .accessibility_state(move || AccessibilityState {
+                                    checked: Some(if selected.get() {
+                                        Checked::True
+                                    } else {
+                                        Checked::False
+                                    }),
+                                    ..Default::default()
+                                })
                                 .focusable(true)
                                 .focus_visible(move |v| {
                                     v.outline(px(1.5))
@@ -1975,6 +2018,7 @@ impl Guide {
             .child(
                 view().items_center().child(
                     view()
+                        .role(AccessibilityRole::Radiogroup)
                         .flex_row()
                         .items_center()
                         .gap(px(2.))
@@ -1984,7 +2028,8 @@ impl Guide {
                         .border_1()
                         .border_color(rgb(t.line))
                         .bg(rgb(t.well))
-                        .child(
+                        .child({
+                            let active_fg = if dark() { t.fg } else { t.accent };
                             action("在线识别 + 本地润色", move || {
                                 if !local_polish_blocked {
                                     self.hybrid_online_asr.set(true);
@@ -1992,6 +2037,17 @@ impl Guide {
                                     self.hybrid_key.set(String::new());
                                     self.step_error.set(String::new());
                                 }
+                            })
+                            .role(AccessibilityRole::Radio)
+                            .accessibility_state(move || AccessibilityState {
+                                checked: Some(
+                                    if self.hybrid_online_asr.get() && !local_polish_blocked {
+                                        Checked::True
+                                    } else {
+                                        Checked::False
+                                    },
+                                ),
+                                ..Default::default()
                             })
                             .h_full()
                             .px(px(12.))
@@ -2006,7 +2062,7 @@ impl Guide {
                             })
                             .bg(move || -> AdaptiveColor {
                                 if self.hybrid_online_asr.get() && !local_polish_blocked {
-                                    rgb(t.surface).into()
+                                    rgb(t.selected).into()
                                 } else {
                                     rgba(0).into()
                                 }
@@ -2019,21 +2075,32 @@ impl Guide {
                                 text(crate::i18n::t("在线识别 + 本地润色").into_owned())
                                     .font_family(FONT)
                                     .text_size(px(12.))
+                                    .font_weight(FontWeight::MEDIUM)
                                     .text_color(move || {
                                         rgb(if self.hybrid_online_asr.get() && !local_polish_blocked {
-                                            t.fg
+                                            active_fg
                                         } else {
                                             t.muted
                                         })
                                     }),
-                            ),
-                        )
-                        .child(
+                            )
+                        })
+                        .child({
+                            let active_fg = if dark() { t.fg } else { t.accent };
                             action("本地识别 + 在线润色", move || {
                                 self.hybrid_online_asr.set(false);
                                 self.hybrid_idx.set(0);
                                 self.hybrid_key.set(String::new());
                                 self.step_error.set(String::new());
+                            })
+                            .role(AccessibilityRole::Radio)
+                            .accessibility_state(move || AccessibilityState {
+                                checked: Some(if !self.hybrid_online_asr.get() {
+                                    Checked::True
+                                } else {
+                                    Checked::False
+                                }),
+                                ..Default::default()
                             })
                             .h_full()
                             .px(px(12.))
@@ -2048,7 +2115,7 @@ impl Guide {
                             })
                             .bg(move || -> AdaptiveColor {
                                 if !self.hybrid_online_asr.get() {
-                                    rgb(t.surface).into()
+                                    rgb(t.selected).into()
                                 } else {
                                     rgba(0).into()
                                 }
@@ -2057,15 +2124,16 @@ impl Guide {
                                 text(crate::i18n::t("本地识别 + 在线润色").into_owned())
                                     .font_family(FONT)
                                     .text_size(px(12.))
+                                    .font_weight(FontWeight::MEDIUM)
                                     .text_color(move || {
                                         rgb(if !self.hybrid_online_asr.get() {
-                                            t.fg
+                                            active_fg
                                         } else {
                                             t.muted
                                         })
                                     }),
-                            ),
-                        ),
+                            )
+                        }),
                 ),
             )
             .child(dynamic(move || {
@@ -2081,7 +2149,7 @@ impl Guide {
                 });
                 let key_url = provider::key_url_for(h_url_key);
 
-                let mut grid = view().gap(px(10.));
+                let mut grid = view().role(AccessibilityRole::Radiogroup).gap(px(10.));
                 for (row_idx, chunk) in indices.chunks(2).enumerate() {
                     let mut row_view = columns(s).gap(px(10.));
                     for (offset, &spec_idx) in chunk.iter().enumerate() {
@@ -2109,6 +2177,14 @@ impl Guide {
                                 }))
                                 .cursor_pointer()
                                 .role(AccessibilityRole::Radio)
+                                .accessibility_state(AccessibilityState {
+                                    checked: Some(if active {
+                                        Checked::True
+                                    } else {
+                                        Checked::False
+                                    }),
+                                    ..Default::default()
+                                })
                                 .focusable(true)
                                 .focus_visible(move |v| {
                                     v.outline(px(1.5))
@@ -2732,7 +2808,10 @@ impl Guide {
 
                             view()
                                 .gap(px(10.))
-                                .child(columns(s).children(
+                                .child(
+                                    columns(s)
+                                        .role(AccessibilityRole::Radiogroup)
+                                        .children(
                                     ASSISTANT_AGENTS.into_iter().enumerate().map(
                                         move |(idx, spec)| {
                                             let selected = idx == active_idx;
@@ -2748,7 +2827,7 @@ impl Guide {
                                                     .and_then(|c| c.acp.as_ref());
                                                 (
                                                     snap.is_some_and(|a| a.ready),
-                                                    snap.is_some_and(|a| a.auth_required),
+                                                    snap.is_some_and(|a| a.auth_required && !a.ready),
                                                 )
                                             });
                                             let (status_lbl, status_color, show_dot) = if is_ready {
@@ -2780,6 +2859,14 @@ impl Guide {
                                                 }))
                                                 .cursor_pointer()
                                                 .role(AccessibilityRole::Radio)
+                                                .accessibility_state(AccessibilityState {
+                                                    checked: Some(if selected {
+                                                        Checked::True
+                                                    } else {
+                                                        Checked::False
+                                                    }),
+                                                    ..Default::default()
+                                                })
                                                 .focusable(true)
                                                 .focus_visible(move |v| {
                                                     v.outline(px(1.5))
@@ -2893,7 +2980,10 @@ impl Guide {
                             let key_url = provider::key_url_for(active.provider_id);
                             view()
                                 .gap(px(10.))
-                                .child(columns(s).children(
+                                .child(
+                                    columns(s)
+                                        .role(AccessibilityRole::Radiogroup)
+                                        .children(
                                     ASSISTANT_CLOUDS.into_iter().enumerate().map(
                                         move |(idx, spec)| {
                                             let selected = idx == sel;
@@ -2918,6 +3008,14 @@ impl Guide {
                                                 }))
                                                 .cursor_pointer()
                                                 .role(AccessibilityRole::Radio)
+                                                .accessibility_state(AccessibilityState {
+                                                    checked: Some(if selected {
+                                                        Checked::True
+                                                    } else {
+                                                        Checked::False
+                                                    }),
+                                                    ..Default::default()
+                                                })
                                                 .focusable(true)
                                                 .focus_visible(move |v| {
                                                     v.outline(px(1.5))
@@ -3017,11 +3115,19 @@ impl Guide {
                         }
                     }))
                     .child({
+                        const ASK_PRESET_KEYS_MAC: &[&str] = &["alt+q", "ctrl+q"];
+                        const ASK_PRESET_KEYS_WIN: &[&str] = &["capslock+q", "alt+q"];
                         let ask_presets: [(&'static str, &'static str); 2] =
                             if cfg!(target_os = "macos") {
                                 [("⌥ + Q", "alt+q"), ("⌃ + Q", "ctrl+q")]
                             } else {
                                 [("CapsLock + Q", "capslock+q"), ("Alt + Q", "alt+q")]
+                            };
+                        let ask_preset_keys: &'static [&'static str] =
+                            if cfg!(target_os = "macos") {
+                                ASK_PRESET_KEYS_MAC
+                            } else {
+                                ASK_PRESET_KEYS_WIN
                             };
                         view()
                             .flex_row()
@@ -3047,6 +3153,7 @@ impl Guide {
                                             self.assistant.recording_key.set(None);
                                             self.assistant.prefs.update(|p| {
                                                 p.assistant_keys[2] = key.to_owned();
+                                                p.assistant_holds[2] = false;
                                             });
                                         })
                                         .h(px(28.))
@@ -3080,7 +3187,11 @@ impl Guide {
                                                 }),
                                         )
                                     }))
-                                    .child(shortcuts::assistant_row(self.assistant, 2, "")),
+                                    .child(shortcuts::assistant_guide_recorder(
+                                        self.assistant,
+                                        2,
+                                        ask_preset_keys,
+                                    )),
                             )
                     }),
             )
@@ -3133,27 +3244,7 @@ impl Guide {
                     .mb(px(16.)),
                 )
                 .child(demo::trigger_guide(s))
-                .child(shortcuts::guide(s).mt(px(16.)))
-                .when(cfg!(target_os = "macos"), |v| {
-                    v.child(dynamic(move || {
-                        let caps = s.prefs.with(|p| {
-                            p.shortcuts.0[0].key.eq_ignore_ascii_case("capslock")
-                        });
-                        if !caps || self.mac_input_ok.get() {
-                            return view();
-                        }
-                        permission_callout(
-                            true,
-                            "使用 CapsLock 快捷键需要「输入监控」权限",
-                            "未授权时按下 CapsLock 不会触发听写；请打开系统设置授权，或改选无需此权限的 Fn / ⌥ + Space。",
-                            "打开系统设置",
-                            mac_perm::open_input_monitoring_settings,
-                        )
-                        .max_w(px(592.))
-                        .w_full()
-                        .mt(px(12.))
-                    }))
-                }),
+                .child(shortcuts::guide(s).mt(px(16.))),
             _ => self.assistant_step(),
         }
     }
@@ -3263,16 +3354,18 @@ impl Guide {
     }
 
     fn clear_secret_drafts(self) {
-        self.cloud_key1.set(String::new());
-        self.cloud_key2.set(String::new());
-        self.hybrid_key.set(String::new());
-        self.assistant_cloud_key.set(String::new());
+        let _ = self.cloud_key1.try_set(String::new());
+        let _ = self.cloud_key2.try_set(String::new());
+        let _ = self.hybrid_key.try_set(String::new());
+        let _ = self.assistant_cloud_key.try_set(String::new());
     }
 
     fn finish(self, enable: bool) {
         let s = self.s;
+        if self.acp_submitting.get_untracked() {
+            return;
+        }
         let mut p = s.prefs.get_untracked();
-        let mut probe_acp_id: Option<String> = None;
         if enable || p.needs_setup {
             if !s.can_save && !s.preview {
                 s.message.set("无法保存偏好，请先检查本地配置".into());
@@ -3285,14 +3378,17 @@ impl Guide {
                     p.execution = ExecutionMode::Custom;
                 }
                 if self.assistant_source.get_untracked() == 0 {
-                    let spec = ASSISTANT_AGENTS
-                        [self.agent_idx.get_untracked().min(ASSISTANT_AGENTS.len() - 1)];
+                    let chosen_agent_idx =
+                        self.agent_idx.get_untracked().min(ASSISTANT_AGENTS.len() - 1);
+                    let spec = ASSISTANT_AGENTS[chosen_agent_idx];
                     let kind = format!("acp:{}", spec.id);
-                    let need_login = p
+                    let existing_snap = p
                         .custom_providers
                         .iter()
                         .find(|c| c.kind == kind)
-                        .and_then(|c| c.acp.as_ref())
+                        .and_then(|c| c.acp.clone());
+                    let need_login = existing_snap
+                        .as_ref()
                         .is_some_and(|a| a.auth_required && !a.ready);
                     if need_login && !s.preview {
                         self.step_error
@@ -3307,7 +3403,7 @@ impl Guide {
                         let id = format!("acp-{}", spec.id);
                         p.custom_providers.push(CustomProvider {
                             id: id.clone(),
-                            kind,
+                            kind: kind.clone(),
                             display_name: spec.name.to_owned(),
                             endpoint: String::new(),
                             keep_loaded: false,
@@ -3318,16 +3414,159 @@ impl Guide {
                         id
                     };
                     p.sync_provider_services();
-                    if let Some(svc) = p
-                        .services
-                        .iter()
-                        .find(|svc| svc.provider_id.as_deref() == Some(cid.as_str()))
-                    {
+                    let ready_svc = existing_snap.as_ref().is_some_and(|a| a.ready).then(|| {
+                        p.services
+                            .iter()
+                            .find(|svc| svc.provider_id.as_deref() == Some(cid.as_str()))
+                            .map(|svc| svc.id.clone())
+                    }).flatten();
+                    if let Some(svc_id) = ready_svc {
                         p.selection
                             .routes
-                            .insert(Task::Ask.usage().to_owned(), svc.id.clone());
+                            .insert(Task::Ask.usage().to_owned(), svc_id);
                     } else if !s.preview {
-                        probe_acp_id = Some(cid);
+                        // 对齐主分支 OnboardingWizard + setup.ts：未探测或未就绪的 Agent 先同步探测，
+                        // 若需登录或连接失败则留在第 7 步展示登录/报错，仅探测就绪后才写入 Ask 路由并结束引导。
+                        let Some(cp) = p
+                            .custom_providers
+                            .iter()
+                            .find(|c| c.id == cid)
+                            .cloned()
+                        else {
+                            self.step_error.set("未找到所选 Agent 配置".into());
+                            return;
+                        };
+                        let mut persisted = s.prefs.get_untracked();
+                        if !persisted.custom_providers.iter().any(|c| c.id == cid) {
+                            persisted.custom_providers.push(cp.clone());
+                            persisted.sync_provider_services();
+                            let _ = crate::settings::save(&persisted);
+                            s.prefs.set(persisted);
+                        }
+                        let wire = engine::cloud::wire::AcpWireProfile {
+                            id: cp.id.clone(),
+                            kind: cp.kind.clone(),
+                            display_name: cp.display_name.clone(),
+                            keep_loaded: cp.keep_loaded,
+                            command: cp.command.clone(),
+                            args: cp.args.clone(),
+                        };
+                        let draft_key = draft.assistant_keys[2].clone();
+                        self.acp_submitting.set(true);
+                        self.step_error.set(String::new());
+                        spawn(async move {
+                            let res = nsh_core::element::blocking(move || {
+                                engine::cloud::acp_request(engine::cloud::wire::AcpRequest::Probe(
+                                    wire,
+                                ))
+                            })
+                            .await
+                            .map_err(|e| e.to_string())
+                            .and_then(|r| r);
+                            let now_ms = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .unwrap_or_default()
+                                .as_millis() as u64;
+                            let outcome: Result<(), String> = match res {
+                                Ok(engine::cloud::wire::AcpReply::Probe(info)) => {
+                                    let ready = info.ready;
+                                    let auth_required = info.auth_required;
+                                    let last_error = info.last_error.clone();
+                                    s.update_models(|prefs| {
+                                        if let Some(target) =
+                                            prefs.custom_providers.iter_mut().find(|c| c.id == cid)
+                                        {
+                                            target.acp = Some(application::AcpSnapshot {
+                                                ready: info.ready,
+                                                auth_required: info.auth_required,
+                                                agent_name: info.agent_name,
+                                                agent_title: info.agent_title,
+                                                agent_version: info.agent_version,
+                                                detected_runtime: info.detected_runtime,
+                                                supports_image: info.supports_image,
+                                                auth_hint: info.auth_hint,
+                                                last_error: info.last_error,
+                                                models: info.models,
+                                                fetched_at: Some(now_ms),
+                                            });
+                                        }
+                                        prefs.sync_provider_services();
+                                    });
+                                    if ready {
+                                        Ok(())
+                                    } else if auth_required {
+                                        Err(format!("{} 需要先完成登录授权", spec.name))
+                                    } else if !last_error.trim().is_empty() {
+                                        Err(last_error)
+                                    } else {
+                                        Err(format!("{} 未就绪，请检查安装与登录状态", spec.name))
+                                    }
+                                }
+                                Ok(_) => Err("检测连接失败：响应格式不正确".into()),
+                                Err(err) => {
+                                    s.update_models(|prefs| {
+                                        if let Some(target) =
+                                            prefs.custom_providers.iter_mut().find(|c| c.id == cid)
+                                        {
+                                            let snap = target.acp.get_or_insert_with(Default::default);
+                                            snap.ready = false;
+                                            snap.last_error = err.clone();
+                                        }
+                                        prefs.sync_provider_services();
+                                    });
+                                    Err(format!("检测连接失败：{err}"))
+                                }
+                            };
+                            self.acp_submitting.try_set(false);
+                            // 生命周期守卫：探测期间若用户已退出、离开第 7 步、切换来源/Agent 或关闭向导，不写回路由也不关闭当前弹窗。
+                            if s.exiting.get()
+                                || s.modal.try_get() != Some(Some(DIALOG))
+                                || self.step.try_get() != Some(6)
+                                || self.assistant_source.try_get() != Some(0)
+                                || self.agent_idx.try_get() != Some(chosen_agent_idx)
+                            {
+                                return;
+                            }
+                            if let Err(err) = outcome {
+                                self.step_error.try_set(err);
+                                return;
+                            }
+                            let Some(mut next) = s.prefs.try_get() else {
+                                return;
+                            };
+                            let Some(svc_id) = next
+                                .services
+                                .iter()
+                                .find(|svc| svc.provider_id.as_deref() == Some(cid.as_str()))
+                                .map(|svc| svc.id.clone())
+                            else {
+                                self.step_error
+                                    .try_set(format!("{} 未返回可用模型，请检查安装状态", spec.name));
+                                return;
+                            };
+                            if next.execution == ExecutionMode::Local {
+                                next.execution = ExecutionMode::Custom;
+                            }
+                            next.selection
+                                .routes
+                                .insert(Task::Ask.usage().to_owned(), svc_id);
+                            next.assistant_keys[2] = draft_key;
+                            next.assistant_holds[2] = false;
+                            next.session_vision_consent = None;
+                            next.sync_vision_enabled_state();
+                            next.needs_setup = false;
+                            if !next.pro && !next.pro_mode_tip_dismissed {
+                                next.pro_mode_tip_pending = true;
+                            }
+                            if let Err(e) = crate::settings::save(&next) {
+                                self.step_error.try_set(e);
+                                return;
+                            }
+                            let _ = s.prefs.try_set(next);
+                            self.clear_secret_drafts();
+                            let _ = s.modal.try_set(None);
+                        });
+                        return;
                     }
                 } else {
                     let spec = ASSISTANT_CLOUDS
@@ -3363,6 +3602,7 @@ impl Guide {
                     }
                 }
                 p.assistant_keys[2] = draft.assistant_keys[2].clone();
+                p.assistant_holds[2] = false;
                 // 首次引导切换或新建问答模型后不自动继承看屏授权，须在助手中对当前模型显式确认。
                 p.session_vision_consent = None;
                 p.sync_vision_enabled_state();
@@ -3380,9 +3620,6 @@ impl Guide {
             s.prefs.set(p);
         }
         self.clear_secret_drafts();
-        if let Some(cid) = probe_acp_id {
-            provider::start_probe_acp(s, cid);
-        }
         s.modal.set(None);
     }
 
@@ -3486,7 +3723,13 @@ impl Guide {
                         .is_some_and(|a| a.ready)
                 });
                 let detected_agent = ASSISTANT_AGENTS.iter().position(|spec| {
-                    presets.iter().any(|p| p.id == spec.id && p.detected)
+                    let need_login = prefs
+                        .custom_providers
+                        .iter()
+                        .find(|c| c.kind == format!("acp:{}", spec.id))
+                        .and_then(|c| c.acp.as_ref())
+                        .is_some_and(|a| a.auth_required && !a.ready);
+                    !need_login && presets.iter().any(|p| p.id == spec.id && p.detected)
                 });
                 let ready_cloud = ASSISTANT_CLOUDS
                     .iter()
@@ -3586,11 +3829,11 @@ impl Guide {
                 let need_login = snap
                     .as_ref()
                     .is_some_and(|a| a.auth_required && !a.ready);
-                let detected_or_added = self
+                let detected_or_ready = self
                     .acp_presets
                     .with(|list| list.iter().any(|p| p.id == spec.id && p.detected))
-                    || snap.is_some();
-                (detected_or_added && !need_login, need_login)
+                    || snap.as_ref().is_some_and(|a| a.ready);
+                (detected_or_ready && !need_login, need_login)
             } else {
                 (true, false)
             };
@@ -3671,10 +3914,19 @@ impl Guide {
                     .downloads
                     .errors
                     .with(|e| req.iter().any(|p| e.contains_key(p)));
+                let _ = s.downloads.partial_rev.get();
+                let models = s.installed.get();
+                let has_partial = !downloading
+                    && s.prefs.with(|p| {
+                        req.iter()
+                            .any(|pack| pack.status(models) != Model::Current && pack.partial_bytes(p) > 0)
+                    });
                 if downloading {
                     Some("正在下载本地模型…".into())
                 } else if has_dl_err {
                     Some("模型下载失败，请重试".into())
+                } else if has_partial {
+                    Some("点击「继续下载」继续准备本地模型".into())
                 } else if self.hybrid_online_asr.get() {
                     Some("请先下载本地智能润色模型".into())
                 } else {
@@ -3778,8 +4030,11 @@ impl Guide {
                             }))
                             .child(dynamic(move || {
                                 let (finish, blocked, _) = action_state.get();
+                                let submitting = finish && self.acp_submitting.get();
                                 button(
-                                    if finish {
+                                    if submitting {
+                                        "正在连接 Agent…"
+                                    } else if finish {
                                         "启用并开始使用"
                                     } else {
                                         "下一步 →"
@@ -3789,7 +4044,7 @@ impl Guide {
                                 )
                                 .h(px(36.))
                                 .px(px(if compact { 10. } else { 20. }))
-                                .disabled(move || blocked)
+                                .disabled(move || blocked || submitting)
                             })),
                     ),
             )
@@ -3898,23 +4153,20 @@ pub fn show(s: Studio) -> AnyElement {
 
     let acp_presets = signal(Vec::<engine::cloud::wire::AcpPresetInfo>::new());
     let acp_busy = signal(false);
+    let acp_submitting = signal(false);
     if !s.preview {
-        effect(move || {
-            if step.get() == 6 && acp_presets.with_untracked(Vec::is_empty) && !acp_busy.get_untracked()
-            {
-                acp_busy.set(true);
-                spawn(async move {
-                    let res = nsh_core::element::blocking(|| {
-                        engine::cloud::acp_request(engine::cloud::wire::AcpRequest::DetectPresets)
-                    })
-                    .await
-                    .map_err(|e| e.to_string())
-                    .and_then(|r| r);
-                    acp_busy.try_set(false);
-                    if let Ok(engine::cloud::wire::AcpReply::Presets(list)) = res {
-                        acp_presets.try_set(list);
-                    }
-                });
+        // 打开向导即后台探测已安装的本地 ACP Agent，确保进入第 7 步前即可完成自动优选。
+        acp_busy.set(true);
+        spawn(async move {
+            let res = nsh_core::element::blocking(|| {
+                engine::cloud::acp_request(engine::cloud::wire::AcpRequest::DetectPresets)
+            })
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|r| r);
+            acp_busy.try_set(false);
+            if let Ok(engine::cloud::wire::AcpReply::Presets(list)) = res {
+                acp_presets.try_set(list);
             }
         });
     }
@@ -4001,9 +4253,17 @@ pub fn show(s: Studio) -> AnyElement {
                             if poll_gen.get() != epoch {
                                 break;
                             }
-                            let _ = mac_ax_ok.try_set(mac_perm::accessibility_granted());
+                            let prev_ax = mac_ax_ok.try_get().unwrap_or(false);
+                            let prev_in = mac_input_ok.try_get().unwrap_or(false);
+                            let now_ax = mac_perm::accessibility_granted();
+                            let now_in = mac_perm::input_monitoring_granted();
+                            let _ = mac_ax_ok.try_set(now_ax);
                             let _ = mac_screen_ok.try_set(mac_perm::screen_recording_granted());
-                            let _ = mac_input_ok.try_set(mac_perm::input_monitoring_granted());
+                            let _ = mac_input_ok.try_set(now_in);
+                            if (!prev_ax && now_ax) || (!prev_in && now_in) {
+                                crate::shortcuts::refresh_macos_after_permission();
+                                let _ = s.recheck.try_update(|n| *n = n.wrapping_add(1));
+                            }
                         }
                     });
                 }
@@ -4036,6 +4296,7 @@ pub fn show(s: Studio) -> AnyElement {
         agent_idx: signal(0),
         acp_presets,
         acp_busy,
+        acp_submitting,
         assistant_cloud_idx: signal(0),
         assistant_cloud_key: signal(String::new()),
         level: signal(None),

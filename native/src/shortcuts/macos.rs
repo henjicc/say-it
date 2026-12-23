@@ -303,11 +303,49 @@ fn carbon_modifiers(mods: u8) -> u32 {
     out
 }
 
+unsafe extern "C" {
+    fn pthread_main_np() -> i32;
+    fn dispatch_sync_f(
+        queue: *mut c_void,
+        context: *mut c_void,
+        work: extern "C" fn(*mut c_void),
+    );
+    static _dispatch_main_q: c_void;
+}
+
+fn run_sync_on_main<R: Send, F: FnOnce() -> R + Send>(f: F) -> R {
+    if unsafe { pthread_main_np() } != 0 {
+        return f();
+    }
+    struct Payload<F, R> {
+        func: Option<F>,
+        result: Option<R>,
+    }
+    extern "C" fn trampoline<F: FnOnce() -> R, R>(ctx: *mut c_void) {
+        let p = unsafe { &mut *(ctx as *mut Payload<F, R>) };
+        if let Some(func) = p.func.take() {
+            p.result = Some(func());
+        }
+    }
+    let mut payload = Payload {
+        func: Some(f),
+        result: None,
+    };
+    unsafe {
+        let q = (&raw const _dispatch_main_q) as *mut c_void;
+        dispatch_sync_f(q, (&raw mut payload) as *mut c_void, trampoline::<F, R>);
+    }
+    payload.result.expect("main thread dispatch result")
+}
+
 unsafe extern "C" fn carbon_hotkey_handler(
     _next: EventHandlerCallRef,
     event: EventRef,
     _user_data: *mut c_void,
 ) -> i32 {
+    if CAPTURING.load(Ordering::SeqCst) {
+        return 0;
+    }
     let kind = unsafe { GetEventKind(event) };
     let pressed = match kind {
         K_EVENT_HOT_KEY_PRESSED => true,
@@ -358,27 +396,29 @@ unsafe extern "C" fn carbon_hotkey_handler(
 
 fn ensure_carbon_handler() {
     CARBON_HANDLER_INSTALLED.get_or_init(|| {
-        let specs = [
-            EventTypeSpec {
-                event_class: K_EVENT_CLASS_KEYBOARD,
-                event_kind: K_EVENT_HOT_KEY_PRESSED,
-            },
-            EventTypeSpec {
-                event_class: K_EVENT_CLASS_KEYBOARD,
-                event_kind: K_EVENT_HOT_KEY_RELEASED,
-            },
-        ];
-        let mut handler_ref: EventHandlerRef = std::ptr::null_mut();
-        unsafe {
-            let _ = InstallEventHandler(
-                GetApplicationEventTarget(),
-                carbon_hotkey_handler,
-                specs.len() as u32,
-                specs.as_ptr(),
-                std::ptr::null_mut(),
-                &mut handler_ref,
-            );
-        }
+        run_sync_on_main(|| {
+            let specs = [
+                EventTypeSpec {
+                    event_class: K_EVENT_CLASS_KEYBOARD,
+                    event_kind: K_EVENT_HOT_KEY_PRESSED,
+                },
+                EventTypeSpec {
+                    event_class: K_EVENT_CLASS_KEYBOARD,
+                    event_kind: K_EVENT_HOT_KEY_RELEASED,
+                },
+            ];
+            let mut handler_ref: EventHandlerRef = std::ptr::null_mut();
+            unsafe {
+                let _ = InstallEventHandler(
+                    GetApplicationEventTarget(),
+                    carbon_hotkey_handler,
+                    specs.len() as u32,
+                    specs.as_ptr(),
+                    std::ptr::null_mut(),
+                    &mut handler_ref,
+                );
+            }
+        });
     });
 }
 
@@ -386,13 +426,18 @@ fn clear_carbon_hotkeys() {
     let old = std::mem::take(
         &mut *CARBON_REGISTRATIONS.lock().unwrap_or_else(|e| e.into_inner()),
     );
-    for reg in old {
-        if reg.href != 0 {
-            unsafe {
-                let _ = UnregisterEventHotKey(reg.href as EventHotKeyRef);
+    if old.is_empty() {
+        return;
+    }
+    run_sync_on_main(move || {
+        for reg in old {
+            if reg.href != 0 {
+                unsafe {
+                    let _ = UnregisterEventHotKey(reg.href as EventHotKeyRef);
+                }
             }
         }
-    }
+    });
 }
 
 fn register_carbon_binding(vk: u16, mods: u8, target: CarbonTarget) -> Result<(), String> {
@@ -405,18 +450,22 @@ fn register_carbon_binding(vk: u16, mods: u8, target: CarbonTarget) -> Result<()
         signature: CARBON_HOTKEY_SIG,
         id,
     };
-    let mut href: EventHotKeyRef = std::ptr::null_mut();
-    let status = unsafe {
-        RegisterEventHotKey(
-            keycode,
-            carbon_modifiers(mods),
-            hk_id,
-            GetApplicationEventTarget(),
-            0,
-            &mut href,
-        )
-    };
-    if status != 0 || href.is_null() {
+    let carbon_mods = carbon_modifiers(mods);
+    let (status, href_addr) = run_sync_on_main(move || {
+        let mut href: EventHotKeyRef = std::ptr::null_mut();
+        let st = unsafe {
+            RegisterEventHotKey(
+                keycode,
+                carbon_mods,
+                hk_id,
+                GetApplicationEventTarget(),
+                0,
+                &mut href,
+            )
+        };
+        (st, href as usize)
+    });
+    if status != 0 || href_addr == 0 {
         return Err("快捷键可能已被其他程序占用，请换一个组合键".into());
     }
     CARBON_REGISTRATIONS
@@ -424,7 +473,7 @@ fn register_carbon_binding(vk: u16, mods: u8, target: CarbonTarget) -> Result<()
         .unwrap_or_else(|e| e.into_inner())
         .push(CarbonRegistration {
             id,
-            href: href as usize,
+            href: href_addr,
             target,
         });
     Ok(())
@@ -584,12 +633,16 @@ pub(super) fn configure(
         }
     }
 
+    let mut caps_error_keys: Vec<String> = Vec::new();
     let mut tap_error_keys: Vec<String> = Vec::new();
-    let mut push_tap_key = |vk: u32, mods: u32| {
-        if let Some(key) = (ParsedShortcut { vk, mods }).canonical(Os::MacOs)
-            && !tap_error_keys.contains(&key)
-        {
-            tap_error_keys.push(key);
+    let mut push_tap_key = |vk: u16, mods: u8| {
+        if let Some(key) = (ParsedShortcut { vk, mods }).canonical(Os::MacOs) {
+            if vk == VK_CAPITAL && !caps_error_keys.contains(&key) {
+                caps_error_keys.push(key.clone());
+            }
+            if !tap_error_keys.contains(&key) {
+                tap_error_keys.push(key);
+            }
         }
     };
     for b in &caps {
@@ -627,16 +680,32 @@ pub(super) fn configure(
     *TAP_ACTIVE_DICTATION.lock().unwrap_or_else(|e| e.into_inner()) = None;
     *TAP_ACTIVE_ASSISTANT.lock().unwrap_or_else(|e| e.into_inner()) = None;
     *TAP_ACTIVE_SUBTITLE.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    if let Err(err) = refresh_tap() {
-        if tap_error_keys.is_empty() {
-            errors.insert("capslock".into(), err);
-        } else {
-            for key in tap_error_keys {
-                errors.insert(key, err.clone());
+    match refresh_tap() {
+        Ok(Some(caps_err)) => {
+            if caps_error_keys.is_empty() {
+                errors.insert("capslock".into(), caps_err);
+            } else {
+                for key in caps_error_keys {
+                    errors.insert(key, caps_err.clone());
+                }
+            }
+        }
+        Ok(None) => {}
+        Err(err) => {
+            if tap_error_keys.is_empty() {
+                errors.insert("capslock".into(), err);
+            } else {
+                for key in tap_error_keys {
+                    errors.insert(key, err.clone());
+                }
             }
         }
     }
     errors
+}
+
+pub(crate) fn refresh_tap_after_permission() {
+    let _ = refresh_tap();
 }
 
 pub(super) fn stop() {
@@ -650,7 +719,7 @@ pub(super) fn stop() {
     }
 }
 
-fn refresh_tap() -> Result<(), String> {
+fn refresh_tap() -> Result<Option<String>, String> {
     let capturing = CAPTURING.load(Ordering::SeqCst);
     let sub_binding = *TAP_SUBTITLE.lock().unwrap_or_else(|e| e.into_inner());
     let has_caps = !CAPS_LOCK_BINDINGS
@@ -710,11 +779,8 @@ fn refresh_tap() -> Result<(), String> {
     if slot.as_ref().is_some_and(|h| {
         (h.caps_lock, h.fn_key, h.escape, h.mouse_side, h.media_key) == desired
     }) {
-        return if caps_missing_permission {
-            Err("Caps Lock 全局快捷键需要授予「输入监控」权限".into())
-        } else {
-            Ok(())
-        };
+        return Ok(caps_missing_permission
+            .then(|| "Caps Lock 全局快捷键需要授予「输入监控」权限".into()));
     }
     if let Some(old) = slot.take() {
         crate::macos_native::stop_keyboard_tap(old.native);
@@ -740,10 +806,8 @@ fn refresh_tap() -> Result<(), String> {
             media_key: monitor_media,
         });
     }
-    if caps_missing_permission {
-        return Err("Caps Lock 全局快捷键需要授予「输入监控」权限".into());
-    }
-    Ok(())
+    Ok(caps_missing_permission
+        .then(|| "Caps Lock 全局快捷键需要授予「输入监控」权限".into()))
 }
 
 fn dispatch_dictation_group(pressed: bool, group: &DictationGroup) {

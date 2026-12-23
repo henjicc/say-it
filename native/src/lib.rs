@@ -664,6 +664,27 @@ fn desktop_app() -> AnyElement {
     subtitle_overlay::attach(s, desktop_caption);
     recorder_overlay::attach(s);
     gestures::bind(s);
+    #[cfg(target_os = "macos")]
+    {
+        static PERM_TX: std::sync::OnceLock<tokio::sync::mpsc::UnboundedSender<u32>> =
+            std::sync::OnceLock::new();
+        let (perm_tx, mut perm_rx) = tokio::sync::mpsc::unbounded_channel::<u32>();
+        let _ = PERM_TX.set(perm_tx);
+        macos_native::set_permission_granted_callback(|kind| {
+            shortcuts::refresh_macos_after_permission();
+            if let Some(tx) = PERM_TX.get() {
+                let _ = tx.send(kind);
+            }
+        });
+        spawn(async move {
+            while perm_rx.recv().await.is_some() {
+                if s.exiting.get() {
+                    break;
+                }
+                let _ = s.recheck.try_update(|n| *n = n.wrapping_add(1));
+            }
+        });
+    }
     cleanup(|| {
         indicator::finish(None);
         orb::shutdown();
@@ -671,6 +692,7 @@ fn desktop_app() -> AnyElement {
         recorder_overlay::hide();
     });
     view()
+        .child(settings_ext::context_debug_window(s))
         .child(dynamic(move || {
             let Some(fb) = s.pending_fallback.get() else {
                 return view().into_element();

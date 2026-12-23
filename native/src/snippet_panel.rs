@@ -336,7 +336,7 @@ pub fn panel(s: Studio, embedded: bool) -> View {
                                         ),
                                     )
                                     .child(
-                                        action("删除", move || {
+                                        crate::widgets::danger_icon_button("删除", TRASH, 16., move || {
                                             save_error.set(String::new());
                                             confirm_delete.set(Some(id_store.get()));
                                         })
@@ -346,12 +346,7 @@ pub fn panel(s: Studio, embedded: bool) -> View {
                                                 untracked(label_name)
                                             ))
                                             .into_owned(),
-                                        )
-                                        .tooltip(line("删除", 12., t.fg))
-                                        .px(px(0.))
-                                        .w(px(30.))
-                                        .hover(move |v| v.bg(rgba((t.err << 8) | 0x18)))
-                                        .child(glyph(TRASH, t.muted, 16.)),
+                                        ),
                                     ),
                             ),
                     )

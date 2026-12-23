@@ -46,6 +46,9 @@ impl OverlaySpec for Capsule {
         model
     }
     fn dispatch(action: IndicatorAction) {
+        if crate::developer::is_preview_indicator() {
+            return;
+        }
         let controls = CONTROLS.lock().unwrap_or_else(|e| e.into_inner());
         let Some(c) = controls.as_ref() else { return };
         let Some(stop) = c.stop.upgrade() else { return };
@@ -100,6 +103,12 @@ fn prepare_anchor(p: &Preferences) -> Option<PlacementAnchor> {
         return None;
     }
     host::cursor_anchor()
+}
+
+pub(crate) fn preview_style(p: &Preferences) {
+    let anchor = prepare_anchor(p);
+    host::post::<Capsule>(style(p));
+    host::post::<Capsule>(Command::SetCursorAnchor(anchor));
 }
 
 pub fn begin(job: &Job) {

@@ -325,6 +325,7 @@ pub(crate) fn begin_session(s: Studio, target: Option<Target>) {
         ctrl.armed = None;
         ctrl.pending_submit = None;
         ctrl.busy_only = false;
+        let from_gesture = ctrl.transient_visible;
         let transient = !permanent_enabled;
         if !ctrl.configured {
             ensure_configured(&mut ctrl, &prefs, None);
@@ -337,7 +338,8 @@ pub(crate) fn begin_session(s: Studio, target: Option<Target>) {
             ctrl.transient_visible = true;
         } else {
             ctrl.permanent_visible = true;
-            ctrl.transient_visible = false;
+            // 若本次会话是由鼠标手势从常驻球飞到光标处触发的，保留 transient_visible 以便结束后平滑归位。
+            ctrl.transient_visible = from_gesture;
         }
         set_orb_phase(OrbPhase::Recording, transient, false, true);
         show_orb_window();
@@ -419,7 +421,7 @@ pub(crate) fn finish_session(
                 });
             }
             if auto_enter {
-                set_orb_phase(OrbPhase::Submitted, transient, false, false);
+                set_orb_phase(OrbPhase::Submitted, transient, false, true);
                 if transient {
                     schedule_rearm_or_settle(s, epoch, ORB_SUBMITTED_FEEDBACK_MS);
                 } else {
@@ -549,9 +551,6 @@ pub(crate) fn prepare_transient_direct(
     let permanent_enabled = prefs.orb.enabled
         && !prefs.needs_setup
         && s.modal.get_untracked() != Some(crate::onboarding::DIALOG);
-    if permanent_enabled {
-        return;
-    }
     let rect = cursor_near_rect(cursor_pos, prefs.orb.size);
     CTRL.with(|cell| {
         let mut ctrl = cell.borrow_mut();
@@ -559,7 +558,16 @@ pub(crate) fn prepare_transient_direct(
         ctrl.armed_epoch = ctrl.armed_epoch.wrapping_add(1);
         ctrl.armed = None;
         ctrl.pending_submit = None;
-        ensure_configured(&mut ctrl, &prefs, Some(rect));
+        if permanent_enabled && ctrl.configured && ctrl.permanent_visible {
+            MIRRORS.set_rect(rect.0, rect.1, rect.2);
+            host::post_if_started::<OrbWindow>(Command::AnimateTo {
+                x: rect.0,
+                y: rect.1,
+                duration_ms: ORB_MOVE_DURATION_MS,
+            });
+        } else {
+            ensure_configured(&mut ctrl, &prefs, Some(rect));
+        }
         ctrl.transient_visible = true;
         ctrl.busy_only = false;
         ctrl.last_transient_gesture = Some(ArmedGesture {
@@ -593,7 +601,16 @@ pub(crate) fn show_transient_armed(
         ctrl.feedback_epoch = ctrl.feedback_epoch.wrapping_add(1);
         ctrl.armed_epoch = ctrl.armed_epoch.wrapping_add(1);
         ctrl.pending_submit = None;
-        ensure_configured(&mut ctrl, &prefs, Some(rect));
+        if ctrl.configured && (ctrl.permanent_visible || ctrl.transient_visible) {
+            MIRRORS.set_rect(rect.0, rect.1, rect.2);
+            host::post_if_started::<OrbWindow>(Command::AnimateTo {
+                x: rect.0,
+                y: rect.1,
+                duration_ms: ORB_MOVE_DURATION_MS,
+            });
+        } else {
+            ensure_configured(&mut ctrl, &prefs, Some(rect));
+        }
         ctrl.transient_visible = true;
         let g = ArmedGesture {
             target,
@@ -721,6 +738,7 @@ fn handle_action(s: Studio, action: OrbAction) {
                 };
                 let target = if should_forward {
                     set_orb_phase(OrbPhase::Moving, false, false, false);
+                    timer(Duration::from_millis(16)).await;
                     let _ = nsh_core::element::blocking(forward_left_click_at_cursor).await;
                     timer(Duration::from_millis(80)).await;
                     host::post_if_started::<OrbWindow>(Command::SetInteractive(true));
@@ -791,7 +809,7 @@ fn handle_action(s: Studio, action: OrbAction) {
                 match res {
                     Ok(()) => {
                         s.clear_previous_delivery();
-                        set_orb_phase(OrbPhase::Submitted, transient, false, false);
+                        set_orb_phase(OrbPhase::Submitted, transient, false, true);
                         if transient {
                             schedule_rearm_or_settle(s, epoch, ORB_SUBMITTED_FEEDBACK_MS);
                         } else {

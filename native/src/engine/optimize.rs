@@ -21,6 +21,9 @@ impl Job {
         self.send(Event::Status("正在优化字幕…"))?;
         let mut lines = Vec::new();
         if p.uses_service(Task::Optimize) {
+            if p.is_acp_route(Task::Optimize) {
+                return Err("字幕优化不支持 Agent（ACP），请在设置中改选云端或本地大模型".into());
+            }
             let service = p.service(Task::Optimize).ok_or("请先选择 AI 优化模型")?;
             let system = subtitle::build_system_prompt(width, strip);
             let terms = terms.join("、");
@@ -38,32 +41,6 @@ impl Job {
                         &self.cancel,
                     )
                     .await?
-                } else if service.endpoint.starts_with("acp:") {
-                    let profile = services::acp_wire_profile(p, service)?;
-                    let req = cloud::wire::AcpPromptRequest {
-                        profile,
-                        system_prompt: system.clone(),
-                        user_prompt: user,
-                        images: Vec::new(),
-                        history_prefix: String::new(),
-                        model: service.model.clone(),
-                        reasoning_effort: "zero".into(),
-                        permission_mode: "noTools".into(),
-                        allow_web: false,
-                        workspace_dir: None,
-                        resume_session_id: None,
-                        resume_cwd: None,
-                        resume_permission_mode: None,
-                        resume_allow_web: None,
-                        reuse_session_key: None,
-                    };
-                    let cancel = self.cancel.clone();
-                    tokio::task::spawn_blocking(move || {
-                        cloud::acp_prompt_stream(req, &cancel, None, |_| {})
-                    })
-                    .await
-                    .map_err(|_| "字幕优化线程退出".to_owned())??
-                    .output
                 } else {
                     let response = bench::cloud_with_options(
                         service,

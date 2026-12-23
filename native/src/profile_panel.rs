@@ -21,24 +21,52 @@ const TRASH: &str = "M4 6h16M9 6V3h6v3m-9 0 1 15h10l1-15m-8 4v7m4-7v7";
 struct PresetSpec {
     title: &'static str,
     desc: &'static str,
-    build: fn() -> Profile,
+    build: fn(Studio) -> Profile,
+}
+
+fn build_private_chat_preset(s: Studio) -> Profile {
+    let installed = s.installed.get_untracked();
+    let p = s.prefs.get_untracked();
+    let asr = [
+        SpeechModel::FunAsr,
+        SpeechModel::SenseVoice,
+        SpeechModel::Paraformer,
+        SpeechModel::Qwen06,
+        SpeechModel::Qwen17,
+        SpeechModel::CohereNano,
+        SpeechModel::Cohere,
+    ]
+    .into_iter()
+    .find(|m| {
+        let pack = crate::packs::Pack::Speech(*m);
+        pack.mode(&p) != crate::application::LocalModelMode::Off
+            && pack.status(installed) == crate::engine::Model::Current
+    });
+    let polish = [Polish::Balanced, Polish::Light, Polish::Large]
+        .into_iter()
+        .find(|m| {
+            let pack = crate::packs::Pack::Text(*m);
+            pack.mode(&p) != crate::application::LocalModelMode::Off
+                && pack.status(installed) == crate::engine::Model::Current
+        });
+    Profile::preset_private_chat_with(asr, polish)
 }
 
 const PRESETS: [PresetSpec; 3] = [
     PresetSpec {
         title: "原文直出",
         desc: "纯语音识别、不润色、关读屏",
-        build: Profile::preset_raw,
+        build: |_| Profile::preset_raw(),
     },
     PresetSpec {
         title: "私密聊天",
         desc: "微信 / QQ 本地离线、关读屏",
-        build: Profile::preset_private_chat,
+        build: build_private_chat_preset,
     },
     PresetSpec {
         title: "正式文档",
         desc: "文档软件自动生效、读屏脱敏",
-        build: Profile::preset_formal_writing,
+        build: |_| Profile::preset_formal_writing(),
     },
 ];
 
@@ -198,13 +226,92 @@ struct GroupedModelOption {
     value: String,
     label: String,
     price: Option<String>,
+    has_token_price: bool,
+    asr_mode: Option<u8>,
+    is_acp: bool,
 }
 
-/// 方案级双栏分组模型选择器（对齐 ui/src/features/models/ModelPicker.tsx：左侧来源分组 + 右侧搜索与模型列表）。
+fn service_brand(p: &Preferences, svc: &crate::application::Service) -> Option<String> {
+    if svc.endpoint.starts_with("plugin:") {
+        return p
+            .find_plugin_llm(svc)
+            .map(|(ext, _)| {
+                ext.credential_provider
+                    .clone()
+                    .unwrap_or_else(|| ext.provider.clone())
+            })
+            .or_else(|| Some("plugin".into()));
+    }
+    if svc.endpoint.starts_with("acp:") {
+        return p
+            .find_acp_provider(svc)
+            .map(|cp| cp.kind.clone())
+            .or_else(|| Some(svc.endpoint.clone()));
+    }
+    if let Some(pid) = svc.provider_id.as_deref() {
+        return Some(
+            p.custom_providers
+                .iter()
+                .find(|cp| cp.id == pid)
+                .map(|cp| cp.kind.clone())
+                .unwrap_or_else(|| pid.to_owned()),
+        );
+    }
+    Some(services::service_adapter(svc).to_owned())
+}
+
+fn asr_brand(p: &Preferences, cur: Option<&str>) -> Option<String> {
+    let key = cur?.trim();
+    if key.is_empty() {
+        return None;
+    }
+    if key == crate::engine::cloud::APPLE_SPEECH_MODEL_ID
+        || SpeechModel::ALL.into_iter().any(|m| m.key() == key)
+    {
+        return Some("local".into());
+    }
+    if let Some(m) = engine::cloud::models().find(|m| m.id == key) {
+        return Some(m.provider_id.clone());
+    }
+    if let Some(ext) = p
+        .plugin_choices(Some(Recognition::Dictation))
+        .find(|ext| ext.id == key)
+    {
+        return Some(ext.credential_provider.unwrap_or(ext.provider));
+    }
+    None
+}
+
+fn llm_brand(p: &Preferences, cur: Option<&str>) -> Option<String> {
+    let key = cur?.trim();
+    if key.is_empty() {
+        return None;
+    }
+    if Polish::ALL.into_iter().any(|tier| tier.key() == key) {
+        return Some("local".into());
+    }
+    p.services
+        .iter()
+        .find(|svc| svc.id == key)
+        .and_then(|svc| service_brand(p, svc))
+}
+
+fn option_group_icon(group: &str, brand: Option<&str>, size: f32) -> AnyElement {
+    let t = theme();
+    match brand {
+        Some("plugin") => glyph(crate::plugins::ICON, t.muted, size).into_element(),
+        Some(b) if !b.is_empty() => crate::provider::brand(b, size).into_element(),
+        _ if group == "默认" => glyph(icon_path(Page::Assistant), t.subtle, size).into_element(),
+        _ => glyph(icon_path(Page::Models), t.subtle, size).into_element(),
+    }
+}
+
+/// 方案级双栏分组模型选择器（对齐 ui/src/features/models/ModelPicker.tsx：左侧来源分组 + 右侧搜索、模式筛选、分组表头与模型列表）。
 fn dual_column_model_select(
     aria_label: &'static str,
     width: f32,
     current_label: impl Fn() -> String + Copy + 'static,
+    current_brand: impl Fn() -> Option<String> + Copy + 'static,
     options: impl Fn() -> Vec<GroupedModelOption> + Copy + 'static,
     selected_value: impl Fn() -> String + Copy + 'static,
     on_select: impl Fn(String) + Copy + 'static,
@@ -213,6 +320,7 @@ fn dual_column_model_select(
     let open = signal(false);
     let active_group = signal(String::new());
     let query = signal(String::new());
+    let mode_filter = signal(0usize);
     let anchor = element_ref();
     let snapshot = stored(Vec::<GroupedModelOption>::new());
     let snap_groups = stored(Vec::<(String, Option<String>)>::new());
@@ -220,6 +328,7 @@ fn dual_column_model_select(
     let close = move || {
         open.set(false);
         query.set(String::new());
+        mode_filter.set(0);
     };
     let toggle = move || {
         if open.get_untracked() {
@@ -237,6 +346,7 @@ fn dual_column_model_select(
         snap_groups.replace(groups);
         active_group.set(String::new());
         query.set(String::new());
+        mode_filter.set(0);
         let vp_h = window().height.0;
         spawn(async move {
             if let Some(m) = anchor.measure().await {
@@ -246,7 +356,11 @@ fn dual_column_model_select(
         });
         open.set(true);
     };
-    let matches_query = |o: &GroupedModelOption, q: &str| -> bool {
+    let matches_option = |o: &GroupedModelOption, q: &str, mf: usize| -> bool {
+        let mode_ok = mf == 0 || o.asr_mode == Some(mf as u8);
+        if !mode_ok {
+            return false;
+        }
         if q.is_empty() {
             return true;
         }
@@ -273,11 +387,29 @@ fn dual_column_model_select(
                 .bg(t.surface_bg())
                 .justify_between()
                 .gap(px(6.))
-                .child(dynamic(move || {
-                    line(current_label(), 12.5, t.fg)
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.))
+                        .flex_1()
                         .min_w(px(0.))
-                        .truncate()
-                }))
+                        .child(dynamic(move || match current_brand() {
+                            Some(b) if b == "plugin" => {
+                                glyph(crate::plugins::ICON, t.muted, 14.).into_element()
+                            }
+                            Some(b) if !b.is_empty() => {
+                                crate::provider::brand(&b, 14.).into_element()
+                            }
+                            _ => view().into_element(),
+                        }))
+                        .child(dynamic(move || {
+                            line(current_label(), 12.5, t.fg)
+                                .flex_1()
+                                .min_w(px(0.))
+                                .truncate()
+                        })),
+                )
                 .child(glyph(DOWN, t.muted, 13.)),
         )
         .child(dynamic(move || {
@@ -285,6 +417,10 @@ fn dual_column_model_select(
                 return view().into_element();
             }
             let groups = snap_groups.get();
+            let show_mode_filter = snapshot.with(|list| {
+                list.iter().any(|o| o.asr_mode == Some(1))
+                    && list.iter().any(|o| o.asr_mode == Some(2))
+            });
             let right_scroll = element_ref();
             let placement = if place_up.get() {
                 Placement::Top
@@ -304,9 +440,9 @@ fn dual_column_model_select(
                 })
                 .child(
                     view()
-                        .w(px(456.))
+                        .w(px(540.))
                         .max_w(relative(0.92))
-                        .h(px(300.))
+                        .h(px(320.))
                         .rounded(px(8.))
                         .border_1()
                         .border_color(rgb(t.edge))
@@ -315,17 +451,38 @@ fn dual_column_model_select(
                         .flex_col()
                         .child(
                             view()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(8.))
                                 .px(px(8.))
                                 .py(px(8.))
                                 .border_b_1()
                                 .border_color(rgb(t.line))
-                                .child(editor(
-                                    "搜索模型",
-                                    "搜索模型名称或来源…",
-                                    28.,
-                                    move || query.get(),
-                                    move |v| query.set(v.to_owned()),
-                                )),
+                                .child(
+                                    editor(
+                                        "搜索模型",
+                                        "搜索模型名称或来源…",
+                                        28.,
+                                        move || query.get(),
+                                        move |v| query.set(v.to_owned()),
+                                    )
+                                    .flex_1()
+                                    .min_w(px(0.)),
+                                )
+                                .when(show_mode_filter, |v| {
+                                    v.child(
+                                        segments(
+                                            &["全部", "实时", "非实时"],
+                                            move || mode_filter.get(),
+                                            move |i| {
+                                                mode_filter.set(i);
+                                                right_scroll
+                                                    .scroll_to(point(px(0.), px(0.)), false);
+                                            },
+                                        )
+                                        .w(px(176.)),
+                                    )
+                                }),
                         )
                         .child(
                             view()
@@ -334,7 +491,7 @@ fn dual_column_model_select(
                                 .flex_row()
                                 .child(
                                     scroll()
-                                        .w(px(148.))
+                                        .w(px(152.))
                                         .flex_none()
                                         .border_r_1()
                                         .border_color(rgb(t.line))
@@ -342,8 +499,11 @@ fn dual_column_model_select(
                                         .child(dynamic(move || {
                                             let cur_g = active_group.get();
                                             let q = query.get().trim().to_lowercase();
+                                            let mf = mode_filter.get();
                                             let total_matches = snapshot.with(|list| {
-                                                list.iter().filter(|o| matches_query(o, &q)).count()
+                                                list.iter()
+                                                    .filter(|o| matches_option(o, &q, mf))
+                                                    .count()
                                             });
                                             let mut col = view().gap(px(2.)).child(
                                                 action("全部来源", move || {
@@ -392,26 +552,11 @@ fn dual_column_model_select(
                                                 let g_count = snapshot.with(|list| {
                                                     list.iter()
                                                         .filter(|o| {
-                                                            o.group == *g && matches_query(o, &q)
+                                                            o.group == *g
+                                                                && matches_option(o, &q, mf)
                                                         })
                                                         .count()
                                                 });
-                                                let icon: AnyElement = match brand.as_deref() {
-                                                    Some("plugin") => {
-                                                        glyph(crate::plugins::ICON, t.muted, 13.)
-                                                            .into_element()
-                                                    }
-                                                    Some(b) if !b.is_empty() => {
-                                                        crate::provider::brand(b, 13.)
-                                                            .into_element()
-                                                    }
-                                                    _ if g == "默认" => {
-                                                        glyph(icon_path(Page::Assistant), t.subtle, 13.)
-                                                            .into_element()
-                                                    }
-                                                    _ => glyph(icon_path(Page::Models), t.subtle, 13.)
-                                                        .into_element(),
-                                                };
                                                 col = col.child(
                                                     action(g, move || {
                                                         active_group.set(g_click.clone());
@@ -426,7 +571,7 @@ fn dual_column_model_select(
                                                     .rounded(px(4.))
                                                     .gap(px(6.))
                                                     .justify_start()
-                                                    .opacity(if g_count == 0 {
+                                                    .opacity(if g_count == 0 && !active {
                                                         0.5_f32
                                                     } else {
                                                         1.0_f32
@@ -436,7 +581,11 @@ fn dual_column_model_select(
                                                     } else {
                                                         t.overlay
                                                     }))
-                                                    .child(icon)
+                                                    .child(option_group_icon(
+                                                        g,
+                                                        brand.as_deref(),
+                                                        13.,
+                                                    ))
                                                     .child(
                                                         line(
                                                             g.clone(),
@@ -467,15 +616,15 @@ fn dual_column_model_select(
                                         .child(dynamic(move || {
                                             let cur_g = active_group.get();
                                             let q = query.get().trim().to_lowercase();
+                                            let mf = mode_filter.get();
                                             let cur_val = selected_value();
                                             let items: Vec<GroupedModelOption> = snapshot
                                                 .with(|list| {
                                                     list.iter()
                                                         .filter(|o| {
-                                                            let group_ok = !q.is_empty()
-                                                                || cur_g.is_empty()
+                                                            let group_ok = cur_g.is_empty()
                                                                 || o.group == cur_g;
-                                                            group_ok && matches_query(o, &q)
+                                                            group_ok && matches_option(o, &q, mf)
                                                         })
                                                         .cloned()
                                                         .collect()
@@ -485,15 +634,81 @@ fn dual_column_model_select(
                                                     .p(px(12.))
                                                     .child(line("没有匹配的模型", 12., t.subtle));
                                             }
-                                            view().gap(px(2.)).children(items.into_iter().map(
-                                                move |item| {
-                                                    let is_sel = item.value == cur_val;
-                                                    let val = item.value.clone();
-                                                    action(&item.label, move || {
+                                            let mut rows_out = Vec::<AnyElement>::new();
+                                            let mut last_group = None::<String>;
+                                            for item in items.iter() {
+                                                if last_group.as_deref() != Some(item.group.as_str())
+                                                {
+                                                    let is_first = last_group.is_none();
+                                                    last_group = Some(item.group.clone());
+                                                    let group_has_token_price = items.iter().any(|o| {
+                                                        o.group == item.group && o.has_token_price
+                                                    });
+                                                    rows_out.push(
+                                                        view()
+                                                            .when(!is_first, |v| {
+                                                                v.mt(px(4.))
+                                                                    .pt(px(4.))
+                                                                    .border_t_1()
+                                                                    .border_color(rgb(t.line))
+                                                            })
+                                                            .child(
+                                                                view()
+                                                                    .h(px(28.))
+                                                                    .px(px(8.))
+                                                                    .gap(px(6.))
+                                                                    .flex_row()
+                                                                    .items_center()
+                                                                    .justify_between()
+                                                                    .child(
+                                                                        view()
+                                                                            .flex_row()
+                                                                            .items_center()
+                                                                            .gap(px(6.))
+                                                                            .min_w(px(0.))
+                                                                            .child(
+                                                                                option_group_icon(
+                                                                                    &item.group,
+                                                                                    item.brand
+                                                                                        .as_deref(),
+                                                                                    13.,
+                                                                                ),
+                                                                            )
+                                                                            .child(
+                                                                                line(
+                                                                                    &item.group,
+                                                                                    11.5,
+                                                                                    t.subtle,
+                                                                                )
+                                                                                .truncate(),
+                                                                            ),
+                                                                    )
+                                                                    .when(
+                                                                        group_has_token_price,
+                                                                        |v| {
+                                                                            v.child(line(
+                                                                                "每百万 token 输入 / 输出",
+                                                                                11.,
+                                                                                t.subtle,
+                                                                            ))
+                                                                        },
+                                                                    ),
+                                                            )
+                                                            .into_element(),
+                                                    );
+                                                }
+                                                let is_sel = item.value == cur_val;
+                                                let val = item.value.clone();
+                                                let item_label = item.label.clone();
+                                                let item_price = item.price.clone();
+                                                let item_asr_mode = item.asr_mode;
+                                                let item_is_acp = item.is_acp;
+                                                rows_out.push(
+                                                    action(&item_label, move || {
                                                         on_select(val.clone());
                                                         close();
                                                     })
-                                                    .h(px(30.))
+                                                    .h(px(32.))
                                                     .w_full()
                                                     .px(px(8.))
                                                     .rounded(px(4.))
@@ -507,7 +722,7 @@ fn dual_column_model_select(
                                                     .hover(move |v| v.bg(rgb(t.hover)))
                                                     .child(
                                                         line(
-                                                            item.label,
+                                                            item_label,
                                                             12.5,
                                                             if is_sel { t.accent } else { t.fg },
                                                         )
@@ -515,7 +730,7 @@ fn dual_column_model_select(
                                                         .flex_1()
                                                         .truncate(),
                                                     )
-                                                    .when_some(item.price, |v, p| {
+                                                    .when_some(item_price, |v, p| {
                                                         v.child(
                                                             text(crate::i18n::t(&p).into_owned())
                                                                 .font_family(MONO_FONT)
@@ -523,11 +738,43 @@ fn dual_column_model_select(
                                                                 .text_color(rgb(t.subtle)),
                                                         )
                                                     })
+                                                    .when_some(item_asr_mode, |v, m| {
+                                                        v.child(
+                                                            view()
+                                                                .rounded(px(4.))
+                                                                .border_1()
+                                                                .border_color(rgb(t.line))
+                                                                .px(px(5.))
+                                                                .py(px(1.))
+                                                                .child(line(
+                                                                    if m == 2 {
+                                                                        "非实时"
+                                                                    } else {
+                                                                        "实时"
+                                                                    },
+                                                                    10.5,
+                                                                    t.subtle,
+                                                                )),
+                                                        )
+                                                    })
+                                                    .when(item_is_acp, |v| {
+                                                        v.child(
+                                                            view()
+                                                                .rounded(px(4.))
+                                                                .border_1()
+                                                                .border_color(rgb(t.line))
+                                                                .px(px(5.))
+                                                                .py(px(1.))
+                                                                .child(line("ACP", 10., t.subtle)),
+                                                        )
+                                                    })
                                                     .when(is_sel, |v| {
                                                         v.child(glyph(CHECK, t.accent, 13.))
                                                     })
-                                                },
-                                            ))
+                                                    .into_element(),
+                                                );
+                                            }
+                                            view().gap(px(2.)).children(rows_out)
                                         })),
                                 ),
                         ),
@@ -814,7 +1061,7 @@ pub fn header_actions(s: Studio) -> View {
                                         menu_open.set(false);
                                         add_profile(
                                             s,
-                                            (preset.build)(),
+                                            (preset.build)(s),
                                             Some(s.editing_profile),
                                         );
                                     })
@@ -906,7 +1153,7 @@ pub fn panel(s: Studio) -> View {
                         .gap(px(8.))
                         .children(PRESETS.into_iter().map(move |preset| {
                             action(preset.title, move || {
-                                add_profile(s, (preset.build)(), Some(editing));
+                                add_profile(s, (preset.build)(s), Some(editing));
                             })
                             .w_full()
                             .h(Length::Auto)
@@ -1232,7 +1479,7 @@ fn profile_item(
                             .disabled(index + 1 >= total),
                         )
                         .child(
-                            tool("删除听写方案", TRASH, move || {
+                            crate::widgets::danger_icon_button("删除听写方案", TRASH, 16., move || {
                                 let name = read_profile()
                                     .map(|p| {
                                         if p.name.trim().is_empty() {
@@ -1652,25 +1899,45 @@ fn profile_item(
                                                 s.prefs.with(|p| asr_label(p, cur.as_deref()))
                                             },
                                             move || {
+                                                let cur =
+                                                    read_profile().and_then(|p| p.asr_model);
+                                                s.prefs.with(|p| asr_brand(p, cur.as_deref()))
+                                            },
+                                            move || {
                                                 let mut opts = vec![GroupedModelOption {
                                                     group: "默认".into(),
                                                     brand: None,
                                                     value: String::new(),
                                                     label: "跟随全局识别模型".into(),
                                                     price: None,
+                                                    has_token_price: false,
+                                                    asr_mode: None,
+                                                    is_acp: false,
                                                 }];
                                                 let exec = s.prefs.with(|p| p.execution);
+                                                let installed = s.installed.get();
                                                 if exec != ExecutionMode::Cloud {
-                                                    for m in SpeechModel::ALL {
-                                                        opts.push(GroupedModelOption {
-                                                            group: "本地模型".into(),
-                                                            brand: Some("local".into()),
-                                                            value: m.key().into(),
-                                                            label: m.title(Recognition::Dictation).into(),
-                                                            price: Some("本地免费".into()),
-                                                        });
-                                                    }
                                                     s.prefs.with(|p| {
+                                                        for m in SpeechModel::ALL {
+                                                            let pack = crate::packs::Pack::Speech(m);
+                                                            if pack.status(installed)
+                                                                != crate::engine::Model::Current
+                                                                || pack.mode(p)
+                                                                    == crate::application::LocalModelMode::Off
+                                                            {
+                                                                continue;
+                                                            }
+                                                            opts.push(GroupedModelOption {
+                                                                group: "本地模型".into(),
+                                                                brand: Some("local".into()),
+                                                                value: m.key().into(),
+                                                                label: m.title(Recognition::Dictation).into(),
+                                                                price: Some("本地免费".into()),
+                                                                has_token_price: false,
+                                                                asr_mode: Some(1),
+                                                                is_acp: false,
+                                                            });
+                                                        }
                                                         for m in p.offered_local_builtin_asr_models(
                                                             Recognition::Dictation,
                                                         ) {
@@ -1680,6 +1947,9 @@ fn profile_item(
                                                                 value: m.id.clone(),
                                                                 label: m.label.clone(),
                                                                 price: Some("系统内置".into()),
+                                                                has_token_price: false,
+                                                                asr_mode: Some(1),
+                                                                is_acp: false,
                                                             });
                                                         }
                                                     });
@@ -1696,6 +1966,13 @@ fn profile_item(
                                                                 value: m.id.clone(),
                                                                 label: m.label.clone(),
                                                                 price: crate::provider::asr_price(&m.id).map(|v| v.to_owned()),
+                                                                has_token_price: false,
+                                                                asr_mode: Some(if m.category == "file" {
+                                                                    2
+                                                                } else {
+                                                                    1
+                                                                }),
+                                                                is_acp: false,
                                                             });
                                                         }
                                                         for ext in p
@@ -1705,10 +1982,21 @@ fn profile_item(
                                                         {
                                                             opts.push(GroupedModelOption {
                                                                 group: "扩展插件".into(),
-                                                                brand: Some("plugin".into()),
+                                                                brand: Some(
+                                                                    ext.credential_provider
+                                                                        .clone()
+                                                                        .unwrap_or_else(|| "plugin".into()),
+                                                                ),
                                                                 value: ext.id,
                                                                 label: ext.label,
                                                                 price: None,
+                                                                has_token_price: false,
+                                                                asr_mode: Some(if ext.category == "file" {
+                                                                    2
+                                                                } else {
+                                                                    1
+                                                                }),
+                                                                is_acp: false,
                                                             });
                                                         }
                                                     });
@@ -1738,24 +2026,46 @@ fn profile_item(
                                                 s.prefs.with(|p| llm_label(p, cur.as_deref()))
                                             },
                                             move || {
+                                                let cur =
+                                                    read_profile().and_then(|p| p.llm_route);
+                                                s.prefs.with(|p| llm_brand(p, cur.as_deref()))
+                                            },
+                                            move || {
                                                 let mut opts = vec![GroupedModelOption {
                                                     group: "默认".into(),
                                                     brand: None,
                                                     value: String::new(),
                                                     label: "跟随全局智能模型".into(),
                                                     price: None,
+                                                    has_token_price: false,
+                                                    asr_mode: None,
+                                                    is_acp: false,
                                                 }];
                                                 let exec = s.prefs.with(|p| p.execution);
+                                                let installed = s.installed.get();
                                                 if exec != ExecutionMode::Cloud {
-                                                    for tier in Polish::ALL {
-                                                        opts.push(GroupedModelOption {
-                                                            group: "本地模型".into(),
-                                                            brand: Some("local".into()),
-                                                            value: tier.key().into(),
-                                                            label: tier.label().into(),
-                                                            price: Some("本地免费".into()),
-                                                        });
-                                                    }
+                                                    s.prefs.with(|p| {
+                                                        for tier in Polish::ALL {
+                                                            let pack = crate::packs::Pack::Text(tier);
+                                                            if installed.local(tier)
+                                                                == crate::engine::Model::Missing
+                                                                || pack.mode(p)
+                                                                    == crate::application::LocalModelMode::Off
+                                                            {
+                                                                continue;
+                                                            }
+                                                            opts.push(GroupedModelOption {
+                                                                group: "本地模型".into(),
+                                                                brand: Some("local".into()),
+                                                                value: tier.key().into(),
+                                                                label: tier.label().into(),
+                                                                price: Some("本地免费".into()),
+                                                                has_token_price: false,
+                                                                asr_mode: None,
+                                                                is_acp: false,
+                                                            });
+                                                        }
+                                                    });
                                                 }
                                                 if exec != ExecutionMode::Local {
                                                     s.prefs.with(|p| {
@@ -1769,22 +2079,26 @@ fn profile_item(
                                                                     )
                                                                 })
                                                                 .unwrap_or_else(|| "自定义服务".into());
-                                                            let brand = if svc.endpoint.starts_with("plugin:") {
-                                                                Some("plugin".into())
+                                                            let brand = service_brand(p, svc);
+                                                            let is_acp = svc.endpoint.starts_with("acp:");
+                                                            let price = if is_acp {
+                                                                None
                                                             } else {
-                                                                svc.provider_id.clone()
+                                                                crate::provider::llm_price(
+                                                                    services::service_adapter(svc),
+                                                                    &svc.model,
+                                                                )
+                                                                .map(|v| v.to_owned())
                                                             };
-                                                            let price = crate::provider::llm_price(
-                                                                services::service_adapter(svc),
-                                                                &svc.model,
-                                                            )
-                                                            .map(|v| v.to_owned());
                                                             opts.push(GroupedModelOption {
                                                                 group: gname,
                                                                 brand,
                                                                 value: svc.id.clone(),
                                                                 label: svc.title(),
+                                                                has_token_price: price.is_some(),
                                                                 price,
+                                                                asr_mode: None,
+                                                                is_acp,
                                                             });
                                                         }
                                                     });

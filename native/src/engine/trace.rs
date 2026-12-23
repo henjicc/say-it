@@ -1,4 +1,4 @@
-//! 仅主窗口的手动听写可以进入采集路径。开关只在当次开发者模式中有效。
+//! 开发者模式下的听写样本与录音采集（支持主窗口与外部听写，严格受敏感应用/黑名单/隐私脱敏及 Google AI 合规门禁保护）。
 use super::*;
 use crate::services::write_private_file_atomically;
 use std::io::Cursor;
@@ -58,19 +58,24 @@ impl Recording {
         }
         let dir = dir.join("audio");
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        let mut count = 0;
+        let mut raw_stems: Vec<String> = Vec::new();
         for entry in std::fs::read_dir(&dir).map_err(|e| e.to_string())? {
-            if entry
+            let name = entry
                 .map_err(|e| e.to_string())?
                 .file_name()
                 .to_string_lossy()
-                .ends_with("-raw.wav")
-            {
-                count += 1;
+                .into_owned();
+            if let Some(stem) = name.strip_suffix("-raw.wav") {
+                raw_stems.push(stem.to_owned());
             }
         }
-        if count >= MAX_RECORDINGS {
-            return Err("已有 40 次录音，请先移出旧录音再采集".into());
+        if raw_stems.len() >= MAX_RECORDINGS {
+            raw_stems.sort();
+            let remove_count = raw_stems.len() - MAX_RECORDINGS + 1;
+            for old_stem in raw_stems.into_iter().take(remove_count) {
+                let _ = std::fs::remove_file(dir.join(format!("{old_stem}-raw.wav")));
+                let _ = std::fs::remove_file(dir.join(format!("{old_stem}-asr.wav")));
+            }
         }
         for (name, pcm, rate) in [
             ("raw", &self.raw, self.rate),
@@ -87,6 +92,17 @@ impl Recording {
         }
         Ok(())
     }
+}
+
+fn is_google_ai_asr(p: &crate::application::Preferences) -> bool {
+    let Ok(Some(choice)) = p.online_asr(Recognition::Dictation) else {
+        return false;
+    };
+    let any_google = |s: &str| {
+        let low = s.to_ascii_lowercase();
+        low.contains("gemini") || low.contains("vertex") || low.contains("google")
+    };
+    any_google(&choice.id) || any_google(&choice.model) || any_google(&choice.provider)
 }
 
 fn is_google_ai_service(svc: &crate::application::Service) -> bool {
@@ -139,6 +155,15 @@ impl Job {
         let mut raw = String::new();
         let output = self.recognize(None, record.as_mut(), Some(&mut raw), None);
         if let Ok(super::Output::IdleStopped(text)) = output {
+            let _ = self.finish_dictation_trace(
+                trace,
+                record,
+                raw,
+                false,
+                None,
+                false,
+                Ok(text.clone()),
+            );
             return Event::IdleStopped { text };
         }
         let is_snippet = matches!(&output, Ok(super::Output::Snippet(_)));
@@ -166,19 +191,17 @@ impl Job {
     ) -> Result<String, String> {
         let active =
             || trace.active.load(Ordering::Acquire) && !self.cancel.load(Ordering::Acquire);
-        if !active() || sensitive || !self.settings.history {
+        if !active() || sensitive {
             return result;
         }
-        if app_name.is_some_and(|a| {
-            crate::context::sensitive(a) || self.settings.history_prefs.is_app_excluded(a)
-        }) {
-            return result;
-        }
-        if crate::context::has_sensitive_content(&raw)
+        let app_sensitive = app_name.is_some_and(crate::context::sensitive);
+        let app_excluded =
+            app_name.is_some_and(|a| self.settings.history_prefs.is_app_excluded(a));
+        let has_sensitive_text = crate::context::has_sensitive_content(&raw)
             || result
                 .as_ref()
-                .is_ok_and(|t| crate::context::has_sensitive_content(t))
-        {
+                .is_ok_and(|t| crate::context::has_sensitive_content(t));
+        if app_sensitive || app_excluded || has_sensitive_text {
             return result;
         }
         let _write_guard = match crate::settings_ext::try_enter_data_write() {
@@ -193,13 +216,20 @@ impl Job {
         let mut errors = Vec::new();
         let polished =
             self.settings.should_polish(&raw) && self.settings.supports_polish_template();
-        // 合规红线：严禁将 Google Cloud / Vertex AI / Gemini API 的生成结果写入训练样本数据集。
-        let google_ai_blocked = polished
-            && self
-                .settings
-                .dictation_service()
-                .is_some_and(is_google_ai_service);
-        if trace.samples && !is_snippet && !google_ai_blocked && !raw.is_empty() && let Ok(text) = &result {
+        // 合规红线：严禁将 Google Cloud / Vertex AI / Gemini API（含 Gemini ASR 与 Gemini 润色）的生成结果写入训练样本数据集。
+        let google_ai_blocked = is_google_ai_asr(&self.settings)
+            || (polished
+                && self
+                    .settings
+                    .dictation_service()
+                    .is_some_and(is_google_ai_service));
+        if trace.samples
+            && self.settings.history
+            && !is_snippet
+            && !google_ai_blocked
+            && !raw.is_empty()
+            && let Ok(text) = &result
+        {
             let asr_model = match self.settings.online_asr(Recognition::Dictation) {
                 Ok(Some(c)) => c.id,
                 _ => self.settings.speech_model(Recognition::Dictation).key().to_owned(),
@@ -313,4 +343,35 @@ fn google_ai_services_are_blocked_from_training_samples() {
     assert!(is_google_ai_service(&vertex));
     assert!(is_google_ai_service(&openrouter_gemini));
     assert!(!is_google_ai_service(&deepseek));
+}
+
+#[cfg(test)]
+#[test]
+fn google_ai_asr_is_blocked_even_without_google_polish() {
+    let mut prefs = crate::application::Preferences::default();
+    prefs.execution = crate::application::ExecutionMode::Cloud;
+    prefs.polish = false;
+    if let Some(m) = super::cloud::models().find(|m| {
+        m.provider_id.to_ascii_lowercase().contains("gemini")
+            || m.id.to_ascii_lowercase().contains("gemini")
+    }) {
+        prefs.asr_keys.insert(m.provider_id.clone());
+        prefs
+            .selection
+            .online_asr
+            .insert(Recognition::Dictation, m.id.clone());
+        assert!(is_google_ai_asr(&prefs));
+    }
+    if let Some(m) = super::cloud::models().find(|m| {
+        !m.provider_id.to_ascii_lowercase().contains("gemini")
+            && !m.provider_id.to_ascii_lowercase().contains("google")
+            && !m.id.to_ascii_lowercase().contains("gemini")
+    }) {
+        prefs.asr_keys.insert(m.provider_id.clone());
+        prefs
+            .selection
+            .online_asr
+            .insert(Recognition::Dictation, m.id.clone());
+        assert!(!is_google_ai_asr(&prefs));
+    }
 }

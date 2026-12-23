@@ -7,11 +7,12 @@ use crate::{
 };
 use nsh_core::prelude::*;
 
-const TYPES: [&str; 3] = ["语音识别", "听写整理", "标点补全"];
-const HINTS: [&str; 3] = [
+const TYPES: [&str; 4] = ["语音识别", "听写整理", "标点补全", "其他"];
+const HINTS: [&str; 4] = [
     "把声音转成文字，至少装一个",
     "给识别出的文字去口误、纠错、分段，可选",
     "给不带标点的识别结果补标点，可选",
+    "通过 .sayit 模型包安装的扩展本地模型",
 ];
 const DOWNLOAD: &str = "M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5";
 
@@ -339,14 +340,15 @@ pub fn item(s: Studio, pack: Pack, plan: residency::Recommendation, compact: boo
                             } else {
                                 mode_control(s, pack)
                             })
-                            .when(!compact, |v| {
-                                v.child(
-                                    tool("卸载本地模型", TRASH_ICON, move || {
-                                        uninstall_confirm.set(true)
-                                    })
-                                    .disabled(move || s.busy.get().is_some() || uninstalling.get()),
+                            .child(
+                                crate::widgets::danger_icon_button(
+                                    "卸载本地模型",
+                                    TRASH_ICON,
+                                    16.,
+                                    move || uninstall_confirm.set(true),
                                 )
-                            });
+                                .disabled(move || s.busy.get().is_some() || uninstalling.get()),
+                            );
                     }
                     if present.get() {
                         return view()
@@ -354,11 +356,12 @@ pub fn item(s: Studio, pack: Pack, plan: residency::Recommendation, compact: boo
                             .items_center()
                             .gap(px(6.))
                             .child(line("已下载，版本待校验", 12., warn_color()))
-                            .when(!compact, |v| {
-                                v.child(tool("卸载本地模型", TRASH_ICON, move || {
-                                    uninstall_confirm.set(true)
-                                }))
-                            });
+                            .child(crate::widgets::danger_icon_button(
+                                "卸载本地模型",
+                                TRASH_ICON,
+                                16.,
+                                move || uninstall_confirm.set(true),
+                            ));
                     }
                     if external_manifest {
                         return view().child(line(
@@ -534,13 +537,61 @@ pub fn item(s: Studio, pack: Pack, plan: residency::Recommendation, compact: boo
 
 fn infer_extra_category(upd: &crate::packs::OnlineModelUpdate) -> usize {
     let id = upd.id.to_ascii_lowercase();
-    if id.contains("polish") || id.contains("llama") {
+    let desc = upd.description.to_ascii_lowercase();
+    if id.contains("polish") || id.contains("llama") || desc.contains("llama") {
         1
-    } else if id.contains("punct") {
+    } else if id.contains("punct") || desc.contains("punct") {
         2
-    } else {
+    } else if id.contains("asr")
+        || id.contains("whisper")
+        || id.contains("paraformer")
+        || id.contains("funasr")
+        || id.contains("sensevoice")
+        || id.contains("cohere")
+        || id.contains("transcribe")
+        || id.contains("speech")
+        || desc.contains("asr")
+    {
         0
+    } else {
+        3
     }
+}
+
+fn extra_mode_control(s: Studio, id: String) -> View {
+    let id_read = stored(id.clone());
+    let id_write = stored(id);
+    let selected = computed(move || {
+        s.prefs.with(|p| {
+            p.local_model_modes
+                .get(&id_read.get())
+                .copied()
+                .unwrap_or_default()
+        })
+    });
+    let apply = move |next: LocalModelMode| {
+        let key = id_write.get();
+        s.prefs.update(|p| {
+            if next == LocalModelMode::OnDemand {
+                p.local_model_modes.remove(&key);
+            } else {
+                p.local_model_modes.insert(key, next);
+            }
+        });
+    };
+    segments(
+        &["停用", "按需", "常驻"],
+        move || mode_index(selected.get()),
+        move |idx| {
+            let next = match idx {
+                0 => LocalModelMode::Off,
+                2 => LocalModelMode::Pinned,
+                _ => LocalModelMode::OnDemand,
+            };
+            apply(next);
+        },
+    )
+    .w(px(148.))
 }
 
 fn extra_item(s: Studio, upd: crate::packs::OnlineModelUpdate) -> View {
@@ -631,11 +682,14 @@ fn extra_item(s: Studio, upd: crate::packs::OnlineModelUpdate) -> View {
                                             manager.download_extra_catalog(id_dl.clone(), ver_dl.clone())
                                         }))
                                     })
-                                    .child(line("已下载", 12., t.success))
+                                    .child(extra_mode_control(s, id_act.clone()))
                                     .child(
-                                        tool("卸载本地模型", TRASH_ICON, move || {
-                                            uninstall_confirm.set(true);
-                                        })
+                                        crate::widgets::danger_icon_button(
+                                            "卸载本地模型",
+                                            TRASH_ICON,
+                                            16.,
+                                            move || uninstall_confirm.set(true),
+                                        )
                                         .disabled(move || s.busy.get().is_some()),
                                     );
                             }
@@ -714,35 +768,60 @@ fn extra_item(s: Studio, upd: crate::packs::OnlineModelUpdate) -> View {
 
 pub fn list(s: Studio, pro: bool) -> View {
     let t = theme();
-    let plan = residency::recommend();
-    if !pro {
-        let mut body = view();
-        if plan.picks[0].is_some() {
-            body = body.child(group("为这台电脑推荐").pt(px(0.)));
-            for pack in plan.picks.into_iter().flatten() {
-                body = body
-                    .child(line(TYPES[describe(pack).0], 12., t.muted).mt(px(4.)))
-                    .child(item(s, pack, plan, true));
+    let plan_sig = signal(residency::recommend());
+    if !s.preview {
+        let alive = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let alive_task = alive.clone();
+        cleanup(move || alive.store(false, std::sync::atomic::Ordering::Release));
+        spawn(async move {
+            loop {
+                nsh_core::element::timer(std::time::Duration::from_secs(10)).await;
+                if !alive_task.load(std::sync::atomic::Ordering::Acquire) || s.exiting.get() {
+                    break;
+                }
+                let next = nsh_core::element::blocking(residency::recommend).await;
+                if let Ok(rec) = next
+                    && alive_task.load(std::sync::atomic::Ordering::Acquire)
+                    && plan_sig.try_get().is_some_and(|cur| cur != rec)
+                {
+                    let _ = plan_sig.try_set(rec);
+                }
             }
-            let mb = plan.footprint_mb;
-            let size = if mb >= 1024 {
-                format!("{:.1} GB", mb as f32 / 1024.)
-            } else {
-                format!("{mb} MB")
-            };
-            let memory = if plan.unified { "内存" } else { "显存" };
-            let eased = if plan.eased {
-                " · 当前空闲偏少，已选更轻的组合"
-            } else {
-                ""
-            };
-            body = body
-                .child(line(format!("合计约占 {size} {memory}{eased}"), 12., t.muted).mt(px(4.)));
-        }
-        return body
-            .child(group("全部模型").pt(px(if plan.picks[0].is_none() { 0. } else { 22. })))
+        });
+    }
+    if !pro {
+        let initial_plan = plan_sig.get_untracked();
+        return view()
+            .child(dynamic(move || {
+                let plan = plan_sig.get();
+                if plan.picks[0].is_none() {
+                    return view();
+                }
+                let mut rec_body = view().child(group("为这台电脑推荐").pt(px(0.)));
+                for pack in plan.picks.into_iter().flatten() {
+                    rec_body = rec_body
+                        .child(line(TYPES[describe(pack).0], 12., t.muted).mt(px(4.)))
+                        .child(item(s, pack, plan, false));
+                }
+                let mb = plan.footprint_mb;
+                let size = if mb >= 1024 {
+                    format!("{:.1} GB", mb as f32 / 1024.)
+                } else {
+                    format!("{mb} MB")
+                };
+                let memory = if plan.unified { "内存" } else { "显存" };
+                let eased = if plan.eased {
+                    " · 当前空闲偏少，已选更轻的组合"
+                } else {
+                    ""
+                };
+                rec_body.child(
+                    line(format!("合计约占 {size} {memory}{eased}"), 12., t.muted).mt(px(4.)),
+                )
+            }))
+            .child(group("全部模型").pt(px(if initial_plan.picks[0].is_none() { 0. } else { 22. })))
             .children(TYPES.into_iter().enumerate().map(move |(i, name)| {
-                let open = signal(plan.picks[0].is_none());
+                let open = signal(initial_plan.picks[0].is_none());
                 view()
                     .border_t_1()
                     .border_color(rgb(t.line))
@@ -772,6 +851,7 @@ pub fn list(s: Studio, pro: bool) -> View {
                     .child(when(
                         move || open.get(),
                         move || {
+                            let plan = plan_sig.get();
                             let extras = s
                                 .downloads
                                 .extra_catalog_packs()
@@ -818,7 +898,7 @@ pub fn list(s: Studio, pro: bool) -> View {
         .flex_col()
         .items_start()
         .gap(px(12.))
-        .child(view().w(px(234.)).max_w(relative(1.)).child(segments(
+        .child(view().w(px(296.)).max_w(relative(1.)).child(segments(
             &TYPES,
             move || kind.get(),
             move |id| kind.set(id),
@@ -835,6 +915,7 @@ pub fn list(s: Studio, pro: bool) -> View {
             },
         ))
         .child(dynamic(move || {
+            let plan = plan_sig.get();
             let models = s.installed.get();
             let _ = root.get();
             let category = kind.get();

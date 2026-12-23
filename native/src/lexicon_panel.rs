@@ -1301,29 +1301,29 @@ fn hotword_row(s: Studio, index: usize, initial_text: String) -> View {
         )
         .child(
             view().w(px(32.)).flex_row().justify_end().child(
-                action("删除热词", move || remove_hotword_at(s, index))
-                    .label(move || {
-                        let word = draft.get();
-                        let raw = if word.trim().is_empty() {
-                            format!("删除热词 {}", index + 1)
-                        } else {
-                            format!("删除热词 {}", word.trim())
-                        };
-                        crate::i18n::t(&raw).into_owned()
-                    })
-                    .w(px(28.))
-                    .h(px(28.))
-                    .px(px(0.))
-                    .disabled(move || s.lexicon.locking.get())
-                    .opacity(move || {
-                        if hovered.get() || focused.get() {
-                            1.0_f32
-                        } else {
-                            0.0_f32
-                        }
-                    })
-                    .focus_visible(|v| v.opacity(1.0))
-                    .child(glyph(TRASH, t.muted, 14.)),
+                crate::widgets::danger_icon_button("删除热词", TRASH, 14., move || {
+                    remove_hotword_at(s, index)
+                })
+                .label(move || {
+                    let word = draft.get();
+                    let raw = if word.trim().is_empty() {
+                        format!("删除热词 {}", index + 1)
+                    } else {
+                        format!("删除热词 {}", word.trim())
+                    };
+                    crate::i18n::t(&raw).into_owned()
+                })
+                .w(px(28.))
+                .h(px(28.))
+                .disabled(move || s.lexicon.locking.get())
+                .opacity(move || {
+                    if hovered.get() || focused.get() {
+                        1.0_f32
+                    } else {
+                        0.0_f32
+                    }
+                })
+                .focus_visible(|v| v.opacity(1.0)),
             ),
         )
 }

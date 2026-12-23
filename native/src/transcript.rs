@@ -764,10 +764,58 @@ pub(crate) fn trigger_summary(s: Studio) {
         &doc.text.get_untracked(),
         &speaker_names,
     );
-    s.start(
-        Page::Transcript,
-        engine::Source::Text(engine::Task::Summary, formatted),
-    );
+    if formatted.trim().is_empty() {
+        s.message.set("转写稿为空，无法生成纪要".into());
+        return;
+    }
+    let cancel = std::sync::Arc::new(crate::cancellation::CancellationFlag::new(false));
+    s.summary_cancel.with(|slot| {
+        if let Ok(mut guard) = slot.lock()
+            && let Some(prev) = guard.replace(cancel.clone())
+        {
+            prev.store(true, std::sync::atomic::Ordering::Release);
+        }
+    });
+    let prefs = s.prefs.get_untracked();
+    let credentials = crate::services::directory();
+    let rev = doc.revision.get_untracked();
+    s.summary_busy.set(true);
+    let worker_cancel = cancel.clone();
+    spawn(async move {
+        let res = nsh_core::element::blocking(move || {
+            crate::engine::run_summary_background(&prefs, credentials, &formatted, &worker_cancel)
+        })
+        .await
+        .unwrap_or_else(|_| Err("会议纪要生成线程异常退出".into()));
+        let still_current = s.summary_cancel.with(|slot| {
+            slot.lock()
+                .ok()
+                .and_then(|g| g.as_ref().map(|c| std::sync::Arc::ptr_eq(c, &cancel)))
+                .unwrap_or(false)
+        });
+        if !still_current {
+            return;
+        }
+        s.summary_busy.set(false);
+        s.summary_cancel.with(|slot| {
+            if let Ok(mut guard) = slot.lock() {
+                *guard = None;
+            }
+        });
+        if s.exiting.get() || cancel.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
+        match res {
+            Ok(summary) => {
+                if doc.revision.get_untracked() == rev {
+                    doc.recording.update(|r| r.summary = summary);
+                }
+            }
+            Err(err) => {
+                s.message.set(err);
+            }
+        }
+    });
 }
 
 fn summary_panel(s: Studio, player: Option<Transport>) -> View {
@@ -779,8 +827,14 @@ fn summary_panel(s: Studio, player: Option<Transport>) -> View {
         .p(px(24.))
         .gap(px(16.))
         .child(dynamic(move || {
-            if s.busy.get() == Some((Page::Transcript, Activity::Processing)) {
-                return demo::weave(s, "正在整理会议纪要…");
+            if s.summary_busy.get() {
+                return view()
+                    .flex_1()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(12.))
+                    .child(demo::weave(s, "正在整理会议纪要…"))
+                    .child(secondary("取消", move || s.cancel_summary()));
             }
             view()
                 .gap(px(12.))
@@ -795,7 +849,7 @@ fn summary_panel(s: Studio, player: Option<Transport>) -> View {
                     let has_summary = doc.recording.with(|r| !r.summary.trim().is_empty());
                     let trigger = move || trigger_summary(s);
                     let disabled = move || {
-                        s.busy.get().is_some() || doc.text.with(|text| text.trim().is_empty())
+                        s.summary_busy.get() || doc.text.with(|text| text.trim().is_empty())
                     };
                     if has_summary {
                         view()

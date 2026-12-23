@@ -925,7 +925,28 @@ pub(crate) fn show_permission_drag_helper(app: &tauri::AppHandle, kind: MacPermi
 }
 
 #[cfg(sayit_nsh_native)]
+static NATIVE_PERMISSION_CALLBACK: OnceLock<fn(u32)> = OnceLock::new();
+
+#[cfg(sayit_nsh_native)]
+unsafe extern "C" fn on_native_permission_granted(_context: *mut c_void, kind: u32) {
+    if let Some(cb) = NATIVE_PERMISSION_CALLBACK.get() {
+        cb(kind);
+    }
+}
+
+#[cfg(sayit_nsh_native)]
+pub(crate) fn set_permission_granted_callback(cb: fn(u32)) {
+    let _ = NATIVE_PERMISSION_CALLBACK.set(cb);
+    unsafe {
+        sayit_macos_set_permission_granted_callback(on_native_permission_granted, ptr::null_mut());
+    }
+}
+
+#[cfg(sayit_nsh_native)]
 pub(crate) fn show_permission_drag_helper(kind: MacPermissionHelperKind) {
+    unsafe {
+        sayit_macos_set_permission_granted_callback(on_native_permission_granted, ptr::null_mut());
+    }
     show_permission_drag_helper_inner(kind);
 }
 

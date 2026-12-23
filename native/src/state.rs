@@ -432,6 +432,8 @@ pub struct PendingFallback {
     pub target: Option<crate::delivery::Target>,
     pub app_name: String,
     pub sensitive: bool,
+    pub paste_mode: bool,
+    pub failed_record_id: Option<uuid::Uuid>,
 }
 
 #[derive(Clone, Copy)]
@@ -461,6 +463,8 @@ pub struct Studio {
         Option<(
             Option<crate::context::ScreenCaptureTarget>,
             Option<crate::delivery::VerifiedInputTarget>,
+            String,
+            bool,
         )>,
     >,
     pub(crate) interpreting: crate::interpret::Session,
@@ -510,6 +514,10 @@ pub struct Studio {
     pub translated: Signal<String>,
     pub translation_error: Signal<bool>,
     live_translate: Stored<Arc<std::sync::Mutex<crate::engine::LiveTranslateState>>>,
+    live_translate_notify: Stored<Arc<tokio::sync::Notify>>,
+    pub summary_busy: Signal<bool>,
+    pub summary_cancel:
+        Stored<Arc<std::sync::Mutex<Option<Arc<crate::cancellation::CancellationFlag>>>>>,
     preview_before_mic: Stored<bool>,
     recent: Stored<CaptionBuffer>,
     pub partial: Signal<String>,
@@ -570,6 +578,7 @@ pub struct Studio {
     session_sensitive: Stored<bool>,
     session_raw_text: Stored<String>,
     pub pending_fallback: Signal<Option<PendingFallback>>,
+    pub ctx_debug_open: Signal<bool>,
     pub shortcut_reg_errors: Signal<std::collections::BTreeMap<String, String>>,
     pub recording_key: Signal<Option<usize>>,
 
@@ -581,6 +590,17 @@ const CAPTION_BUFFER_MAX_LINES: usize = 12;
 const CAPTION_BUFFER_MAX_CHARS: usize = 1800;
 const CAPTION_TRANSCRIPT_MAX_ENTRIES: usize = 10_000;
 const REPLACE_CONTINUE_GAP_MS: u64 = 2500;
+const REPLACE_MAX_CHARS: usize = 1800;
+
+fn truncate_tail_chars(text: &mut String, max_chars: usize) {
+    let count = text.chars().count();
+    if count > max_chars {
+        let drop_n = count - max_chars;
+        if let Some((byte_idx, _)) = text.char_indices().nth(drop_n) {
+            text.drain(..byte_idx);
+        }
+    }
+}
 
 #[derive(Default)]
 struct CaptionBuffer {
@@ -598,6 +618,8 @@ struct CaptionBuffer {
     /// 完整实时字幕记录（上限 10,000 条），用于脱敏+双语导出，支持迟到译文回填。
     transcript: Vec<(u64, u64, String, String)>,
     last_final_end_ms: Option<u64>,
+    last_final_wall: Option<std::time::Instant>,
+    current_utterance_start_wall: Option<std::time::Instant>,
     partial: String,
 }
 
@@ -653,7 +675,35 @@ impl CaptionBuffer {
             entry.3 = combined;
         }
     }
+    fn set_partial_at_wall(&mut self, text: String, now: std::time::Instant) {
+        if text.trim().is_empty() {
+            self.current_utterance_start_wall = None;
+        } else if self.current_utterance_start_wall.is_none() {
+            self.current_utterance_start_wall = Some(now);
+        }
+        self.partial = text;
+    }
+    fn set_partial(&mut self, text: String) {
+        self.set_partial_at_wall(text, std::time::Instant::now());
+    }
+    fn is_continuing_wall(&self, now: std::time::Instant) -> bool {
+        let start_wall = self.current_utterance_start_wall.unwrap_or(now);
+        self.last_final_wall.is_some_and(|prev| {
+            start_wall.saturating_duration_since(prev)
+                <= std::time::Duration::from_millis(REPLACE_CONTINUE_GAP_MS)
+        })
+    }
     fn push_final(&mut self, at: u64, end: u64, text: String, replace_mode: bool) {
+        self.push_final_at_wall(at, end, text, replace_mode, std::time::Instant::now());
+    }
+    fn push_final_at_wall(
+        &mut self,
+        at: u64,
+        end: u64,
+        text: String,
+        replace_mode: bool,
+        now: std::time::Instant,
+    ) {
         let finished_utt = self.current_utterance_id;
         self.current_utterance_id = self.current_utterance_id.wrapping_add(1);
         let carried = std::mem::take(&mut self.partial_clauses);
@@ -673,20 +723,19 @@ impl CaptionBuffer {
             }
             self.rebuild_composite_translation(at, true);
         }
-        let continuing = replace_mode
-            && self
-                .last_final_end_ms
-                .is_some_and(|prev_end| at.saturating_sub(prev_end) <= REPLACE_CONTINUE_GAP_MS);
+        let continuing = replace_mode && self.is_continuing_wall(now);
+        self.current_utterance_start_wall = None;
+        self.last_final_wall = Some(now);
         self.last_final_end_ms = Some(end.max(at));
         if continuing
             && let Some((head_at, last_text)) = self.completed.last_mut()
-            && last_text.chars().count() + text.chars().count() < 120
         {
             let head_at = *head_at;
             if !last_text.is_empty() && !text.is_empty() {
                 last_text.push(' ');
             }
             last_text.push_str(&text);
+            truncate_tail_chars(last_text, REPLACE_MAX_CHARS);
             let members = self
                 .group_members
                 .entry(head_at)
@@ -820,8 +869,25 @@ impl CaptionBuffer {
     fn visible(
         &self,
         lines: usize,
+        replace_mode: bool,
         translation_only: bool,
         filter: &crate::application::local_rules_schema::SubtitleFilterConfig,
+    ) -> (String, String) {
+        self.visible_at_wall(
+            lines,
+            replace_mode,
+            translation_only,
+            filter,
+            std::time::Instant::now(),
+        )
+    }
+    fn visible_at_wall(
+        &self,
+        lines: usize,
+        replace_mode: bool,
+        translation_only: bool,
+        filter: &crate::application::local_rules_schema::SubtitleFilterConfig,
+        now: std::time::Instant,
     ) -> (String, String) {
         let partial = if self.partial.is_empty() {
             String::new()
@@ -830,20 +896,34 @@ impl CaptionBuffer {
                 .unwrap_or_else(|_| self.partial.clone())
         };
         let pending = !partial.is_empty();
-        let first = self
-            .completed
-            .len()
-            .saturating_sub(lines - usize::from(pending));
+        let continuing_partial =
+            replace_mode && pending && !self.completed.is_empty() && self.is_continuing_wall(now);
+        let keep_completed = if continuing_partial {
+            lines
+        } else {
+            lines.saturating_sub(usize::from(pending))
+        };
+        let first = self.completed.len().saturating_sub(keep_completed);
         let visible = &self.completed[first..];
-        let original = visible
+        let mut orig_lines: Vec<String> = visible
             .iter()
             .map(|(_, v)| {
                 crate::application::caption_text(v, filter, true, false)
                     .unwrap_or_else(|_| v.clone())
             })
-            .chain(pending.then_some(partial))
-            .collect::<Vec<_>>()
-            .join("\n");
+            .collect();
+        if pending {
+            if continuing_partial && let Some(last) = orig_lines.last_mut() {
+                if !last.is_empty() {
+                    last.push(' ');
+                }
+                last.push_str(&partial);
+                truncate_tail_chars(last, REPLACE_MAX_CHARS);
+            } else {
+                orig_lines.push(partial);
+            }
+        }
+        let original = orig_lines.join("\n");
         let mut tr_lines: Vec<String> = if translation_only {
             let mut grouped: Vec<(u64, Vec<String>)> = Vec::new();
             for (at, v) in &self.translations {
@@ -913,10 +993,22 @@ impl CaptionBuffer {
                 let filtered = crate::application::caption_text(&joined, filter, false, any_in_flight)
                     .unwrap_or(joined);
                 if !filtered.is_empty() {
-                    if translation_only && tr_lines.len() >= lines {
-                        tr_lines.remove(0);
+                    let join_inline = replace_mode && self.is_continuing_wall(now);
+                    if join_inline && let Some(last) = tr_lines.last_mut() {
+                        if !last.is_empty() {
+                            last.push(' ');
+                        }
+                        last.push_str(&filtered);
+                        truncate_tail_chars(last, REPLACE_MAX_CHARS);
+                    } else if replace_mode {
+                        tr_lines.clear();
+                        tr_lines.push(filtered);
+                    } else {
+                        if translation_only && tr_lines.len() >= lines {
+                            tr_lines.remove(0);
+                        }
+                        tr_lines.push(filtered);
                     }
-                    tr_lines.push(filtered);
                 }
             }
         }
@@ -1004,8 +1096,20 @@ impl Studio {
     ) -> Option<(
         Option<crate::context::ScreenCaptureTarget>,
         Option<crate::delivery::VerifiedInputTarget>,
+        String,
+        bool,
     )> {
         self.pending_ask_targets.with(Option::take)
+    }
+    pub(crate) fn cancel_summary(self) {
+        self.summary_cancel.with(|slot| {
+            if let Ok(mut guard) = slot.lock()
+                && let Some(flag) = guard.take()
+            {
+                flag.store(true, Ordering::Release);
+            }
+        });
+        self.summary_busy.set(false);
     }
 
     pub fn cloud_only(self) -> bool {
@@ -1022,11 +1126,63 @@ impl Studio {
         }
         let prev = self.prefs.with_untracked(|p| p.execution);
         let models = untracked(|| self.available());
+        self.message.set(String::new());
         self.update_models(|p| p.switch_execution(mode, models));
         if (prev == crate::application::ExecutionMode::Local)
             != (mode == crate::application::ExecutionMode::Local)
         {
             crate::lexicon_panel::invalidate_binding(self, false);
+        }
+        if self.message.with_untracked(String::is_empty) {
+            match mode {
+                crate::application::ExecutionMode::Local => {
+                    let mut missing = Vec::new();
+                    if !models.speech.contains(&true)
+                        && !self.prefs.with_untracked(|p| p.apple_speech_enabled())
+                    {
+                        missing.push("本地语音识别");
+                    }
+                    if !models.text_engine
+                        || models
+                            .polish
+                            .iter()
+                            .all(|m| *m == crate::engine::Model::Missing)
+                    {
+                        missing.push("本地润色模型");
+                    }
+                    if !missing.is_empty() {
+                        self.message.set(format!(
+                            "纯本地已生效，但未安装或未启用{}，对应能力已暂停且不会回落在线。",
+                            missing.join("、")
+                        ));
+                    }
+                }
+                crate::application::ExecutionMode::Cloud => {
+                    let (has_asr, has_llm) = self.prefs.with_untracked(|p| {
+                        let asr = !p
+                            .offered_cloud_asr_models(Recognition::Dictation)
+                            .is_empty()
+                            || p.plugin_choices(Some(Recognition::Dictation))
+                                .next()
+                                .is_some();
+                        (asr, !p.services.is_empty())
+                    });
+                    let mut missing = Vec::new();
+                    if !has_asr {
+                        missing.push("云端识别模型");
+                    }
+                    if !has_llm {
+                        missing.push("默认大模型");
+                    }
+                    if !missing.is_empty() {
+                        self.message.set(format!(
+                            "纯云端已生效，但尚未配置{}，对应能力暂不可用。",
+                            missing.join("、")
+                        ));
+                    }
+                }
+                crate::application::ExecutionMode::Custom => {}
+            }
         }
     }
     pub(crate) fn update_models(self, change: impl FnOnce(&mut Preferences)) {
@@ -1172,9 +1328,13 @@ impl Studio {
                     source: p.caption_languages.source.clone(),
                     target: p.caption_languages.target.clone(),
                     visible_lines: p.style.lines.max(1) as usize,
+                    revision: 0,
                     prefs: Arc::new(p.clone()),
                 }),
             ))),
+            live_translate_notify: stored(Arc::new(tokio::sync::Notify::new())),
+            summary_busy: signal(false),
+            summary_cancel: stored(Arc::new(std::sync::Mutex::new(None))),
             preview_before_mic: stored(false),
             recent: stored(CaptionBuffer::default()),
             partial: signal(String::new()),
@@ -1238,6 +1398,7 @@ impl Studio {
             session_sensitive: stored(false),
             session_raw_text: stored(String::new()),
             pending_fallback: signal(None),
+            ctx_debug_open: signal(false),
             shortcut_reg_errors: signal(std::collections::BTreeMap::new()),
             recording_key: signal(None),
             installed,
@@ -1248,6 +1409,7 @@ impl Studio {
         };
         s.lab.watch(s);
         s.plugins.watch(s);
+        s.tools.watch(s);
         let translate_key = computed(move || {
             s.prefs.with(|p| {
                 (
@@ -1264,17 +1426,19 @@ impl Studio {
         effect(move || {
             let (enabled, langs, visible_lines, _, _, _, _) = translate_key.get();
             let prefs = Arc::new(s.prefs.get_untracked());
-            let next = crate::engine::LiveTranslateState {
-                enabled,
-                source: langs.source,
-                target: langs.target,
-                visible_lines,
-                prefs,
-            };
             let live_translate = s.live_translate.with(|l| l.clone());
             if let Ok(mut guard) = live_translate.lock() {
-                *guard = next;
+                let next_rev = guard.revision.wrapping_add(1);
+                *guard = crate::engine::LiveTranslateState {
+                    enabled,
+                    source: langs.source,
+                    target: langs.target,
+                    visible_lines,
+                    revision: next_rev,
+                    prefs,
+                };
             }
+            s.live_translate_notify.with(|n| n.notify_one());
         });
         effect(move || {
             let width = s.width.get();
@@ -1891,6 +2055,9 @@ impl Studio {
                 && self.script.with_untracked(|v| !v.trim().is_empty()))
             .then(|| self.script.get_untracked()),
         );
+        if !self.preview {
+            crate::developer::native_preview::stop_all(self);
+        }
         let activity = match &source {
             Source::Text(_, s) if s.trim().is_empty() => {
                 self.message.set("请先输入文本".into());
@@ -1904,8 +2071,12 @@ impl Studio {
         let speaker = matches!(source, Source::Live | Source::Interpret(_))
             .then(|| self.answer.with(|c| c.before_capture()));
         let meeting = if activity == Activity::Preparing {
+            self.meeting_error.set(String::new());
+            self.meeting_warning.set(String::new());
+            self.meeting_saved_path.set(None);
             self.meters.set([Some([0.; 4]); 2]);
             let Some(dir) = self.meetings_dir() else {
+                self.meeting_error.set("无法定位会议录音保存目录".into());
                 return;
             };
             Some(dir)
@@ -2044,6 +2215,7 @@ impl Studio {
         self.peaks.set([0.; 32]);
         let mut stop_inner = crate::engine::Stop::default();
         stop_inner.live_translate = self.live_translate.with(|l| l.clone());
+        stop_inner.live_translate_notify = self.live_translate_notify.with(|n| n.clone());
         let stop = Arc::new(stop_inner);
         let cancel = Arc::new(crate::cancellation::CancellationFlag::new(false));
         self.task.replace(ActiveTask {
@@ -2202,6 +2374,7 @@ impl Studio {
         crate::engine::cloud::acp_shutdown_daemon();
         crate::engine::residency::shutdown();
         self.pending_ask_targets.replace(None);
+        self.cancel_summary();
         self.answer.with(|c| {
             c.cancel_all_asks();
             c.cancel_pending_insert();
@@ -2280,12 +2453,14 @@ impl Studio {
         let (source, translation) = self.recent.with(|buffer| {
             update(buffer);
             self.prefs.with_untracked(|p| {
+                let replace_mode = p.style.scroll == 0;
                 buffer.visible(
-                    if p.style.scroll == 1 {
-                        p.style.lines as usize
-                    } else {
+                    if replace_mode {
                         1
+                    } else {
+                        p.style.lines.max(1) as usize
                     },
+                    replace_mode,
                     p.style.translation_only,
                     &p.subtitle_filter,
                 )
@@ -2306,6 +2481,8 @@ impl Studio {
         if let Update::ObservedDraftEdit {
             record_id,
             final_text,
+            source,
+            confidence,
         } = event
         {
             let allow_learning = self.prefs.with_untracked(|p| {
@@ -2318,6 +2495,8 @@ impl Studio {
                 self.history.apply_observed_edit(
                     record_id,
                     final_text,
+                    source,
+                    confidence,
                     allow_learning,
                     self.message,
                 );
@@ -2355,6 +2534,10 @@ impl Studio {
         };
         let external_job = self.output.get_untracked().is_some();
         let external = !self.preview && external_job;
+        let is_ask_capsule = matches!(
+            self.output.get_untracked(),
+            Some((_, crate::delivery::Origin::Assistant(2)))
+        ) || self.answer.with(|c| c.is_capsule());
         if external {
             let orb_active = crate::orb::is_session_active();
             match &event {
@@ -2375,6 +2558,11 @@ impl Studio {
                                 custom_fallback_msg.unwrap_or("已复制，请粘贴"),
                             );
                         } else if let Some(msg) = notice.as_deref() {
+                            let prefs = self.prefs.get_untracked();
+                            crate::indicator::show_notice(&prefs, msg);
+                        }
+                    } else if is_ask_capsule {
+                        if let Some(msg) = notice.as_deref() {
                             let prefs = self.prefs.get_untracked();
                             crate::indicator::show_notice(&prefs, msg);
                         }
@@ -2404,6 +2592,7 @@ impl Studio {
                             None => (None, String::new()),
                         };
                         let sensitive = self.session_sensitive.get();
+                        let paste_mode = self.prefs.with_untracked(|p| p.paste);
                         static FALLBACK_SEQ: std::sync::atomic::AtomicU64 =
                             std::sync::atomic::AtomicU64::new(1);
                         let fb_id = FALLBACK_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2414,6 +2603,8 @@ impl Studio {
                             target,
                             app_name,
                             sensitive,
+                            paste_mode,
+                            failed_record_id: None,
                         }));
                         spawn(async move {
                             nsh_core::element::timer(std::time::Duration::from_secs(15)).await;
@@ -2426,11 +2617,18 @@ impl Studio {
                         });
                         if orb_active {
                             crate::orb::finish_session(self, &Err(err.clone()), false, false, false);
-                        } else {
+                        } else if !is_ask_capsule {
                             crate::indicator::finish(None);
                         }
                     } else if orb_active {
                         crate::orb::finish_session(self, &Err(err.clone()), cancelled, false, false);
+                        if !cancelled {
+                            let prefs = self.prefs.get_untracked();
+                            crate::indicator::show_notice(&prefs, err);
+                        }
+                    } else if is_ask_capsule {
+                        // 外部提问快捷键语音胶囊未调用 indicator::begin，此处直接通过通知胶囊提示错误，
+                        // 既不误唤醒听写胶囊，也不吞掉识别失败原因。
                         if !cancelled {
                             let prefs = self.prefs.get_untracked();
                             crate::indicator::show_notice(&prefs, err);
@@ -2446,7 +2644,7 @@ impl Studio {
                     self.external_notice.replace(None);
                     if orb_active {
                         crate::orb::finish_idle_stopped(self);
-                    } else {
+                    } else if !is_ask_capsule {
                         crate::indicator::finish(None);
                     }
                 }
@@ -2454,7 +2652,7 @@ impl Studio {
                 _ => {
                     if orb_active {
                         crate::orb::update_session(&event);
-                    } else {
+                    } else if !is_ask_capsule {
                         crate::indicator::update(page, &event);
                     }
                 }
@@ -2529,7 +2727,7 @@ impl Studio {
                                 && !p.history_prefs.is_app_excluded(&target_app)
                         });
                     if allowed {
-                        self.remember_with_app("已识别", trimmed.clone(), target_app, external_job, None);
+                        let _ = self.remember_with_app("已识别", trimmed.clone(), target_app, external_job, None);
                     }
                     allowed
                 } else {
@@ -2570,7 +2768,22 @@ impl Studio {
             }
             Update::AskTargets { screen, insert } => {
                 if !self.exiting.get() && !self.cancelled() {
-                    self.pending_ask_targets.replace(Some((screen, insert)));
+                    let app_name = insert
+                        .as_ref()
+                        .map(|t| t.app_name.clone())
+                        .filter(|a| !a.trim().is_empty())
+                        .or_else(|| screen.as_ref().map(|t| t.app_name.clone()))
+                        .filter(|a| !a.trim().is_empty())
+                        .or_else(|| {
+                            self.output
+                                .get_untracked()
+                                .and_then(|(t, _)| t.app_name())
+                        })
+                        .unwrap_or_default();
+                    let sensitive =
+                        self.session_sensitive.get() || crate::context::sensitive(&app_name);
+                    self.pending_ask_targets
+                        .replace(Some((screen, insert, app_name, sensitive)));
                 }
             }
             Update::Assistant(reply) => {
@@ -2580,6 +2793,13 @@ impl Studio {
                     AssistantOutput::Definition(_) | AssistantOutput::Ask(_) => "成功",
                     AssistantOutput::Review { .. } => "待确认",
                 });
+                let source_app = self
+                    .output
+                    .get_untracked()
+                    .and_then(|(t, _)| t.app_name())
+                    .unwrap_or_default();
+                let source_sensitive =
+                    self.session_sensitive.get() || crate::context::sensitive(&source_app);
                 self.busy.set(None);
                 self.output.set(None);
                 self.partial.set(String::new());
@@ -2595,6 +2815,16 @@ impl Studio {
                 }
                 match reply {
                     AssistantOutput::Ask(question) => {
+                        if self.pending_ask_targets.with(|t| t.is_none())
+                            && (!source_app.is_empty() || source_sensitive)
+                        {
+                            self.pending_ask_targets.replace(Some((
+                                None,
+                                None,
+                                source_app,
+                                source_sensitive,
+                            )));
+                        }
                         self.external_ask_followup.replace(external_job);
                         self.start(Page::Assistant, Source::Text(Task::Ask, question));
                         return;
@@ -2697,6 +2927,11 @@ impl Studio {
                 if external_job {
                     self.external_notice.replace(Some(message));
                     return;
+                }
+                if page == Page::Transcript
+                    && matches!(activity, Activity::Preparing | Activity::Mic | Activity::Saving)
+                {
+                    self.meeting_warning.set(message.clone());
                 }
                 self.message.set(message);
             }
@@ -2844,9 +3079,12 @@ impl Studio {
                     self.answer.with(|c| c.partial(&preview));
                 }
                 if page == Page::Captions {
-                    self.show_caption(|buffer| buffer.partial = text.clone());
+                    self.show_caption(|buffer| buffer.set_partial(text.clone()));
                 }
-                self.partial.set(text)
+                // 外部听写进行中不向主窗试说区泄漏实时部分文本（对齐主分支 inline_demo 隔离）。
+                if !(external_job && page == Page::Dictation) {
+                    self.partial.set(text);
+                }
             }
             Update::Sentence(cue, _) if page == Page::Assistant => {
                 self.cues.with(|v| v.push(cue));
@@ -3119,7 +3357,7 @@ impl Studio {
                     match result {
                         Ok(script) => self.run_alignment(script, Alignment::Model),
                         Err(e) => {
-                            self.remember_with_app(
+                            let _ = self.remember_with_app(
                                 if cancelled { "已取消" } else { "失败" },
                                 String::new(),
                                 target_app,
@@ -3162,7 +3400,7 @@ impl Studio {
                             }
                         }
                         if align.is_none() {
-                            self.remember_with_app("已完成", text, target_app, external_job, None)
+                            let _ = self.remember_with_app("已完成", text, target_app, external_job, None);
                         }
                     }
                     Err(e) => {
@@ -3179,20 +3417,36 @@ impl Studio {
                             &format!("end page={} status={status_kind} err={e}", page.name()),
                             None,
                         );
-                        self.remember_with_app(
+                        let failed_id = self.remember_with_app(
                             status_kind,
                             String::new(),
                             target_app,
                             external_job,
                             (status_kind == "失败").then(|| e.clone()),
                         );
+                        if let Some(fid) = failed_id {
+                            self.pending_fallback.update(|slot| {
+                                if let Some(fb) = slot.as_mut() {
+                                    fb.failed_record_id = Some(fid);
+                                }
+                            });
+                        }
                         if !external_job {
                             if page == Page::Transcript
-                                && matches!(activity, Activity::Mic | Activity::Saving)
-                                && crate::recorder_overlay::take_stopped_from_overlay()
+                                && matches!(
+                                    activity,
+                                    Activity::Preparing | Activity::Mic | Activity::Saving
+                                )
                             {
-                                let prefs = self.prefs.get_untracked();
-                                crate::indicator::show_notice(&prefs, &e);
+                                if status_kind == "失败" {
+                                    self.meeting_error.set(e.clone());
+                                }
+                                if matches!(activity, Activity::Mic | Activity::Saving)
+                                    && crate::recorder_overlay::take_stopped_from_overlay()
+                                {
+                                    let prefs = self.prefs.get_untracked();
+                                    crate::indicator::show_notice(&prefs, &e);
+                                }
                             }
                             self.message.set(e)
                         }
@@ -3223,7 +3477,7 @@ impl Studio {
     }
 
     fn remember(self, status: &'static str, text: String) {
-        self.remember_with_app(status, text, String::new(), false, None)
+        let _ = self.remember_with_app(status, text, String::new(), false, None);
     }
 
     pub fn apply_raw_fallback(self) {
@@ -3231,11 +3485,12 @@ impl Studio {
             return;
         };
         self.pending_fallback.set(None);
-        let paste_mode = self.prefs.with_untracked(|p| p.paste);
+        let paste_mode = fb.paste_mode;
         let raw = fb.raw_text.clone();
         let target = fb.target;
         let app_name = fb.app_name.clone();
         let sensitive = fb.sensitive;
+        let failed_record_id = fb.failed_record_id;
         let prefs = self.prefs.get_untracked();
         spawn(async move {
             let text_for_inject = raw.clone();
@@ -3248,32 +3503,27 @@ impl Studio {
             match result {
                 Ok(injected) => {
                     if !sensitive {
-                        // 独立写入回退记录，避免污染可能正在进行的另一任务会话状态与缓冲字段。
+                        // 独立更新原失败记录（若存在）或写入回退记录，避免污染当前会话状态或产生重复历史。
                         let save_ok = self.prefs.with_untracked(|p| {
                             p.history
                                 && p.save_history
                                 && !p.history_prefs.is_app_excluded(&app_name)
                         });
                         if save_ok {
-                            let (persisted, retention_days) = self.prefs.with_untracked(|p| {
-                                (
-                                    self.save_record.get() && p.save_history,
-                                    p.history_prefs.retention_days,
-                                )
-                            });
+                            let persisted = self
+                                .prefs
+                                .with_untracked(|p| self.save_record.get() && p.save_history);
                             self.history.record_usage(&raw, 0, self.can_save);
                             let mut record = crate::history::Record::new(
                                 Page::Dictation.name(),
                                 "已完成",
                                 raw,
                             );
+                            if let Some(fid) = failed_record_id {
+                                record.id = fid;
+                            }
                             record.app_name = app_name;
-                            self.history.insert_with_retention(
-                                record,
-                                persisted,
-                                retention_days,
-                                self.message,
-                            );
+                            self.history.upsert_record(record, persisted, self.message);
                         }
                     }
                     let notice = if injected {
@@ -3323,7 +3573,7 @@ impl Studio {
         app_name: String,
         external_job: bool,
         error: Option<String>,
-    ) {
+    ) -> Option<uuid::Uuid> {
         let sensitive_session = self.session_sensitive.replace(false);
         let kind = self.task_name.get();
         let dictation = kind == Page::Dictation.name();
@@ -3332,7 +3582,7 @@ impl Studio {
         let candidate_rules = self.pending_applied_rules.replace(Vec::new());
         let draft_obs = self.pending_draft_observe.replace(None);
         if sensitive_session {
-            return;
+            return None;
         }
         let session_raw = if dictation {
             let from_cues = self.cues.with(|items| {
@@ -3444,7 +3694,9 @@ impl Studio {
                     );
                 }
             }
+            return Some(record_id);
         }
+        None
     }
 
     pub fn transform(self, task: Task, source: Signal<String>) {
@@ -3900,10 +4152,21 @@ impl Studio {
     }
     pub fn export(self, page: Page, format: Export) {
         let stem = match page {
-            Page::Captions => self
-                .caption_media
-                .get_untracked()
-                .and_then(|p| p.file_stem().map(|s| s.to_string_lossy().into_owned())),
+            Page::Captions => {
+                let imported_stem = (self.tab.get_untracked() == 2)
+                    .then(|| {
+                        self.imported
+                            .recording
+                            .with_untracked(|r| r.subtitle_file.clone())
+                    })
+                    .flatten()
+                    .and_then(|p| p.file_stem().map(|s| s.to_string_lossy().into_owned()));
+                imported_stem.or_else(|| {
+                    self.caption_media
+                        .get_untracked()
+                        .and_then(|p| p.file_stem().map(|s| s.to_string_lossy().into_owned()))
+                })
+            }
             Page::Transcript => self
                 .transcript_media
                 .get_untracked()
@@ -4185,14 +4448,14 @@ mod tests {
         CaptionBuffer::push(&mut b.completed, 0, "第一句".into());
         b.partial = "第二".into();
         CaptionBuffer::push(&mut b.translations, 0, "First".into());
-        assert_eq!(b.visible(1, false, &off), ("第二".into(), String::new()));
-        assert_eq!(b.visible(1, true, &off).1, "First");
-        assert_eq!(b.visible(2, false, &off), ("第一句\n第二".into(), "First".into()));
+        assert_eq!(b.visible(1, false, false, &off), ("第二".into(), String::new()));
+        assert_eq!(b.visible(1, false, true, &off).1, "First");
+        assert_eq!(b.visible(2, false, false, &off), ("第一句\n第二".into(), "First".into()));
         b.partial.clear();
         CaptionBuffer::push(&mut b.completed, 900, "第二句".into());
-        assert!(b.visible(1, false, &off).1.is_empty());
+        assert!(b.visible(1, false, false, &off).1.is_empty());
         CaptionBuffer::push(&mut b.translations, 900, "Second".into());
-        assert_eq!(b.visible(1, false, &off).1, "Second");
+        assert_eq!(b.visible(1, false, false, &off).1, "Second");
 
         // 并发译文乱序返回时按起点时间保序，且 partial 子句与定稿尾部合并且忽略过期话语子句。
         let mut c = CaptionBuffer::default();
@@ -4224,7 +4487,7 @@ mod tests {
             false,
         );
         assert_eq!(
-            c.visible(2, false, &off).1,
+            c.visible(2, false, false, &off).1,
             "Clause one tail\nSecond line"
         );
 
@@ -4243,9 +4506,9 @@ mod tests {
         CaptionBuffer::push(&mut b.completed, 0, "包含敏感词".into());
         CaptionBuffer::push(&mut b.translations, 0, "Second".into());
         b.partial = "敏感".into();
-        assert_eq!(b.visible(2, false, &filter), ("包含[屏蔽]".into(), "Second".into()));
+        assert_eq!(b.visible(2, false, false, &filter), ("包含[屏蔽]".into(), "Second".into()));
         filter.filter_translation = true;
-        assert_eq!(b.visible(2, false, &filter), ("包含[屏蔽]".into(), "[屏蔽]".into()));
+        assert_eq!(b.visible(2, false, false, &filter), ("包含[屏蔽]".into(), "[屏蔽]".into()));
     }
 
     #[test]
@@ -4574,11 +4837,71 @@ mod tests {
             crate::engine::CaptionTranslationKind::FinalFull,
             false,
         );
-        let (orig, tr) = buf.visible(1, false, &filter);
+        let (orig, tr) = buf.visible(1, true, false, &filter);
         assert_eq!(orig, "第一句 第二句");
         assert_eq!(tr, "First sentence. Second sentence.");
 
-        let (_, tr_only) = buf.visible(1, true, &filter);
+        let (_, tr_only) = buf.visible(1, true, true, &filter);
         assert_eq!(tr_only, "First sentence. Second sentence.");
+    }
+
+    #[test]
+    fn caption_buffer_replace_mode_uses_wall_clock_window_and_tail_cap() {
+        let mut buf = CaptionBuffer::default();
+        let filter = crate::application::local_rules_schema::SubtitleFilterConfig::default();
+        let t0 = std::time::Instant::now();
+        buf.push_final_at_wall(100, 900, "第一句".into(), true, t0);
+        // 1 秒后开始新句 partial（在 2.5 秒续行窗口内）：保留前句并拼接进行中文字。
+        let t1 = t0 + std::time::Duration::from_millis(1000);
+        buf.set_partial_at_wall("第二句草稿".into(), t1);
+        buf.push_translation(
+            100,
+            "First.".into(),
+            crate::engine::CaptionTranslationKind::FinalFull,
+            false,
+        );
+        buf.push_translation(
+            1100,
+            "Second draft".into(),
+            crate::engine::CaptionTranslationKind::Clause(1, 0),
+            true,
+        );
+        let (orig, tr) = buf.visible_at_wall(1, true, false, &filter, t1);
+        assert_eq!(orig, "第一句 第二句草稿");
+        assert_eq!(tr, "First. Second draft");
+        let (_, tr_only) = buf.visible_at_wall(1, true, true, &filter, t1);
+        assert_eq!(tr_only, "First. Second draft");
+
+        // 超过 2.5 秒后切新句，不再拼接前句。
+        let t2 = t0 + std::time::Duration::from_millis(3200);
+        buf.set_partial_at_wall(String::new(), t2);
+        buf.push_final_at_wall(4000, 4600, "新一段".into(), true, t2);
+        let (orig_split, _) = buf.visible_at_wall(1, true, false, &filter, t2);
+        assert_eq!(orig_split, "新一段");
+
+        // 超长累计单行截尾上限为 1800 字符。
+        let long_chunk = "测".repeat(1000);
+        buf.push_final_at_wall(
+            5000,
+            5500,
+            long_chunk.clone(),
+            true,
+            t2 + std::time::Duration::from_millis(200),
+        );
+        buf.push_final_at_wall(
+            5600,
+            6000,
+            long_chunk,
+            true,
+            t2 + std::time::Duration::from_millis(400),
+        );
+        let (capped, _) = buf.visible_at_wall(
+            1,
+            true,
+            false,
+            &filter,
+            t2 + std::time::Duration::from_millis(500),
+        );
+        assert!(capped.chars().count() <= 1800);
     }
 }

@@ -28,6 +28,31 @@ fn capture_accepts_global_and_trial_dictation() {
     assert!(!trial_source(Page::Captions, Page::Captions, false));
 }
 
+fn audio_enabled_file() -> Option<std::path::PathBuf> {
+    directory().map(|d| d.join("audio").join("enabled"))
+}
+
+pub(crate) fn load_audio_enabled() -> bool {
+    audio_enabled_file().is_some_and(|p| p.exists())
+}
+
+fn persist_audio_enabled(enabled: bool) {
+    let Some(path) = audio_enabled_file() else {
+        return;
+    };
+    let Ok(_guard) = crate::settings_ext::try_enter_data_write() else {
+        return;
+    };
+    if enabled {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(path, b"on\n");
+    } else {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
 fn training_samples_off_file() -> Option<std::path::PathBuf> {
     directory().map(|d| d.join("training-samples.off"))
 }
@@ -104,12 +129,18 @@ struct DevApiHandle {
 static DEV_API_STATE: OnceLock<Arc<Mutex<DevApiSnapshot>>> = OnceLock::new();
 static DEV_API_HANDLE: OnceLock<DevApiHandle> = OnceLock::new();
 static DEV_API_ENABLED: AtomicBool = AtomicBool::new(false);
+static API_RUN_TX: Mutex<Option<tokio::sync::mpsc::UnboundedSender<Run>>> = Mutex::new(None);
 
 pub(crate) const PREVIEW_ANSWER_SESSION_ID: &str = "__sayit_dev_preview__";
+static PREVIEW_INDICATOR: AtomicBool = AtomicBool::new(false);
 static PREVIEW_ORB: AtomicBool = AtomicBool::new(false);
 static PREVIEW_ORB_MENU: AtomicBool = AtomicBool::new(false);
 static PREVIEW_SUBTITLE: AtomicBool = AtomicBool::new(false);
 static PREVIEW_RECORDER: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn is_preview_indicator() -> bool {
+    PREVIEW_INDICATOR.load(Ordering::Acquire)
+}
 
 pub(crate) fn is_preview_subtitle() -> bool {
     PREVIEW_SUBTITLE.load(Ordering::Acquire)
@@ -268,14 +299,21 @@ fn ensure_dev_api_started() -> Option<(String, String)> {
         async fn run_by_id_ep(
             State(ctx): State<AppCtx>,
             headers: HeaderMap,
-            AxumPath(id): AxumPath<u64>,
+            AxumPath(id): AxumPath<String>,
         ) -> Result<Json<Run>, StatusCode> {
             authorized(&headers, &ctx.token)?;
-            let run = ctx
-                .state
-                .lock()
-                .ok()
-                .and_then(|g| g.runs.iter().find(|r| r.id == id).cloned());
+            let run = if id == "latest" {
+                ctx.state
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.runs.first().cloned())
+            } else {
+                let parsed = id.parse::<u64>().map_err(|_| StatusCode::BAD_REQUEST)?;
+                ctx.state
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.runs.iter().find(|r| r.id == parsed).cloned())
+            };
             run.map(Json).ok_or(StatusCode::NOT_FOUND)
         }
         async fn stats_ep(
@@ -331,7 +369,7 @@ fn ensure_dev_api_started() -> Option<(String, String)> {
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or("")
                 .to_owned();
-            let dev_ctx = payload
+            let mut dev_ctx = payload
                 .get("context")
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or("")
@@ -351,7 +389,7 @@ fn ensure_dev_api_started() -> Option<(String, String)> {
             let (mut prefs, fallback_run) = {
                 let guard = ctx.state.lock().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
                 let prefs = guard.prefs.clone().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-                let found = if text.trim().is_empty() {
+                let found = if text.trim().is_empty() || from_run.is_some() {
                     let target_run = from_run.as_deref().unwrap_or("latest");
                     if target_run == "latest" {
                         guard
@@ -369,9 +407,31 @@ fn ensure_dev_api_started() -> Option<(String, String)> {
                 };
                 (prefs, found)
             };
-            if text.trim().is_empty() {
-                if let Some(run) = fallback_run {
+            let mut replay_system_prompt: Option<String> = None;
+            if let Some(run) = fallback_run {
+                if text.trim().is_empty() {
                     text = run.user_prompt;
+                }
+                if !run.system_prompt.trim().is_empty() {
+                    replay_system_prompt = Some(run.system_prompt);
+                }
+                if let Some(start_idx) = text.find("<screen_context>") {
+                    let after_open = start_idx + "<screen_context>".len();
+                    if let Some(rel_end) = text[after_open..].find("</screen_context>") {
+                        let end_tag_start = after_open + rel_end;
+                        let end_tag_end = end_tag_start + "</screen_context>".len();
+                        if dev_ctx.trim().is_empty() {
+                            dev_ctx = text[after_open..end_tag_start].trim().to_owned();
+                        }
+                        let mut stripped = String::with_capacity(text.len());
+                        stripped.push_str(text[..start_idx].trim_end());
+                        let tail = text[end_tag_end..].trim_start();
+                        if !stripped.is_empty() && !tail.is_empty() {
+                            stripped.push('\n');
+                        }
+                        stripped.push_str(tail);
+                        text = stripped;
+                    }
                 }
             }
             if text.trim().is_empty() {
@@ -407,17 +467,24 @@ fn ensure_dev_api_started() -> Option<(String, String)> {
                     svc.model = m;
                 }
                 let id = svc.id.clone();
+                prefs.execution = crate::application::ExecutionMode::Custom;
+                prefs.polish = true;
                 prefs
                     .selection
                     .routes
                     .insert(crate::services::DEFAULT_MODEL.into(), id.clone());
+                prefs
+                    .selection
+                    .routes
+                    .insert(crate::services::DICTATION_POLISH.into(), id.clone());
                 prefs.selection.routes.insert(Task::Polish.usage().into(), id);
                 if let Some(slot) = prefs.services.iter_mut().find(|s| s.id == svc.id) {
                     *slot = svc;
                 }
             }
             let started = Instant::now();
-            let system_prompt = crate::services::polish_prompt(&prefs);
+            let system_prompt = replay_system_prompt
+                .unwrap_or_else(|| crate::services::polish_prompt(&prefs));
             let svc_opt = prefs.dictation_service().cloned();
             let creds = crate::services::directory();
             let cancel = Arc::new(crate::cancellation::CancellationFlag::new(false));
@@ -606,11 +673,16 @@ fn ensure_dev_api_started() -> Option<(String, String)> {
                     first_visible_ms: first_vis,
                     ..Default::default()
                 };
-                guard.runs.insert(0, run);
+                guard.runs.insert(0, run.clone());
                 if guard.runs.len() > 200 {
                     guard.runs.truncate(200);
                 }
                 save_persisted_runs(guard.runs.clone());
+                if let Ok(tx_guard) = API_RUN_TX.lock()
+                    && let Some(tx) = tx_guard.as_ref()
+                {
+                    let _ = tx.send(run);
+                }
                 next_id
             };
 
@@ -755,7 +827,7 @@ fn ensure_dev_api_started() -> Option<(String, String)> {
             }
             indexed.sort_by_key(|(idx, _)| *idx);
             let results: Vec<_> = indexed.into_iter().map(|(_, v)| v).collect();
-            Ok(Json(serde_json::json!({ "results": results })))
+            Ok(Json(serde_json::Value::Array(results)))
         }
         async fn model_bench_get_ep(
             State(ctx): State<AppCtx>,
@@ -766,7 +838,7 @@ fn ensure_dev_api_started() -> Option<(String, String)> {
                 .state
                 .lock()
                 .map(|g| g.bench_snapshot.clone())
-                .unwrap_or_else(|_| serde_json::json!({}));
+                .unwrap_or(serde_json::Value::Null);
             Ok(Json(snap))
         }
         async fn model_bench_post_ep(
@@ -775,88 +847,331 @@ fn ensure_dev_api_started() -> Option<(String, String)> {
             Json(payload): Json<serde_json::Value>,
         ) -> Result<Json<serde_json::Value>, StatusCode> {
             authorized(&headers, &ctx.token)?;
-            let prefs = ctx
-                .state
-                .lock()
-                .ok()
-                .and_then(|g| g.prefs.clone())
-                .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-            let prompt_text = payload
-                .get("text")
+            static MODEL_BENCH_RUNNING: AtomicBool = AtomicBool::new(false);
+            struct BenchGuard;
+            impl Drop for BenchGuard {
+                fn drop(&mut self) {
+                    MODEL_BENCH_RUNNING.store(false, Ordering::Release);
+                }
+            }
+            if MODEL_BENCH_RUNNING
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                return Err(StatusCode::CONFLICT);
+            }
+            let _bench_guard = BenchGuard;
+            let (prefs, runs_copy) = {
+                let guard = ctx
+                    .state
+                    .lock()
+                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+                let prefs = guard.prefs.clone().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+                (prefs, guard.runs.clone())
+            };
+            let rounds = payload
+                .get("rounds")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(3)
+                .clamp(1, 5) as usize;
+            let from_run = payload
+                .get("fromRun")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let mut system = "你是写作助手。直接输出正文，不要解释。".to_owned();
+            let mut prompt_text = payload
+                .get("prompt")
+                .or_else(|| payload.get("text"))
                 .and_then(serde_json::Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .unwrap_or(engine::bench::STANDARD)
-                .to_owned();
-            let requested_ids: Vec<String> = payload
-                .get("services")
-                .and_then(serde_json::Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(serde_json::Value::as_str)
-                        .map(str::to_owned)
-                        .collect()
-                })
-                .unwrap_or_default();
-            let targets: Vec<crate::application::Service> = if requested_ids.is_empty() {
-                prefs.default_service().cloned().into_iter().collect()
-            } else {
-                prefs
-                    .services
-                    .iter()
-                    .filter(|svc| requested_ids.iter().any(|id| id == &svc.id || id == &svc.model))
-                    .cloned()
-                    .collect()
+                .map(str::to_owned)
+                .unwrap_or_else(|| engine::bench::STANDARD.to_owned());
+            if let Some(target_run) = from_run {
+                let found = if target_run == "latest" {
+                    runs_copy
+                        .iter()
+                        .find(|r| !r.user_prompt.trim().is_empty())
+                } else {
+                    target_run
+                        .parse::<u64>()
+                        .ok()
+                        .and_then(|id| runs_copy.iter().find(|r| r.id == id))
+                };
+                if let Some(run) = found {
+                    if !run.system_prompt.trim().is_empty() {
+                        system = run.system_prompt.clone();
+                    }
+                    if !run.user_prompt.trim().is_empty() {
+                        prompt_text = run.user_prompt.clone();
+                    }
+                }
+            }
+            let reasoning_str = payload
+                .get("reasoningEffort")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            let thinking = match reasoning_str {
+                "zero" | "none" => crate::services::Thinking::Off,
+                "low" => crate::services::Thinking::Low,
+                "medium" => crate::services::Thinking::Medium,
+                "high" => crate::services::Thinking::High,
+                "xhigh" => crate::services::Thinking::XHigh,
+                "max" => crate::services::Thinking::Max,
+                _ => crate::services::Thinking::Model,
             };
+            let matches_provider = |svc: &crate::application::Service, p: &str| {
+                svc.id == p
+                    || svc.id.starts_with(&format!("{p}:"))
+                    || svc.provider_id.as_deref() == Some(p)
+                    || crate::services::service_adapter(svc).eq_ignore_ascii_case(p)
+            };
+            let mut targets: Vec<(String, crate::application::Service)> = Vec::new();
+            if let Some(models_arr) = payload.get("models").and_then(serde_json::Value::as_array)
+                && !models_arr.is_empty()
+            {
+                for item in models_arr {
+                    let pid = item
+                        .get("providerId")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::trim)
+                        .unwrap_or("");
+                    let model = item
+                        .get("model")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::trim)
+                        .unwrap_or("");
+                    let matched = prefs
+                        .services
+                        .iter()
+                        .find(|svc| {
+                            (pid.is_empty() || matches_provider(svc, pid))
+                                && (model.is_empty() || svc.model == model || svc.id == model)
+                        })
+                        .or_else(|| {
+                            (!pid.is_empty()).then(|| {
+                                prefs.services.iter().find(|svc| matches_provider(svc, pid))
+                            })?
+                        });
+                    if let Some(mut svc) = matched.cloned() {
+                        if !model.is_empty() {
+                            svc.model = model.to_owned();
+                        }
+                        let provider_id = if !pid.is_empty() {
+                            pid.to_owned()
+                        } else {
+                            svc.provider_id
+                                .clone()
+                                .unwrap_or_else(|| crate::services::service_adapter(&svc).to_owned())
+                        };
+                        targets.push((provider_id, svc));
+                    }
+                }
+            } else if let Some(services_arr) =
+                payload.get("services").and_then(serde_json::Value::as_array)
+                && !services_arr.is_empty()
+            {
+                for id in services_arr.iter().filter_map(serde_json::Value::as_str) {
+                    if let Some(svc) = prefs
+                        .services
+                        .iter()
+                        .find(|svc| svc.id == id || svc.model == id)
+                        .cloned()
+                    {
+                        let provider_id = svc
+                            .provider_id
+                            .clone()
+                            .unwrap_or_else(|| crate::services::service_adapter(&svc).to_owned());
+                        targets.push((provider_id, svc));
+                    }
+                }
+            } else if let Some(svc) = prefs
+                .dictation_service()
+                .or_else(|| prefs.default_service())
+                .cloned()
+            {
+                let provider_id = svc
+                    .provider_id
+                    .clone()
+                    .unwrap_or_else(|| crate::services::service_adapter(&svc).to_owned());
+                targets.push((provider_id, svc));
+            }
             if targets.is_empty() {
                 return Err(StatusCode::BAD_REQUEST);
             }
-            let system = crate::services::polish_prompt(&prefs);
-            let mut rows = Vec::new();
-            for svc in targets.into_iter().take(6) {
-                let svc_title = svc.title();
-                let svc_id = svc.id.clone();
-                let svc_model = svc.model.clone();
-                let creds = crate::services::directory();
+            let bench_id = uuid::Uuid::new_v4().to_string();
+            let started_at_ms = chrono::Utc::now().timestamp_millis() as u64;
+            let init_models: Vec<serde_json::Value> = targets
+                .iter()
+                .map(|(pid, svc)| {
+                    serde_json::json!({
+                        "providerId": pid,
+                        "providerName": svc.title(),
+                        "modelId": svc.model,
+                        "reasoningEffective": if reasoning_str.is_empty() {
+                            svc.thinking.as_deref().unwrap_or("default")
+                        } else {
+                            reasoning_str
+                        },
+                        "samples": [],
+                        "summary": {
+                            "firstTokenMs": serde_json::Value::Null,
+                            "firstOutputMs": serde_json::Value::Null,
+                            "lastTokenMs": serde_json::Value::Null,
+                            "tokensPerSec": serde_json::Value::Null,
+                            "outputTokens": serde_json::Value::Null,
+                            "tokensEstimated": false,
+                            "failures": 0
+                        }
+                    })
+                })
+                .collect();
+            let live_state = Arc::new(Mutex::new(serde_json::json!({
+                "id": bench_id,
+                "running": true,
+                "rounds": rounds,
+                "startedAtMs": started_at_ms,
+                "models": init_models,
+            })));
+            if let Ok(mut guard) = ctx.state.lock()
+                && let Ok(cur) = live_state.lock()
+            {
+                guard.bench_snapshot = cur.clone();
+            }
+            let mut join_set = tokio::task::JoinSet::new();
+            for (row_idx, (_pid, svc)) in targets.into_iter().enumerate() {
                 let sys = system.clone();
                 let txt = prompt_text.clone();
-                let res = engine::bench::cloud(
-                    &svc,
-                    creds,
-                    &sys,
-                    &txt,
-                    crate::services::Thinking::Off,
-                    |_, _, _| {},
-                )
-                .await;
-                match res {
-                    Ok(m) => rows.push(serde_json::json!({
-                        "id": svc_id,
-                        "title": svc_title,
-                        "model": svc_model,
-                        "firstMs": m.first,
-                        "visibleMs": m.visible,
-                        "totalMs": m.total,
-                        "tokens": m.tokens,
-                        "rate": m.rate,
-                    })),
-                    Err(err) => rows.push(serde_json::json!({
-                        "id": svc_id,
-                        "title": svc_title,
-                        "model": svc_model,
-                        "error": err,
-                    })),
-                }
+                let state_shared = live_state.clone();
+                let ctx_state = ctx.state.clone();
+                let ws = crate::services::bailian_workspace(&prefs).map(str::to_owned);
+                join_set.spawn(async move {
+                    let mut first_ms_list: Vec<u64> = Vec::new();
+                    let mut vis_ms_list: Vec<u64> = Vec::new();
+                    let mut total_ms_list: Vec<u64> = Vec::new();
+                    let mut rates: Vec<f64> = Vec::new();
+                    let mut toks: Vec<f64> = Vec::new();
+                    let mut failures = 0usize;
+                    let mut samples_json: Vec<serde_json::Value> = Vec::new();
+                    for _ in 0..rounds {
+                        let creds = crate::services::directory();
+                        let res = engine::bench::cloud_with_options(
+                            &svc,
+                            creds,
+                            &sys,
+                            &txt,
+                            &[],
+                            thinking,
+                            false,
+                            ws.as_deref(),
+                            |_, _, _| {},
+                        )
+                        .await;
+                        match res {
+                            Ok(m) => {
+                                if let Some(f) = m.first {
+                                    first_ms_list.push(f);
+                                }
+                                if let Some(v) = m.visible {
+                                    vis_ms_list.push(v);
+                                }
+                                if let Some(tot) = m.total {
+                                    total_ms_list.push(tot);
+                                }
+                                if let Some(r) = m.rate {
+                                    rates.push(r);
+                                }
+                                if let Some(tk) = m.tokens {
+                                    toks.push(tk);
+                                }
+                                samples_json.push(serde_json::json!({
+                                    "firstTokenMs": m.first,
+                                    "firstOutputMs": m.visible,
+                                    "lastTokenMs": m.total,
+                                    "outputChars": m.output.chars().count(),
+                                    "reasoningChars": 0,
+                                    "outputTokens": m.tokens,
+                                    "tokensEstimated": m.tokens.is_none(),
+                                    "tokensPerSec": m.rate,
+                                    "finished": true,
+                                    "error": serde_json::Value::Null,
+                                }));
+                            }
+                            Err(err) => {
+                                failures += 1;
+                                samples_json.push(serde_json::json!({
+                                    "firstTokenMs": serde_json::Value::Null,
+                                    "firstOutputMs": serde_json::Value::Null,
+                                    "lastTokenMs": 0,
+                                    "outputChars": 0,
+                                    "reasoningChars": 0,
+                                    "outputTokens": serde_json::Value::Null,
+                                    "tokensEstimated": false,
+                                    "tokensPerSec": serde_json::Value::Null,
+                                    "finished": true,
+                                    "error": err,
+                                }));
+                            }
+                        }
+                        let median_u64 = |vals: &[u64]| -> Option<u64> {
+                            if vals.is_empty() {
+                                return None;
+                            }
+                            let mut s = vals.to_vec();
+                            s.sort_unstable();
+                            Some(s[s.len() / 2])
+                        };
+                        let median_f64 = |vals: &[f64]| -> Option<f64> {
+                            if vals.is_empty() {
+                                return None;
+                            }
+                            let mut s = vals.to_vec();
+                            s.sort_by(|a, b| a.total_cmp(b));
+                            Some(s[s.len() / 2])
+                        };
+                        let summary = serde_json::json!({
+                            "firstTokenMs": median_u64(&first_ms_list),
+                            "firstOutputMs": median_u64(&vis_ms_list),
+                            "lastTokenMs": median_u64(&total_ms_list),
+                            "tokensPerSec": median_f64(&rates),
+                            "outputTokens": median_f64(&toks),
+                            "tokensEstimated": toks.is_empty(),
+                            "failures": failures,
+                        });
+                        if let Ok(mut snap) = state_shared.lock() {
+                            if let Some(row) = snap
+                                .get_mut("models")
+                                .and_then(serde_json::Value::as_array_mut)
+                                .and_then(|arr| arr.get_mut(row_idx))
+                            {
+                                row["samples"] = serde_json::Value::Array(samples_json.clone());
+                                row["summary"] = summary;
+                            }
+                            if let Ok(mut guard) = ctx_state.lock() {
+                                guard.bench_snapshot = snap.clone();
+                            }
+                        }
+                    }
+                });
             }
-            let res = serde_json::json!({
-                "status": "completed",
-                "results": rows,
-                "timestamp": chrono::Utc::now().timestamp_millis(),
-            });
+            while join_set.join_next().await.is_some() {}
+            let final_snap = {
+                let mut snap = live_state
+                    .lock()
+                    .map(|mut g| {
+                        g["running"] = serde_json::Value::Bool(false);
+                        g.clone()
+                    })
+                    .unwrap_or_else(|_| serde_json::json!({ "running": false }));
+                snap["timestamp"] = serde_json::json!(chrono::Utc::now().timestamp_millis());
+                snap
+            };
             if let Ok(mut guard) = ctx.state.lock() {
-                guard.bench_snapshot = res.clone();
+                guard.bench_snapshot = final_snap.clone();
             }
-            Ok(Json(res))
+            Ok(Json(final_snap))
         }
         async fn pointer_probe_get_ep(
             State(ctx): State<AppCtx>,
@@ -880,7 +1195,7 @@ fn ensure_dev_api_started() -> Option<(String, String)> {
             State(ctx): State<AppCtx>,
             headers: HeaderMap,
             payload: Option<Json<serde_json::Value>>,
-        ) -> Result<Json<serde_json::Value>, StatusCode> {
+        ) -> Result<(StatusCode, Json<serde_json::Value>), StatusCode> {
             authorized(&headers, &ctx.token)?;
             let seconds = payload
                 .and_then(|Json(v)| v.get("seconds").and_then(serde_json::Value::as_u64))
@@ -888,14 +1203,20 @@ fn ensure_dev_api_started() -> Option<(String, String)> {
             #[cfg(windows)]
             {
                 match crate::pointer::api_start(seconds) {
-                    Ok(res) => Ok(Json(res)),
-                    Err(err) => Ok(Json(serde_json::json!({ "error": err }))),
+                    Ok(res) => Ok((StatusCode::OK, Json(res))),
+                    Err(err) => Ok((
+                        StatusCode::BAD_REQUEST,
+                        Json(serde_json::json!({ "error": err })),
+                    )),
                 }
             }
             #[cfg(not(windows))]
             {
                 let _ = seconds;
-                Ok(Json(serde_json::json!({ "error": "指向测试仅支持 Windows" })))
+                Ok((
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "error": "指向测试仅支持 Windows" })),
+                ))
             }
         }
         let app = Router::new()
@@ -992,7 +1313,7 @@ fn collect(s: Studio) -> View {
         (
             "保存语音输入录音",
             tools.audio,
-            "保存原始声音和识别音频，最长 10 分钟。保活时含最多 300 毫秒预录。存满 40 次后暂停。",
+            "保存原始声音和识别音频，最长 10 分钟。保活时含最多 300 毫秒预录。自动滚动保留最近 40 次。",
         ),
     ]
     .into_iter()
@@ -1013,6 +1334,8 @@ fn collect(s: Studio) -> View {
                     value.update(|v| *v = !*v);
                     if idx == 0 {
                         persist_training_samples_enabled(value.get_untracked());
+                    } else {
+                        persist_audio_enabled(value.get_untracked());
                     }
                     sync_dev_api_runs(
                         &tools.runs.get_untracked(),
@@ -1037,7 +1360,7 @@ fn collect(s: Studio) -> View {
     let api_tok_copy = api_token.clone();
     body.child(when(active, move || {
         line(
-            "训练样本开关会持久化保存在本机；录音采集仅本次运行生效。文件均保存在本机。",
+            "训练样本与录音采集开关均会持久化保存在本机。文件均保存在本机。",
             12.,
             t.muted,
         )
@@ -1193,13 +1516,14 @@ impl Tools {
             Vec::new()
         };
         let initial_samples = persistent && developer_enabled && load_training_samples_enabled();
+        let initial_audio = persistent && developer_enabled && load_audio_enabled();
         if persistent {
             set_api_enabled(developer_enabled);
-            sync_dev_api_runs(&initial_runs, initial_samples, false);
+            sync_dev_api_runs(&initial_runs, initial_samples, initial_audio);
         }
         Self {
             samples: signal(initial_samples),
-            audio: signal(false),
+            audio: signal(initial_audio),
             permit: stored(Arc::new(AtomicBool::new(true))),
             active: signal(None),
             latest: signal(String::new()),
@@ -1221,6 +1545,28 @@ impl Tools {
             custom: signal(false),
             source: signal(String::new()),
         }
+    }
+    pub fn watch(self, s: Studio) {
+        if s.preview {
+            return;
+        }
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Run>();
+        if let Ok(mut guard) = API_RUN_TX.lock() {
+            *guard = Some(tx);
+        }
+        spawn(async move {
+            while let Some(run) = rx.recv().await {
+                if s.exiting.get() {
+                    break;
+                }
+                self.runs.update(|v| {
+                    if !v.iter().any(|existing| existing.id == run.id) {
+                        v.insert(0, run);
+                        v.truncate(200);
+                    }
+                });
+            }
+        });
     }
     pub fn collection(self) -> Option<&'static str> {
         match (self.samples.get(), self.audio.get()) {
@@ -1420,8 +1766,20 @@ impl Tools {
         }
         run.hints = hints;
         self.runs.update(|v| {
+            // 先合并本地 HTTP API 写入的新记录，避免界面听写收尾覆写丢弃 API 产出的记录。
+            if let Ok(guard) = api_snapshot().lock() {
+                for api_run in guard.runs.iter().rev() {
+                    if !v.iter().any(|existing| existing.id == api_run.id) {
+                        v.insert(0, api_run.clone());
+                    }
+                }
+            }
+            let max_id = v.iter().map(|r| r.id).max().unwrap_or(0);
+            if run.id <= max_id {
+                run.id = max_id + 1;
+            }
             v.insert(0, run);
-            v.truncate(100);
+            v.truncate(200);
         });
         let snapshot = self.runs.get_untracked();
         sync_dev_api_runs(
@@ -1989,7 +2347,7 @@ fn smart(s: Studio) -> View {
         }))
 }
 
-mod native_preview {
+pub(crate) mod native_preview {
     use super::*;
     use crate::overlay_host as host;
     use sayit_overlay_core::{
@@ -2014,8 +2372,9 @@ mod native_preview {
     static TEST_ROUND: AtomicU32 = AtomicU32::new(0);
     static ORB_TOUCHED: AtomicBool = AtomicBool::new(false);
 
-    pub(super) fn stop_all(s: Studio) {
+    pub(crate) fn stop_all(s: Studio) {
         TEST_ROUND.fetch_add(1, Ordering::AcqRel);
+        PREVIEW_INDICATOR.store(false, Ordering::Release);
         PREVIEW_ORB_MENU.store(false, Ordering::Release);
         PREVIEW_SUBTITLE.store(false, Ordering::Release);
         PREVIEW_RECORDER.store(false, Ordering::Release);
@@ -2040,6 +2399,8 @@ mod native_preview {
         let scale = (dpi as f32 / 96.0).max(1.0);
         match window {
             "indicator" => {
+                PREVIEW_INDICATOR.store(true, Ordering::Release);
+                crate::indicator::preview_style(&s.prefs.get_untracked());
                 if scene == "notice" {
                     host::post::<crate::indicator::Capsule>(IndicatorCommand::ShowNotice(
                         NOTICE_TEXT.into(),

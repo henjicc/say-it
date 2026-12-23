@@ -292,7 +292,7 @@ impl Plan {
     }
 }
 
-#[derive(Clone, Copy, Default, Debug)]
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
 pub(crate) struct Recommendation {
     pub picks: [Option<Package>; 2],
     pub footprint_mb: u64,

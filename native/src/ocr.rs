@@ -45,6 +45,11 @@ pub(crate) fn verify() -> Result<(), String> {
 }
 
 #[cfg(windows)]
+static CACHED_ENGINE: std::sync::OnceLock<
+    std::sync::Mutex<Option<(std::path::PathBuf, engine::EngineState)>>,
+> = std::sync::OnceLock::new();
+
+#[cfg(windows)]
 pub(crate) fn recognize(image: &image::DynamicImage) -> Result<Vec<OcrTextBlock>, String> {
     let (blocks, _, _) = recognize_timed(image)?;
     Ok(blocks)
@@ -54,11 +59,22 @@ pub(crate) fn recognize(image: &image::DynamicImage) -> Result<Vec<OcrTextBlock>
 pub(crate) fn recognize_timed(
     image: &image::DynamicImage,
 ) -> Result<(Vec<OcrTextBlock>, u128, u128), String> {
-    let init_start = std::time::Instant::now();
-    let model = engine::build_engine_at(&resources()?)?;
-    let init_ms = init_start.elapsed().as_millis();
+    let root = resources()?;
+    let mut guard = CACHED_ENGINE
+        .get_or_init(|| std::sync::Mutex::new(None))
+        .lock()
+        .map_err(|_| "OCR 引擎锁已损坏".to_owned())?;
+    let init_ms = if guard.as_ref().is_some_and(|(p, _)| p == &root) {
+        0u128
+    } else {
+        let model = engine::build_engine_at(&root)?;
+        let ms = model.init_ms as u128;
+        *guard = Some((root, model));
+        ms
+    };
+    let state = &guard.as_ref().expect("cached ocr engine").1;
     let ocr_start = std::time::Instant::now();
-    let blocks = engine::recognize_full_window(&model.engine, image)?;
+    let blocks = engine::recognize_full_window(&state.engine, image)?;
     let ocr_ms = ocr_start.elapsed().as_millis();
     Ok((blocks, init_ms, ocr_ms))
 }

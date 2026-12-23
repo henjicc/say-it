@@ -684,8 +684,16 @@ pub(crate) fn probe_cursor_text_for_foreground(fg_hwnd: isize) -> Option<(String
     match uia_point::pointed_by_uia(pt.x, pt.y) {
         uia_point::UiaPointResult::Found(text, _) => {
             let trimmed = text.trim();
-            (!trimmed.is_empty()).then(|| (trimmed.chars().take(200).collect(), true))
+            if !trimmed.is_empty() {
+                return Some((trimmed.chars().take(200).collect(), true));
+            }
+            None
         }
-        _ => None,
+        // 仅在非密码框/非焦点输入框的普通无文本区域（如 Canvas/PDF）做局部截图 OCR 兜底。
+        uia_point::UiaPointResult::Fallback(Some(_)) => {
+            crate::context::pointer_crop_ocr_windows(fg_hwnd, pt.x, pt.y)
+                .map(|text| (text.chars().take(200).collect(), false))
+        }
+        uia_point::UiaPointResult::FocusedInput | uia_point::UiaPointResult::Fallback(None) => None,
     }
 }

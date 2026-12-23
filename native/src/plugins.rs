@@ -912,7 +912,10 @@ impl Manager {
                 s.message.set(msg.to_owned());
             }
 
-            Err(e) => self.errors.set(vec![e]),
+            Err(e) => {
+                s.message.set(e.clone());
+                self.errors.set(vec![e]);
+            }
         }
     }
 
@@ -1129,9 +1132,10 @@ fn item(s: Studio, plugin: Connector, installed: bool, update: Option<Connector>
                         .disabled(disabled),
                     )
                     .child(
-                        tool(
+                        crate::widgets::danger_icon_button(
                             "卸载插件",
                             "M4 6h16M9 6V3h6v3m-9 0 1 15h10l1-15m-8 4v7m4-7v7",
+                            16.,
                             move || manager.open(s, Pending::Remove(current.clone())),
                         )
                         .disabled(disabled),
@@ -1511,9 +1515,10 @@ fn standalone_plugin_view(s: Studio, plugin_id: String) -> View {
                             })
                             .child({
                                 let p_rm = plugin.clone();
-                                tool(
+                                crate::widgets::danger_icon_button(
                                     "卸载插件",
                                     "M4 6h16M9 6V3h6v3m-9 0 1 15h10l1-15m-8 4v7m4-7v7",
+                                    16.,
                                     move || manager.open(s, Pending::Remove(p_rm.clone())),
                                 )
                                 .disabled(disabled)
@@ -2339,8 +2344,14 @@ pub fn dialog(s: Studio) -> View {
                         }
                         s.tab.set(1);
                     }
-                    SubmitAction::Ready(pkg) => manager.dispatch(pkg),
+                    SubmitAction::Ready(pkg) => {
+                        if matches!(pkg, Packages::Install { .. }) {
+                            s.message.set("正在解包并校验安装包…".into());
+                        }
+                        manager.dispatch(pkg);
+                    }
                     SubmitAction::LocalModelInstall { id, pkg } => {
+                        s.message.set("正在解包并校验模型包…".into());
                         if let Some(pack) = crate::packs::Pack::ALL
                             .into_iter()
                             .find(|p| p.manifest().id == id)

@@ -945,9 +945,19 @@ fn llm_group(
                             v.child(line("每百万 token 输入 / 输出", 11.5, t.subtle))
                         })
                         .child(dynamic(move || {
-                            let fetched = s
-                                .prefs
-                                .with(|p| p.models_fetched_at.get(&pid.get()).copied());
+                            let id_now = pid.get();
+                            let fetched = s.prefs.with(|p| {
+                                if is_acp {
+                                    p.custom_providers
+                                        .iter()
+                                        .find(|c| c.id == id_now)
+                                        .and_then(|c| c.acp.as_ref())
+                                        .and_then(|a| a.fetched_at)
+                                        .map(|v| v as i64)
+                                } else {
+                                    p.models_fetched_at.get(&id_now).copied()
+                                }
+                            });
                             let label = match fetched.map(format_synced_at) {
                                 Some(ts) if !ts.is_empty() => format!("上次同步 {ts}"),
                                 _ => "尚未拉取".into(),
@@ -955,24 +965,45 @@ fn llm_group(
                             view().child(line(label, 11.5, t.faint))
                         }))
                         .child(
-                            action("刷新模型", move || trigger_remote_fetch(false))
-                                .disabled(move || {
-                                    !ready() || refreshing_remote.get() || s.mode_locked()
-                                })
-                                .opacity(move || if ready() { 1.0_f32 } else { 0.45 })
-                                .child(
-                                    text(move || {
-                                        crate::i18n::t(if refreshing_remote.get() {
-                                            "刷新中…"
-                                        } else {
-                                            "刷新模型"
-                                        })
-                                        .into_owned()
+                            action("刷新模型", move || {
+                                if is_acp {
+                                    let id_now = pid.get();
+                                    if s.prefs.with_untracked(|p| {
+                                        p.custom_providers.iter().any(|c| c.id == id_now)
+                                    }) {
+                                        start_probe_acp(s, id_now);
+                                    }
+                                } else {
+                                    trigger_remote_fetch(false);
+                                }
+                            })
+                            .disabled(move || {
+                                let busy = if is_acp {
+                                    s.acp_probing.with(|set| set.contains(&pid.get()))
+                                } else {
+                                    !ready() || refreshing_remote.get()
+                                };
+                                busy || s.mode_locked()
+                            })
+                            .opacity(move || if is_acp || ready() { 1.0_f32 } else { 0.45 })
+                            .child(
+                                text(move || {
+                                    let busy = if is_acp {
+                                        s.acp_probing.with(|set| set.contains(&pid.get()))
+                                    } else {
+                                        refreshing_remote.get()
+                                    };
+                                    crate::i18n::t(if busy {
+                                        "刷新中…"
+                                    } else {
+                                        "刷新模型"
                                     })
-                                    .font_family(FONT)
-                                    .text_color(rgb(t.muted))
-                                    .text_size(px(12.)),
-                                ),
+                                    .into_owned()
+                                })
+                                .font_family(FONT)
+                                .text_color(rgb(t.muted))
+                                .text_size(px(12.)),
+                            ),
                         )
                         .child(
                             action("添加大模型", move || {
@@ -1153,9 +1184,10 @@ fn llm_group(
                     })
                     .when(user_added, |v| {
                         v.child(
-                            tool(
+                            crate::widgets::danger_icon_button(
                                 "删除手动模型",
                                 "M4 6h16M9 6V3h6v3m-9 0 1 15h10l1-15m-8 4v7m4-7v7",
+                                16.,
                                 move || {
                                     let svc_id = format!("provider:{}:{}", pid.get(), mid_del);
                                     let is_default = s.prefs.with_untracked(|p| {

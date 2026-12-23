@@ -171,7 +171,7 @@ fn result(s: Studio, model_key: String) -> View {
                         .child(when(
                             move || !error_msg().is_empty(),
                             move || {
-                                text(error_msg)
+                                text(move || crate::i18n::t(&error_msg()).into_owned())
                                     .font_family(FONT)
                                     .text_size(px(12.))
                                     .text_color(rgb(t.err))

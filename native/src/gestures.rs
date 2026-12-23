@@ -122,6 +122,34 @@ struct Trigger {
     at: Instant,
 }
 
+fn accepts_rapid_click_bounded(target: Target, position: (i32, i32), cursor_is_ibeam: bool) -> bool {
+    static IN_FLIGHT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            IN_FLIGHT.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+    if IN_FLIGHT.fetch_add(1, Ordering::AcqRel) >= 2 {
+        IN_FLIGHT.fetch_sub(1, Ordering::AcqRel);
+        return cursor_is_ibeam;
+    }
+    let (tx, rx) = mpsc::sync_channel(1);
+    if std::thread::Builder::new()
+        .name("sayit-rapid-probe".into())
+        .spawn(move || {
+            let _guard = Guard;
+            let _ = tx.send(target.accepts_rapid_click_input(position, cursor_is_ibeam));
+        })
+        .is_err()
+    {
+        IN_FLIGHT.fetch_sub(1, Ordering::AcqRel);
+        return cursor_is_ibeam;
+    }
+    rx.recv_timeout(Duration::from_millis(250))
+        .unwrap_or(cursor_is_ibeam)
+}
+
 fn recognize(rx: mpsc::Receiver<Event>, tx: tokio::sync::mpsc::UnboundedSender<Trigger>) {
     let mut shake = GestureRecognizer::default();
     let mut rapid = RapidClickRecognizer::default();
@@ -172,7 +200,7 @@ fn recognize(rx: mpsc::Receiver<Event>, tx: tokio::sync::mpsc::UnboundedSender<T
         let target = Target::foreground();
         if origin == Origin::Rapid
             && options.input_only
-            && !target.is_some_and(|v| v.accepts_rapid_click_input(position, cursor_is_ibeam))
+            && !target.is_some_and(|v| accepts_rapid_click_bounded(v, position, cursor_is_ibeam))
         {
             continue;
         }
@@ -198,6 +226,7 @@ pub fn bind(s: Studio) {
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let running = stored(false);
     effect(move || {
+        let _ = s.recheck.get();
         let next = if s.prefs.with(|p| p.needs_setup) {
             Options::default()
         } else {
@@ -212,7 +241,6 @@ pub fn bind(s: Studio) {
                 platform::stop()
             }
             running.replace(false);
-            s.prefs.update(|p| p.mouse_gesture = Options::default());
             return;
         }
         running.replace(next.active());
@@ -306,7 +334,7 @@ fn handle(s: Studio, event: Trigger) {
             )
         {
             s.stop()
-        } else {
+        } else if s.prefs.with_untracked(|p| p.orb.enabled) {
             crate::orb::show_busy_at(s, orb_pos);
         }
         return;

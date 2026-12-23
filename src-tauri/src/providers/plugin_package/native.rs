@@ -850,21 +850,14 @@ fn install_native_model_pack(
         let _ = fs::remove_dir_all(&stage);
         return Err(err);
     }
-    let displaced = if target.exists() {
-        let previous = models_root.join(format!(".replace-{}-{}", slug, Uuid::new_v4()));
-        fs::rename(&target, &previous).map_err(|e| e.to_string())?;
-        Some(previous)
-    } else {
-        None
-    };
-    if let Err(err) = fs::rename(&stage, &target) {
-        let _ = fs::remove_dir_all(&stage);
-        if let Some(previous) = displaced {
-            let _ = fs::rename(previous, &target);
+    // 先完成新清单读取与旧清单备份，再移走旧目标目录，保证任意一步出错都能无损回滚。
+    let manifest_bytes = match fs::read(extracted_dir.join("manifest.json")) {
+        Ok(b) => b,
+        Err(err) => {
+            let _ = fs::remove_dir_all(&stage);
+            return Err(err.to_string());
         }
-        return Err(err.to_string());
-    }
-    let manifest_bytes = fs::read(extracted_dir.join("manifest.json")).map_err(|e| e.to_string())?;
+    };
     let manifest_dest = models_root.join(format!("{slug}.manifest.json"));
     let old_version_dir = fs::read_to_string(&manifest_dest)
         .ok()
@@ -874,11 +867,37 @@ fn install_native_model_pack(
         .map(|ver| models_root.join(format!("{slug}-{ver}")));
     let manifest_backup = if manifest_dest.is_file() {
         let bak = models_root.join(format!(".{slug}.manifest.bak.{}", Uuid::new_v4()));
-        fs::copy(&manifest_dest, &bak).map_err(|e| e.to_string())?;
+        if let Err(err) = fs::copy(&manifest_dest, &bak) {
+            let _ = fs::remove_dir_all(&stage);
+            return Err(err.to_string());
+        }
         Some(bak)
     } else {
         None
     };
+    let displaced = if target.exists() {
+        let previous = models_root.join(format!(".replace-{}-{}", slug, Uuid::new_v4()));
+        if let Err(err) = fs::rename(&target, &previous) {
+            let _ = fs::remove_dir_all(&stage);
+            if let Some(bak) = manifest_backup {
+                let _ = fs::remove_file(bak);
+            }
+            return Err(err.to_string());
+        }
+        Some(previous)
+    } else {
+        None
+    };
+    if let Err(err) = fs::rename(&stage, &target) {
+        let _ = fs::remove_dir_all(&stage);
+        if let Some(previous) = displaced {
+            let _ = fs::rename(previous, &target);
+        }
+        if let Some(bak) = manifest_backup {
+            let _ = fs::remove_file(bak);
+        }
+        return Err(err.to_string());
+    }
     let restore_all = |displaced: Option<PathBuf>, manifest_backup: Option<PathBuf>| {
         if let Some(bak) = manifest_backup {
             let _ = fs::rename(&bak, &manifest_dest);

@@ -973,14 +973,21 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
     }
     if let Some(m) = strip_surround(
         s,
-        "纯本地已生效，但尚未安装",
+        "纯本地已生效，但未安装或未启用",
         "，对应能力已暂停且不会回落在线。",
-    ) {
+    )
+    .or_else(|| {
+        strip_surround(
+            s,
+            "纯本地已生效，但尚未安装",
+            "，对应能力已暂停且不会回落在线。",
+        )
+    }) {
         let mt = sub(m);
         return Some(pick(
             locale,
-            format!("純本機已生效，但尚未安裝{mt}，對應能力已暫停且不會回落線上。"),
-            format!("Local-Only is active, but {mt} is not installed. That feature is paused without cloud fallback."),
+            format!("純本機已生效，但未安裝或未啟用{mt}，對應能力已暫停且不會回落線上。"),
+            format!("Local-Only is active, but {mt} is not installed or enabled. That feature is paused without cloud fallback."),
         ));
     }
     if let Some((data, m)) = split_pattern(s, "润色时会将", "发送到", "，可能收费。") {
@@ -1013,12 +1020,19 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
     }
     if let Some(m) = strip_surround(
         s,
-        "当前已开启「提问时允许看屏截图」。切换为支持视觉的 ",
+        "当前已开启「提问时允许看屏截图」。切换至支持视觉的 ",
         " 后，提问时会发送当前窗口截图，帮助助手直接看懂屏幕内容。",
-    ) {
+    )
+    .or_else(|| {
+        strip_surround(
+            s,
+            "当前已开启「提问时允许看屏截图」。切换为支持视觉的 ",
+            " 后，提问时会发送当前窗口截图，帮助助手直接看懂屏幕内容。",
+        )
+    }) {
         return Some(pick(
             locale,
-            format!("目前已開啟「提問時允許看螢幕截圖」。切換為支援視覺的 {m} 後，提問時會傳送目前視窗截圖，幫助助手直接看懂螢幕內容。"),
+            format!("目前已開啟「提問時允許看螢幕截圖」。切換至支援視覺的 {m} 後，提問時會傳送目前視窗截圖，幫助助手直接看懂螢幕內容。"),
             format!("Screen Vision is enabled. Switching to vision-capable {m} will attach a screenshot of your active window when asking questions."),
         ));
     }
@@ -1239,6 +1253,14 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
             locale,
             format!("{kt}，{ht}"),
             format!("{kt}, {ht}"),
+        ));
+    }
+    if let Some(p) = s.strip_prefix("选中文字，") {
+        let pt = sub(p);
+        return Some(pick(
+            locale,
+            format!("選取文字，{pt}"),
+            format!("Select text, {pt}"),
         ));
     }
     if let Some(p) = s.strip_prefix("粘贴原文，") {
@@ -2056,6 +2078,416 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
         ));
     }
 
+    // 模型价格文案（约 ¥.../时、¥.../时、... 起）
+    if let Some(p) = strip_surround(s, "约 ", "/时") {
+        return Some(pick(
+            locale,
+            format!("約 {p}/時"),
+            format!("Approx. {p}/hr"),
+        ));
+    }
+    if let Some(p) = s.strip_suffix("/时")
+        && (p.starts_with('¥') || p.starts_with('$') || p.chars().next().is_some_and(|c| c.is_ascii_digit()))
+    {
+        return Some(pick(locale, format!("{p}/時"), format!("{p}/hr")));
+    }
+    if let Some(p) = s.strip_suffix(" 起") {
+        let pt = sub(p);
+        return Some(pick(locale, format!("{pt} 起"), format!("From {pt}")));
+    }
+
+    // 侧栏更新提示后缀
+    if let Some(lbl) = s.strip_suffix("（有可用更新）") {
+        let lt = sub(lbl);
+        return Some(pick(
+            locale,
+            format!("{lt}（有可用更新）"),
+            format!("{lt} (Updates available)"),
+        ));
+    }
+
+    // 右下角更新悬浮卡片（UpdateFloatingCard）
+    if let Some((v, extras)) = split_pattern(s, "发现软件 ", " 及 ", "更新") {
+        let parts: Vec<String> = extras
+            .split('、')
+            .map(|part| {
+                if let Some(n) = part.strip_suffix(" 个模型") {
+                    pick(locale, format!("{n} 個模型"), format!("{n} models"))
+                } else if let Some(n) = part.strip_suffix(" 个插件") {
+                    pick(locale, format!("{n} 個外掛"), format!("{n} plugins"))
+                } else {
+                    sub(part)
+                }
+            })
+            .collect();
+        let joined_hant = parts.join("、");
+        let joined_en = parts.join(" & ");
+        return Some(pick(
+            locale,
+            format!("發現軟體 {v} 及 {joined_hant}更新"),
+            format!("SayIt {v} and {joined_en} updates available"),
+        ));
+    }
+    if let Some(names) = s.strip_suffix(" 也有新版本可升级") {
+        return Some(pick(
+            locale,
+            format!("{names} 也有新版本可升級"),
+            format!("{names} also have updates available"),
+        ));
+    }
+    if let Some(v) = strip_surround(s, "软件 ", " 已就绪") {
+        return Some(pick(
+            locale,
+            format!("軟體 {v} 已就緒"),
+            format!("SayIt {v} is ready"),
+        ));
+    }
+    if let Some(sz) = s.strip_suffix(" · 点击查看更新内容并下载") {
+        return Some(pick(
+            locale,
+            format!("{sz} · 點擊檢視更新內容並下載"),
+            format!("{sz} · Click to view release notes and download"),
+        ));
+    }
+    if let Some(v) = s.strip_prefix("发现软件新版本 ") {
+        return Some(pick(
+            locale,
+            format!("發現軟體新版本 {v}"),
+            format!("New version {v} available"),
+        ));
+    }
+    if let Some((cur, sz)) = split_pattern(s, "当前 ", " · ", "") {
+        return Some(pick(
+            locale,
+            format!("目前 {cur} · {sz}"),
+            format!("Current {cur} · {sz}"),
+        ));
+    }
+    if let Some(cur) = s.strip_prefix("当前 ")
+        && cur.starts_with('v')
+    {
+        return Some(pick(
+            locale,
+            format!("目前 {cur}"),
+            format!("Current {cur}"),
+        ));
+    }
+    if let Some((name, ver)) = split_pattern(s, "", " 可更新至 ", "") {
+        return Some(pick(
+            locale,
+            format!("{name} 可更新至 {ver}"),
+            format!("{name} can update to {ver}"),
+        ));
+    }
+    if let Some((m, p)) = split_pattern(s, "", " 个本地模型与 ", " 个插件有更新") {
+        return Some(pick(
+            locale,
+            format!("{m} 個本機模型與 {p} 個外掛有更新"),
+            format!("{m} local models & {p} plugins have updates"),
+        ));
+    }
+    if let Some(n) = s.strip_suffix(" 个官方插件有更新") {
+        return Some(pick(
+            locale,
+            format!("{n} 個官方外掛有更新"),
+            format!("{n} official plugin updates available"),
+        ));
+    }
+    if let Some(n) = s.strip_suffix(" 个本地模型有更新") {
+        return Some(pick(
+            locale,
+            format!("{n} 個本機模型有更新"),
+            format!("{n} local model updates available"),
+        ));
+    }
+
+    // 在线看屏 / 软件上下文切换 & 第三方 OCR 确认
+    if let Some(m) = strip_surround(
+        s,
+        "当前同时开启了「看屏识词」与「提问时允许看屏截图」。切换默认大模型为 ",
+        " 后，听写时会发送本机识别的窗口文字，提问时会附带当前窗口截图。",
+    ) {
+        return Some(pick(
+            locale,
+            format!("目前同時開啟了「看螢幕識詞」與「提問時允許看螢幕截圖」。切換預設大型模型為 {m} 後，聽寫時會傳送本機辨識的視窗文字，提問時會附帶目前視窗截圖。"),
+            format!("Both Screen Context and Screen Vision are enabled. Switching the default model to {m} will send local window text during dictation and attach window screenshots for questions."),
+        ));
+    }
+    if let Some(m) = strip_surround(
+        s,
+        "当前已开启「软件上下文」。切换至 ",
+        " 后，提问时会将本机识别的当前窗口文字发送给该在线模型（截图不会上传）。",
+    ) {
+        return Some(pick(
+            locale,
+            format!("目前已開啟「軟體上下文」。切換至 {m} 後，提問時會將本機辨識的目前視窗文字傳送給該線上模型（截圖不會上傳）。"),
+            format!("App Context is enabled. Switching to {m} will send locally recognized window text to this cloud model when asking questions (screenshots are not uploaded)."),
+        ));
+    }
+    if let Some(m) = strip_surround(
+        s,
+        "当前已开启「软件上下文 / 看屏识词」。切换至 ",
+        " 后，本机识别的当前窗口文字会发送给该在线模型（截图不会上传）。",
+    ) {
+        return Some(pick(
+            locale,
+            format!("目前已開啟「軟體上下文 / 看螢幕識詞」。切換至 {m} 後，本機辨識的目前視窗文字會傳送給該線上模型（截圖不會上傳）。"),
+            format!("App Context / Screen Context is enabled. Switching to {m} will send locally recognized window text to this cloud model (screenshots are not uploaded)."),
+        ));
+    }
+    if let Some(lbl) = strip_surround(
+        s,
+        "选择“",
+        "”后，场景感知会把当前窗口截图发送给该第三方供应商进行识别。确认后才会保存选择并发送截图。",
+    ) {
+        return Some(pick(
+            locale,
+            format!("選擇「{lbl}」後，場景感知會把目前視窗截圖傳送給該第三方供應商進行辨識。確認後才會儲存選擇並傳送截圖。"),
+            format!("Selecting \"{lbl}\" sends active window screenshots to this third-party provider for OCR. Confirm to save this choice and allow sending screenshots."),
+        ));
+    }
+
+    // 引导向导 Agent 状态 & 快捷键占用
+    if let Some(name) = s.strip_suffix(" 已安装，需先完成登录") {
+        return Some(pick(
+            locale,
+            format!("{name} 已安裝，需先完成登入"),
+            format!("{name} is installed; please sign in first"),
+        ));
+    }
+    if let Some(name) = strip_surround(s, "已检测到 ", "，点击下方按钮登记并探测连接") {
+        return Some(pick(
+            locale,
+            format!("已偵測到 {name}，點擊下方按鈕登記並探測連線"),
+            format!("{name} detected; click below to register and test connection"),
+        ));
+    }
+    if let Some(name) = s.strip_suffix(" 需要先完成登录授权") {
+        return Some(pick(
+            locale,
+            format!("{name} 需要先完成登入授權"),
+            format!("{name} requires sign-in authorization first"),
+        ));
+    }
+    if let Some(name) = s.strip_suffix(" 未就绪，请检查安装与登录状态") {
+        return Some(pick(
+            locale,
+            format!("{name} 未就緒，請檢查安裝與登入狀態"),
+            format!("{name} is not ready; check installation and sign-in status"),
+        ));
+    }
+    if let Some(name) = s.strip_suffix(" 未返回可用模型，请检查安装状态") {
+        return Some(pick(
+            locale,
+            format!("{name} 未傳回可用模型，請檢查安裝狀態"),
+            format!("{name} returned no available models; check installation"),
+        ));
+    }
+    if let Some((key, owner)) = split_pattern(s, "快捷键「", "」已被", "占用") {
+        let ot = sub(owner);
+        return Some(pick(
+            locale,
+            format!("快速鍵「{key}」已被{ot}佔用"),
+            format!("Shortcut \"{key}\" is already used by {ot}"),
+        ));
+    }
+
+    // 离线模型包安装进度与确认文案
+    if let Some(display) = strip_surround(s, "已安装 ", "，正在下载缺失的权重文件…") {
+        return Some(pick(
+            locale,
+            format!("已安裝 {display}，正在下載缺失的權重檔案…"),
+            format!("Installed {display}; downloading missing weight files…"),
+        ));
+    }
+    if let Some(rest) = s.strip_prefix("已安装离线模型包 ") {
+        return Some(pick(
+            locale,
+            format!("已安裝離線模型套件 {rest}"),
+            format!("Installed offline model pack {rest}"),
+        ));
+    }
+    if let Some(sz) = strip_surround(
+        s,
+        "此离线包已内嵌全部模型权重（",
+        "），确认后将校验并直接安装到本地模型目录。",
+    ) {
+        return Some(pick(
+            locale,
+            format!("此離線套件已內嵌全部模型權重（{sz}），確認後將校驗並直接安裝到本機模型目錄。"),
+            format!("This offline package bundles all model weights ({sz}). Confirm to verify and install directly to the local models folder."),
+        ));
+    }
+    if let Some(sz) = strip_surround(s, "此包已内嵌部分模型权重，安装后还将下载 ", " 的缺失文件。") {
+        return Some(pick(
+            locale,
+            format!("此套件已內嵌部分模型權重，安裝後還將下載 {sz} 的缺失檔案。"),
+            format!("This package bundles partial weights; {sz} of remaining files will be downloaded after install."),
+        ));
+    }
+    if let Some(sz) = strip_surround(s, "此包仅含模型清单，还需下载 ", " 的权重文件。") {
+        return Some(pick(
+            locale,
+            format!("此套件僅含模型清單，還需下載 {sz} 的權重檔案。"),
+            format!("This package contains only the manifest; {sz} of model weights will be downloaded."),
+        ));
+    }
+
+    // 模板删除回收站、本地模型语种、添加模型弹窗标题
+    if let Some((name, oldest)) = split_pattern(
+        s,
+        "确认删除“",
+        "”吗？移入回收站后仍可找回。回收站已满，将永久清除“",
+        "”。",
+    ) {
+        return Some(pick(
+            locale,
+            format!("確認刪除「{name}」嗎？移入回收站後仍可找回。回收站已滿，將永久清除「{oldest}」。"),
+            format!("Delete \"{name}\"? You can restore it from Trash. Trash is full; \"{oldest}\" will be permanently removed."),
+        ));
+    }
+    if let Some(name) = strip_surround(s, "确认删除“", "”吗？移入回收站后仍可找回。") {
+        return Some(pick(
+            locale,
+            format!("確認刪除「{name}」嗎？移入回收站後仍可找回。"),
+            format!("Delete \"{name}\"? You can restore it from Trash."),
+        ));
+    }
+    if let Some(lang) = strip_surround(s, "本地模型不支持", "，请选择其他语言或翻译模型。") {
+        let lt = sub(lang);
+        return Some(pick(
+            locale,
+            format!("本機模型不支援{lt}，請選擇其他語言或翻譯模型。"),
+            format!("Local model does not support {lt}. Choose another language or translation model."),
+        ));
+    }
+    if let Some(pname) = s.strip_suffix(" · 添加识别模型") {
+        let pt = sub(pname);
+        return Some(pick(
+            locale,
+            format!("{pt} · 新增辨識模型"),
+            format!("{pt} · Add Speech Model"),
+        ));
+    }
+    if let Some(pname) = s.strip_suffix(" · 添加大模型") {
+        let pt = sub(pname);
+        return Some(pick(
+            locale,
+            format!("{pt} · 新增大型模型"),
+            format!("{pt} · Add LLM Model"),
+        ));
+    }
+
+    // 时间轴对齐低匹配统计
+    if let Some((total, rest)) = split_pattern(s, "共 ", " 句 · 匹配度 ", " 句偏低")
+        && let Some((ratio, low)) = rest.split_once("% · ")
+    {
+        return Some(pick(
+            locale,
+            format!("共 {total} 句 · 符合度 {ratio}% · {low} 句偏低"),
+            format!("{total} segments · {ratio}% match · {low} low"),
+        ));
+    }
+
+    // 字幕一键本地清理结果
+    if let Some(lbl) = s.strip_suffix("：未发现需要清理的内容") {
+        let lt = sub(lbl);
+        return Some(pick(
+            locale,
+            format!("{lt}：未發現需要清理的內容"),
+            format!("{lt}: nothing to clean"),
+        ));
+    }
+    if let Some((lbl, rest)) = split_pattern(s, "", "完成：调整 ", " 可撤销）")
+        && let Some((changed_part, key)) = rest.rsplit_once("（")
+    {
+        let lt = sub(lbl);
+        if let Some((changed, removed)) =
+            split_pattern(changed_part, "", " 条（移除 ", " 条空句）")
+        {
+            return Some(pick(
+                locale,
+                format!("{lt}完成：調整 {changed} 條（移除 {removed} 條空句）（{key} 可復原）"),
+                format!("{lt} complete: adjusted {changed}, removed {removed} empty ({key} to undo)"),
+            ));
+        }
+        let changed = changed_part.trim_end_matches(" 条");
+        return Some(pick(
+            locale,
+            format!("{lt}完成：調整 {changed} 條（{key} 可復原）"),
+            format!("{lt} complete: adjusted {changed} ({key} to undo)"),
+        ));
+    }
+
+    // 词库提案清理失败 / 上下文模板上限 / 测速来源 / 录音与文件保存 / 开发者试跑横幅
+    if let Some(err) = strip_surround(s, "应用建议失败：无法清理提案文件（", "）") {
+        return Some(pick(
+            locale,
+            format!("套用建議失敗：無法清理提案檔案（{err}）"),
+            format!("Failed to apply proposal: could not remove proposal file ({err})"),
+        ));
+    }
+    if let Some(max) = strip_surround(s, "上下文模板已接近 ", " 字符上限") {
+        return Some(pick(
+            locale,
+            format!("上下文範本已接近 {max} 字元上限"),
+            format!("Context template is approaching the {max}-character limit"),
+        ));
+    }
+    if let Some(rest) = s.strip_prefix("最近听写来源：") {
+        if let Some((app, scene)) = rest.split_once(" · 场景：") {
+            let at = sub(app);
+            let st = sub(scene);
+            return Some(pick(
+                locale,
+                format!("最近聽寫來源：{at} · 場景：{st}"),
+                format!("Last dictation source: {at} · Scene: {st}"),
+            ));
+        }
+        let at = sub(rest);
+        return Some(pick(
+            locale,
+            format!("最近聽寫來源：{at}"),
+            format!("Last dictation source: {at}"),
+        ));
+    }
+    if let Some((filename, warning)) = split_pattern(s, "录音已保存（", "），", "") {
+        let wt = sub(warning);
+        return Some(pick(
+            locale,
+            format!("錄音已儲存（{filename}），{wt}"),
+            format!("Recording saved ({filename}), {wt}"),
+        ));
+    }
+    if let Some(name) = s.strip_prefix("已保存到 ") {
+        return Some(pick(
+            locale,
+            format!("已儲存到 {name}"),
+            format!("Saved to {name}"),
+        ));
+    }
+    if let Some((tpl, model)) = split_pattern(
+        s,
+        "当前模板「",
+        "」· 模型「",
+        "」（云端请求可能产生费用）。",
+    ) {
+        return Some(pick(
+            locale,
+            format!("目前範本「{tpl}」· 模型「{model}」（雲端請求可能產生費用）。"),
+            format!("Template \"{tpl}\" · Model \"{model}\" (cloud requests may incur fees)."),
+        ));
+    }
+    if let Some((tpl, model)) =
+        split_pattern(s, "当前模板「", "」· 模型「", "」，仅在本机运行。")
+    {
+        return Some(pick(
+            locale,
+            format!("目前範本「{tpl}」· 模型「{model}」，僅在本機執行。"),
+            format!("Template \"{tpl}\" · Model \"{model}\", running locally only."),
+        ));
+    }
+
     // 常见前缀错误 / 状态消息（"<中文前缀>：<详情>"）
     const ERROR_PREFIXES: &[(&str, &str, &str)] = &[
         ("同步失败：", "同步失敗：", "Sync failed: "),
@@ -2255,6 +2687,59 @@ mod tests {
             t_for(Locale::En, "快捷键「Ctrl+Shift+D」（按住）与全局听写冲突"),
             "Shortcut \"Ctrl+Shift+D\" (Hold) conflicts with Global Dictation"
         );
+        // D6 定价、D11 侧栏更新后缀、D12 修复规则、D13 更新浮卡、D15 动态提示
+        assert_eq!(t_for(Locale::En, "约 ¥0.36/时"), "Approx. ¥0.36/hr");
+        assert_eq!(t_for(Locale::ZhHant, "约 ¥0.36/时"), "約 ¥0.36/時");
+        assert_eq!(t_for(Locale::En, "¥1.2/时"), "¥1.2/hr");
+        assert_eq!(t_for(Locale::En, "¥0.5 / ¥2 起"), "From ¥0.5 / ¥2");
+        assert_eq!(t_for(Locale::En, "本地免费"), "Local Free");
+        assert_eq!(t_for(Locale::En, "系统内置"), "System Built-in");
+        assert_eq!(
+            t_for(Locale::En, "设置（有可用更新）"),
+            "Settings (Updates available)"
+        );
+        assert_eq!(
+            t_for(
+                Locale::En,
+                "纯本地已生效，但未安装或未启用本地语音识别，对应能力已暂停且不会回落在线。"
+            ),
+            "Local-Only is active, but Local ASR is not installed or enabled. That feature is paused without cloud fallback."
+        );
+        assert_eq!(
+            t_for(
+                Locale::En,
+                "当前已开启「提问时允许看屏截图」。切换至支持视觉的 GPT-4o 后，提问时会发送当前窗口截图，帮助助手直接看懂屏幕内容。"
+            ),
+            "Screen Vision is enabled. Switching to vision-capable GPT-4o will attach a screenshot of your active window when asking questions."
+        );
+        assert_eq!(
+            t_for(Locale::En, "发现软件 v2.3.0 及 1 个模型、2 个插件更新"),
+            "SayIt v2.3.0 and 1 models & 2 plugins updates available"
+        );
+        assert_eq!(
+            t_for(Locale::En, "2 个本地模型与 1 个插件有更新"),
+            "2 local models & 1 plugins have updates"
+        );
+        assert_eq!(
+            t_for(Locale::En, "快捷键「Alt+Q」已被「智能助手」占用"),
+            "Shortcut \"Alt+Q\" is already used by \"Voice Assistant\""
+        );
+        assert_eq!(
+            t_for(Locale::En, "选中文字，按一下 Ctrl+E"),
+            "Select text, Press Ctrl+E"
+        );
+        assert_eq!(
+            t_for(Locale::En, "共 10 句 · 匹配度 75% · 2 句偏低"),
+            "10 segments · 75% match · 2 low"
+        );
+        assert_eq!(
+            t_for(
+                Locale::En,
+                "当前模板「日常」· 模型「DeepSeek」（云端请求可能产生费用）。"
+            ),
+            "Template \"日常\" · Model \"DeepSeek\" (cloud requests may incur fees)."
+        );
+        assert_eq!(t_for(Locale::En, "听写失败"), "Dictation Failed");
         // 未知用户内容原样保留
         assert_eq!(
             t_for(Locale::En, "明天下午三点在会议室讨论"),

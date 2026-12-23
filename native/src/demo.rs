@@ -842,7 +842,9 @@ pub fn live_capsule(s: Studio) -> View {
 }
 fn live_scene(s: Studio, tab: usize, clock: AnimatedValue, shake: bool, direct: bool) -> View {
     let t = theme();
-    let busy = move || s.busy.get().is_some_and(|v| v.0 == Page::Dictation);
+    let busy = move || {
+        s.busy.get().is_some_and(|v| v.0 == Page::Dictation) && s.output.get().is_none()
+    };
     let text = s.draft.text;
     let external = s.output.get_untracked().is_some();
     let prompt = shortcuts::prompt(s);
@@ -1460,8 +1462,6 @@ pub fn caption_style(s: Studio) -> application::CaptionStyle {
     let mut style = s.prefs.with(|p| p.style.clone());
     if s.interpreting.sync.get() {
         style.translate = true;
-    } else if s.translation_error.get() {
-        style.translate = false
     }
     style
 }

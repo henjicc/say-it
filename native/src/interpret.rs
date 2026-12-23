@@ -368,6 +368,27 @@ fn settings(s: Studio, pro: bool) -> View {
                     .child(guide_button(s, false)),
             )
         })
+        .child(dynamic(move || {
+            if s.interpreting.active.get() {
+                return view();
+            }
+            let err = s.interpreting.last_error.get();
+            if err.trim().is_empty() {
+                return view();
+            }
+            view()
+                .mt(px(8.))
+                .px(px(12.))
+                .py(px(8.))
+                .rounded(px(8.))
+                .border_1()
+                .border_color(rgb(blend(t.bg, t.err, 36)))
+                .bg(rgb(blend(t.bg, t.err, 12)))
+                .child(
+                    line(err, 12.5, t.err)
+                        .line_height(nsh_core::LineHeight::Multiple(1.5)),
+                )
+        }))
         .child(section("声音与翻译").pt(px(if pro { 0. } else { 20. })))
         .child(field(s, Model))
         .child(dynamic(move || {
@@ -643,7 +664,7 @@ pub fn stage(s: Studio, compact: bool) -> View {
                   format!("{:02}:{:02}", secs / 60, secs % 60)
               });
               view().flex_row().items_center().gap(px(8.)).child(view().w(px(8.)).h(px(8.)).rounded_full().bg(rgb(dot_color)))
-               .child(line(status,13.,t.fg).font_weight(FontWeight::MEDIUM))
+               .child(line(status,13.,if has_err { t.err } else { t.fg }).font_weight(FontWeight::MEDIUM))
                .when(count.get()>0,|v|v.child(line(format!("·  {} 句",count.get()),12.,t.subtle)))
                .when_some(dur, |v, d| v.child(line(format!("·  {d}"), 12., t.subtle)))
           }))

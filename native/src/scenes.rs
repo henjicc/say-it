@@ -299,7 +299,7 @@ impl Editor {
                         .child(line(other.name(), 11., t.muted)),
                     )
                     .child(
-                        tool("移出名单（归入通用）", CLOSE, move || {
+                        crate::widgets::danger_icon_button("移出名单（归入通用）", CLOSE, 16., move || {
                             self.assign(&remove, Group::General)
                         })
                         .on_focus(move || focused.set(true))

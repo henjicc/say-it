@@ -34,7 +34,10 @@ struct Document {
 pub struct Manifest {
     pub id: String,
     pub name: String,
+    #[serde(default)]
+    pub description: String,
     pub version: String,
+    #[serde(default)]
     models: Vec<Capability>,
     #[serde(rename = "modelPack")]
     pub data: Data,
@@ -189,7 +192,7 @@ fn is_safe_pack_segment(segment: &str) -> bool {
         && !segment.contains("..")
         && segment
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'+'))
 }
 
 /// 严格匹配指定模型包的目录名，防止如 `cohere-transcribe-2.0` 与 `cohere-transcribe-2.0-nano` 前缀碰撞。
@@ -294,7 +297,7 @@ pub(crate) fn partial_path(target: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
-fn scan_extra_installed() -> BTreeMap<String, String> {
+fn scan_extra_manifests() -> BTreeMap<String, OnlineModelUpdate> {
     let mut out = BTreeMap::new();
     let Some(root) = model_packs_root() else {
         return out;
@@ -329,10 +332,38 @@ fn scan_extra_installed() -> BTreeMap<String, String> {
                 .is_ok_and(|m| m.is_file() && m.len() == f.size_bytes)
         });
         if complete {
-            out.insert(manifest.id, manifest.version);
+            let size_bytes = manifest.data.files.iter().map(|f| f.size_bytes).sum();
+            let display_name = if manifest.name.trim().is_empty() {
+                manifest.id.clone()
+            } else {
+                manifest.name.clone()
+            };
+            let description = if manifest.description.trim().is_empty() {
+                format!("本地模型包（{}）", manifest.data.engine)
+            } else {
+                manifest.description.clone()
+            };
+            out.insert(
+                manifest.id.clone(),
+                OnlineModelUpdate {
+                    id: manifest.id,
+                    name: display_name,
+                    description,
+                    version: manifest.version,
+                    size_bytes,
+                    notes: String::new(),
+                },
+            );
         }
     }
     out
+}
+
+fn scan_extra_installed() -> BTreeMap<String, String> {
+    scan_extra_manifests()
+        .into_iter()
+        .map(|(id, info)| (id, info.version))
+        .collect()
 }
 
 impl Pack {
@@ -991,6 +1022,7 @@ pub struct Manager {
     pub errors: Signal<BTreeMap<Pack, String>>,
     pub online_updates: Signal<BTreeMap<String, OnlineModelUpdate>>,
     pub extra_installed: Signal<BTreeMap<String, String>>,
+    extra_manifests: Signal<BTreeMap<String, OnlineModelUpdate>>,
     pub extra_progress: Signal<BTreeMap<String, (u64, u64)>>,
     pub extra_errors: Signal<BTreeMap<String, String>>,
     pub partial_rev: Signal<u64>,
@@ -1014,6 +1046,7 @@ impl Manager {
             errors: signal(BTreeMap::new()),
             online_updates: signal(BTreeMap::new()),
             extra_installed: signal(BTreeMap::new()),
+            extra_manifests: signal(BTreeMap::new()),
             extra_progress: signal(BTreeMap::new()),
             extra_errors: signal(BTreeMap::new()),
             partial_rev: signal(0),
@@ -1028,12 +1061,14 @@ impl Manager {
         if persist {
             let _ = crate::settings_ext::effective_data_dir();
             manager.extra_installed.set(scan_extra_installed());
+            manager.extra_manifests.set(scan_extra_manifests());
             manager.refresh_online_catalog();
         }
         manager
     }
     pub fn refresh_extra_installed(self) {
         self.extra_installed.set(scan_extra_installed());
+        self.extra_manifests.set(scan_extra_manifests());
     }
     pub fn any_active(self) -> bool {
         !self.active.with(Vec::is_empty) || !self.extra_progress.with(BTreeMap::is_empty)
@@ -1093,12 +1128,37 @@ impl Manager {
             .collect()
     }
     pub fn extra_catalog_packs(self) -> Vec<OnlineModelUpdate> {
+        // 合并远端目录与本机已安装的离线/第三方模型包，确保断网或离线导入的额外模型包始终可见、可启停、可卸载。
+        let mut merged = BTreeMap::<String, OnlineModelUpdate>::new();
+        let installed_ids = self.extra_installed.get();
+        if !installed_ids.is_empty() {
+            let local_manifests = self.extra_manifests.get();
+            for (id, ver) in installed_ids {
+                if let Some(info) = local_manifests.get(&id) {
+                    merged.insert(id, info.clone());
+                } else {
+                    merged.insert(
+                        id.clone(),
+                        OnlineModelUpdate {
+                            id: id.clone(),
+                            name: id,
+                            description: String::new(),
+                            version: ver,
+                            size_bytes: 0,
+                            notes: String::new(),
+                        },
+                    );
+                }
+            }
+        }
         self.online_updates.with(|map| {
-            map.values()
-                .filter(|u| !Pack::ALL.into_iter().any(|p| p.manifest().id == u.id))
-                .cloned()
-                .collect()
-        })
+            for u in map.values() {
+                if !Pack::ALL.into_iter().any(|p| p.manifest().id == u.id) {
+                    merged.insert(u.id.clone(), u.clone());
+                }
+            }
+        });
+        merged.into_values().collect()
     }
     pub fn visible_extra_updates(self, p: &Preferences) -> Vec<(String, OnlineModelUpdate)> {
         self.extra_installed.with(|inst| {

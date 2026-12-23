@@ -469,6 +469,15 @@ impl Record {
     pub fn edit_with_learning(&mut self, next: String, allow_learning: bool) {
         self.apply_edit_inner(next, "keyboard", "high", allow_learning, false);
     }
+    pub fn edit_observed(
+        &mut self,
+        next: String,
+        source: &str,
+        confidence: &str,
+        allow_learning: bool,
+    ) {
+        self.apply_edit_inner(next, source, confidence, allow_learning, false);
+    }
     pub fn edit_manual(&mut self, next: String, allow_learning: bool) {
         self.apply_edit_inner(next, "manual", "confirmed", allow_learning, true);
     }
@@ -526,6 +535,8 @@ impl Record {
                     .collect();
                 self.learning = if manual_confirm && !self.pairs.is_empty() {
                     Learning::Active
+                } else if confidence == "medium" {
+                    Learning::Pending
                 } else if !self.pairs.is_empty() {
                     Learning::Candidate
                 } else {
@@ -969,6 +980,8 @@ impl History {
         self,
         record_id: Uuid,
         final_text: String,
+        source: String,
+        confidence: String,
         allow_learning: bool,
         message: Signal<String>,
     ) {
@@ -978,7 +991,22 @@ impl History {
         };
         let applied_ids = items[idx].applied_rule_ids.clone();
         let app_name = items[idx].app_name.clone();
-        items[idx].edit_with_learning(final_text.clone(), allow_learning);
+        let eff_source = if source.trim().is_empty() {
+            "keyboard"
+        } else {
+            source.as_str()
+        };
+        let eff_confidence = if confidence.trim().is_empty() {
+            "high"
+        } else {
+            confidence.as_str()
+        };
+        items[idx].edit_observed(
+            final_text.clone(),
+            eff_source,
+            eff_confidence,
+            allow_learning,
+        );
         let save = !items[idx].transient;
         let candidate_pairs = items[idx].pairs.clone();
         let created_at = items[idx].created_at;
@@ -1006,24 +1034,34 @@ impl History {
             }
         }
 
-        let repeated = allow_learning
-            && !candidate_pairs.is_empty()
-            && items.iter().enumerate().any(|(i, other)| {
-                i != idx
-                    && candidate_pairs
-                        .iter()
-                        .all(|pair| other.pairs.contains(pair))
-            });
-        if repeated {
+        // 仅高置信度捕获按单个词对独立统计跨记录重复次数，中置信度留待用户在历史页手动确认。
+        let repeated_pairs: Vec<(String, String)> =
+            if allow_learning && eff_confidence == "high" && !candidate_pairs.is_empty() {
+                candidate_pairs
+                    .iter()
+                    .filter(|pair| {
+                        items.iter().enumerate().any(|(i, other)| {
+                            i != idx
+                                && other.final_text_confidence != "medium"
+                                && other.learning != Learning::Rejected
+                                && other.pairs.contains(pair)
+                        })
+                    })
+                    .cloned()
+                    .collect()
+            } else {
+                Vec::new()
+            };
+        if !repeated_pairs.is_empty() {
             items[idx].learning = Learning::Active;
         }
         if !self.commit(items, save, message) {
             return;
         }
-        if repeated {
+        if !repeated_pairs.is_empty() {
             self.upsert_learned_rule(
                 record_id,
-                candidate_pairs,
+                repeated_pairs,
                 &app_name,
                 "observed",
                 true,
@@ -1267,18 +1305,20 @@ impl History {
         let mut items = self.items.get_untracked();
         let mut write = false;
         let mut audio_to_remove = String::new();
+        let mut removed_pairs: Vec<(String, String)> = Vec::new();
         items.retain(|entry| {
             let hit = id == entry.id;
             if hit {
                 write |= !entry.transient;
                 audio_to_remove.clone_from(&entry.audio_file);
+                removed_pairs.extend(entry.pairs.iter().cloned());
             }
             !hit
         });
         let mut rules = self.learned.get_untracked();
-        let before_rules = rules.len();
-        rules.retain(|r| r.record_id != Some(id) && r.id != id);
-        if rules.len() != before_rules && !self.save_learned(&rules, write, message) {
+        let (rules_changed, downgraded_ids) =
+            recompute_learned_rules_after_delete(&mut rules, id, &removed_pairs, &mut items);
+        if rules_changed && !self.save_learned(&rules, write, message) {
             return false;
         }
         if write && self.writable {
@@ -1287,12 +1327,17 @@ impl History {
                     message.set(format!("删除历史失败：{e}"));
                     return false;
                 }
+                for did in &downgraded_ids {
+                    if let Some(rec) = items.iter().find(|r| r.id == *did && !r.transient) {
+                        let _ = crate::history_db::upsert_record(&dir, rec);
+                    }
+                }
             }
             self.items.set(items);
         } else if !self.commit(items, write, message) {
             return false;
         }
-        if rules.len() != before_rules {
+        if rules_changed {
             self.learned.set(rules);
         }
         delete_history_wav(&audio_to_remove);
@@ -1333,15 +1378,116 @@ impl History {
     }
 }
 
+fn recompute_learned_rules_after_delete(
+    rules: &mut Vec<LearnedRule>,
+    deleted_id: Uuid,
+    removed_pairs: &[(String, String)],
+    remaining: &mut [Record],
+) -> (bool, Vec<Uuid>) {
+    let mut changed = false;
+    let mut downgraded = Vec::<Uuid>::new();
+    let mut idx = 0;
+    while idx < rules.len() {
+        if rules[idx].id == deleted_id {
+            rules.remove(idx);
+            changed = true;
+            continue;
+        }
+        // 纯手动创建且未绑定历史记录的规则不随历史记录删除而被移除。
+        if rules[idx].origin == "manual" && rules[idx].record_id.is_none() {
+            idx += 1;
+            continue;
+        }
+        let primary_pair = rules[idx].pairs.first().cloned();
+        let affected = rules[idx].record_id == Some(deleted_id)
+            || primary_pair
+                .as_ref()
+                .is_some_and(|pair| removed_pairs.contains(pair));
+        if !affected {
+            idx += 1;
+            continue;
+        }
+        let Some(pair) = primary_pair else {
+            rules.remove(idx);
+            changed = true;
+            continue;
+        };
+        let supporting: Vec<(Uuid, String, bool)> = remaining
+            .iter()
+            .filter(|e| {
+                e.final_text_confidence != "medium"
+                    && e.learning != Learning::Rejected
+                    && e.pairs.contains(&pair)
+            })
+            .map(|e| {
+                let is_conf = e.final_text_confidence == "confirmed"
+                    || (e.learning == Learning::Active && e.final_text_source == "manual");
+                (e.id, e.app_name.clone(), is_conf)
+            })
+            .collect();
+        let evidence = supporting.len() as u32;
+        let confirmed = supporting.iter().filter(|(_, _, c)| *c).count() as u32;
+        let survives = confirmed >= 1 || evidence >= 2;
+        if !survives {
+            rules.remove(idx);
+            changed = true;
+            // 规则降级移除后，将仍留在历史表中依赖该词对的非确认观察记录同步降回 Candidate，
+            // 避免 active_rules_for_app 从 items 回退扫描时让规则僵尸复活。
+            for rec in remaining.iter_mut() {
+                if rec.learning == Learning::Active
+                    && rec.final_text_confidence != "confirmed"
+                    && rec.final_text_source != "manual"
+                    && rec.pairs.contains(&pair)
+                {
+                    rec.learning = Learning::Candidate;
+                    if !downgraded.contains(&rec.id) {
+                        downgraded.push(rec.id);
+                    }
+                }
+            }
+            continue;
+        }
+        let rule = &mut rules[idx];
+        let prev_ev = rule.evidence_count;
+        let prev_conf = rule.confirmed_count;
+        let prev_rid = rule.record_id;
+        rule.evidence_count = evidence.max(1);
+        rule.confirmed_count = confirmed;
+        if rule.record_id == Some(deleted_id) {
+            rule.record_id = supporting.first().map(|(rid, _, _)| *rid);
+        }
+        let mut next_apps: Vec<String> = Vec::new();
+        for (_, app_raw, _) in &supporting {
+            let app = app_raw.trim();
+            if !app.is_empty() && !next_apps.iter().any(|a| a.eq_ignore_ascii_case(app)) {
+                next_apps.push(app.to_owned());
+            }
+        }
+        if rule.seen_apps != next_apps {
+            rule.seen_apps = next_apps;
+            changed = true;
+        }
+        if rule.evidence_count != prev_ev
+            || rule.confirmed_count != prev_conf
+            || rule.record_id != prev_rid
+        {
+            changed = true;
+        }
+        idx += 1;
+    }
+    (changed, downgraded)
+}
+
 fn deletion(s: Studio, id: Uuid) -> View {
     let confirming = signal(false);
     view()
         .flex_row()
         .items_center()
         .gap(px(4.))
-        .child(tool(
+        .child(crate::widgets::danger_icon_text_button(
             "删除",
             "M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15M10 10v7m4-7v7",
+            14.,
             move || confirming.set(true),
         ))
         .child(dynamic(move || {
@@ -1371,23 +1517,14 @@ fn danger_confirm_action(
     confirm_label: &'static str,
     on_confirm: impl Fn() + Copy + 'static,
 ) -> View {
-    let t = theme();
     let confirming = signal(false);
     view()
         .flex_row()
         .items_center()
         .gap(px(6.))
-        .child(
-            action(button_label, move || confirming.set(true))
-                .h(px(28.))
-                .px(px(10.))
-                .rounded(px(6.))
-                .border_1()
-                .border_color(rgba((t.err << 8) | 0x55))
-                .bg(rgba((t.err << 8) | 0x16))
-                .hover(move |v| v.bg(rgba((t.err << 8) | 0x24)))
-                .child(line(button_label, 12., t.err)),
-        )
+        .child(crate::widgets::danger_hover_button(button_label, move || {
+            confirming.set(true)
+        }))
         .child(dynamic(move || {
             if !confirming.get() {
                 return view().into_element();
@@ -2763,5 +2900,58 @@ mod tests {
         assert_eq!(totals.chars, 8);
         assert_eq!(totals.spoken_ms, 2_000);
         assert!(totals.format_line().contains("成功 1 次"));
+    }
+
+    #[test]
+    fn observed_medium_confidence_waits_for_confirmation_and_delete_recomputes_rules() {
+        let mut r1 = Record::new("语音输入", "已完成", "请发给侧试组".into());
+        r1.app_name = "Code.exe".into();
+        r1.edit_observed("请发给测试组".into(), "click", "medium", true);
+        assert_eq!(r1.learning, Learning::Pending);
+        assert_eq!(r1.final_text_confidence, "medium");
+        assert_eq!(r1.final_text_source, "click");
+        assert!(!r1.pairs.is_empty());
+
+        let make_high = |app: &str| {
+            let mut r = Record::new("语音输入", "已完成", "请发给侧试组".into());
+            r.app_name = app.into();
+            r.edit_observed("请发给测试组".into(), "keyboard", "high", true);
+            assert_eq!(r.final_text_confidence, "high");
+            assert!(!r.pairs.is_empty());
+            r
+        };
+        let a = make_high("Code.exe");
+        let b = make_high("WeChat.exe");
+        let mut c = make_high("Notes.exe");
+        c.learning = Learning::Active;
+        let pair = a.pairs[0].clone();
+        let mut rules = vec![LearnedRule {
+            id: Uuid::new_v4(),
+            record_id: Some(a.id),
+            origin: "observed".into(),
+            pairs: vec![pair.clone()],
+            evidence_count: 3,
+            confirmed_count: 0,
+            seen_apps: vec!["Code.exe".into(), "WeChat.exe".into(), "Notes.exe".into()],
+            ..Default::default()
+        }];
+        // 删除 3 条中的第 1 条，仍剩 2 条支撑证据：规则应保留并重绑定 record_id。
+        let mut rem_two = vec![b.clone(), c.clone()];
+        let (changed, downgraded_1) =
+            recompute_learned_rules_after_delete(&mut rules, a.id, &[pair.clone()], &mut rem_two);
+        assert!(changed);
+        assert!(downgraded_1.is_empty());
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].evidence_count, 2);
+        assert_eq!(rules[0].record_id, Some(b.id));
+
+        // 再删 1 条后仅剩 1 条未确认观察证据：规则被移除且剩余记录降级为 Candidate，防止僵尸复活。
+        let mut rem_one = vec![c];
+        let (changed2, downgraded_2) =
+            recompute_learned_rules_after_delete(&mut rules, b.id, &[pair], &mut rem_one);
+        assert!(changed2);
+        assert!(rules.is_empty());
+        assert_eq!(rem_one[0].learning, Learning::Candidate);
+        assert_eq!(downgraded_2, vec![rem_one[0].id]);
     }
 }

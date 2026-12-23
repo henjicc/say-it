@@ -941,6 +941,29 @@ pub fn format_key(key: &str) -> String {
     }
 }
 
+pub(crate) fn refresh_macos_after_permission() {
+    #[cfg(target_os = "macos")]
+    macos::refresh_tap_after_permission();
+}
+
+fn format_modifier_preview(parts: &[String], os: Os) -> String {
+    parts
+        .iter()
+        .map(|v| match (os, v.as_str()) {
+            (Os::MacOs, "ctrl") => "⌃",
+            (Os::MacOs, "alt") => "⌥",
+            (Os::MacOs, "cmd") => "⌘",
+            (Os::MacOs, _) => "⇧",
+            (_, "ctrl") => "Ctrl",
+            (_, "alt") => "Alt",
+            (_, "cmd") => "Win",
+            (_, _) => "Shift",
+        })
+        .collect::<Vec<_>>()
+        .join(if os == Os::MacOs { "" } else { " + " })
+        + if os == Os::MacOs { "…" } else { " + …" }
+}
+
 pub(crate) fn label(key: &str) -> String {
     if key.trim().is_empty() {
         return "点击设置".into();
@@ -1483,24 +1506,34 @@ pub fn profile_recorder(
             }
         }
         if matches!(key, "Control" | "Meta" | "Shift" | "Alt") {
-            preview.set(
-                parts
-                    .into_iter()
-                    .map(|v| match v.as_str() {
-                        "ctrl" => "Ctrl",
-                        "alt" => "Alt",
-                        "cmd" => "Cmd",
-                        _ => "Shift",
-                    })
-                    .collect::<Vec<_>>()
-                    .join(" + ")
-                    + " + …",
-            );
+            preview.set(format_modifier_preview(&parts, host_os()));
             return;
         }
         parts.push(normalize_recorded_dom_key(key, e.code.as_ref()));
         on_save(parts.join("+").to_ascii_lowercase());
         cancel();
+    };
+    let up = move |e: &KeyEvent| {
+        if !active.get_untracked() {
+            return;
+        }
+        let m = e.modifiers;
+        let mut parts = Vec::<String>::new();
+        for (held, name) in [
+            (m.ctrl, "ctrl"),
+            (m.alt, "alt"),
+            (m.shift, "shift"),
+            (m.cmd, "cmd"),
+        ] {
+            if held {
+                parts.push(name.into());
+            }
+        }
+        preview.set(if parts.is_empty() {
+            String::new()
+        } else {
+            format_modifier_preview(&parts, host_os())
+        });
     };
     view()
         .flex_row()
@@ -1541,6 +1574,7 @@ pub fn profile_recorder(
             })
             .element_ref(&anchor)
             .on_key_down(down)
+            .on_key_up(up)
             .on_blur(cancel)
             .disabled(disabled)
             .h(px(28.))
@@ -1728,7 +1762,9 @@ fn start_win_hotkey_task(s: Studio) {
                     }
                 }
                 crate::win_hotkey::Event::SubtitleToggle => {
-                    if s.modal.get_untracked().is_some() {
+                    if s.recording_key.get_untracked().is_some()
+                        || s.modal.get_untracked() == Some(crate::onboarding::DIALOG)
+                    {
                         continue;
                     }
                     match s.busy.get_untracked() {
@@ -1972,7 +2008,9 @@ pub fn bind(s: Studio, global: bool) {
                                 }
                             }
                             macos::TapEvent::SubtitleToggle => {
-                                if s.modal.get_untracked().is_some() {
+                                if s.recording_key.get_untracked().is_some()
+                                    || s.modal.get_untracked() == Some(crate::onboarding::DIALOG)
+                                {
                                     continue;
                                 }
                                 match s.busy.get_untracked() {
@@ -2023,9 +2061,11 @@ pub fn bind(s: Studio, global: bool) {
         let profiles = computed(move || s.prefs.with(|p| p.profiles.clone()));
         let setup_pending = computed(move || s.prefs.with(|p| p.needs_setup));
         effect(move || {
+            let _ = s.recheck.get();
             let onboarding_open = s.modal.get() == Some(crate::onboarding::DIALOG);
-            if s.recording_key.get().is_some() || onboarding_open || setup_pending.get() {
-                if global && (onboarding_open || setup_pending.get()) {
+            let recording = s.recording_key.get().is_some();
+            if recording || onboarding_open || setup_pending.get() {
+                if global {
                     let _ = macos::configure(&[], &[], None);
                 }
                 return;
@@ -2345,6 +2385,14 @@ pub fn assistant_row(s: Studio, index: usize, title: &str) -> View {
     )
 }
 
+pub fn assistant_guide_recorder(
+    s: Studio,
+    index: usize,
+    guide_presets: &'static [&'static str],
+) -> View {
+    recorder_inner(s, Shortcuts::LIMIT + index, true, Some(guide_presets))
+}
+
 pub fn guide_key(key: &str) -> String {
     if key.trim().is_empty() {
         "未设置".into()
@@ -2432,6 +2480,8 @@ pub fn guide(s: Studio) -> View {
         )
         .child(when(
             move || {
+                let _ = s.recheck.get();
+                let _ = s.foreground.get();
                 cfg!(target_os = "macos")
                     && is_caps_lock_token(&selected.get())
                     && !crate::onboarding::mac_perm::input_monitoring_granted()
@@ -2462,6 +2512,15 @@ pub fn guide(s: Studio) -> View {
 }
 
 fn recorder(s: Studio, i: usize, guide: bool) -> View {
+    recorder_inner(s, i, guide, None)
+}
+
+fn recorder_inner(
+    s: Studio,
+    i: usize,
+    guide: bool,
+    assistant_presets: Option<&'static [&'static str]>,
+) -> View {
     let t = theme();
     let anchor = element_ref();
     let active = computed(move || s.recording_key.get() == Some(i));
@@ -2501,16 +2560,36 @@ fn recorder(s: Studio, i: usize, guide: bool) -> View {
     });
     let save = move |key: String| {
         if i >= Shortcuts::LIMIT {
-            let (mut keys, mut caption) = s
-                .prefs
-                .with_untracked(|p| (p.assistant_keys.clone(), p.caption_key.clone()));
+            let (mut keys, mut holds, mut caption) = s.prefs.with_untracked(|p| {
+                (
+                    p.assistant_keys.clone(),
+                    p.assistant_holds,
+                    p.caption_key.clone(),
+                )
+            });
             if i == CAPTION_KEY {
                 caption = key;
             } else {
-                keys[i - Shortcuts::LIMIT] = key;
+                let slot = i - Shortcuts::LIMIT;
+                keys[slot] = key;
+                // 引导第 7 步固定按一下模式；macOS 助手按键改录为 Caps Lock 时亦自动切回「按一下」。
+                if assistant_presets.is_some()
+                    || (host_os() == Os::MacOs
+                        && holds[slot]
+                        && keys[slot].eq_ignore_ascii_case("capslock"))
+                {
+                    holds[slot] = false;
+                }
             }
             match s.prefs.with_untracked(|p| {
-                validate_hotkeys(&p.shortcuts, &keys, &caption, &p.profiles, host_os())
+                validate_hotkeys_with_holds(
+                    &p.shortcuts,
+                    &keys,
+                    &holds,
+                    &caption,
+                    &p.profiles,
+                    host_os(),
+                )
             }) {
                 Err(e) => {
                     s.shortcut_conflict.set(Some(e));
@@ -2519,6 +2598,7 @@ fn recorder(s: Studio, i: usize, guide: bool) -> View {
                 Ok(()) => {
                     s.prefs.update(|p| {
                         p.assistant_keys = keys;
+                        p.assistant_holds = holds;
                         p.caption_key = caption;
                     });
                     s.message.set(String::new());
@@ -2587,23 +2667,33 @@ fn recorder(s: Studio, i: usize, guide: bool) -> View {
             }
         }
         if matches!(key, "Control" | "Meta" | "Shift" | "Alt") {
-            preview.set(
-                parts
-                    .into_iter()
-                    .map(|v| match v.as_str() {
-                        "ctrl" => "Ctrl",
-                        "alt" => "Alt",
-                        "cmd" => "Cmd",
-                        _ => "Shift",
-                    })
-                    .collect::<Vec<_>>()
-                    .join(" + ")
-                    + " + …",
-            );
+            preview.set(format_modifier_preview(&parts, host_os()));
             return;
         }
         parts.push(normalize_recorded_dom_key(key, e.code.as_ref()));
         save(parts.join("+").to_ascii_lowercase());
+    };
+    let up = move |e: &KeyEvent| {
+        if !active.get_untracked() {
+            return;
+        }
+        let m = e.modifiers;
+        let mut parts = Vec::<String>::new();
+        for (held, name) in [
+            (m.ctrl, "ctrl"),
+            (m.alt, "alt"),
+            (m.shift, "shift"),
+            (m.cmd, "cmd"),
+        ] {
+            if held {
+                parts.push(name.into());
+            }
+        }
+        preview.set(if parts.is_empty() {
+            String::new()
+        } else {
+            format_modifier_preview(&parts, host_os())
+        });
     };
     view()
         .flex_row()
@@ -2636,13 +2726,40 @@ fn recorder(s: Studio, i: usize, guide: bool) -> View {
             })
             .element_ref(&anchor)
             .on_key_down(down)
+            .on_key_up(up)
             .on_blur(cancel)
-            .when(guide, |v| v.h(px(28.)).bg(rgb(t.surface)).rounded(px(5.)))
+            .when(guide, |v| {
+                v.h(px(28.))
+                    .rounded(px(5.))
+                    .bg(move || {
+                        if let Some(ap) = assistant_presets {
+                            let slot = i.saturating_sub(Shortcuts::LIMIT);
+                            let custom_active = s.prefs.with(|p| {
+                                let k = p.assistant_keys.get(slot).map(String::as_str).unwrap_or("");
+                                !k.trim().is_empty() && !ap.iter().any(|pk| k.eq_ignore_ascii_case(pk))
+                            });
+                            rgb(if active.get() || custom_active {
+                                t.soft
+                            } else {
+                                t.surface
+                            })
+                        } else {
+                            rgb(t.surface)
+                        }
+                    })
+            })
             .min_w(px(0.))
             .border_1()
             .border_color(move || -> AdaptiveColor {
                 if active.get() {
                     rgb(t.accent).into()
+                } else if let Some(ap) = assistant_presets {
+                    let slot = i.saturating_sub(Shortcuts::LIMIT);
+                    let custom_active = s.prefs.with(|p| {
+                        let k = p.assistant_keys.get(slot).map(String::as_str).unwrap_or("");
+                        !k.trim().is_empty() && !ap.iter().any(|pk| k.eq_ignore_ascii_case(pk))
+                    });
+                    rgb(if custom_active { t.accent } else { t.edge }).into()
                 } else if guide {
                     rgb(t.edge).into()
                 } else {
@@ -2658,6 +2775,18 @@ fn recorder(s: Studio, i: usize, guide: bool) -> View {
                         } else {
                             v
                         }
+                    } else if let Some(ap) = assistant_presets {
+                        let slot = i.saturating_sub(Shortcuts::LIMIT);
+                        s.prefs.with(|p| {
+                            let key = p.assistant_keys.get(slot).map(String::as_str).unwrap_or("");
+                            if key.trim().is_empty()
+                                || ap.iter().any(|pk| key.eq_ignore_ascii_case(pk))
+                            {
+                                crate::i18n::t("录制自定义").into_owned()
+                            } else {
+                                crate::i18n::t(&label(key)).into_owned()
+                            }
+                        })
                     } else if guide {
                         s.prefs.with(|p| {
                             let key = &p.shortcuts.0[0].key;
@@ -2694,11 +2823,22 @@ fn recorder(s: Studio, i: usize, guide: bool) -> View {
                     }
                 })
                 .font_family(FONT)
-                .text_size(px(13.))
+                .text_size(px(if assistant_presets.is_some() { 12. } else { 13. }))
                 .min_w(px(0.))
                 .truncate()
                 .text_color(move || -> AdaptiveColor {
-                    rgb(if active.get() { t.accent } else { t.fg }).into()
+                    if active.get() {
+                        rgb(t.accent).into()
+                    } else if let Some(ap) = assistant_presets {
+                        let slot = i.saturating_sub(Shortcuts::LIMIT);
+                        let custom_active = s.prefs.with(|p| {
+                            let k = p.assistant_keys.get(slot).map(String::as_str).unwrap_or("");
+                            !k.trim().is_empty() && !ap.iter().any(|pk| k.eq_ignore_ascii_case(pk))
+                        });
+                        rgb(if custom_active { t.accent } else { t.muted }).into()
+                    } else {
+                        rgb(t.fg).into()
+                    }
                 }),
             ),
         )
@@ -2947,8 +3087,10 @@ pub fn overview(s: Studio) -> View {
             view().children(profiles.get().into_iter().map(move |(pid, idx, title)| {
                 let id_for_read = stored(pid.clone());
                 let id_for_mode = stored(pid.clone());
+                let id_for_err = stored(pid.clone());
                 let id_for_save = stored(pid);
-                row(
+                view()
+                    .child(row(
                     &title,
                     view()
                         .flex_row()
@@ -2971,9 +3113,10 @@ pub fn overview(s: Studio) -> View {
                                 {
                                     prof.shortcut_hold = hold;
                                 }
-                                match validate_hotkeys(
+                                match validate_hotkeys_with_holds(
                                     &next.shortcuts,
                                     &next.assistant_keys,
+                                    &next.assistant_holds,
                                     &next.caption_key,
                                     &next.profiles,
                                     host_os(),
@@ -3039,7 +3182,16 @@ pub fn overview(s: Studio) -> View {
                                 });
                             },
                         )),
-                )
+                    ))
+                    .child(error_line(Box::new(move || {
+                        s.prefs.with(|p| {
+                            p.profiles
+                                .iter()
+                                .find(|v| v.id == id_for_err.get())
+                                .map(|v| v.shortcut_key.clone())
+                                .unwrap_or_default()
+                        })
+                    })))
             }))
         }))
         .child(group("助手"))

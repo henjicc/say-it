@@ -187,10 +187,15 @@ pub fn workspace(s: Studio) -> View {
                                 if poll_gen.get() != epoch {
                                     break;
                                 }
-                                let _ = mac_ax_ok
-                                    .try_set(crate::onboarding::mac_perm::accessibility_granted());
+                                let prev_ax = mac_ax_ok.try_get().unwrap_or(false);
+                                let now_ax = crate::onboarding::mac_perm::accessibility_granted();
+                                let _ = mac_ax_ok.try_set(now_ax);
                                 let _ = mac_mic_denied
                                     .try_set(crate::onboarding::microphone_permission_denied());
+                                if !prev_ax && now_ax {
+                                    crate::shortcuts::refresh_macos_after_permission();
+                                    let _ = s.recheck.try_update(|n| *n = n.wrapping_add(1));
+                                }
                             }
                         });
                     }
@@ -741,9 +746,10 @@ fn workspace_body(
                                     v.child(when(
                                         move || s.active_custom_provider.with(Option::is_some),
                                         move || {
-                                            tool(
+                                            crate::widgets::danger_icon_button(
                                                 "删除供应商",
                                                 "M4 6h16M9 6V3h6v3m-9 0 1 15h10l1-15m-8 4v7m4-7v7",
+                                                16.,
                                                 move || {
                                                     if let Some(cid) =
                                                         s.active_custom_provider.get_untracked()
@@ -765,9 +771,10 @@ fn workspace_body(
                                         ),
                                     |v| {
                                         let id = crate::provider::provider(selected).unwrap().0;
-                                        v.child(tool(
+                                        v.child(crate::widgets::danger_icon_button(
                                             "移除供应商",
                                             "M4 6h16M9 6V3h6v3m-9 0 1 15h10l1-15m-8 4v7m4-7v7",
+                                            16.,
                                             move || {
                                                 s.pending_remove_provider.set(Some(id.to_owned()));
                                                 s.modal
@@ -1746,7 +1753,7 @@ fn notice(s: Studio) -> AnyElement {
                                 )
                                 .when_some(err_detail, |v, detail| {
                                     v.child(
-                                        text(detail)
+                                        text(crate::i18n::t(&detail).into_owned())
                                             .font_family(MONO_FONT)
                                             .text_size(px(11.5))
                                             .text_color(rgba((t.err << 8) | 0xb3)),
@@ -2019,7 +2026,7 @@ fn rail(s: Studio, page: Page) -> View {
     let item = move |(p, label)| {
         let dot = (p == Models && (model_n > 0 || plugin_n > 0)) || (p == Settings && app_avail);
         let tip_text = if dot {
-            format!("{}（有可用更新）", crate::i18n::t(label))
+            crate::i18n::t(&format!("{label}（有可用更新）")).into_owned()
         } else {
             crate::i18n::t(label).into_owned()
         };
@@ -2701,7 +2708,10 @@ fn document_editor(s: Studio, page: Page, inline: bool) -> View {
     let t = theme();
     let document = s.document(page);
     let doc = document.text;
-    let busy = move || s.busy.get().is_some_and(|v| v.0 == page);
+    let busy = move || {
+        s.busy.get().is_some_and(|v| v.0 == page)
+            && !(page == Dictation && s.output.get().is_some())
+    };
     let label = match page {
         Assistant => "处理结果",
         Transcript => "转写结果",
@@ -3142,10 +3152,33 @@ pub fn dialog(s: Studio) -> AnyElement {
                                         .min_w(px(0.))
                                         .truncate()
                                 }))
-                                .when(!position && !remove_plugin && !reset_data_modal,|v|v.child(tool("关闭", CLOSE, close).w(px(26.)).h(px(26.)).element_ref(&close_button)
-                        .on_layout(move|_:&Bounds<Points>|{
-                            if pending_focus.replace(false) && s.modal.get_untracked()==Some((page,tab)){close_button.focus()}
-                        }))),
+                                .when(
+                                    !position
+                                        && !remove_plugin
+                                        && !reset_data_modal
+                                        && !content_diag_modal
+                                        && !clear_logs_modal
+                                        && !remove_provider_modal
+                                        && !delete_profile_modal
+                                        && !confirm_plugin_action
+                                        && !ocr_confirm_modal,
+                                    |v| {
+                                        v.child(
+                                            tool("关闭", CLOSE, close)
+                                                .w(px(26.))
+                                                .h(px(26.))
+                                                .element_ref(&close_button)
+                                                .on_layout(move |_: &Bounds<Points>| {
+                                                    if pending_focus.replace(false)
+                                                        && s.modal.get_untracked()
+                                                            == Some((page, tab))
+                                                    {
+                                                        close_button.focus()
+                                                    }
+                                                }),
+                                        )
+                                    },
+                                ),
                         )
                         .when(script, |v| v.child(crate::script::form(s, true)))
                         .when(scenes, |v|v.child(crate::scenes::dialog(s)))

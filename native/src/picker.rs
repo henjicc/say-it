@@ -938,6 +938,8 @@ pub fn ocr_confirm_dialog(s: Studio) -> View {
         .unwrap_or_default();
     let mid = stored(model_id);
     let pid = stored(provider_id);
+    let cancel_ref = element_ref();
+    let did_focus = stored(false);
     view()
         .gap(px(16.))
         .child(
@@ -958,7 +960,15 @@ pub fn ocr_confirm_dialog(s: Studio) -> View {
                 .pt(px(12.))
                 .border_t_1()
                 .border_color(rgb(t.line))
-                .child(secondary("取消", close))
+                .child(
+                    secondary("取消", close)
+                        .element_ref(&cancel_ref)
+                        .on_layout(move |_: &Bounds<Points>| {
+                            if !did_focus.replace(true) {
+                                cancel_ref.focus();
+                            }
+                        }),
+                )
                 .child(button("确认并使用", true, move || {
                     let chosen_id = mid.get();
                     let chosen_provider = pid.get();
@@ -1037,6 +1047,9 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                 return 2;
             }
         } else if matches!(kind, Picker::Compare(_)) {
+            if v == "不选择模型" {
+                return 0;
+            }
             if let Some(m) = engine::cloud::by_label(v) {
                 return if m.category == "file" { 2 } else { 1 };
             }
@@ -1094,7 +1107,10 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
             || matches!(
                 kind,
                 Picker::Usage(engine::Task::Translate) | Picker::SubtitleModel
-            ) && s.busy.get().is_some()
+            ) && s
+                .busy
+                .get()
+                .is_some_and(|b| b != (Page::Captions, Activity::Mic))
             || kind == Picker::Anchor && s.prefs.with(|p| p.broadcast.mode != 0)
             || kind == Picker::ObsScene && !s.broadcast.can_select()
             || (compare || matches!(kind, Picker::Asr(_))) && s.busy.get().is_some()
@@ -1484,7 +1500,7 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
         let natural = entries.with(|items| {
             items
                 .iter()
-                .map(|v| measure_text(&font, label(v)).0.ceil() + 48.)
+                .map(|v| measure_text(&font, &crate::i18n::t(label(v))).0.ceil() + 48.)
                 .fold(0., f32::max)
         });
         spawn(async move {
@@ -1578,14 +1594,14 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                         && let Some(c) =
                             s.prefs.with(|p| p.ocr_plugins().find(|c| &c.label == name))
                     {
-                        return c.provider;
+                        return c.credential_provider.unwrap_or(c.provider);
                     }
                     "local".to_owned()
                 });
                 crate::provider::brand(&id, 15.)
             }))
         })
-        .when(model && !compare && !toolbar, |v| {
+        .when(model && !toolbar, |v| {
             v.child(dynamic(move || {
                 let brand_id = selected.with(|name| {
                     if name.is_empty()
@@ -1595,7 +1611,7 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                     {
                         return None;
                     }
-                    if matches!(kind, Picker::Asr(_))
+                    if matches!(kind, Picker::Asr(_) | Picker::Compare(_))
                         && let Some(m) = engine::cloud::by_label(name)
                     {
                         return Some(m.provider_id.clone());
@@ -1607,16 +1623,17 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                     }
                     let usage = match kind {
                         Picker::Asr(u) => Some(u),
+                        Picker::Compare(_) => Some(Recognition::Dictation),
                         _ => None,
                     };
                     if let Some(choice) = s.prefs.with(|p| {
-                        if matches!(kind, Picker::Asr(_)) || translation {
+                        if matches!(kind, Picker::Asr(_) | Picker::Compare(_)) || translation {
                             p.plugin_choices(usage).find(|m| &m.label == name)
                         } else {
                             None
                         }
                     }) {
-                        return Some(choice.provider);
+                        return Some(choice.credential_provider.unwrap_or(choice.provider));
                     }
                     if let Some(brand) = s.prefs.with(|p| {
                         if let Some((pid, lbl)) = p.pending_default()
@@ -1891,21 +1908,28 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                                     let r = &rows[grp];
                                     (r.tab, r.brand.clone(), r.name.clone())
                                 });
-                                let has_token_price = !matches!(kind, Picker::Asr(_))
+                                let has_token_price = !matches!(kind, Picker::Asr(_) | Picker::Compare(_))
                                     && ids.iter().any(|&idx| {
                                         source_ids.with(|s_ids| s_ids[idx] == grp)
-                                            && s.prefs.with(|p| {
-                                                p.services
-                                                    .iter()
-                                                    .find(|svc| svc.title() == items[idx])
-                                                    .and_then(|svc| {
-                                                        crate::provider::llm_price(
-                                                            services::service_adapter(svc),
-                                                            &svc.model,
-                                                        )
+                                            && ((translation
+                                                && engine::cloud::translations()
+                                                    .find(|m| m.label == items[idx])
+                                                    .and_then(|m| {
+                                                        crate::provider::translation_price(m.id)
                                                     })
-                                                    .is_some()
-                                            })
+                                                    .is_some())
+                                                || s.prefs.with(|p| {
+                                                    p.services
+                                                        .iter()
+                                                        .find(|svc| svc.title() == items[idx])
+                                                        .and_then(|svc| {
+                                                            crate::provider::llm_price(
+                                                                services::service_adapter(svc),
+                                                                &svc.model,
+                                                            )
+                                                        })
+                                                        .is_some()
+                                                }))
                                     });
                                 let header_icon = if grp_tab == usize::MAX {
                                     view().child(glyph(icon_path(Page::Assistant), t.subtle, 14.))
@@ -1951,7 +1975,7 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                         let option = element_ref();
                         let (price_text, is_acp_badge) = if model {
                             let item_name = items[i].as_str();
-                            if matches!(kind, Picker::Asr(_)) {
+                            if matches!(kind, Picker::Asr(_) | Picker::Compare(_)) {
                                 if let Some(m) = engine::cloud::by_label(item_name) {
                                     (crate::provider::asr_price(&m.id), false)
                                 } else if SpeechModel::ALL.into_iter().any(|m| {
@@ -2070,7 +2094,10 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                                         if active { on_accent() } else { t.subtle },
                                     ))
                                 })
-                                .when(matches!(kind, Picker::Asr(_)), |v| {
+                                .when(
+                                    matches!(kind, Picker::Asr(_) | Picker::Compare(_))
+                                        && items[i] != "不选择模型",
+                                    |v| {
                                     v.child(
                                         view()
                                             .rounded(px(4.))
@@ -2253,7 +2280,11 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                             })
                             .gap(px(8.))
                             .h(px(32.))
-                            .opacity(if matched_len == 0 && i != 0 { 0.5_f32 } else { 1.0_f32 })
+                            .opacity(if matched_len == 0 && i != 0 && !active {
+                                0.5_f32
+                            } else {
+                                1.0_f32
+                            })
                             .when(active, |v| v.bg(rgb(t.hover)))
                             .when(!compact, |v| {
                                 if source.tab == usize::MAX {
@@ -2342,7 +2373,7 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                                     ),
                             )
                             .when(
-                                matches!(kind, Picker::Asr(_))
+                                matches!(kind, Picker::Asr(_) | Picker::Compare(_))
                                     && entries.with_untracked(|items| {
                                         items.iter().any(|v| category(v) == 1)
                                             && items.iter().any(|v| category(v) == 2)
