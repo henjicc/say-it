@@ -23,7 +23,7 @@ const MAC_ARM_ALIAS_ASSET = "SayIt-arm64.dmg";
 const LATEST_SCRIPT_TIMEOUT_MS = 6_000;
 
 export const REPO_LINKS = {
-  authorHome: "https://henjihenji.com/",
+  authorHome: "https://henjicc.com/",
   bilibili: "https://space.bilibili.com/39337803",
   github: `https://github.com/${REPO}`,
   releases: `https://github.com/${REPO}/releases`,

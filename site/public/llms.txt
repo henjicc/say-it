@@ -2,10 +2,10 @@
 
 > 开源免费的全能桌面端 AI 语音工具——集本地离线与在线语音听写润色、晃鼠悬浮球、选区改写、看屏智能助手、实时双语字幕与音视频字幕校对于一体。
 
-- 官网与国内加速下载：https://sayit.henjihenji.com/
+- 官网与国内加速下载：https://henjicc.com/t/sayit/
 - 开源仓库（GPL-3.0）：https://github.com/henjicc/say-it
 - 最新版本发布页：https://github.com/henjicc/say-it/releases/latest
-- 作者主页与工具箱：https://www.henjihenji.com/
+- 作者主页与工具箱：https://henjicc.com/
 
 ## 支持平台
 
@@ -28,6 +28,6 @@
 ## 关键链接
 
 - [插件 API v5 开发规范](https://github.com/henjicc/say-it/blob/main/.codex/skills/adapt-sayit-provider/references/plugin-api.md)
-- [插件开发 Skill 打包下载](https://sayit.henjihenji.com/skills/adapt-sayit-provider-skill.zip)
+- [插件开发 Skill 打包下载](https://henjicc.com/t/sayit/skills/adapt-sayit-provider-skill.zip)
 - [更新日志 (CHANGELOG)](https://github.com/henjicc/say-it/blob/main/CHANGELOG.md)
 - [问题反馈 (GitHub Issues)](https://github.com/henjicc/say-it/issues)

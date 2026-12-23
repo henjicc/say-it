@@ -108,7 +108,7 @@ export function PluginSkillModal({
         {/* 下载与规范按钮 */}
         <div className="mt-5 flex flex-col gap-2.5 sm:flex-row sm:items-center">
           <a
-            href={PLUGIN_SKILL_META.zipPath}
+            href={PLUGIN_SKILL_META.zipPath.replace(/^\//, "")}
             download={PLUGIN_SKILL_META.downloadFilename}
             className="si-btn inline-flex h-10 items-center justify-center gap-2 px-4 text-sm font-medium no-underline sm:flex-1"
           >
