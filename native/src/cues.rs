@@ -586,7 +586,7 @@ pub fn sound(s: Studio, pro: bool) -> View {
                 })
                 .child(
                     secondary(
-                        if pro { "选择…" } else { "设置…" },
+                        if pro { "选择…" } else { "更换音色…" },
                         move || {
                             s.modal
                                 .set(Some((Page::Settings, if pro { 2 } else { 3 })))
@@ -596,23 +596,36 @@ pub fn sound(s: Studio, pro: bool) -> View {
                 );
             if !pro && s.width.get() < 470. {
                 view().child(line("当前音色", 13.5, t.fg)).child(buttons)
+            } else if pro {
+                row("提示音", buttons).tooltip(line(
+                    "开始和结束听写时播放轻提示音。",
+                    12.,
+                    t.fg,
+                ))
             } else {
-                row(if pro { "提示音" } else { "当前音色" }, buttons)
+                row("当前音色", buttons)
             }
         }))
         .when(pro, |v| {
-            v.child(toggle(
-                "保持音频输出",
-                move || hold.get(),
-                move || s.prefs.update(|p| p.cues.hold = !p.cues.hold),
-            ))
+            v.child(
+                toggle(
+                    "保持音频输出",
+                    move || hold.get(),
+                    move || s.prefs.update(|p| p.cues.hold = !p.cues.hold),
+                )
+                .tooltip(line(
+                    "保持音频设备活跃，减少蓝牙或 USB 耳机首次发声延迟或吞字。",
+                    12.,
+                    t.fg,
+                )),
+            )
             .child(
                 dropdown(s, Picker::CueHold)
                     .disabled(move || !hold.get())
                     .opacity(move || if hold.get() { 1. } else { 0.5_f32 }),
             )
             .child(dynamic(move || {
-                if enabled.get() && hold.get() && s.prefs.with(|p| p.cues.minutes == 0) {
+                if hold.get() && s.prefs.with(|p| p.cues.minutes == 0) {
                     view().child(line(
                         "一直保持时，系统不会自动睡眠，蓝牙耳机也不会待机。",
                         12.,

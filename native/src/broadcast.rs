@@ -291,8 +291,13 @@ pub fn route(s: Studio) -> Memo<bool> {
         if (mode.get() == 1
             || (s.page.get() == Page::Assistant
                 && s.tab.get() == 3
-                && s.prefs
-                    .with(|p| p.interpret.route.obs() && p.interpreters().next().is_some())))
+                && s.prefs.with(|p| {
+                    p.interpret.route.obs()
+                        && (p.interpreters().next().is_some()
+                            || p.extensions.iter().any(|ext| {
+                                ext.models.iter().any(|m| m.category == "liveInterpret")
+                            }))
+                })))
             && !o.requested.get_untracked()
         {
             o.requested.set(true)
@@ -863,11 +868,17 @@ fn source_actions(s: Studio, audio: bool) -> View {
                 return view();
             }
             let t = theme();
+            let base_bg = blend(t.surface, REC, 14);
+            let hover_bg = blend(t.surface, REC, 20);
+            let active_bg = blend(t.surface, REC, 26);
+            let border = blend(t.surface, REC, 22);
             action(remove, move || o.send(s, Action::Remove, audio))
                 .child(line(remove, 12., t.err))
-                .bg(rgb(blend(t.surface, t.err, 10)))
+                .bg(rgb(base_bg))
                 .border_1()
-                .border_color(rgb(blend(t.surface, t.err, 18)))
+                .border_color(rgb(border))
+                .hover(move |v| v.bg(rgb(hover_bg)).border_color(rgb(border)))
+                .active(move |v| v.bg(rgb(active_bg)).border_color(rgb(border)))
                 .h(px(26.))
                 .disabled(move || o.busy.get() || !installed.get())
         }))

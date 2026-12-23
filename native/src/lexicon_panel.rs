@@ -307,7 +307,7 @@ fn schedule_push_internal(s: Studio, edited: bool) {
     });
 }
 
-fn schedule_push(s: Studio) {
+pub(crate) fn schedule_push(s: Studio) {
     schedule_push_internal(s, true);
 }
 

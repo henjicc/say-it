@@ -240,10 +240,15 @@ pub fn form(s: Studio, modal: bool) -> View {
                         .child(control("粘贴", PASTE, true))
                         .child(view().flex_1())
                         .child(
-                            button("清空", false, move || {
-                                s.script.set(String::new());
-                                error.set(String::new())
-                            })
+                            crate::widgets::danger_icon_text_button(
+                                "清空",
+                                "M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15M10 10v7m4-7v7",
+                                13.5,
+                                move || {
+                                    s.script.set(String::new());
+                                    error.set(String::new())
+                                },
+                            )
                             .disabled(move || locked() || s.script.with(String::is_empty)),
                         )
                 })

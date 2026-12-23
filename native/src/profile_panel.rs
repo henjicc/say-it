@@ -301,13 +301,16 @@ fn option_group_icon(group: &str, brand: Option<&str>, size: f32) -> AnyElement 
     match brand {
         Some("plugin") => glyph(crate::plugins::ICON, t.muted, size).into_element(),
         Some(b) if !b.is_empty() => crate::provider::brand(b, size).into_element(),
-        _ if group == "默认" => glyph(icon_path(Page::Assistant), t.subtle, size).into_element(),
+        _ if group == "通用" || group == "默认" => {
+            glyph(icon_path(Page::Models), t.subtle, size).into_element()
+        }
         _ => glyph(icon_path(Page::Models), t.subtle, size).into_element(),
     }
 }
 
-/// 方案级双栏分组模型选择器（对齐 ui/src/features/models/ModelPicker.tsx：左侧来源分组 + 右侧搜索、模式筛选、分组表头与模型列表）。
+/// 方案级双栏分组模型选择器（对齐 ui/src/features/models/ModelPicker.tsx：左侧来源分组 + 右侧搜索、模式筛选、分组表头、键盘导航与底部管理入口）。
 fn dual_column_model_select(
+    s: Studio,
     aria_label: &'static str,
     width: f32,
     current_label: impl Fn() -> String + Copy + 'static,
@@ -321,6 +324,7 @@ fn dual_column_model_select(
     let active_group = signal(String::new());
     let query = signal(String::new());
     let mode_filter = signal(0usize);
+    let cursor = signal(None::<usize>);
     let anchor = element_ref();
     let snapshot = stored(Vec::<GroupedModelOption>::new());
     let snap_groups = stored(Vec::<(String, Option<String>)>::new());
@@ -329,6 +333,7 @@ fn dual_column_model_select(
         open.set(false);
         query.set(String::new());
         mode_filter.set(0);
+        cursor.set(None);
     };
     let toggle = move || {
         if open.get_untracked() {
@@ -342,7 +347,35 @@ fn dual_column_model_select(
                 groups.push((o.group.clone(), o.brand.clone()));
             }
         }
-        snapshot.replace(all);
+        let ordered_sources = s.prefs.with_untracked(crate::model_sources::picker_sources);
+        let group_rank = |name: &str, brand: Option<&str>| -> usize {
+            if name == "通用" {
+                return 0;
+            }
+            if name == "本地" {
+                return 1;
+            }
+            ordered_sources
+                .iter()
+                .position(|src| {
+                    src.name == name
+                        || brand.is_some_and(|b| !b.is_empty() && (src.key == b || src.brand == b))
+                })
+                .map(|idx| idx + 2)
+                .unwrap_or(usize::MAX)
+        };
+        groups.sort_by_key(|(g, b)| group_rank(g, b.as_deref()));
+        let mut sorted_all = Vec::with_capacity(all.len());
+        for (g, _) in &groups {
+            for o in &all {
+                if &o.group == g {
+                    sorted_all.push(o.clone());
+                }
+            }
+        }
+        let cur = selected_value();
+        cursor.set(sorted_all.iter().position(|o| o.value == cur));
+        snapshot.replace(sorted_all);
         snap_groups.replace(groups);
         active_group.set(String::new());
         query.set(String::new());
@@ -351,7 +384,7 @@ fn dual_column_model_select(
         spawn(async move {
             if let Some(m) = anchor.measure().await {
                 let below = vp_h - (m.page.y.0 + m.frame.size.height.0);
-                let _ = place_up.try_set(below < 320. && m.page.y.0 > below);
+                let _ = place_up.try_set(below < 440. && m.page.y.0 > below);
             }
         });
         open.set(true);
@@ -372,11 +405,28 @@ fn dual_column_model_select(
             || grp_tr.to_lowercase().contains(q)
             || o.value.to_lowercase().contains(q)
     };
+    let filtered_items = move || -> Vec<GroupedModelOption> {
+        let cur_g = active_group.get_untracked();
+        let q = query.get_untracked().trim().to_lowercase();
+        let mf = mode_filter.get_untracked();
+        snapshot.with(|list| {
+            list.iter()
+                .filter(|o| (cur_g.is_empty() || o.group == cur_g) && matches_option(o, &q, mf))
+                .cloned()
+                .collect()
+        })
+    };
 
     view()
         .child(
             action(aria_label, toggle)
                 .element_ref(&anchor)
+                .role(AccessibilityRole::Combobox)
+                .accessibility_state(move || AccessibilityState {
+                    expanded: Some(open.get()),
+                    has_popup: true,
+                    ..Default::default()
+                })
                 .w(px(width))
                 .max_w(px(width))
                 .h(px(30.))
@@ -416,11 +466,53 @@ fn dual_column_model_select(
             if !open.get() || outgoing() {
                 return view().into_element();
             }
+            for (key, forward) in [("down", true), ("up", false)] {
+                on_key_with(
+                    key,
+                    KeyOptions {
+                        when: nsh_core::keymap::When::Always,
+                        ..Default::default()
+                    },
+                    move |_| {
+                        if !open.get_untracked() {
+                            return;
+                        }
+                        let len = filtered_items().len();
+                        if len == 0 {
+                            return;
+                        }
+                        cursor.update(|c| {
+                            *c = Some(match (*c, forward) {
+                                (None, true) => 0,
+                                (None, false) => len - 1,
+                                (Some(i), true) => (i + 1) % len,
+                                (Some(i), false) => (i + len - 1) % len,
+                            });
+                        });
+                    },
+                );
+            }
+            on_key_with(
+                "enter",
+                KeyOptions {
+                    when: nsh_core::keymap::When::Always,
+                    ..Default::default()
+                },
+                move |_| {
+                    if !open.get_untracked() {
+                        return;
+                    }
+                    let items = filtered_items();
+                    let idx = cursor.get_untracked().unwrap_or(0);
+                    if let Some(item) = items.get(idx) {
+                        on_select(item.value.clone());
+                        close();
+                        anchor.focus();
+                    }
+                },
+            );
             let groups = snap_groups.get();
-            let show_mode_filter = snapshot.with(|list| {
-                list.iter().any(|o| o.asr_mode == Some(1))
-                    && list.iter().any(|o| o.asr_mode == Some(2))
-            });
+            let show_mode_filter = snapshot.with(|list| list.iter().any(|o| o.asr_mode.is_some()));
             let right_scroll = element_ref();
             let placement = if place_up.get() {
                 Placement::Top
@@ -440,10 +532,12 @@ fn dual_column_model_select(
                 })
                 .child(
                     view()
-                        .w(px(540.))
+                        .role(AccessibilityRole::Listbox)
+                        .label(crate::i18n::t(aria_label).into_owned())
+                        .w(px(640.))
                         .max_w(relative(0.92))
-                        .h(px(320.))
-                        .rounded(px(8.))
+                        .h(px(440.))
+                        .rounded(px(10.))
                         .border_1()
                         .border_color(rgb(t.edge))
                         .bg(rgb(t.overlay))
@@ -454,20 +548,51 @@ fn dual_column_model_select(
                                 .flex_row()
                                 .items_center()
                                 .gap(px(8.))
-                                .px(px(8.))
-                                .py(px(8.))
+                                .p(px(12.))
                                 .border_b_1()
                                 .border_color(rgb(t.line))
                                 .child(
-                                    editor(
-                                        "搜索模型",
-                                        "搜索模型名称或来源…",
-                                        28.,
-                                        move || query.get(),
-                                        move |v| query.set(v.to_owned()),
-                                    )
-                                    .flex_1()
-                                    .min_w(px(0.)),
+                                    view()
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .relative()
+                                        .justify_center()
+                                        .child(
+                                            nsh_core::element::input()
+                                                .label(crate::i18n::t("搜索模型").into_owned())
+                                                .placeholder(
+                                                    crate::i18n::t("搜索模型名称或供应商…")
+                                                        .into_owned(),
+                                                )
+                                                .auto_focus(!s.preview)
+                                                .value(move || query.get())
+                                                .on_change(move |v: &str| {
+                                                    cursor.set(None);
+                                                    query.set(v.to_owned());
+                                                })
+                                                .font_family(FONT)
+                                                .text_size(px(13.))
+                                                .text_color(rgb(t.fg))
+                                                .h(px(32.))
+                                                .pl(px(36.))
+                                                .pr(px(8.))
+                                                .rounded(px(6.))
+                                                .bg(rgb(t.surface))
+                                                .border_1()
+                                                .border_color(rgb(t.edge))
+                                                .focus(move |v| v.border_color(rgb(t.accent))),
+                                        )
+                                        .child(
+                                            view()
+                                                .absolute()
+                                                .left(px(12.))
+                                                .pointer_events(PointerEvents::None)
+                                                .child(glyph(
+                                                    "M18 10a8 8 0 1 1-16 0 8 8 0 0 1 16 0m-2 6 6 6",
+                                                    t.faint,
+                                                    16.,
+                                                )),
+                                        ),
                                 )
                                 .when(show_mode_filter, |v| {
                                     v.child(
@@ -475,12 +600,13 @@ fn dual_column_model_select(
                                             &["全部", "实时", "非实时"],
                                             move || mode_filter.get(),
                                             move |i| {
+                                                cursor.set(None);
                                                 mode_filter.set(i);
                                                 right_scroll
                                                     .scroll_to(point(px(0.), px(0.)), false);
                                             },
                                         )
-                                        .w(px(176.)),
+                                        .w(px(184.)),
                                     )
                                 }),
                         )
@@ -491,11 +617,11 @@ fn dual_column_model_select(
                                 .flex_row()
                                 .child(
                                     scroll()
-                                        .w(px(152.))
+                                        .w(px(160.))
                                         .flex_none()
                                         .border_r_1()
                                         .border_color(rgb(t.line))
-                                        .p(px(4.))
+                                        .p(px(8.))
                                         .child(dynamic(move || {
                                             let cur_g = active_group.get();
                                             let q = query.get().trim().to_lowercase();
@@ -506,31 +632,28 @@ fn dual_column_model_select(
                                                     .count()
                                             });
                                             let mut col = view().gap(px(2.)).child(
-                                                action("全部来源", move || {
+                                                action("全部", move || {
+                                                    cursor.set(None);
                                                     active_group.set(String::new());
                                                     right_scroll.scroll_to(
                                                         point(px(0.), px(0.)),
                                                         false,
                                                     );
                                                 })
-                                                .h(px(28.))
+                                                .h(px(32.))
                                                 .w_full()
                                                 .px(px(8.))
-                                                .rounded(px(4.))
-                                                .gap(px(6.))
+                                                .rounded(px(6.))
+                                                .gap(px(8.))
                                                 .justify_start()
-                                                .bg(rgb(if cur_g.is_empty() {
-                                                    t.soft
-                                                } else {
-                                                    t.overlay
-                                                }))
-                                                .child(glyph(GRID, t.subtle, 13.))
+                                                .when(cur_g.is_empty(), |v| v.bg(rgb(t.hover)))
+                                                .child(glyph(GRID, t.subtle, 14.))
                                                 .child(
                                                     line(
-                                                        "全部来源",
-                                                        12.,
+                                                        "全部",
+                                                        13.,
                                                         if cur_g.is_empty() {
-                                                            t.accent
+                                                            t.fg
                                                         } else {
                                                             t.muted
                                                         },
@@ -542,7 +665,7 @@ fn dual_column_model_select(
                                                 .child(
                                                     text(total_matches.to_string())
                                                         .font_family(FONT)
-                                                        .text_size(px(11.))
+                                                        .text_size(px(12.))
                                                         .text_color(rgb(t.subtle)),
                                                 ),
                                             );
@@ -559,38 +682,35 @@ fn dual_column_model_select(
                                                 });
                                                 col = col.child(
                                                     action(g, move || {
+                                                        cursor.set(None);
                                                         active_group.set(g_click.clone());
                                                         right_scroll.scroll_to(
                                                             point(px(0.), px(0.)),
                                                             false,
                                                         );
                                                     })
-                                                    .h(px(28.))
+                                                    .h(px(32.))
                                                     .w_full()
                                                     .px(px(8.))
-                                                    .rounded(px(4.))
-                                                    .gap(px(6.))
+                                                    .rounded(px(6.))
+                                                    .gap(px(8.))
                                                     .justify_start()
                                                     .opacity(if g_count == 0 && !active {
                                                         0.5_f32
                                                     } else {
                                                         1.0_f32
                                                     })
-                                                    .bg(rgb(if active {
-                                                        t.soft
-                                                    } else {
-                                                        t.overlay
-                                                    }))
+                                                    .when(active, |v| v.bg(rgb(t.hover)))
                                                     .child(option_group_icon(
                                                         g,
                                                         brand.as_deref(),
-                                                        13.,
+                                                        14.,
                                                     ))
                                                     .child(
                                                         line(
                                                             g.clone(),
-                                                            12.,
-                                                            if active { t.accent } else { t.muted },
+                                                            13.,
+                                                            if active { t.fg } else { t.muted },
                                                         )
                                                         .flex_1()
                                                         .min_w(px(0.))
@@ -599,7 +719,7 @@ fn dual_column_model_select(
                                                     .child(
                                                         text(g_count.to_string())
                                                             .font_family(FONT)
-                                                            .text_size(px(11.))
+                                                            .text_size(px(12.))
                                                             .text_color(rgb(t.subtle)),
                                                     ),
                                                 );
@@ -612,12 +732,13 @@ fn dual_column_model_select(
                                         .element_ref(&right_scroll)
                                         .flex_1()
                                         .min_w(px(0.))
-                                        .p(px(4.))
+                                        .p(px(8.))
                                         .child(dynamic(move || {
                                             let cur_g = active_group.get();
                                             let q = query.get().trim().to_lowercase();
                                             let mf = mode_filter.get();
                                             let cur_val = selected_value();
+                                            let cur_idx = cursor.get();
                                             let items: Vec<GroupedModelOption> = snapshot
                                                 .with(|list| {
                                                     list.iter()
@@ -631,12 +752,13 @@ fn dual_column_model_select(
                                                 });
                                             if items.is_empty() {
                                                 return view()
-                                                    .p(px(12.))
-                                                    .child(line("没有匹配的模型", 12., t.subtle));
+                                                    .px(px(12.))
+                                                    .py(px(8.))
+                                                    .child(line("没有符合条件的模型", 13., t.muted));
                                             }
                                             let mut rows_out = Vec::<AnyElement>::new();
                                             let mut last_group = None::<String>;
-                                            for item in items.iter() {
+                                            for (idx, item) in items.iter().enumerate() {
                                                 if last_group.as_deref() != Some(item.group.as_str())
                                                 {
                                                     let is_first = last_group.is_none();
@@ -654,8 +776,8 @@ fn dual_column_model_select(
                                                             })
                                                             .child(
                                                                 view()
-                                                                    .h(px(28.))
-                                                                    .px(px(8.))
+                                                                    .h(px(30.))
+                                                                    .px(px(12.))
                                                                     .gap(px(6.))
                                                                     .flex_row()
                                                                     .items_center()
@@ -671,13 +793,13 @@ fn dual_column_model_select(
                                                                                     &item.group,
                                                                                     item.brand
                                                                                         .as_deref(),
-                                                                                    13.,
+                                                                                    14.,
                                                                                 ),
                                                                             )
                                                                             .child(
                                                                                 line(
                                                                                     &item.group,
-                                                                                    11.5,
+                                                                                    12.,
                                                                                     t.subtle,
                                                                                 )
                                                                                 .truncate(),
@@ -688,7 +810,7 @@ fn dual_column_model_select(
                                                                         |v| {
                                                                             v.child(line(
                                                                                 "每百万 token 输入 / 输出",
-                                                                                11.,
+                                                                                11.5,
                                                                                 t.subtle,
                                                                             ))
                                                                         },
@@ -698,6 +820,7 @@ fn dual_column_model_select(
                                                     );
                                                 }
                                                 let is_sel = item.value == cur_val;
+                                                let active = cur_idx.map_or(is_sel, |c| c == idx);
                                                 let val = item.value.clone();
                                                 let item_label = item.label.clone();
                                                 let item_price = item.price.clone();
@@ -707,24 +830,29 @@ fn dual_column_model_select(
                                                     action(&item_label, move || {
                                                         on_select(val.clone());
                                                         close();
+                                                        anchor.focus();
                                                     })
-                                                    .h(px(32.))
+                                                    .role(AccessibilityRole::Option)
+                                                    .accessibility_state(AccessibilityState {
+                                                        selected: is_sel,
+                                                        ..Default::default()
+                                                    })
+                                                    .tooltip(line(&item_label, 12., t.fg))
+                                                    .h(px(34.))
                                                     .w_full()
-                                                    .px(px(8.))
-                                                    .rounded(px(4.))
+                                                    .px(px(12.))
+                                                    .rounded(px(6.))
                                                     .justify_between()
-                                                    .gap(px(6.))
-                                                    .bg(rgb(if is_sel {
-                                                        t.soft
-                                                    } else {
-                                                        t.overlay
-                                                    }))
-                                                    .hover(move |v| v.bg(rgb(t.hover)))
+                                                    .gap(px(8.))
+                                                    .when(active, |v| v.bg(rgb(accent())))
+                                                    .when(!active, |v| {
+                                                        v.hover(move |v| v.bg(rgb(t.hover)))
+                                                    })
                                                     .child(
                                                         line(
                                                             item_label,
-                                                            12.5,
-                                                            if is_sel { t.accent } else { t.fg },
+                                                            13.,
+                                                            if active { on_accent() } else { t.fg },
                                                         )
                                                         .min_w(px(0.))
                                                         .flex_1()
@@ -734,8 +862,12 @@ fn dual_column_model_select(
                                                         v.child(
                                                             text(crate::i18n::t(&p).into_owned())
                                                                 .font_family(MONO_FONT)
-                                                                .text_size(px(11.))
-                                                                .text_color(rgb(t.subtle)),
+                                                                .text_size(px(11.5))
+                                                                .text_color(rgb(if active {
+                                                                    on_accent()
+                                                                } else {
+                                                                    t.subtle
+                                                                })),
                                                         )
                                                     })
                                                     .when_some(item_asr_mode, |v, m| {
@@ -743,17 +875,25 @@ fn dual_column_model_select(
                                                             view()
                                                                 .rounded(px(4.))
                                                                 .border_1()
-                                                                .border_color(rgb(t.line))
-                                                                .px(px(5.))
-                                                                .py(px(1.))
+                                                                .border_color(rgb(if active {
+                                                                    on_accent()
+                                                                } else {
+                                                                    t.line
+                                                                }))
+                                                                .px(px(6.))
+                                                                .py(px(2.))
                                                                 .child(line(
                                                                     if m == 2 {
                                                                         "非实时"
                                                                     } else {
                                                                         "实时"
                                                                     },
-                                                                    10.5,
-                                                                    t.subtle,
+                                                                    11.,
+                                                                    if active {
+                                                                        on_accent()
+                                                                    } else {
+                                                                        t.subtle
+                                                                    },
                                                                 )),
                                                         )
                                                     })
@@ -762,21 +902,42 @@ fn dual_column_model_select(
                                                             view()
                                                                 .rounded(px(4.))
                                                                 .border_1()
-                                                                .border_color(rgb(t.line))
-                                                                .px(px(5.))
-                                                                .py(px(1.))
-                                                                .child(line("ACP", 10., t.subtle)),
+                                                                .border_color(rgb(if active {
+                                                                    on_accent()
+                                                                } else {
+                                                                    t.line
+                                                                }))
+                                                                .px(px(6.))
+                                                                .py(px(2.))
+                                                                .child(line(
+                                                                    "ACP",
+                                                                    10.,
+                                                                    if active {
+                                                                        on_accent()
+                                                                    } else {
+                                                                        t.subtle
+                                                                    },
+                                                                )),
                                                         )
-                                                    })
-                                                    .when(is_sel, |v| {
-                                                        v.child(glyph(CHECK, t.accent, 13.))
                                                     })
                                                     .into_element(),
                                                 );
                                             }
-                                            view().gap(px(2.)).children(rows_out)
+                                            view().flex_col().children(rows_out)
                                         })),
                                 ),
+                        )
+                        .child(
+                            view()
+                                .flex_row()
+                                .px(px(10.))
+                                .py(px(8.))
+                                .border_t_1()
+                                .border_color(rgb(t.line))
+                                .child(button("管理模型", false, move || {
+                                    close();
+                                    let _ = s.try_go(Page::Models);
+                                })),
                         ),
                 )
                 .into_element()
@@ -877,6 +1038,12 @@ pub(crate) fn popup_select(
             } else {
                 Placement::Bottom
             };
+            let font = format!("12.5px {FONT}");
+            let natural_w = list
+                .iter()
+                .map(|(_, lbl)| measure_text(&font, &crate::i18n::t(lbl)).0.ceil() + 44.)
+                .fold(width.max(220.), f32::max)
+                .min((window().width.0 - 32.).max(width.max(220.)));
             overlay()
                 .anchor(&anchor)
                 .placement(placement)
@@ -892,7 +1059,7 @@ pub(crate) fn popup_select(
                 })
                 .child(
                     view()
-                        .w(px(width.max(220.)))
+                        .w(px(natural_w))
                         .max_h(px(280.))
                         .rounded(px(8.))
                         .border_1()
@@ -1737,42 +1904,99 @@ fn profile_item(
                                                                 )
                                                             },
                                                             move || {
-                                                                segments(
-                                                                    &["单击", "长按"],
-                                                                    move || {
-                                                                        usize::from(
-                                                                            read_profile()
-                                                                                .is_some_and(|p| {
-                                                                                    p.shortcut_hold
-                                                                                }),
-                                                                        )
-                                                                    },
-                                                                    move |i| {
-                                                                        let hold = i == 1;
-                                                                        if let Err(err) =
-                                                                            s.prefs.with_untracked(|p| {
-                                                                                crate::shortcuts::validate_profile_hold(
-                                                                                    p,
-                                                                                    &pid.get(),
-                                                                                    hold,
+                                                                let active_idx = computed(move || {
+                                                                    usize::from(
+                                                                        read_profile()
+                                                                            .is_some_and(|p| {
+                                                                                p.shortcut_hold
+                                                                            }),
+                                                                    )
+                                                                });
+                                                                let mac_caps = computed(move || {
+                                                                    cfg!(target_os = "macos")
+                                                                        && read_profile().is_some_and(|p| {
+                                                                            crate::shortcuts::is_caps_lock_token(
+                                                                                &p.shortcut_key,
+                                                                            )
+                                                                        })
+                                                                });
+                                                                view()
+                                                                    .flex_row()
+                                                                    .h(px(30.))
+                                                                    .p(px(2.))
+                                                                    .rounded(px(7.))
+                                                                    .bg(rgb(t.well))
+                                                                    .w(px(108.))
+                                                                    .children(
+                                                                        ["单击", "长按"]
+                                                                            .into_iter()
+                                                                            .enumerate()
+                                                                            .map(move |(i, lbl)| {
+                                                                                let selected = move || {
+                                                                                    active_idx.get() == i
+                                                                                };
+                                                                                let disabled = move || {
+                                                                                    i == 1 && mac_caps.get()
+                                                                                };
+                                                                                action(lbl, move || {
+                                                                                    if disabled() {
+                                                                                        return;
+                                                                                    }
+                                                                                    let hold = i == 1;
+                                                                                    if let Err(err) = s.prefs.with_untracked(|p| {
+                                                                                        crate::shortcuts::validate_profile_hold(
+                                                                                            p,
+                                                                                            &pid.get(),
+                                                                                            hold,
+                                                                                        )
+                                                                                    }) {
+                                                                                        s.shortcut_conflict
+                                                                                            .set(Some(err));
+                                                                                        return;
+                                                                                    }
+                                                                                    s.message.set(String::new());
+                                                                                    update_profile(
+                                                                                        s,
+                                                                                        &pid.get(),
+                                                                                        |prof| {
+                                                                                            prof.shortcut_hold = hold;
+                                                                                        },
+                                                                                    );
+                                                                                })
+                                                                                .disabled(disabled)
+                                                                                .flex_1()
+                                                                                .h_full()
+                                                                                .rounded(px(5.))
+                                                                                .justify_center()
+                                                                                .bg(move || {
+                                                                                    if selected() && !disabled() {
+                                                                                        rgb(t.surface)
+                                                                                    } else {
+                                                                                        rgba(0)
+                                                                                    }
+                                                                                })
+                                                                                .opacity(move || {
+                                                                                    if disabled() { 0.45_f32 } else { 1.0_f32 }
+                                                                                })
+                                                                                .child(
+                                                                                    text(
+                                                                                        crate::i18n::t(lbl)
+                                                                                            .into_owned(),
+                                                                                    )
+                                                                                    .font_family(FONT)
+                                                                                    .text_size(px(12.5))
+                                                                                    .text_color(move || {
+                                                                                        rgb(if disabled() {
+                                                                                            t.muted
+                                                                                        } else if selected() {
+                                                                                            t.fg
+                                                                                        } else {
+                                                                                            t.subtle
+                                                                                        })
+                                                                                    }),
                                                                                 )
-                                                                            })
-                                                                        {
-                                                                            s.shortcut_conflict.set(Some(err));
-                                                                            return;
-                                                                        }
-                                                                        s.message.set(String::new());
-                                                                        update_profile(
-                                                                            s,
-                                                                            &pid.get(),
-                                                                            |prof| {
-                                                                                prof.shortcut_hold =
-                                                                                    hold;
-                                                                            },
-                                                                        );
-                                                                    },
-                                                                )
-                                                                .w(px(108.))
+                                                                            }),
+                                                                    )
                                                             },
                                                         ))
                                                         .child(crate::shortcuts::profile_recorder(
@@ -1820,6 +2044,14 @@ fn profile_item(
                                                                             |prof| {
                                                                                 prof.shortcut_key =
                                                                                     next_key.clone();
+                                                                                if cfg!(target_os = "macos")
+                                                                                    && crate::shortcuts::is_caps_lock_token(
+                                                                                        &next_key,
+                                                                                    )
+                                                                                {
+                                                                                    prof.shortcut_hold =
+                                                                                        false;
+                                                                                }
                                                                                 if !next_key.is_empty()
                                                                                 {
                                                                                     prof.enabled =
@@ -1891,6 +2123,7 @@ fn profile_item(
                                     .child(row(
                                         "语音识别模型",
                                         dual_column_model_select(
+                                            s,
                                             "选择方案语音识别模型",
                                             220.,
                                             move || {
@@ -1905,7 +2138,7 @@ fn profile_item(
                                             },
                                             move || {
                                                 let mut opts = vec![GroupedModelOption {
-                                                    group: "默认".into(),
+                                                    group: "通用".into(),
                                                     brand: None,
                                                     value: String::new(),
                                                     label: "跟随全局识别模型".into(),
@@ -1928,11 +2161,11 @@ fn profile_item(
                                                                 continue;
                                                             }
                                                             opts.push(GroupedModelOption {
-                                                                group: "本地模型".into(),
+                                                                group: "本地".into(),
                                                                 brand: Some("local".into()),
                                                                 value: m.key().into(),
                                                                 label: m.title(Recognition::Dictation).into(),
-                                                                price: Some("本地免费".into()),
+                                                                price: Some("免费".into()),
                                                                 has_token_price: false,
                                                                 asr_mode: Some(1),
                                                                 is_acp: false,
@@ -1942,11 +2175,11 @@ fn profile_item(
                                                             Recognition::Dictation,
                                                         ) {
                                                             opts.push(GroupedModelOption {
-                                                                group: "本地模型".into(),
+                                                                group: "本地".into(),
                                                                 brand: Some("local".into()),
                                                                 value: m.id.clone(),
                                                                 label: m.label.clone(),
-                                                                price: Some("系统内置".into()),
+                                                                price: Some("免费".into()),
                                                                 has_token_price: false,
                                                                 asr_mode: Some(1),
                                                                 is_acp: false,
@@ -1980,8 +2213,25 @@ fn profile_item(
                                                                 Recognition::Dictation,
                                                             ))
                                                         {
+                                                            let gname = if let Some(ref cred) = ext.credential_provider {
+                                                                crate::provider::provider_display_name(p, cred)
+                                                            } else if let Some((ref ext_id, _)) = ext.extension {
+                                                                p.extensions
+                                                                    .iter()
+                                                                    .find(|e| &e.id == ext_id)
+                                                                    .map(|e| {
+                                                                        if e.display_name.trim().is_empty() {
+                                                                            e.provider.clone()
+                                                                        } else {
+                                                                            e.display_name.clone()
+                                                                        }
+                                                                    })
+                                                                    .unwrap_or_else(|| "插件".into())
+                                                            } else {
+                                                                "插件".into()
+                                                            };
                                                             opts.push(GroupedModelOption {
-                                                                group: "扩展插件".into(),
+                                                                group: gname,
                                                                 brand: Some(
                                                                     ext.credential_provider
                                                                         .clone()
@@ -2018,6 +2268,7 @@ fn profile_item(
                                     .child(row(
                                         "智能润色模型",
                                         dual_column_model_select(
+                                            s,
                                             "选择方案智能润色模型",
                                             220.,
                                             move || {
@@ -2032,7 +2283,7 @@ fn profile_item(
                                             },
                                             move || {
                                                 let mut opts = vec![GroupedModelOption {
-                                                    group: "默认".into(),
+                                                    group: "通用".into(),
                                                     brand: None,
                                                     value: String::new(),
                                                     label: "跟随全局智能模型".into(),
@@ -2055,11 +2306,11 @@ fn profile_item(
                                                                 continue;
                                                             }
                                                             opts.push(GroupedModelOption {
-                                                                group: "本地模型".into(),
+                                                                group: "本地".into(),
                                                                 brand: Some("local".into()),
                                                                 value: tier.key().into(),
                                                                 label: tier.label().into(),
-                                                                price: Some("本地免费".into()),
+                                                                price: None,
                                                                 has_token_price: false,
                                                                 asr_mode: None,
                                                                 is_acp: false,

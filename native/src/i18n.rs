@@ -431,13 +431,6 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
     {
         return Some(pick(locale, format!("版本 {v}"), format!("Version {v}")));
     }
-    if let Some(v) = s.strip_prefix("说吧! v") {
-        return Some(pick(
-            locale,
-            format!("說吧! v{v}"),
-            format!("SayIt v{v}"),
-        ));
-    }
     if let Some(n) = strip_surround(s, "再点 ", " 次开启开发者模式") {
         return Some(pick(
             locale,
@@ -676,13 +669,6 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
             format!("Exclusions: {x}"),
         ));
     }
-    if let Some(x) = s.strip_prefix("削波样本：") {
-        return Some(pick(
-            locale,
-            format!("削波樣本：{x}"),
-            format!("Clipped samples: {x}"),
-        ));
-    }
     if let Some(x) = s.strip_prefix("当前表达偏好：") {
         return Some(pick(
             locale,
@@ -770,13 +756,6 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
             locale,
             format!("{xt}（目前模型不支援）"),
             format!("{xt} (unsupported by current model)"),
-        ));
-    }
-    if let Some(x) = s.strip_suffix("（重录）") {
-        return Some(pick(
-            locale,
-            format!("{x}（重錄）"),
-            format!("{x} (re-record)"),
         ));
     }
     if let Some(x) = s.strip_suffix("（不可用）") {
@@ -893,13 +872,6 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
             format!("Tap {k} by default to start dictating, or record any other key."),
         ));
     }
-    if let Some(x) = strip_surround(s, "已检测到 ", "，点击下方按钮登记并探测连接") {
-        return Some(pick(
-            locale,
-            format!("已偵測到 {x}，點擊下方按鈕登記並探測連線"),
-            format!("Detected {x}. Click below to register and test connection."),
-        ));
-    }
     if let Some(x) = s.strip_suffix(" 需要先完成登录授权") {
         return Some(pick(
             locale,
@@ -962,13 +934,6 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
             locale,
             format!("提交後會將文字和指令傳送給 {m}，可能收費。"),
             format!("Submitting sends text and instructions to {m}. Fees may apply."),
-        ));
-    }
-    if let Some(m) = s.strip_prefix("仅使用已选云端模型，识别会发送音频，可能收费。") {
-        return Some(pick(
-            locale,
-            format!("僅使用已選雲端模型，辨識會傳送音訊，可能收費。{m}"),
-            format!("Uses selected cloud models only; sends audio (fees may apply). {m}"),
         ));
     }
     if let Some(m) = strip_surround(
@@ -1755,11 +1720,18 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
             format!("Uninstalled {name}"),
         ));
     }
-    if let Some(ver) = s.strip_prefix("有新版本 v") {
+    if let Some(ver) = s.strip_prefix("发现新版本 ") {
         return Some(pick(
             locale,
-            format!("有新版本 v{ver}"),
-            format!("Update available: v{ver}"),
+            format!("發現新版本 {ver}"),
+            format!("New version {ver} available"),
+        ));
+    }
+    if let Some(ver) = s.strip_prefix("当前版本 v") {
+        return Some(pick(
+            locale,
+            format!("目前版本 v{ver}"),
+            format!("Current version v{ver}"),
         ));
     }
     if let Some(n) = strip_surround(s, "查看 ", " 项更新") {
@@ -1769,12 +1741,25 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
             format!("View {n} updates"),
         ));
     }
-    if let Some(detail) = s.strip_prefix("发现可更新项：") {
-        let dt = sub(detail);
+    if let Some(extra) = strip_surround(s, "发现 ", " 可更新，点击「查看更新」前往升级") {
+        let parts: Vec<String> = extra
+            .split('、')
+            .map(|part| {
+                if let Some(n) = part.strip_suffix(" 个模型") {
+                    pick(locale, format!("{n} 個模型"), format!("{n} models"))
+                } else if let Some(n) = part.strip_suffix(" 个插件") {
+                    pick(locale, format!("{n} 個外掛"), format!("{n} plugins"))
+                } else {
+                    sub(part)
+                }
+            })
+            .collect();
+        let joined_hant = parts.join("、");
+        let joined_en = parts.join(" & ");
         return Some(pick(
             locale,
-            format!("發現可更新項：{dt}"),
-            format!("Updates available: {dt}"),
+            format!("發現 {joined_hant} 可更新，點擊「檢視更新」前往升級"),
+            format!("Updates available for {joined_en}; click \"View Updates\" to upgrade"),
         ));
     }
     if let Some(n) = s.strip_suffix(" 个本地模型") && is_number_token(n) {
@@ -1917,10 +1902,7 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
     if let Some((head, tail)) = s.split_once("，总耗时 ") {
         let head_t = sub(head);
         let tail_clean = tail.trim_end_matches('。');
-        if let Some((tot, wait)) = tail_clean
-            .split_once("，松开后等待 ")
-            .or_else(|| tail_clean.split_once("，松开后等 "))
-        {
+        if let Some((tot, wait)) = tail_clean.split_once("，松开后等待 ") {
             let tt = sub(tot);
             let wt = sub(wait);
             return Some(pick(
@@ -2049,25 +2031,6 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
             locale,
             format!("讀取官方模型目錄失敗（HTTP {code}）"),
             format!("Failed to fetch official model catalog (HTTP {code})"),
-        ));
-    }
-    if let Some(hint) = s.strip_suffix(" 仅本次运行，限试说区。") {
-        let ht = sub(hint);
-        return Some(pick(
-            locale,
-            format!("{ht} 僅本次執行，限試說區。"),
-            format!("{ht} This session only (trial box)."),
-        ));
-    }
-    if let Some(hint) = s
-        .strip_suffix(" 仅本次运行生效。")
-        .or_else(|| s.strip_suffix(" 仅本次运行。"))
-    {
-        let ht = sub(hint);
-        return Some(pick(
-            locale,
-            format!("{ht} 僅本次執行生效。"),
-            format!("{ht} This session only."),
         ));
     }
     if let Some((w, h)) = split_pattern(s, "已就绪 · ", " × ", "") {
@@ -2255,20 +2218,6 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
             format!("{name} is installed; please sign in first"),
         ));
     }
-    if let Some(name) = strip_surround(s, "已检测到 ", "，点击下方按钮登记并探测连接") {
-        return Some(pick(
-            locale,
-            format!("已偵測到 {name}，點擊下方按鈕登記並探測連線"),
-            format!("{name} detected; click below to register and test connection"),
-        ));
-    }
-    if let Some(name) = s.strip_suffix(" 需要先完成登录授权") {
-        return Some(pick(
-            locale,
-            format!("{name} 需要先完成登入授權"),
-            format!("{name} requires sign-in authorization first"),
-        ));
-    }
     if let Some(name) = s.strip_suffix(" 未就绪，请检查安装与登录状态") {
         return Some(pick(
             locale,
@@ -2325,11 +2274,15 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
             format!("This package bundles partial weights; {sz} of remaining files will be downloaded after install."),
         ));
     }
-    if let Some(sz) = strip_surround(s, "此包仅含模型清单，还需下载 ", " 的权重文件。") {
+    if let Some(sz) = strip_surround(
+        s,
+        "此包仅含模型清单，不含权重文件。安装清单后还需联网下载 ",
+        " 的权重，或拖入内嵌权重的离线 .sayit 模型包。",
+    ) {
         return Some(pick(
             locale,
-            format!("此套件僅含模型清單，還需下載 {sz} 的權重檔案。"),
-            format!("This package contains only the manifest; {sz} of model weights will be downloaded."),
+            format!("此套件僅含模型清單，不含權重檔案。安裝清單後還需連網下載 {sz} 的權重，或拖入內嵌權重的離線 .sayit 模型套件。"),
+            format!("This package contains only the manifest without weights. Installing it will download {sz} online, or drop an offline .sayit package with bundled weights."),
         ));
     }
 
@@ -2346,13 +2299,6 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
             format!("Delete \"{name}\"? You can restore it from Trash. Trash is full; \"{oldest}\" will be permanently removed."),
         ));
     }
-    if let Some(name) = strip_surround(s, "确认删除“", "”吗？移入回收站后仍可找回。") {
-        return Some(pick(
-            locale,
-            format!("確認刪除「{name}」嗎？移入回收站後仍可找回。"),
-            format!("Delete \"{name}\"? You can restore it from Trash."),
-        ));
-    }
     if let Some(lang) = strip_surround(s, "本地模型不支持", "，请选择其他语言或翻译模型。") {
         let lt = sub(lang);
         return Some(pick(
@@ -2367,14 +2313,6 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
             locale,
             format!("{pt} · 新增辨識模型"),
             format!("{pt} · Add Speech Model"),
-        ));
-    }
-    if let Some(pname) = s.strip_suffix(" · 添加大模型") {
-        let pt = sub(pname);
-        return Some(pick(
-            locale,
-            format!("{pt} · 新增大型模型"),
-            format!("{pt} · Add LLM Model"),
         ));
     }
 
@@ -2472,19 +2410,174 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
         "」· 模型「",
         "」（云端请求可能产生费用）。",
     ) {
+        let tpl_t = sub(tpl);
         return Some(pick(
             locale,
-            format!("目前範本「{tpl}」· 模型「{model}」（雲端請求可能產生費用）。"),
-            format!("Template \"{tpl}\" · Model \"{model}\" (cloud requests may incur fees)."),
+            format!("目前範本「{tpl_t}」· 模型「{model}」（雲端請求可能產生費用）。"),
+            format!("Template \"{tpl_t}\" · Model \"{model}\" (cloud requests may incur fees)."),
         ));
     }
     if let Some((tpl, model)) =
         split_pattern(s, "当前模板「", "」· 模型「", "」，仅在本机运行。")
     {
+        let tpl_t = sub(tpl);
         return Some(pick(
             locale,
-            format!("目前範本「{tpl}」· 模型「{model}」，僅在本機執行。"),
-            format!("Template \"{tpl}\" · Model \"{model}\", running locally only."),
+            format!("目前範本「{tpl_t}」· 模型「{model}」，僅在本機執行。"),
+            format!("Template \"{tpl_t}\" · Model \"{model}\", running locally only."),
+        ));
+    }
+    if let Some(word) = s.strip_prefix("已加入热词：") {
+        return Some(pick(
+            locale,
+            format!("已加入熱詞：{word}"),
+            format!("Added to hotwords: {word}"),
+        ));
+    }
+    if let Some(pname) = strip_surround(s, "已安装 ", "，配置密钥后即可使用") {
+        return Some(pick(
+            locale,
+            format!("已安裝 {pname}，設定金鑰後即可使用"),
+            format!("Installed {pname}. Configure its API key to use it."),
+        ));
+    }
+    if let Some(pname) = s.strip_prefix("已安装 ") {
+        return Some(pick(
+            locale,
+            format!("已安裝 {pname}"),
+            format!("Installed {pname}"),
+        ));
+    }
+    if let Some(pname) = s.strip_prefix("已更新 ") {
+        return Some(pick(
+            locale,
+            format!("已更新 {pname}"),
+            format!("Updated {pname}"),
+        ));
+    }
+    if let Some((model, n)) = split_pattern(s, "", "（", " 次）")
+        && is_number_token(n)
+    {
+        return Some(pick(
+            locale,
+            format!("{model}（{n} 次）"),
+            format!("{model} ({n} runs)"),
+        ));
+    }
+    if let Some((first, rest)) = split_pattern(s, "首字 ", " · 速率 ", "")
+        && let Some((rate, total)) = rest.split_once(" tok/s · 总计 ")
+    {
+        let ft = sub(first);
+        let tt = sub(total);
+        return Some(pick(
+            locale,
+            format!("首字 {ft} · 速率 {rate} tok/s · 總計 {tt}"),
+            format!("TTFT {ft} · {rate} tok/s · Total {tt}"),
+        ));
+    }
+    if let Some((first_part, rate_part)) = s.split_once("，生成最快的是 ")
+        && let Some((a_name, a_ms)) = split_pattern(first_part, "首字最快的是 ", "（", "）")
+        && let Some((b_name, b_rate)) = split_pattern(rate_part, "", "（", " token/秒）")
+    {
+        let at = sub(a_ms);
+        return Some(pick(
+            locale,
+            format!("首字最快的是 {a_name}（{at}），生成最快的是 {b_name}（{b_rate} token/秒）"),
+            format!("Fastest TTFT: {a_name} ({at}), fastest throughput: {b_name} ({b_rate} tok/s)"),
+        ));
+    }
+    if let Some((name, r)) = split_pattern(s, "生成最快的是 ", "（", " token/秒）") {
+        return Some(pick(
+            locale,
+            format!("生成最快的是 {name}（{r} token/秒）"),
+            format!("Fastest throughput: {name} ({r} tok/s)"),
+        ));
+    }
+    if let Some(n) = strip_surround(s, "", " 个模型有失败的轮次，详情见每轮明细")
+        && is_number_token(n)
+    {
+        return Some(pick(
+            locale,
+            format!("{n} 個模型有失敗的輪次，詳情見每輪明細"),
+            format!("{n} model(s) had failed rounds — see per-round details"),
+        ));
+    }
+    if let Some(model_name) = strip_surround(s, "说吧 AI 自动重排当前使用专用模型：", "。") {
+        return Some(pick(
+            locale,
+            format!("說吧 AI 自動重排目前使用專用模型：{model_name}。"),
+            format!("SayIt AI rerank currently uses dedicated model: {model_name}."),
+        ));
+    }
+    if let Some(mb) = strip_surround(s, "当前模型单次仅支持不超过 ", " MB 的文件") {
+        return Some(pick(
+            locale,
+            format!("目前模型單次僅支援不超過 {mb} MB 的檔案"),
+            format!("Current model supports files up to {mb} MB"),
+        ));
+    }
+    if let Some(exts) = strip_surround(s, "当前模型仅支持 ", " 格式") {
+        return Some(pick(
+            locale,
+            format!("目前模型僅支援 {exts} 格式"),
+            format!("Current model only supports {exts} formats"),
+        ));
+    }
+    if let Some((avail, req)) = split_pattern(
+        s,
+        "这台 Mac 的内存偏小，显卡最多可用 ",
+        "，建议至少 ",
+        "",
+    ) {
+        return Some(pick(
+            locale,
+            format!("這台 Mac 的記憶體偏小，顯示卡最多可用 {avail}，建議至少 {req}"),
+            format!("This Mac has limited memory ({avail} max GPU memory; at least {req} recommended)"),
+        ));
+    }
+    if let Some(fname) = s.strip_prefix("文件：") {
+        return Some(pick(
+            locale,
+            format!("檔案：{fname}"),
+            format!("File: {fname}"),
+        ));
+    }
+    if let Some(models) = s.strip_prefix("包含模型：") {
+        return Some(pick(
+            locale,
+            format!("包含模型：{models}"),
+            format!("Included models: {models}"),
+        ));
+    }
+    if let Some(backup) = s.strip_prefix(
+        "测试版数据目录已切换并立即生效；默认目录中原有的同名旧文件已安全备份至 ",
+    ) {
+        return Some(pick(
+            locale,
+            format!("測試版資料目錄已切換並立即生效；預設目錄中原有的同名舊檔案已安全備份至 {backup}"),
+            format!("Beta data directory switched and applied; conflicting files in the default folder were safely backed up to {backup}"),
+        ));
+    }
+    if let Some(name) = strip_surround(
+        s,
+        "确认卸载“",
+        "”吗？卸载后会立即释放内存/显存并删除本地模型文件，下次使用需重新下载。",
+    ) {
+        return Some(pick(
+            locale,
+            format!("確認卸載「{name}」嗎？卸載後會立即釋放記憶體/顯示卡記憶體並刪除本機模型檔案，下次使用需重新下載。"),
+            format!("Uninstall \"{name}\"? This frees RAM/VRAM and deletes local files; re-download is required for future use."),
+        ));
+    }
+    if let Some(name) = strip_surround(
+        s,
+        "确认卸载“",
+        "”吗？模型文件与该模型包的设置会被删除。",
+    ) {
+        return Some(pick(
+            locale,
+            format!("確認卸載「{name}」嗎？模型檔案與該模型套件的設定會被刪除。"),
+            format!("Uninstall \"{name}\"? Model files and pack settings will be removed."),
         ));
     }
 
@@ -2518,7 +2611,17 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
         ("无法读取自定义提示音：", "無法讀取自訂提示音：", "Failed to read custom cue: "),
         ("无法使用麦克风：", "無法使用麥克風：", "Unable to use microphone: "),
         ("鼠标手势不可用：", "滑鼠手勢不可用：", "Mouse gestures unavailable: "),
-        ("无法读取听写历史，已暂停保存：", "無法讀取聽寫歷史，已暫停儲存：", "Failed to load history; saving paused: "),
+        ("鼠标手势暂不可用：", "滑鼠手勢暫不可用：", "Mouse gestures unavailable: "),
+        ("未生效：", "未生效：", "Not active: "),
+        ("读取官方模型列表失败：", "讀取官方模型列表失敗：", "Failed to fetch official model catalog: "),
+        ("学习记忆保存失败：", "學習記憶儲存失敗：", "Failed to save learning memory: "),
+        ("清空使用统计失败：", "清空使用統計失敗：", "Failed to clear usage stats: "),
+        ("删除历史失败：", "刪除歷史失敗：", "Failed to delete history: "),
+        ("抓拍失败：", "抓拍失敗：", "Capture failed: "),
+        ("抓拍任务异常：", "抓拍工作異常：", "Capture task error: "),
+        ("无法创建记录目录：", "無法建立記錄目錄：", "Failed to create traces folder: "),
+        ("启动 llama-server 失败：", "啟動 llama-server 失敗：", "Failed to start llama-server: "),
+        ("本地微调模型请求失败：", "本機微調模型請求失敗：", "Local fine-tuned model request failed: "),
         ("历史保存失败：", "歷史儲存失敗：", "Failed to save history: "),
         ("打开历史数据库失败：", "開啟歷史資料庫失敗：", "Failed to open history database: "),
         ("保存历史记录失败：", "儲存歷史紀錄失敗：", "Failed to save history entry: "),
@@ -2659,8 +2762,8 @@ mod tests {
             "Success, total 1.2s, post-release 300 ms."
         );
         assert_eq!(
-            t_for(Locale::En, "正在保存录音 仅本次运行生效。"),
-            "Saving audio This session only."
+            t_for(Locale::En, "包含输入文本，将在 15 分钟内自动关闭。"),
+            "Includes transcript text; turns off automatically within 15 min."
         );
         assert_eq!(
             t_for(
@@ -2737,7 +2840,41 @@ mod tests {
                 Locale::En,
                 "当前模板「日常」· 模型「DeepSeek」（云端请求可能产生费用）。"
             ),
-            "Template \"日常\" · Model \"DeepSeek\" (cloud requests may incur fees)."
+            "Template \"Daily\" · Model \"DeepSeek\" (cloud requests may incur fees)."
+        );
+        assert_eq!(
+            t_for(
+                Locale::En,
+                "发现 2 个模型、1 个插件 可更新，点击「查看更新」前往升级"
+            ),
+            "Updates available for 2 models & 1 plugins; click \"View Updates\" to upgrade"
+        );
+        assert_eq!(t_for(Locale::En, "当前版本 v2.2.12"), "Current version v2.2.12");
+        assert_eq!(t_for(Locale::En, "已加入热词：Antigravity"), "Added to hotwords: Antigravity");
+        assert_eq!(t_for(Locale::En, "deepseek-chat（4 次）"), "deepseek-chat (4 runs)");
+        assert_eq!(
+            t_for(Locale::En, "首字 120 毫秒 · 速率 45 tok/s · 总计 1.20 秒"),
+            "TTFT 120 ms · 45 tok/s · Total 1.20s"
+        );
+        assert_eq!(
+            t_for(Locale::En, "当前模型单次仅支持不超过 25 MB 的文件"),
+            "Current model supports files up to 25 MB"
+        );
+        assert_eq!(
+            t_for(Locale::En, "当前模型仅支持 wav / mp3 格式"),
+            "Current model only supports wav / mp3 formats"
+        );
+        assert_eq!(
+            t_for(Locale::En, "这台 Mac 的内存偏小，显卡最多可用 10.5 GB，建议至少 16 GB"),
+            "This Mac has limited memory (10.5 GB max GPU memory; at least 16 GB recommended)"
+        );
+        assert_eq!(
+            t_for(Locale::En, "这台电脑的显卡不够，建议至少 8 GB 显存"),
+            "Insufficient GPU on this device; at least 8 GB VRAM recommended"
+        );
+        assert_eq!(
+            t_for(Locale::En, "说吧 AI 自动重排当前使用专用模型：Qwen3-1.7B。"),
+            "SayIt AI rerank currently uses dedicated model: Qwen3-1.7B."
         );
         assert_eq!(t_for(Locale::En, "听写失败"), "Dictation Failed");
         // 未知用户内容原样保留

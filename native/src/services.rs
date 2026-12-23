@@ -1026,9 +1026,7 @@ impl Preferences {
     }
     pub fn service(&self, task: Task) -> Option<&Service> {
         let svc = self.resolve_service(self.route(task)?);
-        if matches!(task, Task::Optimize | Task::Translate)
-            && svc.is_some_and(|s| s.endpoint.starts_with("acp:"))
-        {
+        if task == Task::Optimize && svc.is_some_and(|s| s.endpoint.starts_with("acp:")) {
             return None;
         }
         svc
@@ -1201,11 +1199,17 @@ impl Preferences {
             }
         };
 
-        for (pid, _) in engine::cloud::PROVIDERS {
-            if self.hidden_builtin_providers.iter().any(|h| h == pid) {
+        for (index, (pid, _)) in engine::cloud::PROVIDERS.into_iter().enumerate() {
+            let ready = self.provider_llm_ready(pid);
+            let optional_configured = ready
+                || self.provider_models.get(pid).is_some_and(|v| !v.is_empty())
+                || self.provider_config.contains_key(pid);
+            if index >= 4
+                && (!optional_configured
+                    || self.hidden_builtin_providers.iter().any(|h| h == pid))
+            {
                 continue;
             }
-            let ready = self.provider_llm_ready(pid);
             if let Some(adapter) = provider_adapter(pid)
                 && let Some(ep) = official_llm_endpoint(adapter)
             {
@@ -1482,9 +1486,6 @@ pub async fn request_with_cancel(
         .await;
     }
     if service.endpoint.starts_with("acp:") {
-        if task == Task::Translate {
-            return Err("翻译功能不支持 Agent（ACP），请在设置中改选云端或本地大模型".into());
-        }
         let profile = acp_wire_profile(p, service)?;
         let reasoning_effort = if task == Task::Ask {
             p.assistant.reasoning.sdk_effort(service.thinking.as_deref())
@@ -2364,21 +2365,32 @@ pub fn form(s: Studio, height: Signal<f32>) -> View {
         if key.trim().is_empty() {
             return Err("请填写 API Key".into());
         }
-        // 已在内置列表里的 5 家云端供应商（DeepSeek/MiMo/智谱/MiniMax/Gemini）直接复用内置条目，避免侧栏重复。
+        // 5 家可选内置大模型供应商（DeepSeek/MiMo/智谱/MiniMax/Gemini）：
+        // 首次添加激活内置条目，若该内置条目已在侧栏激活则继续新建多实例（对齐主分支）。
         let builtin_id = format!("llm-{}", preset.adapter);
         if let Some(pos) = engine::cloud::PROVIDERS
             .iter()
             .position(|(id, _)| *id == builtin_id)
         {
-            let mut next = s.prefs.get_untracked();
-            next.hidden_builtin_providers.retain(|h| h != &builtin_id);
-            next.asr_keys.insert(builtin_id.clone());
-            next.sync_provider_services();
-            let acc = engine::cloud::account(&builtin_id);
-            save_credential(s, next, &acc, key.trim())?;
-            secret.set(String::new());
-            select_added(Some(crate::provider::FIRST + pos), None);
-            return Ok(());
+            let already_active = s.prefs.with_untracked(|p| {
+                let configured = p.asr_keys.contains(&builtin_id)
+                    || p.provider_models
+                        .get(&builtin_id)
+                        .is_some_and(|v| !v.is_empty())
+                    || p.provider_config.contains_key(&builtin_id);
+                configured && !p.hidden_builtin_providers.iter().any(|h| h == &builtin_id)
+            });
+            if !already_active {
+                let mut next = s.prefs.get_untracked();
+                next.hidden_builtin_providers.retain(|h| h != &builtin_id);
+                next.asr_keys.insert(builtin_id.clone());
+                next.sync_provider_services();
+                let acc = engine::cloud::account(&builtin_id);
+                save_credential(s, next, &acc, key.trim())?;
+                secret.set(String::new());
+                select_added(Some(crate::provider::FIRST + pos), None);
+                return Ok(());
+            }
         }
 
         let (endpoint_str, account_key, display_name) = if preset.adapter == "custom" {
@@ -2414,22 +2426,6 @@ pub fn form(s: Studio, height: Signal<f32>) -> View {
             select_added(None, Some(id));
             return Ok(());
         } else {
-            let expected_kind = format!("llm:{}", preset.adapter);
-            if let Some(existing_id) = s.prefs.with_untracked(|p| {
-                p.custom_providers
-                    .iter()
-                    .find(|c| c.kind == expected_kind)
-                    .map(|c| c.id.clone())
-            }) {
-                let mut next = s.prefs.get_untracked();
-                next.asr_keys.insert(existing_id.clone());
-                next.sync_provider_services();
-                let acc = engine::cloud::account(&existing_id);
-                save_credential(s, next, &acc, key.trim())?;
-                secret.set(String::new());
-                select_added(None, Some(existing_id));
-                return Ok(());
-            }
             let ep = official_llm_endpoint(preset.adapter)
                 .ok_or_else(|| format!("不支持的服务类型：{}", preset.adapter))?;
             let id = format!(
@@ -2437,7 +2433,16 @@ pub fn form(s: Studio, height: Signal<f32>) -> View {
                 preset.adapter,
                 &uuid::Uuid::new_v4().simple().to_string()[..8]
             );
-            (ep.to_owned(), engine::cloud::account(&id), (id, preset.name.to_owned()))
+            let next_ref = s.prefs.get_untracked();
+            let draft = llm_name.get_untracked();
+            let raw_name = if draft.trim().is_empty() {
+                preset.name.to_owned()
+            } else {
+                draft.trim().to_owned()
+            };
+            let unique_name = custom_provider_name(&next_ref, &raw_name, None)
+                .unwrap_or(raw_name);
+            (ep.to_owned(), engine::cloud::account(&id), (id, unique_name))
         };
 
         let (id, display_name) = display_name;
@@ -2481,22 +2486,7 @@ pub fn form(s: Studio, height: Signal<f32>) -> View {
             error.set("请先填写自定义 ACP Agent 的启动命令".into());
             return;
         }
-        if chosen_id != "custom" {
-            let expected_kind = format!("acp:{chosen_id}");
-            if let Some(existing_id) = s.prefs.with_untracked(|p| {
-                p.custom_providers
-                    .iter()
-                    .find(|c| c.kind == expected_kind)
-                    .map(|c| c.id.clone())
-            }) {
-                select_added(None, Some(existing_id.clone()));
-                if !s.preview {
-                    crate::provider::start_probe_acp(s, existing_id);
-                }
-                return;
-            }
-        }
-        let name = if chosen_id == "custom" {
+        let raw_name = if chosen_id == "custom" {
             let trimmed = custom_name.get_untracked().trim().to_owned();
             if trimmed.is_empty() {
                 "自定义 Agent".into()
@@ -2506,6 +2496,9 @@ pub fn form(s: Studio, height: Signal<f32>) -> View {
         } else {
             selected.name.clone()
         };
+        let name = s.prefs.with_untracked(|p| {
+            custom_provider_name(p, &raw_name, None).unwrap_or_else(|_| raw_name.clone())
+        });
         let args = if chosen_id == "custom" {
             application::parse_cli_args(&custom_args.get_untracked())
         } else {
@@ -2972,7 +2965,7 @@ pub fn form(s: Studio, height: Signal<f32>) -> View {
                 .py(px(12.))
                 .child(secondary("取消", move || s.modal.set(None)).disabled(move || submitting.get()))
                 .child(
-                    action("提交添加", move || {
+                    primary_face(action("提交添加", move || {
                         if !untracked(can_submit) {
                             return;
                         }
@@ -2986,13 +2979,10 @@ pub fn form(s: Studio, height: Signal<f32>) -> View {
                             submit_agent();
                             submitting.set(false);
                         }
-                    })
+                    }))
                     .h(px(30.))
                     .px(px(14.))
-                    .rounded(px(6.))
-                    .bg(rgb(t.accent))
                     .disabled(move || !can_submit())
-                    .opacity(move || if can_submit() { 1.0_f32 } else { 0.45 })
                     .child(
                         text(move || {
                             crate::i18n::t(if submitting.get() {

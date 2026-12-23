@@ -114,7 +114,7 @@ pub struct ParsedShortcut {
     pub mods: u8,
 }
 
-fn is_caps_lock_token(token: &str) -> bool {
+pub(crate) fn is_caps_lock_token(token: &str) -> bool {
     matches!(
         token.trim().to_ascii_lowercase().as_str(),
         "capslock" | "caps_lock" | "caps lock"
@@ -983,6 +983,9 @@ pub fn validate_profile_key(p: &Preferences, profile_id: &str, raw: &str) -> Res
     let mut profiles = p.profiles.clone();
     if let Some(prof) = profiles.iter_mut().find(|prof| prof.id == profile_id) {
         prof.shortcut_key = trimmed.to_owned();
+        if host_os() == Os::MacOs && is_caps_lock_token(trimmed) {
+            prof.shortcut_hold = false;
+        }
     }
     validate_hotkeys(
         &p.shortcuts,
@@ -2060,6 +2063,7 @@ pub fn bind(s: Studio, global: bool) {
         let caption = computed(move || s.prefs.with(|p| p.caption_key.clone()));
         let profiles = computed(move || s.prefs.with(|p| p.profiles.clone()));
         let setup_pending = computed(move || s.prefs.with(|p| p.needs_setup));
+        let prev_reg_err = stored(Option::<String>::None);
         effect(move || {
             let _ = s.recheck.get();
             let onboarding_open = s.modal.get() == Some(crate::onboarding::DIALOG);
@@ -2258,6 +2262,11 @@ pub fn bind(s: Studio, global: bool) {
                 let reg_errors = macos::configure(&tap_dictation, &tap_assistants, tap_subtitle);
                 if let Some((_, first_err)) = reg_errors.iter().next() {
                     s.message.set(first_err.clone());
+                    prev_reg_err.replace(Some(first_err.clone()));
+                } else if let Some(old_err) = prev_reg_err.replace(None)
+                    && s.message.get_untracked() == old_err
+                {
+                    s.message.set(String::new());
                 }
                 s.shortcut_reg_errors.set(reg_errors);
             }
@@ -2286,6 +2295,7 @@ fn trigger_mode_dropdown(
     _s: Studio,
     read_hold: Box<dyn Fn() -> bool>,
     set_hold: Box<dyn Fn(bool)>,
+    disable_hold: Box<dyn Fn() -> bool>,
 ) -> View {
     let t = theme();
     let open = signal(false);
@@ -2293,6 +2303,7 @@ fn trigger_mode_dropdown(
     let read_cur = std::rc::Rc::new(read_hold);
     let read_menu = read_cur.clone();
     let write_fn = std::rc::Rc::new(set_hold);
+    let disable_hold_rc = std::rc::Rc::new(disable_hold);
     view()
         .child(
             action("触发方式", move || open.update(|b| *b = !*b))
@@ -2312,6 +2323,7 @@ fn trigger_mode_dropdown(
                 return view().h(px(0.)).into_element();
             }
             let cur_hold = read_menu();
+            let hold_disabled = disable_hold_rc();
             let w1 = write_fn.clone();
             let w2 = write_fn.clone();
             overlay()
@@ -2332,20 +2344,30 @@ fn trigger_mode_dropdown(
                         .shadow(menu_shadow())
                         .children([(false, "按一下"), (true, "按住")].map(|(hold_val, lbl)| {
                             let active = cur_hold == hold_val;
+                            let disabled = hold_val && hold_disabled;
                             let wf = if hold_val { w2.clone() } else { w1.clone() };
                             action(lbl, move || {
+                                if disabled {
+                                    return;
+                                }
                                 wf(hold_val);
                                 open.set(false);
                             })
+                            .disabled(move || disabled)
                             .h(px(30.))
                             .px(px(10.))
                             .rounded(px(5.))
                             .justify_between()
-                            .when(active, |v| {
+                            .when(disabled, |v| v.opacity(0.45))
+                            .when(active && !disabled, |v| {
                                 v.bg(rgb(accent())).hover(|v| v.bg(rgb(accent())))
                             })
-                            .when(!active, |v| v.hover(move |v| v.bg(rgb(t.hover))))
-                            .child(line(lbl, 13., if active { on_accent() } else { t.fg }))
+                            .when(!active && !disabled, |v| v.hover(move |v| v.bg(rgb(t.hover))))
+                            .child(line(
+                                lbl,
+                                13.,
+                                if active && !disabled { on_accent() } else { t.fg },
+                            ))
                         })),
                 )
                 .into_element()
@@ -2377,6 +2399,10 @@ pub fn assistant_row(s: Studio, index: usize, title: &str) -> View {
                                 }
                                 Err(err) => s.shortcut_conflict.set(Some(err)),
                             }
+                        }),
+                        Box::new(move || {
+                            cfg!(target_os = "macos")
+                                && s.prefs.with(|p| is_caps_lock_token(&p.assistant_keys[index]))
                         }),
                     )
                 },
@@ -2488,10 +2514,10 @@ pub fn guide(s: Studio) -> View {
             },
             move || {
                 crate::onboarding::permission_callout(
-                    false,
+                    true,
                     "使用 Caps Lock 需要「输入监控」权限",
                     "macOS 需要授予输入监控权限后才能监听 Caps Lock 键。授权后自动生效。",
-                    "授予权限",
+                    "打开系统设置",
                     || {
                         crate::onboarding::mac_perm::request_input_monitoring();
                     },
@@ -2614,7 +2640,13 @@ fn recorder_inner(
             s.message.set(String::new());
             cancel();
         } else {
-            let _ = set_binding(s, i, |b| b.key = key);
+            let _ = set_binding(s, i, |b| {
+                #[cfg(target_os = "macos")]
+                if is_capslock_key(&key) {
+                    b.hold = false;
+                }
+                b.key = key;
+            });
             cancel();
         }
     };
@@ -2868,17 +2900,61 @@ fn recorder_inner(
 }
 
 fn mode(s: Studio, i: usize, guide: bool) -> View {
-    segments(
-        &["按一下", if guide { "按住说话" } else { "按住" }],
-        move || {
-            s.prefs
-                .with(|p| usize::from(p.shortcuts.0.get(i).is_some_and(|b| b.hold)))
-        },
-        move |value| {
-            set_binding(s, i, |b| b.hold = value == 1);
-        },
-    )
-    .w(px(if guide { 146. } else { 130. }))
+    let t = theme();
+    let labels = ["按一下", if guide { "按住说话" } else { "按住" }];
+    let active_idx = computed(move || {
+        s.prefs
+            .with(|p| usize::from(p.shortcuts.0.get(i).is_some_and(|b| b.hold)))
+    });
+    let mac_caps = computed(move || {
+        cfg!(target_os = "macos")
+            && s.prefs
+                .with(|p| p.shortcuts.0.get(i).is_some_and(|b| is_caps_lock_token(&b.key)))
+    });
+    view()
+        .flex_row()
+        .h(px(30.))
+        .p(px(2.))
+        .rounded(px(7.))
+        .bg(rgb(t.well))
+        .w(px(if guide { 146. } else { 130. }))
+        .children(labels.into_iter().enumerate().map(move |(idx, lbl)| {
+            let selected = move || active_idx.get() == idx;
+            let disabled = move || idx == 1 && mac_caps.get();
+            action(lbl, move || {
+                if disabled() {
+                    return;
+                }
+                set_binding(s, i, |b| b.hold = idx == 1);
+            })
+            .disabled(disabled)
+            .flex_1()
+            .h_full()
+            .rounded(px(5.))
+            .justify_center()
+            .bg(move || {
+                if selected() && !disabled() {
+                    rgb(t.surface)
+                } else {
+                    rgba(0)
+                }
+            })
+            .opacity(move || if disabled() { 0.45_f32 } else { 1.0_f32 })
+            .child(
+                text(crate::i18n::t(lbl).into_owned())
+                    .font_family(FONT)
+                    .text_size(px(12.5))
+                    .text_color(move || {
+                        rgb(if disabled() {
+                            t.muted
+                        } else if selected() {
+                            t.fg
+                        } else {
+                            t.subtle
+                        })
+                    }),
+            )
+        }))
 }
 
 pub fn rows(s: Studio) -> View {
@@ -2886,6 +2962,17 @@ pub fn rows(s: Studio) -> View {
     view()
         .child(row("快捷键", recorder(s, 0, false)))
         .child(row("触发方式", mode(s, 0, false)))
+        .child(when(
+            move || {
+                cfg!(target_os = "macos")
+                    && s.prefs
+                        .with(|p| p.shortcuts.0.first().is_some_and(|b| is_caps_lock_token(&b.key)))
+            },
+            move || {
+                line("Caps Lock 在 macOS 上仅支持按一下开关。", 12., theme().muted)
+                    .pb(px(6.))
+            },
+        ))
         .child(
             row(
                 "备用快捷键",
@@ -2931,6 +3018,15 @@ pub fn rows(s: Studio) -> View {
                                 Box::new(move |hold| {
                                     let _ = set_binding(s, i, |b| b.hold = hold);
                                 }),
+                                Box::new(move || {
+                                    cfg!(target_os = "macos")
+                                        && s.prefs.with(|p| {
+                                            p.shortcuts
+                                                .0
+                                                .get(i)
+                                                .is_some_and(|b| is_caps_lock_token(&b.key))
+                                        })
+                                }),
                             )
                         },
                     ))
@@ -2941,9 +3037,10 @@ pub fn rows(s: Studio) -> View {
                             .items_end()
                             .child(recorder(s, i, false)),
                     )
-                    .child(tool(
+                    .child(danger_icon_button(
                         "删除备用快捷键",
                         "M3 6H21M9 6V3H15V6M5 6L6 21H18L19 6M10 10V17M14 10V17",
+                        14.,
                         move || {
                             s.recording_key.set(None);
                             reveal();
@@ -2985,8 +3082,10 @@ pub fn overview(s: Studio) -> View {
             view().into_element()
         }
     };
-    let mode_select = move |read_hold: Box<dyn Fn() -> bool>, set_hold: Box<dyn Fn(bool)>| {
-        trigger_mode_dropdown(s, read_hold, set_hold)
+    let mode_select = move |read_hold: Box<dyn Fn() -> bool>,
+                            set_hold: Box<dyn Fn(bool)>,
+                            disable_hold: Box<dyn Fn() -> bool>| {
+        trigger_mode_dropdown(s, read_hold, set_hold, disable_hold)
     };
     let reg_error_for = move |raw_key: String| -> Option<String> {
         let canon = parse_shortcut(&raw_key, host_os())
@@ -2998,7 +3097,13 @@ pub fn overview(s: Studio) -> View {
         dynamic(move || {
             let key = raw_key();
             if let Some(err) = reg_error_for(key) {
-                line(err, 11.5, t.err).pb(px(4.)).into_element()
+                raw_line(
+                    format!("{}：{}", crate::i18n::t("未生效"), crate::i18n::t(&err)),
+                    11.5,
+                    t.err,
+                )
+                .pb(px(4.))
+                .into_element()
             } else {
                 view().into_element()
             }
@@ -3031,6 +3136,10 @@ pub fn overview(s: Studio) -> View {
                             Box::new(move || s.prefs.with(|p| p.shortcuts.0[0].hold)),
                             Box::new(move |hold| {
                                 let _ = set_binding(s, 0, |b| b.hold = hold);
+                            }),
+                            Box::new(move || {
+                                cfg!(target_os = "macos")
+                                    && s.prefs.with(|p| is_caps_lock_token(&p.shortcuts.0[0].key))
                             }),
                         )
                     },
@@ -3066,6 +3175,15 @@ pub fn overview(s: Studio) -> View {
                                         }),
                                         Box::new(move |hold| {
                                             let _ = set_binding(s, i, |b| b.hold = hold);
+                                        }),
+                                        Box::new(move || {
+                                            cfg!(target_os = "macos")
+                                                && s.prefs.with(|p| {
+                                                    p.shortcuts
+                                                        .0
+                                                        .get(i)
+                                                        .is_some_and(|b| is_caps_lock_token(&b.key))
+                                                })
                                         }),
                                     )
                                 },
@@ -3128,6 +3246,15 @@ pub fn overview(s: Studio) -> View {
                                     Err(err) => s.shortcut_conflict.set(Some(err)),
                                 }
                             }),
+                            Box::new(move || {
+                                cfg!(target_os = "macos")
+                                    && s.prefs.with(|p| {
+                                        p.profiles
+                                            .iter()
+                                            .find(|v| v.id == id_for_mode.get())
+                                            .is_some_and(|v| is_caps_lock_token(&v.shortcut_key))
+                                    })
+                            }),
                         ))
                         .child(profile_recorder(
                             s,
@@ -3172,6 +3299,10 @@ pub fn overview(s: Studio) -> View {
                                     if let Some(prof) =
                                         p.profiles.iter_mut().find(|v| v.id == target)
                                     {
+                                        #[cfg(target_os = "macos")]
+                                        if is_capslock_key(&key) {
+                                            prof.shortcut_hold = false;
+                                        }
                                         prof.shortcut_key = key;
                                         if prof.shortcut_key.trim().is_empty()
                                             && !prof.has_matchers()
@@ -3218,6 +3349,11 @@ pub fn overview(s: Studio) -> View {
                                             }
                                             Err(err) => s.shortcut_conflict.set(Some(err)),
                                         }
+                                    }),
+                                    Box::new(move || {
+                                        cfg!(target_os = "macos")
+                                            && s.prefs
+                                                .with(|p| is_caps_lock_token(&p.assistant_keys[i]))
                                     }),
                                 )
                             },

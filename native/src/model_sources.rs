@@ -169,7 +169,7 @@ pub(super) fn picker_sources(p: &Preferences) -> Vec<Source> {
         }
         src
     }));
-    rows.push(fixed(usize::MAX, "默认"));
+    rows.push(fixed(usize::MAX, "通用"));
     rows.push(fixed(crate::plugins::TAB, "插件"));
     rows
 }
@@ -186,8 +186,12 @@ fn sources(p: &Preferences, _selected: usize) -> Vec<Source> {
         let ready = p.asr_keys.contains(key)
             || (key == "volcengine" && p.asr_keys.contains("volcengine:arkApiKey"));
         let tab = FIRST + index;
-        // 展示全部内置供应商（除被用户显式删除的 5 个可选内置大模型供应商外），对齐主分支。
-        let hidden = index >= 4 && p.hidden_builtin_providers.iter().any(|h| h == key);
+        // 默认仅预置前 4 家（百炼/硅基流动/Groq/火山引擎），其余 5 家仅在已配置密钥/模型且未被显式移除时展示（对齐主分支）。
+        let optional_configured = ready
+            || p.provider_models.get(key).is_some_and(|v| !v.is_empty())
+            || p.provider_config.contains_key(key);
+        let hidden = index >= 4
+            && (!optional_configured || p.hidden_builtin_providers.iter().any(|h| h == key));
         if !hidden {
             rows.push(Source {
                 key: key.into(),

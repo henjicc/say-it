@@ -164,18 +164,49 @@ pub fn workspace(s: Studio) -> View {
             } else {
                 crate::onboarding::microphone_permission_denied()
             });
+            #[cfg(target_os = "macos")]
+            let mac_im_ok = signal(if s.preview {
+                true
+            } else {
+                crate::onboarding::mac_perm::input_monitoring_granted()
+            });
             let mac_perm_busy = signal(false);
             #[cfg(target_os = "macos")]
             if !s.preview {
                 effect(move || {
                     let _ = s.foreground.get();
-                    mac_ax_ok.set(crate::onboarding::mac_perm::accessibility_granted());
+                    let prev_ax = mac_ax_ok.get_untracked();
+                    let now_ax = crate::onboarding::mac_perm::accessibility_granted();
+                    let prev_im = mac_im_ok.get_untracked();
+                    let now_im = crate::onboarding::mac_perm::input_monitoring_granted();
+                    mac_ax_ok.set(now_ax);
+                    mac_im_ok.set(now_im);
                     mac_mic_denied.set(crate::onboarding::microphone_permission_denied());
+                    if (!prev_ax && now_ax) || (!prev_im && now_im) {
+                        crate::shortcuts::refresh_macos_after_permission();
+                        s.recheck.update(|n| *n = n.wrapping_add(1));
+                    }
                 });
                 let poll_gen = stored(0u64);
                 effect(move || {
                     let suppressed = s.modal.get() == Some(crate::onboarding::DIALOG);
-                    let missing = !suppressed && (!mac_ax_ok.get() || mac_mic_denied.get());
+                    let needs_im = s.prefs.with(|p| {
+                        p.mouse_gesture.active()
+                            || p.shortcuts
+                                .0
+                                .iter()
+                                .any(|b| b.key.eq_ignore_ascii_case("capslock"))
+                            || p.assistant_keys
+                                .iter()
+                                .any(|k| k.eq_ignore_ascii_case("capslock"))
+                            || p.profiles
+                                .iter()
+                                .any(|pr| pr.enabled && pr.shortcut_key.eq_ignore_ascii_case("capslock"))
+                    });
+                    let missing = !suppressed
+                        && (!mac_ax_ok.get()
+                            || mac_mic_denied.get()
+                            || (needs_im && !mac_im_ok.get()));
                     let epoch = poll_gen.with(|g| {
                         *g = g.wrapping_add(1);
                         *g
@@ -189,10 +220,14 @@ pub fn workspace(s: Studio) -> View {
                                 }
                                 let prev_ax = mac_ax_ok.try_get().unwrap_or(false);
                                 let now_ax = crate::onboarding::mac_perm::accessibility_granted();
+                                let prev_im = mac_im_ok.try_get().unwrap_or(false);
+                                let now_im =
+                                    crate::onboarding::mac_perm::input_monitoring_granted();
                                 let _ = mac_ax_ok.try_set(now_ax);
+                                let _ = mac_im_ok.try_set(now_im);
                                 let _ = mac_mic_denied
                                     .try_set(crate::onboarding::microphone_permission_denied());
-                                if !prev_ax && now_ax {
+                                if (!prev_ax && now_ax) || (!prev_im && now_im) {
                                     crate::shortcuts::refresh_macos_after_permission();
                                     let _ = s.recheck.try_update(|n| *n = n.wrapping_add(1));
                                 }
@@ -409,8 +444,16 @@ pub(super) fn select_tab(s: Studio, tab: usize) {
     if s.page.get_untracked() == Captions && !s.finish_caption() {
         return;
     }
+    if s.page.get_untracked() == Captions
+        && tab != 0
+        && s.busy.get_untracked() != Some((Captions, Activity::Mic))
+        && !s.interpreting.sync.get_untracked()
+    {
+        s.floating.set(false);
+    }
     if s.busy.get_untracked().is_none() {
-        s.trying.set(false)
+        s.trying.set(false);
+        s.draft.text.set(String::new());
     }
     s.tab.set(tab);
 }
@@ -1354,6 +1397,19 @@ fn shortcut_conflict_overlay(s: Studio) -> AnyElement {
 }
 
 fn pro_mode_tip(s: Studio, settings_anchor: ElementRef) -> AnyElement {
+    // 进入设置页或切换到专业模式时自动关闭并清零挂起的提示，避免切回简洁模式后再次弹出。
+    effect(move || {
+        let on_settings = s.page.get() == Settings;
+        let is_pro = s.layout.get() == Layout::Pro || s.prefs.with(|p| p.pro);
+        if (on_settings || is_pro)
+            && s.prefs.with_untracked(|p| p.pro_mode_tip_pending)
+        {
+            s.prefs.update(|p| {
+                p.pro_mode_tip_pending = false;
+                p.pro_mode_tip_dismissed = true;
+            });
+        }
+    });
     dynamic(move || {
         if s.preview
             || s.layout.get() == Layout::Pro
@@ -1412,11 +1468,18 @@ fn pro_mode_tip(s: Studio, settings_anchor: ElementRef) -> AnyElement {
                                     .items_center()
                                     .gap(px(6.))
                                     .pt(px(2.))
-                                    .child(button("去设置", false, move || {
-                                        dismiss();
-                                        let _ = s.try_go(Settings);
-                                        s.tab.set(0);
-                                    }))
+                                    .child(
+                                        action("去设置", move || {
+                                            dismiss();
+                                            let _ = s.try_go(Settings);
+                                            s.tab.set(0);
+                                        })
+                                        .h(px(28.))
+                                        .px(px(8.))
+                                        .rounded(px(6.))
+                                        .hover(move |v| v.bg(rgb(t.hover)))
+                                        .child(line("去设置", 12.5, t.muted)),
+                                    )
                                     .child(button("知道了", true, dismiss)),
                             ),
                     )
@@ -1565,49 +1628,46 @@ fn update_floating_card(s: Studio) -> AnyElement {
         } else if model_n == 1 && plugin_n == 0 {
             if let Some((pack, upd)) = model_updates.first() {
                 let cur = s.prefs.with_untracked(|p| pack.manifest_for(p).version);
-                let desc = if upd.size_bytes > 0 {
-                    format!(
-                        "当前 {} · {}",
-                        fmt_v(&cur),
-                        crate::model_list::bytes(upd.size_bytes)
-                    )
-                } else {
-                    format!("当前 {}", fmt_v(&cur))
-                };
+                let note = upd.notes.lines().map(str::trim).find(|l| !l.is_empty());
+                let mut parts = vec![format!("当前 {}", fmt_v(&cur))];
+                if upd.size_bytes > 0 {
+                    parts.push(crate::model_list::bytes(upd.size_bytes));
+                }
+                if let Some(n) = note {
+                    parts.push(n.to_owned());
+                }
                 (
                     format!("{} 可更新至 {}", pack.manifest().name, fmt_v(&upd.version)),
-                    desc,
+                    parts.join(" · "),
                 )
             } else {
                 let (cur, upd) = &extra_updates[0];
-                let desc = if upd.size_bytes > 0 {
-                    format!(
-                        "当前 {} · {}",
-                        fmt_v(cur),
-                        crate::model_list::bytes(upd.size_bytes)
-                    )
-                } else {
-                    format!("当前 {}", fmt_v(cur))
-                };
+                let note = upd.notes.lines().map(str::trim).find(|l| !l.is_empty());
+                let mut parts = vec![format!("当前 {}", fmt_v(cur))];
+                if upd.size_bytes > 0 {
+                    parts.push(crate::model_list::bytes(upd.size_bytes));
+                }
+                if let Some(n) = note {
+                    parts.push(n.to_owned());
+                }
                 (
                     format!("{} 可更新至 {}", upd.name, fmt_v(&upd.version)),
-                    desc,
+                    parts.join(" · "),
                 )
             }
         } else if plugin_n == 1 && model_n == 0 {
             let (inst, next) = &plugin_updates[0];
-            let desc = if next.bytes > 0 {
-                format!(
-                    "当前 {} · {}",
-                    fmt_v(&inst.version),
-                    crate::model_list::bytes(next.bytes)
-                )
-            } else {
-                format!("当前 {}", fmt_v(&inst.version))
-            };
+            let note = next.notes.lines().map(str::trim).find(|l| !l.is_empty());
+            let mut parts = vec![format!("当前 {}", fmt_v(&inst.version))];
+            if next.bytes > 0 {
+                parts.push(crate::model_list::bytes(next.bytes));
+            }
+            if let Some(n) = note {
+                parts.push(n.to_owned());
+            }
             (
                 format!("{} 可更新至 {}", inst.name, fmt_v(&next.version)),
-                desc,
+                parts.join(" · "),
             )
         } else if model_n > 0 && plugin_n > 0 {
             let mut names = Vec::new();
@@ -1643,7 +1703,8 @@ fn update_floating_card(s: Studio) -> AnyElement {
 
         let t = Theme::resolve(s.prefs.with_untracked(|p| p.colors), dark());
         let sig_close = signature.clone();
-        let sig_later = signature;
+        let sig_later = signature.clone();
+        let sig_view = signature;
         view()
             .absolute()
             .bottom(px(16.))
@@ -1708,6 +1769,9 @@ fn update_floating_card(s: Studio) -> AnyElement {
                         s.prefs.update(|p| p.updater.dismissed_update_signature = sig);
                     }))
                     .child(button("查看更新", true, move || {
+                        let sig = sig_view.clone();
+                        s.prefs
+                            .update(|p| p.updater.dismissed_update_signature = sig);
                         s.modal.set(Some(crate::settings_ext::UPDATE_DIALOG));
                     })),
             )
@@ -2922,7 +2986,9 @@ pub fn dialog(s: Studio) -> AnyElement {
         }
         let t = theme();
         let close = move || {
-            if s.resetting.get_untracked() {
+            if s.resetting.get_untracked()
+                || ((page, tab) == (Models, 3) && crate::plugins::modal_installing(s))
+            {
                 return;
             }
             s.clear_modal_state();
@@ -3062,7 +3128,7 @@ pub fn dialog(s: Studio) -> AnyElement {
                     .w_full()
                     .when(scenes, |v|v.w(relative(0.8)))
                     .when(templates,|v|v.w(relative(0.86)))
-                    .max_w(px(if matches!((page,tab),(Lexicon,1)|(Lexicon,3)|(Captions,4)){672.}else if persona{540.}else if page==Assistant && tab>=7{if tab==9{480.}else{460.}}else if intent{512.}else if notice || trial_perm_modal{472.}else if acp_bypass{448.}else if rename_speaker{384.}else if templates{980.}else if scenes{820.}else if model_import || remove_plugin || confirm_plugin_action || remove_provider_modal || content_diag_modal || clear_logs_modal || reset_data_modal || delete_profile_modal{430.}else if update_modal{520.}else if guide{660.}else if position{448.}else if script {
+                    .max_w(px(if matches!((page,tab),(Lexicon,1)|(Lexicon,3)|(Captions,4)){672.}else if persona{540.}else if page==Assistant && tab>=7{if tab==9{480.}else{460.}}else if intent{512.}else if notice || trial_perm_modal{472.}else if ocr_confirm_modal{460.}else if acp_bypass{448.}else if rename_speaker{384.}else if templates{980.}else if scenes{820.}else if model_import || remove_plugin || confirm_plugin_action || remove_provider_modal || content_diag_modal || clear_logs_modal || reset_data_modal || delete_profile_modal{430.}else if update_modal{520.}else if guide{660.}else if position{448.}else if script {
                         600.
                     } else if about {
                         380.
@@ -3073,15 +3139,17 @@ pub fn dialog(s: Studio) -> AnyElement {
                     } else {
                         768.
                     }))
-                    .h(relative(if adding_service {0.85} else if matches!((page,tab),(Lexicon,1)|(Lexicon,3)|(Captions,4)){0.84}else if persona{0.66}else if intent{0.90}else if templates{0.82}else if guide { 0.92 } else if script {
-                        0.68
-                    } else if about || page == Settings && tab == 2 {
-                        1.
-                    } else {
-                        0.8
-                    }))
+                    .when(!ocr_confirm_modal, |v| {
+                        v.h(relative(if adding_service {0.85} else if matches!((page,tab),(Lexicon,1)|(Lexicon,3)|(Captions,4)){0.84}else if persona{0.66}else if intent{0.90}else if templates{0.82}else if guide { 0.92 } else if script {
+                            0.68
+                        } else if about || page == Settings && tab == 2 {
+                            1.
+                        } else {
+                            0.8
+                        }))
+                    })
                     .max_h(move || {
-                        Length::from(px(if matches!((page,tab),(Lexicon,1)|(Lexicon,3)|(Captions,4)){680.}else if persona{560.}else if page==Assistant && tab>=7{crate::interpret::dialog_height(s,tab)}else if intent {if detailed{542.+s.prefs.with(|p|p.intent_scope.ignored.len().min(6)) as f32*34.}else{352.}}else if notice{276.}else if acp_bypass{228.}else if rename_speaker{248.}else if position{216.}else if script {
+                        Length::from(px(if matches!((page,tab),(Lexicon,1)|(Lexicon,3)|(Captions,4)){680.}else if persona{560.}else if page==Assistant && tab>=7{crate::interpret::dialog_height(s,tab)}else if intent {if detailed{542.+s.prefs.with(|p|p.intent_scope.ignored.len().min(6)) as f32*34.}else{352.}}else if notice{276.}else if ocr_confirm_modal{240.}else if acp_bypass{228.}else if rename_speaker{248.}else if position{216.}else if script {
                             580.
                         } else if about {
                             if s.developer.get() { 504. } else { 462. }
@@ -3089,7 +3157,7 @@ pub fn dialog(s: Studio) -> AnyElement {
                             match tab {
                                 2 => 534.,
                                 3 => 348.,
-                                10 => 320.,
+                                10 => 600.,
                                 11 | 12 => 205.,
                                 13 => 210.,
                                 1 if !s.prefs.with(|p| p.polish) => 382.,
@@ -3127,6 +3195,8 @@ pub fn dialog(s: Studio) -> AnyElement {
                                 .child(dynamic(move || {
                                     let heading_text = if guide && lang.get() == 1 {
                                         "Live Interpretation Quick Guide".to_owned()
+                                    } else if update_modal {
+                                        crate::settings_ext::update_dialog_title(s)
                                     } else if llm_picker_modal {
                                         if let Some(pid) = s.llm_picker_provider.get() {
                                             let name = s.prefs.with(|p| {
@@ -3154,6 +3224,7 @@ pub fn dialog(s: Studio) -> AnyElement {
                                 }))
                                 .when(
                                     !position
+                                        && !(page == Models && tab == 3)
                                         && !remove_plugin
                                         && !reset_data_modal
                                         && !content_diag_modal

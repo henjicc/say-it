@@ -41,35 +41,56 @@ fn about_info_rows(
             "https://github.com/henjicc/say-it/blob/main/LICENSE",
         ))
         .when(include_update_row, |v| {
-            v.child(row(
-                "软件更新",
-                dynamic(move || {
-                    let installed = s.installed.get();
-                    let snap = s.update_check.get();
-                    let (model_n, plugin_n, app_n) = s.prefs.with(|p| {
-                        let m = s.downloads.visible_update_count(p, installed);
-                        let pl = s.plugins.update_count(p);
-                        let app = usize::from(
-                            snap.available.as_ref().is_some_and(|rel| {
-                                p.updater.ignored_app_version != rel.version
-                            }),
-                        );
-                        (m, pl, app)
-                    });
-                    let count = model_n + plugin_n + app_n;
-                    if snap.checking {
-                        secondary("检查中…", || {}).disabled(true)
-                    } else if count > 0 {
-                        button(&format!("查看 {count} 项更新"), true, move || {
-                            s.modal.set(Some(crate::settings_ext::UPDATE_DIALOG));
-                        })
-                    } else {
-                        secondary("检查更新", move || {
-                            crate::settings_ext::check_updates_now(s, true);
-                        })
-                    }
-                }),
-            ))
+            v.child(
+                view()
+                    .child(row(
+                        "软件更新",
+                        dynamic(move || {
+                            let installed = s.installed.get();
+                            let snap = s.update_check.get();
+                            let (model_n, plugin_n, app_n) = s.prefs.with(|p| {
+                                let m = s.downloads.visible_update_count(p, installed);
+                                let pl = s.plugins.update_count(p);
+                                let app = usize::from(snap.available.as_ref().is_some_and(|rel| {
+                                    p.updater.ignored_app_version != rel.version
+                                }));
+                                (m, pl, app)
+                            });
+                            let count = model_n + plugin_n + app_n;
+                            if snap.checking {
+                                secondary("检查中…", || {}).disabled(true)
+                            } else if count > 0 {
+                                button(&format!("查看 {count} 项更新"), true, move || {
+                                    s.modal.set(Some(crate::settings_ext::UPDATE_DIALOG));
+                                })
+                            } else {
+                                secondary("检查更新", move || {
+                                    crate::settings_ext::check_updates_now(s, true);
+                                })
+                            }
+                        }),
+                    ))
+                    .child(dynamic(move || {
+                        let snap = s.update_check.get();
+                        let installed = s.installed.get();
+                        let count = s.prefs.with(|p| {
+                            s.downloads.visible_update_count(p, installed)
+                                + s.plugins.update_count(p)
+                                + usize::from(snap.available.as_ref().is_some_and(|rel| {
+                                    p.updater.ignored_app_version != rel.version
+                                }))
+                        });
+                        if !snap.error.is_empty() {
+                            line(snap.error, 12., t.err).pb(px(6.)).into_element()
+                        } else if snap.checked && count == 0 {
+                            line("全部已是最新版本", 12., t.subtle)
+                                .pb(px(6.))
+                                .into_element()
+                        } else {
+                            view().into_element()
+                        }
+                    })),
+            )
         })
         .child(
             row(
@@ -111,7 +132,7 @@ fn about_info_rows(
                         {
                             s.stop();
                         }
-                        s.tools.clear();
+                        s.tools.deactivate_dev_mode();
                         if s.page.get_untracked() == Page::Developer {
                             s.go(Page::Dictation);
                         }
@@ -138,10 +159,7 @@ fn tap_developer_icon(s: Studio, last: Stored<Option<(Instant, u8)>>, info: Sign
         _ => {
             last.replace(None);
             s.developer.set(true);
-            s.tools
-                .samples
-                .set(crate::developer::load_training_samples_enabled());
-            crate::developer::set_api_enabled(true);
+            s.tools.activate_dev_mode();
             s.prefs.update(|p| p.developer_mode = true);
             info.set("已开启开发者模式，可在专业模式中查看运行记录".into())
         }

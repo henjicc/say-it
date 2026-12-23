@@ -487,7 +487,7 @@ impl Picker {
                 {
                     return Ok(list);
                 }
-                let exclude_acp = matches!(task, engine::Task::Optimize | engine::Task::Translate);
+                let exclude_acp = matches!(task, engine::Task::Optimize);
                 if !exclude_acp
                     || s.prefs.with(|p| {
                         p.default_service()
@@ -557,7 +557,36 @@ impl Picker {
                     .chain(p.plugin_choices(Some(usage)).map(|m| m.label))
                     .collect()
             })),
-            Self::SubtitleModel => Self::Usage(engine::Task::Translate).options(s),
+            Self::SubtitleModel => {
+                // 实时字幕翻译不支持 Agent（ACP），仅在实时字幕翻译选择器中过滤 ACP 选项。
+                let mut list = local_options(s, engine::Task::Translate);
+                if s.prefs
+                    .with_untracked(|p| p.execution == ExecutionMode::Local)
+                {
+                    return Ok(list);
+                }
+                if s.prefs.with(|p| {
+                    p.default_service()
+                        .is_none_or(|svc| !svc.endpoint.starts_with("acp:"))
+                }) {
+                    list.insert(0, services::FOLLOW.into());
+                }
+                list.extend(s.prefs.with(|p| {
+                    p.services
+                        .iter()
+                        .filter(|svc| !svc.endpoint.starts_with("acp:"))
+                        .map(application::Service::title)
+                        .collect::<Vec<_>>()
+                }));
+                list.extend(s.prefs.with(|p| {
+                    engine::cloud::translations()
+                        .filter(|m| p.offers_translation(*m))
+                        .map(|m| m.label.to_owned())
+                        .chain(p.plugin_choices(None).map(|m| m.label))
+                        .collect::<Vec<_>>()
+                }));
+                Ok(list)
+            }
             Self::Polish => Self::Usage(engine::Task::Polish).options(s),
         }
     }
@@ -1211,35 +1240,52 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                 let rows = crate::model_sources::picker_sources(p);
                 let index = |tab| rows.iter().rposition(|src| src.tab == tab).unwrap_or(0);
                 let by_key = |key: &str| rows.iter().position(|src| src.key == key).unwrap_or(0);
+                let resolve_choice_source = |m: &engine::cloud::Choice| -> usize {
+                    if let Some((ext_id, _)) = &m.extension {
+                        let plugin_key = format!("plugin:{ext_id}");
+                        if let Some(pos) = rows.iter().position(|src| src.key == plugin_key) {
+                            return pos;
+                        }
+                    }
+                    if let Some(cred) = &m.credential_provider
+                        && let Some(pos) = rows.iter().position(|src| src.key == *cred)
+                    {
+                        return pos;
+                    }
+                    rows.iter()
+                        .position(|src| src.key == m.provider)
+                        .unwrap_or_else(|| index(crate::plugins::TAB))
+                };
                 let ids = items.iter().map(|name| {
                     let v = name.as_str();
-                    if plugin_category(v).is_some() {
-                        return index(crate::plugins::TAB);
+                    if let Some(choice) = match kind {
+                        Picker::Asr(usage) => p.plugin_choices(Some(usage)).find(|m| m.label == v),
+                        Picker::Compare(_) => p
+                            .plugin_choices(Some(Recognition::Dictation))
+                            .chain(p.plugin_choices(Some(Recognition::File)))
+                            .find(|m| m.label == v),
+                        Picker::Usage(engine::Task::Translate) | Picker::SubtitleModel => {
+                            p.plugin_choices(None).find(|m| m.label == v)
+                        }
+                        _ => None,
+                    } {
+                        return resolve_choice_source(&choice);
                     }
                     if matches!(kind, Picker::Asr(_) | Picker::Compare(_))
                         && let Some(m) = engine::cloud::by_label(v)
                     {
+                        if m.provider_id == "apple-speech"
+                            || m.id == engine::cloud::APPLE_SPEECH_MODEL_ID
+                        {
+                            return index(1);
+                        }
                         return by_key(&m.provider_id);
                     }
                     if translation && let Some(m) = engine::cloud::translations().find(|m| m.label == v) {
                         return by_key(m.provider);
                     }
                     if let Some(m) = p.interpreters().find(|m| m.label == *v) {
-                        if let Some((ext_id, _)) = &m.extension {
-                            let plugin_key = format!("plugin:{ext_id}");
-                            if let Some(pos) = rows.iter().position(|src| src.key == plugin_key) {
-                                return pos;
-                            }
-                        }
-                        if let Some(cred) = &m.credential_provider
-                            && let Some(pos) = rows.iter().position(|src| src.key == *cred)
-                        {
-                            return pos;
-                        }
-                        return rows
-                            .iter()
-                            .position(|src| src.key == m.provider)
-                            .unwrap_or_else(|| index(crate::plugins::TAB));
+                        return resolve_choice_source(&m);
                     }
                     if v == services::FOLLOW || v == "不选择模型" {
                         return index(usize::MAX);
@@ -1614,6 +1660,11 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                     if matches!(kind, Picker::Asr(_) | Picker::Compare(_))
                         && let Some(m) = engine::cloud::by_label(name)
                     {
+                        if m.provider_id == "apple-speech"
+                            || m.id == engine::cloud::APPLE_SPEECH_MODEL_ID
+                        {
+                            return Some("local".to_owned());
+                        }
                         return Some(m.provider_id.clone());
                     }
                     if translation
@@ -1621,17 +1672,20 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                     {
                         return Some(m.provider.to_owned());
                     }
-                    let usage = match kind {
-                        Picker::Asr(u) => Some(u),
-                        Picker::Compare(_) => Some(Recognition::Dictation),
+                    if kind == Picker::Interpret(Field::Model)
+                        && let Some(choice) =
+                            s.prefs.with(|p| p.interpreters().find(|m| &m.label == name))
+                    {
+                        return Some(choice.credential_provider.unwrap_or(choice.provider));
+                    }
+                    if let Some(choice) = s.prefs.with(|p| match kind {
+                        Picker::Asr(u) => p.plugin_choices(Some(u)).find(|m| &m.label == name),
+                        Picker::Compare(_) => p
+                            .plugin_choices(Some(Recognition::Dictation))
+                            .chain(p.plugin_choices(Some(Recognition::File)))
+                            .find(|m| &m.label == name),
+                        _ if translation => p.plugin_choices(None).find(|m| &m.label == name),
                         _ => None,
-                    };
-                    if let Some(choice) = s.prefs.with(|p| {
-                        if matches!(kind, Picker::Asr(_) | Picker::Compare(_)) || translation {
-                            p.plugin_choices(usage).find(|m| &m.label == name)
-                        } else {
-                            None
-                        }
                     }) {
                         return Some(choice.credential_provider.unwrap_or(choice.provider));
                     }
@@ -1728,12 +1782,15 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
         .flex_col()
         .child(if toolbar {
             let task = engine::Task::Optimize;
+            let optimizing = move || s.is_optimizing();
             view()
                 .flex_row()
                 .items_center()
                 .child(
                     action("AI 优化", move || {
-                        if untracked(|| s.assistant_ready(task)) {
+                        if optimizing() {
+                            s.cancel_optimization();
+                        } else if untracked(|| s.assistant_ready(task)) {
                             s.optimize()
                         } else {
                             open()
@@ -1742,27 +1799,42 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                     .gap(px(5.))
                     .px(px(6.))
                     .h(px(28.))
-                    .disabled(move || !s.timed_subtitles() || disabled())
-                    .child(glyph(icon_path(Page::Assistant), t.muted, 14.))
+                    .disabled(move || !optimizing() && (!s.timed_subtitles() || disabled()))
+                    .child(dynamic(move || {
+                        if optimizing() {
+                            glyph(CLOSE, t.err, 13.).into_element()
+                        } else {
+                            glyph(icon_path(Page::Assistant), t.muted, 14.).into_element()
+                        }
+                    }))
                     .child(
                         text(move || {
-                            let label = s.prefs.with(|p| {
-                                if p.uses_service(task) {
-                                    "AI 优化（云端）"
-                                } else {
-                                    "AI 优化"
-                                }
-                            });
+                            let label = if optimizing() {
+                                "取消优化"
+                            } else {
+                                s.prefs.with(|p| {
+                                    if p.uses_service(task) {
+                                        "AI 优化（云端）"
+                                    } else {
+                                        "AI 优化"
+                                    }
+                                })
+                            };
                             crate::i18n::t(label).into_owned()
                         })
                         .font_family(FONT)
                         .text_size(px(12.5))
-                        .text_color(rgb(t.fg)),
+                        .text_color(move || rgb(if optimizing() { t.err } else { t.fg })),
                     )
                     .tooltip(dynamic(move || {
                         line(
-                            if !s.timed_subtitles() {
+                            if optimizing() {
+                                "点击取消当前字幕优化".to_owned()
+                            } else if !s.timed_subtitles() {
                                 "当前结果缺少逐字时间戳".to_owned()
+                            } else if s.prefs.with(|p| p.is_acp_route(task)) {
+                                "字幕优化不支持 Agent（ACP），请在设置中改选云端或本地大模型"
+                                    .to_owned()
                             } else if let Some(service) = s
                                 .prefs
                                 .with(|p| p.service(task).map(application::Service::title))
@@ -1918,6 +1990,23 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                                                         crate::provider::translation_price(m.id)
                                                     })
                                                     .is_some())
+                                                || (kind == Picker::Interpret(Field::Model)
+                                                    && s.prefs.with(|p| {
+                                                        p.interpreters()
+                                                            .find(|m| m.label == items[idx])
+                                                            .and_then(|m| {
+                                                                crate::provider::translation_price(
+                                                                    &m.model,
+                                                                )
+                                                                .or_else(|| {
+                                                                    crate::provider::llm_price(
+                                                                        &m.provider,
+                                                                        &m.model,
+                                                                    )
+                                                                })
+                                                            })
+                                                            .is_some()
+                                                    }))
                                                 || s.prefs.with(|p| {
                                                     p.services
                                                         .iter()
@@ -1932,7 +2021,7 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                                                 }))
                                     });
                                 let header_icon = if grp_tab == usize::MAX {
-                                    view().child(glyph(icon_path(Page::Assistant), t.subtle, 14.))
+                                    view().child(glyph(icon_path(Page::Models), t.subtle, 14.))
                                 } else if grp_tab == crate::plugins::TAB {
                                     view().child(glyph(crate::plugins::ICON, t.subtle, 14.))
                                 } else if !grp_brand.is_empty() {
@@ -2175,7 +2264,7 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                 .label(crate::i18n::t(name).into_owned())
                 .w_full()
                 .h_full()
-                .rounded(px(8.))
+                .rounded(px(if model { 10. } else { 8. }))
                 .border_1()
                 .border_color(rgb(t.edge))
                 .bg(rgb(t.overlay))
@@ -2288,7 +2377,7 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                             .when(active, |v| v.bg(rgb(t.hover)))
                             .when(!compact, |v| {
                                 if source.tab == usize::MAX {
-                                    return v.child(glyph(icon_path(Page::Assistant), t.subtle, 14.));
+                                    return v.child(glyph(icon_path(Page::Models), t.subtle, 14.));
                                 }
                                 if source.tab == crate::plugins::TAB {
                                     return v.child(glyph(crate::plugins::ICON, t.muted, 14.));
@@ -2375,8 +2464,7 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                             .when(
                                 matches!(kind, Picker::Asr(_) | Picker::Compare(_))
                                     && entries.with_untracked(|items| {
-                                        items.iter().any(|v| category(v) == 1)
-                                            && items.iter().any(|v| category(v) == 2)
+                                        items.iter().any(|v| category(v) > 0)
                                     }),
                                 |v| {
                                     v.child(
@@ -2396,6 +2484,31 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                                     )
                                 },
                             ),
+                    )
+                    .when(
+                        (kind == Picker::Usage(engine::Task::Optimize)
+                            && s.prefs.with(|p| p.is_acp_route(engine::Task::Optimize)))
+                            || (kind == Picker::SubtitleModel
+                                && s.prefs.with(|p| {
+                                    p.dedicated_translation().is_none()
+                                        && p.is_acp_route(engine::Task::Translate)
+                                })),
+                        |v| {
+                            let msg = if kind == Picker::SubtitleModel {
+                                "实时字幕翻译不支持 Agent（ACP），请在设置中改选云端或本地大模型"
+                            } else {
+                                "字幕优化不支持 Agent（ACP），请在设置中改选云端或本地大模型"
+                            };
+                            v.child(
+                                view()
+                                    .px(px(12.))
+                                    .py(px(8.))
+                                    .border_b_1()
+                                    .border_color(rgb(t.line))
+                                    .bg(rgb(blend(t.bg, t.warn, 12)))
+                                    .child(line(msg, 12., t.warn)),
+                            )
+                        },
                     )
                     .child(
                         view()

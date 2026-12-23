@@ -566,7 +566,7 @@ impl Record {
 
 #[derive(Clone, Copy)]
 pub struct History {
-    items: Signal<Vec<Record>>,
+    pub(crate) items: Signal<Vec<Record>>,
     learned: Signal<Vec<LearnedRule>>,
     totals: Signal<UsageTotals>,
     recovery_notice: Signal<Option<String>>,
@@ -1344,6 +1344,39 @@ impl History {
         crate::delivery::cancel_draft_observer_for(Some(id));
         true
     }
+    fn recompute_after_record_change(
+        self,
+        record_id: Uuid,
+        removed_pairs: &[(String, String)],
+        writable: bool,
+        message: Signal<String>,
+    ) {
+        let mut items = self.items.get_untracked();
+        let mut rules = self.learned.get_untracked();
+        let (rules_changed, downgraded_ids) =
+            recompute_learned_rules_after_delete(&mut rules, record_id, removed_pairs, &mut items);
+        let write_disk = writable && self.writable;
+        if rules_changed && !self.save_learned(&rules, write_disk, message) {
+            return;
+        }
+        if !downgraded_ids.is_empty() {
+            if write_disk && let Some(dir) = history_dir() {
+                for did in &downgraded_ids {
+                    if let Some(rec) = items.iter().find(|r| r.id == *did && !r.transient) {
+                        if let Err(e) = crate::history_db::upsert_record(&dir, rec) {
+                            message.set(format!("历史保存失败：{e}"));
+                            return;
+                        }
+                    }
+                }
+            }
+            self.items.set(items);
+        }
+        if rules_changed {
+            self.learned.set(rules);
+        }
+    }
+
     pub fn clear_all_history(self, message: Signal<String>) -> bool {
         stop_history_playback();
         let items = self.items.get_untracked();
@@ -1522,7 +1555,7 @@ fn danger_confirm_action(
         .flex_row()
         .items_center()
         .gap(px(6.))
-        .child(crate::widgets::danger_hover_button(button_label, move || {
+        .child(crate::widgets::danger_button(button_label, move || {
             confirming.set(true)
         }))
         .child(dynamic(move || {
@@ -2098,6 +2131,8 @@ fn learning(s: Studio) -> View {
                                             weight: crate::application::DEFAULT_HOTWORD_WEIGHT,
                                         });
                                     });
+                                    s.lexicon.bump_list();
+                                    crate::lexicon_panel::schedule_push(s);
                                     s.message.set(format!("已加入热词：{word}"));
                                 }))
                             })
@@ -2207,21 +2242,37 @@ fn learning(s: Studio) -> View {
                                                     )
                                                 {
                                                     s.history.learned.set(rules);
-                                                    // 同步从关联历史记录剔除已删词对，防止被 items 回退逻辑复活。
-                                                    if let Some((Some(rid), del_pairs)) = removed {
+                                                    // 同步从所有关联历史记录剔除已删词对，防止多证据规则经 items 回退扫描僵尸复活。
+                                                    if let Some((_, del_pairs)) = removed {
                                                         let mut items = s.history.items.get_untracked();
-                                                        if let Some(entry) =
-                                                            items.iter_mut().find(|e| e.id == rid)
-                                                        {
+                                                        let mut modified_ids = Vec::new();
+                                                        for entry in items.iter_mut() {
+                                                            let old_len = entry.pairs.len();
                                                             entry.pairs.retain(|p| !del_pairs.contains(p));
-                                                            if entry.pairs.is_empty() {
-                                                                entry.learning = Learning::Disabled;
+                                                            if entry.pairs.len() != old_len {
+                                                                if entry.pairs.is_empty() {
+                                                                    entry.learning = Learning::Rejected;
+                                                                }
+                                                                modified_ids.push(entry.id);
                                                             }
-                                                            s.history.commit(
-                                                                items,
-                                                                s.history.writable,
-                                                                s.message,
-                                                            );
+                                                        }
+                                                        if !modified_ids.is_empty() {
+                                                            if s.history.writable
+                                                                && let Some(dir) = history_dir()
+                                                            {
+                                                                for mid in &modified_ids {
+                                                                    if let Some(rec) = items
+                                                                        .iter()
+                                                                        .find(|r| r.id == *mid && !r.transient)
+                                                                    {
+                                                                        if let Err(e) = crate::history_db::upsert_record(&dir, rec) {
+                                                                            s.message.set(format!("历史保存失败：{e}"));
+                                                                            return;
+                                                                        }
+                                                                    }
+                                                                }
+                                                            }
+                                                            s.history.items.set(items);
                                                         }
                                                     }
                                                 }
@@ -2374,8 +2425,10 @@ fn article(s: Studio, record: Record, draft: Draft) -> View {
                                         .prefs
                                         .with_untracked(|p| p.history_prefs.correction_learning);
                                     let mut learned_pairs = Vec::new();
+                                    let mut prev_pairs = Vec::new();
                                     let mut remove_rule = false;
                                     if s.history.update(id, s.message, |e| {
+                                        prev_pairs = e.pairs.clone();
                                         e.edit_manual(value.get_untracked(), allow_learning);
                                         if e.learning == Learning::Active && !e.pairs.is_empty() {
                                             learned_pairs = e.pairs.clone();
@@ -2384,6 +2437,19 @@ fn article(s: Studio, record: Record, draft: Draft) -> View {
                                         }
                                     }) {
                                         if !learned_pairs.is_empty() {
+                                            let removed_old: Vec<(String, String)> = prev_pairs
+                                                .iter()
+                                                .filter(|p| !learned_pairs.contains(p))
+                                                .cloned()
+                                                .collect();
+                                            if !removed_old.is_empty() {
+                                                s.history.recompute_after_record_change(
+                                                    id,
+                                                    &removed_old,
+                                                    !transient,
+                                                    s.message,
+                                                );
+                                            }
                                             s.history.upsert_learned_rule(
                                                 id,
                                                 learned_pairs,
@@ -2395,20 +2461,12 @@ fn article(s: Studio, record: Record, draft: Draft) -> View {
                                                 s.message,
                                             );
                                         } else if remove_rule {
-                                            let mut rules = s.history.learned.get_untracked();
-                                            let before = rules.len();
-                                            rules.retain(|r| {
-                                                r.id != id && r.record_id != Some(id)
-                                            });
-                                            if rules.len() != before
-                                                && s.history.save_learned(
-                                                    &rules,
-                                                    !transient,
-                                                    s.message,
-                                                )
-                                            {
-                                                s.history.learned.set(rules);
-                                            }
+                                            s.history.recompute_after_record_change(
+                                                id,
+                                                &prev_pairs,
+                                                !transient,
+                                                s.message,
+                                            );
                                         }
                                         editing.set(None)
                                     }
@@ -2528,6 +2586,8 @@ fn article(s: Studio, record: Record, draft: Draft) -> View {
                                     ) {
                                         s.history.update(id, s.message, |e| {
                                             e.learning = Learning::Active;
+                                            e.final_text_confidence = "confirmed".into();
+                                            e.final_text_source = "manual".into();
                                         });
                                     }
                                 })
@@ -2538,17 +2598,35 @@ fn article(s: Studio, record: Record, draft: Draft) -> View {
                                 )),
                             )
                             .child(button("仅保留记录", false, move || {
-                                s.history.update(id, s.message, |e| {
+                                let mut rej_pairs = Vec::new();
+                                if s.history.update(id, s.message, |e| {
+                                    rej_pairs = e.pairs.clone();
                                     e.learning = Learning::Rejected;
-                                });
+                                }) {
+                                    s.history.recompute_after_record_change(
+                                        id,
+                                        &rej_pairs,
+                                        !transient,
+                                        s.message,
+                                    );
+                                }
                             })),
                     );
             } else if is_pending_non_medium {
                 body = body.child(
                     view().flex_row().gap(px(6.)).child(button("不用于学习", false, move || {
-                        s.history.update(id, s.message, |e| {
+                        let mut rej_pairs = Vec::new();
+                        if s.history.update(id, s.message, |e| {
+                            rej_pairs = e.pairs.clone();
                             e.learning = Learning::Rejected;
-                        });
+                        }) {
+                            s.history.recompute_after_record_change(
+                                id,
+                                &rej_pairs,
+                                !transient,
+                                s.message,
+                            );
+                        }
                     })),
                 );
             }

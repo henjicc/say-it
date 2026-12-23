@@ -416,11 +416,14 @@ fn desktop_app() -> AnyElement {
     let refresh_tray_mics = move || {
         if last_mic_scan
             .get()
-            .is_some_and(|at| at.elapsed() < std::time::Duration::from_millis(1500))
+            .is_some_and(|at| at.elapsed() < std::time::Duration::from_millis(1200))
         {
             return;
         }
         last_mic_scan.replace(Some(std::time::Instant::now()));
+        if s.busy.get_untracked().is_some() {
+            return;
+        }
         spawn(async move {
             if let Ok(Ok(list)) = nsh_core::element::blocking(|| engine::devices(false)).await {
                 let names: Vec<String> = list
@@ -437,15 +440,9 @@ fn desktop_app() -> AnyElement {
         });
     };
     refresh_tray_mics();
-    spawn(async move {
-        loop {
-            timer(std::time::Duration::from_secs(10)).await;
-            if s.exiting.get() {
-                break;
-            }
-            if s.busy.get_untracked().is_none() {
-                refresh_tray_mics();
-            }
+    effect(move || {
+        if s.foreground.get() {
+            refresh_tray_mics();
         }
     });
     let tray_state = computed(move || {
@@ -467,7 +464,6 @@ fn desktop_app() -> AnyElement {
             }));
             (m, pl, app)
         });
-        let update_total = app_updates + model_updates + plugin_updates;
         (
             loc,
             captions_running,
@@ -477,7 +473,7 @@ fn desktop_app() -> AnyElement {
             execution,
             mic,
             mics,
-            update_total,
+            (app_updates, model_updates, plugin_updates),
         )
     });
     effect(move || {
@@ -491,7 +487,7 @@ fn desktop_app() -> AnyElement {
             execution,
             mic,
             mics,
-            update_total,
+            (app_updates, model_updates, plugin_updates),
         ) = tray_state.get();
         i18n::set_active(loc);
         let tr = |zh: &str, hant: &str, en: &str| match loc {
@@ -559,11 +555,36 @@ fn desktop_app() -> AnyElement {
                 studio_window(s);
             }),
         ];
-        if update_total > 0 {
+        if app_updates + model_updates + plugin_updates > 0 {
+            let mut parts: Vec<String> = Vec::new();
+            if app_updates > 0 {
+                parts.push(tr("软件", "軟體", "App"));
+            }
+            if model_updates > 0 {
+                parts.push(match loc {
+                    i18n::Locale::ZhHans => format!("{model_updates} 个模型"),
+                    i18n::Locale::ZhHant => format!("{model_updates} 個模型"),
+                    i18n::Locale::En => format!(
+                        "{model_updates} {}",
+                        if model_updates == 1 { "model" } else { "models" }
+                    ),
+                });
+            }
+            if plugin_updates > 0 {
+                parts.push(match loc {
+                    i18n::Locale::ZhHans => format!("{plugin_updates} 个插件"),
+                    i18n::Locale::ZhHant => format!("{plugin_updates} 個外掛"),
+                    i18n::Locale::En => format!(
+                        "{plugin_updates} {}",
+                        if plugin_updates == 1 { "plugin" } else { "plugins" }
+                    ),
+                });
+            }
+            let summary = parts.join(" + ");
             let label = match loc {
-                i18n::Locale::ZhHans => format!("有可用更新（{update_total}）"),
-                i18n::Locale::ZhHant => format!("有可用更新（{update_total}）"),
-                i18n::Locale::En => format!("Updates Available ({update_total})"),
+                i18n::Locale::ZhHans => format!("发现可用更新（{summary}）…"),
+                i18n::Locale::ZhHant => format!("發現可用更新（{summary}）…"),
+                i18n::Locale::En => format!("Updates Available ({summary})…"),
             };
             items.push(desk::MenuItem::new(label).on_select(move || {
                 studio_window(s);
@@ -592,7 +613,20 @@ fn desktop_app() -> AnyElement {
                 .on_select(move || s.prefs.update(|p| p.orb.enabled = !p.orb.enabled)),
             desk::MenuItem::new(tr("智能处理", "智慧處理", "Smart Polish"))
                 .checked(polish)
-                .on_select(move || s.prefs.update(|p| p.polish = !p.polish)),
+                .on_select(move || {
+                    let blocked = s.prefs.with_untracked(|p| {
+                        !p.polish
+                            && p.execution == ExecutionMode::Cloud
+                            && p.dictation_service().is_none()
+                    });
+                    if blocked {
+                        studio_window(s);
+                        s.message.set("纯云端模式下请先在「模型与服务」配置在线润色模型".into());
+                        let _ = s.try_go(Page::Models);
+                        return;
+                    }
+                    s.prefs.update(|p| p.polish = !p.polish);
+                }),
             mode_menu,
             mic_menu,
             desk::MenuItem::separator(),

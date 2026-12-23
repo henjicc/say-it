@@ -155,15 +155,6 @@ impl Job {
         let mut raw = String::new();
         let output = self.recognize(None, record.as_mut(), Some(&mut raw), None);
         if let Ok(super::Output::IdleStopped(text)) = output {
-            let _ = self.finish_dictation_trace(
-                trace,
-                record,
-                raw,
-                false,
-                None,
-                false,
-                Ok(text.clone()),
-            );
             return Event::IdleStopped { text };
         }
         let is_snippet = matches!(&output, Ok(super::Output::Snippet(_)));
@@ -173,19 +164,24 @@ impl Job {
             record,
             raw,
             is_snippet,
-            None,
+            &[],
+            "",
+            "",
             false,
             result,
         ))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn finish_dictation_trace(
         &self,
         trace: Trace,
         record: Option<Recording>,
         raw: String,
         is_snippet: bool,
-        app_name: Option<&str>,
+        app_candidates: &[&str],
+        process_name: &str,
+        app_context: &str,
         sensitive: bool,
         result: Result<String, String>,
     ) -> Result<String, String> {
@@ -194,10 +190,12 @@ impl Job {
         if !active() || sensitive {
             return result;
         }
-        let app_sensitive = app_name.is_some_and(crate::context::sensitive);
-        let app_excluded =
-            app_name.is_some_and(|a| self.settings.history_prefs.is_app_excluded(a));
+        let app_sensitive = app_candidates.iter().any(|a| crate::context::sensitive(a));
+        let app_excluded = app_candidates
+            .iter()
+            .any(|a| self.settings.history_prefs.is_app_excluded(a));
         let has_sensitive_text = crate::context::has_sensitive_content(&raw)
+            || crate::context::has_sensitive_content(app_context)
             || result
                 .as_ref()
                 .is_ok_and(|t| crate::context::has_sensitive_content(t));
@@ -211,7 +209,7 @@ impl Job {
         let trace_dir = crate::settings_ext::cached_effective_data_dir()
             .map(|d| d.join("dev-traces"))
             .unwrap_or_else(|| trace.directory.clone());
-        let time = chrono::Local::now().timestamp_millis();
+        let time = chrono::Local::now().timestamp_millis() as u64;
         let id = format!("{}-{}", time, uuid::Uuid::new_v4());
         let mut errors = Vec::new();
         let polished =
@@ -234,30 +232,66 @@ impl Job {
                 Ok(Some(c)) => c.id,
                 _ => self.settings.speech_model(Recognition::Dictation).key().to_owned(),
             };
-            let smart_model = if polished {
-                self.settings
-                    .dictation_service()
-                    .map(|s| s.model.clone())
-                    .unwrap_or_else(|| self.settings.selection.local_polish.key().to_owned())
-            } else {
-                String::new()
-            };
             let template_id = self.settings.polish_templates.current().id.clone();
+            let app_name = app_candidates.first().copied().unwrap_or("");
+            let proc_name = if !process_name.trim().is_empty() {
+                process_name
+            } else {
+                app_name
+            };
+            let scene_str = self.settings.dictation_scene.unwrap_or("通用");
+            let scene_tag = match scene_str {
+                "聊天" => "chat",
+                "邮件" => "email",
+                "开发" => "dev",
+                "终端" => "terminal",
+                "AI 对话" => "ai",
+                "文档" => "doc",
+                _ => "general",
+            };
+            let polish_level = match self.settings.level {
+                0 => "light",
+                1 => "medium",
+                _ => "high",
+            };
+            let hotwords: Vec<String> = self
+                .settings
+                .hotwords
+                .iter()
+                .map(|h| h.text.clone())
+                .filter(|t| !t.trim().is_empty())
+                .collect();
+            let mut global_ctx = self.settings.render_context_preview();
+            if let Some(note) = self
+                .settings
+                .active_profile_context_note
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if !global_ctx.is_empty() {
+                    global_ctx.push('\n');
+                }
+                global_ctx.push_str(note);
+            }
             let sample = json!({
                 "time": time,
-                "traceId": id,
                 "rawText": raw,
                 "outputText": text,
-                "appName": app_name.unwrap_or(""),
+                "appContext": app_context,
+                "appName": app_name,
+                "processName": proc_name,
+                "settings": {
+                    "scene": scene_str,
+                    "sceneTag": scene_tag,
+                    "polishLevel": polish_level,
+                    "hotwords": hotwords,
+                    "globalContext": global_ctx,
+                },
                 "asrModel": asr_model,
                 "smartApplied": polished,
-                "smartModel": smart_model,
-                "templateId": template_id,
-                "scene": self.settings.dictation_scene,
-                "contextUsed": self.settings.context_enabled(),
-                "autoIntent": self.settings.auto_intent,
-                "executionMode": format!("{:?}", self.settings.execution),
-                "level": self.settings.level,
+                "smartTemplateId": template_id,
+                "intent": serde_json::Value::Null,
             });
             let write = std::fs::create_dir_all(&trace_dir)
                 .map_err(|e| e.to_string())
@@ -374,4 +408,90 @@ fn google_ai_asr_is_blocked_even_without_google_polish() {
             .insert(Recognition::Dictation, m.id.clone());
         assert!(!is_google_ai_asr(&prefs));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn finish_dictation_trace_respects_all_app_candidates_and_writes_aligned_schema() {
+    let _serial = crate::settings_ext::test_data_root_lock();
+    let dir = std::env::temp_dir().join(format!("sayit-trace-test-{}", uuid::Uuid::new_v4()));
+    let prev_root = crate::settings_ext::cached_effective_data_dir();
+    crate::settings_ext::commit_active_root(dir.clone());
+    let sample_path = dir.join("dev-traces").join("training-samples.jsonl");
+    let mut prefs = crate::application::Preferences::default();
+    prefs.history = true;
+    prefs.polish = false;
+    prefs.history_prefs.excluded_apps = vec!["com.secret.vault".into()];
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let job = Job {
+        page: Page::Dictation,
+        source: Source::Live,
+        settings: prefs,
+        ask: Default::default(),
+        credentials: None,
+        command: String::new(),
+        dev_screen: String::new(),
+        cue_dir: None,
+        mic: Default::default(),
+        corrections: Vec::new(),
+        cancel: Arc::default(),
+        stop: Arc::default(),
+        tx,
+    };
+    let make_trace = || Trace {
+        directory: dir.join("dev-traces"),
+        samples: true,
+        audio: false,
+        active: Arc::new(AtomicBool::new(true)),
+    };
+    // 命中第 3 个候选（macOS bundle_id）或含敏感上下文时必须跳过写入训练样本。
+    let _ = job.finish_dictation_trace(
+        make_trace(),
+        None,
+        "今天下午开会".into(),
+        false,
+        &["Secret", "secret-bin", "com.secret.vault"],
+        "secret-bin",
+        "",
+        false,
+        Ok("今天下午开会。".into()),
+    );
+    let _ = job.finish_dictation_trace(
+        make_trace(),
+        None,
+        "今天下午开会".into(),
+        false,
+        &["Notes", "Notes.exe"],
+        "Notes.exe",
+        "token: sk-1234567890abcdef1234567890abcdef",
+        false,
+        Ok("今天下午开会。".into()),
+    );
+    assert!(!sample_path.exists());
+
+    // 正常应用写入且字段对齐主分支 schema。
+    let _ = job.finish_dictation_trace(
+        make_trace(),
+        None,
+        "今天下午开会".into(),
+        false,
+        &["Notes", "Notes.exe"],
+        "Notes.exe",
+        "窗口：会议纪要",
+        false,
+        Ok("今天下午开会。".into()),
+    );
+    let content = std::fs::read_to_string(&sample_path).unwrap();
+    let val: serde_json::Value = serde_json::from_str(content.lines().last().unwrap()).unwrap();
+    assert_eq!(val["rawText"], "今天下午开会");
+    assert_eq!(val["outputText"], "今天下午开会。");
+    assert_eq!(val["appName"], "Notes");
+    assert_eq!(val["processName"], "Notes.exe");
+    assert_eq!(val["appContext"], "窗口：会议纪要");
+    assert!(val["settings"]["sceneTag"].is_string());
+    assert!(val["settings"]["polishLevel"].is_string());
+    if let Some(prev) = prev_root {
+        crate::settings_ext::commit_active_root(prev);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }

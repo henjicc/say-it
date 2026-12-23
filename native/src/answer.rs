@@ -214,6 +214,7 @@ struct Parked {
     screen_target: Option<crate::context::ScreenCaptureTarget>,
     insert_target: Option<crate::delivery::VerifiedInputTarget>,
     app_name: String,
+    app_candidates: Vec<String>,
     sensitive: bool,
     pending: Pending,
     ask_cancel: Option<std::sync::Arc<crate::cancellation::CancellationFlag>>,
@@ -245,6 +246,7 @@ pub struct Session {
     screen_target: Option<crate::context::ScreenCaptureTarget>,
     insert_target: Option<crate::delivery::VerifiedInputTarget>,
     app_name: String,
+    app_candidates: Vec<String>,
     sensitive: bool,
     insert_gen: u64,
     insert_cancel: Option<std::sync::Arc<crate::cancellation::CancellationFlag>>,
@@ -348,6 +350,7 @@ impl Session {
             screen_target: self.screen_target.take(),
             insert_target: self.insert_target.take(),
             app_name: std::mem::take(&mut self.app_name),
+            app_candidates: std::mem::take(&mut self.app_candidates),
             sensitive: std::mem::take(&mut self.sensitive),
             pending: std::mem::take(&mut self.pending),
             ask_cancel: self.ask_cancel.take(),
@@ -472,7 +475,7 @@ impl Session {
             self.sync_dock();
         }
         if self.view.session_id.is_empty() {
-            self.blank_with_targets(s, None, None, String::new(), false);
+            self.blank_with_targets(s, None, None, String::new(), Vec::new(), false);
         }
         let Ok(m) = monitor() else {
             return;
@@ -673,6 +676,7 @@ impl Session {
         self.screen_target = None;
         self.insert_target = None;
         self.app_name.clear();
+        self.app_candidates.clear();
         self.sensitive = false;
         self.history_id = None;
         self.previous = None;
@@ -700,8 +704,11 @@ impl Session {
             .as_ref()
             .map(|t| t.app_name.clone())
             .unwrap_or_default();
+        let cands = (!app.trim().is_empty())
+            .then(|| vec![app.clone()])
+            .unwrap_or_default();
         let sens = crate::context::sensitive(&app);
-        self.blank_with_targets(s, screen, None, app, sens);
+        self.blank_with_targets(s, screen, None, app, cands, sens);
     }
 
     fn blank_with_targets(
@@ -710,6 +717,7 @@ impl Session {
         screen_target: Option<crate::context::ScreenCaptureTarget>,
         insert_target: Option<crate::delivery::VerifiedInputTarget>,
         app_name: String,
+        app_candidates: Vec<String>,
         sensitive: bool,
     ) {
         self.cancel_pending_insert();
@@ -728,8 +736,31 @@ impl Session {
                 .or_else(|| screen_target.as_ref().map(|t| t.app_name.clone()))
                 .unwrap_or_default()
         };
-        self.sensitive = sensitive || crate::context::sensitive(&resolved_app);
+        let mut cands = app_candidates;
+        if !resolved_app.trim().is_empty() && !cands.iter().any(|c| c == &resolved_app) {
+            cands.push(resolved_app.clone());
+        }
+        if let Some(a) = insert_target
+            .as_ref()
+            .map(|t| t.app_name.trim())
+            .filter(|a| !a.is_empty())
+            && !cands.iter().any(|c| c == a)
+        {
+            cands.push(a.to_owned());
+        }
+        if let Some(a) = screen_target
+            .as_ref()
+            .map(|t| t.app_name.trim())
+            .filter(|a| !a.is_empty())
+            && !cands.iter().any(|c| c == a)
+        {
+            cands.push(a.to_owned());
+        }
+        self.sensitive = sensitive
+            || crate::context::sensitive(&resolved_app)
+            || cands.iter().any(|c| crate::context::sensitive(c));
         self.app_name = resolved_app;
+        self.app_candidates = cands;
         self.screen_target = screen_target;
         self.insert_target = insert_target;
         self.view = fresh("智能助手");
@@ -955,16 +986,19 @@ impl Session {
         if !was_capsule {
             self.park()?;
         }
-        if let Some((screen, insert, app, sens)) = targets {
-            self.blank_with_targets(s, screen, insert, app, sens);
+        if let Some((screen, insert, app, app_cands, sens)) = targets {
+            self.blank_with_targets(s, screen, insert, app, app_cands, sens);
         } else if !was_capsule || self.service.is_none() {
             let screen = crate::context::capture_screen_target();
             let app = screen
                 .as_ref()
                 .map(|t| t.app_name.clone())
                 .unwrap_or_default();
+            let cands = (!app.trim().is_empty())
+                .then(|| vec![app.clone()])
+                .unwrap_or_default();
             let sens = crate::context::sensitive(&app);
-            self.blank_with_targets(s, screen, None, app, sens);
+            self.blank_with_targets(s, screen, None, app, cands, sens);
         }
         self.view.is_blank = false;
         self.view.question = Some(text.into());
@@ -1340,6 +1374,10 @@ impl Session {
                             && p.save_history
                             && !self.sensitive
                             && !p.history_prefs.is_app_excluded(&self.app_name)
+                            && !self
+                                .app_candidates
+                                .iter()
+                                .any(|c| p.history_prefs.is_app_excluded(c))
                     });
                     if should_save {
                         let mut record =
@@ -1697,20 +1735,98 @@ impl Session {
                         .and_then(|e| e.to_str())
                         .map(str::to_ascii_lowercase)
                         .unwrap_or_default();
-                    if matches!(
+                    let is_exec_ext = matches!(
                         ext_lower.as_str(),
-                        "exe" | "bat" | "cmd" | "ps1" | "com" | "msi" | "scr" | "vbs" | "js" | "jse" | "wsf"
-                    ) {
-                        return Err("出于安全考虑，不允许直接执行本地可执行脚本或程序".into());
-                    }
-                    let open_target = path.to_string_lossy();
-                    let open_target = open_target
-                        .strip_prefix(r"\\?\")
-                        .unwrap_or(&open_target)
-                        .to_owned();
+                        "exe"
+                            | "bat"
+                            | "cmd"
+                            | "ps1"
+                            | "com"
+                            | "msi"
+                            | "msp"
+                            | "pif"
+                            | "scr"
+                            | "vbs"
+                            | "vbe"
+                            | "js"
+                            | "jse"
+                            | "wsf"
+                            | "wsh"
+                            | "hta"
+                            | "lnk"
+                            | "url"
+                            | "reg"
+                            | "inf"
+                            | "cpl"
+                            | "msc"
+                            | "chm"
+                            | "jar"
+                            | "py"
+                            | "pyw"
+                            | "sh"
+                            | "command"
+                            | "app"
+                            | "pkg"
+                            | "dmg"
+                            | "workflow"
+                    );
+                    #[cfg(unix)]
+                    let is_posix_exec = {
+                        use std::os::unix::fs::PermissionsExt;
+                        path.is_file()
+                            && std::fs::metadata(&path)
+                                .is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
+                    };
+                    #[cfg(not(unix))]
+                    let is_posix_exec = false;
+                    let clean_str = path.to_string_lossy();
+                    let clean_path = std::path::PathBuf::from(
+                        clean_str.strip_prefix(r"\\?\").unwrap_or(&clean_str),
+                    );
+                    let reveal_only = is_exec_ext || is_posix_exec;
                     spawn(async move {
-                        if !nsh_core::element::open_url(open_target).await {
-                            s.message.set("无法打开本地路径".into())
+                        let reveal_in_dir = |target: &std::path::Path| -> bool {
+                            #[cfg(windows)]
+                            {
+                                std::process::Command::new("explorer.exe")
+                                    .arg(format!("/select,{}", target.display()))
+                                    .spawn()
+                                    .is_ok()
+                            }
+                            #[cfg(target_os = "macos")]
+                            {
+                                std::process::Command::new("open")
+                                    .arg("-R")
+                                    .arg(target)
+                                    .spawn()
+                                    .is_ok()
+                            }
+                            #[cfg(not(any(windows, target_os = "macos")))]
+                            {
+                                let _ = target;
+                                false
+                            }
+                        };
+                        if reveal_only {
+                            if !reveal_in_dir(&clean_path) {
+                                if let Some(parent) = clean_path.parent() {
+                                    let _ = nsh_core::element::open_path(parent.to_path_buf()).await;
+                                } else {
+                                    s.message.set("无法在文件夹中定位此路径".into());
+                                }
+                            }
+                            return;
+                        }
+                        if nsh_core::element::open_path(clean_path.clone()).await.is_err()
+                            && !reveal_in_dir(&clean_path)
+                        {
+                            if let Some(parent) = clean_path.parent() {
+                                if nsh_core::element::open_path(parent.to_path_buf()).await.is_err() {
+                                    s.message.set("无法打开本地路径".into());
+                                }
+                            } else {
+                                s.message.set("无法打开本地路径".into());
+                            }
                         }
                     });
                 }
@@ -1901,6 +2017,7 @@ impl Session {
                 self.screen_target = item.screen_target;
                 self.insert_target = item.insert_target;
                 self.app_name = item.app_name;
+                self.app_candidates = item.app_candidates;
                 self.sensitive = item.sensitive;
                 self.pending = item.pending;
                 self.ask_cancel = item.ask_cancel;
@@ -1945,7 +2062,7 @@ impl Session {
                         s.message.set(e);
                         return;
                     }
-                    self.blank_with_targets(s, None, None, String::new(), false);
+                    self.blank_with_targets(s, None, None, String::new(), Vec::new(), false);
                     self.pending = Pending::Voice;
                     self.voice_hotkey = false;
                     self.show_capsule_from_dock_add(s, add_rect, !anchored_left);
@@ -1955,22 +2072,35 @@ impl Session {
                         let targets = nsh_core::element::blocking(|| {
                             let screen = crate::context::capture_screen_target();
                             let insert = crate::delivery::capture_verified_input_target();
+                            let fg = crate::delivery::Target::foreground();
                             let fg_app = insert
                                 .as_ref()
                                 .map(|t| t.app_name.clone())
                                 .filter(|a| !a.trim().is_empty())
                                 .or_else(|| screen.as_ref().map(|t| t.app_name.clone()))
                                 .filter(|a| !a.trim().is_empty())
-                                .or_else(|| {
-                                    crate::delivery::Target::foreground()
-                                        .and_then(|t| t.app_name())
-                                })
+                                .or_else(|| fg.and_then(|t| t.app_name()))
                                 .unwrap_or_default();
-                            let sens = crate::context::sensitive(&fg_app);
-                            (screen, insert, fg_app, sens)
+                            let mut cands = fg.map(|t| t.app_candidates()).unwrap_or_default();
+                            for extra in [
+                                Some(fg_app.as_str()),
+                                insert.as_ref().map(|t| t.app_name.as_str()),
+                                screen.as_ref().map(|t| t.app_name.as_str()),
+                            ]
+                            .into_iter()
+                            .flatten()
+                            {
+                                let trimmed = extra.trim();
+                                if !trimmed.is_empty() && !cands.iter().any(|c| c == trimmed) {
+                                    cands.push(trimmed.to_owned());
+                                }
+                            }
+                            let sens = crate::context::sensitive(&fg_app)
+                                || cands.iter().any(|c| crate::context::sensitive(c));
+                            (screen, insert, fg_app, cands, sens)
                         })
                         .await
-                        .unwrap_or((None, None, String::new(), false));
+                        .unwrap_or((None, None, String::new(), Vec::new(), false));
                         if s.exiting.get() {
                             return;
                         }
@@ -1979,7 +2109,8 @@ impl Session {
                                 c.screen_target = targets.0;
                                 c.insert_target = targets.1;
                                 c.app_name = targets.2;
-                                c.sensitive = targets.3;
+                                c.app_candidates = targets.3;
+                                c.sensitive = targets.4;
                                 let vision_ok =
                                     s.prefs.with_untracked(|p| c.vision_authorized(p));
                                 c.view.has_screen = vision_ok && c.screen_target.is_some();
@@ -1999,21 +2130,35 @@ impl Session {
                     let targets = nsh_core::element::blocking(|| {
                         let screen = crate::context::capture_screen_target();
                         let insert = crate::delivery::capture_verified_input_target();
+                        let fg = crate::delivery::Target::foreground();
                         let fg_app = insert
                             .as_ref()
                             .map(|t| t.app_name.clone())
                             .filter(|a| !a.trim().is_empty())
                             .or_else(|| screen.as_ref().map(|t| t.app_name.clone()))
                             .filter(|a| !a.trim().is_empty())
-                            .or_else(|| {
-                                crate::delivery::Target::foreground().and_then(|t| t.app_name())
-                            })
+                            .or_else(|| fg.and_then(|t| t.app_name()))
                             .unwrap_or_default();
-                        let sens = crate::context::sensitive(&fg_app);
-                        (screen, insert, fg_app, sens)
+                        let mut cands = fg.map(|t| t.app_candidates()).unwrap_or_default();
+                        for extra in [
+                            Some(fg_app.as_str()),
+                            insert.as_ref().map(|t| t.app_name.as_str()),
+                            screen.as_ref().map(|t| t.app_name.as_str()),
+                        ]
+                        .into_iter()
+                        .flatten()
+                        {
+                            let trimmed = extra.trim();
+                            if !trimmed.is_empty() && !cands.iter().any(|c| c == trimmed) {
+                                cands.push(trimmed.to_owned());
+                            }
+                        }
+                        let sens = crate::context::sensitive(&fg_app)
+                            || cands.iter().any(|c| crate::context::sensitive(c));
+                        (screen, insert, fg_app, cands, sens)
                     })
                     .await
-                    .unwrap_or((None, None, String::new(), false));
+                    .unwrap_or((None, None, String::new(), Vec::new(), false));
                     if s.exiting.get() {
                         return;
                     }
@@ -2025,7 +2170,14 @@ impl Session {
                             s.message.set(e);
                             return;
                         }
-                        c.blank_with_targets(s, targets.0, targets.1, targets.2, targets.3);
+                        c.blank_with_targets(
+                            s,
+                            targets.0,
+                            targets.1,
+                            targets.2,
+                            targets.3,
+                            targets.4,
+                        );
                         c.show(s, false, Some(add_rect));
                     });
                 });
@@ -2157,6 +2309,9 @@ impl Session {
                         self.view = item.view;
                         self.unread = false;
                         self.history_id = item.history_id;
+                        self.app_name = item.app_name;
+                        self.app_candidates = item.app_candidates;
+                        self.sensitive = item.sensitive;
                         self.service = item.service;
                         self.acp_session = item.acp_session;
                         self.screen_target = item.screen_target;
@@ -2221,6 +2376,10 @@ impl Session {
                                 && prefs.save_history
                                 && !p.sensitive
                                 && !prefs.history_prefs.is_app_excluded(&p.app_name)
+                                && !p
+                                    .app_candidates
+                                    .iter()
+                                    .any(|c| prefs.history_prefs.is_app_excluded(c))
                         });
                         if should_save {
                             let mut record =

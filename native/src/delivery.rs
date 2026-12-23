@@ -17,10 +17,11 @@ use windows::{
                 CUIAutomation, CUIAutomation8, IUIAutomation, IUIAutomation2, IUIAutomationElement,
                 IUIAutomationTextEditPattern, IUIAutomationTextPattern, IUIAutomationTextPattern2,
                 IUIAutomationTextRange, IUIAutomationValuePattern, TextPatternRangeEndpoint_Start,
-                TextUnit_Character, UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId,
-                UIA_CONTROLTYPE_ID, UIA_DataItemControlTypeId, UIA_EditControlTypeId,
-                UIA_HeaderControlTypeId, UIA_HeaderItemControlTypeId, UIA_HyperlinkControlTypeId,
-                UIA_ImageControlTypeId, UIA_IsReadOnlyAttributeId, UIA_ListControlTypeId,
+                TextUnit_Character, TreeScope_Subtree, UIA_ButtonControlTypeId,
+                UIA_CheckBoxControlTypeId, UIA_CONTROLTYPE_ID, UIA_DataItemControlTypeId,
+                UIA_EditControlTypeId, UIA_HeaderControlTypeId, UIA_HeaderItemControlTypeId,
+                UIA_HyperlinkControlTypeId, UIA_ImageControlTypeId, UIA_IsPasswordPropertyId,
+                UIA_IsReadOnlyAttributeId, UIA_ListControlTypeId,
                 UIA_ListItemControlTypeId, UIA_MenuBarControlTypeId, UIA_MenuControlTypeId,
                 UIA_MenuItemControlTypeId, UIA_PaneControlTypeId, UIA_RadioButtonControlTypeId,
                 UIA_ScrollBarControlTypeId, UIA_SeparatorControlTypeId, UIA_SliderControlTypeId,
@@ -1656,9 +1657,9 @@ pub fn run(
     job.settings
         .check_source(job.page, &job.source)
         .map_err(String::from)?;
-    job.settings.auto_intent &=
-        !matches!(origin, Origin::Orb | Origin::Shake | Origin::Rapid)
-            && job.settings.intent_scope.active();
+    let orb_driven = matches!(origin, Origin::Orb | Origin::Shake | Origin::Rapid)
+        || (origin == Origin::Shortcut && job.settings.orb.enabled);
+    job.settings.auto_intent &= !orb_driven && job.settings.intent_scope.active();
     if let Some(name) = &app {
         if job.settings.polish {
             job.settings.apply_scene(name);
@@ -1861,7 +1862,7 @@ pub fn run(
                         let uia_probe = probe_target_uia(fg).ok();
                         let fg_sensitive = uia_probe
                             .as_ref()
-                            .is_some_and(|(chk, _)| chk.is_sensitive);
+                            .map_or(true, |(chk, _)| chk.is_sensitive);
                         if fg.window != last_hwnd {
                             last_hwnd = fg.window;
                             last_scroll_hash = 0;
@@ -1994,6 +1995,7 @@ pub fn run(
             }
         }
     };
+    let captured_context = std::cell::RefCell::new(String::new());
     let context = |normal: bool| {
         dynamic_stop.store(true, Ordering::Release);
         if selected.is_some()
@@ -2086,12 +2088,14 @@ pub fn run(
                 editable = true;
             }
         }
+        *captured_context.borrow_mut() = screen.clone();
         Ok(engine::intent::Focus {
             screen,
             selection: selected.map(|s| s.text.clone()).unwrap_or_default(),
             editable,
         })
     };
+    let app_candidates_vec: Vec<&str> = app.as_deref().into_iter().collect();
     let mut trace_record = trace
         .as_ref()
         .filter(|t| t.audio)
@@ -2117,7 +2121,9 @@ pub fn run(
                     trace_record,
                     raw_spoken,
                     false,
-                    app.as_deref(),
+                    &app_candidates_vec,
+                    app.as_deref().unwrap_or(""),
+                    &captured_context.borrow(),
                     target_is_sensitive,
                     Err(err.clone()),
                 );
@@ -2150,31 +2156,9 @@ pub fn run(
         engine::intent::Output::Text(text) => (annotate_if_needed(text, false), false),
         engine::intent::Output::Snippet(text) => (text, true),
         engine::intent::Output::IdleStopped(text) => {
-            if let Some(trace) = trace {
-                let _ = job.finish_dictation_trace(
-                    trace,
-                    trace_record,
-                    raw_spoken,
-                    false,
-                    app.as_deref(),
-                    target_is_sensitive,
-                    Ok(text.clone()),
-                );
-            }
             return Ok(Event::IdleStopped { text });
         }
         engine::intent::Output::Assistant(mut result) => {
-            if let Some(trace) = trace {
-                let _ = job.finish_dictation_trace(
-                    trace,
-                    trace_record,
-                    raw_spoken.clone(),
-                    false,
-                    app.as_deref(),
-                    target_is_sensitive,
-                    Ok(String::new()),
-                );
-            }
             if job.cancel.load(Ordering::Acquire)
                 || !Target::foreground().is_some_and(|now| now.same_window(target))
                 || selected.is_some()
@@ -2204,17 +2188,6 @@ pub fn run(
             return Ok(Event::Assistant(result));
         }
     };
-    if let Some(trace) = trace {
-        let _ = job.finish_dictation_trace(
-            trace,
-            trace_record,
-            raw_spoken,
-            snippet_matched,
-            app.as_deref(),
-            target_is_sensitive,
-            Ok(text.clone()),
-        );
-    }
     job.tx
         .send(Event::Processing(engine::Stage::Output))
         .map_err(|e| e.to_string())?;
@@ -2250,15 +2223,34 @@ pub fn run(
         Some((rid, prefix, suffix))
     })
     .flatten();
-    let allow_reactivate = matches!(origin, Origin::Orb | Origin::Shake | Origin::Rapid);
-    let injected = if no_target_window {
+    let allow_reactivate = orb_driven;
+    let deliver_result: Result<bool, String> = if no_target_window {
         if delivered.trim().is_empty() {
-            return Err("没有识别到语音".into());
+            Err("没有识别到语音".into())
+        } else {
+            fallback_to_clipboard(job, delivered, "当前没有可输入的目标窗口")
         }
-        fallback_to_clipboard(job, delivered, "当前没有可输入的目标窗口")?
     } else {
-        deliver_or_fallback(job, target, &text, allow_reactivate)?
+        deliver_or_fallback(job, target, &text, allow_reactivate)
     };
+    if let Some(trace) = trace {
+        let trace_outcome = match &deliver_result {
+            Ok(_) => Ok(text.clone()),
+            Err(err) => Err(err.clone()),
+        };
+        let _ = job.finish_dictation_trace(
+            trace,
+            trace_record,
+            raw_spoken,
+            snippet_matched,
+            &app_candidates_vec,
+            app.as_deref().unwrap_or(""),
+            &captured_context.borrow(),
+            target_is_sensitive,
+            trace_outcome,
+        );
+    }
+    let injected = deliver_result?;
     if injected {
         if auto_enter && !delivered.trim().is_empty() {
             // 对齐主分支 auto_submit_floating_orb_enter：
@@ -2675,6 +2667,10 @@ impl Target {
             }
         }
         (!resolved.is_empty()).then_some(resolved)
+    }
+
+    pub(crate) fn app_candidates(self) -> Vec<String> {
+        self.app_name().into_iter().collect()
     }
 
     pub fn accepts_rapid_click_input(self, position: (i32, i32), cursor_is_ibeam: bool) -> bool {
@@ -3099,6 +3095,67 @@ pub fn trigger_assistant(s: Studio, tab: usize) {
     } else if local_window() {
         s.voice_input(tab)
     }
+}
+
+#[cfg(windows)]
+pub(crate) fn focused_target_is_password(hwnd: isize) -> Result<bool, String> {
+    if hwnd == 0 {
+        return Err("无效窗口句柄".into());
+    }
+    let win = HWND(hwnd as *mut _);
+    if unsafe { IsHungAppWindow(win).as_bool() } {
+        return Err("目标窗口无响应，已跳过密码检查".into());
+    }
+    let mut target_pid = 0u32;
+    let thread_id = unsafe { WinGetWindowThreadProcessId(win, Some(&mut target_pid)) };
+    let target = Target {
+        window: hwnd as usize,
+        focus: 0,
+        process: target_pid,
+    };
+    let _com = ComGuard::init();
+    let uia = create_uia_client().ok_or_else(|| "无法初始化 UI Automation".to_owned())?;
+    let focused = unsafe { uia.GetFocusedElement() }
+        .map_err(|e| format!("无法读取焦点控件用于密码检查：{e}"))?;
+    let pid = unsafe { focused.CurrentProcessId() }
+        .map_err(|e| format!("无法确认焦点控件进程：{e}"))?;
+    if focused_process_matches(target, pid) {
+        return unsafe { focused.CurrentIsPassword() }
+            .map(|v| v.as_bool())
+            .map_err(|e| format!("无法检查焦点控件是否受保护：{e}"));
+    }
+    // 目标窗口当前未持有全局焦点（例如调试窗关闭延迟直接抓拍后台窗口）：
+    // 须先查其线程内焦点句柄，再扫描窗口 UIA 子树是否含密码框，任何查询失败均按 fail-closed 报错拦截。
+    if thread_id != 0 {
+        let mut gui = GUITHREADINFO {
+            cbSize: size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        if unsafe { WinGetGUIThreadInfo(thread_id, &mut gui).is_ok() } && !gui.hwndFocus.0.is_null() {
+            let focus_el = unsafe { uia.ElementFromHandle(gui.hwndFocus) }
+                .map_err(|e| format!("无法读取目标窗口焦点控件用于密码检查：{e}"))?;
+            let is_pwd = unsafe { focus_el.CurrentIsPassword() }
+                .map(|v| v.as_bool())
+                .map_err(|e| format!("无法检查目标窗口焦点控件是否受保护：{e}"))?;
+            if is_pwd {
+                return Ok(true);
+            }
+        }
+    }
+    let root = unsafe { uia.ElementFromHandle(win) }
+        .map_err(|e| format!("无法读取目标窗口用于密码框扫描：{e}"))?;
+    if unsafe { root.CurrentIsPassword() }
+        .map(|v| v.as_bool())
+        .map_err(|e| format!("无法检查目标窗口密码属性：{e}"))?
+    {
+        return Ok(true);
+    }
+    let cond = unsafe {
+        uia.CreatePropertyCondition(UIA_IsPasswordPropertyId, &windows::core::VARIANT::from(true))
+    }
+    .map_err(|e| format!("无法构造密码框检查条件：{e}"))?;
+    let found = unsafe { root.FindFirst(TreeScope_Subtree, &cond) };
+    Ok(found.is_ok())
 }
 
 #[cfg(windows)]

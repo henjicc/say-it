@@ -1,5 +1,4 @@
 use super::*;
-use application::ExecutionMode;
 use developer::ms;
 use engine::Source;
 use engine::bench::{Measurement, Request, SCENES, STANDARD};
@@ -85,17 +84,76 @@ impl Panel {
         self.input.set(String::new());
         self.text.set(String::new());
     }
+    pub fn set_preload_ms(self, ms_val: u64) {
+        self.preload_ms.set(Some(ms_val));
+    }
+    pub fn summary_rows(self) -> Vec<(String, Option<u64>, Option<f64>, Option<u64>)> {
+        self.rows.with_untracked(|rows| {
+            rows.iter()
+                .map(|r| {
+                    let s = r.summary();
+                    (format!("{} / {}", r.provider, r.title), s.first, s.rate, s.total)
+                })
+                .collect()
+        })
+    }
+    fn snapshot_json(&self, running: bool) -> serde_json::Value {
+        let rounds = self.rounds();
+        let models: Vec<serde_json::Value> = self.rows.with_untracked(|rows| {
+            rows.iter()
+                .map(|r| {
+                    let s = r.summary();
+                    let samples: Vec<serde_json::Value> = r
+                        .samples
+                        .iter()
+                        .map(|m| {
+                            serde_json::json!({
+                                "firstTokenMs": m.first,
+                                "firstOutputMs": m.visible,
+                                "lastTokenMs": m.total,
+                                "outputChars": m.output.chars().count(),
+                                "reasoningChars": 0,
+                                "outputTokens": m.tokens,
+                                "tokensEstimated": m.estimated,
+                                "tokensPerSec": m.rate,
+                                "finished": m.finished,
+                                "error": m.error,
+                            })
+                        })
+                        .collect();
+                    serde_json::json!({
+                        "providerId": r.provider,
+                        "providerName": r.provider,
+                        "modelId": r.title,
+                        "samples": samples,
+                        "summary": {
+                            "firstTokenMs": s.first,
+                            "firstOutputMs": s.visible,
+                            "lastTokenMs": s.total,
+                            "tokensPerSec": s.rate,
+                            "outputTokens": s.tokens,
+                            "tokensEstimated": s.estimated,
+                            "failures": r.samples.iter().filter(|m| m.error.is_some()).count(),
+                        }
+                    })
+                })
+                .collect()
+        });
+        serde_json::json!({
+            "running": running,
+            "rounds": rounds,
+            "models": models,
+        })
+    }
+    fn local_available(self, s: Studio) -> bool {
+        !s.cloud_only()
+            && (engine::bench::ft_local_available() || s.local_status(None) != engine::Model::Missing)
+    }
     fn local_enabled(self, s: Studio) -> bool {
-        self.compare && self.local.get() && s.local_status(None) != engine::Model::Missing
+        self.compare && self.local.get() && self.local_available(s)
     }
     fn services(self, s: Studio) -> Vec<application::Service> {
-        s.prefs.with(|p| {
-            if p.execution == ExecutionMode::Local {
-                vec![]
-            } else {
-                p.services.clone()
-            }
-        })
+        s.prefs.with(engine::bench::benchmarkable_services)
     }
     fn selected(self, s: Studio) -> Vec<application::Service> {
         let selected = self.selected.get();
@@ -159,8 +217,12 @@ impl Panel {
                 .then(|| {
                     (
                         "本地模型".to_owned(),
-                        s.prefs
-                            .with_untracked(|p| p.selection.local_polish.label().to_owned()),
+                        if engine::bench::ft_local_available() {
+                            "本地微调 0.8B".to_owned()
+                        } else {
+                            s.prefs
+                                .with_untracked(|p| p.selection.local_polish.label().to_owned())
+                        },
                     )
                 })
                 .into_iter()
@@ -175,6 +237,9 @@ impl Panel {
                 })
                 .collect(),
         );
+        if !self.compare {
+            crate::developer::sync_ui_bench_snapshot(self.snapshot_json(true));
+        }
         s.tools.active.set(Some(self.compare));
         s.start(Page::Developer, Source::Benchmark(request))
     }
@@ -182,7 +247,14 @@ impl Panel {
         if !self.compare {
             sample.output.clear();
         }
-        self.rows.update(|rows| rows[row].samples[round] = sample)
+        self.rows.update(|rows| {
+            if let Some(slot) = rows.get_mut(row).and_then(|r| r.samples.get_mut(round)) {
+                *slot = sample;
+            }
+        });
+        if !self.compare {
+            crate::developer::sync_ui_bench_snapshot(self.snapshot_json(true));
+        }
     }
     pub fn finish(self, cancelled: bool) {
         self.rows.update(|rows| {
@@ -197,7 +269,10 @@ impl Panel {
             if !self.compare {
                 rows.sort_by_key(|r| r.summary().first.unwrap_or(u64::MAX))
             }
-        })
+        });
+        if !self.compare {
+            crate::developer::sync_ui_bench_snapshot(self.snapshot_json(false));
+        }
     }
     fn models(self, s: Studio) -> View {
         let t = theme();
@@ -239,15 +314,20 @@ impl Panel {
         }
         let mut body = view().child(header);
         if self.compare {
-            let available = s.local_status(None) != engine::Model::Missing;
-            let model = s.prefs.with(|p| p.selection.local_polish.label());
+            let ft_ready = engine::bench::ft_local_available();
+            let available = self.local_available(s);
+            let model = if ft_ready {
+                "本地微调 0.8B"
+            } else {
+                s.prefs.with(|p| p.selection.local_polish.label())
+            };
             let load_note = if s.cloud_only() {
                 "纯云端模式已暂停本地处理。".to_owned()
             } else if available {
                 let resident = crate::engine::residency::ready_models();
                 if let Some(ms_val) = self.preload_ms.get() {
                     format!("已预载（加载耗时 {}）", ms(ms_val))
-                } else if !resident.is_empty() {
+                } else if !resident.is_empty() && !ft_ready {
                     format!("已驻留就绪（{resident}）")
                 } else {
                     "已安装，对比时将自动加载（加载时间不计入速度）".to_owned()
@@ -290,11 +370,7 @@ impl Panel {
         } else if options.is_empty() {
             body = body.child(
                 line(
-                    if s.prefs.with(|p| p.execution == ExecutionMode::Local) {
-                        "纯本地模式已暂停云端服务。"
-                    } else {
-                        "没有可测的大模型。在「模型与服务」页填好密钥后再来。"
-                    },
+                    "没有可测的大模型。在「模型与服务」页填好密钥后再来。",
                     13.,
                     t.muted,
                 )
@@ -560,12 +636,44 @@ impl Panel {
                 .enumerate()
                 .filter_map(|(i, v)| Some((v.first?, i)))
                 .min();
+            let fastest_rate = summaries
+                .iter()
+                .enumerate()
+                .filter_map(|(i, v)| Some((v.rate?, i)))
+                .max_by(|a, b| a.0.total_cmp(&b.0));
+            let mut parts = Vec::new();
             if let Some((at, index)) = quickest {
-                body = body.child(group("结论")).child(line(
-                    format!("首字最快的是 {}（{}）", rows[index].title, ms(at)),
-                    13.,
-                    t.fg,
-                ))
+                parts.push(format!(
+                    "首字最快的是 {} / {}（{}）",
+                    rows[index].provider,
+                    rows[index].title,
+                    ms(at)
+                ));
+            }
+            if let Some((rate, index)) = fastest_rate {
+                parts.push(format!(
+                    "生成最快的是 {} / {}（{rate:.0} token/秒）",
+                    rows[index].provider, rows[index].title
+                ));
+            }
+            let summary_text = if parts.is_empty() {
+                "所有模型都没有测出结果".to_owned()
+            } else {
+                parts.join("，")
+            };
+            let failed_models = rows
+                .iter()
+                .filter(|r| r.samples.iter().any(|m| m.error.is_some()))
+                .count();
+            body = body
+                .child(group("结论"))
+                .child(line(summary_text, 13., t.fg));
+            if failed_models > 0 {
+                body = body.child(line(
+                    format!("{failed_models} 个模型有失败的轮次，详情见每轮明细"),
+                    12.,
+                    t.muted,
+                ));
             }
         }
         let mut title = view()
@@ -700,7 +808,7 @@ fn service_brand_key(p: &application::Preferences, svc: &application::Service) -
     services::service_adapter(svc).to_owned()
 }
 
-fn service_provider_name(p: &application::Preferences, svc: &application::Service) -> String {
+pub(crate) fn service_provider_name(p: &application::Preferences, svc: &application::Service) -> String {
     if let Some(pid) = svc.provider_id.as_deref() {
         if let Some((_, name)) = engine::cloud::PROVIDERS.iter().find(|(id, _)| *id == pid) {
             return (*name).to_owned();

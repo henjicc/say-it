@@ -970,15 +970,62 @@ impl Timeline {
                     ),
             )
             .when(!active, |v| {
+                let meta = doc.recording.with_untracked(|r| {
+                    r.alignment
+                        .as_ref()
+                        .and_then(|(_, _, cur_meta, _, _)| cur_meta.get(i).copied())
+                });
+                let warn_badge = meta.filter(|m| m.interpolated || m.match_ratio < 0.6);
+                let asr_badge = meta.is_some_and(|m| m.asr_replaced);
                 v.child(
                     action("编辑字幕", move || self.select(i, c.start, false))
                         .px(px(6.))
+                        .gap(px(6.))
                         .justify_start()
                         .child(
                             raw_line(c.text.replace('\u{2028}', " "), 14., t.fg)
                                 .flex_1()
                                 .truncate(),
-                        ),
+                        )
+                        .when_some(warn_badge, |v, m| {
+                            let lbl = if m.interpolated {
+                                "插值".to_owned()
+                            } else {
+                                format!("{}%", (m.match_ratio * 100.).round() as usize)
+                            };
+                            v.child(
+                                view()
+                                    .flex_none()
+                                    .rounded(px(4.))
+                                    .border_1()
+                                    .border_color(rgb(blend(t.bg, t.warn, 36)))
+                                    .bg(rgb(blend(t.bg, t.warn, 14)))
+                                    .px(px(5.))
+                                    .py(px(1.))
+                                    .tooltip(line(
+                                        "该句音频匹配度较低或来自插值估算，请核对时间轴与文稿",
+                                        12.,
+                                        t.fg,
+                                    ))
+                                    .child(line(lbl, 10.5, t.warn)),
+                            )
+                        })
+                        .when(asr_badge, |v| {
+                            v.child(
+                                view()
+                                    .flex_none()
+                                    .rounded(px(4.))
+                                    .bg(rgb(t.soft))
+                                    .px(px(5.))
+                                    .py(px(1.))
+                                    .tooltip(line(
+                                        "该句未在文稿中匹配到，已按语音识别结果补入",
+                                        12.,
+                                        t.fg,
+                                    ))
+                                    .child(line("识别", 10.5, t.accent)),
+                            )
+                        }),
                 )
             })
             .when(active, |v| {

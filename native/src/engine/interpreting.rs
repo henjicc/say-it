@@ -567,30 +567,47 @@ impl Record {
                 })
             })
             .collect::<Vec<_>>();
-        let plain = cues
+        let srt_lines = cues
             .iter()
             .map(|c| c.text.as_str())
             .collect::<Vec<_>>()
             .join("\n");
+        let plain = cues
+            .iter()
+            .map(|c| c.text.replace('\u{2028}', "\n"))
+            .collect::<Vec<_>>()
+            .join("\n\n");
         let files = self.files(options.kind);
         if plain.is_empty() && options.kind != 3 {
             return Err("没有可导出的文字".into());
         }
         let srt = if files.contains(&"srt") {
-            export_text(&cues, &plain, Export::Srt)?
+            export_text(&cues, &srt_lines, Export::Srt)?
         } else {
             String::new()
         };
+        let raw_base = path.to_string_lossy();
+        let base_str = ["wav", "srt", "txt"]
+            .into_iter()
+            .find_map(|known| {
+                let suffix = format!(".{known}");
+                let cut = raw_base.len().checked_sub(suffix.len())?;
+                (cut > 0
+                    && raw_base.is_char_boundary(cut)
+                    && raw_base[cut..].eq_ignore_ascii_case(&suffix))
+                .then(|| &raw_base[..cut])
+            })
+            .unwrap_or(&raw_base);
         for ext in &files {
-            let mut file =
-                std::fs::File::create(path.with_extension(ext)).map_err(|e| e.to_string())?;
+            let out_path = PathBuf::from(format!("{base_str}.{ext}"));
+            let mut file = std::fs::File::create(&out_path).map_err(|e| e.to_string())?;
             if *ext == "wav" {
                 self.wav(file, &positions)?
             } else {
                 let data = if *ext == "srt" {
                     srt.clone()
                 } else {
-                    plain.replace('\u{2028}', "\n")
+                    plain.clone()
                 };
                 file.write_all(data.as_bytes()).map_err(|e| e.to_string())?;
             }

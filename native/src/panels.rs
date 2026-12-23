@@ -2086,15 +2086,16 @@ pub fn primary(s: Studio, page: Page, tab: usize) -> AnyElement {
             Page::Dictation => s.start_trial_dictation(),
             _ => s.start(page, Source::Live),
         };
+        let file_issue = if file { s.media_file_issue(page) } else { None };
         let disabled = (editing
             && (s.imported.recording.with(|r| r.subtitle_file.is_none())
                 || s.imported.text.with(String::is_empty)))
             || (align && crate::script::disabled(s))
-            || (file && s.media(page).with(Option::is_none))
+            || (file && (s.media(page).with(Option::is_none) || file_issue.is_some()))
             || (page == Page::Assistant && tab == 1 && s.command.with(|v| v.trim().is_empty()))
             || (page == Page::Assistant && s.assistant.text.with(|v| v.trim().is_empty()));
         let t = theme();
-        primary_face(action(label, start))
+        let btn = primary_face(action(label, start))
             .h(px(height))
             .disabled(disabled)
             .gap(px(7.))
@@ -2113,7 +2114,16 @@ pub fn primary(s: Studio, page: Page, tab: usize) -> AnyElement {
                     .font_family(FONT)
                     .text_size(px(13.5))
                     .font_weight(FontWeight::MEDIUM),
-            )
+            );
+        if let Some(issue) = file_issue {
+            view()
+                .flex_col()
+                .gap(px(6.))
+                .child(line(issue, 12., t.err))
+                .child(btn)
+        } else {
+            btn
+        }
     })
 }
 

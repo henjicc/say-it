@@ -1,5 +1,6 @@
 use super::*;
 use crate::application::{ExecutionMode, Service};
+use crate::cancellation::CancellationFlag;
 use crate::services;
 use std::time::Instant;
 
@@ -29,9 +30,6 @@ impl Request {
         }
         if self.local && p.execution == ExecutionMode::Cloud {
             return Err("纯云端模式已暂停本地处理");
-        }
-        if !self.services.is_empty() && p.execution == ExecutionMode::Local {
-            return Err("纯本地模式已暂停云端服务");
         }
         if self.text.trim().is_empty() {
             return Err("请先输入测试文本或完成一次语音输入");
@@ -323,6 +321,426 @@ pub(crate) async fn cloud_with_options(
     stream.finish(elapsed())
 }
 
+pub(crate) fn benchmarkable_services(p: &Preferences) -> Vec<Service> {
+    p.services
+        .iter()
+        .filter(|svc| {
+            let Some(pid) = svc.provider_id.as_deref() else {
+                return true;
+            };
+            !p.remote_missing_models
+                .get(pid)
+                .is_some_and(|missing| missing.iter().any(|m| m == &svc.model))
+        })
+        .cloned()
+        .collect()
+}
+
+#[cfg(debug_assertions)]
+const FT_LOCAL_PORT: u16 = 5157;
+#[cfg(debug_assertions)]
+const FT_MODEL_FILE: &str = "ft-0.8b-Q8_0.gguf";
+#[cfg(debug_assertions)]
+const FT_SYSTEM_PROMPT: &str =
+    "你是听写整理引擎：把语音识别的口述原文整理成用户真正想输出的文本，只输出整理结果。";
+#[cfg(debug_assertions)]
+static FT_SERVER_CHILD: std::sync::Mutex<Option<std::process::Child>> = std::sync::Mutex::new(None);
+
+#[cfg(debug_assertions)]
+fn ft_local_paths() -> Option<(PathBuf, PathBuf)> {
+    if cfg!(test) {
+        return None;
+    }
+    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let root = manifest_dir.parent()?.join(".local-data");
+    let model = root.join("smart-text-ft").join("gguf").join(FT_MODEL_FILE);
+    #[cfg(windows)]
+    let server = root
+        .join("llama.cpp")
+        .join("bin-vulkan")
+        .join("llama-server.exe");
+    #[cfg(not(windows))]
+    let server = root.join("llama.cpp").join("bin").join("llama-server");
+    if model.exists() && server.exists() {
+        Some((model, server))
+    } else {
+        None
+    }
+}
+
+#[cfg(not(debug_assertions))]
+fn ft_local_paths() -> Option<(PathBuf, PathBuf)> {
+    None
+}
+
+pub(crate) fn ft_local_available() -> bool {
+    ft_local_paths().is_some()
+}
+
+pub(crate) fn shutdown_ft_local_server() {
+    #[cfg(debug_assertions)]
+    if let Ok(mut guard) = FT_SERVER_CHILD.lock()
+        && let Some(mut child) = guard.take()
+    {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
+#[cfg(debug_assertions)]
+async fn ensure_ft_local_server(
+    client: &reqwest::Client,
+    model: &std::path::Path,
+    server: &std::path::Path,
+    cancel: &Arc<CancellationFlag>,
+) -> Result<Option<u64>, String> {
+    let health_url = format!("http://127.0.0.1:{FT_LOCAL_PORT}/health");
+    if client
+        .get(&health_url)
+        .timeout(std::time::Duration::from_secs(2))
+        .send()
+        .await
+        .ok()
+        .is_some_and(|r| r.status().is_success())
+    {
+        return Ok(None);
+    }
+    let started = Instant::now();
+    {
+        let mut guard = FT_SERVER_CHILD
+            .lock()
+            .map_err(|_| "本地微调模型进程锁失败".to_owned())?;
+        let still_running = guard
+            .as_mut()
+            .is_some_and(|child| matches!(child.try_wait(), Ok(None)));
+        if !still_running {
+            let mut cmd = std::process::Command::new(server);
+            cmd.arg("-m")
+                .arg(model)
+                .args([
+                    "--port",
+                    &FT_LOCAL_PORT.to_string(),
+                    "-c",
+                    "8192",
+                    "-ngl",
+                    "99",
+                    "--no-webui",
+                    "--reasoning-budget",
+                    "0",
+                ])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(0x0800_0000);
+            }
+            *guard = Some(
+                cmd.spawn()
+                    .map_err(|e| format!("启动 llama-server 失败：{e}"))?,
+            );
+        }
+    }
+    let timeout = std::time::Duration::from_secs(60);
+    while started.elapsed() < timeout {
+        if cancel.load(Ordering::Acquire) {
+            return Err("已取消测试".into());
+        }
+        if client
+            .get(&health_url)
+            .timeout(std::time::Duration::from_secs(2))
+            .send()
+            .await
+            .ok()
+            .is_some_and(|r| r.status().is_success())
+        {
+            return Ok(Some(started.elapsed().as_millis() as u64));
+        }
+        let exited = FT_SERVER_CHILD
+            .lock()
+            .ok()
+            .and_then(|mut g| g.as_mut().map(|c| !matches!(c.try_wait(), Ok(None))))
+            .unwrap_or(true);
+        if exited {
+            return Err("llama-server 启动后退出了，可在终端手动运行它查看原因".into());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    shutdown_ft_local_server();
+    Err("等待本地模型加载超时".into())
+}
+
+#[cfg(debug_assertions)]
+async fn measure_ft_local(
+    client: &reqwest::Client,
+    request: &Request,
+    system: &str,
+    cancel: &Arc<CancellationFlag>,
+    mut on_progress: impl FnMut(Measurement),
+) -> Result<Measurement, String> {
+    let (sys_prompt, user_prompt) = if request.trained {
+        let scene = request.scene.unwrap_or("general");
+        (
+            FT_SYSTEM_PROMPT.to_owned(),
+            format!("<scene>{scene}</scene>\n<text>{}</text>", request.text),
+        )
+    } else {
+        (system.to_owned(), request.text.clone())
+    };
+    let body = serde_json::json!({
+        "messages": [
+            {"role": "system", "content": sys_prompt},
+            {"role": "user", "content": user_prompt},
+        ],
+        "temperature": 0,
+        "max_tokens": request.text.chars().count() * 2 + 64,
+        "stream": true,
+        "stream_options": {"include_usage": true},
+    });
+    let started = Instant::now();
+    let mut response = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err("已取消测试".into()),
+        res = client
+            .post(format!("http://127.0.0.1:{FT_LOCAL_PORT}/v1/chat/completions"))
+            .json(&body)
+            .send() => res.map_err(|e| format!("本地微调模型请求失败：{e}"))?,
+    };
+    if !response.status().is_success() {
+        let status = response.status();
+        let text = response.text().await.unwrap_or_default();
+        return Err(format!("HTTP {status}：{text}"));
+    }
+    let mut stream = Stream::default();
+    let mut last_push = 0u64;
+    loop {
+        let chunk = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err("已取消测试".into()),
+            c = response.chunk() => c.map_err(|_| "模型响应中断".to_owned())?,
+        };
+        let Some(chunk) = chunk else { break };
+        let now = started.elapsed().as_millis() as u64;
+        stream.push(&chunk, now)?;
+        if now.saturating_sub(last_push) >= 60 {
+            last_push = now;
+            on_progress(stream.sample.clone());
+        }
+    }
+    stream.finish(started.elapsed().as_millis() as u64)
+}
+
+pub(crate) async fn measure_service<F>(
+    prefs: &Preferences,
+    service: &Service,
+    dir: Option<PathBuf>,
+    system: &str,
+    text: &str,
+    thinking: services::Thinking,
+    cancel: &Arc<CancellationFlag>,
+    mut on_progress: F,
+) -> Result<Measurement, String>
+where
+    F: FnMut(Measurement) + Send + 'static,
+{
+    if cancel.load(Ordering::Acquire) {
+        return Err("已取消测试".into());
+    }
+    if service.endpoint.starts_with("plugin:") {
+        let effort = thinking.sdk_effort(service.thinking.as_deref());
+        let req = services::plugin_llm_wire_request(
+            prefs,
+            service,
+            dir,
+            system.to_owned(),
+            text.to_owned(),
+            Vec::new(),
+            effort,
+            false,
+        )?;
+        let cancel_run = cancel.clone();
+        return tokio::task::spawn_blocking(move || {
+            let start = Instant::now();
+            let mut sample = Measurement::default();
+            let mut notes = String::new();
+            let res = cloud::plugin_llm_stream(req, &cancel_run, |ev| {
+                if let cloud::AskEvent::Delta { text, reasoning } = ev {
+                    let ms = start.elapsed().as_millis() as u64;
+                    let delta = serde_json::json!({
+                        "content": text,
+                        "reasoning": reasoning,
+                    });
+                    sample.content(&delta, Some(ms), &mut notes);
+                    on_progress(sample.clone());
+                }
+            })?;
+            let total_ms = start.elapsed().as_millis() as u64;
+            if sample.output.is_empty() && !res.output.is_empty() {
+                let delta = serde_json::json!({ "content": res.output });
+                sample.content(&delta, Some(total_ms), &mut notes);
+            }
+            if sample.output.trim().is_empty() {
+                return Err("模型未返回文本".into());
+            }
+            sample.count(None, sample.total.unwrap_or(total_ms));
+            sample.finished = true;
+            Ok(sample)
+        })
+        .await
+        .map_err(|_| "模型测速线程异常退出".to_owned())?;
+    }
+    if service.endpoint.starts_with("acp:") {
+        let effort = thinking.sdk_effort(service.thinking.as_deref());
+        let profile = services::acp_wire_profile(prefs, service)?;
+        let req = cloud::wire::AcpPromptRequest {
+            profile,
+            system_prompt: system.to_owned(),
+            user_prompt: text.to_owned(),
+            images: Vec::new(),
+            history_prefix: String::new(),
+            model: service.model.clone(),
+            reasoning_effort: effort,
+            permission_mode: "noTools".into(),
+            allow_web: false,
+            workspace_dir: None,
+            resume_session_id: None,
+            resume_cwd: None,
+            resume_permission_mode: None,
+            resume_allow_web: None,
+            reuse_session_key: None,
+        };
+        let cancel_run = cancel.clone();
+        return tokio::task::spawn_blocking(move || {
+            if cancel_run.load(Ordering::Acquire) {
+                return Err("已取消处理".into());
+            }
+            let mut start = Instant::now();
+            let mut sample = Measurement::default();
+            let mut notes = String::new();
+            let res = cloud::acp_prompt_stream(req, &cancel_run, None, |ev| match ev {
+                cloud::AskEvent::Started => {
+                    start = Instant::now();
+                }
+                cloud::AskEvent::Delta { text, reasoning } => {
+                    let ms = start.elapsed().as_millis() as u64;
+                    let delta = serde_json::json!({
+                        "content": text,
+                        "reasoning": reasoning,
+                    });
+                    sample.content(&delta, Some(ms), &mut notes);
+                    on_progress(sample.clone());
+                }
+                _ => {}
+            })?;
+            let total_ms = start.elapsed().as_millis() as u64;
+            if sample.output.is_empty() && !res.output.is_empty() {
+                let delta = serde_json::json!({ "content": res.output });
+                sample.content(&delta, Some(total_ms), &mut notes);
+            }
+            if sample.output.trim().is_empty() {
+                return Err("模型未返回文本".into());
+            }
+            sample.count(None, sample.total.unwrap_or(total_ms));
+            sample.finished = true;
+            Ok(sample)
+        })
+        .await
+        .map_err(|_| "模型测速线程异常退出".to_owned())?;
+    }
+    if services::supports_sdk_llm(service)
+        && !(services::service_adapter(service) == "bailian"
+            && services::bailian_workspace(prefs).is_some())
+    {
+        let effort = thinking.sdk_effort(service.thinking.as_deref());
+        let account = service.account();
+        let key = services::credential(dir, &account)?
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| "请先在模型与服务中填写 API Key".to_owned())?;
+        let req = cloud::wire::SdkLlmRequest {
+            sdk_llm: true,
+            adapter: services::service_adapter(service).to_owned(),
+            model: service.model.clone(),
+            key,
+            workspace_id: None,
+            system: system.to_owned(),
+            user: text.to_owned(),
+            images: Vec::new(),
+            reasoning: effort,
+            web_search: false,
+        };
+        let cancel_run = cancel.clone();
+        return tokio::task::spawn_blocking(move || {
+            if cancel_run.load(Ordering::Acquire) {
+                return Err("已取消处理".into());
+            }
+            let start = Instant::now();
+            let mut sample = Measurement::default();
+            let mut notes = String::new();
+            let res = cloud::sdk_llm_stream(req, &cancel_run, |ev| {
+                if let cloud::AskEvent::Delta { text, reasoning } = ev {
+                    let ms = start.elapsed().as_millis() as u64;
+                    let delta = serde_json::json!({
+                        "content": text,
+                        "reasoning": reasoning,
+                    });
+                    sample.content(&delta, Some(ms), &mut notes);
+                    on_progress(sample.clone());
+                }
+            })?;
+            let total_ms = start.elapsed().as_millis() as u64;
+            if sample.output.is_empty() && !res.output.is_empty() {
+                let delta = serde_json::json!({ "content": res.output });
+                sample.content(&delta, Some(total_ms), &mut notes);
+            }
+            if sample.output.trim().is_empty() {
+                return Err("模型未返回文本".into());
+            }
+            sample.count(None, sample.total.unwrap_or(total_ms));
+            sample.finished = true;
+            Ok(sample)
+        })
+        .await
+        .map_err(|_| "模型测速线程异常退出".to_owned())?;
+    }
+    let ws = services::bailian_workspace(prefs).map(str::to_owned);
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err("已取消测试".into()),
+        result = cloud_with_options(
+            service,
+            dir,
+            system,
+            text,
+            &[],
+            thinking,
+            false,
+            ws.as_deref(),
+            |v, _, _| on_progress(v),
+        ) => result,
+    }
+}
+
+pub(crate) async fn measure_local_polish(
+    prefs: &Preferences,
+    system: &str,
+    text: &str,
+    cancel: &Arc<CancellationFlag>,
+) -> Result<Measurement, String> {
+    let (file, _) = llm_model(prefs, prefs.selection.local_polish)?;
+    let mut client = LocalModel::open(file, cancel).await?;
+    let req = Request {
+        services: Vec::new(),
+        text: text.to_owned(),
+        rounds: 1,
+        thinking: services::Thinking::Off,
+        scene: None,
+        local: true,
+        trained: false,
+    };
+    local(&mut client, &req, system).await
+}
+
 impl Job {
     pub(super) fn benchmark(&self, request: &Request) -> Result<String, String> {
         let services = request
@@ -344,241 +762,138 @@ impl Job {
         };
         let runtime = local_runtime()?;
         runtime.block_on(async {
-            let client=if request.local{
-                self.send(Event::Status("载入本地模型"))?;
-                let loaded=match llm_model(&self.settings,self.settings.selection.local_polish){
-                    Ok((file,_))=>LocalModel::open(file,&self.cancel).await,
-                    Err(e)=>Err(e),
-                };
-                match loaded{
-                    Ok(client)=>Some(client),
-                    Err(e)=>{self.send(Event::Measured(0,0,Measurement::failed(e)))?;None}
+            let ft_paths = if request.local { ft_local_paths() } else { None };
+            #[cfg(debug_assertions)]
+            let ft_client = if let Some((ref model_path, ref server_path)) = ft_paths {
+                self.send(Event::Status("载入本地微调模型"))?;
+                let cli = reqwest::Client::builder()
+                    .no_proxy()
+                    .timeout(std::time::Duration::from_secs(120))
+                    .build()
+                    .map_err(|e| e.to_string())?;
+                match ensure_ft_local_server(&cli, model_path, server_path, &self.cancel).await {
+                    Ok(load_ms) => {
+                        if let Some(ms) = load_ms {
+                            let _ = self.send(Event::LocalPreloaded(ms));
+                        }
+                        Some(cli)
+                    }
+                    Err(e) => {
+                        self.send(Event::Measured(0, 0, Measurement::failed(e)))?;
+                        None
+                    }
                 }
-            }else{None};
-            if self.cancel.load(Ordering::Acquire){return Err("已取消测试".into());}
+            } else {
+                None
+            };
+            #[cfg(not(debug_assertions))]
+            let ft_client: Option<reqwest::Client> = None;
+            let client = if request.local && ft_paths.is_none() {
+                self.send(Event::Status("载入本地模型"))?;
+                let load_started = Instant::now();
+                let loaded = match llm_model(&self.settings, self.settings.selection.local_polish) {
+                    Ok((file, _)) => LocalModel::open(file, &self.cancel).await,
+                    Err(e) => Err(e),
+                };
+                match loaded {
+                    Ok(client) => {
+                        let _ = self.send(Event::LocalPreloaded(
+                            load_started.elapsed().as_millis() as u64,
+                        ));
+                        Some(client)
+                    }
+                    Err(e) => {
+                        self.send(Event::Measured(0, 0, Measurement::failed(e)))?;
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            if self.cancel.load(Ordering::Acquire) {
+                return Err("已取消测试".into());
+            }
             self.send(Event::Status("正在测试模型"))?;
-            let mut tasks=tokio::task::JoinSet::new();
-            let text:Arc<str>=request.text.as_str().into();
+            let mut tasks = tokio::task::JoinSet::new();
+            let text: Arc<str> = request.text.as_str().into();
             let settings_snapshot = self.settings.clone();
-            for (index,service) in services.into_iter().enumerate(){
-                let row=index+usize::from(request.local);
-                let tx=self.tx.clone();
-                let dir=self.credentials.clone();
-                let cancel=self.cancel.clone();
-                let rounds=request.rounds;
-                let thinking=request.thinking;
-                let (system,text)=(system.clone(),text.clone());
-                let prefs=settings_snapshot.clone();
-                tasks.spawn(async move{
-                    let mut ok=false;
-                    for round in 0..rounds{
-                        let send=|sample|tx.send(Event::Measured(row,round,sample));
-                        let result=if service.endpoint.starts_with("plugin:") {
-                            let effort=thinking.sdk_effort(service.thinking.as_deref());
-                            match services::plugin_llm_wire_request(
-                                &prefs,
-                                &service,
-                                dir.clone(),
-                                system.clone(),
-                                text.to_string(),
-                                Vec::new(),
-                                effort,
-                                false,
-                            ) {
-                                Ok(req) => {
-                                    let cancel_run = cancel.clone();
-                                    let tx_progress = tx.clone();
-                                    tokio::task::spawn_blocking(move || {
-                                        let start = Instant::now();
-                                        let mut sample = Measurement::default();
-                                        let mut notes = String::new();
-                                        let res = cloud::plugin_llm_stream(req, &cancel_run, |ev| {
-                                            if let cloud::AskEvent::Delta { text, reasoning } = ev {
-                                                let ms = start.elapsed().as_millis() as u64;
-                                                let delta = serde_json::json!({
-                                                    "content": text,
-                                                    "reasoning": reasoning,
-                                                });
-                                                sample.content(&delta, Some(ms), &mut notes);
-                                                let _ = tx_progress.send(Event::Measured(row, round, sample.clone()));
-                                            }
-                                        })?;
-                                        let total_ms = start.elapsed().as_millis() as u64;
-                                        if sample.output.is_empty() && !res.output.is_empty() {
-                                            let delta = serde_json::json!({ "content": res.output });
-                                            sample.content(&delta, Some(total_ms), &mut notes);
-                                        }
-                                        if sample.output.trim().is_empty() {
-                                            return Err("模型未返回文本".into());
-                                        }
-                                        sample.count(None, sample.total.unwrap_or(total_ms));
-                                        sample.finished = true;
-                                        Ok(sample)
-                                    })
-                                    .await
-                                    .map_err(|_| "模型测速线程异常退出".to_owned())
-                                    .and_then(|v| v)
-                                }
-                                Err(e) => Err(e),
-                            }
-                        } else if service.endpoint.starts_with("acp:") {
-                            if cancel.load(Ordering::Acquire) {
-                                break;
-                            }
-                            let effort = thinking.sdk_effort(service.thinking.as_deref());
-                            match services::acp_wire_profile(&prefs, &service) {
-                                Ok(profile) => {
-                                    let req = cloud::wire::AcpPromptRequest {
-                                        profile,
-                                        system_prompt: system.clone(),
-                                        user_prompt: text.to_string(),
-                                        images: Vec::new(),
-                                        history_prefix: String::new(),
-                                        model: service.model.clone(),
-                                        reasoning_effort: effort,
-                                        permission_mode: "noTools".into(),
-                                        allow_web: false,
-                                        workspace_dir: None,
-                                        resume_session_id: None,
-                                        resume_cwd: None,
-                                        resume_permission_mode: None,
-                                        resume_allow_web: None,
-                                        reuse_session_key: None,
-                                    };
-                                    let cancel_run = cancel.clone();
-                                    let tx_progress = tx.clone();
-                                    tokio::task::spawn_blocking(move || {
-                                        if cancel_run.load(Ordering::Acquire) {
-                                            return Err("已取消处理".into());
-                                        }
-                                        let mut start = Instant::now();
-                                        let mut sample = Measurement::default();
-                                        let mut notes = String::new();
-                                        let res = cloud::acp_prompt_stream(req, &cancel_run, None, |ev| match ev {
-                                            cloud::AskEvent::Started => {
-                                                // 拿到独占通道并准备发送时才开始计时，避免并发排队等锁污染 TTFT 与总耗时。
-                                                start = Instant::now();
-                                            }
-                                            cloud::AskEvent::Delta { text, reasoning } => {
-                                                let ms = start.elapsed().as_millis() as u64;
-                                                let delta = serde_json::json!({
-                                                    "content": text,
-                                                    "reasoning": reasoning,
-                                                });
-                                                sample.content(&delta, Some(ms), &mut notes);
-                                                let _ = tx_progress.send(Event::Measured(row, round, sample.clone()));
-                                            }
-                                            _ => {}
-                                        })?;
-                                        let total_ms = start.elapsed().as_millis() as u64;
-                                        if sample.output.is_empty() && !res.output.is_empty() {
-                                            let delta = serde_json::json!({ "content": res.output });
-                                            sample.content(&delta, Some(total_ms), &mut notes);
-                                        }
-                                        if sample.output.trim().is_empty() {
-                                            return Err("模型未返回文本".into());
-                                        }
-                                        sample.count(None, sample.total.unwrap_or(total_ms));
-                                        sample.finished = true;
-                                        Ok(sample)
-                                    })
-                                    .await
-                                    .map_err(|_| "模型测速线程异常退出".to_owned())
-                                    .and_then(|v| v)
-                                }
-                                Err(e) => Err(e),
-                            }
-                        } else if services::supports_sdk_llm(&service)
-                            && !(services::service_adapter(&service) == "bailian"
-                                && services::bailian_workspace(&prefs).is_some())
-                        {
-                            if cancel.load(Ordering::Acquire) {
-                                break;
-                            }
-                            let effort = thinking.sdk_effort(service.thinking.as_deref());
-                            let account = service.account();
-                            match services::credential(dir.clone(), &account).and_then(|k| {
-                                k.filter(|s| !s.trim().is_empty())
-                                    .ok_or_else(|| "请先在模型与服务中填写 API Key".to_owned())
-                            }) {
-                                Ok(key) => {
-                                    let req = cloud::wire::SdkLlmRequest {
-                                        sdk_llm: true,
-                                        adapter: services::service_adapter(&service).to_owned(),
-                                        model: service.model.clone(),
-                                        key,
-                                        workspace_id: None,
-                                        system: system.clone(),
-                                        user: text.to_string(),
-                                        images: Vec::new(),
-                                        reasoning: effort,
-                                        web_search: false,
-                                    };
-                                    let cancel_run = cancel.clone();
-                                    let tx_progress = tx.clone();
-                                    tokio::task::spawn_blocking(move || {
-                                        if cancel_run.load(Ordering::Acquire) {
-                                            return Err("已取消处理".into());
-                                        }
-                                        let start = Instant::now();
-                                        let mut sample = Measurement::default();
-                                        let mut notes = String::new();
-                                        let res = cloud::sdk_llm_stream(req, &cancel_run, |ev| {
-                                            if let cloud::AskEvent::Delta { text, reasoning } = ev {
-                                                let ms = start.elapsed().as_millis() as u64;
-                                                let delta = serde_json::json!({
-                                                    "content": text,
-                                                    "reasoning": reasoning,
-                                                });
-                                                sample.content(&delta, Some(ms), &mut notes);
-                                                let _ = tx_progress.send(Event::Measured(row, round, sample.clone()));
-                                            }
-                                        })?;
-                                        let total_ms = start.elapsed().as_millis() as u64;
-                                        if sample.output.is_empty() && !res.output.is_empty() {
-                                            let delta = serde_json::json!({ "content": res.output });
-                                            sample.content(&delta, Some(total_ms), &mut notes);
-                                        }
-                                        if sample.output.trim().is_empty() {
-                                            return Err("模型未返回文本".into());
-                                        }
-                                        sample.count(None, sample.total.unwrap_or(total_ms));
-                                        sample.finished = true;
-                                        Ok(sample)
-                                    })
-                                    .await
-                                    .map_err(|_| "模型测速线程异常退出".to_owned())
-                                    .and_then(|v| v)
-                                }
-                                Err(e) => Err(e),
-                            }
-                        } else {
-                            tokio::select!{
-                                biased;
-                                _=cancel.cancelled()=>break,
-                                result=cloud(&service,dir.clone(),&system,&text,thinking,|v,_,_|{let _=send(v);})=>result
-                            }
-                        };
-                        if cancel.load(Ordering::Acquire) { break; }
-                        ok|=result.is_ok();
-                        let mut sample=result.unwrap_or_else(Measurement::failed);
-                        if rounds>1{sample.output.clear();}
-                        if send(sample).is_err(){break;}
+            for (index, service) in services.into_iter().enumerate() {
+                let row = index + usize::from(request.local);
+                let tx = self.tx.clone();
+                let dir = self.credentials.clone();
+                let cancel = self.cancel.clone();
+                let rounds = request.rounds;
+                let thinking = request.thinking;
+                let (system, text) = (system.clone(), text.clone());
+                let prefs = settings_snapshot.clone();
+                tasks.spawn(async move {
+                    let mut ok = false;
+                    for round in 0..rounds {
+                        if cancel.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let tx_progress = tx.clone();
+                        let result = measure_service(
+                            &prefs,
+                            &service,
+                            dir.clone(),
+                            &system,
+                            &text,
+                            thinking,
+                            &cancel,
+                            move |v| {
+                                let _ = tx_progress.send(Event::Measured(row, round, v));
+                            },
+                        )
+                        .await;
+                        if cancel.load(Ordering::Acquire) {
+                            break;
+                        }
+                        ok |= result.is_ok();
+                        let mut sample = result.unwrap_or_else(Measurement::failed);
+                        if rounds > 1 {
+                            sample.output.clear();
+                        }
+                        if tx.send(Event::Measured(row, round, sample)).is_err() {
+                            break;
+                        }
                     }
                     ok
                 });
             }
-            let mut succeeded=false;
-            if let Some(mut client)=client{
-                let result=local(&mut client,request,&system).await;
-                succeeded=result.is_ok();
-                self.send(Event::Measured(0,0,result.unwrap_or_else(Measurement::failed)))?;
+            let mut succeeded = false;
+            #[cfg(debug_assertions)]
+            if let Some(cli) = ft_client {
+                let tx_local = self.tx.clone();
+                let result = measure_ft_local(&cli, request, &system, &self.cancel, move |v| {
+                    let _ = tx_local.send(Event::Measured(0, 0, v));
+                })
+                .await;
+                succeeded = result.is_ok();
+                self.send(Event::Measured(0, 0, result.unwrap_or_else(Measurement::failed)))?;
+            } else if let Some(mut client) = client {
+                let result = local(&mut client, request, &system).await;
+                succeeded = result.is_ok();
+                self.send(Event::Measured(0, 0, result.unwrap_or_else(Measurement::failed)))?;
             }
-            while let Some(task)=tasks.join_next().await{
-                succeeded|=task.map_err(|_|"模型测速线程异常退出")?;
+            #[cfg(not(debug_assertions))]
+            {
+                let _ = ft_client;
+                if let Some(mut client) = client {
+                    let result = local(&mut client, request, &system).await;
+                    succeeded = result.is_ok();
+                    self.send(Event::Measured(0, 0, result.unwrap_or_else(Measurement::failed)))?;
+                }
             }
-            if self.cancel.load(Ordering::Acquire){return Err("已取消测试".into());}
-            if !succeeded{return Err("所有模型都没有测出结果".into());}
+            while let Some(task) = tasks.join_next().await {
+                succeeded |= task.map_err(|_| "模型测速线程异常退出")?;
+            }
+            if self.cancel.load(Ordering::Acquire) {
+                return Err("已取消测试".into());
+            }
+            if !succeeded {
+                return Err("所有模型都没有测出结果".into());
+            }
             Ok(String::new())
         })
     }

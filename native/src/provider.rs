@@ -86,6 +86,9 @@ pub(crate) fn recommended_llm_models(adapter: &str) -> &'static [RecommendedLlm]
 }
 
 pub(crate) fn asr_price(model_id: &str) -> Option<&'static str> {
+    if model_id == engine::cloud::APPLE_SPEECH_MODEL_ID {
+        return Some("免费");
+    }
     PRICING.asr.get(model_id).map(String::as_str)
 }
 
@@ -124,15 +127,8 @@ pub(crate) fn secret_field(
     let t = theme();
     let draft = signal(zeroize::Zeroizing::new(String::new()));
     let generation = signal(0u64);
-    let reveal_gen = signal(0u64);
     let visible = signal(false);
     let field = element_ref();
-    let reveal = signal(zeroize::Zeroizing::new(String::new()));
-    let hide_reveal = move || {
-        reveal_gen.update(|n| *n = n.wrapping_add(1));
-        visible.set(false);
-        reveal.set(zeroize::Zeroizing::new(String::new()));
-    };
     let saved = move || s.prefs.with(|p| p.asr_keys.contains(&id.get()));
     let commit = move || {
         let key = draft.get_untracked();
@@ -190,18 +186,12 @@ pub(crate) fn secret_field(
                             }
                         },
                         32.,
-                        move || {
-                            if visible.get() && !reveal.with(|v| v.is_empty()) {
-                                reveal.with(|v| v.as_str().to_owned())
-                            } else {
-                                draft.with(|v| v.as_str().to_owned())
-                            }
-                        },
+                        move || draft.with(|v| v.as_str().to_owned()),
                         move |v| {
-                            if !reveal.with_untracked(|s| s.is_empty()) {
-                                return;
-                            }
                             draft.set(zeroize::Zeroizing::new(v.to_owned()));
+                            if v.is_empty() {
+                                visible.set(false);
+                            }
                             generation.update(|n| *n += 1);
                             let token = generation.get_untracked();
                             spawn(async move {
@@ -214,10 +204,10 @@ pub(crate) fn secret_field(
                     )
                     .element_ref(&field)
                     .masked(move || !visible.get())
-                    .readonly(move || s.mode_locked() || !reveal.with(|v| v.is_empty()))
+                    .readonly(move || s.mode_locked())
                     .on_blur(move || {
                         commit();
-                        hide_reveal();
+                        visible.set(false);
                     })
                     .pr(px(40.))
                     .text_size(px(13.)),
@@ -227,38 +217,14 @@ pub(crate) fn secret_field(
                         "显示或隐藏密钥",
                         "M2 12Q6 4 12 4T22 12Q18 20 12 20T2 12ZM15 12a3 3 0 1 1-6 0 3 3 0 1 1 6 0",
                         move || {
-                            if visible.get_untracked() {
-                                hide_reveal();
+                            if draft.with_untracked(|v| v.is_empty()) {
                                 return;
                             }
-                            if !draft.with_untracked(|v| v.is_empty()) {
-                                visible.set(true);
-                                field.focus();
-                                return;
-                            }
-                            if untracked(saved) && !s.preview {
-                                match services::credential(services::directory(), &account()) {
-                                    Ok(Some(v)) => {
-                                        reveal_gen.update(|n| *n = n.wrapping_add(1));
-                                        let token = reveal_gen.get_untracked();
-                                        reveal.set(zeroize::Zeroizing::new(v));
-                                        visible.set(true);
-                                        field.focus();
-                                        spawn(async move {
-                                            timer(std::time::Duration::from_secs(10)).await;
-                                            if reveal_gen.try_get() == Some(token) {
-                                                reveal.try_set(zeroize::Zeroizing::new(
-                                                    String::new(),
-                                                ));
-                                                visible.try_set(false);
-                                            }
-                                        });
-                                    }
-                                    _ => s.message.set("无法读取已保存的密钥".into()),
-                                }
-                            }
+                            visible.update(|b| *b = !*b);
+                            field.focus();
                         },
                     )
+                    .disabled(move || draft.with(|v| v.is_empty()))
                     .absolute()
                     .right(px(5.)),
                 ),
@@ -2738,23 +2704,11 @@ pub fn remove_provider_dialog(s: Studio) -> View {
                                 s.message
                                     .set("已移除该供应商（凭据已保留，可随时重新添加）".into());
                             } else {
-                                let (cred_keys, is_acp) = s.prefs.with_untracked(|p| {
-                                    let Some(cp) =
-                                        p.custom_providers.iter().find(|c| c.id == cid_confirm)
-                                    else {
-                                        return (Vec::new(), false);
-                                    };
-                                    let keys = if cp.is_acp() {
-                                        Vec::new()
-                                    } else if cp.kind == "llm:custom" {
-                                        vec![services::custom_endpoint_account(
-                                            &cp.id,
-                                            &cp.endpoint,
-                                        )]
-                                    } else {
-                                        vec![cloud::account(&cp.id)]
-                                    };
-                                    (keys, cp.is_acp())
+                                let is_acp = s.prefs.with_untracked(|p| {
+                                    p.custom_providers
+                                        .iter()
+                                        .find(|c| c.id == cid_confirm)
+                                        .is_some_and(|cp| cp.is_acp())
                                 });
                                 s.update_models(|p| {
                                     p.custom_providers.retain(|c| c.id != cid_confirm);
@@ -2770,12 +2724,10 @@ pub fn remove_provider_dialog(s: Studio) -> View {
                                     p.llm_thinking.retain(|k, _| !k.starts_with(&prefix));
                                     p.sync_provider_services();
                                 });
-                                if !cred_keys.is_empty() {
-                                    services::delete_credential_keys(&cred_keys);
-                                }
                                 if is_acp {
                                     cloud::acp_invalidate_provider(&cid_confirm);
                                 }
+                                s.message.set("已移除该供应商（凭据已保留）".into());
                                 if s.active_custom_provider.get_untracked().as_deref()
                                     == Some(&cid_confirm)
                                 {

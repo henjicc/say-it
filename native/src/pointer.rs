@@ -681,6 +681,10 @@ pub(crate) fn probe_cursor_text_for_foreground(fg_hwnd: isize) -> Option<(String
     if root != target_root || unsafe { IsHungAppWindow(root) }.as_bool() {
         return None;
     }
+    // 密码框或检查失败时按 fail-closed 拦截，防止非黑名单应用中的登录页发生 UIA/局部 OCR 泄露。
+    if crate::delivery::focused_target_is_password(fg_hwnd).unwrap_or(true) {
+        return None;
+    }
     match uia_point::pointed_by_uia(pt.x, pt.y) {
         uia_point::UiaPointResult::Found(text, _) => {
             let trimmed = text.trim();

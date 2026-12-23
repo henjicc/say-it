@@ -5,6 +5,7 @@ import {
   bailianRealtimeAsrPresets,
 } from '@henjicc/ai-sdk/capabilities/speech-recognition/bailian/realtime'
 import {
+  volcengineBigAsrFileTurbo,
   volcengineFileAsrPresets,
 } from '@henjicc/ai-sdk/capabilities/speech-recognition/volcengine'
 import {
@@ -21,15 +22,20 @@ import {
 } from '@henjicc/ai-sdk/capabilities/speech-recognition/deepseek'
 import {
   mimoAsrPresets,
+  mimoV25Asr,
 } from '@henjicc/ai-sdk/capabilities/speech-recognition/mimo'
 import {
   bigModelAsrPresets,
 } from '@henjicc/ai-sdk/capabilities/speech-recognition/bigmodel'
 import {
+  miniMaxAsr10,
   miniMaxAsrPresets,
 } from '@henjicc/ai-sdk/capabilities/speech-recognition/minimax'
 import {
+  GOOGLE_TRANSCRIBE_MAX_FILE_BYTES,
   googleAiStudioAsrPresetList,
+  googleGemini35Transcribe,
+  googleGeminiTranscribe1,
 } from '@henjicc/ai-sdk/capabilities/speech-recognition/google-ai-studio'
 import {
   googleAiStudioRealtimeAsrPresets,
@@ -209,4 +215,37 @@ for (const preset of LLM_PROVIDER_PRESETS) {
 writeFileSync(
   path.join(outDir, 'pricing.json'),
   JSON.stringify({ asr: asrPrices, translation: translationPrices, llm: llmPrices })
+)
+
+// 3. 文件转写模型专属体积与格式限制（与 build-ai-sdk-runtime.mjs 保持单一事实源）
+const limitsByCapability = {
+  [volcengineBigAsrFileTurbo.id]: {
+    maxBytes: volcengineBigAsrFileTurbo.maxInlineBytes,
+    extensions: [...volcengineBigAsrFileTurbo.audioFormats, 'opus'],
+  },
+  [mimoV25Asr.id]: {
+    maxBytes: 7_499_000,
+    extensions: ['wav', 'mp3'],
+  },
+  [googleGemini35Transcribe.id]: {
+    maxBytes: GOOGLE_TRANSCRIBE_MAX_FILE_BYTES,
+    extensions: ['mp3', 'wav', 'flac', 'ogg', 'mp4', 'webm'],
+  },
+  [googleGeminiTranscribe1.id]: {
+    maxBytes: GOOGLE_TRANSCRIBE_MAX_FILE_BYTES,
+    extensions: ['mp3', 'wav', 'flac', 'ogg', 'mp4', 'webm'],
+  },
+  [miniMaxAsr10.id]: {
+    maxBytes: 52_428_800,
+    extensions: ['wav', 'aiff', 'flac', 'mp4', 'm4a', 'mp3', 'aac', 'opus', 'ogg'],
+  },
+}
+const fileLimitsByModel = {}
+for (const model of asrModels) {
+  const lim = model.capabilityId ? limitsByCapability[model.capabilityId] : null
+  if (lim) fileLimitsByModel[model.id] = lim
+}
+writeFileSync(
+  path.join(outDir, 'file-recognition-limits.json'),
+  JSON.stringify(fileLimitsByModel)
 )

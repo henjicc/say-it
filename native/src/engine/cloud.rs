@@ -2301,6 +2301,9 @@ impl Preferences {
     }
     pub(crate) fn check_translation(&self, captions: bool) -> Result<(), &'static str> {
         let cloud = self.translation_online(captions);
+        if captions && cloud && self.dedicated_translation().is_none() && self.is_acp_route(Task::Translate) {
+            return Err("实时字幕翻译不支持 Agent（ACP），请在设置中改选云端或本地大模型");
+        }
         if (cloud && self.online_label(Task::Translate).is_none())
             || (!cloud && self.execution == ExecutionMode::Cloud)
         {
@@ -2316,6 +2319,61 @@ impl Preferences {
         }
         Ok(())
     }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FileRecognitionLimit {
+    max_bytes: u64,
+    extensions: Vec<String>,
+}
+
+pub(crate) const MAX_MEDIA_FILE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+pub(crate) fn file_recognition_issue(
+    path: &std::path::Path,
+    model_id: Option<&str>,
+) -> Option<String> {
+    let size = std::fs::metadata(path).ok().map(|m| m.len()).unwrap_or(0);
+    if size > MAX_MEDIA_FILE_BYTES {
+        return Some("音频文件体积不能超过 2 GB".into());
+    }
+    let Some(model_id) = model_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return None;
+    };
+    static LIMITS: std::sync::LazyLock<std::collections::HashMap<String, FileRecognitionLimit>> =
+        std::sync::LazyLock::new(|| {
+            serde_json::from_str(include_str!(concat!(
+                env!("OUT_DIR"),
+                "/file-recognition-limits.json"
+            )))
+            .expect("SDK 导出的文件识别限制")
+        });
+    let limits = LIMITS.get(model_id)?;
+    if size > limits.max_bytes {
+        let max_mb = (limits.max_bytes as f64 / 1_000_000.0).round() as u64;
+        return Some(format!("当前模型单次仅支持不超过 {max_mb} MB 的文件"));
+    }
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    if !ext.is_empty()
+        && !limits
+            .extensions
+            .iter()
+            .any(|allowed| allowed.eq_ignore_ascii_case(&ext))
+    {
+        let exts = limits
+            .extensions
+            .iter()
+            .map(|e| e.to_ascii_uppercase())
+            .collect::<Vec<_>>()
+            .join("、");
+        return Some(format!("当前模型仅支持 {exts} 格式"));
+    }
+    None
 }
 
 pub(super) enum Translator<'a> {
@@ -2344,12 +2402,10 @@ impl<'a> Translator<'a> {
     ) -> Result<Self, String> {
         let p = &job.settings;
         let captions = job.page == Page::Captions;
+        if captions && p.dedicated_translation().is_none() && p.is_acp_route(Task::Translate) {
+            return Err("实时字幕翻译不支持 Agent（ACP），请在设置中改选云端或本地大模型".into());
+        }
         if p.dedicated_translation().is_none() && p.service(Task::Translate).is_none() {
-            if p.is_acp_route(Task::Translate) {
-                return Err(
-                    "实时字幕翻译不支持 Agent（ACP），请在设置中改选云端或本地大模型".into(),
-                );
-            }
             return Err("请先选择可用的翻译模型".into());
         }
         let supported = p.translation_targets(captions);
@@ -2764,5 +2820,21 @@ mod tests {
         let new_choice = p.ocr_plugins().next().unwrap();
         p.ocr_model = new_choice.id;
         assert!(p.selected_plugin_ocr(None).is_err());
+    }
+
+    #[test]
+    fn file_recognition_issue_enforces_global_and_model_limits() {
+        let dir = std::env::temp_dir().join(format!("sayit-limit-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let weird = dir.join("clip.xyz");
+        std::fs::write(&weird, b"abc").unwrap();
+        assert!(file_recognition_issue(&weird, None).is_none());
+        let model_with_ext =
+            models().find(|m| file_recognition_issue(&weird, Some(&m.id)).is_some());
+        if let Some(m) = model_with_ext {
+            let msg = file_recognition_issue(&weird, Some(&m.id)).unwrap();
+            assert!(msg.contains("当前模型仅支持"), "unexpected message: {msg}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

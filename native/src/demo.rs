@@ -446,11 +446,7 @@ pub fn trial_permission_dialog(s: Studio) -> View {
                     .flex_row()
                     .justify_end()
                     .gap(px(8.))
-                    .child(button("关闭", false, move || s.modal.set(None)))
-                    .child(button("继续试说", true, move || {
-                        s.modal.set(None);
-                        s.trying.set(true);
-                    })),
+                    .child(button("关闭", false, move || s.modal.set(None))),
             )
     }))
 }
@@ -860,7 +856,8 @@ fn live_scene(s: Studio, tab: usize, clock: AnimatedValue, shake: bool, direct: 
     };
     let exit = move || {
         if !busy() {
-            s.trying.set(false)
+            s.trying.set(false);
+            s.draft.text.set(String::new());
         }
     };
     on_key_with(
@@ -1343,51 +1340,67 @@ pub fn scene(s: Studio, section_id: impl Fn() -> usize + 'static) -> AnyElement 
                 };
                 let labels = labels.map(str::to_owned);
                 let (scale, y) = layout.get();
-                let content = view()
+                view()
                     .w_full()
-                    .h_full()
-                    .items_center()
-                    .child(
-                        view()
-                            .absolute()
-                            .top(px(y))
-                            .w(px(440.))
-                            .h(px(160.))
-                            .scale(scale)
-                            .transform_origin(nsh_core::TransformOrigin {
-                                y: px(0.).into(),
-                                ..Default::default()
-                            })
-                            .child(field),
-                    )
-                    .child(
-                        view()
-                            .child(dynamic(move || {
-                                let current = if live {
-                                    Some(if s.busy.get().is_some_and(|v| v.0 == Page::Dictation) {
-                                        1
-                                    } else if filled.get() {
-                                        2
+                        .h_full()
+                        .items_center()
+                        .child(
+                            view()
+                                .absolute()
+                                .top(px(y))
+                                .w(px(440.))
+                                .h(px(160.))
+                                .scale(scale)
+                                .transform_origin(nsh_core::TransformOrigin {
+                                    y: px(0.).into(),
+                                    ..Default::default()
+                                })
+                                .child(field),
+                        )
+                        .child(dynamic(move || {
+                            if !live {
+                                return view().into_element();
+                            }
+                            let msg = s.message.get();
+                            if msg.trim().is_empty() {
+                                return view().into_element();
+                            }
+                            view()
+                                .absolute()
+                                .top(px(y + 160. * scale + 6.))
+                                .max_w(px(440.))
+                                .px(px(10.))
+                                .child(line(msg, 12., theme().err).text_center())
+                                .into_element()
+                        }))
+                        .child(
+                            view()
+                                .child(dynamic(move || {
+                                    let current = if live {
+                                        Some(if s.busy.get().is_some_and(|v| v.0 == Page::Dictation) {
+                                            1
+                                        } else if filled.get() {
+                                            2
+                                        } else {
+                                            0
+                                        })
                                     } else {
-                                        0
-                                    })
-                                } else {
-                                    None
-                                };
-                                steps(
-                                    clock,
-                                    labels.each_ref().map(String::as_str),
-                                    if direct { 0 } else { tab },
-                                    scale <= 1.,
-                                    current,
-                                )
-                            }))
-                            .absolute()
-                            .bottom(px(12.))
-                            .flex_none()
-                            .scale(if scale < 1. { scale } else { 1. }),
-                    );
-                content.bg(rgb(if pro { theme().bg } else { theme().stage }))
+                                        None
+                                    };
+                                    steps(
+                                        clock,
+                                        labels.each_ref().map(String::as_str),
+                                        if direct { 0 } else { tab },
+                                        scale <= 1.,
+                                        current,
+                                    )
+                                }))
+                                .absolute()
+                                .bottom(px(12.))
+                                .flex_none()
+                                .scale(if scale < 1. { scale } else { 1. }),
+                        )
+                        .bg(rgb(if pro { theme().bg } else { theme().stage }))
             },
         ))
         .into_element()
@@ -1993,24 +2006,54 @@ pub fn subtitles(s: Studio) -> View {
                 .gap(px(8.))
                 .items_center()
                 .justify_center()
-                .child(
-                    fitted_segments(
-                        &["快速预览", "真实预览"],
-                        move || {
-                            if s.prefs.with(|p| p.broadcast.mode != 0) {
-                                1
-                            } else {
-                                s.floating.get() as usize
-                            }
-                        },
-                        move |i| {
-                            if s.prefs.with_untracked(|p| p.broadcast.mode != 0) && i == 0 {
-                                return;
-                            }
-                            s.floating.set(i == 1)
-                        },
-                    ),
-                )
+                .child(dynamic(move || {
+                    let live_running = s.busy.get() == Some((Page::Captions, Activity::Mic))
+                        || s.interpreting.sync.get();
+                    let broadcast_mode = s.prefs.with(|p| p.broadcast.mode != 0);
+                    let active = if broadcast_mode || live_running {
+                        1
+                    } else {
+                        s.floating.get() as usize
+                    };
+                    let t = theme();
+                    view()
+                        .flex_row()
+                        .h(px(30.))
+                        .p(px(2.))
+                        .rounded(px(7.))
+                        .bg(rgb(t.well))
+                        .children(["快速预览", "真实预览"].into_iter().enumerate().map(
+                            move |(idx, lbl)| {
+                                let disabled = idx == 0 && (live_running || broadcast_mode);
+                                let selected = active == idx;
+                                action(lbl, move || {
+                                    if disabled {
+                                        return;
+                                    }
+                                    s.floating.set(idx == 1);
+                                })
+                                .disabled(move || disabled)
+                                .h_full()
+                                .px(px(12.))
+                                .rounded(px(5.))
+                                .justify_center()
+                                .when(selected, |v| v.bg(rgb(t.surface)))
+                                .when(disabled, |v| v.opacity(0.45))
+                                .child(
+                                    text(crate::i18n::t(lbl).into_owned())
+                                        .font_family(FONT)
+                                        .text_size(px(12.5))
+                                        .text_color(rgb(if disabled {
+                                            t.muted
+                                        } else if selected {
+                                            t.fg
+                                        } else {
+                                            t.subtle
+                                        })),
+                                )
+                            },
+                        ))
+                }))
                 .child(when(
                     move || s.has_live_captions(),
                     move || {

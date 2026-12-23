@@ -127,6 +127,22 @@ impl Target {
         target_window_info(self).and_then(|info| resolve_app_label(&info))
     }
 
+    pub(crate) fn app_candidates(self) -> Vec<String> {
+        let mut out = Vec::new();
+        if let Some(info) = target_window_info(self) {
+            for cand in [info.app_name, info.process_name]
+                .into_iter()
+                .chain(info.bundle_id)
+            {
+                let trimmed = cand.trim();
+                if !trimmed.is_empty() && !out.iter().any(|x: &String| x.eq_ignore_ascii_case(trimmed)) {
+                    out.push(trimmed.to_owned());
+                }
+            }
+        }
+        out
+    }
+
     pub fn accepts_rapid_click_input(self, position: (i32, i32), cursor_is_ibeam: bool) -> bool {
         let verdict = match macos_native::rapid_click_input_verdict(self.process, position)
             .ok()
@@ -873,8 +889,9 @@ pub fn run(
     job.settings
         .check_source(job.page, &job.source)
         .map_err(String::from)?;
-    job.settings.auto_intent &= !matches!(origin, Origin::Orb | Origin::Shake | Origin::Rapid)
-        && job.settings.intent_scope.active();
+    let orb_driven = matches!(origin, Origin::Orb | Origin::Shake | Origin::Rapid)
+        || (origin == Origin::Shortcut && job.settings.orb.enabled);
+    job.settings.auto_intent &= !orb_driven && job.settings.intent_scope.active();
     if !app_candidates.is_empty() {
         if job.settings.polish {
             for cand in &app_candidates {
@@ -1016,41 +1033,59 @@ pub fn run(
                         if blocked || target_is_sensitive_app(fg) {
                             continue;
                         }
+                        let probe_macos_pointer = |x: f64, y: f64| -> Option<(String, bool)> {
+                            if macos_native::focused_input_is_secure(fg.process).unwrap_or(true) {
+                                return None;
+                            }
+                            let el = macos_native::pointer_element(x, y, fg.process).ok()?;
+                            if el.secure || el.source == "focusedInput" {
+                                return None;
+                            }
+                            let resolved = match el.source.as_str() {
+                                "text" => el.line.as_deref().and_then(|line| {
+                                    let utf16_offset = el.offset.unwrap_or(0);
+                                    let mut units = 0usize;
+                                    let mut char_idx = 0usize;
+                                    for (ci, ch) in line.chars().enumerate() {
+                                        char_idx = ci;
+                                        let next = units + ch.len_utf16();
+                                        if utf16_offset < next {
+                                            break;
+                                        }
+                                        units = next;
+                                    }
+                                    crate::context::dynamic::phrase_around(line, char_idx)
+                                }),
+                                "control" => el.text.as_deref().map(str::trim).and_then(|t| {
+                                    let ratio = el
+                                        .rect
+                                        .as_ref()
+                                        .filter(|r| r.width > 1.0)
+                                        .map(|r| ((x - r.x) / r.width).clamp(0.0, 1.0) as f32)
+                                        .unwrap_or(0.5);
+                                    crate::context::dynamic::phrase_at(t, ratio)
+                                }),
+                                _ => el.line.or(el.text),
+                            };
+                            let text_val = resolved
+                                .unwrap_or_default()
+                                .trim()
+                                .chars()
+                                .take(200)
+                                .collect::<String>();
+                            if !text_val.is_empty() {
+                                Some((text_val, true))
+                            } else {
+                                crate::context::pointer_crop_ocr_macos(fg.window as u32, x, y)
+                                    .map(|o| (o.chars().take(200).collect(), false))
+                            }
+                        };
                         let mut pointer_captured = false;
                         if let Some((_, kind)) = gesture
                             && let Some(st) = input
                         {
                             let intentional = kind == PointerGesture::Circle;
-                            let probed = match macos_native::pointer_element(st.x, st.y, fg.process) {
-                                Ok(el) if el.secure => None,
-                                Ok(el) => {
-                                    let t = el
-                                        .line
-                                        .or(el.text)
-                                        .unwrap_or_default()
-                                        .trim()
-                                        .chars()
-                                        .take(200)
-                                        .collect::<String>();
-                                    if !t.is_empty() {
-                                        Some((t, true))
-                                    } else {
-                                        crate::context::pointer_crop_ocr_macos(
-                                            fg.window as u32,
-                                            st.x,
-                                            st.y,
-                                        )
-                                        .map(|o| (o.chars().take(200).collect(), false))
-                                    }
-                                }
-                                Err(_) => crate::context::pointer_crop_ocr_macos(
-                                    fg.window as u32,
-                                    st.x,
-                                    st.y,
-                                )
-                                .map(|o| (o.chars().take(200).collect(), false)),
-                            };
-                            if let Some((pointed, exact)) = probed {
+                            if let Some((pointed, exact)) = probe_macos_pointer(st.x, st.y) {
                                 pointer_captured = true;
                                 if let Ok(mut rl) = ref_log.lock()
                                     && rl.len() < 16
@@ -1079,71 +1114,42 @@ pub fn run(
                                 }
                             }
                         }
-                        if pending_ref > 0 && !pointer_captured
+                        if pending_ref > 0
+                            && !pointer_captured
                             && let Some(st) = input
+                            && let Some((pointed, exact)) = probe_macos_pointer(st.x, st.y)
                         {
-                            let probed = match macos_native::pointer_element(st.x, st.y, fg.process) {
-                                Ok(el) if el.secure => None,
-                                Ok(el) => {
-                                    let t = el
-                                        .line
-                                        .or(el.text)
-                                        .unwrap_or_default()
-                                        .trim()
-                                        .chars()
-                                        .take(200)
-                                        .collect::<String>();
-                                    if !t.is_empty() {
-                                        Some((t, true))
-                                    } else {
-                                        crate::context::pointer_crop_ocr_macos(
-                                            fg.window as u32,
-                                            st.x,
-                                            st.y,
-                                        )
-                                        .map(|o| (o.chars().take(200).collect(), false))
-                                    }
-                                }
-                                Err(_) => crate::context::pointer_crop_ocr_macos(
-                                    fg.window as u32,
-                                    st.x,
-                                    st.y,
-                                )
-                                .map(|o| (o.chars().take(200).collect(), false)),
-                            };
-                            if let Some((pointed, exact)) = probed {
-                                let ref_at = pending_ref.saturating_sub(1);
-                                if let Ok(mut rl) = ref_log.lock()
-                                    && rl.len() < 16
-                                {
-                                    rl.push(DynamicEntry {
-                                        at_ms: ref_at,
-                                        kind: DynamicKind::Pointer {
-                                            text: pointed.clone(),
-                                            exact,
-                                            intentional: true,
-                                        },
-                                    });
-                                }
-                                if let Ok(mut guard) = log.lock()
-                                    && guard.len() < 16
-                                    && !guard.iter().any(|(_, _, _, raw)| raw == &pointed)
-                                {
-                                    guard.push((
-                                        ref_at,
-                                        "pointer",
-                                        format!("提及指代时鼠标指向：{pointed}"),
-                                        pointed.clone(),
-                                    ));
-                                }
-                                last_pointer = pointed;
+                            let ref_at = pending_ref.saturating_sub(1);
+                            if let Ok(mut rl) = ref_log.lock()
+                                && rl.len() < 16
+                            {
+                                rl.push(DynamicEntry {
+                                    at_ms: ref_at,
+                                    kind: DynamicKind::Pointer {
+                                        text: pointed.clone(),
+                                        exact,
+                                        intentional: true,
+                                    },
+                                });
                             }
+                            if let Ok(mut guard) = log.lock()
+                                && guard.len() < 16
+                                && !guard.iter().any(|(_, _, _, raw)| raw == &pointed)
+                            {
+                                guard.push((
+                                    ref_at,
+                                    "pointer",
+                                    format!("提及指代时鼠标指向：{pointed}"),
+                                    pointed.clone(),
+                                ));
+                            }
+                            last_pointer = pointed;
                         }
                         if !poll_slow {
                             continue;
                         }
                         let ax_res = macos_native::accessibility_context(fg.process, 600, false).ok();
-                        let ax_secure = ax_res.as_ref().is_some_and(|ax| ax.secure);
+                        let ax_secure = ax_res.as_ref().map_or(true, |ax| ax.secure);
                         if fg.window != last_win {
                             last_win = fg.window;
                             if !ax_secure {
@@ -1209,9 +1215,9 @@ pub fn run(
             .get()
             .and_then(|r| r.as_ref().ok())
             .and_then(WindowRead::try_ready)?;
-        let redacted = crate::context::window_text(
+        let redacted = crate::context::window_text_any(
             &job.settings,
-            app.as_deref().unwrap_or_default(),
+            &app_candidates,
             |_| Some(raw.clone()),
         );
         (!redacted.trim().is_empty()).then_some(redacted)
@@ -1236,15 +1242,16 @@ pub fn run(
             }
         }
     };
+    let captured_context = std::cell::RefCell::new(String::new());
     let context = |normal: bool| {
         dynamic_stop.store(true, Ordering::Release);
         let mut screen = if !own_window
             && !no_target_window
             && (normal || (selected_text.is_some() && job.settings.dictation_service().is_some()))
         {
-            crate::context::window_text(
+            crate::context::window_text_any(
                 &job.settings,
-                app.as_deref().unwrap_or_default(),
+                &app_candidates,
                 |budget| {
                     if !valid_window() {
                         return None;
@@ -1302,9 +1309,9 @@ pub fn run(
                 total_chars += len;
             }
             if total_chars > 0 {
-                let redacted = crate::context::window_text(
+                let redacted = crate::context::window_text_any(
                     &job.settings,
-                    app.as_deref().unwrap_or_default(),
+                    &app_candidates,
                     |_| Some(dyn_buf.clone()),
                 );
                 if !redacted.trim().is_empty() {
@@ -1326,12 +1333,19 @@ pub fn run(
                 editable = true;
             }
         }
+        *captured_context.borrow_mut() = screen.clone();
         Ok(crate::engine::intent::Focus {
             screen,
             selection: selected_text.clone().unwrap_or_default(),
             editable,
         })
     };
+    let process_name_str = win_info
+        .as_ref()
+        .map(|i| i.process_name.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .or(app.as_deref())
+        .unwrap_or("");
     let mut trace_record = trace
         .as_ref()
         .filter(|t| t.audio)
@@ -1357,7 +1371,9 @@ pub fn run(
                     trace_record,
                     raw_spoken,
                     false,
-                    app.as_deref(),
+                    &app_candidates,
+                    process_name_str,
+                    &captured_context.borrow(),
                     target_is_sensitive,
                     Err(err.clone()),
                 );
@@ -1390,31 +1406,9 @@ pub fn run(
         crate::engine::intent::Output::Text(text) => (annotate_if_needed(text, false), false),
         crate::engine::intent::Output::Snippet(text) => (text, true),
         crate::engine::intent::Output::IdleStopped(text) => {
-            if let Some(trace) = trace {
-                let _ = job.finish_dictation_trace(
-                    trace,
-                    trace_record,
-                    raw_spoken,
-                    false,
-                    app.as_deref(),
-                    target_is_sensitive,
-                    Ok(text.clone()),
-                );
-            }
             return Ok(Event::IdleStopped { text });
         }
         crate::engine::intent::Output::Assistant(mut result) => {
-            if let Some(trace) = trace {
-                let _ = job.finish_dictation_trace(
-                    trace,
-                    trace_record,
-                    raw_spoken.clone(),
-                    false,
-                    app.as_deref(),
-                    target_is_sensitive,
-                    Ok(String::new()),
-                );
-            }
             if job.cancel.load(Ordering::Acquire) || !valid_window() {
                 return Err("输入焦点或选区已改变，已取消助手操作".into());
             }
@@ -1436,17 +1430,6 @@ pub fn run(
             return Ok(Event::Assistant(result));
         }
     };
-    if let Some(trace) = trace {
-        let _ = job.finish_dictation_trace(
-            trace,
-            trace_record,
-            raw_spoken,
-            snippet_matched,
-            app.as_deref(),
-            target_is_sensitive,
-            Ok(text.clone()),
-        );
-    }
     job.tx
         .send(Event::Processing(Stage::Output))
         .map_err(|e| e.to_string())?;
@@ -1481,15 +1464,34 @@ pub fn run(
         Some((Vec::<i32>::new(), prefix, suffix))
     })
     .flatten();
-    let allow_reactivate = matches!(origin, Origin::Orb | Origin::Shake | Origin::Rapid);
-    let injected = if no_target_window {
+    let allow_reactivate = orb_driven;
+    let deliver_result: Result<bool, String> = if no_target_window {
         if delivered.trim().is_empty() {
-            return Err("没有识别到语音".into());
+            Err("没有识别到语音".into())
+        } else {
+            fallback_to_clipboard(job, delivered, "当前没有可输入的目标窗口")
         }
-        fallback_to_clipboard(job, delivered, "当前没有可输入的目标窗口")?
     } else {
-        deliver_or_fallback(job, target, &text, allow_reactivate)?
+        deliver_or_fallback(job, target, &text, allow_reactivate)
     };
+    if let Some(trace) = trace {
+        let trace_outcome = match &deliver_result {
+            Ok(_) => Ok(text.clone()),
+            Err(err) => Err(err.clone()),
+        };
+        let _ = job.finish_dictation_trace(
+            trace,
+            trace_record,
+            raw_spoken,
+            snippet_matched,
+            &app_candidates,
+            process_name_str,
+            &captured_context.borrow(),
+            target_is_sensitive,
+            trace_outcome,
+        );
+    }
+    let injected = deliver_result?;
     if injected {
         if auto_enter && !delivered.trim().is_empty() {
             std::thread::sleep(Duration::from_millis(100));

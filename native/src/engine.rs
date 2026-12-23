@@ -295,6 +295,9 @@ impl Preferences {
             if page != Page::Captions {
                 return Err("请从字幕编辑器启动 AI 优化");
             }
+            if self.is_acp_route(Task::Optimize) {
+                return Err("字幕优化不支持 Agent（ACP），请在设置中改选云端或本地大模型");
+            }
             if self.uses_service(Task::Optimize) && self.service(Task::Optimize).is_none() {
                 return Err("请先选择 AI 优化模型");
             }
@@ -410,6 +413,7 @@ pub enum Event {
     Interpreted(Arc<interpreting::Record>),
     NextReplay,
     ReplayMetrics(ReplayMetrics),
+    LocalPreloaded(u64),
     Measured(usize, usize, bench::Measurement),
     CompareDuration(u64),
     Compared(String, Compared),
@@ -1391,17 +1395,17 @@ impl Job {
         if self.page == Page::Captions && matches!(self.source, Source::Live) {
             if self.settings.style.translate {
                 if let Err(err) = self.settings.check_translation(true) {
-                    let _ = self.send(Event::TranslationError(err.into()));
+                    return Err(err.into());
                 } else if !self.settings.cloud_captions() {
                     if llm_model(&self.settings, self.settings.subtitle_model()).map(|v| v.1)
                         != Ok(Model::Current)
                     {
-                        let _ = self.send(Event::TranslationError(
+                        return Err(
                             "实时翻译需要 SayIt Polish v2.2 模型，请在模型页选择或关闭实时翻译"
                                 .into(),
-                        ));
+                        );
                     } else if let Err(err) = engine_path() {
-                        let _ = self.send(Event::TranslationError(err));
+                        return Err(err);
                     }
                 }
             }
@@ -1922,7 +1926,8 @@ impl Job {
             raw_spoken.clone()
         };
         if !raw.trim().is_empty() {
-            let _ = self.send(Event::RawRecognized(raw.clone()));
+            let fallback = self.fallback_dictation_text(&raw);
+            let _ = self.send(Event::RawRecognized(fallback));
         }
         if let Some(snippet) = self.settings.snippet_with_itn(&raw_spoken, is_local_asr) {
             return Ok(Output::Snippet(snippet));
@@ -2004,6 +2009,30 @@ impl Job {
             }
         }?;
         Ok(Output::Text(correct(&self.corrections, result)))
+    }
+
+    fn fallback_dictation_text(&self, raw: &str) -> String {
+        let punctuated = if !self.settings.disable_punctuation
+            && self
+                .settings
+                .online_asr(Recognition::Dictation)
+                .ok()
+                .flatten()
+                .is_none()
+            && !self
+                .settings
+                .speech_model(Recognition::Dictation)
+                .built_in_punctuation()
+        {
+            recognition::punctuate(&self.settings, raw).unwrap_or_else(|_| raw.to_owned())
+        } else {
+            raw.to_owned()
+        };
+        let ruled = self
+            .settings
+            .process(&punctuated)
+            .unwrap_or(punctuated);
+        correct(&self.corrections, ruled)
     }
 
     fn with_punctuation(&self, raw: &str) -> Result<String, String> {
@@ -2590,11 +2619,6 @@ impl Job {
                     let translator = cloud::Translator::open(self, &self.cancel)?;
                     translator.translate(&spoken, &self.cancel)?
                 } else {
-                    if p.is_acp_route(Task::Translate) {
-                        return Err(
-                            "翻译功能不支持 Agent（ACP），请在设置中改选云端或本地大模型".into(),
-                        );
-                    }
                     let Some(svc) = p.service(Task::Translate).or_else(|| p.dictation_service())
                     else {
                         return Err("未配置可用于翻译输入的模型".into());
@@ -4151,8 +4175,8 @@ mod tests {
         assert!(stop.requested());
     }
     #[test]
-    fn unsupported_live_translation_reports_error_without_blocking_captions() {
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    fn unsupported_live_translation_blocks_startup_with_explicit_error() {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let mut settings = Preferences::default();
         settings.models = std::env::temp_dir()
             .join(uuid::Uuid::new_v4().to_string())
@@ -4174,20 +4198,8 @@ mod tests {
             cancel: Arc::default(),
             tx,
         };
-        job.stop.request();
-        let result = job.run();
-        if let Err(err) = result {
-            assert!(!err.contains("v2.2"), "翻译不可用不应直接阻断实时字幕: {err}");
-        }
-        let mut saw_translation_error = false;
-        while let Ok(ev) = rx.try_recv() {
-            if let Event::TranslationError(msg) = ev
-                && msg.contains("v2.2")
-            {
-                saw_translation_error = true;
-            }
-        }
-        assert!(saw_translation_error, "应通过 TranslationError 发出非阻塞提示");
+        let err = job.run().expect_err("实时翻译配置不可用时应在启动阶段明确报错");
+        assert!(err.contains("v2.2"), "unexpected error: {err}");
     }
     #[test]
     #[ignore = "需要本机 Paraformer 文件和运行库"]

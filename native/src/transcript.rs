@@ -475,13 +475,17 @@ fn playhead_smooths_jitter_and_snaps_on_seek() {
     assert_eq!(clock.advance(20.), 220);
 }
 
-fn export_menu(s: Studio, summary: Signal<bool>, _editing: Signal<bool>) -> View {
+fn export_menu(
+    s: Studio,
+    summary: Signal<bool>,
+    _editing: Signal<bool>,
+    timestamp: Signal<bool>,
+    include_speaker: Signal<bool>,
+) -> View {
     let t = theme();
     let anchor = element_ref();
     let doc = s.transcript;
     let opened = signal(s.preview && std::env::args().nth(11).as_deref() == Some("export"));
-    let timestamp = signal(true);
-    let include_speaker = signal(true);
     let close = move || opened.set(false);
     let export = move |md: bool| {
         close();
@@ -678,45 +682,78 @@ fn parse_summary_timestamp_ms(token: &str) -> Option<u64> {
     }
 }
 
+fn find_next_timestamp_token(s: &str) -> Option<(usize, usize, u64)> {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let bracketed = bytes[i] == b'[';
+        let num_start = if bracketed { i + 1 } else { i };
+        if num_start >= bytes.len() || !bytes[num_start].is_ascii_digit() {
+            i += 1;
+            continue;
+        }
+        // 非方括号时间戳要求左侧为词边界（非 ASCII 字母/数字/冒号）。
+        if !bracketed
+            && num_start > 0
+            && (bytes[num_start - 1].is_ascii_alphanumeric() || bytes[num_start - 1] == b':')
+        {
+            i += 1;
+            continue;
+        }
+        let mut j = num_start;
+        while j < bytes.len() && (bytes[j].is_ascii_digit() || bytes[j] == b':') {
+            j += 1;
+        }
+        let token = &s[num_start..j];
+        if token.contains(':')
+            && let Some(ms) = parse_summary_timestamp_ms(token)
+        {
+            if bracketed {
+                if j < bytes.len() && bytes[j] == b']' {
+                    return Some((i, j + 1, ms));
+                }
+            } else {
+                let right_ok = j == bytes.len() || !bytes[j].is_ascii_alphanumeric();
+                if right_ok {
+                    return Some((num_start, j, ms));
+                }
+            }
+        }
+        i = j.max(i + 1);
+    }
+    None
+}
+
 fn render_summary_with_timestamps(summary: &str, player: Option<Transport>) -> View {
     let t = theme();
     let lines: Vec<View> = summary
         .lines()
         .map(|raw_row| {
-            if !raw_row.contains('[') || !raw_row.contains(']') {
+            if find_next_timestamp_token(raw_row).is_none() {
                 return view().child(raw_line(raw_row.to_owned(), 14., t.fg));
             }
             let mut parts: Vec<View> = Vec::new();
             let mut rest = raw_row;
-            while let Some(open) = rest.find('[') {
-                let before = &rest[..open];
+            while let Some((start, end, ms)) = find_next_timestamp_token(rest) {
+                let before = &rest[..start];
                 if !before.is_empty() {
                     parts.push(view().child(raw_line(before.to_owned(), 14., t.fg)));
                 }
-                let after_open = &rest[open + 1..];
-                if let Some(close) = after_open.find(']') {
-                    let inside = &after_open[..close];
-                    if let Some(ms) = parse_summary_timestamp_ms(inside) {
-                        let label = format!("[{inside}]");
-                        parts.push(
-                            action("跳转到此时间点回放", move || {
-                                if let Some(p) = player {
-                                    p.play_from(ms);
-                                }
-                            })
-                            .h(px(22.))
-                            .px(px(6.))
-                            .rounded(px(4.))
-                            .bg(rgb(t.soft))
-                            .disabled(player.is_none())
-                            .child(line(label, 12., t.accent).font_family(MONO_FONT)),
-                        );
-                        rest = &after_open[close + 1..];
-                        continue;
-                    }
-                }
-                parts.push(view().child(raw_line("[".to_owned(), 14., t.fg)));
-                rest = after_open;
+                let label = rest[start..end].to_owned();
+                parts.push(
+                    action("跳转到此时间点回放", move || {
+                        if let Some(p) = player {
+                            p.play_from(ms);
+                        }
+                    })
+                    .h(px(22.))
+                    .px(px(6.))
+                    .rounded(px(4.))
+                    .bg(rgb(t.soft))
+                    .disabled(player.is_none())
+                    .child(raw_line(label, 12., t.accent).font_family(MONO_FONT)),
+                );
+                rest = &rest[end..];
             }
             if !rest.is_empty() {
                 parts.push(view().child(raw_line(rest.to_owned(), 14., t.fg)));
@@ -821,7 +858,6 @@ pub(crate) fn trigger_summary(s: Studio) {
 fn summary_panel(s: Studio, player: Option<Transport>) -> View {
     let t = theme();
     let doc = s.transcript;
-    let pro = s.prefs.with_untracked(|p| p.pro);
     view()
         .flex_1()
         .p(px(24.))
@@ -836,6 +872,7 @@ fn summary_panel(s: Studio, player: Option<Transport>) -> View {
                     .child(demo::weave(s, "正在整理会议纪要…"))
                     .child(secondary("取消", move || s.cancel_summary()));
             }
+            let pro = s.layout.get() == Layout::Pro;
             view()
                 .gap(px(12.))
                 .when(pro, |v| {
@@ -1128,6 +1165,8 @@ pub fn dialogue(s: Studio, inline: bool) -> View {
     );
     let editing =
         signal(application::edited_track(&doc.track(), &doc.text.get_untracked()).is_err());
+    let export_timestamp = signal(true);
+    let export_speaker = signal(true);
     let normal = move || !summary.get() && !editing.get();
     let header = view()
         .flex_row()
@@ -1245,17 +1284,37 @@ pub fn dialogue(s: Studio, inline: bool) -> View {
                         if summary.get_untracked() {
                             doc.recording.with_untracked(|r| r.summary.clone())
                         } else {
-                            let names = doc.recording.with_untracked(|r| r.speaker_names.clone());
-                            application::transcript_plain_with_speakers(
+                            let (title, names) = doc.recording.with_untracked(|r| {
+                                let title = r
+                                    .file
+                                    .as_ref()
+                                    .and_then(|p| p.file_stem())
+                                    .and_then(|v| v.to_str())
+                                    .unwrap_or("录音转写")
+                                    .to_owned();
+                                (title, r.speaker_names.clone())
+                            });
+                            application::transcript_text(
+                                &title,
                                 &doc.track(),
                                 &doc.text.get_untracked(),
+                                false,
+                                export_timestamp.get_untracked(),
+                                export_speaker.get_untracked(),
                                 &names,
                             )
+                            .unwrap_or_else(|_| {
+                                application::transcript_plain_with_speakers(
+                                    &doc.track(),
+                                    &doc.text.get_untracked(),
+                                    &names,
+                                )
+                            })
                         }
                     },
                     s.message,
                 ))
-                .child(export_menu(s, summary, editing)),
+                .child(export_menu(s, summary, editing, export_timestamp, export_speaker)),
         );
     let body = cross_slide(
         false,
@@ -1290,4 +1349,23 @@ pub fn dialogue(s: Studio, inline: bool) -> View {
             scroll_fade(s.preview, body).into_element()
         })
         .when_some(player, |v, p| v.child(p.bar(doc)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timestamp_token_parser_supports_bracketed_and_bare_anchors() {
+        let s = "见 [01:23] 以及 02:45 和 1:02:30 处";
+        let first = find_next_timestamp_token(s).expect("bracketed");
+        assert_eq!((first.2, &s[first.0..first.1]), (83_000, "[01:23]"));
+        let rest1 = &s[first.1..];
+        let second = find_next_timestamp_token(rest1).expect("bare mm:ss");
+        assert_eq!((second.2, &rest1[second.0..second.1]), (165_000, "02:45"));
+        let rest2 = &rest1[second.1..];
+        let third = find_next_timestamp_token(rest2).expect("bare h:mm:ss");
+        assert_eq!((third.2, &rest2[third.0..third.1]), (3_750_000, "1:02:30"));
+        assert!(find_next_timestamp_token("比例 10:200 或 12:99").is_none());
+    }
 }

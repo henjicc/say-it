@@ -233,9 +233,12 @@ pub fn bind(s: Studio) {
             s.prefs.with(|p| p.mouse_gesture)
         };
         if !next.active() && !running.get() {
+            s.gesture_error.set(None);
             return;
         }
+        let error_on_rapid = next.rapid && !next.shake;
         if let Err(e) = configure(next, running.get(), tx.clone()) {
+            s.gesture_error.set(Some((error_on_rapid, e.clone())));
             s.message.set(format!("鼠标手势不可用：{e}"));
             if running.get() {
                 platform::stop()
@@ -243,6 +246,7 @@ pub fn bind(s: Studio) {
             running.replace(false);
             return;
         }
+        s.gesture_error.set(None);
         running.replace(next.active());
     });
     cleanup(move || {
@@ -257,7 +261,19 @@ pub fn bind(s: Studio) {
                 break;
             }
             if running.get() {
-                let _ = platform::ensure_enabled();
+                match platform::ensure_enabled() {
+                    Ok(()) => {
+                        if s.gesture_error.with_untracked(Option::is_some) {
+                            let _ = s.gesture_error.try_set(None);
+                        }
+                    }
+                    Err(e) => {
+                        let on_rapid = s
+                            .prefs
+                            .with_untracked(|p| p.mouse_gesture.rapid && !p.mouse_gesture.shake);
+                        let _ = s.gesture_error.try_set(Some((on_rapid, e)));
+                    }
+                }
             }
         }
     });
@@ -321,22 +337,25 @@ fn handle(s: Studio, event: Trigger) {
     #[cfg(windows)]
     let orb_pos = event.position;
     if let Some((page, activity)) = s.busy.get_untracked() {
-        if event.options.direct
-            && page == Page::Dictation
-            && activity == Activity::Mic
-            && s.output.get_untracked().map_or_else(
-                || {
-                    delivery::local_window()
-                        && s.page.get_untracked() == Page::Dictation
-                        && s.trying.get_untracked()
-                },
-                |(_, origin)| matches!(origin, Origin::Shake | Origin::Rapid),
-            )
-        {
-            s.stop()
-        } else if s.prefs.with_untracked(|p| p.orb.enabled) {
-            crate::orb::show_busy_at(s, orb_pos);
+        if page == Page::Dictation {
+            if event.options.direct
+                && activity == Activity::Mic
+                && s.output.get_untracked().map_or_else(
+                    || {
+                        delivery::local_window()
+                            && s.page.get_untracked() == Page::Dictation
+                            && s.trying.get_untracked()
+                    },
+                    |(_, origin)| matches!(origin, Origin::Shake | Origin::Rapid),
+                )
+            {
+                s.stop();
+            }
+            // 听写录音（确认模式）或任意处理阶段静默忽略手势，避免临时悬浮球覆盖当前状态。
+            return;
         }
+        // 其他音频任务（实时字幕/会议录音/同传/助手语音等）占用期间，无论常驻球是否开启，都在光标旁弹出临时忙碌球提示。
+        crate::orb::show_busy_at(s, orb_pos);
         return;
     }
     let target = event.target;
@@ -384,6 +403,23 @@ pub use runtime::bind;
 pub fn controls(s: Studio, pro: bool) -> View {
     use picker::{Picker, dropdown};
     let tip = |hint: &str| line(hint, 12., theme().fg);
+    let err_banner = move |want_rapid: bool| {
+        dynamic(move || {
+            let Some((on_rapid, err)) = s.gesture_error.get() else {
+                return view().into_element();
+            };
+            if on_rapid != want_rapid {
+                return view().into_element();
+            }
+            raw_line(
+                format!("{}：{}", crate::i18n::t("鼠标手势暂不可用"), crate::i18n::t(&err)),
+                12.,
+                theme().err,
+            )
+            .pb(px(6.))
+            .into_element()
+        })
+    };
     view()
         .child(
             toggle(
@@ -395,6 +431,7 @@ pub fn controls(s: Studio, pro: bool) -> View {
                 "快速左右晃动鼠标，在光标旁唤出悬浮球或直接开始说话。",
             )),
         )
+        .child(err_banner(false))
         .child(when(
             move || s.prefs.with(|p| p.mouse_gesture.shake),
             move || {
@@ -431,6 +468,7 @@ pub fn controls(s: Studio, pro: bool) -> View {
                 "连续快速点击鼠标左键，在光标旁唤出悬浮球或直接开始说话。",
             )),
         )
+        .child(err_banner(true))
         .child(when(
             move || s.prefs.with(|p| p.mouse_gesture.rapid),
             move || {

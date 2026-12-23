@@ -431,6 +431,7 @@ pub struct PendingFallback {
     pub raw_text: String,
     pub target: Option<crate::delivery::Target>,
     pub app_name: String,
+    pub app_candidates: Vec<String>,
     pub sensitive: bool,
     pub paste_mode: bool,
     pub failed_record_id: Option<uuid::Uuid>,
@@ -464,6 +465,7 @@ pub struct Studio {
             Option<crate::context::ScreenCaptureTarget>,
             Option<crate::delivery::VerifiedInputTarget>,
             String,
+            Vec<String>,
             bool,
         )>,
     >,
@@ -580,6 +582,7 @@ pub struct Studio {
     pub pending_fallback: Signal<Option<PendingFallback>>,
     pub ctx_debug_open: Signal<bool>,
     pub shortcut_reg_errors: Signal<std::collections::BTreeMap<String, String>>,
+    pub gesture_error: Signal<Option<(bool, String)>>,
     pub recording_key: Signal<Option<usize>>,
 
     tx: Stored<tokio::sync::mpsc::UnboundedSender<Update>>,
@@ -1097,6 +1100,7 @@ impl Studio {
         Option<crate::context::ScreenCaptureTarget>,
         Option<crate::delivery::VerifiedInputTarget>,
         String,
+        Vec<String>,
         bool,
     )> {
         self.pending_ask_targets.with(Option::take)
@@ -1400,6 +1404,7 @@ impl Studio {
             pending_fallback: signal(None),
             ctx_debug_open: signal(false),
             shortcut_reg_errors: signal(std::collections::BTreeMap::new()),
+            gesture_error: signal(None),
             recording_key: signal(None),
             installed,
             downloads,
@@ -1522,9 +1527,21 @@ impl Studio {
             }
         });
         let subtitle_filter = computed(move || s.prefs.with(|p| p.subtitle_filter.clone()));
+        let subtitle_render_key = computed(move || {
+            s.prefs.with(|p| {
+                (
+                    p.subtitle_filter.clone(),
+                    p.style.scroll,
+                    p.style.lines,
+                    p.style.translation_only,
+                )
+            })
+        });
         effect(move || {
-            let _ = subtitle_filter.get();
-            if s.busy.get_untracked() == Some((Page::Captions, Activity::Mic)) {
+            let _ = subtitle_render_key.get();
+            if s.busy.get_untracked() == Some((Page::Captions, Activity::Mic))
+                || s.interpreting.sync.get()
+            {
                 s.show_caption(|_| {});
             }
         });
@@ -2090,8 +2107,6 @@ impl Studio {
             self.interpreting
                 .sync
                 .set(self.prefs.with_untracked(|p| p.interpret.subtitles));
-            self.preview_before_mic
-                .replace(self.floating.get_untracked());
             self.floating.set(self.interpreting.sync.get_untracked());
             self.translated.set(String::new());
             self.job_tab.replace(3);
@@ -2192,8 +2207,6 @@ impl Studio {
         if page == Page::Captions && activity == Activity::Mic {
             self.translation_error.set(false);
             self.translated.set(String::new());
-            self.preview_before_mic
-                .replace(self.floating.get_untracked());
             self.floating.set(true);
         }
         if self.developer.get_untracked() {
@@ -2401,6 +2414,7 @@ impl Studio {
             && self.busy.get_untracked().is_none()
             && !self.downloads.any_active_untracked()
         {
+            crate::engine::bench::shutdown_ft_local_server();
             nsh_core::element::desktop::quit()
         }
     }
@@ -2523,6 +2537,7 @@ impl Studio {
                 Update::Partial(_)
                 | Update::Sentence(..)
                 | Update::Processing(_)
+                | Update::LocalPreloaded(_)
                 | Update::Measured(..)
                 | Update::NextReplay
                 | Update::ReplayMetrics(_) => return,
@@ -2586,10 +2601,14 @@ impl Studio {
                         && err != "没有识别到语音"
                         && !self.session_raw_text.with(|r| r.trim().is_empty());
                     if raw_available {
-                        let raw_text = self.session_raw_text.replace(String::new());
-                        let (target, app_name) = match self.output.get_untracked() {
-                            Some((t, _)) => (Some(t), t.app_name().unwrap_or_default()),
-                            None => (None, String::new()),
+                        let raw_text = self.session_raw_text.with(|r| r.clone());
+                        let (target, app_name, app_candidates) = match self.output.get_untracked() {
+                            Some((t, _)) => (
+                                Some(t),
+                                t.app_name().unwrap_or_default(),
+                                t.app_candidates(),
+                            ),
+                            None => (None, String::new(), Vec::new()),
                         };
                         let sensitive = self.session_sensitive.get();
                         let paste_mode = self.prefs.with_untracked(|p| p.paste);
@@ -2602,6 +2621,7 @@ impl Studio {
                             raw_text,
                             target,
                             app_name,
+                            app_candidates,
                             sensitive,
                             paste_mode,
                             failed_record_id: None,
@@ -2692,15 +2712,13 @@ impl Studio {
                 self.external_clipboard_reason.replace(Some(reason));
             }
             Update::IdleStopped { text } => {
-                self.tools.finish("已结束");
-                self.live_caption.set(String::new());
-                self.busy.set(None);
-                self.status.set(String::new());
-                self.partial.set(String::new());
-                let (target_app, was_assistant_ask) = {
+                let (target_app, target_app_candidates, was_assistant_ask) = {
                     let out = self.output.get_untracked();
                     let app = out
                         .and_then(|(target, _)| target.app_name())
+                        .unwrap_or_default();
+                    let cands = out
+                        .map(|(target, _)| target.app_candidates())
                         .unwrap_or_default();
                     let is_ask = out.is_some_and(|(_, origin)| {
                         origin == crate::delivery::Origin::Assistant(2)
@@ -2708,8 +2726,24 @@ impl Studio {
                     self.output.set(None);
                     self.external_clipboard_fallback.replace(false);
                     self.external_notice.replace(None);
-                    (app, is_ask)
+                    (app, cands, is_ask)
                 };
+                if self.session_sensitive.get()
+                    || crate::context::has_sensitive_content(&text)
+                    || target_app_candidates.iter().any(|cand| {
+                        crate::context::sensitive(cand)
+                            || self
+                                .prefs
+                                .with_untracked(|p| p.history_prefs.is_app_excluded(cand))
+                    })
+                {
+                    self.tools.mark_sensitive();
+                }
+                self.tools.finish("已结束");
+                self.live_caption.set(String::new());
+                self.busy.set(None);
+                self.status.set(String::new());
+                self.partial.set(String::new());
                 if was_assistant_ask || self.answer.with(|c| c.pending_voice()) {
                     self.answer.with(|c| c.cancel_voice_capsule(self));
                 }
@@ -2722,12 +2756,21 @@ impl Studio {
                 let saved = if !trimmed.is_empty() {
                     let allowed = !self.session_sensitive.get()
                         && self.prefs.with_untracked(|p| {
-                            p.history
-                                && p.save_history
-                                && !p.history_prefs.is_app_excluded(&target_app)
+                            let excluded = p.history_prefs.is_app_excluded(&target_app)
+                                || target_app_candidates
+                                    .iter()
+                                    .any(|cand| p.history_prefs.is_app_excluded(cand));
+                            p.history && p.save_history && !excluded
                         });
                     if allowed {
-                        let _ = self.remember_with_app("已识别", trimmed.clone(), target_app, external_job, None);
+                        let _ = self.remember_with_app(
+                            "已识别",
+                            trimmed.clone(),
+                            target_app,
+                            target_app_candidates,
+                            external_job,
+                            None,
+                        );
                     }
                     allowed
                 } else {
@@ -2768,38 +2811,66 @@ impl Studio {
             }
             Update::AskTargets { screen, insert } => {
                 if !self.exiting.get() && !self.cancelled() {
+                    let mut candidates: Vec<String> = self
+                        .output
+                        .get_untracked()
+                        .map(|(t, _)| t.app_candidates())
+                        .unwrap_or_default();
+                    for extra in [
+                        insert.as_ref().map(|t| t.app_name.as_str()),
+                        screen.as_ref().map(|t| t.app_name.as_str()),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    {
+                        let trimmed = extra.trim();
+                        if !trimmed.is_empty() && !candidates.iter().any(|c| c == trimmed) {
+                            candidates.push(trimmed.to_owned());
+                        }
+                    }
                     let app_name = insert
                         .as_ref()
                         .map(|t| t.app_name.clone())
                         .filter(|a| !a.trim().is_empty())
                         .or_else(|| screen.as_ref().map(|t| t.app_name.clone()))
                         .filter(|a| !a.trim().is_empty())
-                        .or_else(|| {
-                            self.output
-                                .get_untracked()
-                                .and_then(|(t, _)| t.app_name())
-                        })
+                        .or_else(|| candidates.first().cloned())
                         .unwrap_or_default();
-                    let sensitive =
-                        self.session_sensitive.get() || crate::context::sensitive(&app_name);
+                    let sensitive = self.session_sensitive.get()
+                        || crate::context::sensitive(&app_name)
+                        || candidates.iter().any(|c| crate::context::sensitive(c));
                     self.pending_ask_targets
-                        .replace(Some((screen, insert, app_name, sensitive)));
+                        .replace(Some((screen, insert, app_name, candidates, sensitive)));
                 }
             }
             Update::Assistant(reply) => {
                 use crate::engine::intent::AssistantOutput;
                 self.cues.with(Vec::clear);
-                self.tools.finish(match reply {
-                    AssistantOutput::Definition(_) | AssistantOutput::Ask(_) => "成功",
-                    AssistantOutput::Review { .. } => "待确认",
-                });
+                let source_candidates = self
+                    .output
+                    .get_untracked()
+                    .map(|(t, _)| t.app_candidates())
+                    .unwrap_or_default();
                 let source_app = self
                     .output
                     .get_untracked()
                     .and_then(|(t, _)| t.app_name())
                     .unwrap_or_default();
-                let source_sensitive =
-                    self.session_sensitive.get() || crate::context::sensitive(&source_app);
+                let source_sensitive = self.session_sensitive.get()
+                    || crate::context::sensitive(&source_app)
+                    || source_candidates.iter().any(|c| {
+                        crate::context::sensitive(c)
+                            || self
+                                .prefs
+                                .with_untracked(|p| p.history_prefs.is_app_excluded(c))
+                    });
+                if source_sensitive {
+                    self.tools.mark_sensitive();
+                }
+                self.tools.finish(match reply {
+                    AssistantOutput::Definition(_) | AssistantOutput::Ask(_) => "成功",
+                    AssistantOutput::Review { .. } => "待确认",
+                });
                 self.busy.set(None);
                 self.output.set(None);
                 self.partial.set(String::new());
@@ -2816,12 +2887,15 @@ impl Studio {
                 match reply {
                     AssistantOutput::Ask(question) => {
                         if self.pending_ask_targets.with(|t| t.is_none())
-                            && (!source_app.is_empty() || source_sensitive)
+                            && (!source_app.is_empty()
+                                || !source_candidates.is_empty()
+                                || source_sensitive)
                         {
                             self.pending_ask_targets.replace(Some((
                                 None,
                                 None,
                                 source_app,
+                                source_candidates,
                                 source_sensitive,
                             )));
                         }
@@ -2954,6 +3028,7 @@ impl Studio {
             Update::ObservedDraftEdit { .. } => {}
             Update::CompareDuration(ms) => self.comparison.duration.set(ms),
             Update::Compared(model, event) => self.comparison.receive(model, event),
+            Update::LocalPreloaded(ms) => self.tools.set_local_preload_ms(ms),
             Update::Measured(row, round, sample) => self.tools.measure(row, round, sample),
             Update::ReplayMetrics(metrics) => {
                 if self.developer.get_untracked() {
@@ -3193,7 +3268,7 @@ impl Studio {
                 self.interpreting.sync.set(false);
                 self.tools
                     .finish(if result.is_ok() { "成功" } else { "失败" });
-                self.floating.set(self.preview_before_mic.get());
+                self.floating.set(false);
                 self.live_caption.set(String::new());
                 self.translated.set(String::new());
                 self.busy.set(None);
@@ -3223,51 +3298,96 @@ impl Studio {
                     .replace(None)
                     .filter(|_| result.is_ok() && self.cues.with(|v| !v.is_empty()));
                 let cancelled = self.cancelled();
+                let target_app_candidates: Vec<String> = self
+                    .output
+                    .get_untracked()
+                    .map(|(target, _)| target.app_candidates())
+                    .unwrap_or_default();
+                let raw_cues_text = self.cues.with(|v| {
+                    v.iter()
+                        .map(|c| c.text.as_str())
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                });
+                let is_sensitive_run = self.session_sensitive.get()
+                    || crate::context::has_sensitive_content(&raw_cues_text)
+                    || result
+                        .as_ref()
+                        .is_ok_and(|txt| crate::context::has_sensitive_content(txt))
+                    || target_app_candidates.iter().any(|cand| {
+                        crate::context::sensitive(cand)
+                            || self
+                                .prefs
+                                .with_untracked(|p| p.history_prefs.is_app_excluded(cand))
+                    });
+                if is_sensitive_run && self.tools.tracking() {
+                    self.tools.mark_sensitive();
+                }
                 if page == Page::Dictation && result.is_ok() && !cancelled && self.tools.tracking()
                 {
-                    self.tools.latest.set(self.cues.with(|v| {
-                        v.iter()
-                            .map(|c| c.text.as_str())
-                            .collect::<Vec<_>>()
-                            .join(" ")
-                    }));
-                    if let Some((target, _)) = self.output.get_untracked() {
-                        if let Some(app) = target.app_name() {
+                    if is_sensitive_run {
+                        let scrubbed = "[敏感输入，未记录]".to_owned();
+                        if let Some((target, _)) = self.output.get_untracked()
+                            && let Some(app) = target.app_name()
+                        {
                             self.tools.latest_app.set(app);
                         }
+                        self.tools.record_llm_meta(
+                            String::new(),
+                            String::new(),
+                            String::new(),
+                            String::new(),
+                            scrubbed.clone(),
+                            scrubbed,
+                        );
+                    } else {
+                        self.tools.latest.set(raw_cues_text);
+                        if let Some((target, _)) = self.output.get_untracked() {
+                            if let Some(app) = target.app_name() {
+                                self.tools.latest_app.set(app);
+                            }
+                        }
+                        let (model_lbl, provider_lbl, reasoning_lbl, sys_prompt) =
+                            self.prefs.with_untracked(|p| match p.dictation_service() {
+                                Some(svc) => (
+                                    svc.model.clone(),
+                                    svc.provider_id.clone().unwrap_or_else(|| {
+                                        crate::services::service_adapter(svc).to_owned()
+                                    }),
+                                    svc.thinking.clone().unwrap_or_default(),
+                                    crate::services::polish_prompt(p),
+                                ),
+                                None => (
+                                    p.selection.local_polish.label().to_owned(),
+                                    "本地模型".to_owned(),
+                                    String::new(),
+                                    String::new(),
+                                ),
+                            });
+                        let (user_in, raw_out) = self
+                            .pending_smart_trace
+                            .with(|slot| slot.clone())
+                            .unwrap_or_else(|| {
+                                (
+                                    self.tools.latest.get_untracked(),
+                                    result.as_ref().cloned().unwrap_or_default(),
+                                )
+                            });
+                        self.tools.record_llm_meta(
+                            model_lbl,
+                            provider_lbl,
+                            reasoning_lbl,
+                            sys_prompt,
+                            user_in,
+                            raw_out,
+                        );
                     }
-                    let (model_lbl, provider_lbl, reasoning_lbl, sys_prompt) =
-                        self.prefs.with_untracked(|p| match p.dictation_service() {
-                            Some(svc) => (
-                                svc.model.clone(),
-                                crate::services::service_adapter(svc).to_owned(),
-                                svc.thinking.clone().unwrap_or_default(),
-                                crate::services::polish_prompt(p),
-                            ),
-                            None => (
-                                p.selection.local_polish.label().to_owned(),
-                                "本地模型".to_owned(),
-                                String::new(),
-                                String::new(),
-                            ),
-                        });
-                    let (user_in, raw_out) = self
-                        .pending_smart_trace
-                        .with(|slot| slot.clone())
-                        .unwrap_or_else(|| {
-                            (
-                                self.tools.latest.get_untracked(),
-                                result.as_ref().cloned().unwrap_or_default(),
-                            )
-                        });
-                    self.tools.record_llm_meta(
-                        model_lbl,
-                        provider_lbl,
-                        reasoning_lbl,
-                        sys_prompt,
-                        user_in,
-                        raw_out,
-                    );
+                }
+                if page == Page::Developer {
+                    self.busy.set(None);
+                    self.status.set(String::new());
+                    self.tools.complete(self, result, cancelled);
+                    return;
                 }
                 self.tools.finish(if cancelled {
                     "已取消"
@@ -3276,15 +3396,9 @@ impl Studio {
                 } else {
                     "失败"
                 });
-                if page == Page::Developer {
-                    self.busy.set(None);
-                    self.status.set(String::new());
-                    self.tools.complete(self, result, cancelled);
-                    return;
-                }
                 if page == Page::Captions && activity == Activity::Mic {
                     self.recent.with(|buffer| buffer.flush_pending_partial());
-                    self.floating.set(self.preview_before_mic.get());
+                    self.floating.set(false);
                     self.translated.set(String::new());
                     self.translation_error.set(false);
                 }
@@ -3361,6 +3475,7 @@ impl Studio {
                                 if cancelled { "已取消" } else { "失败" },
                                 String::new(),
                                 target_app,
+                                target_app_candidates,
                                 external_job,
                                 (!cancelled).then(|| e.clone()),
                             );
@@ -3400,7 +3515,14 @@ impl Studio {
                             }
                         }
                         if align.is_none() {
-                            let _ = self.remember_with_app("已完成", text, target_app, external_job, None);
+                            let _ = self.remember_with_app(
+                                "已完成",
+                                text,
+                                target_app,
+                                target_app_candidates,
+                                external_job,
+                                None,
+                            );
                         }
                     }
                     Err(e) => {
@@ -3417,10 +3539,17 @@ impl Studio {
                             &format!("end page={} status={status_kind} err={e}", page.name()),
                             None,
                         );
+                        let failed_text = if page == Page::Dictation && status_kind == "失败" {
+                            self.session_raw_text.replace(String::new())
+                        } else {
+                            self.session_raw_text.replace(String::new());
+                            String::new()
+                        };
                         let failed_id = self.remember_with_app(
                             status_kind,
-                            String::new(),
+                            failed_text,
                             target_app,
+                            target_app_candidates,
                             external_job,
                             (status_kind == "失败").then(|| e.clone()),
                         );
@@ -3477,7 +3606,7 @@ impl Studio {
     }
 
     fn remember(self, status: &'static str, text: String) {
-        let _ = self.remember_with_app(status, text, String::new(), false, None);
+        let _ = self.remember_with_app(status, text, String::new(), Vec::new(), false, None);
     }
 
     pub fn apply_raw_fallback(self) {
@@ -3489,6 +3618,7 @@ impl Studio {
         let raw = fb.raw_text.clone();
         let target = fb.target;
         let app_name = fb.app_name.clone();
+        let app_candidates = fb.app_candidates.clone();
         let sensitive = fb.sensitive;
         let failed_record_id = fb.failed_record_id;
         let prefs = self.prefs.get_untracked();
@@ -3505,9 +3635,11 @@ impl Studio {
                     if !sensitive {
                         // 独立更新原失败记录（若存在）或写入回退记录，避免污染当前会话状态或产生重复历史。
                         let save_ok = self.prefs.with_untracked(|p| {
-                            p.history
-                                && p.save_history
-                                && !p.history_prefs.is_app_excluded(&app_name)
+                            let excluded = p.history_prefs.is_app_excluded(&app_name)
+                                || app_candidates
+                                    .iter()
+                                    .any(|a| p.history_prefs.is_app_excluded(a));
+                            p.history && p.save_history && !excluded
                         });
                         if save_ok {
                             let persisted = self
@@ -3521,6 +3653,13 @@ impl Studio {
                             );
                             if let Some(fid) = failed_record_id {
                                 record.id = fid;
+                                if let Some(prev) = self.history.items.with_untracked(|items| {
+                                    items.iter().find(|it| it.id == fid).cloned()
+                                }) {
+                                    record.audio_file = prev.audio_file;
+                                    record.spoken_ms = prev.spoken_ms;
+                                    record.source = prev.source;
+                                }
                             }
                             record.app_name = app_name;
                             self.history.upsert_record(record, persisted, self.message);
@@ -3571,10 +3710,12 @@ impl Studio {
         status: &'static str,
         text: String,
         app_name: String,
+        app_candidates: Vec<String>,
         external_job: bool,
         error: Option<String>,
     ) -> Option<uuid::Uuid> {
         let sensitive_session = self.session_sensitive.replace(false);
+        self.session_raw_text.replace(String::new());
         let kind = self.task_name.get();
         let dictation = kind == Page::Dictation.name();
         let audio_pcm = self.pending_dictation_audio.replace(Vec::new());
@@ -3633,7 +3774,11 @@ impl Studio {
             Vec::new()
         };
         if self.prefs.with_untracked(|p| {
-            p.history && p.save_history && !p.history_prefs.is_app_excluded(&app_name)
+            let excluded = p.history_prefs.is_app_excluded(&app_name)
+                || app_candidates
+                    .iter()
+                    .any(|cand| p.history_prefs.is_app_excluded(cand));
+            p.history && p.save_history && !excluded
         }) {
             let (persisted, retention_days, save_audio, save_smart, observe_edits, smart_applied) =
                 self.prefs.with_untracked(|p| {
@@ -3653,7 +3798,10 @@ impl Studio {
             }
             record.smart_processing_applied = smart_applied;
             record.applied_rule_ids = applied_rule_ids;
-            if dictation && status == "已完成" {
+            let preserve_dictation_media = dictation
+                && (status == "已完成"
+                    || (status == "失败" && (!record.text.trim().is_empty() || !audio_pcm.is_empty())));
+            if preserve_dictation_media {
                 record.spoken_ms = self.elapsed.get_untracked();
                 if !session_raw.is_empty() && session_raw != record.text {
                     record.source = session_raw;
@@ -3663,7 +3811,8 @@ impl Studio {
                         record.audio_file = wav;
                     }
                 }
-                if save_smart
+                if status == "已完成"
+                    && save_smart
                     && let Some((input, raw_out)) = smart_trace
                 {
                     record.smart_input = input;
@@ -3799,6 +3948,36 @@ impl Studio {
         }
         self.start(Page::Captions, Source::Text(Task::Translate, source))
     }
+    pub fn is_optimizing(self) -> bool {
+        self.busy.get() == Some((Page::Captions, Activity::Processing))
+            && self.optimization.with(|opt| opt.is_some())
+    }
+
+    pub fn cancel_optimization(self) {
+        if self.busy.get_untracked() == Some((Page::Captions, Activity::Processing))
+            && self.optimization.with(|opt| opt.is_some())
+        {
+            self.task
+                .with(|task| task.cancel.store(true, Ordering::Release));
+            self.stop();
+        }
+    }
+
+    pub fn media_file_issue(self, page: Page) -> Option<String> {
+        let path = self.media(page).get()?;
+        let model_id = if page == Page::Models {
+            None
+        } else {
+            self.prefs.with(|p| {
+                p.online_asr(Recognition::File)
+                    .ok()
+                    .flatten()
+                    .map(|c| c.id)
+            })
+        };
+        crate::engine::cloud::file_recognition_issue(&path, model_id.as_deref())
+    }
+
     pub fn timed_subtitles(self) -> bool {
         self.captions
             .recording
@@ -3923,6 +4102,12 @@ impl Studio {
                 }
             };
             let Some(file) = file else { return };
+            if std::fs::metadata(&file)
+                .is_ok_and(|m| m.len() > crate::engine::cloud::MAX_MEDIA_FILE_BYTES)
+            {
+                self.message.set("音频文件体积不能超过 2 GB".into());
+                return;
+            }
             let result = nsh_core::element::blocking(move || {
                 crate::engine::waveform(&file).map(|(peaks, duration)| (file, peaks, duration))
             })
@@ -4017,6 +4202,12 @@ impl Studio {
     }
 
     pub fn select_media(self, page: Page, path: std::path::PathBuf) {
+        if std::fs::metadata(&path)
+            .is_ok_and(|m| m.len() > crate::engine::cloud::MAX_MEDIA_FILE_BYTES)
+        {
+            self.message.set("音频文件体积不能超过 2 GB".into());
+            return;
+        }
         if page == Page::Models {
             if self.resetting.get_untracked()
                 || self.migrating_data_root.get_untracked()
@@ -4029,12 +4220,19 @@ impl Studio {
             if self.busy.get_untracked().is_some() {
                 return;
             }
-            const MAX_COMPARE_FILE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
-            if std::fs::metadata(&path).is_ok_and(|m| m.len() > MAX_COMPARE_FILE_BYTES) {
-                self.message.set("音频文件体积不能超过 2 GB".into());
-                return;
-            }
             self.comparison.clear();
+        } else {
+            let model_id = self.prefs.with_untracked(|p| {
+                p.online_asr(Recognition::File)
+                    .ok()
+                    .flatten()
+                    .map(|c| c.id)
+            });
+            if let Some(issue) =
+                crate::engine::cloud::file_recognition_issue(&path, model_id.as_deref())
+            {
+                self.message.set(issue);
+            }
         }
         self.media(page).set(Some(path))
     }

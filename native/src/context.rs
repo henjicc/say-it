@@ -11,7 +11,7 @@ mod redact;
 #[allow(dead_code)]
 mod pointing;
 pub(crate) mod dynamic {
-    pub(crate) use super::pointing::{PointerGesture, PointerTracker};
+    pub(crate) use super::pointing::{PointerGesture, PointerTracker, phrase_around, phrase_at};
 
     #[derive(Clone, Debug, PartialEq)]
     pub(crate) struct DynamicEntry {
@@ -184,6 +184,49 @@ pub(crate) fn resolve_window_pid_and_name(
     if probe.real_pid != 0 {
         let real_name = crate::process::process_name(probe.real_pid).unwrap_or_default();
         return (probe.real_pid, real_name);
+    }
+    // Windows 10 19045 等系统上 CoreWindow 常作为独立顶层窗口存在，按同标题关联真实 UWP 进程（对齐主分支 windows.rs）。
+    let host_title = window_title_of(hwnd.0 as isize);
+    if !host_title.trim().is_empty() {
+        struct TopCoreLookup {
+            title: String,
+            host_pid: u32,
+            real_pid: u32,
+        }
+        unsafe extern "system" fn find_top_core(win: HWND, lparam: LPARAM) -> BOOL {
+            let state = unsafe { &mut *(lparam.0 as *mut TopCoreLookup) };
+            let mut cls = [0u16; 64];
+            let len = unsafe { GetClassNameW(win, &mut cls) };
+            if String::from_utf16_lossy(&cls[..len.max(0) as usize]) != "Windows.UI.Core.CoreWindow"
+            {
+                return BOOL(1);
+            }
+            if window_title_of(win.0 as isize) != state.title {
+                return BOOL(1);
+            }
+            let mut cpid = 0u32;
+            unsafe { GetWindowThreadProcessId(win, Some(&mut cpid)) };
+            if cpid != 0 && cpid != state.host_pid {
+                state.real_pid = cpid;
+                return BOOL(0);
+            }
+            BOOL(1)
+        }
+        let mut top = TopCoreLookup {
+            title: host_title,
+            host_pid: pid,
+            real_pid: 0,
+        };
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::EnumWindows(
+                Some(find_top_core),
+                LPARAM((&raw mut top) as isize),
+            );
+        }
+        if top.real_pid != 0 {
+            let real_name = crate::process::process_name(top.real_pid).unwrap_or_default();
+            return (top.real_pid, real_name);
+        }
     }
     (pid, String::new())
 }
@@ -697,7 +740,20 @@ pub(crate) fn window_text(
     app: &str,
     read: impl FnOnce(usize) -> Option<String>,
 ) -> String {
-    if !p.wants_window_text() || p.context_blocked(app) {
+    window_text_any(p, &[app], read)
+}
+
+pub(crate) fn window_text_any(
+    p: &Preferences,
+    app_candidates: &[&str],
+    read: impl FnOnce(usize) -> Option<String>,
+) -> String {
+    if !p.wants_window_text()
+        || app_candidates.is_empty()
+        || app_candidates
+            .iter()
+            .any(|app| sensitive(app) || p.context_blocked(app))
+    {
         return String::new();
     }
     let Some(text) = read(blocked::DEFAULT_MAX_CHARS) else {
@@ -719,7 +775,11 @@ pub(crate) struct ContextDebugCapture {
     pub pid: u32,
     pub window_title: String,
     pub status: String,
+    pub capture_method: String,
     pub source: String,
+    pub ocr_model: String,
+    pub max_capture_side: u32,
+    pub truncated: bool,
     pub capture_ms: u128,
     pub uia_ms: u128,
     pub model_init_ms: u128,
@@ -735,6 +795,7 @@ pub(crate) struct ContextDebugCapture {
     pub formatted_context: String,
     pub diagnostics: Vec<String>,
     pub ocr_blocks: Vec<String>,
+    pub ocr_box_items: Vec<(f32, f32, f32, f32, f32, String)>,
     pub preview_data_url: Option<String>,
     pub preview_aspect: f32,
     pub sensitive_blocked: bool,
@@ -855,11 +916,18 @@ pub(crate) fn debug_capture_window(
         preview_aspect: 16.0 / 9.0,
         ..Default::default()
     };
-    if sensitive(&app_name) || prefs.context_blocked(&app_name) {
+    if sensitive(&app_name)
+        || prefs.context_blocked(&app_name)
+        || crate::delivery::focused_target_is_password(hwnd).unwrap_or(true)
+    {
         out.sensitive_blocked = true;
-        out.status = "blocked".into();
+        out.status = if sensitive(&app_name) || prefs.context_blocked(&app_name) {
+            "blocked".into()
+        } else {
+            "sensitive".into()
+        };
         out.source = "敏感保护已拦截".into();
-        out.diagnostics.push("敏感应用或隐私黑名单拦截".into());
+        out.diagnostics.push("敏感应用、密码框或隐私黑名单拦截".into());
         out.total_ms = started.elapsed().as_millis();
         return Ok(out);
     }
@@ -880,7 +948,9 @@ pub(crate) fn debug_capture_window(
     out.document_text = clean(doc);
 
     let cap_start = std::time::Instant::now();
-    let side = max_side.clamp(1600, 4000);
+    let side = max_side.clamp(800, 4000);
+    out.max_capture_side = side;
+    out.capture_method = "ocr".into();
     let captured = screen_capture::capture_window_with_policy(hwnd, None, Some(side), true)
         .map_err(|e| format!("窗口截图失败：{e}"))?;
     out.capture_ms = cap_start.elapsed().as_millis();
@@ -938,6 +1008,11 @@ pub(crate) fn debug_capture_window(
     };
     out.model_init_ms = model_init_ms;
     out.ocr_ms = ocr_ms;
+    out.ocr_model = if effective_ocr.is_empty() {
+        crate::ocr::LABEL.to_owned()
+    } else {
+        plugin_label.clone()
+    };
     out.source = source_label;
     out.status = "captured".into();
     out.visible_text = clean(blocks_to_window_text(blocks.clone()).unwrap_or_default());
@@ -949,6 +1024,21 @@ pub(crate) fn debug_capture_window(
         out.visible_text.chars().count()
     ));
     out.formatted_context = format_debug_context(&out);
+    out.truncated = out.formatted_context.encode_utf16().count() > blocked::DEFAULT_MAX_CHARS;
+    out.ocr_box_items = blocks
+        .iter()
+        .map(|b| {
+            let bounds = b.bounds.clamped();
+            (
+                bounds.left,
+                bounds.top,
+                bounds.right,
+                bounds.bottom,
+                b.confidence,
+                clean(b.text.clone()),
+            )
+        })
+        .collect();
     out.ocr_blocks = blocks
         .iter()
         .map(|b| {
@@ -1189,13 +1279,22 @@ pub(crate) fn debug_capture_window(
         preview_aspect: 16.0 / 9.0,
         ..Default::default()
     };
-    if is_mac_window_sensitive(&info)
+    let app_blocked = is_mac_window_sensitive(&info)
         || prefs.context_blocked(&app_name)
         || (!info.process_name.trim().is_empty() && prefs.context_blocked(&info.process_name))
+        || info
+            .bundle_id
+            .as_deref()
+            .is_some_and(|b| !b.trim().is_empty() && prefs.context_blocked(b));
+    if app_blocked
         || crate::macos_native::focused_input_is_secure(info.process_id).unwrap_or(true)
     {
         out.sensitive_blocked = true;
-        out.status = "blocked".into();
+        out.status = if app_blocked {
+            "blocked".into()
+        } else {
+            "sensitive".into()
+        };
         out.source = "敏感保护已拦截".into();
         out.diagnostics.push("敏感应用、密码框或隐私黑名单拦截".into());
         out.total_ms = started.elapsed().as_millis();
@@ -1213,7 +1312,9 @@ pub(crate) fn debug_capture_window(
     if let Ok(ax) = crate::macos_native::accessibility_context(info.process_id, 1200, true) {
         if ax.secure {
             out.sensitive_blocked = true;
+            out.status = "sensitive".into();
             out.source = "敏感保护已拦截".into();
+            out.diagnostics.push("密码框保护已拦截".into());
             out.uia_ms = ax_start.elapsed().as_millis();
             out.total_ms = started.elapsed().as_millis();
             return Ok(out);
@@ -1226,7 +1327,9 @@ pub(crate) fn debug_capture_window(
     out.uia_ms = ax_start.elapsed().as_millis();
 
     let cap_start = std::time::Instant::now();
-    let side = max_side.clamp(1600, 4000);
+    let side = max_side.clamp(800, 4000);
+    out.max_capture_side = side;
+    out.capture_method = "ocr".into();
     let cap = crate::macos_native::capture_window(wid, side)
         .map_err(|e| format!("窗口截图失败：{e}"))?;
     let image = image::load_from_memory(&cap.png)
@@ -1286,6 +1389,11 @@ pub(crate) fn debug_capture_window(
     };
     out.model_init_ms = model_init_ms;
     out.ocr_ms = ocr_ms;
+    out.ocr_model = if effective_ocr.is_empty() {
+        crate::ocr::LABEL.to_owned()
+    } else {
+        plugin_label.clone()
+    };
     out.source = source_label;
     out.status = "captured".into();
     out.visible_text = clean(blocks_to_window_text(blocks.clone()).unwrap_or_default());
@@ -1297,6 +1405,21 @@ pub(crate) fn debug_capture_window(
         out.visible_text.chars().count()
     ));
     out.formatted_context = format_debug_context(&out);
+    out.truncated = out.formatted_context.encode_utf16().count() > blocked::DEFAULT_MAX_CHARS;
+    out.ocr_box_items = blocks
+        .iter()
+        .map(|b| {
+            let bounds = b.bounds.clamped();
+            (
+                bounds.left,
+                bounds.top,
+                bounds.right,
+                bounds.bottom,
+                b.confidence,
+                clean(b.text.clone()),
+            )
+        })
+        .collect();
     out.ocr_blocks = blocks
         .iter()
         .map(|b| {
@@ -1403,9 +1526,12 @@ pub(crate) fn pointer_crop_ocr_macos(wid: u32, cx: f64, cy: f64) -> Option<Strin
     let img = image::load_from_memory(&cap.png).ok()?;
     let img_w = img.width().max(1);
     let img_h = img.height().max(1);
-    let (px, py) = if info.width > 1.0 && info.height > 1.0 {
-        let rx = ((cx - info.x) / info.width).clamp(0.0, 1.0);
-        let ry = ((cy - info.y) / info.height).clamp(0.0, 1.0);
+    let (px, py) = if let Some(bounds) = crate::macos_native::window_bounds(wid)
+        && bounds.width > 1.0
+        && bounds.height > 1.0
+    {
+        let rx = ((cx - bounds.x) / bounds.width).clamp(0.0, 1.0);
+        let ry = ((cy - bounds.y) / bounds.height).clamp(0.0, 1.0);
         ((rx * img_w as f64).round() as u32, (ry * img_h as f64).round() as u32)
     } else {
         (img_w / 2, img_h / 2)

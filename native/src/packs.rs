@@ -1021,6 +1021,8 @@ pub struct Manager {
     pub queued: Signal<Vec<Pack>>,
     pub errors: Signal<BTreeMap<Pack, String>>,
     pub online_updates: Signal<BTreeMap<String, OnlineModelUpdate>>,
+    pub online_loading: Signal<bool>,
+    pub online_error: Signal<Option<String>>,
     pub extra_installed: Signal<BTreeMap<String, String>>,
     extra_manifests: Signal<BTreeMap<String, OnlineModelUpdate>>,
     pub extra_progress: Signal<BTreeMap<String, (u64, u64)>>,
@@ -1045,6 +1047,8 @@ impl Manager {
             queued: signal(Vec::new()),
             errors: signal(BTreeMap::new()),
             online_updates: signal(BTreeMap::new()),
+            online_loading: signal(false),
+            online_error: signal(None),
             extra_installed: signal(BTreeMap::new()),
             extra_manifests: signal(BTreeMap::new()),
             extra_progress: signal(BTreeMap::new()),
@@ -1183,7 +1187,54 @@ impl Manager {
     pub(crate) fn refresh_extra(self) {
         if self.persist {
             let _ = self.extra_installed.try_set(scan_extra_installed());
+            let _ = self.extra_manifests.try_set(scan_extra_manifests());
         }
+    }
+    pub fn extra_partial_bytes(self, id: &str) -> u64 {
+        fn dir_bytes(dir: &Path) -> u64 {
+            let mut sum = 0u64;
+            if let Ok(entries) = fs::read_dir(dir) {
+                for entry in entries.flatten() {
+                    let Ok(ft) = entry.file_type() else {
+                        continue;
+                    };
+                    if ft.is_symlink() {
+                        continue;
+                    }
+                    let p = entry.path();
+                    if ft.is_dir() {
+                        sum = sum.saturating_add(dir_bytes(&p));
+                    } else if ft.is_file()
+                        && let Ok(meta) = entry.metadata()
+                    {
+                        sum = sum.saturating_add(meta.len());
+                    }
+                }
+            }
+            sum
+        }
+        if !is_safe_pack_segment(id) {
+            return 0;
+        }
+        let Some(root) = model_packs_root() else {
+            return 0;
+        };
+        let part_prefix = format!(".part-{id}-");
+        let mut total = 0u64;
+        if let Ok(entries) = fs::read_dir(&root) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir()
+                    && entry
+                        .file_name()
+                        .to_str()
+                        .is_some_and(|n| pack_dir_matches(&path, n, &part_prefix, id))
+                {
+                    total = total.saturating_add(dir_bytes(&path));
+                }
+            }
+        }
+        total
     }
     pub fn visible_update_count(self, p: &Preferences, installed: engine::Models) -> usize {
         let known = Pack::ALL
@@ -1242,6 +1293,11 @@ impl Manager {
         known + extra
     }
     pub fn refresh_online_catalog(self) {
+        if self.online_loading.try_get() == Some(true) {
+            return;
+        }
+        let _ = self.online_loading.try_set(true);
+        let _ = self.online_error.try_set(None);
         spawn(async move {
             let res = nsh_core::element::blocking(|| {
                 tokio::runtime::Builder::new_current_thread()
@@ -1250,9 +1306,18 @@ impl Manager {
                     .map_err(|e| e.to_string())
                     .and_then(|rt| rt.block_on(fetch_online_catalog_updates()))
             })
-            .await;
-            if let Ok(Ok(map)) = res {
-                let _ = self.online_updates.try_set(map);
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|r| r);
+            let _ = self.online_loading.try_set(false);
+            match res {
+                Ok(map) => {
+                    let _ = self.online_updates.try_set(map);
+                    let _ = self.online_error.try_set(None);
+                }
+                Err(e) => {
+                    let _ = self.online_error.try_set(Some(e));
+                }
             }
         });
     }
@@ -1350,6 +1415,7 @@ impl Manager {
             match result {
                 Ok(TransferOutcome::Completed) => {
                     let _ = self.extra_installed.try_set(scan_extra_installed());
+                    let _ = self.extra_manifests.try_set(scan_extra_manifests());
                 }
                 Ok(_) => {}
                 Err(e) => {
@@ -1358,6 +1424,9 @@ impl Manager {
                     });
                 }
             }
+            let _ = self
+            .partial_rev
+            .try_set(self.partial_rev.try_get().unwrap_or(0).wrapping_add(1));
         });
     }
     pub fn download_extra_catalog(self, id: String, version: String) {
@@ -1469,13 +1538,13 @@ impl Manager {
                 }
             }
         }
+        let _ = self
+            .partial_rev
+            .try_set(self.partial_rev.try_get().unwrap_or(0).wrapping_add(1));
     }
-    pub fn uninstall_extra_pack(self, id: String) -> Result<(), String> {
-        if !is_safe_pack_segment(&id) {
+    pub(crate) fn remove_extra_pack_files(id: &str) -> Result<(), String> {
+        if !is_safe_pack_segment(id) {
             return Err("模型包标识无效".into());
-        }
-        if self.extra_progress.with_untracked(|m| m.contains_key(&id)) {
-            return Err("该模型正在下载，请先取消下载".into());
         }
         let _write_guard = crate::settings_ext::try_enter_data_write()?;
         let root = model_packs_root().ok_or("无法定位模型目录")?;
@@ -1488,8 +1557,8 @@ impl Manager {
                 let name = entry.file_name();
                 let Some(s) = name.to_str() else { continue };
                 if path.is_dir()
-                    && (pack_dir_matches(&path, s, &prefix, &id)
-                        || pack_dir_matches(&path, s, &part_prefix, &id))
+                    && (pack_dir_matches(&path, s, &prefix, id)
+                        || pack_dir_matches(&path, s, &part_prefix, id))
                     && fs::canonicalize(&path)
                         .is_ok_and(|c| c.starts_with(&canon_root) && c != canon_root)
                 {
@@ -1503,8 +1572,23 @@ impl Manager {
         {
             let _ = fs::remove_file(mpath);
         }
-        let _ = self.extra_installed.try_set(scan_extra_installed());
         Ok(())
+    }
+    pub(crate) fn validate_uninstall_extra_pack(self, id: &str) -> Result<(), String> {
+        if !is_safe_pack_segment(id) {
+            return Err("模型包标识无效".into());
+        }
+        if self.extra_progress.with_untracked(|m| m.contains_key(id)) {
+            return Err("该模型正在下载，请先取消下载".into());
+        }
+        Ok(())
+    }
+    pub(crate) fn finish_uninstall_extra_pack(self) {
+        let _ = self.extra_installed.try_set(scan_extra_installed());
+        let _ = self.extra_manifests.try_set(scan_extra_manifests());
+        let _ = self
+            .partial_rev
+            .try_set(self.partial_rev.try_get().unwrap_or(0).wrapping_add(1));
     }
     pub fn cancel_queued(self, pack: Pack) {
         let queued_packs = self.pending_jobs.with(|q| {

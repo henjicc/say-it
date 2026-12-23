@@ -299,7 +299,7 @@ pub(crate) struct Recommendation {
     pub unified: bool,
     pub unified_memory: bool,
     pub eased: bool,
-    gpu_mb: u64,
+    pub gpu_mb: u64,
 }
 
 fn minimum_gpu(pack: Package) -> u64 {

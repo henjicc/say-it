@@ -168,7 +168,7 @@ pub(crate) fn fetch_official_model_manifest(
 pub struct Manager {
     installed: Signal<Vec<Connector>>,
     catalog: Signal<Vec<Connector>>,
-    errors: Signal<Vec<String>>,
+    pub(crate) errors: Signal<Vec<String>>,
     catalog_error: Signal<String>,
     refreshing: Signal<bool>,
     cancel: Stored<Arc<crate::cancellation::CancellationFlag>>,
@@ -179,6 +179,7 @@ pub struct Manager {
     login_gen: Stored<u64>,
     login_open_for: Signal<Option<String>>,
     pub busy: Signal<bool>,
+    modal_installing: Signal<bool>,
     status: Signal<&'static str>,
     pub(crate) active: Signal<String>,
     tx: Stored<mpsc::UnboundedSender<Packages>>,
@@ -209,6 +210,7 @@ impl Manager {
             login_gen: stored(0),
             login_open_for: signal(None),
             busy: signal(false),
+            modal_installing: signal(false),
             status: signal(""),
             active: signal(String::new()),
             tx: stored(tx),
@@ -773,12 +775,74 @@ impl Manager {
                             && p.enabled
                             && p.capabilities.iter().any(|c| c == "speech-translation")
                     });
+                let installed_target = is_install_op
+                    .then(|| {
+                        let target_id = self.active.get_untracked();
+                        if !target_id.is_empty() {
+                            list.iter()
+                                .find(|p| p.id == target_id)
+                                .map(|p| (p.clone(), prev_ids.contains(&p.id)))
+                        } else {
+                            list.iter()
+                                .find(|p| !prev_ids.contains(&p.id))
+                                .map(|p| (p.clone(), false))
+                        }
+                    })
+                    .flatten();
                 self.installed.set(list);
                 self.errors.set(errors);
                 if newly_installed_interpret && s.try_go(Page::Assistant) {
                     s.tab.set(3);
                     s.message
                         .set("已安装同声传译插件，可在同声传译页直接启用".into());
+                } else if let Some((plugin, was_update)) = installed_target {
+                    let pname = plugin.name;
+                    if was_update {
+                        s.message.set(format!("已更新 {pname}"));
+                    } else if let Some(ext) = plugin.extension.as_ref().filter(|_| plugin.enabled) {
+                        let missing_cred_route = s.prefs.with_untracked(|prefs| {
+                            if let Some(base_id) = ext.credential_provider.as_deref() {
+                                if prefs.asr_keys.contains(base_id) {
+                                    None
+                                } else {
+                                    cloud::PROVIDERS
+                                        .iter()
+                                        .position(|(k, _)| *k == base_id)
+                                        .map(|i| (crate::provider::FIRST + i, None))
+                                }
+                            } else {
+                                let missing_secret = ext
+                                    .secret_field_keys()
+                                    .iter()
+                                    .any(|k| !prefs.asr_keys.contains(&ext.credential_id_for(k)));
+                                let missing_session = ext.browser_session
+                                    && !prefs.asr_keys.contains(&ext.session_credential_id());
+                                if missing_secret || missing_session {
+                                    Some((TAB, Some(format!("plugin:{}", plugin.id))))
+                                } else {
+                                    None
+                                }
+                            }
+                        });
+                        if let Some((target_tab, custom_key)) = missing_cred_route {
+                            let msg = format!("已安装 {pname}，配置密钥后即可使用");
+                            s.toast_action.replace(Some((
+                                msg.clone(),
+                                "去配置".into(),
+                                Arc::new(move || {
+                                    if s.try_go(Page::Models) {
+                                        s.active_custom_provider.set(custom_key.clone());
+                                        s.tab.set(target_tab);
+                                    }
+                                }),
+                            )));
+                            s.message.set(msg);
+                        } else {
+                            s.message.set(format!("已安装 {pname}"));
+                        }
+                    } else {
+                        s.message.set(format!("已安装 {pname}"));
+                    }
                 }
             }
             Ok(PackageResult::ModelPack {
@@ -939,15 +1003,20 @@ impl Manager {
         })
     }
 
-    pub(crate) fn dispatch(self, op: Packages) {
+    pub(crate) fn try_dispatch(self, op: Packages) -> bool {
         if self.busy.get_untracked() {
-            return;
+            return false;
         }
         self.busy.set(true);
         if self.tx.with(|tx| tx.send(op)).is_err() {
             self.busy.set(false);
             self.errors.set(vec!["插件管理已停止".into()]);
+            return false;
         }
+        true
+    }
+    pub(crate) fn dispatch(self, op: Packages) {
+        let _ = self.try_dispatch(op);
     }
     fn open(self, s: Studio, value: Pending) {
         self.pending.replace(Some(value));
@@ -1047,7 +1116,19 @@ fn item(s: Studio, plugin: Connector, installed: bool, update: Option<Connector>
                 .gap(px(8.))
                 .child(crate::provider::brand(&format!("plugin:{}", plugin.id), 16.))
                 .child(line(plugin.name.clone(), 13.5, t.fg).font_weight(FontWeight::MEDIUM))
-                .child(line(version_label(&plugin.version), 12., t.faint))
+                .child(if installed && let Some(next) = update.as_ref() {
+                    line(
+                        format!(
+                            "{} → {}",
+                            version_label(&plugin.version),
+                            version_label(&next.version)
+                        ),
+                        12.,
+                        t.accent,
+                    )
+                } else {
+                    line(version_label(&plugin.version), 12., t.faint)
+                })
                 .when(!installed, |v| {
                     v.child(line(crate::model_list::bytes(plugin.bytes), 12., t.faint))
                         .children(plugin.capabilities.iter().map(|c| {
@@ -1105,7 +1186,7 @@ fn item(s: Studio, plugin: Connector, installed: bool, update: Option<Connector>
                 .items_center()
                 .gap(px(8.))
                 .child(info)
-                .when_some(standalone_id.clone(), |v, key_cfg| {
+                .when_some(standalone_id.filter(|_| !installed || current.enabled), |v, key_cfg| {
                     v.child(secondary("配置", move || {
                         s.active_custom_provider.set(Some(key_cfg.clone()));
                         s.tab.set(TAB);
@@ -2081,6 +2162,10 @@ pub fn confirming_action(s: Studio) -> bool {
         .with(|p| matches!(p, Some(Pending::Action { .. })))
 }
 
+pub fn modal_installing(s: Studio) -> bool {
+    s.plugins.modal_installing.get_untracked()
+}
+
 pub fn dialog(s: Studio) -> View {
     let t = theme();
     let manager = s.plugins;
@@ -2182,6 +2267,9 @@ pub fn dialog(s: Studio) -> View {
             if let Some(s_info) = signer {
                 body = body.child(line(s_info, 12., t.muted));
             }
+            if let Some(fname) = file.file_name().and_then(|n| n.to_str()) {
+                body = body.child(line(format!("文件：{fname}"), 12., t.subtle));
+            }
             let weight_note = if has_embedded_weights && missing_weight_bytes == 0 {
                 format!(
                     "此离线包已内嵌全部模型权重（{}），确认后将校验并直接安装到本地模型目录。",
@@ -2194,7 +2282,7 @@ pub fn dialog(s: Studio) -> View {
                 )
             } else {
                 format!(
-                    "此包仅含模型清单，还需下载 {} 的权重文件。",
+                    "此包仅含模型清单，不含权重文件。安装清单后还需联网下载 {} 的权重，或拖入内嵌权重的离线 .sayit 模型包。",
                     crate::model_list::bytes(missing_weight_bytes.max(total_bytes))
                 )
             };
@@ -2269,11 +2357,31 @@ pub fn dialog(s: Studio) -> View {
                     12.,
                     if consent { RED } else { t.success },
                 ));
+            if let Some(fname) = file.file_name().and_then(|n| n.to_str()) {
+                body = body.child(line(format!("文件：{fname}"), 12., t.subtle));
+            }
+            let model_names: Vec<String> = p
+                .extension
+                .as_ref()
+                .map(|ext| {
+                    ext.models
+                        .iter()
+                        .map(|m| {
+                            if !m.label.trim().is_empty() {
+                                m.label.clone()
+                            } else {
+                                m.id.clone()
+                            }
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
             for text in [
                 inspection
                     .previous
                     .map(|v| format!("将替换已安装的 {}", version_label(&v))),
                 inspection.signer,
+                (!model_names.is_empty()).then(|| format!("包含模型：{}", model_names.join("、"))),
                 (!p.capabilities.is_empty()).then(|| {
                     format!(
                         "功能：{}",
@@ -2326,12 +2434,30 @@ pub fn dialog(s: Studio) -> View {
     };
     let model = matches!(action_to_run, SubmitAction::Model(_));
     let op = stored(Some(action_to_run));
+    let installing = manager.modal_installing;
+    installing.set(false);
+    cleanup(move || {
+        installing.try_set(false);
+    });
+    let saw_busy = stored(false);
+    effect(move || {
+        if !installing.get() {
+            return;
+        }
+        let busy = manager.busy.get();
+        if busy {
+            saw_busy.replace(true);
+        } else if saw_busy.get() {
+            installing.set(false);
+            close();
+        }
+    });
     let submit = move || {
         if let Some(pending_op) = op.replace(None) {
-            close();
             if !s.preview {
                 match pending_op {
                     SubmitAction::Model(verified) => {
+                        close();
                         match verified {
                             crate::packs::VerifiedOfficialPack::Known {
                                 pack,
@@ -2345,13 +2471,20 @@ pub fn dialog(s: Studio) -> View {
                         s.tab.set(1);
                     }
                     SubmitAction::Ready(pkg) => {
-                        if matches!(pkg, Packages::Install { .. }) {
-                            s.message.set("正在解包并校验安装包…".into());
+                        let keep_open = matches!(pkg, Packages::Install { .. });
+                        if keep_open {
+                            installing.set(true);
+                            if !manager.try_dispatch(pkg) {
+                                installing.set(false);
+                                s.message.set("插件管理正忙，请稍后重试安装。".into());
+                            }
+                        } else {
+                            close();
+                            manager.dispatch(pkg);
                         }
-                        manager.dispatch(pkg);
                     }
                     SubmitAction::LocalModelInstall { id, pkg } => {
-                        s.message.set("正在解包并校验模型包…".into());
+                        installing.set(true);
                         if let Some(pack) = crate::packs::Pack::ALL
                             .into_iter()
                             .find(|p| p.manifest().id == id)
@@ -2363,32 +2496,56 @@ pub fn dialog(s: Studio) -> View {
                                     crate::engine::residency::release_pack_blocking(pack);
                                 })
                                 .await;
-                                mgr.dispatch(pkg);
+                                let mut waited = 0u32;
+                                while mgr.busy.get_untracked() && !s.exiting.get() && waited < 200 {
+                                    timer(std::time::Duration::from_millis(50)).await;
+                                    waited += 1;
+                                }
+                                if s.exiting.get() || !mgr.try_dispatch(pkg) {
+                                    installing.try_set(false);
+                                    if !s.exiting.get() {
+                                        s.message.try_set("插件管理正忙，请稍后重试安装。".into());
+                                    }
+                                }
                             });
-                        } else {
-                            manager.dispatch(pkg);
+                        } else if !manager.try_dispatch(pkg) {
+                            installing.set(false);
+                            s.message.set("插件管理正忙，请稍后重试安装。".into());
                         }
                     }
                     SubmitAction::DeferredAction(ext, act) if act == "openLogin" => {
+                        close();
                         manager.open_login(s, ext);
                     }
                     SubmitAction::DeferredAction(ext, act) if act == "syncSession" => {
+                        close();
                         manager.sync_session(s, ext);
                     }
                     SubmitAction::DeferredAction(ext, act) if act == "clearSession" => {
+                        close();
                         manager.clear_session(s, ext);
                     }
-                    SubmitAction::DeferredAction(ext, act) => match build_action_op(s, &ext, act) {
-                        Ok(pkg) => manager.dispatch(pkg),
-                        Err(err) => s.message.set(err),
-                    },
+                    SubmitAction::DeferredAction(ext, act) => {
+                        close();
+                        match build_action_op(s, &ext, act) {
+                            Ok(pkg) => manager.dispatch(pkg),
+                            Err(err) => s.message.set(err),
+                        }
+                    }
                 }
+            } else {
+                close();
             }
         }
     };
-    let disabled =
-        move || (consent && !accepted.get()) || s.busy.get().is_some() || manager.busy.get()
-            || s.resetting.get() || s.migrating_data_root.get();
+    let disabled = move || {
+        installing.get()
+            || (consent && !accepted.get())
+            || s.busy.get().is_some()
+            || manager.busy.get()
+            || s.resetting.get()
+            || s.migrating_data_root.get()
+    };
     let footer = view()
         .flex_row()
         .justify_end()
@@ -2399,13 +2556,31 @@ pub fn dialog(s: Studio) -> View {
         .border_t_1()
         .border_color(rgb(t.line));
     let _ = model;
-    body.child(if remove || danger {
+    body.child(dynamic(move || {
+        if !installing.get() {
+            return view().into_element();
+        }
+        let st = manager.status.get();
+        let msg = if st.is_empty() {
+            "正在解包并校验安装包…"
+        } else {
+            st
+        };
+        view()
+            .flex_row()
+            .items_center()
+            .gap(px(8.))
+            .py(px(4.))
+            .child(line(msg, 12.5, t.accent))
+            .into_element()
+    }))
+    .child(if remove || danger {
         footer
             .child(danger_hover_button(label, submit).disabled(disabled))
-            .child(cancel_primary_button("取消", !s.preview, close))
+            .child(cancel_primary_button("取消", !s.preview, close).disabled(move || installing.get()))
     } else {
         footer
-            .child(secondary("取消", close))
+            .child(secondary("取消", close).disabled(move || installing.get()))
             .child(button(label, true, submit).disabled(disabled))
     })
 }

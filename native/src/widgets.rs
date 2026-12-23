@@ -452,14 +452,41 @@ fn danger_hover_face(v: View) -> View {
         .active(move |v| v.opacity(1.).bg(rgb(active_bg)).text_color(rgb(t.err)))
 }
 
+/// 对齐 Button `danger`：常驻柔和红底红字，用于高风险清空/删除入口。
+pub fn danger_button(label: &str, f: impl Fn() + 'static) -> View {
+    let t = theme();
+    let idle_bg = blend(t.bg, REC, 14);
+    let hover_bg = blend(t.bg, REC, 20);
+    let active_bg = blend(t.bg, REC, 26);
+    let border = blend(t.bg, REC, 22);
+    let label_owned = crate::i18n::t(label).into_owned();
+    action(label, f)
+        .h(px(30.))
+        .px(px(12.))
+        .border_1()
+        .border_color(rgb(border))
+        .bg(rgb(idle_bg))
+        .text_color(rgb(t.err))
+        .hover(move |v| v.bg(rgb(hover_bg)).border_color(rgb(border)).text_color(rgb(t.err)))
+        .active(move |v| v.opacity(1.).bg(rgb(active_bg)).text_color(rgb(t.err)))
+        .child(
+            text(label_owned)
+                .font_family(FONT)
+                .text_size(px(12.5))
+                .line_height(LineHeight::Multiple(1.45)),
+        )
+}
+
 pub fn danger_text_button(label: &str, f: impl Fn() + 'static) -> View {
     let t = theme();
-    let hover_bg = blend(t.bg, t.err, 14);
+    let hover_bg = blend(t.bg, REC, 14);
+    let active_bg = blend(t.bg, REC, 22);
     action(label, f)
         .h(px(26.))
         .px(px(8.))
         .text_color(rgb(t.subtle))
         .hover(move |v| v.bg(rgb(hover_bg)).text_color(rgb(t.err)))
+        .active(move |v| v.opacity(1.).bg(rgb(active_bg)).text_color(rgb(t.err)))
         .child(
             text(crate::i18n::t(label).into_owned())
                 .font_family(FONT)
@@ -473,12 +500,14 @@ pub fn danger_text_dynamic(
     f: impl Fn() + 'static,
 ) -> View {
     let t = theme();
-    let hover_bg = blend(t.bg, t.err, 14);
+    let hover_bg = blend(t.bg, REC, 14);
+    let active_bg = blend(t.bg, REC, 22);
     action(aria_label, f)
         .h(px(26.))
         .px(px(8.))
         .text_color(rgb(t.subtle))
         .hover(move |v| v.bg(rgb(hover_bg)).text_color(rgb(t.err)))
+        .active(move |v| v.opacity(1.).bg(rgb(active_bg)).text_color(rgb(t.err)))
         .child(
             text(move || crate::i18n::t(label()).into_owned())
                 .font_family(FONT)
@@ -494,7 +523,8 @@ pub fn danger_icon_button(
     f: impl Fn() + 'static,
 ) -> View {
     let t = theme();
-    let hover_bg = blend(t.bg, t.err, 14);
+    let hover_bg = blend(t.bg, REC, 14);
+    let active_bg = blend(t.bg, REC, 22);
     let hovered = signal(false);
     action(label, f)
         .tooltip(line(label, 12., t.fg))
@@ -503,6 +533,7 @@ pub fn danger_icon_button(
         .on_mouse_enter(move |_: &MouseEvent| hovered.set(true))
         .on_mouse_leave(move |_: &MouseEvent| hovered.set(false))
         .hover(move |v| v.bg(rgb(hover_bg)))
+        .active(move |v| v.opacity(1.).bg(rgb(active_bg)))
         .child(dynamic(move || {
             glyph(path, if hovered.get() { t.err } else { t.subtle }, size)
         }))
@@ -516,7 +547,8 @@ pub fn danger_icon_text_button(
     f: impl Fn() + 'static,
 ) -> View {
     let t = theme();
-    let hover_bg = blend(t.bg, t.err, 14);
+    let hover_bg = blend(t.bg, REC, 14);
+    let active_bg = blend(t.bg, REC, 22);
     let hovered = signal(false);
     let label_owned = crate::i18n::t(label).into_owned();
     action(label, f)
@@ -526,6 +558,7 @@ pub fn danger_icon_text_button(
         .on_mouse_enter(move |_: &MouseEvent| hovered.set(true))
         .on_mouse_leave(move |_: &MouseEvent| hovered.set(false))
         .hover(move |v| v.bg(rgb(hover_bg)).text_color(rgb(t.err)))
+        .active(move |v| v.opacity(1.).bg(rgb(active_bg)).text_color(rgb(t.err)))
         .child(dynamic(move || {
             glyph(path, if hovered.get() { t.err } else { t.subtle }, size)
         }))

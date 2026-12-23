@@ -338,19 +338,21 @@ fn run_sync_on_main<R: Send, F: FnOnce() -> R + Send>(f: F) -> R {
     payload.result.expect("main thread dispatch result")
 }
 
+const EVENT_NOT_HANDLED_ERR: i32 = -9874;
+
 unsafe extern "C" fn carbon_hotkey_handler(
     _next: EventHandlerCallRef,
     event: EventRef,
     _user_data: *mut c_void,
 ) -> i32 {
     if CAPTURING.load(Ordering::SeqCst) {
-        return 0;
+        return EVENT_NOT_HANDLED_ERR;
     }
     let kind = unsafe { GetEventKind(event) };
     let pressed = match kind {
         K_EVENT_HOT_KEY_PRESSED => true,
         K_EVENT_HOT_KEY_RELEASED => false,
-        _ => return 0,
+        _ => return EVENT_NOT_HANDLED_ERR,
     };
     let mut hk_id = EventHotKeyID { signature: 0, id: 0 };
     let status = unsafe {
@@ -365,29 +367,30 @@ unsafe extern "C" fn carbon_hotkey_handler(
         )
     };
     if status != 0 || hk_id.signature != CARBON_HOTKEY_SIG {
-        return 0;
+        return EVENT_NOT_HANDLED_ERR;
     }
     let target = CARBON_REGISTRATIONS
         .lock()
         .ok()
         .and_then(|regs| regs.iter().find(|r| r.id == hk_id.id).map(|r| r.target.clone()));
-    if let Some(target) = target {
-        match target {
-            CarbonTarget::Dictation(group) => dispatch_dictation_group(pressed, &group),
-            CarbonTarget::Assistant(binding) => {
-                if pressed {
-                    send_event(TapEvent::AssistantPress {
-                        slot: binding.slot,
-                        press_hold: binding.press_hold_mode,
-                    });
-                } else if binding.press_hold_mode {
-                    send_event(TapEvent::AssistantRelease { slot: binding.slot });
-                }
+    let Some(target) = target else {
+        return EVENT_NOT_HANDLED_ERR;
+    };
+    match target {
+        CarbonTarget::Dictation(group) => dispatch_dictation_group(pressed, &group),
+        CarbonTarget::Assistant(binding) => {
+            if pressed {
+                send_event(TapEvent::AssistantPress {
+                    slot: binding.slot,
+                    press_hold: binding.press_hold_mode,
+                });
+            } else if binding.press_hold_mode {
+                send_event(TapEvent::AssistantRelease { slot: binding.slot });
             }
-            CarbonTarget::Subtitle => {
-                if pressed {
-                    send_event(TapEvent::SubtitleToggle);
-                }
+        }
+        CarbonTarget::Subtitle => {
+            if pressed {
+                send_event(TapEvent::SubtitleToggle);
             }
         }
     }

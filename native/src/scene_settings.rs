@@ -126,40 +126,39 @@ pub fn running_apps() -> Result<Vec<String>, String> {
     use windows::Win32::{
         Foundation::{BOOL, HWND, LPARAM},
         UI::WindowsAndMessaging::{
-            EnumWindows, GWL_EXSTYLE, GetWindowLongPtrW, GetWindowThreadProcessId, IsWindowVisible,
-            WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+            EnumWindows, GWL_EXSTYLE, GetWindowLongPtrW, IsWindowVisible, WS_EX_NOACTIVATE,
+            WS_EX_TOOLWINDOW,
         },
     };
     unsafe extern "system" fn collect(window: HWND, data: LPARAM) -> BOOL {
-        // 只枚举可见的应用窗口，不读取标题、编辑内容或后台服务。
+        // 只枚举可见的应用窗口，并通过 UWP CoreWindow 解析宿主窗口对应的真实进程。
         unsafe {
             if IsWindowVisible(window).as_bool()
                 && GetWindowLongPtrW(window, GWL_EXSTYLE) as u32
                     & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE).0
                     == 0
             {
-                let mut pid = 0;
-                GetWindowThreadProcessId(window, Some(&mut pid));
-                if pid != 0 && pid != std::process::id() {
-                    (*(data.0 as *mut BTreeSet<u32>)).insert(pid);
+                let (pid, name) = crate::context::resolve_window_pid_and_name(window);
+                if pid != 0
+                    && pid != std::process::id()
+                    && !name.is_empty()
+                    && !name.eq_ignore_ascii_case("ApplicationFrameHost.exe")
+                {
+                    (*(data.0 as *mut BTreeSet<String>)).insert(name);
                 }
             }
         }
         BOOL(1)
     }
-    let mut ids = BTreeSet::<u32>::new();
+    let mut names_set = BTreeSet::<String>::new();
     unsafe {
         EnumWindows(
             Some(collect),
-            LPARAM((&mut ids as *mut BTreeSet<u32>) as isize),
+            LPARAM((&mut names_set as *mut BTreeSet<String>) as isize),
         )
     }
     .map_err(|e| format!("读取正在运行的软件失败：{e}"))?;
-    let mut names = ids
-        .into_iter()
-        .filter_map(crate::process::process_name)
-        .filter(|name| !name.eq_ignore_ascii_case("ApplicationFrameHost.exe"))
-        .collect::<Vec<_>>();
+    let mut names = names_set.into_iter().collect::<Vec<_>>();
     names.sort_by_cached_key(|n| n.to_lowercase());
     Ok(names)
 }

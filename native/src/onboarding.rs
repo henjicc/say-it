@@ -2457,6 +2457,13 @@ impl Guide {
             }
             self.acp_busy.set(true);
             self.step_error.set(String::new());
+            let acp_profiles: Vec<CustomProvider> = s.prefs.with_untracked(|p| {
+                p.custom_providers
+                    .iter()
+                    .filter(|cp| cp.is_acp())
+                    .cloned()
+                    .collect()
+            });
             spawn(async move {
                 let res = nsh_core::element::blocking(|| {
                     engine::cloud::acp_request(engine::cloud::wire::AcpRequest::DetectPresets)
@@ -2464,7 +2471,6 @@ impl Guide {
                 .await
                 .map_err(|e| e.to_string())
                 .and_then(|r| r);
-                self.acp_busy.try_set(false);
                 match res {
                     Ok(engine::cloud::wire::AcpReply::Presets(list)) => {
                         self.acp_presets.try_set(list);
@@ -2474,6 +2480,50 @@ impl Guide {
                     }
                     _ => {}
                 }
+                for cp in acp_profiles {
+                    let cid = cp.id.clone();
+                    let wire = engine::cloud::wire::AcpWireProfile {
+                        id: cp.id,
+                        kind: cp.kind,
+                        display_name: cp.display_name,
+                        keep_loaded: cp.keep_loaded,
+                        command: cp.command,
+                        args: cp.args,
+                    };
+                    let probe = nsh_core::element::blocking(move || {
+                        engine::cloud::acp_request(engine::cloud::wire::AcpRequest::Probe(wire))
+                    })
+                    .await
+                    .map_err(|e| e.to_string())
+                    .and_then(|r| r);
+                    let now_ms = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_millis() as u64;
+                    if let Ok(engine::cloud::wire::AcpReply::Probe(info)) = probe {
+                        s.update_models(|prefs| {
+                            if let Some(target) =
+                                prefs.custom_providers.iter_mut().find(|c| c.id == cid)
+                            {
+                                target.acp = Some(application::AcpSnapshot {
+                                    ready: info.ready,
+                                    auth_required: info.auth_required,
+                                    agent_name: info.agent_name,
+                                    agent_title: info.agent_title,
+                                    agent_version: info.agent_version,
+                                    detected_runtime: info.detected_runtime,
+                                    supports_image: info.supports_image,
+                                    auth_hint: info.auth_hint,
+                                    last_error: info.last_error,
+                                    models: info.models,
+                                    fetched_at: Some(now_ms),
+                                });
+                            }
+                            prefs.sync_provider_services();
+                        });
+                    }
+                }
+                self.acp_busy.try_set(false);
             });
         };
 
@@ -2483,13 +2533,36 @@ impl Guide {
             }
             self.acp_busy.set(true);
             self.step_error.set(String::new());
+            let kind = format!("acp:{}", spec.id);
+            let mut persisted = s.prefs.get_untracked();
+            let cp = if let Some(existing) =
+                persisted.custom_providers.iter().find(|c| c.kind == kind)
+            {
+                existing.clone()
+            } else {
+                let created = CustomProvider {
+                    id: format!("acp-{}", spec.id),
+                    kind: kind.clone(),
+                    display_name: spec.name.to_owned(),
+                    endpoint: String::new(),
+                    keep_loaded: true,
+                    command: String::new(),
+                    args: Vec::new(),
+                    acp: None,
+                };
+                persisted.custom_providers.push(created.clone());
+                persisted.sync_provider_services();
+                let _ = crate::settings::save(&persisted);
+                s.prefs.set(persisted);
+                created
+            };
             let wire = engine::cloud::wire::AcpWireProfile {
-                id: format!("acp-{}", spec.id),
-                kind: format!("acp:{}", spec.id),
-                display_name: spec.name.to_owned(),
-                keep_loaded: false,
-                command: String::new(),
-                args: Vec::new(),
+                id: cp.id,
+                kind: cp.kind,
+                display_name: cp.display_name,
+                keep_loaded: cp.keep_loaded,
+                command: cp.command,
+                args: cp.args,
             };
             spawn(async move {
                 let res = nsh_core::element::blocking(move || {
@@ -2908,7 +2981,7 @@ impl Guide {
                                         },
                                     ),
                                 ))
-                                .when(!ready, |v| {
+                                .when(need_login || (!ready && !active_detected), |v| {
                                     v.child(
                                         view()
                                             .flex_row()
@@ -2926,11 +2999,6 @@ impl Guide {
                                                     if need_login {
                                                         format!(
                                                             "{} 已安装，需先完成登录",
-                                                            active_spec.name
-                                                        )
-                                                    } else if active_detected {
-                                                        format!(
-                                                            "已检测到 {}，点击下方按钮登记并探测连接",
                                                             active_spec.name
                                                         )
                                                     } else {
@@ -3406,7 +3474,7 @@ impl Guide {
                             kind: kind.clone(),
                             display_name: spec.name.to_owned(),
                             endpoint: String::new(),
-                            keep_loaded: false,
+                            keep_loaded: true,
                             command: String::new(),
                             args: Vec::new(),
                             acp: None,
@@ -3552,7 +3620,16 @@ impl Guide {
                                 .insert(Task::Ask.usage().to_owned(), svc_id);
                             next.assistant_keys[2] = draft_key;
                             next.assistant_holds[2] = false;
+                            next.assistant.auto_fold = true;
+                            next.assistant.web_search_enabled = true;
+                            next.assistant.screen_vision_enabled = true;
+                            next.vision_online_notice_dismissed = true;
                             next.session_vision_consent = None;
+                            if let Some(ask_svc) = next.service(Task::Ask).cloned()
+                                && next.ask_capabilities_for(&ask_svc).vision
+                            {
+                                next.grant_vision_consent(&ask_svc, true);
+                            }
                             next.sync_vision_enabled_state();
                             next.needs_setup = false;
                             if !next.pro && !next.pro_mode_tip_dismissed {
@@ -3603,8 +3680,16 @@ impl Guide {
                 }
                 p.assistant_keys[2] = draft.assistant_keys[2].clone();
                 p.assistant_holds[2] = false;
-                // 首次引导切换或新建问答模型后不自动继承看屏授权，须在助手中对当前模型显式确认。
+                p.assistant.auto_fold = true;
+                p.assistant.web_search_enabled = true;
+                p.assistant.screen_vision_enabled = true;
+                p.vision_online_notice_dismissed = true;
                 p.session_vision_consent = None;
+                if let Some(ask_svc) = p.service(Task::Ask).cloned()
+                    && p.ask_capabilities_for(&ask_svc).vision
+                {
+                    p.grant_vision_consent(&ask_svc, true);
+                }
                 p.sync_vision_enabled_state();
             }
             p.needs_setup = false;
@@ -4010,7 +4095,12 @@ impl Guide {
                                                 )
                                             })
                                         })
-                                        .child(button("暂不启用", false, move || self.finish(false)))
+                                        .child(
+                                            button("暂不启用", false, move || self.finish(false))
+                                                .disabled(move || {
+                                                    self.acp_submitting.get() || self.acp_busy.get()
+                                                }),
+                                        )
                                         .into_element();
                                 }
                                 if can_skip_local.get() {
@@ -4286,7 +4376,7 @@ pub fn show(s: Studio) -> AnyElement {
         cloud_idx: signal(0),
         cloud_key1: signal(String::new()),
         cloud_key2: signal(String::new()),
-        hybrid_online_asr: signal(!hw_local_polish_blocked),
+        hybrid_online_asr: signal(!hw_local_polish_blocked && hw_local_polish_ok),
         hybrid_idx: signal(0),
         hybrid_key: signal(String::new()),
         data_root: data_root_sig,

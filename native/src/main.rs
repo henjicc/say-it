@@ -75,7 +75,8 @@ fn main() -> std::process::ExitCode {
             AppSource::Rust(root),
             AppOptions {
                 app_id: sayit_nsh::ID.into(),
-                title: "说吧！测试版".into(),
+                title: sayit_nsh::i18n::t_for(sayit_nsh::i18n::resolve(""), "说吧！测试版")
+                    .into_owned(),
                 icon: embedded_icon_path(),
                 single_instance: true,
                 size: adaptive_initial_size(),
