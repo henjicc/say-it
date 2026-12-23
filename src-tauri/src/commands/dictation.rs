@@ -192,14 +192,19 @@ pub(crate) fn set_startup_settings(
 pub(crate) async fn write_clipboard_text_inner(text: String) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
         #[cfg(windows)]
-        crate::windows_native::wait_clipboard_restored();
-        #[cfg(target_os = "macos")]
-        crate::macos_native::wait_clipboard_restored();
-        let mut clipboard =
-            arboard::Clipboard::new().map_err(|error| format!("打开剪贴板失败：{error}"))?;
-        clipboard
-            .set_text(text)
-            .map_err(|error| format!("写入剪贴板失败：{error}"))
+        {
+            return crate::windows_native::write_clipboard_text(&text);
+        }
+        #[cfg(not(windows))]
+        {
+            #[cfg(target_os = "macos")]
+            crate::macos_native::wait_clipboard_restored();
+            let mut clipboard =
+                arboard::Clipboard::new().map_err(|error| format!("打开剪贴板失败：{error}"))?;
+            clipboard
+                .set_text(text)
+                .map_err(|error| format!("写入剪贴板失败：{error}"))
+        }
     })
     .await
     .map_err(|error| format!("剪贴板任务失败：{error}"))?

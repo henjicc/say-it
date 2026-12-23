@@ -497,6 +497,12 @@ pub struct Studio {
     pub output: Signal<Option<(crate::delivery::Target, crate::delivery::Origin)>>,
     #[cfg(windows)]
     previous: Stored<Option<crate::delivery::Previous>>,
+    #[cfg(windows)]
+    external_clipboard_fallback: Stored<bool>,
+    #[cfg(windows)]
+    external_notice: Stored<Option<String>>,
+    #[cfg(windows)]
+    external_ask_followup: Stored<bool>,
     pub recording_key: Signal<Option<usize>>,
 
     tx: Stored<tokio::sync::mpsc::UnboundedSender<Update>>,
@@ -855,6 +861,12 @@ impl Studio {
             output: signal(None),
             #[cfg(windows)]
             previous: stored(None),
+            #[cfg(windows)]
+            external_clipboard_fallback: stored(false),
+            #[cfg(windows)]
+            external_notice: stored(None),
+            #[cfg(windows)]
+            external_ask_followup: stored(false),
             recording_key: signal(None),
             installed,
             downloads,
@@ -1382,16 +1394,29 @@ impl Studio {
                     .profiles
                     .iter()
                     .any(|p| p.enabled && p.has_matchers()));
+        #[cfg(windows)]
+        let external_ask = self.external_ask_followup.replace(false);
+        #[cfg(not(windows))]
+        let external_ask = false;
         if !defer_external_check
             && let Err(reason) = job_settings.check_source(page, &source)
         {
             self.voice.replace(None);
             #[cfg(windows)]
             {
+                let was_external = self.output.get_untracked().is_some() || external_ask;
                 self.output.set(None);
+                if external_ask {
+                    self.pending_ask_targets.replace(None);
+                }
                 if self.answer.with(|c| c.active()) {
                     self.answer
                         .with(|c| c.complete(self, &Err(reason.into()), false));
+                    return;
+                }
+                if was_external && !self.preview {
+                    crate::indicator::show_notice(&job_settings, reason);
+                    return;
                 }
             }
             self.message.set(reason.into());
@@ -1442,11 +1467,28 @@ impl Studio {
                 self.trials[*tab].result.set(String::new());
                 self.trial.set(Some(*tab))
             }
-            let tab = self.tab.get_untracked();
-            #[cfg(windows)]
-            let tab = match self.output.get_untracked() {
-                Some((_, crate::delivery::Origin::Assistant(i))) => i,
-                _ => tab,
+            let tab = match &source {
+                Source::Text(Task::Translate, _) => 0,
+                Source::Text(Task::Edit, _) => 1,
+                Source::Text(Task::Ask, _) => 2,
+                _ => {
+                    let current = if self.page.get_untracked() == Page::Assistant {
+                        self.tab.get_untracked().min(self.responses.len() - 1)
+                    } else {
+                        0
+                    };
+                    #[cfg(windows)]
+                    {
+                        match self.output.get_untracked() {
+                            Some((_, crate::delivery::Origin::Assistant(i))) => i,
+                            _ => current,
+                        }
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        current
+                    }
+                }
             };
             #[cfg(windows)]
             let follow_up = self.answer.with(|chat| chat.active());
@@ -1456,13 +1498,24 @@ impl Studio {
             if trial.is_none() && !follow_up && matches!(source, Source::Text(..)) {
                 #[cfg(windows)]
                 if let Source::Text(Task::Ask, question) = &source {
-                    self.answer.with(|chat| chat.manual(self, question));
+                    if let Err(err) = self.answer.with(|chat| chat.manual(self, question)) {
+                        if external_ask {
+                            if !self.preview {
+                                crate::indicator::show_notice(&job_settings, &err);
+                            }
+                        } else {
+                            self.message.set(err);
+                        }
+                        return;
+                    }
                 } else {
                     self.pending_ask_targets.replace(None);
                 }
-                self.pending_input.replace(false);
-                if tab == 1 {
-                    self.pending_command.replace(false);
+                if !external_ask {
+                    self.pending_input.replace(false);
+                    if tab == 1 {
+                        self.pending_command.replace(false);
+                    }
                 }
             }
         }
@@ -1475,12 +1528,21 @@ impl Studio {
             } else {
                 None
             });
+        #[cfg(windows)]
+        let external_start = self.output.get_untracked().is_some() || external_ask;
+        #[cfg(not(windows))]
+        let external_start = false;
         self.waveform.replace(Vec::new());
+        self.cues.with(Vec::clear);
         self.recent.replace(CaptionBuffer::default());
         self.pending_dictation_audio.replace(Vec::new());
         self.pending_smart_trace.replace(None);
         #[cfg(windows)]
-        self.pending_draft_observe.replace(None);
+        {
+            self.pending_draft_observe.replace(None);
+            self.external_clipboard_fallback.replace(false);
+            self.external_notice.replace(None);
+        }
         if page == Page::Dictation {
             self.cancel_draft_observer();
         }
@@ -1497,7 +1559,7 @@ impl Studio {
             _ => page.name(),
         });
         self.live_caption.set(String::new());
-        if page == Page::Dictation {
+        if page == Page::Dictation && !external_start {
             self.trying.set(true)
         }
         if page == Page::Captions && activity == Activity::Mic {
@@ -1517,7 +1579,9 @@ impl Studio {
             &format!("start page={} activity={activity:?}", page.name()),
             None,
         );
-        self.message.set(String::new());
+        if !external_start {
+            self.message.set(String::new());
+        }
         self.partial.set(String::new());
         self.status.set("准备中".into());
         self.elapsed.set(0);
@@ -1804,18 +1868,34 @@ impl Studio {
             event
         };
         #[cfg(windows)]
-        let external = !self.preview && self.output.get_untracked().is_some();
+        let external_job = self.output.get_untracked().is_some();
+        #[cfg(not(windows))]
+        let external_job = false;
+        #[cfg(windows)]
+        let external = !self.preview && external_job;
         #[cfg(windows)]
         if external {
             match &event {
-                Update::Complete(result) => crate::indicator::finish(
-                    (result.is_err() && !self.cancelled()).then_some(crate::i18n::tr3(
-                        "语音输入失败，请查看主窗口",
-                        "語音輸入失敗，請查看主視窗",
-                        "Voice input failed. Check the main window.",
-                    )),
-                ),
-                Update::Assistant(_) => crate::indicator::finish(None),
+                Update::Complete(Ok(_)) => {
+                    let fallback = self.external_clipboard_fallback.replace(false);
+                    let notice = self.external_notice.replace(None);
+                    if fallback {
+                        crate::indicator::finish_fallback();
+                    } else {
+                        crate::indicator::finish(notice.as_deref());
+                    }
+                }
+                Update::Complete(Err(err)) => {
+                    self.external_clipboard_fallback.replace(false);
+                    self.external_notice.replace(None);
+                    let show = !self.cancelled() && !err.starts_with("已取消");
+                    crate::indicator::finish(show.then_some(err.as_str()));
+                }
+                Update::Assistant(_) => {
+                    self.external_clipboard_fallback.replace(false);
+                    self.external_notice.replace(None);
+                    crate::indicator::finish(None);
+                }
                 _ => crate::indicator::update(page, &event),
             }
         }
@@ -1838,6 +1918,10 @@ impl Studio {
                 }
             }
             #[cfg(windows)]
+            Update::ClipboardFallback => {
+                self.external_clipboard_fallback.replace(true);
+            }
+            #[cfg(windows)]
             Update::AskTargets { screen, insert } => {
                 if !self.exiting.get() && !self.cancelled() {
                     self.pending_ask_targets.replace(Some((screen, insert)));
@@ -1848,7 +1932,7 @@ impl Studio {
                 use crate::engine::intent::AssistantOutput;
                 self.cues.with(Vec::clear);
                 self.tools.finish(match reply {
-                    AssistantOutput::Definition(_) => "成功",
+                    AssistantOutput::Definition(_) | AssistantOutput::Ask(_) => "成功",
                     AssistantOutput::Review { .. } => "待确认",
                 });
                 self.busy.set(None);
@@ -1865,6 +1949,11 @@ impl Studio {
                     return;
                 }
                 match reply {
+                    AssistantOutput::Ask(question) => {
+                        self.external_ask_followup.replace(external_job);
+                        self.start(Page::Assistant, Source::Text(Task::Ask, question));
+                        return;
+                    }
                     AssistantOutput::Definition(answer) => {
                         self.pending_ask_targets.replace(None);
                         self.responses[2].replace(answer.clone());
@@ -1954,7 +2043,14 @@ impl Studio {
                     }
                 })
             }
-            Update::Notice(message) => self.message.set(message),
+            Update::Notice(message) => {
+                #[cfg(windows)]
+                if external_job {
+                    self.external_notice.replace(Some(message));
+                    return;
+                }
+                self.message.set(message);
+            }
             Update::DictationAudio(pcm) => {
                 self.pending_dictation_audio.replace(pcm);
             }
@@ -2063,12 +2159,18 @@ impl Studio {
             Update::Partial(text) => {
                 #[cfg(windows)]
                 if external {
-                    // 当本次还没有落定的句子时，草稿仍可能是上次的试说内容。
-                    if page == Page::Dictation && self.cues.with(|items| !items.is_empty()) {
-                        doc.text.with_untracked(|confirmed| crate::indicator::text(confirmed, &text));
+                    let confirmed = if page == Page::Dictation {
+                        self.cues.with(|items| {
+                            items
+                                .iter()
+                                .map(|c| c.text.as_str())
+                                .collect::<Vec<_>>()
+                                .join(" ")
+                        })
                     } else {
-                        crate::indicator::text("", &text);
-                    }
+                        String::new()
+                    };
+                    crate::indicator::text(&confirmed, &text);
                 }
                 #[cfg(windows)]
                 if page == Page::Assistant {
@@ -2090,30 +2192,39 @@ impl Studio {
             }
             Update::Sentence(cue, words) => {
                 self.partial.set(String::new());
-                if self.cues.with(|v| v.is_empty()) {
-                    doc.replace(String::new());
-                    doc.recording.update(|r| r.file = self.source_file.get());
-                }
-                if page == Page::Captions {
-                    self.show_caption(|buffer| {
-                        buffer.partial.clear();
-                        CaptionBuffer::push(&mut buffer.completed, cue.start, cue.text.clone())
-                    });
-                }
-                doc.text.update(|text| {
-                    if !text.is_empty() {
-                        text.push(if page == Page::Dictation { ' ' } else { '\n' })
+                if !external_job {
+                    if self.cues.with(|v| v.is_empty()) {
+                        doc.replace(String::new());
+                        doc.recording.update(|r| r.file = self.source_file.get());
                     }
-                    text.push_str(&cue.text);
-                });
-                if page == Page::Captions && activity == Activity::File {
-                    doc.recording.update(|r| r.words.push(words));
-                }
-                #[cfg(windows)]
-                if external {
-                    doc.text.with_untracked(|confirmed| crate::indicator::text(confirmed, ""));
+                    if page == Page::Captions {
+                        self.show_caption(|buffer| {
+                            buffer.partial.clear();
+                            CaptionBuffer::push(&mut buffer.completed, cue.start, cue.text.clone())
+                        });
+                    }
+                    doc.text.update(|text| {
+                        if !text.is_empty() {
+                            text.push(if page == Page::Dictation { ' ' } else { '\n' })
+                        }
+                        text.push_str(&cue.text);
+                    });
+                    if page == Page::Captions && activity == Activity::File {
+                        doc.recording.update(|r| r.words.push(words));
+                    }
                 }
                 self.cues.with(|v| v.push(cue));
+                #[cfg(windows)]
+                if external {
+                    let confirmed = self.cues.with(|items| {
+                        items
+                            .iter()
+                            .map(|c| c.text.as_str())
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    });
+                    crate::indicator::text(&confirmed, "");
+                }
             }
             Update::Recorded(..) | Update::Complete(_) if self.exiting.get() => {
                 self.busy.set(None);
@@ -2210,15 +2321,7 @@ impl Studio {
                         .as_ref()
                         .and_then(|(target, _)| target.app_name())
                         .unwrap_or_default();
-                    let external = external_output.is_some();
                     self.output.set(None);
-                    if external && page == Page::Assistant && self.try_go(Page::Assistant) {
-                        self.tab.set(self.job_tab.get());
-                        self.more.set(true);
-                        if result.is_err() || !self.message.get_untracked().is_empty() {
-                            crate::studio_window(self)
-                        }
-                    }
                     app
                 };
                 #[cfg(not(windows))]
@@ -2279,6 +2382,7 @@ impl Studio {
                                 if cancelled { "已取消" } else { "失败" },
                                 String::new(),
                                 target_app,
+                                external_job,
                             );
                             self.message.set(e)
                         }
@@ -2297,24 +2401,26 @@ impl Studio {
                             ),
                             Some(&text),
                         );
-                        if page == Page::Transcript && activity == Activity::Processing {
-                            doc.recording.update(|r| r.summary = text.clone());
-                        } else if page == Page::Assistant {
-                            doc.replace(text.clone())
-                        } else {
-                            if page == Page::Captions && activity == Activity::Processing {
-                                doc.previous.set(Some(doc.snapshot()));
+                        if !external_job {
+                            if page == Page::Transcript && activity == Activity::Processing {
+                                doc.recording.update(|r| r.summary = text.clone());
+                            } else if page == Page::Assistant {
+                                doc.replace(text.clone())
                             } else {
-                                doc.original.set(if page == Page::Dictation {
-                                    doc.text.get_untracked()
+                                if page == Page::Captions && activity == Activity::Processing {
+                                    doc.previous.set(Some(doc.snapshot()));
                                 } else {
-                                    text.clone()
-                                });
+                                    doc.original.set(if page == Page::Dictation {
+                                        doc.text.get_untracked()
+                                    } else {
+                                        text.clone()
+                                    });
+                                }
+                                doc.text.set(text.clone());
                             }
-                            doc.text.set(text.clone());
                         }
                         if align.is_none() {
-                            self.remember_with_app("已完成", text, target_app)
+                            self.remember_with_app("已完成", text, target_app, external_job)
                         }
                     }
                     Err(e) => {
@@ -2331,8 +2437,10 @@ impl Studio {
                             &format!("end page={} status={status_kind} err={e}", page.name()),
                             None,
                         );
-                        self.remember_with_app(status_kind, String::new(), target_app);
-                        self.message.set(e)
+                        self.remember_with_app(status_kind, String::new(), target_app, external_job);
+                        if !external_job {
+                            self.message.set(e)
+                        }
                     }
                 }
                 if activity != Activity::Processing
@@ -2360,19 +2468,46 @@ impl Studio {
     }
 
     fn remember(self, status: &'static str, text: String) {
-        self.remember_with_app(status, text, String::new())
+        self.remember_with_app(status, text, String::new(), false)
     }
 
-    fn remember_with_app(self, status: &'static str, text: String, app_name: String) {
+    fn remember_with_app(
+        self,
+        status: &'static str,
+        text: String,
+        app_name: String,
+        external_job: bool,
+    ) {
         let kind = self.task_name.get();
         let dictation = kind == Page::Dictation.name();
         let audio_pcm = self.pending_dictation_audio.replace(Vec::new());
         let smart_trace = self.pending_smart_trace.replace(None);
         #[cfg(windows)]
         let draft_obs = self.pending_draft_observe.replace(None);
+        let session_raw = if dictation {
+            let from_cues = self.cues.with(|items| {
+                items
+                    .iter()
+                    .map(|c| c.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            });
+            if !from_cues.is_empty() {
+                from_cues
+            } else if !external_job {
+                self.draft.original.get_untracked()
+            } else {
+                String::new()
+            }
+        } else {
+            String::new()
+        };
         if dictation && status == "已完成" {
-            let raw = self.draft.original.get_untracked();
-            let counted = if !raw.is_empty() { &raw } else { &text };
+            let counted = if !session_raw.is_empty() {
+                &session_raw
+            } else {
+                &text
+            };
             self.history
                 .record_usage(counted, self.elapsed.get_untracked(), self.can_save);
         }
@@ -2393,9 +2528,8 @@ impl Studio {
             if dictation && status == "已完成" {
                 record.spoken_ms = self.elapsed.get_untracked();
                 record.app_name = app_name;
-                let raw = self.draft.original.get_untracked();
-                if raw != record.text {
-                    record.source = raw
+                if !session_raw.is_empty() && session_raw != record.text {
+                    record.source = session_raw;
                 }
                 if persisted && save_audio && !audio_pcm.is_empty() {
                     if let Some(wav) = crate::history::save_history_wav(record.id, &audio_pcm) {
@@ -2985,7 +3119,7 @@ mod tests {
                     .insert(Task::Ask.usage().into(), "example".into());
             });
             s.busy.set(Some((Page::Assistant, Activity::Processing)));
-            s.answer.with(|c| c.manual(s, "测试问题"));
+            s.answer.with(|c| c.manual(s, "测试问题").unwrap());
             s.interrupt_answer().unwrap();
             assert!(s.answer.with(|c| c.resume(s)).is_ok());
             s.prefs.update(|p| p.services[0].model = "another".into());
@@ -3302,5 +3436,71 @@ mod tests {
             assert!(doc.recording.with(|r| *r == Recording::default()));
         });
         owner.dispose();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn external_dictation_keeps_main_window_message_and_trial_draft_isolated() {
+        static FINISHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        #[component]
+        fn ExternalIsolationProbe() -> impl IntoElement {
+            let s = Studio::new(false);
+            s.draft.replace("试说区原草稿".into());
+            let ext = crate::delivery::Target::for_test(9999, 0x1001);
+
+            // 1. 外部听写流式分句、走剪贴板回退或携带运行期提示时，不得污染主窗红色横幅，也不得清空或覆盖试说区草稿。
+            s.output.set(Some((ext, crate::delivery::Origin::Shortcut)));
+            s.busy.set(Some((Page::Dictation, Activity::Mic)));
+            s.receive(Update::Partial("正在说".into()));
+            s.receive(Update::Sentence(
+                Cue {
+                    start: 0,
+                    end: 600,
+                    text: "第一句".into(),
+                    speaker: None,
+                },
+                vec![],
+            ));
+            assert_eq!(s.draft.text.get_untracked(), "试说区原草稿");
+            s.receive(Update::Notice("在线润色失败，已使用识别结果".into()));
+            s.receive(Update::ClipboardFallback);
+            s.receive(Update::Complete(Ok("外部输入框结果".into())));
+            assert_eq!(s.message.get_untracked(), "");
+            assert_eq!(s.draft.text.get_untracked(), "试说区原草稿");
+
+            // 2. 外部听写未识别到语音时，同样只在悬浮胶囊提示，不在主窗口挂红条。
+            s.output.set(Some((ext, crate::delivery::Origin::Shortcut)));
+            s.busy.set(Some((Page::Dictation, Activity::Mic)));
+            s.receive(Update::Complete(Err("没有识别到语音".into())));
+            assert_eq!(s.message.get_untracked(), "");
+            assert_eq!(s.draft.text.get_untracked(), "试说区原草稿");
+            assert_eq!(
+                crate::indicator::truncate_notice("没有识别到语音"),
+                "未识别到内容"
+            );
+
+            // 3. 主窗口内部试说仍正常更新试说区与主窗提示。
+            s.busy.set(Some((Page::Dictation, Activity::Mic)));
+            s.receive(Update::Complete(Ok("窗口内试说结果".into())));
+            assert_eq!(s.draft.text.get_untracked(), "窗口内试说结果");
+
+            // 4. 主窗口停留在 tab=7（如专业模式输入法分区）时，外部助手提问仍绑定合法槽位且在未配置模型时不污染主窗红条。
+            s.tab.set(7);
+            s.output
+                .set(Some((ext, crate::delivery::Origin::Assistant(2))));
+            s.busy.set(Some((Page::Assistant, Activity::Mic)));
+            s.receive(Update::Assistant(
+                crate::engine::intent::AssistantOutput::Ask("这段代码做什么".into()),
+            ));
+            assert!(s.job_tab.get() < s.responses.len());
+            assert_eq!(s.message.get_untracked(), "");
+
+            FINISHED.store(true, Ordering::Release);
+            view()
+        }
+        let mut core = nsh_core::Core::new(nsh_core::ApproxTextEngine, size(px(1060.), px(720.)));
+        core.mount_root(&nsh_core::element::Root::new::<ExternalIsolationProbe>(|| ()));
+        core.commit().expect("离屏验证外部听写隔离");
+        assert!(FINISHED.load(Ordering::Acquire));
     }
 }

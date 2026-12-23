@@ -1807,10 +1807,7 @@ pub fn assistant(s: Studio, id: usize) -> View {
         let external = delivery::Origin::Assistant(id).enabled(s);
         #[cfg(not(windows))]
         let external = false;
-        let automatic = external
-            && !s
-                .prefs
-                .with(|p| p.uses_service(engine::Task::assistant(id).expect("助手任务")));
+        let automatic = external;
         untracked(|| assistant_scene(s, id, &key, external, automatic))
     }))
 }

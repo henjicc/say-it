@@ -12,8 +12,15 @@ use sayit_overlay_core::{
     spec::{OverlaySpec, Placement},
     window::PlacementAnchor,
 };
-use std::sync::{Mutex, Weak, atomic::Ordering};
+use std::sync::{
+    Mutex, Weak,
+    atomic::{AtomicU64, Ordering},
+};
+use std::time::Duration;
 use windows::Win32::{Foundation::POINT, UI::WindowsAndMessaging::GetCursorPos};
+
+const CLIPBOARD_FALLBACK_NOTICE_MS: u64 = 3200;
+static SESSION_EPOCH: AtomicU64 = AtomicU64::new(0);
 
 struct Controls {
     stop: Weak<Stop>,
@@ -61,19 +68,50 @@ fn style(p: &Preferences) -> Command {
     }
 }
 
+pub fn truncate_notice(error: &str) -> String {
+    let normalized = if error.trim() == "没有识别到语音" {
+        crate::i18n::tr3("未识别到内容", "未辨識到內容", "No speech detected")
+    } else {
+        error
+    };
+    let first_line = normalized.lines().next().unwrap_or("").trim();
+    const MAX: usize = 72;
+    if first_line.chars().count() > MAX {
+        let mut s: String = first_line.chars().take(MAX).collect();
+        s.push('…');
+        s
+    } else {
+        first_line.to_owned()
+    }
+}
+
+fn prepare_anchor(p: &Preferences) -> Option<PlacementAnchor> {
+    let mut point = POINT::default();
+    (p.indicator_cursor && unsafe { GetCursorPos(&mut point) }.is_ok())
+        .then(|| PlacementAnchor::new(point.x, point.y))
+}
+
 pub fn begin(job: &Job) {
     let p = &job.settings;
+    SESSION_EPOCH.fetch_add(1, Ordering::AcqRel);
     *CONTROLS.lock().unwrap_or_else(|e| e.into_inner()) = Some(Controls {
         stop: std::sync::Arc::downgrade(&job.stop),
         cancel: std::sync::Arc::downgrade(&job.cancel),
     });
-    let mut point = POINT::default();
-    let anchor = (p.indicator_cursor && unsafe { GetCursorPos(&mut point) }.is_ok())
-        .then(|| PlacementAnchor::new(point.x, point.y));
+    let anchor = prepare_anchor(p);
     host::post::<Capsule>(style(p));
     host::post::<Capsule>(Command::SetCursorAnchor(anchor));
     host::post::<Capsule>(Command::Prepare);
     host::post::<Capsule>(Command::SetState(IndicatorState::Recording));
+}
+
+pub fn show_notice(p: &Preferences, message: &str) {
+    SESSION_EPOCH.fetch_add(1, Ordering::AcqRel);
+    let anchor = prepare_anchor(p);
+    host::post::<Capsule>(style(p));
+    host::post::<Capsule>(Command::SetCursorAnchor(anchor));
+    host::post::<Capsule>(Command::Prepare);
+    host::post::<Capsule>(Command::ShowNotice(truncate_notice(message)));
 }
 
 pub fn finish(notice: Option<&str>) {
@@ -83,10 +121,31 @@ pub fn finish(notice: Option<&str>) {
         .take()
         .is_some()
     {
+        SESSION_EPOCH.fetch_add(1, Ordering::AcqRel);
         host::post_if_started::<Capsule>(match notice {
-            Some(error) => Command::ShowNotice(error.to_owned()),
+            Some(error) => Command::ShowNotice(truncate_notice(error)),
             None => Command::Hide,
         });
+    }
+}
+
+pub fn finish_fallback() {
+    if CONTROLS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+        .is_some()
+    {
+        let epoch = SESSION_EPOCH.fetch_add(1, Ordering::AcqRel) + 1;
+        host::post_if_started::<Capsule>(Command::SetState(IndicatorState::Fallback));
+        let _ = std::thread::Builder::new()
+            .name("sayit-indicator-fallback".into())
+            .spawn(move || {
+                std::thread::sleep(Duration::from_millis(CLIPBOARD_FALLBACK_NOTICE_MS));
+                if SESSION_EPOCH.load(Ordering::Acquire) == epoch {
+                    host::post_if_started::<Capsule>(Command::Hide);
+                }
+            });
     }
 }
 

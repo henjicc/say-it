@@ -1,18 +1,116 @@
-//! 仅在用户主动触发听写时记录本次输入目标。写入前必须复核原控件及选区。
+//! 外部窗口听写与助手文本交付：对齐正式版焦点校验（仅拦截密码框与已确认的非输入/只读控件，
+//! 对未暴露 ValuePattern/TextPattern 的 Electron/Chromium/自绘编辑器保守放行）与剪贴板兜底。
 use super::*;
 use crate::engine::{Event, Job};
 use std::sync::atomic::Ordering;
-use windows::Win32::{
-    System::Com::{
-        CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
-        CoUninitialize,
+use std::time::{Duration, Instant};
+use windows::{
+    Win32::{
+        Foundation::{BOOL, HWND, POINT, RECT},
+        System::Com::{
+            CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+            CoUninitialize,
+        },
+        UI::{
+            Accessibility::{
+                CUIAutomation, CUIAutomation8, IUIAutomation, IUIAutomation2, IUIAutomationElement,
+                IUIAutomationTextEditPattern, IUIAutomationTextPattern, IUIAutomationTextPattern2,
+                IUIAutomationTextRange, IUIAutomationValuePattern, TextPatternRangeEndpoint_Start,
+                TextUnit_Character, UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId,
+                UIA_CONTROLTYPE_ID, UIA_DataItemControlTypeId, UIA_EditControlTypeId,
+                UIA_HeaderControlTypeId, UIA_HeaderItemControlTypeId, UIA_HyperlinkControlTypeId,
+                UIA_ImageControlTypeId, UIA_IsReadOnlyAttributeId, UIA_ListControlTypeId,
+                UIA_ListItemControlTypeId, UIA_MenuBarControlTypeId, UIA_MenuControlTypeId,
+                UIA_MenuItemControlTypeId, UIA_PaneControlTypeId, UIA_RadioButtonControlTypeId,
+                UIA_ScrollBarControlTypeId, UIA_SeparatorControlTypeId, UIA_SliderControlTypeId,
+                UIA_SplitButtonControlTypeId, UIA_StatusBarControlTypeId, UIA_TabItemControlTypeId,
+                UIA_TableControlTypeId, UIA_TextEditPatternId, UIA_TextPattern2Id,
+                UIA_TextPatternId, UIA_ThumbControlTypeId, UIA_TitleBarControlTypeId,
+                UIA_ToolBarControlTypeId, UIA_TreeControlTypeId, UIA_TreeItemControlTypeId,
+                UIA_ValuePatternId, UIA_WindowControlTypeId,
+            },
+            WindowsAndMessaging::{
+                GUI_CARETBLINKING, GUITHREADINFO, GWL_EXSTYLE, GetCursorPos, GetForegroundWindow as WinGetForegroundWindow,
+                GetGUIThreadInfo as WinGetGUIThreadInfo, GetWindowLongPtrW, GetWindowRect,
+                GetWindowThreadProcessId as WinGetWindowThreadProcessId, IsHungAppWindow, IsIconic,
+                IsWindow, SetForegroundWindow, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+            },
+        },
     },
-    UI::Accessibility::{
-        CUIAutomation8, IUIAutomation2, IUIAutomationElement, IUIAutomationTextPattern,
-        IUIAutomationTextRange, IUIAutomationValuePattern, TextPatternRangeEndpoint_Start,
-        TextUnit_Character, UIA_EditControlTypeId, UIA_TextPatternId, UIA_ValuePatternId,
-    },
+    core::Interface,
 };
+
+const UIA_TIMEOUT_MS: u32 = 400;
+const MODIFIER_RELEASE_WAIT: Duration = Duration::from_millis(250);
+const MODIFIER_RELEASE_POLL: Duration = Duration::from_millis(10);
+const RAPID_CLICK_ANCESTOR_DEPTH: usize = 3;
+const RAPID_CLICK_RECT_TOLERANCE_PX: i32 = 8;
+const HIDDEN_PROXY_MAX_SIDE_PX: i32 = 12;
+
+/// 能确定不是输入框的纯交互控件；窗口、面板、文档、分组、文本、组合框与自定义控件中
+/// 可能承载自绘编辑器或终端（如 Electron/Chromium contenteditable、Monaco、TermControl），不判为不可输入。
+const NON_INPUT_CONTROL_TYPES: [UIA_CONTROLTYPE_ID; 19] = [
+    UIA_ButtonControlTypeId,
+    UIA_CheckBoxControlTypeId,
+    UIA_DataItemControlTypeId,
+    UIA_HeaderItemControlTypeId,
+    UIA_HyperlinkControlTypeId,
+    UIA_ImageControlTypeId,
+    UIA_ListControlTypeId,
+    UIA_ListItemControlTypeId,
+    UIA_MenuControlTypeId,
+    UIA_MenuItemControlTypeId,
+    UIA_RadioButtonControlTypeId,
+    UIA_ScrollBarControlTypeId,
+    UIA_SliderControlTypeId,
+    UIA_SplitButtonControlTypeId,
+    UIA_TabItemControlTypeId,
+    UIA_TableControlTypeId,
+    UIA_ToolBarControlTypeId,
+    UIA_TreeControlTypeId,
+    UIA_TreeItemControlTypeId,
+];
+
+const RAPID_CLICK_CHROME_CONTROL_TYPES: [UIA_CONTROLTYPE_ID; 6] = [
+    UIA_HeaderControlTypeId,
+    UIA_MenuBarControlTypeId,
+    UIA_SeparatorControlTypeId,
+    UIA_StatusBarControlTypeId,
+    UIA_ThumbControlTypeId,
+    UIA_TitleBarControlTypeId,
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TargetInjectionCheck {
+    pub is_sensitive: bool,
+    /// `Some(true)` 可输入，`Some(false)` 确定不可输入，`None` 无法判断（保守放行）。
+    pub editable: Option<bool>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InputHitEditability {
+    Editable,
+    NotEditable,
+    Unknown,
+}
+
+fn validate_injection_target(check: TargetInjectionCheck) -> Result<(), &'static str> {
+    if check.is_sensitive {
+        return Err("当前焦点是安全输入框");
+    }
+    if check.editable == Some(false) {
+        return Err("当前焦点不在输入框内");
+    }
+    Ok(())
+}
+
+fn should_trigger_rapid_click_input(verdict: InputHitEditability, cursor_is_ibeam: bool) -> bool {
+    match verdict {
+        InputHitEditability::Editable => true,
+        InputHitEditability::NotEditable => false,
+        InputHitEditability::Unknown => cursor_is_ibeam,
+    }
+}
 
 pub fn local_window() -> bool {
     let mut pid = 0;
@@ -21,25 +119,232 @@ pub fn local_window() -> bool {
     }
     pid == std::process::id()
 }
-struct Apartment;
-impl Drop for Apartment {
-    fn drop(&mut self) {
-        unsafe { CoUninitialize() }
+
+fn is_own_overlay_window(window: HWND, process_id: u32) -> bool {
+    if process_id != std::process::id() {
+        return false;
+    }
+    let ex_style = unsafe { GetWindowLongPtrW(window, GWL_EXSTYLE) } as u32;
+    (ex_style & (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0)) != 0
+}
+
+struct ComGuard(bool);
+impl ComGuard {
+    fn init() -> Self {
+        Self(unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() })
     }
 }
-fn editable(client: &IUIAutomation2, target: Target) -> Option<IUIAutomationElement> {
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
+fn create_uia_client() -> Option<IUIAutomation> {
+    unsafe {
+        if let Ok(automation2) =
+            CoCreateInstance::<_, IUIAutomation2>(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)
+        {
+            let _ = automation2.SetTransactionTimeout(UIA_TIMEOUT_MS);
+            let _ = automation2.SetConnectionTimeout(UIA_TIMEOUT_MS);
+            if let Ok(automation) = automation2.cast::<IUIAutomation>() {
+                return Some(automation);
+            }
+        }
+        CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()
+    }
+}
+
+fn target_is_hung(target: Target) -> bool {
+    let window = HWND(target.window as *mut _);
+    !window.0.is_null() && unsafe { IsHungAppWindow(window).as_bool() }
+}
+
+fn target_window_has_win32_caret(target: Target) -> bool {
+    let window = HWND(target.window as *mut _);
+    if window.0.is_null() {
+        return false;
+    }
+    let thread_id = unsafe { WinGetWindowThreadProcessId(window, None) };
+    if thread_id == 0 {
+        return false;
+    }
+    let mut info = GUITHREADINFO {
+        cbSize: size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    if unsafe { WinGetGUIThreadInfo(thread_id, &mut info).is_err() } {
+        return false;
+    }
+    if info.hwndCaret.0.is_null() || info.hwndCaret != info.hwndFocus {
+        return false;
+    }
+    let blinking = (info.flags.0 & GUI_CARETBLINKING.0) != 0;
+    let has_rect = info.rcCaret.right > info.rcCaret.left || info.rcCaret.bottom > info.rcCaret.top;
+    blinking || has_rect
+}
+
+fn live_focus_child_pid(window: HWND) -> Option<u32> {
+    if window.0.is_null() {
+        return None;
+    }
+    let thread_id = unsafe { WinGetWindowThreadProcessId(window, None) };
+    if thread_id == 0 {
+        return None;
+    }
+    let mut info = GUITHREADINFO {
+        cbSize: size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    unsafe { WinGetGUIThreadInfo(thread_id, &mut info).ok()? };
+    if info.hwndFocus.0.is_null() {
+        return None;
+    }
+    let mut pid = 0u32;
+    unsafe { WinGetWindowThreadProcessId(info.hwndFocus, Some(&mut pid)) };
+    (pid != 0).then_some(pid)
+}
+
+fn focused_process_matches(target: Target, focused_process_id: i32) -> bool {
+    if focused_process_id <= 0 {
+        return false;
+    }
+    let focused_pid = focused_process_id as u32;
+    if focused_pid == target.process {
+        return true;
+    }
+    if target.focus != 0 {
+        let mut init_focus_pid = 0u32;
+        unsafe {
+            WinGetWindowThreadProcessId(HWND(target.focus as *mut _), Some(&mut init_focus_pid));
+        }
+        if init_focus_pid == focused_pid {
+            return true;
+        }
+    }
+    let window = HWND(target.window as *mut _);
+    if live_focus_child_pid(window) == Some(focused_pid) {
+        return true;
+    }
+    let (resolved_pid, _) = crate::context::resolve_window_pid_and_name(window);
+    resolved_pid != 0 && resolved_pid == focused_pid
+}
+
+fn focused_element_editability(target: Target, focused: &IUIAutomationElement) -> Option<bool> {
+    unsafe {
+        if !focused.CurrentIsEnabled().ok()?.as_bool() {
+            return Some(false);
+        }
+        let control_type = focused.CurrentControlType().ok()?;
+        if NON_INPUT_CONTROL_TYPES.contains(&control_type) {
+            return Some(false);
+        }
+        if let Ok(pattern) =
+            focused.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+        {
+            return pattern.CurrentIsReadOnly().ok().map(|ro| !ro.as_bool());
+        }
+        if control_type == UIA_EditControlTypeId {
+            return Some(true);
+        }
+        if focused
+            .GetCurrentPatternAs::<IUIAutomationTextEditPattern>(UIA_TextEditPatternId)
+            .is_ok()
+        {
+            return Some(true);
+        }
+        if let Ok(text2) =
+            focused.GetCurrentPatternAs::<IUIAutomationTextPattern2>(UIA_TextPattern2Id)
+        {
+            let mut is_active = BOOL(0);
+            if let Ok(range) = text2.GetCaretRange(&mut is_active)
+                && is_active.as_bool()
+                && let Ok(attr) = range.GetAttributeValue(UIA_IsReadOnlyAttributeId)
+                && let Ok(read_only) = bool::try_from(&attr)
+                && !read_only
+            {
+                return Some(true);
+            }
+        }
+        if target_window_has_win32_caret(target) {
+            return Some(true);
+        }
+        None
+    }
+}
+
+/// 单次 UIA 焦点探测：同时产出注入安全裁决与可选的焦点控件句柄，避免重复跨进程 COM 查询；
+/// UIA 初始化、焦点读取或 `CurrentIsPassword` 报错/超时一律闭锁返回 `Err`（交由剪贴板兜底），
+/// 仅在确认非密码框后对未暴露 `ValuePattern`/`TextPattern` 的自绘控件返回 `editable: None` 保守放行。
+fn probe_target_uia(
+    target: Target,
+) -> Result<
+    (
+        TargetInjectionCheck,
+        Option<(IUIAutomation, IUIAutomationElement, ComGuard)>,
+    ),
+    &'static str,
+> {
+    if target_is_hung(target) {
+        return Err("目标窗口无响应");
+    }
+    let com = ComGuard::init();
+    let automation = create_uia_client().ok_or("无法初始化 UI Automation")?;
+    unsafe {
+        let focused = automation
+            .GetFocusedElement()
+            .map_err(|_| "无法读取焦点控件")?;
+        let process_id = focused
+            .CurrentProcessId()
+            .map_err(|_| "无法确认焦点控件进程")?;
+        if !focused_process_matches(target, process_id) {
+            return Ok((
+                TargetInjectionCheck {
+                    is_sensitive: false,
+                    editable: None,
+                },
+                None,
+            ));
+        }
+        let is_sensitive = focused
+            .CurrentIsPassword()
+            .map_err(|_| "无法检查焦点控件是否受保护")?
+            .as_bool();
+        if is_sensitive {
+            return Ok((
+                TargetInjectionCheck {
+                    is_sensitive: true,
+                    editable: Some(false),
+                },
+                None,
+            ));
+        }
+        let editable = focused_element_editability(target, &focused);
+        let field = (editable != Some(false)).then_some((automation, focused, com));
+        Ok((
+            TargetInjectionCheck {
+                is_sensitive: false,
+                editable,
+            },
+            field,
+        ))
+    }
+}
+
+fn inspect_target_for_injection(target: Target) -> Result<TargetInjectionCheck, &'static str> {
+    probe_target_uia(target).map(|(check, _)| check)
+}
+
+fn focus_field(client: &IUIAutomation, target: Target) -> Option<IUIAutomationElement> {
     unsafe {
         let field = client.GetFocusedElement().ok()?;
-        if field.CurrentProcessId().ok()? as u32 != target.process
-            || field.CurrentControlType().ok()? != UIA_EditControlTypeId
+        let pid = field.CurrentProcessId().ok()?;
+        if !focused_process_matches(target, pid)
             || field.CurrentIsPassword().ok()?.as_bool()
-            || field
-                .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
-                .and_then(|p| p.CurrentIsReadOnly())
-                .ok()?
-                .as_bool()
-            || !field.CurrentHasKeyboardFocus().ok()?.as_bool()
             || !field.CurrentIsEnabled().ok()?.as_bool()
+            || focused_element_editability(target, &field) == Some(false)
         {
             return None;
         }
@@ -47,20 +352,227 @@ fn editable(client: &IUIAutomation2, target: Target) -> Option<IUIAutomationElem
     }
 }
 
-// UIA 对象只在本次听写的工作线程使用。浏览器的多个输入框可能共用一个 HWND。
-fn inspect(target: Target) -> Option<(IUIAutomation2, IUIAutomationElement, Apartment)> {
+fn inspect_focus_field(target: Target) -> Option<(IUIAutomation, IUIAutomationElement, ComGuard)> {
+    probe_target_uia(target).ok().and_then(|(_, field)| field)
+}
+
+fn rect_contains_with_tolerance(rect: [i32; 4], x: i32, y: i32, tolerance: i32) -> bool {
+    rect[2] > rect[0]
+        && rect[3] > rect[1]
+        && x >= rect[0].saturating_sub(tolerance)
+        && x <= rect[2].saturating_add(tolerance)
+        && y >= rect[1].saturating_sub(tolerance)
+        && y <= rect[3].saturating_add(tolerance)
+}
+
+fn rect_is_hidden_proxy(rect: [i32; 4], window_rect: Option<[i32; 4]>) -> bool {
+    let width = rect[2] - rect[0];
+    let height = rect[3] - rect[1];
+    if width <= HIDDEN_PROXY_MAX_SIDE_PX || height <= HIDDEN_PROXY_MAX_SIDE_PX {
+        return true;
+    }
+    if let Some(window) = window_rect {
+        let disjoint = rect[2] <= window[0]
+            || rect[0] >= window[2]
+            || rect[3] <= window[1]
+            || rect[1] >= window[3];
+        if disjoint {
+            return true;
+        }
+    }
+    false
+}
+
+fn target_window_rect(target: Target) -> Option<[i32; 4]> {
+    let window = HWND(target.window as *mut _);
+    if window.0.is_null() {
+        return None;
+    }
+    let mut rect = RECT::default();
+    unsafe { GetWindowRect(window, &mut rect) }
+        .is_ok()
+        .then_some([rect.left, rect.top, rect.right, rect.bottom])
+}
+
+fn rapid_click_element_editability(element: &IUIAutomationElement) -> Option<bool> {
     unsafe {
-        CoInitializeEx(None, COINIT_MULTITHREADED).ok().ok()?;
-        let apartment = Apartment;
-        let client =
-            CoCreateInstance::<_, IUIAutomation2>(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)
-                .ok()?;
-        client.SetTransactionTimeout(400).ok()?;
-        client.SetConnectionTimeout(400).ok()?;
-        let field = editable(&client, target)?;
-        Some((client, field, apartment))
+        if element.CurrentIsPassword().ok()?.as_bool() {
+            return Some(false);
+        }
+        if !element.CurrentIsEnabled().ok()?.as_bool() {
+            return Some(false);
+        }
+        let control_type = element.CurrentControlType().ok()?;
+        if NON_INPUT_CONTROL_TYPES.contains(&control_type)
+            || RAPID_CLICK_CHROME_CONTROL_TYPES.contains(&control_type)
+        {
+            return Some(false);
+        }
+        if element
+            .GetCurrentPatternAs::<IUIAutomationTextEditPattern>(UIA_TextEditPatternId)
+            .is_ok()
+        {
+            return Some(true);
+        }
+        if let Ok(text2) =
+            element.GetCurrentPatternAs::<IUIAutomationTextPattern2>(UIA_TextPattern2Id)
+        {
+            let mut is_active = BOOL(0);
+            if let Ok(range) = text2.GetCaretRange(&mut is_active)
+                && is_active.as_bool()
+                && let Ok(attr) = range.GetAttributeValue(UIA_IsReadOnlyAttributeId)
+                && let Ok(read_only) = bool::try_from(&attr)
+                && !read_only
+            {
+                return Some(true);
+            }
+        }
+        if let Ok(pattern) =
+            element.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+        {
+            return pattern.CurrentIsReadOnly().ok().map(|ro| !ro.as_bool());
+        }
+        if control_type == UIA_EditControlTypeId {
+            return Some(true);
+        }
+        None
     }
 }
+
+fn resolve_focused_with_shallow_ancestors(
+    automation: &IUIAutomation,
+    focused: &IUIAutomationElement,
+) -> (Option<bool>, Option<IUIAutomationElement>) {
+    match rapid_click_element_editability(focused) {
+        Some(true) => return (Some(true), Some(focused.clone())),
+        Some(false) => return (Some(false), None),
+        None => {}
+    }
+    let Ok(walker) = (unsafe { automation.ControlViewWalker() }) else {
+        return (None, None);
+    };
+    let root = unsafe { automation.GetRootElement() }.ok();
+    let mut current = focused.clone();
+    for _ in 0..RAPID_CLICK_ANCESTOR_DEPTH {
+        let Ok(parent) = (unsafe { walker.GetParentElement(&current) }) else {
+            break;
+        };
+        if let Some(root) = &root
+            && unsafe { automation.CompareElements(&parent, root) }.is_ok_and(|same| same.as_bool())
+        {
+            break;
+        }
+        if unsafe { parent.CurrentControlType() }.ok() == Some(UIA_WindowControlTypeId) {
+            break;
+        }
+        match rapid_click_element_editability(&parent) {
+            Some(true) => return (Some(true), Some(parent)),
+            Some(false) => return (Some(false), None),
+            None => current = parent,
+        }
+    }
+    (None, None)
+}
+
+fn rapid_click_input_verdict(target: Target, position: (i32, i32)) -> InputHitEditability {
+    if target_is_hung(target) {
+        return InputHitEditability::Unknown;
+    }
+    let window_rect = target_window_rect(target);
+    let _com = ComGuard::init();
+    let Some(automation) = create_uia_client() else {
+        return InputHitEditability::Unknown;
+    };
+    let verdict_from = |opt: Option<bool>| match opt {
+        Some(true) => InputHitEditability::Editable,
+        Some(false) => InputHitEditability::NotEditable,
+        None => InputHitEditability::Unknown,
+    };
+    unsafe {
+        let point_el = automation
+            .ElementFromPoint(POINT {
+                x: position.0,
+                y: position.1,
+            })
+            .ok();
+        let point_matches_target = point_el
+            .as_ref()
+            .and_then(|el| el.CurrentProcessId().ok())
+            .is_some_and(|pid| focused_process_matches(target, pid));
+        let point_editability = point_el.as_ref().and_then(rapid_click_element_editability);
+        if point_editability == Some(false) {
+            return InputHitEditability::NotEditable;
+        }
+        let trusted_point = point_matches_target.then_some(point_editability).flatten();
+
+        let Ok(focused) = automation.GetFocusedElement() else {
+            return verdict_from(trusted_point);
+        };
+        let Ok(focused_pid) = focused.CurrentProcessId() else {
+            return verdict_from(trusted_point);
+        };
+        if !focused_process_matches(target, focused_pid) {
+            return verdict_from(trusted_point);
+        }
+        match resolve_focused_with_shallow_ancestors(&automation, &focused) {
+            (Some(false), _) => InputHitEditability::NotEditable,
+            (Some(true), Some(editable_el)) => {
+                let Ok(rect) = editable_el.CurrentBoundingRectangle() else {
+                    return InputHitEditability::Editable;
+                };
+                let el_rect = [rect.left, rect.top, rect.right, rect.bottom];
+                if rect_is_hidden_proxy(el_rect, window_rect) {
+                    let in_window = window_rect.is_none_or(|win| {
+                        rect_contains_with_tolerance(win, position.0, position.1, 0)
+                    });
+                    return if in_window && (point_el.is_none() || point_matches_target) {
+                        InputHitEditability::Editable
+                    } else {
+                        InputHitEditability::NotEditable
+                    };
+                }
+                if rect_contains_with_tolerance(
+                    el_rect,
+                    position.0,
+                    position.1,
+                    RAPID_CLICK_RECT_TOLERANCE_PX,
+                ) || trusted_point == Some(true)
+                {
+                    InputHitEditability::Editable
+                } else {
+                    InputHitEditability::NotEditable
+                }
+            }
+            (Some(true), None) => InputHitEditability::Editable,
+            (None, _) => {
+                let focused_type = focused.CurrentControlType().ok();
+                let is_container = focused_type.is_some_and(|kind| {
+                    kind == UIA_WindowControlTypeId || kind == UIA_PaneControlTypeId
+                });
+                if !is_container
+                    && target_window_has_win32_caret(target)
+                    && let Ok(rect) = focused.CurrentBoundingRectangle()
+                {
+                    let el_rect = [rect.left, rect.top, rect.right, rect.bottom];
+                    if rect_contains_with_tolerance(
+                        el_rect,
+                        position.0,
+                        position.1,
+                        RAPID_CLICK_RECT_TOLERANCE_PX,
+                    ) {
+                        return InputHitEditability::Editable;
+                    }
+                }
+                verdict_from(trusted_point)
+            }
+        }
+    }
+}
+
+fn delivered_text(text: &str) -> &str {
+    text.trim_end_matches(['\r', '\n'])
+}
+
 fn field_value(field: &IUIAutomationElement, max_chars: usize) -> Option<String> {
     unsafe {
         let value = field
@@ -99,22 +611,20 @@ pub(crate) fn spawn_draft_observer(
     let _ = std::thread::Builder::new()
         .name("sayit-draft-observe".into())
         .spawn(move || {
-            let Some((client, _, _apt)) = inspect(target) else {
+            let Some((client, _, _com)) = inspect_focus_field(target) else {
                 return;
             };
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+            let deadline = Instant::now() + Duration::from_secs(120);
             let mut last_edited: Option<String> = None;
-            while std::time::Instant::now() < deadline
-                && epoch.load(Ordering::Acquire) == expected_epoch
-            {
-                std::thread::sleep(std::time::Duration::from_millis(300));
+            while Instant::now() < deadline && epoch.load(Ordering::Acquire) == expected_epoch {
+                std::thread::sleep(Duration::from_millis(300));
                 if epoch.load(Ordering::Acquire) != expected_epoch {
                     return;
                 }
-                if Target::foreground() != Some(target) {
+                if !Target::foreground().is_some_and(|now| now.same_window(target)) {
                     break;
                 }
-                let Some(field) = editable(&client, target) else {
+                let Some(field) = focus_field(&client, target) else {
                     break;
                 };
                 if runtime_id(&field).as_ref() != Some(&field_runtime_id) {
@@ -138,13 +648,8 @@ pub(crate) fn spawn_draft_observer(
                 return;
             }
             if let Some(full) = last_edited {
-                let trimmed = full
-                    .strip_prefix(prefix.as_str())
-                    .unwrap_or(&full);
-                let segment = trimmed
-                    .strip_suffix(suffix.as_str())
-                    .unwrap_or(trimmed)
-                    .trim();
+                let trimmed = full.strip_prefix(prefix.as_str()).unwrap_or(&full);
+                let segment = trimmed.strip_suffix(suffix.as_str()).unwrap_or(trimmed).trim();
                 if !segment.is_empty() && segment != injected.trim() {
                     let _ = tx.send(Event::ObservedDraftEdit {
                         record_id,
@@ -279,7 +784,10 @@ impl Previous {
     }
     fn matches(&self, anchor: &Anchor, text: &str) -> bool {
         use sha2::{Digest, Sha256};
-        self.start == *anchor && self.digest == <[u8; 32]>::from(Sha256::digest(text.as_bytes()))
+        self.start.target.same_window(anchor.target)
+            && self.start.field == anchor.field
+            && self.start.offset == anchor.offset
+            && self.digest == <[u8; 32]>::from(Sha256::digest(text.as_bytes()))
     }
     fn before(
         &self,
@@ -288,7 +796,7 @@ impl Previous {
         caret: &Selection,
     ) -> Result<Selection, &'static str> {
         if !caret.text.is_empty()
-            || target != self.start.target
+            || !target.same_window(self.start.target)
             || runtime_id(field).as_ref() != Some(&self.start.field)
         {
             return Err(NO_SELECTION);
@@ -324,6 +832,37 @@ fn remember(job: &Job, anchor: Option<Anchor>, text: &str) -> Result<(), String>
     Ok(())
 }
 
+fn fallback_to_clipboard(job: &Job, delivered: &str, inject_error: &str) -> Result<bool, String> {
+    if job.cancel.load(Ordering::Acquire) {
+        return Err("已取消处理".into());
+    }
+    match crate::windows_native::write_clipboard_text(delivered) {
+        Ok(()) => {
+            job.tx
+                .send(Event::ClipboardFallback)
+                .map_err(|e| e.to_string())?;
+            Ok(false)
+        }
+        Err(clip_err) => Err(format!("{inject_error}（写入剪贴板失败：{clip_err}）")),
+    }
+}
+
+fn deliver_or_fallback(
+    job: &Job,
+    target: Target,
+    text: &str,
+    allow_reactivate: bool,
+) -> Result<bool, String> {
+    let delivered = delivered_text(text);
+    if delivered.trim().is_empty() {
+        return Err("没有识别到语音".into());
+    }
+    match target.insert_active(job, delivered, allow_reactivate) {
+        Ok(()) => Ok(true),
+        Err(err) => fallback_to_clipboard(job, delivered, &err),
+    }
+}
+
 pub fn assistant(
     mut job: Job,
     target: Target,
@@ -333,16 +872,81 @@ pub fn assistant(
 ) -> Result<Event, String> {
     use engine::Task;
     let task = Task::assistant(tab).ok_or("未知助手操作")?;
-    let session = inspect(target).ok_or("请在支持辅助功能的非密码输入框内使用助手")?;
-    let (client, field, _) = &session;
-    if Target::foreground() != Some(target) {
+    if !Target::foreground().is_some_and(|now| now.same_window(target)) {
         return Err("输入焦点已改变".into());
     }
+    let cancelled = || job.cancel.load(Ordering::Acquire);
+
+    if task == Task::Ask {
+        let uia_probe = probe_target_uia(target).ok();
+        let session = uia_probe.and_then(|(check, field)| {
+            validate_injection_target(check).ok().and(field)
+        });
+        let initial_sel = session
+            .as_ref()
+            .and_then(|(_, field, _)| Selection::read(field).ok());
+        let selected_text = initial_sel
+            .as_ref()
+            .map(|s| s.text.clone())
+            .unwrap_or_default();
+        let spoken = job.run()?;
+        if spoken.trim().is_empty() {
+            return Err("没有识别到语音".into());
+        }
+        if cancelled() {
+            return Err("已取消处理".into());
+        }
+        let (question, _) = Task::Ask.input(selected_text, spoken);
+        let screen =
+            crate::context::screen_target_from_hwnd(target.window as isize, current_cursor_pos());
+        let insert = capture_verified_for_target(target);
+        let _ = job.tx.send(Event::AskTargets { screen, insert });
+        return Ok(Event::Assistant(engine::intent::AssistantOutput::Ask(
+            question,
+        )));
+    }
+
+    if task == Task::Translate {
+        let (check, session) = probe_target_uia(target)?;
+        validate_injection_target(check)?;
+        let initial_sel = session
+            .as_ref()
+            .and_then(|(_, field, _)| Selection::read(field).ok());
+        let anchor = session.as_ref().filter(|_| track).and_then(|(_, field, _)| {
+            Anchor::read(field, target, &initial_sel.as_ref()?.range)
+        });
+        let spoken = job.run()?;
+        if spoken.trim().is_empty() {
+            return Err("没有识别到语音".into());
+        }
+        if cancelled() {
+            return Err("已取消处理".into());
+        }
+        let (text, command) = Task::Translate.input(String::new(), spoken);
+        job.command = command;
+        let result = job.transform(Task::Translate, &text)?;
+        if result.trim().is_empty() {
+            return Err("模型没有返回文字".into());
+        }
+        job.tx
+            .send(Event::Processing(engine::Stage::Output))
+            .map_err(|e| e.to_string())?;
+        if deliver_or_fallback(&job, target, &result, false)? {
+            remember(&job, anchor, delivered_text(&result))?;
+        }
+        return Ok(Event::Complete(Ok(result)));
+    }
+
+    // Task::Edit：需要读取原控件选区或上一次听写锚点
+    let (check, session) = probe_target_uia(target)?;
+    validate_injection_target(check)?;
+    let session = session.ok_or(NO_SELECTION)?;
+    let (client, field, _) = &session;
     let initial = Selection::read(field)?;
-    if task == Task::Edit && !initial.text.is_empty() && initial.text.trim().is_empty() {
+    if !initial.text.is_empty() && initial.text.trim().is_empty() {
         return Err(NO_SELECTION.into());
     }
-    let prior = if task == Task::Edit && initial.text.is_empty() {
+    let prior = if initial.text.is_empty() {
         Some(
             previous
                 .as_ref()
@@ -353,63 +957,37 @@ pub fn assistant(
         None
     };
     let source = prior.as_ref().unwrap_or(&initial);
-    let anchor = if track && task != Task::Ask {
+    let anchor = if track {
         Anchor::read(field, target, &source.range)
     } else {
         None
     };
-    if task == Task::Translate && !initial.text.is_empty() {
-        return Err("翻译输入前请先取消选区，避免覆盖文字".into());
-    }
     let spoken = job.run()?;
     if spoken.trim().is_empty() {
         return Err("没有识别到语音".into());
     }
-    let cancelled = || job.cancel.load(Ordering::Acquire);
     if cancelled() {
         return Err("已取消处理".into());
     }
-    let (text, command) = task.input(source.text.clone(), spoken);
-    // 云端任务必须回到助手检查实际文本和费用提示，再由用户手动提交。
-    if task == Task::Ask || job.settings.uses_service(task) {
-        if Target::foreground() != Some(target)
-            || !editable(client, target).is_some_and(|now| {
-                unsafe { client.CompareElements(field, &now) }.is_ok_and(|v| v.as_bool())
-                    && initial.unchanged(&now)
-            })
-        {
-            return Err("输入焦点或选区已改变，已取消助手操作".into());
-        }
-        if task == Task::Ask {
-            let screen =
-                crate::context::screen_target_from_hwnd(target.window as isize, current_cursor_pos());
-            let insert = capture_verified_from_field(target, field, Some(&initial));
-            let _ = job.tx.send(Event::AskTargets { screen, insert });
-        }
-        return Ok(Event::Assistant(engine::intent::AssistantOutput::Review {
-            tab,
-            text,
-            command,
-        }));
-    }
+    let (text, command) = Task::Edit.input(source.text.clone(), spoken);
     job.command = command;
-    let result = job.transform(task, &text)?;
+    let result = job.transform(Task::Edit, &text)?;
+    let delivered = delivered_text(&result);
+    if delivered.trim().is_empty() {
+        return Err("模型没有返回文字".into());
+    }
     job.tx
         .send(Event::Processing(engine::Stage::Output))
         .map_err(|e| e.to_string())?;
     let focused = || {
-        editable(client, target).is_some_and(|now| unsafe {
+        focus_field(client, target).is_some_and(|now| unsafe {
             client
                 .CompareElements(field, &now)
                 .is_ok_and(|v| v.as_bool())
-                && field.CurrentHasKeyboardFocus().is_ok_and(|v| v.as_bool())
         })
     };
     let write = || -> Result<(), String> {
-        if result.trim().is_empty() {
-            return Err("模型没有返回文字".into());
-        }
-        let current = editable(client, target).ok_or("无法确认原输入框")?;
+        let current = focus_field(client, target).ok_or("无法确认原输入框")?;
         if !unsafe { client.CompareElements(field, &current) }.is_ok_and(|v| v.as_bool())
             || !initial.unchanged(&current)
         {
@@ -419,44 +997,35 @@ pub fn assistant(
             return Err("已取消处理".into());
         }
         if let Some(prior) = &prior {
-            // 生成期间不改变用户选区。写入前再从光标回读，逐字核对本次要替换的内容。
             let verified = previous.as_ref().ok_or(NO_SELECTION)?.before(
                 target,
                 &current,
                 &Selection::read(&current)?,
             )?;
-            if verified.text != prior.text || !initial.unchanged(&current) {
+            if verified.text != prior.text || !initial.unchanged(&current) || !focused() {
                 return Err(MOVED.into());
             }
-            if !focused() {
-                return Err(MOVED.into());
-            }
-            target.ready()?;
-            if cancelled() {
-                return Err("已取消处理".into());
-            }
+            target.wait_ready(&job.cancel)?;
             unsafe { verified.range.Select() }.map_err(|_| "无法选中上次输入")?;
-            let result = target.insert(&job, &result, || verified.unchanged(&current) && focused());
-            if result.is_err()
-                && Target::foreground() == Some(target)
+            let out = target.insert_checked(&job, delivered, || {
+                verified.unchanged(&current) && focused()
+            });
+            if out.is_err()
+                && Target::foreground().is_some_and(|now| now.same_window(target))
                 && verified.unchanged(&current)
                 && focused()
             {
-                unsafe { initial.range.Select() }.map_err(|_| "请检查当前选区")?;
+                let _ = unsafe { initial.range.Select() };
             }
-            return result;
+            return out;
         }
-        target.insert(&job, &result, || initial.unchanged(&current) && focused())
+        target.insert_checked(&job, delivered, || initial.unchanged(&current) && focused())
     };
-    if let Err(e) = write() {
-        if cancelled() {
-            return Err("已取消处理".into());
+    match write() {
+        Ok(()) => remember(&job, anchor, delivered)?,
+        Err(err) => {
+            fallback_to_clipboard(&job, delivered, &err)?;
         }
-        job.tx
-            .send(Event::Notice(format!("{e}，结果已保留在助手中")))
-            .map_err(|e| e.to_string())?;
-    } else {
-        remember(&job, anchor, &result)?;
     }
     Ok(Event::Complete(Ok(result)))
 }
@@ -533,7 +1102,8 @@ impl WindowRead {
                             false,
                         )
                         .is_ok()
-                        && Target::foreground() == Some(expected.target)
+                        && Target::foreground()
+                            .is_some_and(|now| now.same_window(expected.target))
                         && pending()
                 };
                 let read = match BUSY.try_lock() {
@@ -600,14 +1170,12 @@ pub fn run(
     profile_id: Option<String>,
 ) -> Result<Event, String> {
     let auto_enter = auto_enter && origin != Origin::Shortcut;
-    let initial = inspect(target);
-    let same_target = Target::foreground() == Some(target);
-    let initial = initial.filter(|_| same_target);
-    let app = if same_target {
-        target.app_name()
-    } else {
-        None
+    let same_target = Target::foreground().is_some_and(|now| now.same_window(target));
+    let (initial_inject_check, initial) = match same_target.then(|| probe_target_uia(target).ok()).flatten() {
+        Some((check, field)) => (Some(check), field),
+        None => (None, None),
     };
+    let app = target.app_name();
     let matched_profile = job
         .settings
         .select_dictation_profile(profile_id.as_deref(), app.as_deref())
@@ -646,7 +1214,7 @@ pub fn run(
         .and_then(|(_, field, _)| Anchor::read(field, target, &selection.as_ref()?.range));
     let matched = || {
         initial.as_ref().and_then(|(client, first, _)| {
-            editable(client, target).filter(|last| unsafe {
+            focus_field(client, target).filter(|last| unsafe {
                 client
                     .CompareElements(first, last)
                     .is_ok_and(|v| v.as_bool())
@@ -656,11 +1224,14 @@ pub fn run(
     if job.cancel.load(Ordering::Acquire) {
         return Err("已取消处理".into());
     }
-    let valid = || {
+    let valid_window = || {
+        Target::foreground().is_some_and(|now| now.same_window(target))
+            && !job.cancel.load(Ordering::Acquire)
+    };
+    let valid_field = || {
         let field = matched()?;
-        (Target::foreground() == Some(target)
-            && selection.as_ref()?.unchanged(&field)
-            && !job.cancel.load(Ordering::Acquire))
+        (valid_window()
+            && selection.as_ref().is_none_or(|sel| sel.unchanged(&field)))
         .then_some(field)
     };
     let selected = selection
@@ -670,13 +1241,14 @@ pub fn run(
     let prepare = || {
         let Some(name) = app.as_deref() else { return };
         if !job.settings.permits_window_ocr(name)
-            || !selection.as_ref().is_some_and(|sel| sel.text.is_empty())
+            || selection.as_ref().is_some_and(|sel| !sel.text.is_empty())
         {
             return;
         }
-        let Some(expected) = valid()
+        let expected = valid_field()
             .and_then(|field| capture_verified_from_field(target, &field, selection.as_ref()))
-        else {
+            .or_else(|| valid_window().then(|| capture_verified_for_target(target)).flatten());
+        let Some(expected) = expected else {
             return;
         };
         if expected.app_name.eq_ignore_ascii_case(name) {
@@ -684,7 +1256,11 @@ pub fn run(
         }
     };
     let context = |normal: bool| {
-        if selected.is_some() && valid().is_none() {
+        if selected.is_some()
+            && !matched().is_some_and(|field| {
+                valid_window() && selection.as_ref().is_some_and(|sel| sel.unchanged(&field))
+            })
+        {
             return Err("输入焦点或选区已改变，已保留原文。".into());
         }
         let screen = if normal || (selected.is_some() && job.settings.dictation_service().is_some())
@@ -693,7 +1269,9 @@ pub fn run(
                 &job.settings,
                 app.as_deref().unwrap_or_default(),
                 |budget| {
-                    valid()?;
+                    if !valid_window() {
+                        return None;
+                    }
                     if let Some(read) = pending.get() {
                         match read
                             .as_ref()
@@ -701,8 +1279,7 @@ pub fn run(
                             .and_then(|task| task.collect(job))
                         {
                             Ok(Some(text)) => {
-                                valid()?;
-                                return Some(text);
+                                return valid_window().then_some(text);
                             }
                             Ok(None) => {}
                             Err(e) => {
@@ -710,18 +1287,21 @@ pub fn run(
                             }
                         }
                     }
-                    let text = visible_text(&valid()?, budget)?;
-                    valid()?;
-                    Some(text)
+                    let field = valid_field()?;
+                    let text = visible_text(&field, budget)?;
+                    valid_window().then_some(text)
                 },
             )
         } else {
             String::new()
         };
+        let editable = initial_inject_check
+            .map(|chk| !chk.is_sensitive && chk.editable != Some(false))
+            .unwrap_or(true);
         Ok(engine::intent::Focus {
             screen,
             selection: selected.map(|s| s.text.clone()).unwrap_or_default(),
-            editable: initial.is_some(),
+            editable,
         })
     };
     let output = job.external(engine::DictationContext {
@@ -733,8 +1313,8 @@ pub fn run(
         engine::intent::Output::Text(text) => text,
         engine::intent::Output::Assistant(result) => {
             if job.cancel.load(Ordering::Acquire)
-                || Target::foreground() != Some(target)
-                || initial.is_some()
+                || !Target::foreground().is_some_and(|now| now.same_window(target))
+                || selected.is_some()
                     && !matched().is_some_and(|field| {
                         selection.as_ref().is_some_and(|v| v.unchanged(&field))
                     })
@@ -749,9 +1329,9 @@ pub fn run(
                     target.window as isize,
                     current_cursor_pos(),
                 );
-                let insert = matched().and_then(|field| {
-                    capture_verified_from_field(target, &field, selection.as_ref())
-                });
+                let insert = matched()
+                    .and_then(|field| capture_verified_from_field(target, &field, selection.as_ref()))
+                    .or_else(|| capture_verified_for_target(target));
                 let _ = job.tx.send(Event::AskTargets { screen, insert });
             }
             return Ok(Event::Assistant(result));
@@ -763,6 +1343,7 @@ pub fn run(
     if job.cancel.load(Ordering::Acquire) {
         return Err("已取消处理".into());
     }
+    let delivered = delivered_text(&text);
     let observe_snapshot = (!auto_enter
         && job.settings.history
         && job.settings.history_prefs.observe_edits
@@ -788,55 +1369,49 @@ pub fn run(
         Some((rid, prefix, suffix))
     })
     .flatten();
-    let result = target.insert(job, &text, || {
-        matched().is_some_and(|field| selection.as_ref().is_some_and(|v| v.unchanged(&field)))
-            && matched().is_some()
-    });
-    if let Err(error) = result {
-        job.tx
-            .send(Event::Notice(format!("{error}，文字保留在试说区")))
-            .map_err(|e| e.to_string())?;
-    } else if auto_enter && !text.trim().is_empty() {
-        // SendInput 只保证按键入队。只有空输入框内已出现完整听写结果才允许回车。
-        std::thread::sleep(std::time::Duration::from_millis(100));
-        let expected = text.trim_end_matches(['\n', '\r']);
-        let verified = empty
-            && !multiline(&text)
-            && matched().is_some_and(|field| field_is(&field, expected))
-            && matched().is_some();
-        let submit = verified && !job.cancel.load(Ordering::Acquire);
-        if !submit {
-            remember(job, anchor, &text)?;
-        }
-        if !submit || target.deliver(job, &return_events()).is_err() {
-            job.tx
-                .send(Event::Notice("未自动回车，请检查输入框后手动发送。".into()))
-                .map_err(|e| e.to_string())?;
-        }
-    } else {
-        remember(job, anchor, &text)?;
-        if let Some((field_runtime_id, prefix, suffix)) = observe_snapshot
-            && !text.trim().is_empty()
-        {
-            let _ = job.tx.send(Event::ObserveDraft {
-                target,
-                field_runtime_id,
-                prefix,
-                suffix,
-                injected: text.clone(),
-            });
+    let allow_reactivate = matches!(origin, Origin::Orb | Origin::Shake | Origin::Rapid);
+    let injected = deliver_or_fallback(job, target, &text, allow_reactivate)?;
+    if injected {
+        if auto_enter && !delivered.trim().is_empty() {
+            // SendInput 只保证按键入队。只有空输入框内已出现完整听写结果才允许回车。
+            std::thread::sleep(Duration::from_millis(100));
+            let verified = empty
+                && !multiline(delivered)
+                && matched().is_some_and(|field| field_is(&field, delivered))
+                && matched().is_some();
+            let submit = verified && !job.cancel.load(Ordering::Acquire);
+            if !submit {
+                remember(job, anchor, delivered)?;
+            }
+            if !submit || target.deliver(job, &return_events()).is_err() {
+                job.tx
+                    .send(Event::Notice("未自动回车，请检查输入框后手动发送。".into()))
+                    .map_err(|e| e.to_string())?;
+            }
+        } else {
+            remember(job, anchor, delivered)?;
+            if let Some((field_runtime_id, prefix, suffix)) = observe_snapshot
+                && !delivered.trim().is_empty()
+            {
+                let _ = job.tx.send(Event::ObserveDraft {
+                    target,
+                    field_runtime_id,
+                    prefix,
+                    suffix,
+                    injected: delivered.to_owned(),
+                });
+            }
         }
     }
     Ok(Event::Complete(Ok(text)))
 }
+
 use windows_nsh::Win32::UI::{
     Input::KeyboardAndMouse::{
         GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
         KEYEVENTF_UNICODE, SendInput, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
     },
-    WindowsAndMessaging::{
-        GUITHREADINFO, GetForegroundWindow, GetGUIThreadInfo, GetWindowThreadProcessId,
-    },
+    WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -877,8 +1452,8 @@ fn sha256_text(text: &str) -> [u8; 32] {
 }
 
 fn current_cursor_pos() -> Option<(i32, i32)> {
-    let mut pt = windows::Win32::Foundation::POINT::default();
-    unsafe { windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt) }
+    let mut pt = POINT::default();
+    unsafe { GetCursorPos(&mut pt) }
         .ok()
         .map(|()| (pt.x, pt.y))
 }
@@ -892,7 +1467,7 @@ fn capture_verified_from_field(
     if crate::context::sensitive(&app_name) {
         return None;
     }
-    let field_runtime_id = runtime_id(field)?;
+    let field_runtime_id = runtime_id(field).unwrap_or_default();
     let selection_digest = selection.map(|s| sha256_text(&s.text));
     let caret_offset = selection
         .and_then(|s| Anchor::read(field, target, &s.range))
@@ -906,19 +1481,37 @@ fn capture_verified_from_field(
     })
 }
 
-/// 复用听写上屏同一套 UIA 控件核验逻辑，在独立 MTA 线程记录当前前台外部可写非密码输入框的完整身份，
-/// 避免在 STA 线程上触发 `RPC_E_CHANGED_MODE`。
+fn capture_verified_for_target(target: Target) -> Option<VerifiedInputTarget> {
+    if !Target::foreground().is_some_and(|now| now.same_window(target)) {
+        return None;
+    }
+    let (check, session) = probe_target_uia(target).ok()?;
+    validate_injection_target(check).ok()?;
+    if let Some((_client, field, _com)) = session {
+        let selection = Selection::read(&field).ok();
+        capture_verified_from_field(target, &field, selection.as_ref())
+    } else {
+        let app_name = target.app_name()?;
+        if crate::context::sensitive(&app_name) {
+            return None;
+        }
+        Some(VerifiedInputTarget {
+            target,
+            field_runtime_id: Vec::new(),
+            app_name,
+            selection_digest: None,
+            caret_offset: None,
+        })
+    }
+}
+
+/// 在独立 MTA 线程记录当前前台外部非密码输入目标的身份，避免在 STA 线程上触发 `RPC_E_CHANGED_MODE`。
 pub fn capture_verified_input_target() -> Option<VerifiedInputTarget> {
     std::thread::Builder::new()
         .name("sayit-uia-probe".into())
         .spawn(|| {
             let target = Target::foreground()?;
-            let (_client, field, _apt) = inspect(target)?;
-            if Target::foreground() != Some(target) {
-                return None;
-            }
-            let selection = Selection::read(&field).ok();
-            capture_verified_from_field(target, &field, selection.as_ref())
+            capture_verified_for_target(target)
         })
         .ok()?
         .join()
@@ -930,6 +1523,23 @@ fn modifiers_pressed() -> bool {
     [VK_CONTROL, VK_MENU, VK_SHIFT, VK_LWIN, VK_RWIN]
         .iter()
         .any(|key| unsafe { GetAsyncKeyState(i32::from(key.0)) } < 0)
+}
+
+fn wait_modifiers_released(cancel: &crate::cancellation::CancellationFlag) -> Result<(), &'static str> {
+    if !modifiers_pressed() {
+        return Ok(());
+    }
+    let deadline = Instant::now() + MODIFIER_RELEASE_WAIT;
+    while modifiers_pressed() {
+        if cancel.load(Ordering::Acquire) {
+            return Err("已取消处理");
+        }
+        if Instant::now() >= deadline {
+            return Err("组合键尚未松开");
+        }
+        std::thread::sleep(MODIFIER_RELEASE_POLL);
+    }
+    Ok(())
 }
 
 fn verify_live_target(
@@ -952,7 +1562,10 @@ fn verify_live_target(
     if modifiers_down {
         return Err("组合键尚未松开，已取消自动插入，请稍后重试或手动复制".into());
     }
-    if live.foreground_target != Some(expected.target) {
+    if !live
+        .foreground_target
+        .is_some_and(|now| now.same_window(expected.target))
+    {
         return Err("输入焦点已改变，已取消自动插入，回答已保留，可手动复制".into());
     }
     if !live.editable
@@ -963,7 +1576,9 @@ fn verify_live_target(
     {
         return Err("当前输入控件不可写、为密码框或已失焦，已取消自动插入，请手动复制".into());
     }
-    if live.field_runtime_id.as_deref() != Some(expected.field_runtime_id.as_slice()) {
+    if !expected.field_runtime_id.is_empty()
+        && live.field_runtime_id.as_deref() != Some(expected.field_runtime_id.as_slice())
+    {
         return Err(
             "目标输入框已变化（可能切换了标签页、文档或控件），已取消自动插入，请手动复制".into(),
         );
@@ -978,10 +1593,6 @@ fn verify_live_target(
 }
 
 fn probe_live_target(expected: &VerifiedInputTarget) -> LiveTargetProbe {
-    use windows::Win32::{
-        Foundation::HWND,
-        UI::WindowsAndMessaging::{IsIconic, IsWindow},
-    };
     let hwnd = HWND(expected.target.window as *mut _);
     let window_alive = !hwnd.0.is_null() && unsafe { IsWindow(hwnd).as_bool() };
     let minimized = window_alive && unsafe { IsIconic(hwnd).as_bool() };
@@ -1004,21 +1615,25 @@ fn probe_live_target(expected: &VerifiedInputTarget) -> LiveTargetProbe {
         selection_digest: None,
         caret_offset: None,
     };
-    if !window_alive || minimized || foreground_target != Some(expected.target) {
+    if !window_alive
+        || minimized
+        || !foreground_target.is_some_and(|now| now.same_window(expected.target))
+    {
         return probe;
     }
-    // `inspect()` 已通过 `editable()` 严格校验进程、UIA_EditControlTypeId、!IsPassword、!IsReadOnly、
-    // HasKeyboardFocus 与 IsEnabled；这里不再重复发起 4 次冗余跨进程 COM 查询，缩小 TOCTOU 窗口。
-    if let Some((_client, field, _apt)) = inspect(expected.target) {
-        probe.editable = true;
-        probe.is_password = false;
-        probe.is_readonly = false;
+    if let Ok((check, session)) = probe_target_uia(expected.target) {
+        probe.is_password = check.is_sensitive;
+        probe.is_readonly = check.editable == Some(false);
+        probe.editable = !check.is_sensitive && check.editable != Some(false);
         probe.has_focus = true;
-        probe.is_enabled = true;
-        probe.field_runtime_id = runtime_id(&field);
-        if let Ok(sel) = Selection::read(&field) {
-            probe.selection_digest = Some(sha256_text(&sel.text));
-            probe.caret_offset = Anchor::read(&field, expected.target, &sel.range).map(|a| a.offset);
+        probe.is_enabled = check.editable != Some(false);
+        if let Some((_client, field, _com)) = session {
+            probe.field_runtime_id = runtime_id(&field);
+            if let Ok(sel) = Selection::read(&field) {
+                probe.selection_digest = Some(sha256_text(&sel.text));
+                probe.caret_offset =
+                    Anchor::read(&field, expected.target, &sel.range).map(|a| a.offset);
+            }
         }
     }
     probe
@@ -1031,7 +1646,6 @@ pub fn reactivate_and_insert_verified(
     text: String,
     still_valid: impl Fn() -> Result<(), String> + Send + 'static,
 ) -> Result<(), String> {
-    // 独立 MTA 线程执行，避免复用到曾执行文件选择器（STA）的 blocking 池线程触发 RPC_E_CHANGED_MODE。
     std::thread::Builder::new()
         .name("sayit-answer-insert".into())
         .spawn(move || reactivate_and_insert_verified_mta(&expected, &text, still_valid))
@@ -1045,16 +1659,10 @@ fn reactivate_and_insert_verified_mta(
     text: &str,
     still_valid: impl Fn() -> Result<(), String>,
 ) -> Result<(), String> {
-    use windows::Win32::{
-        Foundation::HWND,
-        UI::WindowsAndMessaging::{
-            GetForegroundWindow, GetWindowThreadProcessId, IsIconic, IsWindow, SetForegroundWindow,
-        },
-    };
     if text.trim().is_empty() {
         return Err("没有可插入的回答".into());
     }
-    let value = paste_value(text)?;
+    let value = paste_value(delivered_text(text))?;
     still_valid()?;
     let hwnd = HWND(expected.target.window as *mut _);
     if hwnd.0.is_null()
@@ -1063,9 +1671,8 @@ fn reactivate_and_insert_verified_mta(
     {
         return Err("原输入窗口已关闭或最小化，回答已保留，请手动复制".into());
     }
-    // 切回前台前按实时 HWND 重新查询 PID 与真实应用名，防止原 HWND 已被其他进程复用。
     let mut live_host_pid = 0u32;
-    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut live_host_pid)) };
+    unsafe { WinGetWindowThreadProcessId(hwnd, Some(&mut live_host_pid)) };
     if live_host_pid == 0 || live_host_pid != expected.target.process {
         return Err("原输入窗口进程已变化，已取消自动插入，请手动复制".into());
     }
@@ -1073,18 +1680,18 @@ fn reactivate_and_insert_verified_mta(
     if crate::context::sensitive(&live_app) || !live_app.eq_ignore_ascii_case(&expected.app_name) {
         return Err("原输入窗口身份已变化或属于受保护应用，已取消自动插入，请手动复制".into());
     }
-    if unsafe { GetForegroundWindow() } != hwnd && !unsafe { SetForegroundWindow(hwnd).as_bool() } {
+    if unsafe { WinGetForegroundWindow() } != hwnd && !unsafe { SetForegroundWindow(hwnd).as_bool() }
+    {
         return Err("无法切回原输入窗口，回答已保留，请手动复制".into());
     }
-    // 等待窗口切回前台且 UIA 焦点控件同步就绪（兼容 Chromium/Electron 单 HWND 激活延迟）。
-    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(240);
-    while std::time::Instant::now() < deadline {
+    let deadline = Instant::now() + Duration::from_millis(240);
+    while Instant::now() < deadline {
         still_valid()?;
         let probe = probe_live_target(expected);
         if verify_live_target(expected, &probe, false, false).is_ok() {
             break;
         }
-        std::thread::sleep(std::time::Duration::from_millis(15));
+        std::thread::sleep(Duration::from_millis(15));
     }
     let verify = || -> Result<(), String> {
         still_valid()?;
@@ -1093,82 +1700,160 @@ fn reactivate_and_insert_verified_mta(
     };
     crate::windows_native::paste_text_checked(&value, Some(&verify))
 }
+
 impl Target {
+    #[cfg(test)]
+    pub(crate) const fn for_test(process: u32, window: usize) -> Self {
+        Self {
+            process,
+            window,
+            focus: 0,
+        }
+    }
+
+    pub fn same_window(self, other: Self) -> bool {
+        self.process == other.process && self.window == other.window
+    }
+
     pub fn foreground() -> Option<Self> {
-        // 只读取当前窗口和焦点句柄。菜单、无焦点窗口与本进程均不接收外部听写。
+        // 读取当前前台外部窗口。跨线程/自绘框架（Electron/Chromium/WinUI/Terminal）的
+        // GUITHREADINFO.hwndFocus 可能为空，不以此判死；仅在确认存在弹出菜单或归属本进程时排除。
         unsafe {
-            let window = GetForegroundWindow();
-            let mut process = 0;
-            let thread = GetWindowThreadProcessId(window, Some(&mut process));
-            if thread == 0 || process == std::process::id() || process == 0 {
+            let window = WinGetForegroundWindow();
+            if window.0.is_null() {
+                return None;
+            }
+            let mut process = 0u32;
+            let thread = WinGetWindowThreadProcessId(window, Some(&mut process));
+            if thread == 0 || process == 0 || process == std::process::id() {
                 return None;
             }
             let mut info = GUITHREADINFO {
                 cbSize: size_of::<GUITHREADINFO>() as u32,
                 ..Default::default()
             };
-            GetGUIThreadInfo(thread, &mut info).ok()?;
-            if info.hwndActive != window
-                || info.hwndFocus.is_invalid()
-                || !info.hwndMenuOwner.is_invalid()
-            {
-                return None;
+            let mut focus = 0usize;
+            if WinGetGUIThreadInfo(thread, &mut info).is_ok() {
+                if !info.hwndMenuOwner.0.is_null() {
+                    return None;
+                }
+                focus = info.hwndFocus.0 as usize;
             }
             Some(Self {
                 process,
                 window: window.0 as usize,
-                focus: info.hwndFocus.0 as usize,
+                focus,
             })
         }
     }
+
     pub(crate) fn app_name(self) -> Option<String> {
-        let name = crate::process::process_name(self.process)?;
-        if !name.eq_ignore_ascii_case("ApplicationFrameHost.exe") {
-            return Some(name);
+        let hwnd = HWND(self.window as *mut _);
+        let (_, resolved) = crate::context::resolve_window_pid_and_name(hwnd);
+        if !resolved.is_empty() && !resolved.eq_ignore_ascii_case("ApplicationFrameHost.exe") {
+            return Some(resolved);
         }
-        // 打包应用只按焦点窗口区分真实进程，不读取窗口标题。
-        let mut focused = 0;
-        unsafe {
-            GetWindowThreadProcessId(
-                windows_nsh::Win32::Foundation::HWND(self.focus as *mut _),
-                Some(&mut focused),
-            );
+        if self.focus != 0 {
+            let mut focused = 0u32;
+            unsafe {
+                WinGetWindowThreadProcessId(HWND(self.focus as *mut _), Some(&mut focused));
+            }
+            if focused != 0 && focused != self.process {
+                return crate::process::process_name(focused);
+            }
         }
-        if focused == self.process || focused == 0 {
-            return None;
-        }
-        crate::process::process_name(focused)
-    }
-    pub fn contains_input(self, (x, y): (i32, i32)) -> bool {
-        inspect(self).is_some_and(|(_, field, _)| unsafe {
-            field
-                .CurrentBoundingRectangle()
-                .is_ok_and(|r| x >= r.left && x < r.right && y >= r.top && y < r.bottom)
-        })
+        (!resolved.is_empty()).then_some(resolved)
     }
 
-    fn ready(self) -> Result<(), &'static str> {
-        if [VK_CONTROL, VK_MENU, VK_SHIFT, VK_LWIN, VK_RWIN]
-            .iter()
-            .any(|key| unsafe { GetAsyncKeyState(i32::from(key.0)) } < 0)
-        {
-            return Err("组合键尚未松开");
+    pub fn accepts_rapid_click_input(self, position: (i32, i32), cursor_is_ibeam: bool) -> bool {
+        let verdict = rapid_click_input_verdict(self, position);
+        should_trigger_rapid_click_input(verdict, cursor_is_ibeam)
+    }
+
+    fn ensure_foreground(self, allow_reactivate: bool) -> Result<(), &'static str> {
+        let hwnd = HWND(self.window as *mut _);
+        if hwnd.0.is_null() || !unsafe { IsWindow(hwnd).as_bool() } {
+            return Err("原输入窗口已关闭");
         }
-        if Self::foreground() != Some(self) {
+        if unsafe { IsIconic(hwnd).as_bool() } {
+            return Err("原输入窗口已最小化");
+        }
+        let mut live_pid = 0u32;
+        unsafe { WinGetWindowThreadProcessId(hwnd, Some(&mut live_pid)) };
+        if live_pid == 0 || live_pid != self.process {
+            return Err("原输入窗口已变化");
+        }
+        let current_fg = unsafe { WinGetForegroundWindow() };
+        if current_fg != hwnd {
+            let mut fg_pid = 0u32;
+            if !current_fg.0.is_null() {
+                unsafe { WinGetWindowThreadProcessId(current_fg, Some(&mut fg_pid)) };
+            }
+            let can_restore = allow_reactivate
+                || current_fg.0.is_null()
+                || is_own_overlay_window(current_fg, fg_pid);
+            if !can_restore || !unsafe { SetForegroundWindow(hwnd).as_bool() } {
+                return Err("输入焦点已改变");
+            }
+            std::thread::sleep(Duration::from_millis(60));
+        }
+        if !Self::foreground().is_some_and(|now| now.same_window(self)) {
             return Err("输入焦点已改变");
         }
         Ok(())
     }
-    fn insert(self, job: &Job, text: &str, unchanged: impl Fn() -> bool) -> Result<(), String> {
+
+    fn wait_ready(self, cancel: &crate::cancellation::CancellationFlag) -> Result<(), &'static str> {
+        wait_modifiers_released(cancel)?;
+        self.ensure_foreground(false)?;
+        if cancel.load(Ordering::Acquire) {
+            return Err("已取消处理");
+        }
+        Ok(())
+    }
+
+    fn prepare_for_injection(
+        self,
+        allow_reactivate: bool,
+        cancel: &crate::cancellation::CancellationFlag,
+    ) -> Result<(), &'static str> {
+        self.ensure_foreground(allow_reactivate)?;
+        wait_modifiers_released(cancel)?;
+        if cancel.load(Ordering::Acquire) {
+            return Err("已取消处理");
+        }
+        let check = inspect_target_for_injection(self)?;
+        validate_injection_target(check)?;
+        self.ensure_foreground(false)
+    }
+
+    fn insert_active(self, job: &Job, text: &str, allow_reactivate: bool) -> Result<(), String> {
+        if text.trim().is_empty() {
+            return Err("没有可输入的文字".into());
+        }
+        self.prepare_for_injection(allow_reactivate, &job.cancel)?;
+        let verify = || -> Result<(), String> {
+            self.wait_ready(&job.cancel).map_err(String::from)
+        };
+        if job.settings.paste {
+            let value = paste_value(text)?;
+            crate::windows_native::paste_text_checked(&value, Some(&verify))?;
+            job.tx
+                .send(Event::Delivered(None))
+                .map_err(|e| e.to_string())
+        } else {
+            let events = unicode_events(text)?;
+            verify()?;
+            self.deliver(job, &events).map_err(String::from)
+        }
+    }
+
+    fn insert_checked(self, job: &Job, text: &str, unchanged: impl Fn() -> bool) -> Result<(), String> {
         let verify = || -> Result<(), String> {
             if !unchanged() {
                 return Err("无法确认原输入框或选区".into());
             }
-            self.ready()?;
-            if job.cancel.load(Ordering::Acquire) {
-                return Err("已取消处理".into());
-            }
-            Ok(())
+            self.wait_ready(&job.cancel).map_err(String::from)
         };
         if text.trim().is_empty() {
             return Err("没有可输入的文字".into());
@@ -1185,14 +1870,12 @@ impl Target {
             self.deliver(job, &events).map_err(String::from)
         }
     }
+
     fn deliver(self, job: &Job, events: &[INPUT]) -> Result<(), &'static str> {
         if events.is_empty() {
             return Ok(());
         }
-        self.ready()?;
-        if job.cancel.load(Ordering::Acquire) {
-            return Err("已取消处理");
-        }
+        self.wait_ready(&job.cancel)?;
         let sent = unsafe { SendInput(events, size_of::<INPUT>() as i32) };
         if sent != 0 {
             job.tx
@@ -1205,6 +1888,7 @@ impl Target {
         Ok(())
     }
 }
+
 fn return_events() -> [INPUT; 2] {
     use windows_nsh::Win32::UI::Input::KeyboardAndMouse::VK_RETURN;
     [Default::default(), KEYEVENTF_KEYUP].map(|flags| INPUT {
@@ -1331,7 +2015,8 @@ pub fn trigger_assistant(s: Studio, tab: usize) {
     }
     if let Some(target) = Target::foreground() {
         if !s.external_ready(tab) {
-            s.message.set("请先配置语音识别和助手模型。".into());
+            let prefs = s.prefs.get_untracked();
+            crate::indicator::show_notice(&prefs, "请先配置语音识别和助手模型");
             return;
         }
         start_external(s, target, Origin::Assistant(tab))
@@ -1384,6 +2069,69 @@ fn trigger_with_profile(s: Studio, target: Option<Target>, profile_id: Option<St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn validate_injection_target_allows_unknown_and_blocks_only_password_or_non_editable() {
+        assert_eq!(
+            validate_injection_target(TargetInjectionCheck {
+                is_sensitive: false,
+                editable: Some(true),
+            }),
+            Ok(())
+        );
+        // Electron / Chromium / VS Code / 终端等未实现 ValuePattern 的控件返回 None，必须保守放行。
+        assert_eq!(
+            validate_injection_target(TargetInjectionCheck {
+                is_sensitive: false,
+                editable: None,
+            }),
+            Ok(())
+        );
+        assert!(
+            validate_injection_target(TargetInjectionCheck {
+                is_sensitive: true,
+                editable: None,
+            })
+            .is_err()
+        );
+        assert!(
+            validate_injection_target(TargetInjectionCheck {
+                is_sensitive: false,
+                editable: Some(false),
+            })
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn target_same_window_ignores_internal_child_focus_drift_and_delivered_trims_trailing_newline() {
+        let a = Target {
+            process: 42,
+            window: 0x1000,
+            focus: 0,
+        };
+        let b = Target {
+            process: 42,
+            window: 0x1000,
+            focus: 0x2000,
+        };
+        let other = Target {
+            process: 42,
+            window: 0x3000,
+            focus: 0x2000,
+        };
+        assert!(a.same_window(b));
+        assert!(!a.same_window(other));
+        assert_eq!(delivered_text("你好\n第二行\r\n"), "你好\n第二行");
+    }
+
+    #[test]
+    fn rapid_click_verdict_falls_back_to_ibeam_only_when_uia_unknown() {
+        assert!(should_trigger_rapid_click_input(InputHitEditability::Editable, false));
+        assert!(!should_trigger_rapid_click_input(InputHitEditability::NotEditable, true));
+        assert!(should_trigger_rapid_click_input(InputHitEditability::Unknown, true));
+        assert!(!should_trigger_rapid_click_input(InputHitEditability::Unknown, false));
+    }
 
     #[test]
     fn previous_delivery_checks_control_position_and_exact_text() {
@@ -1468,7 +2216,11 @@ mod tests {
         let valid_probe = LiveTargetProbe {
             window_alive: true,
             minimized: false,
-            foreground_target: Some(target),
+            foreground_target: Some(Target {
+                process: 100,
+                window: 0x1234,
+                focus: 0,
+            }),
             app_name: "chrome.exe".into(),
             editable: true,
             is_password: false,
@@ -1480,6 +2232,19 @@ mod tests {
             caret_offset: Some(12),
         };
         assert!(verify_live_target(&expected, &valid_probe, false, false).is_ok());
+
+        // 无 UIA runtime_id 的自绘编辑器（如 Electron 自定义输入区）：仍校验同窗口、同应用、非密码与非只读。
+        let custom_expected = VerifiedInputTarget {
+            target,
+            field_runtime_id: Vec::new(),
+            app_name: "Antigravity.exe".into(),
+            selection_digest: None,
+            caret_offset: None,
+        };
+        let mut custom_probe = valid_probe.clone();
+        custom_probe.app_name = "Antigravity.exe".into();
+        custom_probe.field_runtime_id = None;
+        assert!(verify_live_target(&custom_expected, &custom_probe, false, false).is_ok());
 
         // 1. 同一 HWND 内切换浏览器标签页或输入框：runtime_id 变化必须拒绝。
         let mut switched_tab = valid_probe.clone();

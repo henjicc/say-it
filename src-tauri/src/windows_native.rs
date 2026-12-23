@@ -559,6 +559,20 @@ pub(crate) fn paste_text(text: &str) -> Check {
     paste_text_checked(text, None)
 }
 
+pub(crate) fn write_clipboard_text(text: &str) -> Check {
+    if text.contains('\0') {
+        return Err("待写入剪贴板的文本包含空字符".into());
+    }
+    wait_clipboard_restored();
+    let _clipboard = ClipboardGuard::open(HWND::default())?;
+    unsafe {
+        EmptyClipboard().map_err(|error| format!("清空 Windows 剪贴板失败：{error}"))?;
+    }
+    let utf16: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    let bytes: Vec<u8> = utf16.iter().flat_map(|unit| unit.to_ne_bytes()).collect();
+    set_clipboard_bytes(CF_UNICODETEXT.0.into(), &bytes)
+}
+
 /// 传入校验时，调用方持有任务和目标，直到还原剪贴板。未读时调用方自己保留结果。
 pub(crate) fn paste_text_checked(text: &str, verify: Option<&dyn Fn() -> Check>) -> Check {
     if text.contains('\0') {

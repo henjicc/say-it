@@ -366,6 +366,8 @@ pub enum Event {
     #[cfg(windows)]
     Delivered(Option<crate::delivery::Previous>),
     #[cfg(windows)]
+    ClipboardFallback,
+    #[cfg(windows)]
     Assistant(intent::AssistantOutput),
     #[cfg(windows)]
     AskTargets {

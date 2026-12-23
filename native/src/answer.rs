@@ -596,12 +596,10 @@ impl Session {
             self.update();
         }
     }
-    pub fn manual(&mut self, s: Studio, text: &str) {
-        if let Err(e) = self.park() {
-            s.message.set(e);
-            return;
-        }
-        if let Some((screen, insert)) = s.take_pending_ask_targets() {
+    pub fn manual(&mut self, s: Studio, text: &str) -> Result<(), String> {
+        let targets = s.take_pending_ask_targets();
+        self.park()?;
+        if let Some((screen, insert)) = targets {
             self.blank_with_targets(s, screen, insert);
         } else {
             self.blank_with_targets(s, crate::context::capture_screen_target(), None);
@@ -611,6 +609,7 @@ impl Session {
         self.view.streaming = true;
         self.pending = Pending::Question;
         self.show(s, false, None);
+        Ok(())
     }
 
     fn check_service(&self, s: Studio) -> Result<(), String> {

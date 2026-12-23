@@ -85,7 +85,7 @@ fn recognize(rx: mpsc::Receiver<Event>, tx: tokio::sync::mpsc::UnboundedSender<T
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
             },
         };
-        let (origin, position) = match event {
+        let (origin, position, cursor_is_ibeam) = match event {
             Some(Event::Configure(next)) => {
                 shake.reset_all();
                 rapid.reset_all();
@@ -102,20 +102,20 @@ fn recognize(rx: mpsc::Receiver<Event>, tx: tokio::sync::mpsc::UnboundedSender<T
                 let Some(click) = rapid.push(sample, options.count) else {
                     continue;
                 };
-                (Origin::Rapid, click.position)
+                (Origin::Rapid, click.position, click.cursor_is_ibeam)
             }
             None => {
                 let Some(point) = shake.tick(Instant::now(), options.sensitivity) else {
                     continue;
                 };
-                (Origin::Shake, point)
+                (Origin::Shake, point, false)
             }
         };
         let at = Instant::now();
         let target = Target::foreground();
         if origin == Origin::Rapid
             && options.input_only
-            && !target.is_some_and(|v| v.contains_input(position))
+            && !target.is_some_and(|v| v.accepts_rapid_click_input(position, cursor_is_ibeam))
         {
             continue;
         }
@@ -232,7 +232,7 @@ fn handle(s: Studio, event: Trigger, attrs: &WindowAttributes, pending: Signal<u
     }
     let target = event.target;
     let available = move || match target {
-        Some(v) => Some(v) == Target::foreground(),
+        Some(v) => Target::foreground().is_some_and(|now| now.same_window(v)),
         None => {
             delivery::local_window()
                 && s.page.get_untracked() == Page::Dictation

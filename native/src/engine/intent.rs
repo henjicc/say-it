@@ -81,6 +81,7 @@ pub(crate) enum Output {
 #[derive(Debug, PartialEq)]
 pub enum AssistantOutput {
     Definition(String),
+    Ask(String),
     Review {
         tab: usize,
         text: String,
