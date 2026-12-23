@@ -146,11 +146,30 @@ fn translate(
             &pair.source,
             &pair.target,
             tokio_util::sync::CancellationToken::new(),
-            |_| {},
+            |partial| {
+                let _ = send(Reply::TranslationDelta(partial.to_owned()));
+            },
         ))
         .map_err(|_| "翻译失败，请检查语言组合、密钥、额度与网络")?;
         send(Reply::Translated(result))?;
     }
+}
+
+fn normalize_deepseek_tts_endpoint(raw: &str) -> Option<String> {
+    let mut ep = raw.trim().trim_end_matches('/');
+    if ep.is_empty() {
+        return None;
+    }
+    for suffix in ["/chat/completions", "/messages", "/completions"] {
+        if let Some(stripped) = ep.strip_suffix(suffix) {
+            ep = stripped.trim_end_matches('/');
+            break;
+        }
+    }
+    if let Some(stripped) = ep.strip_suffix("/v1") {
+        ep = stripped.trim_end_matches('/');
+    }
+    (!ep.is_empty()).then(|| ep.to_owned())
 }
 
 fn read_aloud(task: crate::nsh_wire::ReadAloud) -> Result<(), String> {
@@ -173,6 +192,17 @@ fn read_aloud(task: crate::nsh_wire::ReadAloud) -> Result<(), String> {
             actions: Vec::new(),
         },
     };
+    if task.voice_provider == VoiceProvider::DeepSeek {
+        if let Some(ep) = task
+            .endpoint
+            .as_deref()
+            .and_then(normalize_deepseek_tts_endpoint)
+        {
+            if let Some(obj) = profile.config.as_object_mut() {
+                obj.insert("endpoint".into(), serde_json::json!(ep));
+            }
+        }
+    }
     if task.voice_provider == VoiceProvider::Bailian {
         if let Some(ws) = task
             .workspace_id
@@ -2950,6 +2980,7 @@ mod tests {
             answer: "测试朗读".into(),
             key: String::new(),
             workspace_id: None,
+            endpoint: None,
         })
         .unwrap_err()
         .contains("API Key"));
@@ -3137,6 +3168,17 @@ mod tests {
         let look = make_overlay_look(true, 0x2563eb, 0x111114);
         assert_eq!(look.theme.accent, [0x25, 0x63, 0xeb]);
         assert_eq!(look.theme.custom_background, Some([0x11, 0x11, 0x14]));
+
+        assert_eq!(
+            normalize_deepseek_tts_endpoint("https://api.deepseek.com/v1/chat/completions")
+                .as_deref(),
+            Some("https://api.deepseek.com")
+        );
+        assert_eq!(
+            normalize_deepseek_tts_endpoint("https://proxy.example.com/v1/").as_deref(),
+            Some("https://proxy.example.com")
+        );
+        assert_eq!(normalize_deepseek_tts_endpoint("   "), None);
     }
 
     #[test]

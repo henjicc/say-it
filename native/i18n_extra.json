@@ -1362,5 +1362,6 @@
   "缺少「辅助功能」权限，语音识别后将无法自动输入到输入框（仅复制到剪贴板）": ["缺少「輔助使用」權限，語音辨識後將無法自動輸入到輸入框（僅複製到剪貼簿）", "Missing Accessibility permission: recognized text cannot be auto-inserted and will only be copied to clipboard"],
   "麦克风权限已被拒绝，语音输入暂时无法收音": ["麥克風權限已被拒絕，語音輸入暫時無法收音", "Microphone permission denied; voice input cannot capture audio"],
   "已授权，可正常响应全局快捷键与自动上屏文字。": ["已授權，可正常回應全域快速鍵與自動上屏文字。", "Granted. Global shortcuts and automatic text insertion are ready."],
-  "已授权，可使用看屏识词与智能助手看屏截图。": ["已授權，可使用看屏識詞與智慧助手看屏截圖。", "Granted. Screen context and assistant screen capture are ready."]
+  "已授权，可使用看屏识词与智能助手看屏截图。": ["已授權，可使用看屏識詞與智慧助手看屏截圖。", "Granted. Screen context and assistant screen capture are ready."],
+  "请使用 sayit MCP 工具：先调用 get_recent_dictations（读取我最近 30 天的听写记录）和 get_persona_settings（读取当前个性设定），分析我的高频专有名词、行业/工作背景以及常见口误/听错词，然后调用 propose_persona_update 为我生成一份精炼的「常用词 + 个人背景 + 自动替换规则」优化建议。": ["請使用 sayit MCP 工具：先呼叫 get_recent_dictations（讀取我最近 30 天的聽寫紀錄）與 get_persona_settings（讀取目前個人化設定），分析我的高頻專有名詞、產業／工作背景以及常見口誤／辨識錯誤詞彙，再呼叫 propose_persona_update 為我產生一份精煉的「常用詞 + 個人背景 + 自動替換規則」最佳化建議。", "Please use the sayit MCP tools: first call get_recent_dictations (to read my last 30 days of dictation history) and get_persona_settings (to read my current personalization settings), analyze my frequent proper nouns, domain/work context, and recurring recognition errors, then call propose_persona_update with a concise set of hotwords, personal context, and auto-replace rules."]
 }

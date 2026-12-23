@@ -369,6 +369,8 @@ pub(crate) struct ReadAloud {
     pub answer: String,
     #[serde(default)]
     pub workspace_id: Option<String>,
+    #[serde(default)]
+    pub endpoint: Option<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -709,6 +711,7 @@ pub(crate) enum Reply {
     Final(String),
     Transcript(Vec<Segment>),
     Translated(String),
+    TranslationDelta(String),
     Done,
     Error(String),
 }

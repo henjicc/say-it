@@ -2553,13 +2553,20 @@ pub fn transcript_text(
     Ok(out)
 }
 
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+pub struct AlignMeta {
+    pub match_ratio: f32,
+    pub interpolated: bool,
+    pub asr_replaced: bool,
+}
+
 pub fn align(
     track: &[Cue],
     timing: &[Vec<Cue>],
     text: &str,
     script: &str,
     max_width: i32,
-) -> Result<[Vec<Cue>; 2], String> {
+) -> Result<[(Vec<Cue>, Vec<AlignMeta>); 2], String> {
     let edited = edited_track(track, text)?;
     let words = edited
         .iter()
@@ -2580,47 +2587,88 @@ pub fn align(
         return Err("请先填写文稿".into());
     }
     let output = text_align::align_script(&words, &lines)?;
-    let mut exact: Vec<_> = output
+    let mut exact_pairs: Vec<(Cue, AlignMeta)> = output
         .lines
         .into_iter()
-        .map(|v| Cue {
-            start: v.begin_ms,
-            end: v.end_ms,
-            text: v.text,
-            speaker: None,
+        .map(|v| {
+            (
+                Cue {
+                    start: v.begin_ms,
+                    end: v.end_ms,
+                    text: v.text,
+                    speaker: None,
+                },
+                AlignMeta {
+                    match_ratio: v.match_ratio,
+                    interpolated: v.interpolated,
+                    asr_replaced: false,
+                },
+            )
         })
         .collect();
-    let mut corrected = Vec::new();
+    let mut corrected_pairs: Vec<(Cue, AlignMeta)> = Vec::new();
     for segment in output.optimized_segments {
         match segment {
             text_align::OptimizedSegment::Script {
                 text,
                 begin_ms,
                 end_ms,
+                match_ratio,
                 ..
             } => {
-                corrected.push(Cue {
-                    text,
-                    start: begin_ms,
-                    end: end_ms,
-                    speaker: None,
-                });
+                corrected_pairs.push((
+                    Cue {
+                        text,
+                        start: begin_ms,
+                        end: end_ms,
+                        speaker: None,
+                    },
+                    AlignMeta {
+                        match_ratio,
+                        interpolated: false,
+                        asr_replaced: false,
+                    },
+                ));
             }
             text_align::OptimizedSegment::Asr {
                 word_begin,
                 word_end,
             } => {
+                let mut split_cues = Vec::new();
                 subtitle_lines::split(
                     &words[word_begin..=word_end],
                     max_width as f64,
-                    &mut corrected,
+                    &mut split_cues,
                 );
+                for cue in split_cues {
+                    corrected_pairs.push((
+                        cue,
+                        AlignMeta {
+                            match_ratio: 1.0,
+                            interpolated: false,
+                            asr_replaced: true,
+                        },
+                    ));
+                }
             }
         }
     }
-    subtitle_lines::normalize(&mut exact);
-    subtitle_lines::normalize(&mut corrected);
-    Ok([exact, corrected])
+    let normalize_with_meta = |pairs: &mut Vec<(Cue, AlignMeta)>| {
+        pairs.sort_by_key(|(cue, _)| (cue.start, cue.end));
+        let mut end = 0;
+        for (cue, _) in pairs.iter_mut() {
+            cue.start = cue.start.max(end);
+            if cue.end <= cue.start {
+                cue.end = cue.start + text_align::MIN_LINE_DURATION_MS;
+            }
+            end = cue.end;
+        }
+    };
+    normalize_with_meta(&mut exact_pairs);
+    normalize_with_meta(&mut corrected_pairs);
+    let (exact, exact_meta): (Vec<_>, Vec<_>) = exact_pairs.into_iter().unzip();
+    let (corrected, corrected_meta): (Vec<_>, Vec<_>) = corrected_pairs.into_iter().unzip();
+    Ok([(exact, exact_meta), (corrected, corrected_meta)])
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -2969,7 +3017,7 @@ mod tests {
     #[test]
     fn alignment_uses_corrected_subtitles_and_preserves_script_lines() {
         let track = parse_subtitles("1\n00:00:01,000 --> 00:00:03,000\n示例字幕").unwrap();
-        let [result, _] = align(&track, &[], "示例文稿", "示例\n文稿", 22).unwrap();
+        let [(result, _), _] = align(&track, &[], "示例文稿", "示例\n文稿", 22).unwrap();
         assert_eq!(
             result.iter().map(|c| c.text.as_str()).collect::<Vec<_>>(),
             ["示例", "文稿"]
@@ -2990,11 +3038,11 @@ mod tests {
                 speaker: None,
             },
         ]];
-        let [exact, corrected] = align(&track, &timing, "示例字幕", "示例\n字幕", 22).unwrap();
+        let [(exact, _), (corrected, _)] = align(&track, &timing, "示例字幕", "示例\n字幕", 22).unwrap();
         assert_eq!(exact[1].start, 2600);
         assert_eq!(corrected[1].start, 2600);
         assert_eq!(
-            align(&track, &timing, "示例文稿", "示例\n文稿", 22).unwrap()[0],
+            align(&track, &timing, "示例文稿", "示例\n文稿", 22).unwrap()[0].0,
             result
         );
     }
@@ -3010,7 +3058,7 @@ mod tests {
                 text: spoken.into(),
                 speaker: None,
             }];
-            let [exact, corrected] = align(&track, &[], spoken, script, 22).unwrap();
+            let [(exact, _), (corrected, _)] = align(&track, &[], spoken, script, 22).unwrap();
             assert_eq!(
                 corrected
                     .iter()
@@ -3129,14 +3177,14 @@ mod tests {
         let track = [cue(100, 900, "例句")];
         let words = [vec![cue(100, 260, "例"), cue(500, 900, "句")]];
         assert_eq!(
-            subtitle_lines::annotated(&track, &words, "例句").unwrap(),
+            subtitle_lines::annotated(&track, &words, "例句", &[], 0, 0).unwrap(),
             "例 [停顿] 句"
         );
         assert_eq!(
-            subtitle_lines::annotated(&track, &words, "改稿").unwrap(),
+            subtitle_lines::annotated(&track, &words, "改稿", &[], 0, 0).unwrap(),
             "改稿"
         );
-        assert!(subtitle_lines::annotated(&track, &[], "例句").is_err());
+        assert!(subtitle_lines::annotated(&track, &[], "例句", &[], 0, 0).is_err());
     }
     #[test]
     fn masking_precedes_line_breaks_and_drops_unfiltered_word_times() {

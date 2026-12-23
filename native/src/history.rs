@@ -710,6 +710,45 @@ impl History {
                     if learned.len() != before_learn {
                         dirty_rules = true;
                     }
+                    // 迁移旧版多词对合并规则为独立单词对规则，确保与按词对去重与独立管理语义一致。
+                    if learned.iter().any(|r| r.pairs.len() > 1) {
+                        let mut migrated = Vec::with_capacity(learned.len());
+                        for rule in learned {
+                            if rule.pairs.len() <= 1 {
+                                migrated.push(rule);
+                            } else {
+                                for (idx, pair) in rule.pairs.into_iter().enumerate() {
+                                    let mut single = LearnedRule {
+                                        id: if idx == 0 { rule.id } else { Uuid::new_v4() },
+                                        record_id: rule.record_id,
+                                        pairs: vec![pair],
+                                        app_name: rule.app_name.clone(),
+                                        scope: rule.scope.clone(),
+                                        origin: rule.origin.clone(),
+                                        active: rule.active,
+                                        evidence_count: rule.evidence_count,
+                                        confirmed_count: rule.confirmed_count,
+                                        negative_count: rule.negative_count,
+                                        created_at: rule.created_at,
+                                        last_used_at: rule.last_used_at,
+                                        seen_apps: rule.seen_apps.clone(),
+                                    };
+                                    if let Some(existing) = migrated
+                                        .iter_mut()
+                                        .find(|r: &&mut LearnedRule| r.pairs.len() == 1 && r.pairs[0] == single.pairs[0])
+                                    {
+                                        existing.evidence_count = existing.evidence_count.saturating_add(1);
+                                        existing.active = existing.active || single.active;
+                                    } else {
+                                        single.note_app(&single.app_name.clone());
+                                        migrated.push(single);
+                                    }
+                                }
+                            }
+                        }
+                        learned = migrated;
+                        dirty_rules = true;
+                    }
                     if dirty_records {
                         let _ = crate::history_db::save_all_records(&dir, &items);
                     }
@@ -980,40 +1019,60 @@ impl History {
             return true;
         }
         let mut rules = self.learned.get_untracked();
-        // 优先合并相同词对的既有规则（累积证据次数并在跨 >=2 应用时自动升级全局）。
-        if let Some(existing) = rules
-            .iter_mut()
-            .find(|r| r.pairs == pairs || r.record_id == Some(record_id) || r.id == record_id)
-        {
-            existing.pairs = pairs;
-            existing.active = active;
-            existing.evidence_count = existing.evidence_count.saturating_add(1);
-            if origin == "manual" {
-                existing.confirmed_count = existing.confirmed_count.saturating_add(1);
+        // 同一记录重编时先清理该记录已移除的旧词对，避免旧错误规则残留。
+        let mut stale_idx = 0;
+        while stale_idx < rules.len() {
+            let owned_by_record = rules[stale_idx].record_id == Some(record_id);
+            let still_present = rules[stale_idx]
+                .pairs
+                .first()
+                .is_some_and(|p| pairs.contains(p));
+            if owned_by_record && !still_present {
+                if rules[stale_idx].evidence_count <= 1 {
+                    rules.remove(stale_idx);
+                    continue;
+                }
+                rules[stale_idx].evidence_count = rules[stale_idx].evidence_count.saturating_sub(1);
+                rules[stale_idx].record_id = None;
             }
-            existing.note_app(app_name);
-        } else {
-            let mut rule = LearnedRule {
-                id: record_id,
-                record_id: Some(record_id),
-                pairs,
-                app_name: app_name.trim().to_owned(),
-                scope: if app_name.trim().is_empty() {
-                    "global".into()
-                } else {
-                    "app".into()
-                },
-                origin: origin.into(),
-                active,
-                evidence_count: if origin == "observed" { 2 } else { 1 },
-                confirmed_count: if origin == "manual" { 1 } else { 0 },
-                negative_count: 0,
-                created_at,
-                last_used_at: None,
-                seen_apps: Vec::new(),
-            };
-            rule.note_app(app_name);
-            rules.insert(0, rule);
+            stale_idx += 1;
+        }
+        // 每个词对独立作为一条规则管理，支持独立累计证据、跨应用晋升、启停与热词建议（对齐主分支 learning.rs）。
+        for (before, after) in pairs {
+            let pair = (before, after);
+            if let Some(existing) = rules
+                .iter_mut()
+                .find(|r| r.pairs.len() == 1 && r.pairs[0] == pair)
+            {
+                existing.active = active;
+                existing.evidence_count = existing.evidence_count.saturating_add(1);
+                if origin == "manual" {
+                    existing.confirmed_count = existing.confirmed_count.saturating_add(1);
+                }
+                existing.note_app(app_name);
+            } else {
+                let mut rule = LearnedRule {
+                    id: Uuid::new_v4(),
+                    record_id: Some(record_id),
+                    pairs: vec![pair],
+                    app_name: app_name.trim().to_owned(),
+                    scope: if app_name.trim().is_empty() {
+                        "global".into()
+                    } else {
+                        "app".into()
+                    },
+                    origin: origin.into(),
+                    active,
+                    evidence_count: if origin == "observed" { 2 } else { 1 },
+                    confirmed_count: if origin == "manual" { 1 } else { 0 },
+                    negative_count: 0,
+                    created_at,
+                    last_used_at: None,
+                    seen_apps: Vec::new(),
+                };
+                rule.note_app(app_name);
+                rules.insert(0, rule);
+            }
         }
         if self.save_learned(&rules, write, message) {
             self.learned.set(rules);
@@ -1055,16 +1114,16 @@ impl History {
         self.learned.with_untracked(|learned| {
             self.items.with_untracked(|items| {
                 let mut seen = std::collections::HashSet::new();
-                let mut seen_records = std::collections::HashSet::new();
+                // 凡已在 learned_rules 建档的记录（无论停用还是限应用），一律以 learned_rules 为唯一事实源，
+                // 防止停用或切换作用域后从 items 历史记录中僵尸复活。
+                let seen_records: std::collections::HashSet<Uuid> =
+                    learned.iter().filter_map(|r| r.record_id).collect();
                 let mut out = Vec::new();
                 for r in learned.iter().filter(|r| {
                     r.active
                         && r.matches_app(app_name)
                         && (r.effective_ts() <= 0 || r.effective_ts() >= cutoff)
                 }) {
-                    if let Some(rid) = r.record_id {
-                        seen_records.insert(rid);
-                    }
                     for pair in &r.pairs {
                         if seen.insert(pair.0.clone()) {
                             out.push((r.id, pair.0.clone(), pair.1.clone()));
@@ -1279,14 +1338,23 @@ fn danger_confirm_action(
     confirm_label: &'static str,
     on_confirm: impl Fn() + Copy + 'static,
 ) -> View {
+    let t = theme();
     let confirming = signal(false);
     view()
         .flex_row()
         .items_center()
         .gap(px(6.))
-        .child(danger_text_button(button_label, move || {
-            confirming.set(true)
-        }))
+        .child(
+            action(button_label, move || confirming.set(true))
+                .h(px(28.))
+                .px(px(10.))
+                .rounded(px(6.))
+                .border_1()
+                .border_color(rgba((t.err << 8) | 0x55))
+                .bg(rgba((t.err << 8) | 0x16))
+                .hover(move |v| v.bg(rgba((t.err << 8) | 0x24)))
+                .child(line(button_label, 12., t.err)),
+        )
         .child(dynamic(move || {
             if !confirming.get() {
                 return view().into_element();
@@ -1708,7 +1776,7 @@ fn render_diff_box(before: &str, after: &str) -> View {
                 .px(px(2.))
                 .rounded(px(3.))
                 .bg(rgba((RED << 8) | 0x24))
-                .child(raw_line(text, 13., RED)),
+                .child(raw_line(text, 13., RED).line_through()),
             ChangeTag::Insert => view()
                 .px(px(2.))
                 .rounded(px(3.))
@@ -1880,13 +1948,10 @@ fn learning(s: Studio) -> View {
                                     },
                                 ))
                             })
-                            .child(button(if active { "停用" } else { "启用" }, false, move || {
+                            .child(action(if active { "停用" } else { "启用" }, move || {
                                 let next_active = !active;
                                 let mut rules = s.history.learned.get_untracked();
-                                if let Some(r) = rules
-                                    .iter_mut()
-                                    .find(|r| r.id == id || r.record_id == Some(id))
-                                {
+                                if let Some(r) = rules.iter_mut().find(|r| r.id == id) {
                                     r.active = next_active;
                                     if next_active {
                                         r.negative_count = 0;
@@ -1897,24 +1962,38 @@ fn learning(s: Studio) -> View {
                                         s.message,
                                     ) {
                                         s.history.learned.set(rules);
-                                    } else {
-                                        return;
                                     }
                                 }
-                                let _ = s.history.update(id, s.message, |entry| {
-                                    entry.learning = if next_active {
-                                        Learning::Active
-                                    } else {
-                                        Learning::Disabled
-                                    };
-                                });
-                            }))
+                            })
+                            .h(px(26.))
+                            .px(px(6.))
+                            .gap(px(4.))
+                            .child(glyph(
+                                if active {
+                                    "M10 4h4v16h-4z"
+                                } else {
+                                    "M6 4l13 8-13 8z"
+                                },
+                                t.muted,
+                                12.,
+                            ))
+                            .child(line(if active { "停用" } else { "启用" }, 12., t.muted)))
                             .child({
                                 let confirming = signal(false);
                                 view()
-                                    .child(danger_text_button("删除", move || {
-                                        confirming.set(true)
-                                    }))
+                                    .child(
+                                        action("删除", move || confirming.set(true))
+                                            .h(px(26.))
+                                            .px(px(6.))
+                                            .gap(px(4.))
+                                            .hover(move |v| v.bg(rgb(blend(t.bg, t.err, 10))))
+                                            .child(glyph(
+                                                "M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15",
+                                                t.err,
+                                                12.,
+                                            ))
+                                            .child(line("删除", 12., t.err)),
+                                    )
                                     .child(dynamic(move || {
                                         if !confirming.get() {
                                             return view().into_element();
@@ -1927,24 +2006,38 @@ fn learning(s: Studio) -> View {
                                             move || {
                                                 confirming.set(false);
                                                 let mut rules = s.history.learned.get_untracked();
+                                                let removed = rules
+                                                    .iter()
+                                                    .find(|r| r.id == id)
+                                                    .map(|r| (r.record_id, r.pairs.clone()));
                                                 let before = rules.len();
-                                                rules.retain(|r| {
-                                                    r.id != id && r.record_id != Some(id)
-                                                });
-                                                if rules.len() != before {
-                                                    if s.history.save_learned(
+                                                rules.retain(|r| r.id != id);
+                                                if rules.len() != before
+                                                    && s.history.save_learned(
                                                         &rules,
                                                         s.history.writable,
                                                         s.message,
-                                                    ) {
-                                                        s.history.learned.set(rules);
-                                                    } else {
-                                                        return;
+                                                    )
+                                                {
+                                                    s.history.learned.set(rules);
+                                                    // 同步从关联历史记录剔除已删词对，防止被 items 回退逻辑复活。
+                                                    if let Some((Some(rid), del_pairs)) = removed {
+                                                        let mut items = s.history.items.get_untracked();
+                                                        if let Some(entry) =
+                                                            items.iter_mut().find(|e| e.id == rid)
+                                                        {
+                                                            entry.pairs.retain(|p| !del_pairs.contains(p));
+                                                            if entry.pairs.is_empty() {
+                                                                entry.learning = Learning::Disabled;
+                                                            }
+                                                            s.history.commit(
+                                                                items,
+                                                                s.history.writable,
+                                                                s.message,
+                                                            );
+                                                        }
                                                     }
                                                 }
-                                                let _ = s.history.update(id, s.message, |e| {
-                                                    e.learning = Learning::Pending;
-                                                });
                                             },
                                             move || confirming.set(false),
                                         )
@@ -2371,6 +2464,14 @@ pub fn page(s: Studio) -> View {
     });
     view()
         .gap(px(16.))
+        .child(
+            line(
+                "默认保留最近 30 天的本地语音输入与智能助手结果；在历史设置中开启「保存历史录音」后可回放诊断收音。",
+                12.5,
+                t.subtle,
+            )
+            .line_height(nsh_core::LineHeight::Multiple(1.5)),
+        )
         .child(
             text(move || {
                 s.history

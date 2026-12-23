@@ -238,15 +238,71 @@ pub(crate) fn format(
     }
 }
 
+/// 从归一化波形峰值列中检出内部静音/换气停顿区间（毫秒），对齐 `ui/src/components/transcription/subtitle-editor/waveform.ts`。
+pub(crate) fn detect_audio_pause_ranges(
+    peaks: &[f32],
+    duration_ms: u64,
+    min_pause_ms: u64,
+) -> Vec<(u64, u64)> {
+    let count = peaks.len();
+    if count < 4 || duration_ms == 0 {
+        return Vec::new();
+    }
+    let sample_step = (count / 2000).max(1);
+    let mut samples: Vec<f32> = peaks
+        .iter()
+        .step_by(sample_step)
+        .map(|v| v.abs().clamp(0.0, 1.0))
+        .collect();
+    samples.sort_by(|a, b| a.total_cmp(b));
+    let p15 = samples
+        .get(((samples.len() as f64) * 0.15) as usize)
+        .copied()
+        .unwrap_or(0.0);
+    let threshold = (p15 * 2.2 + 0.015).clamp(0.025, 0.12);
+    let mut first_speech = 0usize;
+    while first_speech < count && peaks[first_speech].abs() <= threshold {
+        first_speech += 1;
+    }
+    let mut last_speech = count - 1;
+    while last_speech > first_speech && peaks[last_speech].abs() <= threshold {
+        last_speech -= 1;
+    }
+    if first_speech >= last_speech {
+        return Vec::new();
+    }
+    let ms_per_bucket = duration_ms as f64 / count as f64;
+    let mut pauses = Vec::new();
+    let mut silence_start: Option<usize> = None;
+    for i in first_speech..=last_speech {
+        if peaks[i].abs() <= threshold {
+            if silence_start.is_none() {
+                silence_start = Some(i);
+            }
+        } else if let Some(s) = silence_start.take() {
+            let begin_ms = (s as f64 * ms_per_bucket).round() as u64;
+            let end_ms = (i as f64 * ms_per_bucket).round() as u64;
+            if end_ms.saturating_sub(begin_ms) >= min_pause_ms {
+                pauses.push((begin_ms, end_ms));
+            }
+        }
+    }
+    pauses
+}
+
 pub(crate) fn annotated(
     track: &[Cue],
     timing: &[Vec<Cue>],
     edited: &str,
+    peaks: &[f32],
+    duration_ms: u64,
+    offset_ms: i64,
 ) -> Result<String, String> {
     let lines = super::edited_track(track, edited)?;
     if !timing.iter().any(|v| !v.is_empty()) {
         return Err("当前转写结果缺少逐字时间戳，无法执行字幕 AI 优化".into());
     }
+    let audio_pauses = detect_audio_pause_ranges(peaks, duration_ms, 220);
     let mut output = Vec::new();
     for (i, line) in lines.into_iter().enumerate() {
         // 时间信息只决定断句，始终以编辑器内可见的文字为准。
@@ -259,7 +315,16 @@ pub(crate) fn annotated(
                     break;
                 };
                 pos += start + word.len();
-                if pair[1].start.saturating_sub(pair[0].end) >= 220 && !strong(&text[..pos]) {
+                let word_gap = pair[1].start.saturating_sub(pair[0].end) >= 220;
+                // 音频波形为 0 基原始时间轴，比对前扣除整体偏移量。
+                let raw_end = pair[0].end.saturating_add_signed(-offset_ms);
+                let raw_next = pair[1].start.saturating_add_signed(-offset_ms);
+                let boundary_lo = raw_end.saturating_sub(60);
+                let boundary_hi = raw_next.saturating_add(60);
+                let waveform_pause = audio_pauses
+                    .iter()
+                    .any(|&(pb, pe)| pb <= boundary_hi && pe >= boundary_lo);
+                if (word_gap || waveform_pause) && !strong(&text[..pos]) {
                     let marker = " [停顿] ";
                     text.insert_str(pos, marker);
                     pos += marker.len();
@@ -269,16 +334,4 @@ pub(crate) fn annotated(
         output.push(text);
     }
     Ok(output.join("\n"))
-}
-
-pub(super) fn normalize(track: &mut [Cue]) {
-    track.sort_by_key(|cue| (cue.start, cue.end));
-    let mut end = 0;
-    for cue in track {
-        cue.start = cue.start.max(end);
-        if cue.end <= cue.start {
-            cue.end = cue.start + text_align::MIN_LINE_DURATION_MS
-        }
-        end = cue.end;
-    }
 }

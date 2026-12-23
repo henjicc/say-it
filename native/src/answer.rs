@@ -176,6 +176,15 @@ struct Parked {
     acp_session: Option<crate::engine::AcpResumeInfo>,
     screen_target: Option<crate::context::ScreenCaptureTarget>,
     insert_target: Option<crate::delivery::VerifiedInputTarget>,
+    pending: Pending,
+    ask_cancel: Option<std::sync::Arc<crate::cancellation::CancellationFlag>>,
+    request_id: u64,
+    previous: Option<AnswerView>,
+    steers: Vec<String>,
+    step_ids: Vec<Option<String>>,
+    queued_permissions: std::collections::VecDeque<PermissionPrompt>,
+    acp_permission_tx:
+        std::sync::Arc<std::sync::Mutex<Option<std::sync::mpsc::SyncSender<Vec<u8>>>>>,
 }
 #[derive(Default)]
 pub struct Session {
@@ -198,6 +207,9 @@ pub struct Session {
     queued_permissions: std::collections::VecDeque<PermissionPrompt>,
     acp_permission_tx:
         std::sync::Arc<std::sync::Mutex<Option<std::sync::mpsc::SyncSender<Vec<u8>>>>>,
+    ask_cancel: Option<std::sync::Arc<crate::cancellation::CancellationFlag>>,
+    active_request_id: u64,
+    next_request_id: u64,
     mode: Mode,
     pending: Pending,
     monitor: Option<Monitor>,
@@ -234,6 +246,26 @@ impl Session {
             m.scale,
         )
     }
+    pub(crate) fn active_voice(&self) -> bool {
+        matches!(self.pending, Pending::Voice | Pending::Discard)
+    }
+    /// 仅当当前回答窗任务运行在全局 `s.busy` 通道（语音追问或无独立 `ask_cancel` 的前台任务）时返回 true；
+    /// 通过 `spawn_ask_for_active` 并发运行的独立气泡自带 `ask_cancel`，绝不与全局 `s.busy` 串扰。
+    pub(crate) fn owns_studio_busy(&self) -> bool {
+        self.active_voice() || (self.active() && self.ask_cancel.is_none())
+    }
+    pub(crate) fn cancel_all_asks(&mut self) {
+        self.active_request_id = self.active_request_id.wrapping_add(1);
+        if let Some(flag) = self.ask_cancel.take() {
+            flag.store(true, std::sync::atomic::Ordering::Release);
+        }
+        for p in &mut self.parked {
+            p.request_id = p.request_id.wrapping_add(1);
+            if let Some(flag) = p.ask_cancel.take() {
+                flag.store(true, std::sync::atomic::Ordering::Release);
+            }
+        }
+    }
     pub(crate) fn cancel_pending_insert(&mut self) {
         self.insert_gen = self.insert_gen.wrapping_add(1);
         if let Some(flag) = self.insert_cancel.take() {
@@ -252,13 +284,15 @@ impl Session {
             return Ok(());
         }
         if self.parked.len() >= MAX_BUBBLES - 1 {
-            return Err("请先关闭一个挂起的对话。".into());
+            if let Some(evict) = self.parked.iter().position(|p| !p.view.streaming) {
+                let removed = self.parked.remove(evict);
+                self.drafts.remove(&removed.view.session_id);
+            } else {
+                return Err("所有挂起的对话都在生成中，请先关闭一个。".into());
+            }
         }
         self.cancel_pending_insert();
         self.stop_speech();
-        self.view.pending_permission = None;
-        self.queued_permissions.clear();
-        self.step_ids.clear();
         self.parked.push(Parked {
             view: std::mem::take(&mut self.view),
             unread: std::mem::take(&mut self.unread),
@@ -266,6 +300,17 @@ impl Session {
             acp_session: self.acp_session.take(),
             screen_target: self.screen_target.take(),
             insert_target: self.insert_target.take(),
+            pending: std::mem::take(&mut self.pending),
+            ask_cancel: self.ask_cancel.take(),
+            request_id: std::mem::take(&mut self.active_request_id),
+            previous: self.previous.take(),
+            steers: std::mem::take(&mut self.steers),
+            step_ids: std::mem::take(&mut self.step_ids),
+            queued_permissions: std::mem::take(&mut self.queued_permissions),
+            acp_permission_tx: std::mem::replace(
+                &mut self.acp_permission_tx,
+                std::sync::Arc::new(std::sync::Mutex::new(None)),
+            ),
         });
         Ok(())
     }
@@ -414,7 +459,13 @@ impl Session {
     fn close(&mut self, s: Studio) {
         self.cancel_pending_insert();
         self.stop_speech();
-        if self.pending != Pending::None {
+        if let Some(flag) = self.ask_cancel.take() {
+            flag.store(true, std::sync::atomic::Ordering::Release);
+            self.pending = Pending::None;
+        } else if self.pending == Pending::Voice {
+            self.pending = Pending::Discard;
+            s.stop();
+        } else if self.pending != Pending::None {
             self.pending = Pending::Discard;
             s.stop();
         }
@@ -721,9 +772,26 @@ impl Session {
             .with_untracked(|p| p.voice())
             .ok_or("当前模型不支持语音播报")?;
         let answer = self.view.text.clone();
-        let workspace_id = s
-            .prefs
-            .with_untracked(|p| p.bailian_workspace_id().map(str::to_owned));
+        let (workspace_id, endpoint) = s.prefs.with_untracked(|p| {
+            let ws = p.bailian_workspace_id().map(str::to_owned);
+            let ep = (provider == crate::engine::cloud::wire::VoiceProvider::DeepSeek)
+                .then(|| {
+                    self.service
+                        .as_ref()
+                        .map(|svc| svc.endpoint.trim())
+                        .filter(|v| !v.is_empty())
+                        .map(str::to_owned)
+                        .or_else(|| {
+                            p.custom_providers
+                                .iter()
+                                .find(|c| c.id == "llm-deepseek" || c.adapter() == "deepseek")
+                                .map(|c| c.endpoint.trim().to_owned())
+                                .filter(|v| !v.is_empty())
+                        })
+                })
+                .flatten();
+            (ws, ep)
+        });
         let dir = crate::services::directory();
         let cancel = std::sync::Arc::new(crate::cancellation::CancellationFlag::new(false));
         let speaker = self.speaker.clone();
@@ -735,7 +803,15 @@ impl Session {
             let flag = cancel.clone();
             let result = nsh_core::element::blocking(move || {
                 let _playing = speaker.lock().map_err(|_| "语音播放线程异常退出")?;
-                crate::engine::cloud::read_aloud(provider, account, dir, answer, workspace_id, &flag)
+                crate::engine::cloud::read_aloud(
+                    provider,
+                    account,
+                    dir,
+                    answer,
+                    workspace_id,
+                    endpoint,
+                    &flag,
+                )
             })
             .await
             .map_err(|_| "语音播报线程退出".to_owned())
@@ -895,6 +971,9 @@ impl Session {
                                         .answer
                                         .with(|c| c.command(s, AnswerAction::Send(followup)));
                                     match next {
+                                        Ok(Some(Source::Text(Task::Ask, prompt))) => {
+                                            spawn_ask_for_active(s, s.prefs.get_untracked(), prompt);
+                                        }
                                         Ok(Some(source)) => s.start(Page::Assistant, source),
                                         Ok(None) => {}
                                         Err(err) => {
@@ -998,7 +1077,8 @@ impl Session {
         if matches!(self.mode, Mode::Closed | Mode::Folded) {
             return Ok(None);
         }
-        let busy = self.active() || self.inserting || s.busy.get_untracked().is_some();
+        let voice_busy = self.pending == Pending::Voice || self.inserting;
+        let busy = self.active() || self.inserting;
         match action {
             Close => self.close(s),
             Focused(focus) => {
@@ -1029,12 +1109,17 @@ impl Session {
                 self.mode = Mode::Open;
                 self.sync_dock();
             }
+            CapsuleTakenOver => {
+                self.mode = Mode::Open;
+                self.sync_dock();
+            }
+            ExpandCapsule => {}
             SetPinned(pinned) => {
                 self.view.pinned = pinned;
                 self.update();
             }
             OpenHistory => self.history(s),
-            SelectHistory(id) if !busy => {
+            SelectHistory(id) if !voice_busy => {
                 let record = s.history.question(&id).ok_or("该条历史记录已不可用")?;
                 self.park()?;
                 self.blank(s);
@@ -1083,13 +1168,25 @@ impl Session {
                 self.view.can_follow_up = self.service.is_some();
                 self.show(s, false, None);
             }
-            NewSession if !busy => {
+            NewSession if !voice_busy => {
                 self.park()?;
                 self.blank(s);
                 self.show(s, false, None);
             }
             Send(text) if matches!(self.pending, Pending::Question | Pending::FollowUp) => {
                 self.check_service(s)?;
+                if let Some(flag) = self.ask_cancel.take() {
+                    flag.store(true, std::sync::atomic::Ordering::Release);
+                    self.view.pending_permission = None;
+                    self.queued_permissions.clear();
+                    self.view.citations.clear();
+                    self.acp_session = None;
+                    supplement(&mut self.view, &mut self.step_ids, &text);
+                    self.steers.push(text);
+                    let prompt = self.steered_prompt()?;
+                    self.update();
+                    return Ok(Some(Source::Text(Task::Ask, prompt)));
+                }
                 s.interrupt_answer()?;
                 self.view.pending_permission = None;
                 self.queued_permissions.clear();
@@ -1111,7 +1208,7 @@ impl Session {
                 }
                 return self.request(s, None).map(Some);
             }
-            StartVoice if !busy && self.view.can_follow_up => {
+            StartVoice if !busy && s.busy.get_untracked().is_none() && self.view.can_follow_up => {
                 s.prefs
                     .with_untracked(|p| p.online_asr(Recognition::Dictation))
                     .map_err(|e| e.to_string())?;
@@ -1184,12 +1281,51 @@ impl Session {
                         .strip_prefix("file:///")
                         .or_else(|| trimmed.strip_prefix("file://"))
                         .unwrap_or(trimmed);
-                    let path = std::path::PathBuf::from(path_str);
-                    if !path.is_absolute() || !path.exists() {
-                        return Err("无法打开此链接或本地路径不存在".into());
+                    if path_str.starts_with(r"\\") || path_str.starts_with("//") {
+                        return Err("不支持打开网络共享路径".into());
                     }
+                    let raw_path = std::path::PathBuf::from(path_str);
+                    let resolved = if raw_path.is_absolute() {
+                        raw_path.exists().then_some(raw_path)
+                    } else {
+                        let base = self
+                            .acp_session
+                            .as_ref()
+                            .map(|a| a.cwd.clone())
+                            .filter(|v| !v.trim().is_empty())
+                            .or_else(|| {
+                                s.prefs.with_untracked(|p| {
+                                    let ws = p.assistant.acp_workspace_dir.trim();
+                                    (!ws.is_empty()).then(|| ws.to_owned())
+                                })
+                            });
+                        base.and_then(|dir| {
+                            let base_canon = std::fs::canonicalize(&dir).ok()?;
+                            let candidate = std::fs::canonicalize(base_canon.join(&raw_path)).ok()?;
+                            candidate.starts_with(&base_canon).then_some(candidate)
+                        })
+                    };
+                    let Some(path) = resolved else {
+                        return Err("无法打开此链接或本地路径不存在".into());
+                    };
+                    let ext_lower = path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .map(str::to_ascii_lowercase)
+                        .unwrap_or_default();
+                    if matches!(
+                        ext_lower.as_str(),
+                        "exe" | "bat" | "cmd" | "ps1" | "com" | "msi" | "scr" | "vbs" | "js" | "jse" | "wsf"
+                    ) {
+                        return Err("出于安全考虑，不允许直接执行本地可执行脚本或程序".into());
+                    }
+                    let open_target = path.to_string_lossy();
+                    let open_target = open_target
+                        .strip_prefix(r"\\?\")
+                        .unwrap_or(&open_target)
+                        .to_owned();
                     spawn(async move {
-                        if !nsh_core::element::open_url(path.to_string_lossy().into_owned()).await {
+                        if !nsh_core::element::open_url(open_target).await {
                             s.message.set("无法打开本地路径".into())
                         }
                     });
@@ -1201,8 +1337,7 @@ impl Session {
                     m.work = work;
                 }
             }
-            FoldLanded | ExpandTakenOver | CapsuleTakenOver | ExpandCapsule | StopVoice
-            | CancelVoice => (),
+            FoldLanded | ExpandTakenOver | StopVoice | CancelVoice => (),
             Regenerate | StartVoice | SelectHistory(_) | NewSession => {
                 return Err("请先结束当前任务。".into());
             }
@@ -1341,7 +1476,7 @@ impl Session {
                     self.show(s, false, Some(self.target(m)))
                 }
             }
-            DockAction::ToggleSession(id) if !self.active() && !self.inserting => {
+            DockAction::ToggleSession(id) if self.pending != Pending::Voice && !self.inserting => {
                 let Some(i) = self.parked.iter().position(|v| v.view.session_id == id) else {
                     return;
                 };
@@ -1350,13 +1485,21 @@ impl Session {
                 let count = self.parked.len() + usize::from(self.mode == Mode::Folded);
                 let rect = predict_dock_pill_screen_rect(pos, edge, m.work, count, i, m.scale);
                 let item = self.parked.remove(i);
-                self.park().expect("已取出待恢复的会话");
+                let _ = self.park();
                 self.view = item.view;
                 self.unread = false;
                 self.service = item.service;
                 self.acp_session = item.acp_session;
                 self.screen_target = item.screen_target;
                 self.insert_target = item.insert_target;
+                self.pending = item.pending;
+                self.ask_cancel = item.ask_cancel;
+                self.active_request_id = item.request_id;
+                self.previous = item.previous;
+                self.steers = item.steers;
+                self.step_ids = item.step_ids;
+                self.queued_permissions = item.queued_permissions;
+                self.acp_permission_tx = item.acp_permission_tx;
                 self.show(s, false, Some(rect));
             }
             DockAction::CloseSession(id)
@@ -1365,12 +1508,21 @@ impl Session {
                 self.close(s)
             }
             DockAction::CloseSession(id) => {
-                self.parked.retain(|c| c.view.session_id != id);
+                self.parked.retain(|c| {
+                    if c.view.session_id == id {
+                        if let Some(flag) = &c.ask_cancel {
+                            flag.store(true, std::sync::atomic::Ordering::Release);
+                        }
+                        false
+                    } else {
+                        true
+                    }
+                });
                 self.drafts.remove(&id);
                 self.sync_dock();
             }
             DockAction::NewSession { add_rect, .. }
-                if !self.active() && !self.inserting && s.busy.get_untracked().is_none() =>
+                if self.pending != Pending::Voice && !self.inserting =>
             {
                 // 停靠栏无焦点：切到后台 MTA 线程捕获外部前台控件身份与窗口目标，不阻塞主 UI 线程也避免 STA COM 冲突。
                 spawn(async move {
@@ -1386,7 +1538,7 @@ impl Session {
                         return;
                     }
                     s.answer.with(|c| {
-                        if c.active() || c.inserting || s.busy.get_untracked().is_some() {
+                        if c.pending == Pending::Voice || c.inserting {
                             return;
                         }
                         if let Err(e) = c.park() {
@@ -1401,6 +1553,295 @@ impl Session {
             _ => s.message.set("请先结束当前任务。".into()),
         }
     }
+
+    pub(crate) fn handle_session_event(
+        &mut self,
+        s: Studio,
+        sid: &str,
+        req_id: u64,
+        event: crate::engine::Event,
+        cancelled: bool,
+    ) {
+        use crate::engine::Event;
+        if self.view.session_id == sid {
+            if self.active_request_id != req_id {
+                return;
+            }
+            match event {
+                Event::AnswerDelta { delta, notes } => {
+                    if !cancelled {
+                        self.append(&delta, &notes);
+                    }
+                }
+                Event::AnswerStep { id, title, active } => {
+                    if !cancelled {
+                        self.step(id, title, active);
+                    }
+                }
+                Event::AnswerPermission {
+                    request_id,
+                    title,
+                    detail,
+                } => {
+                    if !cancelled {
+                        self.permission(s, request_id, title, detail);
+                    }
+                }
+                Event::AnswerAcpSession {
+                    session_id,
+                    cwd,
+                    permission_mode,
+                    allow_web,
+                } => {
+                    if !cancelled {
+                        self.set_acp_session(crate::engine::AcpResumeInfo {
+                            session_id,
+                            cwd,
+                            permission_mode,
+                            allow_web,
+                        });
+                    }
+                }
+                Event::Complete(result) => {
+                    self.ask_cancel = None;
+                    let _ = self.complete(s, &result, cancelled);
+                }
+                _ => {}
+            }
+            return;
+        }
+        let Some(idx) = self.parked.iter().position(|p| p.view.session_id == sid) else {
+            return;
+        };
+        if self.parked[idx].request_id != req_id {
+            return;
+        }
+        let mut need_dock_sync = false;
+        match event {
+            Event::AnswerDelta { delta, notes } if !cancelled => {
+                let p = &mut self.parked[idx];
+                p.view.text.push_str(&delta);
+                p.view.reasoning.push_str(&notes);
+                if delta.contains("http") || delta.contains("](") || delta.contains(')') {
+                    p.view.citations = extract_citations(&p.view.text);
+                }
+            }
+            Event::AnswerStep { id, title, active } if !cancelled => {
+                if title.trim().is_empty() {
+                    return;
+                }
+                let p = &mut self.parked[idx];
+                let state = if active { StepState::Active } else { StepState::Done };
+                let key = (!id.is_empty()).then_some(id);
+                if let Some(pos) = key
+                    .as_ref()
+                    .and_then(|k| p.step_ids.iter().position(|existing| existing.as_ref() == Some(k)))
+                {
+                    if let Some(step) = p.view.steps.get_mut(pos) {
+                        step.label = title;
+                        step.state = state;
+                    }
+                } else {
+                    p.step_ids.push(key);
+                    p.view.steps.push(AnswerStep { label: title, state });
+                }
+            }
+            Event::AnswerPermission {
+                request_id,
+                title,
+                detail,
+            } if !cancelled => {
+                let p = &mut self.parked[idx];
+                let prompt = PermissionPrompt {
+                    request_id,
+                    title,
+                    detail,
+                };
+                if p.view.pending_permission.is_none() {
+                    p.view.pending_permission = Some(prompt);
+                } else {
+                    p.queued_permissions.push_back(prompt);
+                }
+                p.unread = true;
+                need_dock_sync = true;
+            }
+            Event::AnswerAcpSession {
+                session_id,
+                cwd,
+                permission_mode,
+                allow_web,
+            } if !cancelled => {
+                self.parked[idx].acp_session = Some(crate::engine::AcpResumeInfo {
+                    session_id,
+                    cwd,
+                    permission_mode,
+                    allow_web,
+                });
+            }
+            Event::Complete(result) => {
+                let p = &mut self.parked[idx];
+                let pending = std::mem::take(&mut p.pending);
+                p.ask_cancel = None;
+                p.view.streaming = false;
+                p.view.pending_permission = None;
+                p.queued_permissions.clear();
+                p.step_ids.clear();
+                p.view.steps.retain(|step| step.state == StepState::Done);
+                p.unread = true;
+                match result {
+                    Ok(text) if !cancelled => {
+                        p.previous = None;
+                        if let Some(q) = &mut p.view.question {
+                            for item in p.steers.drain(..) {
+                                q.push_str("\n补充：");
+                                q.push_str(&item);
+                            }
+                        }
+                        p.view.text = text.clone();
+                        p.view.citations = extract_citations(&p.view.text);
+                        p.view.can_insert =
+                            p.insert_target.is_some() && !p.view.text.trim().is_empty();
+                        p.view.error = None;
+                        if pending == Pending::Question {
+                            s.responses[2].replace(text.clone());
+                        }
+                        if s.prefs.with_untracked(|prefs| prefs.history) {
+                            let mut record =
+                                crate::history::Record::new(Task::Ask.usage(), "已完成", text);
+                            record.source = p.view.question.clone().unwrap_or_default();
+                            record.question_service = p.service.clone();
+                            let meta = crate::history::AssistantConversationMeta {
+                                turns: p
+                                    .view
+                                    .earlier
+                                    .iter()
+                                    .map(|turn| crate::history::AssistantConversationTurn {
+                                        question: turn.question.clone(),
+                                        user_payload: String::new(),
+                                        assistant: turn.answer.clone(),
+                                    })
+                                    .collect(),
+                                service_id: p.service.as_ref().map(|svc| svc.id.clone()),
+                                acp_session_id: p
+                                    .acp_session
+                                    .as_ref()
+                                    .map(|info| info.session_id.clone()),
+                                acp_cwd: p.acp_session.as_ref().map(|info| info.cwd.clone()),
+                                acp_permission_mode: p
+                                    .acp_session
+                                    .as_ref()
+                                    .map(|info| info.permission_mode.clone()),
+                                acp_allow_web: p
+                                    .acp_session
+                                    .as_ref()
+                                    .map(|info| info.allow_web),
+                            };
+                            if let Ok(json) = serde_json::to_string(&meta) {
+                                record.assistant_meta = json;
+                            }
+                            s.history.insert(record, true, s.message);
+                        }
+                    }
+                    Err(e) if !cancelled => {
+                        p.steers.clear();
+                        if let Some(prev) = p.previous.take() {
+                            p.view.text = prev.text;
+                            p.view.reasoning = prev.reasoning;
+                            p.view.citations = prev.citations;
+                            p.view.steps = prev.steps;
+                        }
+                        p.view.error = Some(e);
+                    }
+                    _ => {
+                        p.steers.clear();
+                        if let Some(prev) = p.previous.take() {
+                            p.view.text = prev.text;
+                            p.view.reasoning = prev.reasoning;
+                            p.view.citations = prev.citations;
+                            p.view.steps = prev.steps;
+                        }
+                        p.view.error = Some("已取消".into());
+                    }
+                }
+                need_dock_sync = true;
+            }
+            _ => {}
+        }
+        if need_dock_sync {
+            self.sync_dock();
+        }
+    }
+}
+
+/// 独立于全局 `s.busy` 的多会话悬浮问答执行器，确保挂起气泡后台流式思考时
+/// 仍可切换气泡、点击 `+` 并发新提问或继续语音听写（对齐主分支 `application/assistant.rs`）。
+pub(crate) fn spawn_ask_for_active(
+    s: Studio,
+    mut job_settings: crate::application::Preferences,
+    prompt: String,
+) {
+    let cancel = std::sync::Arc::new(crate::cancellation::CancellationFlag::new(false));
+    let (session_id, req_id, ask_runtime, web_enabled) = s.answer.with(|c| {
+        if let Some(prev) = c.ask_cancel.replace(cancel.clone()) {
+            prev.store(true, std::sync::atomic::Ordering::Release);
+        }
+        c.next_request_id = c.next_request_id.wrapping_add(1).max(1);
+        let req_id = c.next_request_id;
+        c.active_request_id = req_id;
+        let runtime = c.build_ask_runtime(&job_settings);
+        let sid = c.view.session_id.clone();
+        let web = c.web_enabled();
+        (sid, req_id, runtime, web)
+    });
+    job_settings.assistant.web_search_enabled = web_enabled;
+    let active_rules = if job_settings.history && job_settings.history_prefs.correction_learning {
+        s.history
+            .active_rules_for_app("", job_settings.history_prefs.learning_retention_days)
+    } else {
+        Vec::new()
+    };
+    let (ev_tx, mut ev_rx) = tokio::sync::mpsc::unbounded_channel();
+    let job = crate::engine::Job {
+        corrections: active_rules
+            .into_iter()
+            .map(|(_, before, after)| (before, after))
+            .collect(),
+        page: Page::Assistant,
+        command: s.command.get_untracked(),
+        dev_screen: String::new(),
+        credentials: crate::services::directory(),
+        cue_dir: crate::cues::directory(),
+        mic: s.input.get(),
+        cancel: cancel.clone(),
+        settings: job_settings,
+        ask: ask_runtime,
+        source: Source::Text(Task::Ask, prompt),
+        stop: std::sync::Arc::default(),
+        tx: ev_tx.clone(),
+    };
+    let worker_cancel = cancel.clone();
+    spawn(async move {
+        let _ = nsh_core::element::blocking(move || {
+            let done = job.run_event();
+            let _ = ev_tx.send(done);
+        })
+        .await;
+    });
+    spawn(async move {
+        while let Some(ev) = ev_rx.recv().await {
+            if s.exiting.get() {
+                worker_cancel.store(true, std::sync::atomic::Ordering::Release);
+                break;
+            }
+            let cancelled = worker_cancel.load(std::sync::atomic::Ordering::Acquire);
+            let done = matches!(ev, crate::engine::Event::Complete(_));
+            s.answer
+                .with(|c| c.handle_session_event(s, &session_id, req_id, ev, cancelled));
+            if done {
+                break;
+            }
+        }
+    });
 }
 
 fn foreground_is_screen_capture() -> bool {
@@ -1622,6 +2063,9 @@ pub fn attach(s: Studio) {
                     };
                     let result = s.answer.with(|c| c.command(s, action));
                     match result {
+                        Ok(Some(Source::Text(Task::Ask, prompt))) => {
+                            spawn_ask_for_active(s, s.prefs.get_untracked(), prompt);
+                        }
                         Ok(Some(source)) => s.start(Page::Assistant, source),
                         Ok(None) => (),
                         Err(e) => s.answer.with(|c| {

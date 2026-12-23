@@ -2372,9 +2372,9 @@ fn document_editor(s: Studio, page: Page, inline: bool) -> View {
                     v.when(page == Transcript, |v| {
                         v.child(
                             tool("生成 AI 纪要", icon_path(Assistant), move || {
-                                s.transform(engine::Task::Summary, doc)
+                                crate::transcript::trigger_summary(s);
                             })
-                            .disabled(move || busy() || doc.with(String::is_empty)),
+                            .disabled(move || busy() || doc.with(|t| t.trim().is_empty())),
                         )
                     })
                     .child(
@@ -2605,7 +2605,6 @@ pub fn dialog(s: Studio) -> AnyElement {
             }
             (Assistant, 6) => "确认开启完全放开（Bypass）？",
             (Assistant, 7) => "导出同声传译内容",
-            (Assistant, 8) => "清空当前记录",
             (Assistant, 9) => "OBS 独立译音源",
             (Assistant, 3) => "同声传译使用指南",
             (Assistant, 0) => "翻译输入模板",

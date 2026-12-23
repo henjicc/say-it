@@ -890,7 +890,7 @@ fn Preview() -> impl IntoElement {
                 s.modal.set(Some((Page::Captions, 7)));
             } else {
                 let cues = application::parse_subtitles("1\n00:00:01,250 --> 00:00:03,600\n第一段测试字幕\n\n2\n00:00:04,000 --> 00:00:06,500\n第二段测试字幕").expect("时间轴");
-                let [exact, corrected] = application::align(
+                let [(exact, exact_meta), (corrected, corrected_meta)] = application::align(
                     &cues,
                     &[],
                     &s.script.get_untracked(),
@@ -901,7 +901,7 @@ fn Preview() -> impl IntoElement {
                 s.captions.replace_track(exact);
                 s.captions
                     .recording
-                    .update(|r| r.alignment = Some((0, corrected, 0)));
+                    .update(|r| r.alignment = Some((0, corrected, exact_meta, corrected_meta, 0)));
             }
         }
         Some("scene") if page == Page::Captions => {

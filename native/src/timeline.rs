@@ -69,7 +69,7 @@ pub fn exports(s: Studio, live: bool, above: bool) -> View {
     let color = if live { t.muted } else { on_accent() };
     let trigger=action("导出",move||shown.update(|v|*v=!*v))
         .h(px(28.)).gap(px(6.)).when(!live,primary_face)
-        .disabled(move||s.busy.get().is_some_and(|(p,_)|p==Captions))
+        .disabled(move|| if live { !s.has_live_captions() } else { s.busy.get().is_some_and(|(p,_)|p==Captions) })
         .child(glyph(panels::UPLOAD,color,14.)).child(line("导出",12.,color))
         .child(view().transition_transform().duration(duration(FAST)).rotate(move||deg(if shown.get(){180.}else{0.})).child(glyph(DOWN,color,12.)));
     menu(s,shown,trigger,above,176.,move||view().children([
@@ -360,6 +360,7 @@ impl Timeline {
                 }
             });
         }
+        let pan_anchor = stored(None::<(f32, f32)>);
         view()
             .h(px(119.))
             .bg(rgb(t.bg))
@@ -373,6 +374,25 @@ impl Timeline {
                     .flex_1()
                     .element_ref(&self.ruler)
                     .on_scroll(move |e: &ScrollEvent| offset.set(e.offset.x.0))
+                    .on_mouse_move(move |e: &MouseEvent| {
+                        if e.pressed_button == Some(nsh_core::MouseButton::Middle) {
+                            let anchor = pan_anchor.with(|a| {
+                                *a.get_or_insert((e.page_position.x.0, offset.get_untracked()))
+                            });
+                            let next = (anchor.1 - (e.page_position.x.0 - anchor.0)).max(0.);
+                            self.ruler.scroll_to(point(px(next), px(0.)), false);
+                        } else {
+                            pan_anchor.replace(None);
+                        }
+                    })
+                    .on_mouse_up(move |e: &MouseEvent| {
+                        if e.button == Some(nsh_core::MouseButton::Middle) {
+                            pan_anchor.replace(None);
+                        }
+                    })
+                    .on_mouse_leave(move |_: &MouseEvent| {
+                        pan_anchor.replace(None);
+                    })
                     .child(dynamic(move || {
                         let scale = self.scale() / 1000.;
                         let length = tracks
@@ -1097,25 +1117,96 @@ impl Timeline {
                                                         t.muted,
                                                     )),
                                                 )
-                                                .child(
-                                                    action("编辑字幕", move || {
-                                                        self.select(i, start, false)
-                                                    })
-                                                    .flex_1()
-                                                    .min_w(px(0.))
-                                                    .justify_start()
-                                                    .px(px(6.))
-                                                    .h(px(36.))
-                                                    .child(
-                                                        line(
-                                                            c.text.replace('\u{2028}', " "),
-                                                            14.,
-                                                            t.fg,
+                                                .child({
+                                                    let meta = doc.recording.with_untracked(|r| {
+                                                        r.alignment.as_ref().and_then(
+                                                            |(_, _, cur_meta, _, _)| {
+                                                                cur_meta.get(i).copied()
+                                                            },
                                                         )
-                                                        .truncate()
-                                                        .flex_1(),
-                                                    ),
-                                                )
+                                                    });
+                                                    let warn_badge = meta.filter(|m| {
+                                                        m.interpolated || m.match_ratio < 0.6
+                                                    });
+                                                    let asr_badge =
+                                                        meta.is_some_and(|m| m.asr_replaced);
+                                                    view()
+                                                        .flex_1()
+                                                        .flex_row()
+                                                        .items_center()
+                                                        .gap(px(6.))
+                                                        .min_w(px(0.))
+                                                        .child(
+                                                            action("编辑字幕", move || {
+                                                                self.select(i, start, false)
+                                                            })
+                                                            .flex_1()
+                                                            .min_w(px(0.))
+                                                            .justify_start()
+                                                            .px(px(6.))
+                                                            .h(px(36.))
+                                                            .child(
+                                                                line(
+                                                                    c.text.replace('\u{2028}', " "),
+                                                                    14.,
+                                                                    t.fg,
+                                                                )
+                                                                .truncate()
+                                                                .flex_1(),
+                                                            ),
+                                                        )
+                                                        .when_some(warn_badge, |v, m| {
+                                                            let lbl = if m.interpolated {
+                                                                "插值".to_owned()
+                                                            } else {
+                                                                format!(
+                                                                    "{}%",
+                                                                    (m.match_ratio * 100.).round()
+                                                                        as usize
+                                                                )
+                                                            };
+                                                            v.child(
+                                                                view()
+                                                                    .flex_none()
+                                                                    .rounded(px(4.))
+                                                                    .border_1()
+                                                                    .border_color(rgb(blend(
+                                                                        t.bg, t.warn, 36,
+                                                                    )))
+                                                                    .bg(rgb(blend(
+                                                                        t.bg, t.warn, 14,
+                                                                    )))
+                                                                    .px(px(5.))
+                                                                    .py(px(1.))
+                                                                    .tooltip(line(
+                                                                        "该句音频匹配度较低或来自插值估算，请核对时间轴与文稿",
+                                                                        12.,
+                                                                        t.fg,
+                                                                    ))
+                                                                    .child(line(lbl, 10.5, t.warn)),
+                                                            )
+                                                        })
+                                                        .when(asr_badge, |v| {
+                                                            v.child(
+                                                                view()
+                                                                    .flex_none()
+                                                                    .rounded(px(4.))
+                                                                    .bg(rgb(t.soft))
+                                                                    .px(px(5.))
+                                                                    .py(px(1.))
+                                                                    .tooltip(line(
+                                                                        "该句未在文稿中匹配到，已按语音识别结果补入",
+                                                                        12.,
+                                                                        t.fg,
+                                                                    ))
+                                                                    .child(line(
+                                                                        "识别",
+                                                                        10.5,
+                                                                        t.accent,
+                                                                    )),
+                                                            )
+                                                        })
+                                                })
                                         })
                                         .collect::<Vec<_>>(),
                                 )
@@ -1242,26 +1333,29 @@ pub fn workbench(s: Studio, doc: Document, tab: usize, inline: bool) -> View {
         .when(full, |v| v.child(ctl.progress()))
         .child(dynamic(move || {
             let align_info = doc.recording.with(|r| {
-                r.alignment.as_ref().map(|(idx, alt, _)| {
-                    let cur = doc.track.get_untracked();
-                    let total = cur.len().max(alt.len());
-                    let replaced = cur
-                        .iter()
-                        .zip(alt.iter())
-                        .filter(|(a, b)| a.text.trim() != b.text.trim())
-                        .count()
-                        + cur.len().abs_diff(alt.len());
-                    let matched = total.saturating_sub(replaced);
-                    let ratio = if total == 0 {
-                        100
+                r.alignment.as_ref().map(|(idx, _, cur_meta, alt_meta, _)| {
+                    let total = doc.track.with(Vec::len);
+                    let (avg_ratio, low_count) = if cur_meta.is_empty() {
+                        (100usize, 0usize)
                     } else {
-                        ((matched as f32 / total as f32) * 100.).round() as usize
+                        let sum: f32 = cur_meta.iter().map(|m| m.match_ratio.clamp(0., 1.)).sum();
+                        let avg = ((sum / cur_meta.len() as f32) * 100.).round() as usize;
+                        let lows = cur_meta
+                            .iter()
+                            .filter(|m| m.interpolated || m.match_ratio < 0.6)
+                            .count();
+                        (avg, lows)
                     };
-                    (*idx, total, replaced, ratio)
+                    let replaced = if *idx == 1 {
+                        cur_meta.iter().filter(|m| m.asr_replaced).count()
+                    } else {
+                        alt_meta.iter().filter(|m| m.asr_replaced).count()
+                    };
+                    (*idx, total, replaced, avg_ratio, low_count)
                 })
             });
-            if let Some((idx, total, replaced, ratio)) = align_info {
-                let low_match = total > 0 && ratio < 60;
+            if let Some((idx, total, replaced, ratio, low_count)) = align_info {
+                let low_match = total > 0 && (ratio < 60 || low_count > 0);
                 return view()
                     .flex_row()
                     .items_center()
@@ -1291,11 +1385,15 @@ pub fn workbench(s: Studio, doc: Document, tab: usize, inline: bool) -> View {
                         )
                     })
                     .child(line(
-                        format!("共 {total} 句 · 匹配度 {ratio}%"),
+                        if low_count > 0 {
+                            format!("共 {total} 句 · 匹配度 {ratio}% · {low_count} 句偏低")
+                        } else {
+                            format!("共 {total} 句 · 匹配度 {ratio}%")
+                        },
                         11.5,
                         if low_match { t.warn } else { t.subtle },
                     ))
-                    .when(low_match, |v| {
+                    .when(total > 0 && ratio < 60, |v| {
                         v.child(
                             view()
                                 .rounded(px(4.))

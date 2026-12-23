@@ -655,7 +655,6 @@ pub fn model_folder(s: Studio) -> View {
 
 fn translation(s: Studio, pro: bool) -> View {
     let t = theme();
-    let active = move || s.busy.get() == Some((Page::Captions, Activity::Mic));
     let enabled = move || s.prefs.with(|p| p.style.translate);
     let title = if pro { "翻译字幕" } else { "双语翻译" };
     let model = move || {
@@ -685,9 +684,6 @@ fn translation(s: Studio, pro: bool) -> View {
                 ))
             })
             .child(dropdown(s, Picker::TargetLanguage(Page::Captions)))
-            .child(when(active, move || {
-                line("下次开始字幕时应用新语言。", 12., t.muted)
-            }))
     };
     view()
         .child(

@@ -33,7 +33,6 @@ use picker::{Picker, dropdown};
 use std::sync::Arc;
 
 const EXPORT: (Page, usize) = (Page::Assistant, 7);
-const CLEAR: (Page, usize) = (Page::Assistant, 8);
 const OBS: (Page, usize) = (Page::Assistant, 9);
 const ROUTES: [(Route, &str, &str); 4] = [
     (Route::Obs, "OBS 独立译音源（推荐直播）", "OBS 译音源"),
@@ -369,15 +368,16 @@ fn settings(s: Studio, pro: bool) -> View {
             if available {
                 view()
             } else {
+                let is_local_mode = s
+                    .prefs
+                    .with(|p| p.execution == application::ExecutionMode::Local);
                 view()
                     .flex_row()
                     .items_center()
                     .flex_wrap()
                     .gap(px(6.))
                     .child(line(
-                        if s.prefs
-                            .with(|p| p.execution == application::ExecutionMode::Local)
-                        {
+                        if is_local_mode {
                             "纯本地模式下无法使用云端同传"
                         } else {
                             "请先配置同传插件的 API Key"
@@ -385,7 +385,40 @@ fn settings(s: Studio, pro: bool) -> View {
                         12.,
                         t.err,
                     ))
-                    .child(button("前往插件管理", false, move || plugin_manager(s)).h(px(26.)))
+                    .when(!is_local_mode, |v| {
+                        v.child(
+                            button("去填写", false, move || {
+                                if s.try_go(Page::Models) {
+                                    let target_tab = s.prefs.with_untracked(|p| {
+                                        let ext = p.extensions.iter().find(|e| {
+                                            e.models.iter().any(|m| m.category == "liveInterpret")
+                                        });
+                                        if let Some(ext) = ext {
+                                            let host = ext
+                                                .credential_provider
+                                                .as_deref()
+                                                .unwrap_or(&ext.provider);
+                                            if let Some(idx) = crate::provider::tab_for(host) {
+                                                return Some((idx, None));
+                                            }
+                                            return Some((
+                                                crate::plugins::TAB,
+                                                Some(format!("plugin:{}", ext.id)),
+                                            ));
+                                        }
+                                        None
+                                    });
+                                    if let Some((tab, custom)) = target_tab {
+                                        s.active_custom_provider.set(custom);
+                                        s.tab.set(tab);
+                                    } else {
+                                        s.tab.set(crate::plugins::TAB);
+                                    }
+                                }
+                            })
+                            .h(px(26.)),
+                        )
+                    })
             }
         }))
         .child(field(s, Input).tooltip(line(
@@ -610,7 +643,7 @@ pub fn stage(s: Studio, compact: bool) -> View {
              .child(line(ROUTES.iter().find(|v|v.0==route.get()).unwrap().2,12.,t.subtle))))
           .child(copy_button(move||a.copy(),s.message).disabled(empty).tooltip(line("复制全部文本",12.,t.fg)))
           .child(tool("导出译音与字幕","M12 16V3m-5 5 5-5 5 5M4 15v5h16v-5",move||{a.export.set(ExportOptions{kind:if empty(){3}else{0},..Default::default()});s.modal.set(Some(EXPORT))}).disabled(pending))
-          .child(tool("清空当前记录","M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15M10 11v5M14 11v5",move||s.modal.set(Some(CLEAR))).disabled(pending)))
+          .child(tool("清空当前记录","M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15M10 11v5M14 11v5",move||a.clear()).disabled(pending)))
         .child(view().mt(px(14.)).when(!compact,|v|v.min_h(px(220.))).child(dynamic(move||{
             if empty(){
                 return view().items_center().py(px(32.)).gap(px(4.))
@@ -657,13 +690,10 @@ pub fn dialog(s: Studio, tab: usize) -> View {
     if (Page::Assistant, tab) == OBS {
         return broadcast::audio_panel(s);
     }
-    let clear = (Page::Assistant, tab) == CLEAR;
     let a = s.interpreting;
     let count = a.history.with_untracked(Vec::len);
     let ms = a.record.with(|r| r.audio_ms());
-    let label = if clear {
-        "清空后无法恢复，确定清空本次同传的文字与译音吗？".into()
-    } else if ms > 0 {
+    let label = if ms > 0 {
         let secs = ms / 1000;
         format!(
             "本次共记录 {count} 句，译后音频时长 {:02}:{:02}。直接复用会话译音与分句信息生成，无需额外调用识别或对齐接口。",
@@ -676,28 +706,24 @@ pub fn dialog(s: Studio, tab: usize) -> View {
     view()
         .gap(px(14.))
         .child(line(label, 13., t.muted))
-        .when(!clear, |v| {
-            v.child(
-                view()
-                    .when(count > 0, |v| v.child(field(s, Field::Kind)))
-                    .when(count == 0, |v| {
-                        v.child(row("导出内容", line("仅译后音频（.wav）", 13., t.muted)))
-                    })
-                    .child(when(
-                        move || a.export.get().kind != 2,
-                        move || field(s, Field::Time),
-                    ))
-                    .child(when(
-                        move || a.export.get().kind != 3,
-                        move || field(s, Field::Text),
-                    )),
-            )
-        })
+        .child(
+            view()
+                .when(count > 0, |v| v.child(field(s, Field::Kind)))
+                .when(count == 0, |v| {
+                    v.child(row("导出内容", line("仅译后音频（.wav）", 13., t.muted)))
+                })
+                .child(when(
+                    move || a.export.get().kind != 2,
+                    move || field(s, Field::Time),
+                ))
+                .child(when(
+                    move || a.export.get().kind != 3,
+                    move || field(s, Field::Text),
+                )),
+        )
 }
 pub fn dialog_footer(s: Studio, tab: usize) -> View {
     let t = theme();
-    let a = s.interpreting;
-    let clear = (Page::Assistant, tab) == CLEAR;
     view()
         .flex_row()
         .items_center()
@@ -716,24 +742,9 @@ pub fn dialog_footer(s: Studio, tab: usize) -> View {
         .child(if (Page::Assistant, tab) == OBS {
             broadcast::audio_actions(s)
         } else {
-            button(
-                if clear {
-                    "清空记录"
-                } else {
-                    "选择位置并导出"
-                },
-                true,
-                move || {
-                    if clear {
-                        a.clear();
-                        s.modal.set(None)
-                    } else {
-                        export(s)
-                    }
-                },
-            )
-            .disabled(a.active)
-            .h(px(26.))
+            button("选择位置并导出", true, move || export(s))
+                .disabled(s.interpreting.active)
+                .h(px(26.))
         })
 }
 pub fn dialog_height(s: Studio, tab: usize) -> f32 {
@@ -749,7 +760,6 @@ pub fn dialog_height(s: Studio, tab: usize) -> f32 {
                 0.
             }
         }
-        CLEAR => 178.,
         _ => broadcast::audio_height(s),
     }
 }

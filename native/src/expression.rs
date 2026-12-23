@@ -238,7 +238,6 @@ pub(super) fn panel(s: Studio) -> View {
     #[cfg(not(windows))]
     let ask = false;
     let confirm = signal(ask);
-    let clearing = signal(false);
     let evidence = computed(move || {
         let days = s.prefs.with(|p| p.history_prefs.learning_retention_days);
         s.history.evidence_tracked(days)
@@ -258,25 +257,6 @@ pub(super) fn panel(s: Studio) -> View {
                     .flex_1()
                     .min_w(px(0.)),
             )
-            .child(danger_text_button("移除", move || clearing.set(true)))
-            .child(dynamic(move || {
-                if !clearing.get() {
-                    return view().into_element();
-                }
-                confirm_modal_overlay(
-                    "移除当前表达偏好",
-                    "移除后智能润色将不再附加当前表达偏好，你随时可重新生成。",
-                    "移除",
-                    true,
-                    move || {
-                        if save_expression(s, String::new()) {
-                            clearing.set(false)
-                        }
-                    },
-                    move || clearing.set(false),
-                )
-                .into_element()
-            }))
     });
     let draft_panel = dynamic(move || {
         let draft = profile.draft.get();
@@ -293,14 +273,10 @@ pub(super) fn panel(s: Studio) -> View {
                     .flex_1()
                     .min_w(px(0.)),
             )
-            .child(button("放弃", false, move || {
-                profile.draft.set(String::new())
-            }))
             .child(
                 button("确认生效", true, move || {
                     if save_expression(s, draft.clone()) {
                         profile.draft.set(String::new());
-                        clearing.set(false);
                     }
                 })
                 .tooltip(line(
@@ -344,9 +320,7 @@ pub(super) fn panel(s: Studio) -> View {
                 }
             },
         )
-        .disabled(
-            !enough || !enabled || running || preparing || !profile.draft.with(String::is_empty),
-        );
+        .disabled(!enough || !enabled || running || preparing);
         let body = view()
             .child(row("表达偏好", request))
             .when(!enough || !enabled, |v| {
@@ -368,24 +342,18 @@ pub(super) fn panel(s: Studio) -> View {
             return body;
         }
         let samples = evidence.get();
-        let preview_pairs: Vec<(String, String)> = samples
-            .pairs
-            .iter()
-            .map(|(a, b, _, _)| (a.clone(), b.clone()))
-            .collect();
         let notice = match &cloud_model {
             Some(model) => format!(
-                "将向 {} 发送以下 {} 条局部修改，可能产生费用。请确认没有私人内容。",
+                "将使用 {} 基于最近 {} 条修改证据总结你的表达偏好草稿（可能产生少量费用），生成后需你确认才会生效。",
                 model.title(),
                 samples.pairs.len()
             ),
             None => format!(
-                "将使用本机整理模型根据以下 {} 条局部修改总结你的表达偏好（不联网、不产生费用）。",
+                "将使用本机整理模型基于最近 {} 条修改证据总结你的表达偏好草稿（不联网、不产生费用），生成后需你确认才会生效。",
                 samples.pairs.len()
             ),
         };
         let target_service = cloud_model.clone();
-        let detail = format!("{notice}\n\n{}", pair_text(&preview_pairs));
         let confirm_btn = if target_service.is_some() {
             "发送并生成"
         } else {
@@ -395,7 +363,7 @@ pub(super) fn panel(s: Studio) -> View {
         let svc_for_run = target_service.clone();
         body.child(confirm_modal_overlay(
             "生成表达偏好草稿",
-            &detail,
+            &notice,
             confirm_btn,
             false,
             move || {

@@ -721,9 +721,9 @@ pub fn vision_notice_dialog(s: Studio) -> View {
         )
     };
     let sub = if is_switch {
-        "本机已自动跳过密码框、失焦切换窗口与黑名单软件；如不希望发送截图，可选择下方「切换并关闭截图」。勾选「仅此模型不再提醒」仅对当前服务、模型、端点与账号生效。"
+        "本机已自动跳过密码框、失焦切换窗口与黑名单软件；如不希望发送截图，可选择下方「切换并关闭截图」。"
     } else {
-        "本机已自动跳过密码框、失焦切换窗口与黑名单软件，可随时关闭。勾选「仅此模型不再提醒」仅对当前服务、模型、端点与账号生效。"
+        "本机已自动跳过密码框、失焦切换窗口与黑名单软件，可随时关闭。"
     };
     let close = move || {
         s.pending_vision_switch.set(None);
@@ -752,7 +752,7 @@ pub fn vision_notice_dialog(s: Studio) -> View {
                         .gap(px(6.))
                         .child(
                             checkbox(
-                                "仅此模型不再提醒",
+                                "不再提醒",
                                 move || dont_remind.get(),
                                 move || dont_remind.update(|v| *v = !*v),
                             )
@@ -762,7 +762,7 @@ pub fn vision_notice_dialog(s: Studio) -> View {
                             view()
                                 .cursor_pointer()
                                 .on_press(move || dont_remind.update(|v| *v = !*v))
-                                .child(line("仅此模型不再提醒", 12., t.muted)),
+                                .child(line("不再提醒", 12., t.muted)),
                         ),
                 )
                 .child(
@@ -825,7 +825,7 @@ pub fn controls(s: Studio, tab: usize, pro: bool) -> View {
                 .child(when(
                     move || {
                         s.prefs
-                            .with(|p| p.ask_capabilities().is_some_and(|c| c.reasoning))
+                            .with(|p| p.ask_capabilities().is_none_or(|c| c.reasoning))
                     },
                     move || {
                         let d = dropdown(s, Picker::Reasoning);
@@ -868,7 +868,7 @@ pub fn controls(s: Studio, tab: usize, pro: bool) -> View {
             .child(when(
                 move || {
                     s.prefs
-                        .with(|p| p.ask_capabilities().is_some_and(|c| c.web_search))
+                        .with(|p| p.ask_capabilities().is_none_or(|c| c.web_search))
                 },
                 move || {
                     let row_view = crate::panels::pref(s, "默认联网与读网页", |p| {
@@ -888,7 +888,7 @@ pub fn controls(s: Studio, tab: usize, pro: bool) -> View {
             .child(when(
                 move || {
                     s.prefs
-                        .with(|p| p.ask_capabilities().is_some_and(|c| c.vision))
+                        .with(|p| p.ask_capabilities().is_none_or(|c| c.vision))
                 },
                 move || {
                     let row_view = toggle(
@@ -915,6 +915,8 @@ pub fn controls(s: Studio, tab: usize, pro: bool) -> View {
                             } else if supports_vision {
                                 s.prefs
                                     .update(|p| p.assistant.screen_vision_enabled = true);
+                            } else {
+                                s.message.set("请先在「模型与服务」配置支持看屏视觉的问答模型".into());
                             }
                         },
                     );

@@ -3242,8 +3242,9 @@ pub fn mcp_section(s: Studio) -> View {
                             row(
                                 "一键分析提示词",
                                 action("复制提示词", move || {
+                                    let localized = crate::i18n::t(crate::mcp::ANALYSIS_PROMPT).into_owned();
                                     spawn(async move {
-                                        match set_clipboard_text(crate::mcp::ANALYSIS_PROMPT).await {
+                                        match set_clipboard_text(localized).await {
                                             ClipboardWrite::Failed => {
                                                 s.message.set("无法复制到系统剪贴板".into())
                                             }

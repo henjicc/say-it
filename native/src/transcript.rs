@@ -403,7 +403,7 @@ impl Transport {
                 }));
         let time = move |ms: Signal<u64>| {
             text(move || short_clock(ms.get()))
-                .font_family(FONT)
+                .font_family(MONO_FONT)
                 .text_size(px(11.5))
                 .text_color(rgb(t.muted))
         };
@@ -707,7 +707,7 @@ fn render_summary_with_timestamps(summary: &str, player: Option<Transport>) -> V
                             .rounded(px(4.))
                             .bg(rgb(t.soft))
                             .disabled(player.is_none())
-                            .child(line(label, 12., t.accent)),
+                            .child(line(label, 12., t.accent).font_family(MONO_FONT)),
                         );
                         rest = &after_open[close + 1..];
                         continue;
@@ -754,6 +754,20 @@ fn merge_same_speaker_cues(cues: Vec<application::Cue>) -> Vec<application::Cue>
     merged
 }
 
+pub(crate) fn trigger_summary(s: Studio) {
+    let doc = s.transcript;
+    let speaker_names = doc.recording.with_untracked(|r| r.speaker_names.clone());
+    let formatted = format_timed_transcript_for_summary(
+        &doc.track(),
+        &doc.text.get_untracked(),
+        &speaker_names,
+    );
+    s.start(
+        Page::Transcript,
+        engine::Source::Text(engine::Task::Summary, formatted),
+    );
+}
+
 fn summary_panel(s: Studio, player: Option<Transport>) -> View {
     let t = theme();
     let doc = s.transcript;
@@ -775,30 +789,24 @@ fn summary_panel(s: Studio, player: Option<Transport>) -> View {
                     ))
                     .child(panels::summary_style(s))
                 })
-                .child(
-                    button("生成 AI 纪要", true, move || {
-                        let speaker_names =
-                            doc.recording.with_untracked(|r| r.speaker_names.clone());
-                        let formatted = format_timed_transcript_for_summary(
-                            &doc.track(),
-                            &doc.text.get_untracked(),
-                            &speaker_names,
-                        );
-                        if s.prefs
-                            .with_untracked(|p| p.uses_service(engine::Task::Summary))
-                        {
-                            s.transform_text(engine::Task::Summary, formatted)
-                        } else {
-                            s.start(
-                                Page::Transcript,
-                                engine::Source::Text(engine::Task::Summary, formatted),
-                            )
-                        }
-                    })
-                    .disabled(move || {
+                .child(dynamic(move || {
+                    let has_summary = doc.recording.with(|r| !r.summary.trim().is_empty());
+                    let trigger = move || trigger_summary(s);
+                    let disabled = move || {
                         s.busy.get().is_some() || doc.text.with(|text| text.trim().is_empty())
-                    }),
-                )
+                    };
+                    if has_summary {
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(10.))
+                            .child(line("已有纪要，可重新生成覆盖", 12., t.subtle))
+                            .child(secondary("重新生成", trigger).disabled(disabled))
+                    } else {
+                        view().child(button("生成 AI 纪要", true, trigger).disabled(disabled))
+                    }
+                }))
                 .child(dynamic(move || {
                     let summary = doc.recording.with(|r| r.summary.clone());
                     if summary.is_empty() {
@@ -1006,7 +1014,10 @@ fn dialogue_rows(s: Studio, query: Signal<String>, player: Option<Transport>) ->
                                                 .h(px(21.))
                                                 .px(px(6.))
                                                 .disabled(player.is_none())
-                                                .child(line(short_clock(at), 11., t.subtle)),
+                                                .child(
+                                                    line(short_clock(at), 11., t.subtle)
+                                                        .font_family(MONO_FONT),
+                                                ),
                                         ),
                                 )
                                 .child(dynamic(move || {

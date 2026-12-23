@@ -40,8 +40,14 @@ struct Draft {
 #[derive(Clone, PartialEq, Default)]
 pub struct Recording {
     words: Vec<Vec<Cue>>,
-    // 两个结果各保留一份可编辑的时间轴，换稿和撤销时与录音一并切换。
-    pub alignment: Option<(usize, Vec<Cue>, i64)>,
+    // 两个结果各保留一份可编辑的时间轴与对齐元信息，换稿和撤销时与录音一并切换。
+    pub alignment: Option<(
+        usize,
+        Vec<Cue>,
+        Vec<crate::application::AlignMeta>,
+        Vec<crate::application::AlignMeta>,
+        i64,
+    )>,
     pub subtitle_file: Option<std::path::PathBuf>,
     pub offset_ms: i64,
     pub file: Option<std::path::PathBuf>,
@@ -57,6 +63,7 @@ struct Revision {
     range: std::ops::Range<usize>,
     cues: Vec<Cue>,
     words: Vec<Vec<Cue>>,
+    align_meta: Vec<crate::application::AlignMeta>,
     offset: i64,
 }
 #[derive(Default)]
@@ -211,10 +218,35 @@ impl Document {
             }
             (words, r.offset_ms + delta)
         });
+        let align_meta = self.recording.with_untracked(|r| {
+            if let Some((_, _, cur_meta, _, _)) = &r.alignment
+                && !cur_meta.is_empty()
+            {
+                let mut next_meta = Vec::with_capacity(cues.len());
+                for (i, cue) in cues.iter().enumerate() {
+                    let old_idx = range.start + i;
+                    let preserved = before
+                        .get(old_idx)
+                        .zip(cur_meta.get(old_idx))
+                        .filter(|(prev, _)| prev.text == cue.text)
+                        .map(|(_, m)| *m)
+                        .unwrap_or(crate::application::AlignMeta {
+                            match_ratio: 1.0,
+                            interpolated: false,
+                            asr_replaced: false,
+                        });
+                    next_meta.push(preserved);
+                }
+                next_meta
+            } else {
+                Vec::new()
+            }
+        });
         let undo = self.apply_revision(Revision {
             range,
             cues,
             words,
+            align_meta,
             offset,
         });
         self.changes.with(|h| {
@@ -230,12 +262,14 @@ impl Document {
             range,
             cues,
             words,
+            align_meta,
             offset,
         } = change;
         let mut inverse = Revision {
             range: range.start..range.start + cues.len(),
             cues: vec![],
             words: vec![],
+            align_meta: vec![],
             offset: 0,
         };
         self.track
@@ -243,7 +277,14 @@ impl Document {
         self.revision.update(|n| *n = n.wrapping_add(1));
         self.recording.update(|r| {
             if !r.words.is_empty() || !words.is_empty() {
-                inverse.words = r.words.splice(range, words).collect()
+                inverse.words = r.words.splice(range.clone(), words).collect()
+            }
+            if let Some((_, _, cur_meta, _, _)) = &mut r.alignment
+                && (!cur_meta.is_empty() || !align_meta.is_empty())
+            {
+                let safe_end = range.end.min(cur_meta.len());
+                let safe_start = range.start.min(safe_end);
+                inverse.align_meta = cur_meta.splice(safe_start..safe_end, align_meta).collect();
             }
             inverse.offset = std::mem::replace(&mut r.offset_ms, offset);
         });
@@ -315,7 +356,8 @@ impl Document {
         if !self.commit_cue(crate::application::Change::Save, message) {
             return;
         }
-        let Some((current, next, offset)) = self.recording.with_untracked(|r| r.alignment.clone())
+        let Some((current, next, cur_meta, next_meta, offset)) =
+            self.recording.with_untracked(|r| r.alignment.clone())
         else {
             return;
         };
@@ -334,7 +376,7 @@ impl Document {
                 self.track.set(next);
                 self.revision.update(|n| *n = n.wrapping_add(1));
                 self.recording.update(|r| {
-                    r.alignment = Some((index, old, r.offset_ms));
+                    r.alignment = Some((index, old, next_meta, cur_meta, r.offset_ms));
                     r.offset_ms = offset;
                 })
             }
@@ -449,6 +491,7 @@ pub struct Studio {
     pub live_caption: Signal<String>,
     pub translated: Signal<String>,
     pub translation_error: Signal<bool>,
+    live_translate: Stored<Arc<std::sync::Mutex<crate::engine::LiveTranslateState>>>,
     preview_before_mic: Stored<bool>,
     recent: Stored<CaptionBuffer>,
     pub partial: Signal<String>,
@@ -527,6 +570,12 @@ struct CaptionBuffer {
     // 同一识别会话的分段起点严格递增，译文按该起点与原文配对。
     completed: Vec<(u64, String)>,
     translations: Vec<(u64, String)>,
+    in_flight_translations: std::collections::BTreeSet<u64>,
+    current_utterance_id: u64,
+    partial_clauses: std::collections::BTreeMap<u64, (String, bool)>,
+    utterance_to_at: std::collections::HashMap<u64, u64>,
+    final_clauses: std::collections::BTreeMap<u64, std::collections::BTreeMap<u64, String>>,
+    final_tails: std::collections::BTreeMap<u64, String>,
     /// 完整实时字幕记录（上限 10,000 条），用于脱敏+双语导出，支持迟到译文回填。
     transcript: Vec<(u64, u64, String, String)>,
     last_final_end_ms: Option<u64>,
@@ -535,17 +584,76 @@ struct CaptionBuffer {
 
 impl CaptionBuffer {
     fn push(lines: &mut Vec<(u64, String)>, at: u64, text: String) {
-        if lines.len() >= CAPTION_BUFFER_MAX_LINES {
+        if let Some((_, existing)) = lines.iter_mut().rev().find(|(ts, _)| *ts == at) {
+            *existing = text;
+            return;
+        }
+        // 按起点时间有序插入，防止并发 LLM 翻译乱序返回导致字幕上下颠倒。
+        let pos = lines.partition_point(|(ts, _)| *ts <= at);
+        lines.insert(pos, (at, text));
+        while lines.len() > CAPTION_BUFFER_MAX_LINES {
             lines.remove(0);
         }
-        lines.push((at, text));
         while lines.len() > 1
             && lines.iter().map(|(_, s)| s.chars().count()).sum::<usize>() > CAPTION_BUFFER_MAX_CHARS
         {
             lines.remove(0);
         }
     }
+    fn rebuild_composite_translation(&mut self, at: u64, in_flight: bool) {
+        let mut parts: Vec<&str> = Vec::new();
+        if let Some(clauses) = self.final_clauses.get(&at) {
+            for v in clauses.values() {
+                if !v.trim().is_empty() {
+                    parts.push(v.trim());
+                }
+            }
+        }
+        if let Some(tail) = self.final_tails.get(&at)
+            && !tail.trim().is_empty()
+        {
+            parts.push(tail.trim());
+        }
+        let combined = parts.join(" ");
+        if combined.is_empty() {
+            return;
+        }
+        if in_flight {
+            self.in_flight_translations.insert(at);
+        } else {
+            self.in_flight_translations.remove(&at);
+        }
+        Self::push(&mut self.translations, at, combined.clone());
+        if !in_flight
+            && let Some(entry) = self
+                .transcript
+                .iter_mut()
+                .rev()
+                .find(|(ts, _, _, _)| *ts == at)
+        {
+            entry.3 = combined;
+        }
+    }
     fn push_final(&mut self, at: u64, end: u64, text: String, replace_mode: bool) {
+        let finished_utt = self.current_utterance_id;
+        self.current_utterance_id = self.current_utterance_id.wrapping_add(1);
+        let carried = std::mem::take(&mut self.partial_clauses);
+        self.utterance_to_at.insert(finished_utt, at);
+        if self.utterance_to_at.len() > CAPTION_BUFFER_MAX_LINES {
+            if let Some(&oldest_utt) = self.utterance_to_at.keys().min() {
+                if let Some(old_at) = self.utterance_to_at.remove(&oldest_utt) {
+                    self.final_clauses.remove(&old_at);
+                    self.final_tails.remove(&old_at);
+                }
+            }
+        }
+        if !carried.is_empty() {
+            let map = self.final_clauses.entry(at).or_default();
+            for (seq, (val, _)) in carried {
+                map.insert(seq, val);
+            }
+            self.rebuild_composite_translation(at, true);
+        }
         let continuing = replace_mode
             && self
                 .last_final_end_ms
@@ -568,15 +676,51 @@ impl CaptionBuffer {
         self.transcript
             .push((at, end.max(at.saturating_add(1)), text, String::new()));
     }
-    fn push_translation(&mut self, at: u64, text: String) {
-        Self::push(&mut self.translations, at, text.clone());
-        if let Some(entry) = self
-            .transcript
-            .iter_mut()
-            .rev()
-            .find(|(ts, _, _, _)| *ts == at)
-        {
-            entry.3 = text;
+    fn push_translation(
+        &mut self,
+        at: u64,
+        text: String,
+        kind: crate::engine::CaptionTranslationKind,
+        in_flight: bool,
+    ) {
+        use crate::engine::CaptionTranslationKind;
+        match kind {
+            CaptionTranslationKind::Clause(utt, seq) => {
+                if utt == self.current_utterance_id {
+                    self.partial_clauses.insert(seq, (text, in_flight));
+                } else if let Some(&final_at) = self.utterance_to_at.get(&utt) {
+                    self.final_clauses
+                        .entry(final_at)
+                        .or_default()
+                        .insert(seq, text);
+                    self.rebuild_composite_translation(final_at, in_flight);
+                }
+                // 早于已丢弃/过旧话语纪元的子句译文直接忽略，绝不污染后续字幕。
+            }
+            CaptionTranslationKind::FinalTail(utt) => {
+                self.utterance_to_at.insert(utt, at);
+                self.final_tails.insert(at, text);
+                self.rebuild_composite_translation(at, in_flight);
+            }
+            CaptionTranslationKind::FinalFull => {
+                self.final_clauses.remove(&at);
+                self.final_tails.remove(&at);
+                if in_flight {
+                    self.in_flight_translations.insert(at);
+                } else {
+                    self.in_flight_translations.remove(&at);
+                }
+                Self::push(&mut self.translations, at, text.clone());
+                if !in_flight
+                    && let Some(entry) = self
+                        .transcript
+                        .iter_mut()
+                        .rev()
+                        .find(|(ts, _, _, _)| *ts == at)
+                {
+                    entry.3 = text;
+                }
+            }
         }
     }
     fn flush_pending_partial(&mut self) {
@@ -676,15 +820,36 @@ impl CaptionBuffer {
         } else {
             &self.translations[..]
         };
-        let translated = translations
+        let mut tr_lines: Vec<String> = translations
             .iter()
             .filter(|(at, _)| translation_only || visible.iter().any(|(start, _)| start == at))
-            .map(|(_, v)| {
-                crate::application::caption_text(v, filter, false, false)
+            .map(|(at, v)| {
+                let is_partial = self.in_flight_translations.contains(at);
+                crate::application::caption_text(v, filter, false, is_partial)
                     .unwrap_or_else(|_| v.clone())
             })
-            .collect::<Vec<_>>()
-            .join("\n");
+            .collect();
+        if !self.partial_clauses.is_empty() {
+            let any_in_flight = self.partial_clauses.values().any(|(_, f)| *f);
+            let joined = self
+                .partial_clauses
+                .values()
+                .map(|(s, _)| s.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .collect::<Vec<_>>()
+                .join(" ");
+            if !joined.is_empty() {
+                let filtered = crate::application::caption_text(&joined, filter, false, any_in_flight)
+                    .unwrap_or(joined);
+                if !filtered.is_empty() {
+                    if translation_only && tr_lines.len() >= lines {
+                        tr_lines.remove(0);
+                    }
+                    tr_lines.push(filtered);
+                }
+            }
+        }
+        let translated = tr_lines.join("\n");
         (original, translated)
     }
 }
@@ -936,6 +1101,14 @@ impl Studio {
             live_caption: signal(String::new()),
             translated: signal(String::new()),
             translation_error: signal(false),
+            live_translate: stored(Arc::new(std::sync::Mutex::new(
+                prefs.with_untracked(|p| crate::engine::LiveTranslateState {
+                    enabled: p.style.translate,
+                    source: p.caption_languages.source.clone(),
+                    target: p.caption_languages.target.clone(),
+                    visible_lines: p.style.lines.max(1) as usize,
+                }),
+            ))),
             preview_before_mic: stored(false),
             recent: stored(CaptionBuffer::default()),
             partial: signal(String::new()),
@@ -1010,6 +1183,18 @@ impl Studio {
         };
         s.lab.watch(s);
         s.plugins.watch(s);
+        effect(move || {
+            let next = s.prefs.with(|p| crate::engine::LiveTranslateState {
+                enabled: p.style.translate,
+                source: p.caption_languages.source.clone(),
+                target: p.caption_languages.target.clone(),
+                visible_lines: p.style.lines.max(1) as usize,
+            });
+            let live_translate = s.live_translate.with(|l| l.clone());
+            if let Ok(mut guard) = live_translate.lock() {
+                *guard = next;
+            }
+        });
         effect(move || {
             let width = s.width.get();
             let preferred = s.prefs.with(|p| p.pro);
@@ -1526,7 +1711,7 @@ impl Studio {
                 let was_external = self.output.get_untracked().is_some()
                     || self.external_ask_followup.replace(false);
                 self.output.set(None);
-                if self.answer.with(|c| c.active()) {
+                if self.answer.with(|c| c.active_voice()) {
                     self.answer
                         .with(|c| c.complete(self, &Err(BUSY_MSG.into()), false));
                     return;
@@ -1584,7 +1769,7 @@ impl Studio {
                 if external_ask {
                     self.pending_ask_targets.replace(None);
                 }
-                if self.answer.with(|c| c.active()) {
+                if self.answer.with(|c| c.active_voice()) {
                     self.answer
                         .with(|c| c.complete(self, &Err(reason.into()), false));
                     return;
@@ -1666,7 +1851,7 @@ impl Studio {
                 }
             };
             #[cfg(windows)]
-            let follow_up = self.answer.with(|chat| chat.active());
+            let follow_up = self.answer.with(|chat| chat.active_voice());
             #[cfg(not(windows))]
             let follow_up = false;
             self.job_tab.replace(if follow_up { 2 } else { tab });
@@ -1683,6 +1868,11 @@ impl Studio {
                         }
                         return;
                     }
+                    if !external_ask {
+                        self.pending_input.replace(false);
+                    }
+                    crate::answer::spawn_ask_for_active(self, job_settings, question.clone());
+                    return;
                 } else {
                     self.pending_ask_targets.replace(None);
                 }
@@ -1762,7 +1952,9 @@ impl Studio {
         self.status.set("准备中".into());
         self.elapsed.set(0);
         self.peaks.set([0.; 32]);
-        let stop = Arc::new(crate::engine::Stop::default());
+        let mut stop_inner = crate::engine::Stop::default();
+        stop_inner.live_translate = self.live_translate.with(|l| l.clone());
+        let stop = Arc::new(stop_inner);
         let cancel = Arc::new(crate::cancellation::CancellationFlag::new(false));
         self.task.replace(ActiveTask {
             stop: stop.clone(),
@@ -1932,6 +2124,7 @@ impl Studio {
         {
             self.pending_ask_targets.replace(None);
             self.answer.with(|c| {
+                c.cancel_all_asks();
                 c.cancel_pending_insert();
                 c.stop_speech();
             });
@@ -2430,13 +2623,20 @@ impl Studio {
                     a[31] = peak;
                 });
             }
-            Update::Translation(at, text) => {
+            Update::TranslationPartial(at, text, kind) => {
                 if self.prefs.with_untracked(|p| p.style.translate) {
                     self.translation_error.set(false);
-                    self.show_caption(|buffer| buffer.push_translation(at, text));
+                    self.show_caption(|buffer| buffer.push_translation(at, text, kind, true));
+                }
+            }
+            Update::Translation(at, text, kind) => {
+                if self.prefs.with_untracked(|p| p.style.translate) {
+                    self.translation_error.set(false);
+                    self.show_caption(|buffer| buffer.push_translation(at, text, kind, false));
                 }
             }
             Update::TranslationError(error) => {
+                self.recent.with(|b| b.in_flight_translations.clear());
                 self.translation_error.set(true);
                 self.message.set(error);
             }
@@ -2731,7 +2931,11 @@ impl Studio {
                         }
                         return;
                     }
-                    if self.answer.with(|c| c.complete(self, &result, cancelled)) {
+                    if self.trial.get_untracked().is_none()
+                        && self.voice.get().is_none()
+                        && self.answer.with(|c| c.owns_studio_busy())
+                        && self.answer.with(|c| c.complete(self, &result, cancelled))
+                    {
                         return;
                     }
                 }
@@ -3149,6 +3353,9 @@ impl Studio {
                 &doc.track.get_untracked(),
                 &r.words,
                 &doc.text.get_untracked(),
+                &r.peaks,
+                r.duration,
+                r.offset_ms,
             )
         });
         match source {
@@ -3203,7 +3410,7 @@ impl Studio {
                 result
             };
             match result {
-                Ok([exact, corrected]) => {
+                Ok([(exact, exact_meta), (corrected, corrected_meta)]) => {
                     doc.edit_track(exact);
                     doc.recording.update(|r| {
                         if from_import {
@@ -3212,7 +3419,7 @@ impl Studio {
                         }
                         r.words.clear();
                         r.alignment = (origin != Alignment::Model && !corrected.is_empty())
-                            .then_some((0, corrected, r.offset_ms));
+                            .then_some((0, corrected, exact_meta, corrected_meta, r.offset_ms));
                     });
                     if origin != Alignment::Manual {
                         self.remember("已完成", doc.text.get_untracked())
@@ -3407,6 +3614,7 @@ impl Studio {
     }
     pub fn has_live_captions(self) -> bool {
         self.live.text.with(|v| !v.is_empty())
+            || self.live_caption.with(|v| !v.trim().is_empty())
             || self
                 .recent
                 .with(|b| !b.transcript.is_empty() || !b.partial.trim().is_empty())
@@ -3418,10 +3626,6 @@ impl Studio {
         self.translated.set(String::new());
     }
     pub fn export_live_captions(self, format: Export) {
-        if self.busy.get_untracked().is_some_and(|v| v.0 == Page::Captions) {
-            self.message.set("请在任务结束后导出".into());
-            return;
-        }
         let cues = self.recent.with(|buffer| {
             self.prefs
                 .with_untracked(|p| buffer.export_cues(&p.style, &p.subtitle_filter))
@@ -3754,6 +3958,40 @@ mod tests {
         CaptionBuffer::push(&mut b.translations, 900, "Second".into());
         assert_eq!(b.visible(1, false, &off).1, "Second");
 
+        // 并发译文乱序返回时按起点时间保序，且 partial 子句与定稿尾部合并且忽略过期话语子句。
+        let mut c = CaptionBuffer::default();
+        c.push_translation(
+            1,
+            "Clause one".into(),
+            crate::engine::CaptionTranslationKind::Clause(0, 1),
+            false,
+        );
+        c.push_final(1000, 1500, "子句一 尾部".into(), false);
+        c.push_final(2000, 2500, "第二句".into(), false);
+        c.push_translation(
+            2000,
+            "Second line".into(),
+            crate::engine::CaptionTranslationKind::FinalFull,
+            false,
+        );
+        c.push_translation(
+            1000,
+            "tail".into(),
+            crate::engine::CaptionTranslationKind::FinalTail(0),
+            false,
+        );
+        // 过期未登记话语纪元(99)的迟到子句必须被忽略
+        c.push_translation(
+            2,
+            "Ghost".into(),
+            crate::engine::CaptionTranslationKind::Clause(99, 2),
+            false,
+        );
+        assert_eq!(
+            c.visible(2, false, &off).1,
+            "Clause one tail\nSecond line"
+        );
+
         // 展示边界支持独立过滤原文/译文与流式防闪烁，且修改过滤配置可即时重算。
         let mut filter = crate::application::local_rules_schema::SubtitleFilterConfig {
             enabled: true,
@@ -3855,7 +4093,7 @@ mod tests {
             doc.replace_track(track("识别"));
             doc.edit_track(track("文稿"));
             doc.recording
-                .update(|r| r.alignment = Some((0, track("修正"), 50)));
+                .update(|r| r.alignment = Some((0, track("修正"), vec![], vec![], 50)));
             doc.select_alignment(1, message);
             assert_eq!(doc.recording.get().offset_ms, 50);
             doc.text.set("修改".into());

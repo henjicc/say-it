@@ -1039,6 +1039,7 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
             | Picker::SubtitleModel
             | Picker::DefaultModel
             | Picker::Usage(_)
+            | Picker::Interpret(Field::Model)
     );
     let (enter_ms, leave_ms) = if model { (220., 170.) } else { (150., 115.) };
     let t = theme();
@@ -1179,6 +1180,23 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                     if translation && let Some(m) = engine::cloud::translations().find(|m| m.label == v) {
                         return by_key(m.provider);
                     }
+                    if let Some(m) = p.interpreters().find(|m| m.label == *v) {
+                        if let Some((ext_id, _)) = &m.extension {
+                            let plugin_key = format!("plugin:{ext_id}");
+                            if let Some(pos) = rows.iter().position(|src| src.key == plugin_key) {
+                                return pos;
+                            }
+                        }
+                        if let Some(cred) = &m.credential_provider
+                            && let Some(pos) = rows.iter().position(|src| src.key == *cred)
+                        {
+                            return pos;
+                        }
+                        return rows
+                            .iter()
+                            .position(|src| src.key == m.provider)
+                            .unwrap_or_else(|| index(crate::plugins::TAB));
+                    }
                     if v == services::FOLLOW || v == "不选择模型" {
                         return index(usize::MAX);
                     }
@@ -1247,9 +1265,9 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                 show(items)
             }
             Picker::Interpret(Field::Model) => {
-                let (ids, labels) = s
-                    .prefs
-                    .with_untracked(|p| p.interpreters().map(|m| (m.id, m.label)).unzip());
+                let (ids, labels) = s.prefs.with_untracked(|p| {
+                    p.interpreters().map(|m| (m.id, m.label)).unzip()
+                });
                 interpreter_ids.replace(ids);
                 show(labels)
             }
@@ -1922,6 +1940,25 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                                     engine::cloud::translations().find(|m| m.label == item_name)
                             {
                                 (crate::provider::translation_price(m.id), false)
+                            } else if kind == Picker::Interpret(Field::Model) {
+                                s.prefs.with(|p| {
+                                    let price =
+                                        p.interpreters().find(|m| m.label == item_name).and_then(
+                                            |m| {
+                                                crate::provider::asr_price(&m.model)
+                                                    .or_else(|| {
+                                                        crate::provider::translation_price(&m.model)
+                                                    })
+                                                    .or_else(|| {
+                                                        crate::provider::llm_price(
+                                                            &m.provider,
+                                                            &m.model,
+                                                        )
+                                                    })
+                                            },
+                                        );
+                                    (price, false)
+                                })
                             } else {
                                 s.prefs.with(|p| {
                                     if let Some(svc) =

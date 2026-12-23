@@ -566,17 +566,8 @@ impl Record {
             String::new()
         };
         for ext in &files {
-            if path
-                .with_extension(ext)
-                .try_exists()
-                .map_err(|e| e.to_string())?
-            {
-                return Err(format!("同名 .{ext} 已存在，请换一个文件名"));
-            }
-        }
-        for ext in &files {
             let mut file =
-                std::fs::File::create_new(path.with_extension(ext)).map_err(|e| e.to_string())?;
+                std::fs::File::create(path.with_extension(ext)).map_err(|e| e.to_string())?;
             if *ext == "wav" {
                 self.wav(file, &positions)?
             } else {
@@ -635,7 +626,7 @@ mod tests {
     }
 
     #[test]
-    fn interpreter_bundle_aligns_trailing_pcm_with_captions_and_never_overwrites() {
+    fn interpreter_bundle_aligns_trailing_pcm_with_captions_and_allows_overwrite() {
         let mut r = Record::default();
         r.text(true, "测试".into(), true, 10).unwrap();
         r.text(false, "Test".into(), true, 40).unwrap();
@@ -646,7 +637,7 @@ mod tests {
         assert_eq!(r.timeline(true), [(10, 310), (1200, 1500)]);
         let path = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
         assert_eq!(r.export(path.clone(), Default::default()).unwrap(), 3);
-        assert!(r.export(path.clone(), Default::default()).is_err());
+        assert_eq!(r.export(path.clone(), Default::default()).unwrap(), 3);
         let text = std::fs::read_to_string(path.with_extension("srt")).unwrap();
         assert!(text.contains("00:00:00,550 --> 00:00:00,850"));
         assert_eq!(

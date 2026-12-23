@@ -134,9 +134,9 @@ pub(crate) struct Choice {
     pub category: String,
     pub supports_alignment_timestamps: bool,
     pub(crate) provider: String,
-    model: String,
-    extension: Option<(String, String)>,
-    credential_provider: Option<String>,
+    pub(crate) model: String,
+    pub(crate) extension: Option<(String, String)>,
+    pub(crate) credential_provider: Option<String>,
     account: Option<String>,
     extra_accounts: Vec<(String, String)>,
     browser_session_account: Option<String>,
@@ -612,6 +612,7 @@ pub(crate) fn read_aloud(
     dir: Option<PathBuf>,
     answer: String,
     workspace_id: Option<String>,
+    endpoint: Option<String>,
     cancel: &crate::cancellation::CancellationFlag,
 ) -> Result<(), String> {
     if cancel.load(Ordering::Acquire) {
@@ -623,6 +624,7 @@ pub(crate) fn read_aloud(
         key,
         answer,
         workspace_id,
+        endpoint,
     };
     let header = Process::encode(&request);
     zeroize::Zeroize::zeroize(&mut request.key);
@@ -2188,7 +2190,7 @@ pub(super) enum Translator<'a> {
         &'a Preferences,
         Option<PathBuf>,
         tokio::runtime::Runtime,
-        &'a crate::templates::Languages,
+        crate::templates::Languages,
     ),
 }
 impl<'a> Translator<'a> {
@@ -2196,13 +2198,30 @@ impl<'a> Translator<'a> {
         job: &'a Job,
         cancel: &crate::cancellation::CancellationFlag,
     ) -> Result<Self, String> {
+        let captions = job.page == Page::Captions;
+        let languages = job.settings.languages(captions).clone();
+        Self::open_with_languages(job, cancel, languages)
+    }
+    pub(super) fn open_with_languages(
+        job: &'a Job,
+        cancel: &crate::cancellation::CancellationFlag,
+        languages: crate::templates::Languages,
+    ) -> Result<Self, String> {
         let p = &job.settings;
         let captions = job.page == Page::Captions;
-        p.check_translation(captions)?;
+        if p.dedicated_translation().is_none() && p.service(Task::Translate).is_none() {
+            return Err("请先选择可用的翻译模型".into());
+        }
+        let supported = p.translation_targets(captions);
+        if languages.source != "auto" && !supported.contains(&languages.source.as_str()) {
+            return Err("当前翻译模型不支持所选源语言，请重新选择".into());
+        }
+        if !supported.contains(&languages.target.as_str()) {
+            return Err("当前翻译模型不支持所选目标语言，请重新选择".into());
+        }
         if cancel.load(Ordering::Acquire) {
             return Err("已取消翻译".into());
         }
-        let languages = p.languages(captions);
         if let Some(model) = p.dedicated_translation() {
             let pair = wire::Translation {
                 source: languages.source.clone(),
@@ -2253,6 +2272,14 @@ impl<'a> Translator<'a> {
         text: &str,
         cancel: &Arc<crate::cancellation::CancellationFlag>,
     ) -> Result<String, String> {
+        self.translate_streaming(text, cancel, |_| {})
+    }
+    pub(super) fn translate_streaming(
+        &self,
+        text: &str,
+        cancel: &Arc<crate::cancellation::CancellationFlag>,
+        mut on_delta: impl FnMut(&str),
+    ) -> Result<String, String> {
         if cancel.load(Ordering::Acquire) {
             return Err("已取消翻译".into());
         }
@@ -2270,12 +2297,18 @@ impl<'a> Translator<'a> {
                     .ok_or("翻译工作进程已关闭")?
                     .try_send(text.as_bytes().to_vec())
                     .map_err(|_| "翻译工作进程已退出")?;
-                let Reply::Translated(value) =
-                    worker.next(cancel, Instant::now() + Duration::from_secs(100))?
-                else {
-                    return Err("翻译响应无效".into());
-                };
-                value
+                let until = Instant::now() + Duration::from_secs(100);
+                loop {
+                    match worker.next(cancel, until)? {
+                        Reply::TranslationDelta(delta) => {
+                            if !delta.is_empty() {
+                                on_delta(&delta);
+                            }
+                        }
+                        Reply::Translated(value) => break value,
+                        _ => return Err("翻译响应无效".into()),
+                    }
+                }
             }
             Self::Service(service, prefs, dir, runtime, languages) => {
                 let payload =

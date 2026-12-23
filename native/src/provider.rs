@@ -14,6 +14,13 @@ pub fn provider(tab: usize) -> Option<(&'static str, &'static str)> {
     PROVIDERS.get(tab.checked_sub(FIRST)?).copied()
 }
 
+pub(crate) fn tab_for(id: &str) -> Option<usize> {
+    PROVIDERS
+        .iter()
+        .position(|(pid, _)| *pid == id)
+        .map(|i| FIRST + i)
+}
+
 pub(crate) fn key_url_for(id: &str) -> Option<&'static str> {
     match id {
         "bailian" => Some("https://bailian.console.aliyun.com/cn-beijing?tab=globalset#/efm/api_key"),
