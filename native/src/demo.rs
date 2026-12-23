@@ -1326,6 +1326,41 @@ pub fn caption_style(s: Studio) -> application::CaptionStyle {
     style
 }
 
+/// 无定时器的静态字幕预览样本（供原生桌面字幕预览按需响应式读取，不在未开启时后台空转）。
+pub fn subtitle_preview_sample(
+    style: &application::CaptionStyle,
+    filter: &application::local_rules_schema::SubtitleFilterConfig,
+    locale: crate::i18n::Locale,
+) -> (String, String) {
+    let lines = if style.scroll == 1 {
+        (style.lines.max(1) as usize).min(SCRIPT.len())
+    } else {
+        1
+    };
+    let script = SCRIPT.map(|(zh, hant, en)| match locale {
+        crate::i18n::Locale::En => (en, zh),
+        crate::i18n::Locale::ZhHant => (hant, en),
+        crate::i18n::Locale::ZhHans => (zh, en),
+    });
+    let raw_source = script[..lines]
+        .iter()
+        .map(|(first, _)| *first)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let source = application::caption_text(&raw_source, filter, true, false).unwrap_or(raw_source);
+    let translation = if style.translate {
+        let raw_tr = script[..lines]
+            .iter()
+            .map(|(_, second)| *second)
+            .collect::<Vec<_>>()
+            .join("\n");
+        application::caption_text(&raw_tr, filter, false, false).unwrap_or(raw_tr)
+    } else {
+        String::new()
+    };
+    (source, translation)
+}
+
 pub fn subtitle_sample(s: Studio) -> [Signal<String>; 2] {
     let source = signal(String::new());
     let translation = signal(String::new());

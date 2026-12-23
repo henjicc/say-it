@@ -1,11 +1,192 @@
-//! 常驻悬浮球与手势待命球的原生菜单。坐标单位为当前显示器的逻辑点。
+//! 常驻悬浮球与手势待命球的原生菜单。
+//! Windows 上直接复用 `sayit_overlay_core::orb_menu::OrbMenu`（Direct2D 分层窗口）；
+//! 非 Windows 平台及离屏截图沿用 NSH 面板实现。
 use super::*;
-use crate::application::{ORB_SIZE_PERCENT_MAX, ORB_SIZE_PERCENT_MIN, OrbAppearance};
+use crate::application::{
+    DEFAULT_ORB_SIZE_PERCENT, ORB_SIZE_PERCENT_MAX, ORB_SIZE_PERCENT_MIN, OrbAppearance,
+};
+
+#[cfg(windows)]
+mod native_d2d {
+    use super::*;
+    use crate::native_win::host;
+    use sayit_overlay_core::{
+        canvas::TextEngine,
+        look::Look,
+        orb_menu::{Command, OrbMenu, OrbMenuAction, OrbMenuView},
+        spec::{OverlaySpec, Placement},
+    };
+    use std::sync::{
+        OnceLock,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    static ACTIONS: OnceLock<tokio::sync::mpsc::UnboundedSender<OrbMenuAction>> = OnceLock::new();
+    static VISIBLE: AtomicBool = AtomicBool::new(false);
+    thread_local! {
+        static MENU_STUDIO: std::cell::Cell<Option<Studio>> = const { std::cell::Cell::new(None) };
+    }
+
+    pub(crate) struct OrbMenuWindow;
+    impl OverlaySpec for OrbMenuWindow {
+        const NAME: &'static str = "sayit-nsh-orb-menu";
+        const TITLE: &'static str = "说吧！悬浮球设置 · 测试版";
+        const PLACEMENT: Placement = Placement::Free;
+        const CLICK_THROUGH: bool = false;
+        const FOCUSABLE: bool = true;
+        type Command = Command;
+        type Action = OrbMenuAction;
+        type Model<T: TextEngine + 'static> = OrbMenu;
+        fn model<T: TextEngine + 'static>(dpi: u32, look: &Look) -> OrbMenu {
+            OrbMenu::new(dpi, look)
+        }
+        fn dispatch(action: OrbMenuAction) {
+            if let Some(tx) = ACTIONS.get() {
+                let _ = tx.send(action);
+            }
+        }
+    }
+
+    fn view_for(s: Studio, error: Option<String>) -> OrbMenuView {
+        s.prefs.with_untracked(|p| OrbMenuView {
+            size_percent: p.orb.size.clamp(ORB_SIZE_PERCENT_MIN, ORB_SIZE_PERCENT_MAX) as u16,
+            size_range: (ORB_SIZE_PERCENT_MIN as u16, ORB_SIZE_PERCENT_MAX as u16),
+            opacity: p.orb.opacity.clamp(40, 100) as u8,
+            opacity_range: (40, 100),
+            auto_enter: p.orb.auto_enter,
+            execution_mode: crate::orb::execution_mode_to_orb(p.execution),
+            error,
+        })
+    }
+
+    pub(crate) fn hide_menu(s: Option<Studio>) {
+        if VISIBLE.swap(false, Ordering::AcqRel) {
+            host::post_if_started::<OrbMenuWindow>(Command::Hide);
+        }
+        if let Some(studio) = s.or_else(|| MENU_STUDIO.with(|c| c.get())) {
+            let _ = studio.orb_menu.try_set(false);
+        }
+    }
+
+    pub(crate) fn open_menu(s: Studio) {
+        if s.preview || s.exiting.get() {
+            return;
+        }
+        let Some((orb, work)) = crate::orb::current_rect_and_work() else {
+            return;
+        };
+        let view = view_for(s, None);
+        VISIBLE.store(true, Ordering::Release);
+        s.orb_menu.set(true);
+        host::post::<OrbMenuWindow>(Command::Show {
+            view,
+            orb,
+            work,
+            focus: true,
+        });
+    }
+
+    pub(crate) fn attach(s: Studio) {
+        if s.preview {
+            return;
+        }
+        MENU_STUDIO.with(|c| c.set(Some(s)));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let _ = ACTIONS.set(tx);
+        spawn(async move {
+            while let Some(action) = rx.recv().await {
+                if s.exiting.get() {
+                    continue;
+                }
+                match action {
+                    OrbMenuAction::SetSize(size) => {
+                        let clamped = i32::from(size).clamp(ORB_SIZE_PERCENT_MIN, ORB_SIZE_PERCENT_MAX);
+                        s.prefs.update(|p| p.orb.size = clamped);
+                    }
+                    OrbMenuAction::SetOpacity(opacity) => {
+                        let clamped = i32::from(opacity).clamp(40, 100);
+                        s.prefs.update(|p| p.orb.opacity = clamped);
+                    }
+                    OrbMenuAction::ResetDisplay => {
+                        s.prefs.update(|p| {
+                            p.orb.size = DEFAULT_ORB_SIZE_PERCENT;
+                            p.orb.opacity = 100;
+                        });
+                    }
+                    OrbMenuAction::SetAutoEnter(enabled) => {
+                        s.prefs.update(|p| p.orb.auto_enter = enabled);
+                    }
+                    OrbMenuAction::SetExecutionMode(mode) => {
+                        let next = crate::orb::execution_mode_from_orb(mode);
+                        if s.mode_locked() {
+                            if VISIBLE.load(Ordering::Acquire) {
+                                host::post_if_started::<OrbMenuWindow>(Command::Update(view_for(
+                                    s,
+                                    Some("当前任务进行中，暂无法切换运行模式".into()),
+                                )));
+                            }
+                        } else if s.prefs.with_untracked(|p| p.execution) != next {
+                            s.switch_execution(next);
+                        }
+                    }
+                    OrbMenuAction::OpenMainWindow => {
+                        hide_menu(Some(s));
+                        crate::studio_window(s);
+                    }
+                    OrbMenuAction::DisableOrb => {
+                        hide_menu(Some(s));
+                        s.prefs.update(|p| p.orb.enabled = false);
+                        crate::orb::shutdown();
+                    }
+                    OrbMenuAction::Close | OrbMenuAction::Focused(false) => {
+                        hide_menu(Some(s));
+                    }
+                    OrbMenuAction::Focused(true) => {}
+                }
+            }
+        });
+        let snapshot = computed(move || {
+            let open = s.orb_menu.get();
+            s.prefs.with(|p| {
+                (
+                    open,
+                    p.orb.size,
+                    p.orb.opacity,
+                    p.orb.auto_enter,
+                    p.execution,
+                )
+            })
+        });
+        effect(move || {
+            let (open, ..) = snapshot.get();
+            if open && VISIBLE.load(Ordering::Acquire) {
+                host::post_if_started::<OrbMenuWindow>(Command::Update(view_for(s, None)));
+            }
+        });
+        cleanup(move || hide_menu(Some(s)));
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn attach(s: Studio) {
+    native_d2d::attach(s);
+}
+
+#[cfg(windows)]
+pub(crate) fn hide() {
+    native_d2d::hide_menu(None);
+}
+
+#[cfg(windows)]
+pub(super) fn open(s: Studio) {
+    native_d2d::open_menu(s);
+}
 
 const WIDTH: f32 = 280.;
 const HEIGHT: f32 = 412.;
 const GAP: f32 = 8.;
 
+#[cfg(any(not(windows), test))]
 fn position(orb: Bounds<Points>, work: Bounds<Points>) -> Point<Points> {
     let right = orb.origin.x.0 + orb.size.width.0 + GAP;
     let max_x = work.origin.x.0 + work.size.width.0 - WIDTH;
@@ -22,6 +203,7 @@ fn position(orb: Bounds<Points>, work: Bounds<Points>) -> Point<Points> {
     )
 }
 
+#[cfg(not(windows))]
 pub(super) fn open(s: Studio) {
     if s.preview || s.orb_menu.get_untracked() {
         return;

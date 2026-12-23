@@ -114,6 +114,16 @@ pub fn show_notice(p: &Preferences, message: &str) {
     host::post::<Capsule>(Command::ShowNotice(truncate_notice(message)));
 }
 
+pub fn hide_before_inject() {
+    let active = CONTROLS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_some();
+    if active {
+        host::post_if_started::<Capsule>(Command::Hide);
+    }
+}
+
 pub fn finish(notice: Option<&str>) {
     if CONTROLS
         .lock()

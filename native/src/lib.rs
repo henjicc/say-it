@@ -26,6 +26,12 @@ mod about;
 mod answer;
 #[cfg(windows)]
 mod indicator;
+#[cfg(windows)]
+mod orb;
+#[cfg(windows)]
+mod recorder_overlay;
+#[cfg(windows)]
+mod subtitle_overlay;
 #[cfg(any(windows, target_os = "macos"))]
 mod audio_dsp;
 #[cfg(any(windows, target_os = "macos"))]
@@ -260,21 +266,152 @@ fn desktop_app() -> AnyElement {
     });
     shortcuts::bind(s, true);
     desk::set_quit_mode(QuitMode::Explicit);
-    let tray_locale = computed(move || i18n::resolve(&s.prefs.with(|p| p.ui_locale.clone())));
+    let tray_mics = signal(Vec::<String>::new());
+    let last_mic_scan = stored(None::<std::time::Instant>);
+    let refresh_tray_mics = move || {
+        if last_mic_scan
+            .get()
+            .is_some_and(|at| at.elapsed() < std::time::Duration::from_millis(1500))
+        {
+            return;
+        }
+        last_mic_scan.replace(Some(std::time::Instant::now()));
+        spawn(async move {
+            if let Ok(Ok(list)) = nsh_core::element::blocking(|| engine::devices(false)).await {
+                let names: Vec<String> = list
+                    .into_iter()
+                    .filter_map(|d| match d {
+                        engine::Device::Input(name) if !name.is_empty() => Some(name),
+                        _ => None,
+                    })
+                    .collect();
+                if tray_mics.try_get().as_ref() != Some(&names) {
+                    let _ = tray_mics.try_set(names);
+                }
+            }
+        });
+    };
+    refresh_tray_mics();
+    let tray_state = computed(move || {
+        let loc = i18n::resolve(&s.prefs.with(|p| p.ui_locale.clone()));
+        let captions_running = s.busy.get() == Some((Page::Captions, Activity::Mic));
+        let mode_locked = s.mode_locked();
+        let (orb_enabled, polish, execution, mic) = s.prefs.with(|p| {
+            (p.orb.enabled, p.polish, p.execution, p.mic.clone())
+        });
+        let mics = tray_mics.get();
+        (loc, captions_running, mode_locked, orb_enabled, polish, execution, mic, mics)
+    });
     effect(move || {
-        let loc = tray_locale.get();
+        use application::ExecutionMode;
+        let (loc, captions_running, mode_locked, orb_enabled, polish, execution, mic, mics) =
+            tray_state.get();
         i18n::set_active(loc);
+        let tr = |zh: &str, hant: &str, en: &str| match loc {
+            i18n::Locale::ZhHans => zh.to_owned(),
+            i18n::Locale::ZhHant => hant.to_owned(),
+            i18n::Locale::En => en.to_owned(),
+        };
+        let mode_menu = desk::MenuItem::submenu(
+            tr("运行模式", "執行模式", "Run Mode"),
+            [
+                desk::MenuItem::new(tr("自定义", "自訂", "Custom"))
+                    .checked(execution == ExecutionMode::Custom)
+                    .disabled(mode_locked)
+                    .on_select(move || {
+                        if !s.mode_locked() {
+                            s.switch_execution(ExecutionMode::Custom);
+                        }
+                    }),
+                desk::MenuItem::new(tr("纯本地", "純本機", "Local Only"))
+                    .checked(execution == ExecutionMode::Local)
+                    .disabled(mode_locked)
+                    .on_select(move || {
+                        if !s.mode_locked() {
+                            s.switch_execution(ExecutionMode::Local);
+                        }
+                    }),
+                desk::MenuItem::new(tr("纯云端", "純雲端", "Cloud Only"))
+                    .checked(execution == ExecutionMode::Cloud)
+                    .disabled(mode_locked)
+                    .on_select(move || {
+                        if !s.mode_locked() {
+                            s.switch_execution(ExecutionMode::Cloud);
+                        }
+                    }),
+            ],
+        );
+        let mut mic_items = vec![
+            desk::MenuItem::new(tr("系统默认", "系統預設", "System Default"))
+                .checked(mic.is_empty())
+                .on_select(move || s.prefs.update(|p| p.mic.clear())),
+        ];
+        if !mics.is_empty() {
+            mic_items.push(desk::MenuItem::separator());
+            for name in mics {
+                let checked = name == mic;
+                let selected = name.clone();
+                mic_items.push(
+                    desk::MenuItem::new(name)
+                        .checked(checked)
+                        .on_select(move || {
+                            let target = selected.clone();
+                            s.prefs.update(|p| p.mic = target);
+                        }),
+                );
+            }
+        }
+        let mic_menu = desk::MenuItem::submenu(tr("麦克风", "麥克風", "Microphone"), mic_items);
+        let open_page = move |page: Page| {
+            studio_window(s);
+            let _ = s.try_go(page);
+        };
         desk::set_tray(
             desk::tray()
                 .tooltip(i18n::t_for(loc, "说吧！测试版").into_owned())
-                .on_click(move |_| studio_window(s))
+                .on_click(move |_| {
+                    refresh_tray_mics();
+                    studio_window(s);
+                })
                 .menu([
-                    desk::MenuItem::new(i18n::t_for(loc, "打开测试版").into_owned())
-                        .on_select(move || studio_window(s)),
-                    desk::MenuItem::new(i18n::t_for(loc, "开始或结束听写").into_owned())
-                        .on_select(move || toggle_dictation(s)),
+                    desk::MenuItem::new(tr("打开说吧!", "開啟說吧!", "Open SayIt"))
+                        .on_select(move || {
+                            refresh_tray_mics();
+                            studio_window(s);
+                        }),
                     desk::MenuItem::separator(),
-                    desk::MenuItem::new(i18n::t_for(loc, "退出测试版").into_owned())
+                    desk::MenuItem::new(if captions_running {
+                        tr("停止实时字幕", "停止即時字幕", "Stop Live Subtitles")
+                    } else {
+                        tr("开始实时字幕", "開始即時字幕", "Start Live Subtitles")
+                    })
+                    .on_select(move || {
+                        if s.busy.get_untracked() == Some((Page::Captions, Activity::Mic)) {
+                            s.stop();
+                        } else if s.busy.get_untracked().is_none()
+                            && !s.prefs.with_untracked(|p| p.needs_setup)
+                            && s.modal.get_untracked() != Some(crate::onboarding::DIALOG)
+                        {
+                            s.start(Page::Captions, engine::Source::Live);
+                        }
+                    }),
+                    desk::MenuItem::new(tr("悬浮球", "懸浮球", "Floating Orb"))
+                        .checked(orb_enabled)
+                        .on_select(move || s.prefs.update(|p| p.orb.enabled = !p.orb.enabled)),
+                    desk::MenuItem::new(tr("智能处理", "智慧處理", "Smart Polish"))
+                        .checked(polish)
+                        .on_select(move || s.prefs.update(|p| p.polish = !p.polish)),
+                    mode_menu,
+                    mic_menu,
+                    desk::MenuItem::separator(),
+                    desk::MenuItem::new(tr("转写录音…", "轉錄錄音…", "Transcribe Audio…"))
+                        .on_select(move || open_page(Page::Transcript)),
+                    desk::MenuItem::new(tr("历史记录", "歷史紀錄", "History"))
+                        .on_select(move || open_page(Page::History)),
+                    desk::MenuItem::new(tr("设置…", "設定…", "Settings…"))
+                        .on_select(move || open_page(Page::Settings)),
+                    desk::MenuItem::separator(),
+                    desk::MenuItem::new(tr("退出说吧!", "結束說吧!", "Quit SayIt"))
                         .on_select(move || s.quit()),
                 ]),
         );
@@ -289,6 +426,24 @@ fn desktop_app() -> AnyElement {
     if !startup::tray_only(s) {
         studio_window(s);
     }
+    let desktop_caption = broadcast::route(s);
+    #[cfg(windows)]
+    {
+        orb::attach(s);
+        orb_menu::attach(s);
+        subtitle_overlay::attach(s, desktop_caption);
+        recorder_overlay::attach(s);
+        gestures::bind(s);
+        cleanup(|| {
+            indicator::finish(None);
+            orb::shutdown();
+            subtitle_overlay::hide();
+            recorder_overlay::hide();
+        });
+        return view().into_element();
+    }
+    #[cfg(not(windows))]
+    {
     let mut panel = WindowAttributes::default();
     panel.level = Some(WindowLevel::Floating);
     let mut bar = nsh_core::desktop::TitleBarOptions::default();
@@ -297,7 +452,6 @@ fn desktop_app() -> AnyElement {
     panel.transparent = Some(true);
     panel.activate = Some(false);
     panel.resizable = Some(false);
-    let desktop_caption = broadcast::route(s);
     let caption = desk::window()
         .id("captions")
         .title(i18n::t("实时字幕 · 测试版").into_owned())
@@ -340,14 +494,6 @@ fn desktop_app() -> AnyElement {
             }
         })
         .content(move || workspace::recorder(s));
-    #[cfg(windows)]
-    {
-        panel.focusable = Some(false);
-    }
-    #[cfg(windows)]
-    cleanup(|| indicator::finish(None));
-    #[cfg(windows)]
-    gestures::bind(s, panel.clone());
     let orb_open = computed(move || {
         s.prefs.with(|p| p.orb.enabled && !p.needs_setup)
             && s.modal.get() != Some(crate::onboarding::DIALOG)
@@ -393,13 +539,6 @@ fn desktop_app() -> AnyElement {
                 let side = extent.get();
                 let active = matches!(s.busy.get(), Some((Page::Dictation, Activity::Mic)));
                 orb_button(s, side, active, move || {
-                    #[cfg(windows)]
-                    if s.busy.get_untracked().is_none() {
-                        if let Some(target) = delivery::Target::foreground() {
-                            delivery::start_external(s, target, delivery::Origin::Orb);
-                            return;
-                        }
-                    }
                     toggle_dictation(s)
                 })
             })
@@ -409,6 +548,7 @@ fn desktop_app() -> AnyElement {
         .child(recorder)
         .child(orb)
         .into_element()
+    }
 }
 
 #[cfg(any(windows, target_os = "macos"))]

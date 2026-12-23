@@ -115,6 +115,7 @@ pub struct Preferences {
     #[cfg(any(windows, target_os = "macos"))]
     pub intent_scope: crate::engine::intent::Scope,
     pub mute_system_audio: bool,
+    #[serde(default = "default_paste")]
     pub paste: bool,
     pub indicator_cursor: bool,
     pub indicator_hide_waveform: bool,
@@ -123,6 +124,8 @@ pub struct Preferences {
     pub cues: CueSettings,
     pub mic_hold: MicHold,
     pub orb: OrbAppearance,
+    #[serde(default)]
+    pub recorder_position: Option<(i32, i32)>,
     #[cfg(any(windows, target_os = "macos"))]
     pub caption_languages: crate::templates::Languages,
     #[serde(rename = "caption_size", skip_serializing)]
@@ -455,6 +458,7 @@ pub struct OrbAppearance {
     pub glass_enabled: bool,
     pub glass_tint: i32,
     pub glass_border: i32,
+    pub position: Option<(i32, i32)>,
 }
 impl Default for OrbAppearance {
     fn default() -> Self {
@@ -467,6 +471,7 @@ impl Default for OrbAppearance {
             glass_enabled: false,
             glass_tint: 8,
             glass_border: 0,
+            position: None,
         }
     }
 }
@@ -557,6 +562,7 @@ pub struct CaptionStyle {
     pub fade: bool,
     pub motion_ms: i32,
     pub fade_ms: i32,
+    pub click_through: bool,
 }
 pub const COMMON_FONTS: [&str; 4] = if cfg!(windows) {
     ["Microsoft YaHei", "SimHei", "KaiTi", "Segoe UI"]
@@ -607,6 +613,7 @@ impl Default for CaptionStyle {
             fade: false,
             motion_ms: 120,
             fade_ms: 180,
+            click_through: false,
         }
     }
 }
@@ -739,6 +746,10 @@ pub fn format_cli_args(args: &[String]) -> String {
 
 fn default_true() -> bool {
     true
+}
+
+fn default_paste() -> bool {
+    cfg!(windows)
 }
 
 pub const MAX_HOTWORDS: usize = 500;

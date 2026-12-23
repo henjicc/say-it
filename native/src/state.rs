@@ -1361,8 +1361,26 @@ impl Studio {
             || self.migrating_data_root.get_untracked()
             || crate::settings_ext::is_data_root_op_active()
         {
-            self.message
-                .set("正在迁移或重置数据目录，请等待完成后再试".into());
+            const BUSY_MSG: &str = "正在迁移或重置数据目录，请等待完成后再试";
+            self.active_profile_id.replace(None);
+            self.voice.replace(None);
+            #[cfg(windows)]
+            {
+                let was_external = self.output.get_untracked().is_some()
+                    || self.external_ask_followup.replace(false);
+                self.output.set(None);
+                if self.answer.with(|c| c.active()) {
+                    self.answer
+                        .with(|c| c.complete(self, &Err(BUSY_MSG.into()), false));
+                    return;
+                }
+                if was_external && !self.preview {
+                    let prefs = self.prefs.get_untracked();
+                    crate::indicator::show_notice(&prefs, BUSY_MSG);
+                    return;
+                }
+            }
+            self.message.set(BUSY_MSG.into());
             return;
         }
         if self.busy.get_untracked().is_some() {
@@ -1651,8 +1669,14 @@ impl Studio {
         #[cfg(windows)]
         let output = self.output.get_untracked();
         #[cfg(windows)]
-        if output.is_some() && !self.preview {
-            crate::indicator::begin(&job);
+        if let Some((target, origin)) = output
+            && !self.preview
+        {
+            if crate::orb::should_drive_orb(self, origin) {
+                crate::orb::begin_session(self, Some(target));
+            } else {
+                crate::indicator::begin(&job);
+            }
         }
         #[cfg(windows)]
         let remember = untracked(|| crate::delivery::Origin::Assistant(1).enabled(self));
@@ -1679,7 +1703,7 @@ impl Studio {
                         Ok((path, warning)) => Update::Recorded(path, warning),
                         Err(e) => Update::Complete(Err(e)),
                     },
-                    (None, Some(trace)) => Update::Complete(job.trial_dictation(trace)),
+                    (None, Some(trace)) => job.trial_dictation_event(trace),
                     #[cfg(windows)]
                     (None, None) => match output {
                         Some((target, crate::delivery::Origin::Assistant(tab))) => {
@@ -1697,10 +1721,10 @@ impl Studio {
                             )
                             .unwrap_or_else(|e| Update::Complete(Err(e)))
                         }
-                        None => Update::Complete(job.run()),
+                        None => job.run_event(),
                     },
                     #[cfg(not(windows))]
-                    (None, None) => Update::Complete(job.run()),
+                    (None, None) => job.run_event(),
                 };
                 let _ = tx.send(event);
             });
@@ -1817,6 +1841,10 @@ impl Studio {
         self.draft_observe_epoch
             .with(|e| e.fetch_add(1, Ordering::AcqRel));
     }
+    #[cfg(windows)]
+    pub(crate) fn clear_previous_delivery(self) {
+        self.previous.replace(None);
+    }
 
     fn receive(self, event: Update) {
         #[cfg(windows)]
@@ -1855,7 +1883,9 @@ impl Studio {
                     }
                     .into()))
                 }
-                Update::Complete(Ok(_)) => Update::Complete(Err("已取消处理".into())),
+                Update::Complete(Ok(_)) | Update::IdleStopped { .. } => {
+                    Update::Complete(Err("已取消处理".into()))
+                }
                 Update::Partial(_)
                 | Update::Sentence(..)
                 | Update::Processing(_)
@@ -1875,11 +1905,26 @@ impl Studio {
         let external = !self.preview && external_job;
         #[cfg(windows)]
         if external {
+            let orb_active = crate::orb::is_session_active();
             match &event {
-                Update::Complete(Ok(_)) => {
+                Update::Complete(Ok(text)) => {
                     let fallback = self.external_clipboard_fallback.replace(false);
                     let notice = self.external_notice.replace(None);
-                    if fallback {
+                    if orb_active {
+                        let auto_enter = self.prefs.with_untracked(|p| p.orb.auto_enter)
+                            && self
+                                .output
+                                .get_untracked()
+                                .is_some_and(|(_, o)| o != crate::delivery::Origin::Shortcut);
+                        crate::orb::finish_session(self, &Ok(text.clone()), false, fallback, auto_enter);
+                        if fallback {
+                            let prefs = self.prefs.get_untracked();
+                            crate::indicator::show_notice(&prefs, "已复制，请粘贴");
+                        } else if let Some(msg) = notice.as_deref() {
+                            let prefs = self.prefs.get_untracked();
+                            crate::indicator::show_notice(&prefs, msg);
+                        }
+                    } else if fallback {
                         crate::indicator::finish_fallback();
                     } else {
                         crate::indicator::finish(notice.as_deref());
@@ -1888,15 +1933,35 @@ impl Studio {
                 Update::Complete(Err(err)) => {
                     self.external_clipboard_fallback.replace(false);
                     self.external_notice.replace(None);
-                    let show = !self.cancelled() && !err.starts_with("已取消");
-                    crate::indicator::finish(show.then_some(err.as_str()));
+                    let cancelled = self.cancelled() || err.starts_with("已取消");
+                    if orb_active {
+                        crate::orb::finish_session(self, &Err(err.clone()), cancelled, false, false);
+                        if !cancelled {
+                            let prefs = self.prefs.get_untracked();
+                            crate::indicator::show_notice(&prefs, err);
+                        }
+                    } else {
+                        let show = !cancelled;
+                        crate::indicator::finish(show.then_some(err.as_str()));
+                    }
                 }
                 Update::Assistant(_) => {
                     self.external_clipboard_fallback.replace(false);
                     self.external_notice.replace(None);
-                    crate::indicator::finish(None);
+                    if orb_active {
+                        crate::orb::finish_idle_stopped(self);
+                    } else {
+                        crate::indicator::finish(None);
+                    }
                 }
-                _ => crate::indicator::update(page, &event),
+                Update::IdleStopped { .. } => {}
+                _ => {
+                    if orb_active {
+                        crate::orb::update_session(&event);
+                    } else {
+                        crate::indicator::update(page, &event);
+                    }
+                }
             }
         }
         let doc = if page == Page::Assistant {
@@ -1918,8 +1983,86 @@ impl Studio {
                 }
             }
             #[cfg(windows)]
-            Update::ClipboardFallback => {
+            Update::ClipboardFallback(reason) => {
+                crate::settings_ext::record_diag(
+                    self,
+                    "delivery",
+                    &format!("clipboard_fallback reason={reason}"),
+                    None,
+                );
                 self.external_clipboard_fallback.replace(true);
+            }
+            Update::IdleStopped { text } => {
+                self.tools.finish("已结束");
+                self.live_caption.set(String::new());
+                self.busy.set(None);
+                self.status.set(String::new());
+                self.partial.set(String::new());
+                #[cfg(windows)]
+                let target_app = {
+                    let app = self
+                        .output
+                        .get_untracked()
+                        .and_then(|(target, _)| target.app_name())
+                        .unwrap_or_default();
+                    self.output.set(None);
+                    self.external_clipboard_fallback.replace(false);
+                    self.external_notice.replace(None);
+                    app
+                };
+                #[cfg(not(windows))]
+                let target_app = String::new();
+                if self.exiting.get() {
+                    self.cues.with(Vec::clear);
+                    self.finish_exit();
+                    return;
+                }
+                let trimmed = text.trim().to_owned();
+                let saved = if !trimmed.is_empty() {
+                    let allowed = self.prefs.with_untracked(|p| {
+                        p.history
+                            && p.save_history
+                            && !p.history_prefs.is_app_excluded(&target_app)
+                    });
+                    if allowed {
+                        self.remember_with_app("已识别", trimmed.clone(), target_app, external_job);
+                    }
+                    allowed
+                } else {
+                    false
+                };
+                self.cues.with(Vec::clear);
+                let notice = if trimmed.is_empty() {
+                    "两分钟没有识别到内容，已自动结束"
+                } else if saved {
+                    "两分钟没有识别到新内容，已自动结束，内容已存到历史记录"
+                } else {
+                    "两分钟没有识别到新内容，已自动结束"
+                };
+                crate::settings_ext::record_diag(
+                    self,
+                    "dictation",
+                    &format!(
+                        "idle_auto_stop chars={} saved={saved}",
+                        trimmed.chars().count()
+                    ),
+                    None,
+                );
+                #[cfg(windows)]
+                if external_job {
+                    if external {
+                        if crate::orb::is_session_active() {
+                            crate::orb::finish_idle_stopped(self);
+                            let prefs = self.prefs.get_untracked();
+                            crate::indicator::show_notice(&prefs, notice);
+                        } else {
+                            crate::indicator::finish(Some(notice));
+                        }
+                    }
+                    return;
+                }
+                self.message.set(notice.into());
+                return;
             }
             #[cfg(windows)]
             Update::AskTargets { screen, insert } => {
@@ -2031,6 +2174,10 @@ impl Studio {
                 self.status.set("正在保存录音…".into());
             }
             Update::MeetingLevel(levels, ms) => {
+                #[cfg(windows)]
+                if !self.preview {
+                    crate::recorder_overlay::update_levels(levels);
+                }
                 self.elapsed.set(ms);
                 self.meters.update(|meters| {
                     for (bars, level) in meters.iter_mut().zip(levels) {
@@ -2158,8 +2305,8 @@ impl Studio {
             }
             Update::Partial(text) => {
                 #[cfg(windows)]
-                if external {
-                    let confirmed = if page == Page::Dictation {
+                if external && !crate::orb::is_session_active() {
+                    let confirmed = if matches!(page, Page::Dictation | Page::Assistant) {
                         self.cues.with(|items| {
                             items
                                 .iter()
@@ -2174,7 +2321,23 @@ impl Studio {
                 }
                 #[cfg(windows)]
                 if page == Page::Assistant {
-                    self.answer.with(|c| c.partial(&text));
+                    let preview = self.cues.with(|items| {
+                        if items.is_empty() {
+                            text.clone()
+                        } else {
+                            let mut s = items
+                                .iter()
+                                .map(|c| c.text.as_str())
+                                .collect::<Vec<_>>()
+                                .join(" ");
+                            if !text.is_empty() {
+                                s.push(' ');
+                                s.push_str(&text);
+                            }
+                            s
+                        }
+                    });
+                    self.answer.with(|c| c.partial(&preview));
                 }
                 if page == Page::Captions {
                     self.show_caption(|buffer| buffer.partial = text.clone());
@@ -2182,13 +2345,21 @@ impl Studio {
                 self.partial.set(text)
             }
             Update::Sentence(cue, _) if page == Page::Assistant => {
+                self.cues.with(|v| v.push(cue));
+                let confirmed = self.cues.with(|items| {
+                    items
+                        .iter()
+                        .map(|c| c.text.as_str())
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                });
                 #[cfg(windows)]
-                if external {
-                    crate::indicator::text(&cue.text, "");
+                if external && !crate::orb::is_session_active() {
+                    crate::indicator::text(&confirmed, "");
                 }
                 #[cfg(windows)]
-                self.answer.with(|c| c.partial(&cue.text));
-                self.partial.set(cue.text)
+                self.answer.with(|c| c.partial(&confirmed));
+                self.partial.set(confirmed)
             }
             Update::Sentence(cue, words) => {
                 self.partial.set(String::new());
@@ -2215,7 +2386,7 @@ impl Studio {
                 }
                 self.cues.with(|v| v.push(cue));
                 #[cfg(windows)]
-                if external {
+                if external && !crate::orb::is_session_active() {
                     let confirmed = self.cues.with(|items| {
                         items
                             .iter()
@@ -3463,10 +3634,65 @@ mod tests {
             ));
             assert_eq!(s.draft.text.get_untracked(), "试说区原草稿");
             s.receive(Update::Notice("在线润色失败，已使用识别结果".into()));
-            s.receive(Update::ClipboardFallback);
+            s.receive(Update::ClipboardFallback("当前焦点不在输入框内".into()));
             s.receive(Update::Complete(Ok("外部输入框结果".into())));
             assert_eq!(s.message.get_untracked(), "");
             assert_eq!(s.draft.text.get_untracked(), "试说区原草稿");
+
+            // 5. 外部助手多句识别时累积预览而不被第二句覆盖。
+            s.output
+                .set(Some((ext, crate::delivery::Origin::Assistant(0))));
+            s.busy.set(Some((Page::Assistant, Activity::Mic)));
+            s.receive(Update::Sentence(
+                Cue {
+                    start: 0,
+                    end: 400,
+                    text: "第一句".into(),
+                    speaker: None,
+                },
+                vec![],
+            ));
+            s.receive(Update::Sentence(
+                Cue {
+                    start: 400,
+                    end: 800,
+                    text: "第二句".into(),
+                    speaker: None,
+                },
+                vec![],
+            ));
+            assert_eq!(s.partial.get_untracked(), "第一句 第二句");
+            s.receive(Update::Complete(Ok("Translated".into())));
+
+            // 6. 两分钟空闲自动结束不污染主窗草稿，且在外部触发时不挂主窗红条。
+            s.output.set(Some((ext, crate::delivery::Origin::Shortcut)));
+            s.busy.set(Some((Page::Dictation, Activity::Mic)));
+            s.receive(Update::IdleStopped {
+                text: "超时前说的话".into(),
+            });
+            assert!(s.busy.get_untracked().is_none());
+            assert!(s.output.get_untracked().is_none());
+            assert_eq!(s.draft.text.get_untracked(), "试说区原草稿");
+            assert_eq!(s.message.get_untracked(), "");
+
+            // 本地模式空闲自动结束提示到主窗。
+            s.busy.set(Some((Page::Dictation, Activity::Mic)));
+            s.receive(Update::IdleStopped {
+                text: String::new(),
+            });
+            assert_eq!(s.message.get_untracked(), "两分钟没有识别到内容，已自动结束");
+            s.message.set(String::new());
+
+            // 7. 用户主动取消优先于并发到达的空闲停录事件：不弹出两分钟超时提示。
+            s.busy.set(Some((Page::Dictation, Activity::Mic)));
+            s.task.with(|t| t.cancel.store(true, Ordering::Release));
+            s.receive(Update::IdleStopped {
+                text: "取消后残留文本".into(),
+            });
+            assert!(s.busy.get_untracked().is_none());
+            assert_eq!(s.message.get_untracked(), "已取消处理");
+            s.task.with(|t| t.cancel.store(false, Ordering::Release));
+            s.message.set(String::new());
 
             // 2. 外部听写未识别到语音时，同样只在悬浮胶囊提示，不在主窗口挂红条。
             s.output.set(Some((ext, crate::delivery::Origin::Shortcut)));

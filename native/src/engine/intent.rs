@@ -76,6 +76,7 @@ impl Focus {
 pub(crate) enum Output {
     Text(String),
     Assistant(AssistantOutput),
+    IdleStopped(String),
 }
 
 #[derive(Debug, PartialEq)]
@@ -93,6 +94,7 @@ impl Output {
         match self {
             Self::Text(s) => Ok(s),
             Self::Assistant(_) => Err("此操作需要在助手中确认".into()),
+            Self::IdleStopped(_) => Err("两分钟没有识别到内容，已自动结束".into()),
         }
     }
 }

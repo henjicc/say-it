@@ -1397,6 +1397,9 @@ fn start_win_hotkey_task(s: Studio) {
                 crate::win_hotkey::Event::CaptureKey { .. }
                 | crate::win_hotkey::Event::CaptureLostFocus => {}
                 crate::win_hotkey::Event::DictationCancel => {
+                    if s.answer.with(|c| c.stop_voice_from_hotkey(s, true)) {
+                        continue;
+                    }
                     if matches!(
                         s.busy.get_untracked(),
                         Some((Page::Dictation, Activity::Mic | Activity::Processing))
@@ -1405,6 +1408,22 @@ fn start_win_hotkey_task(s: Studio) {
                     }
                 }
                 crate::win_hotkey::Event::DictationToggle { profile_id } => {
+                    if s.answer.with(|c| c.stop_voice_from_hotkey(s, false)) {
+                        continue;
+                    }
+                    if s.busy.get_untracked().is_none()
+                        && s.answer.with(|c| c.hotkey_follows_up())
+                    {
+                        match s.answer.with(|c| c.prepare_voice_from_hotkey(s)) {
+                            Ok(true) => s.start(Page::Assistant, engine::Source::Live),
+                            Ok(false) => {}
+                            Err(err) => {
+                                let prefs = s.prefs.get_untracked();
+                                crate::indicator::show_notice(&prefs, &err);
+                            }
+                        }
+                        continue;
+                    }
                     let target = delivery::Target::foreground();
                     if target.is_none()
                         && s.busy.get_untracked().is_none()
@@ -1421,6 +1440,17 @@ fn start_win_hotkey_task(s: Studio) {
                     if s.busy.get_untracked().is_some() {
                         continue;
                     }
+                    if s.answer.with(|c| c.hotkey_follows_up()) {
+                        match s.answer.with(|c| c.prepare_voice_from_hotkey(s)) {
+                            Ok(true) => s.start(Page::Assistant, engine::Source::Live),
+                            Ok(false) => {}
+                            Err(err) => {
+                                let prefs = s.prefs.get_untracked();
+                                crate::indicator::show_notice(&prefs, &err);
+                            }
+                        }
+                        continue;
+                    }
                     let target = delivery::Target::foreground();
                     if target.is_none() && !delivery::local_window() {
                         continue;
@@ -1431,6 +1461,9 @@ fn start_win_hotkey_task(s: Studio) {
                     }
                 }
                 crate::win_hotkey::Event::DictationPressEnd => {
+                    if s.answer.with(|c| c.stop_voice_from_hotkey(s, false)) {
+                        continue;
+                    }
                     if s.busy.get_untracked() == Some((Page::Dictation, Activity::Mic)) {
                         s.stop();
                     }

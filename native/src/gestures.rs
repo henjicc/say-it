@@ -134,7 +134,7 @@ fn recognize(rx: mpsc::Receiver<Event>, tx: tokio::sync::mpsc::UnboundedSender<T
     }
 }
 
-pub fn bind(s: Studio, attrs: WindowAttributes) {
+pub fn bind(s: Studio) {
     if s.preview {
         return;
     }
@@ -165,10 +165,9 @@ pub fn bind(s: Studio, attrs: WindowAttributes) {
             platform::stop()
         }
     });
-    let pending = signal(0u64);
     spawn(async move {
         while let Some(trigger) = rx.recv().await {
-            handle(s, trigger, &attrs, pending)
+            handle(s, trigger)
         }
     });
 }
@@ -202,19 +201,18 @@ fn configure(
     Ok(())
 }
 
-fn handle(s: Studio, event: Trigger, attrs: &WindowAttributes, pending: Signal<u64>) {
+fn handle(s: Studio, event: Trigger) {
     if s.exiting.get()
         || event.options != s.prefs.with_untracked(|p| p.mouse_gesture)
         || event.at.elapsed() > Duration::from_millis(600)
         || s.recording_key.get_untracked().is_some()
-        || s.modal.get_untracked().is_some()
+        || s.modal.get_untracked() == Some(crate::onboarding::DIALOG)
         || s.prefs.with_untracked(|p| p.needs_setup)
     {
         return;
     }
     if let Some((page, activity)) = s.busy.get_untracked() {
         if event.options.direct
-            && pending.get_untracked() == 0
             && page == Page::Dictation
             && activity == Activity::Mic
             && s.output.get_untracked().map_or_else(
@@ -250,130 +248,10 @@ fn handle(s: Studio, event: Trigger, attrs: &WindowAttributes, pending: Signal<u
         }
     };
     if event.options.direct {
-        pending.set(0);
         start();
         return;
     }
-    let size_percent = s.prefs.with_untracked(|p| p.orb.size);
-    let Some((side, position)) = near_cursor(event.position, size_percent) else {
-        s.message.set("无法定位鼠标所在屏幕".into());
-        return;
-    };
-    let opts = event.options;
-    let generation = pending.get_untracked() + 1;
-    pending.set(generation);
-    let prompt = desk::window()
-        .title("点击开始听写 · 测试版")
-        .kind(WindowKind::Panel)
-        .attributes(attrs.clone())
-        .default_size(size(px(side), px(side)))
-        .default_position(nsh_core::desktop::WindowPosition::At(position))
-        .content(move || {
-            let window = desk::current_window();
-            let active = signal(false);
-            let timer_window = window.clone();
-            spawn(async move {
-                timer(Duration::from_secs(5)).await;
-                while s.orb_menu.try_get() == Some(true) {
-                    timer(Duration::from_millis(250)).await;
-                }
-                if active.try_get() == Some(false) {
-                    timer_window.close()
-                }
-            });
-            let guard = window.clone();
-            effect(move || {
-                let recording = active.get();
-                let busy = s.busy.get();
-                if pending.get() != generation
-                    || recording && busy != Some((Page::Dictation, Activity::Mic))
-                    || !recording && (busy.is_some() || s.prefs.with(|p| p.mouse_gesture) != opts)
-                {
-                    guard.close()
-                }
-            });
-            entrance(
-                view().child(dynamic(move || {
-                    let recording = active.get();
-                    let window = window.clone();
-                    orb_button(s, side, recording, move || {
-                        if recording {
-                            if s.busy.get_untracked() == Some((Page::Dictation, Activity::Mic)) {
-                                s.stop()
-                            }
-                            return;
-                        }
-                        if pending.get_untracked() == generation
-                            && s.prefs.with_untracked(|p| p.mouse_gesture) == opts
-                            && s.busy.get_untracked().is_none()
-                            && available()
-                        {
-                            active.set(true);
-                            start()
-                        } else {
-                            window.close();
-                        }
-                    })
-                })),
-                0.,
-            )
-        });
-    if desk::open_window(prompt).is_none() {
-        s.message.set("无法打开听写悬浮球".into())
-    }
-}
-
-// NSH 的屏幕坐标以点为单位，各显示器使用各自的原点和缩放。
-fn near_cursor((x, y): (i32, i32), size_percent: i32) -> Option<(f32, Point<Points>)> {
-    use windows_nsh::{
-        Win32::{Foundation::POINT, Graphics::Gdi::*},
-        core::PCWSTR,
-    };
-    let mut info = MONITORINFOEXW::default();
-    info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
-    let mut device = DISPLAY_DEVICEW {
-        cb: size_of::<DISPLAY_DEVICEW>() as u32,
-        ..Default::default()
-    };
-    let id = unsafe {
-        let monitor = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
-        GetMonitorInfoW(monitor, &mut info.monitorInfo).ok().ok()?;
-        let stable = if EnumDisplayDevicesW(
-            PCWSTR(info.szDevice.as_ptr()),
-            0,
-            &mut device,
-            windows_nsh::Win32::UI::WindowsAndMessaging::EDD_GET_DEVICE_INTERFACE_NAME,
-        )
-        .as_bool()
-            && device.DeviceID[0] != 0
-        {
-            &device.DeviceID[..]
-        } else {
-            &info.szDevice[..]
-        };
-        let name = String::from_utf16_lossy(
-            &stable[..stable.iter().position(|c| *c == 0).unwrap_or(stable.len())],
-        );
-        nsh_core::desktop::DisplayId::from_name(name.as_bytes())
-    };
-    let d = desk::display(id)?;
-    let short = d.bounds.size.width.0.min(d.bounds.size.height.0);
-    let side = crate::application::orb_extent_dip(size_percent, short);
-    let b = d.visible_bounds;
-    let r = info.monitorInfo.rcMonitor;
-    let left = d.bounds.origin.x.0 + (x - r.left) as f32 / d.scale_factor + 12.;
-    let top = d.bounds.origin.y.0 + (y - r.top) as f32 / d.scale_factor - side / 2.;
-    Some((
-        side,
-        point(
-            px(left
-                .min(b.origin.x.0 + b.size.width.0 - side)
-                .max(b.origin.x.0)),
-            px(top
-                .min(b.origin.y.0 + b.size.height.0 - side)
-                .max(b.origin.y.0)),
-        ),
-    ))
+    crate::orb::show_transient_armed(s, event.position, target, event.origin, event.options);
 }
 
 pub fn controls(s: Studio, pro: bool) -> View {

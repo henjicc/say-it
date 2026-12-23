@@ -90,16 +90,30 @@ impl Recording {
 }
 
 impl Job {
-    pub(crate) fn trial_dictation(&self, trace: Trace) -> Result<String, String> {
-        self.settings.check_source(self.page, &self.source)?;
+    pub(crate) fn trial_dictation_event(&self, trace: Trace) -> Event {
+        if let Err(e) = self.settings.check_source(self.page, &self.source) {
+            return Event::Complete(Err(e.into()));
+        }
         if self.page != Page::Dictation || !matches!(self.source, Source::Live) {
-            return Err("采集仅适用于手动听写".into());
+            return Event::Complete(Err("采集仅适用于手动听写".into()));
         }
         let mut record = trace.audio.then(Recording::default);
         let mut raw = String::new();
-        let result = self
-            .recognize(None, record.as_mut(), Some(&mut raw), None)
-            .and_then(super::Output::text);
+        let output = self.recognize(None, record.as_mut(), Some(&mut raw), None);
+        if let Ok(super::Output::IdleStopped(text)) = output {
+            return Event::IdleStopped { text };
+        }
+        let result = output.and_then(super::Output::text);
+        Event::Complete(self.finish_trial_dictation(trace, record, raw, result))
+    }
+
+    fn finish_trial_dictation(
+        &self,
+        trace: Trace,
+        record: Option<Recording>,
+        raw: String,
+        result: Result<String, String>,
+    ) -> Result<String, String> {
         let active =
             || trace.active.load(Ordering::Acquire) && !self.cancel.load(Ordering::Acquire);
         if !active() {

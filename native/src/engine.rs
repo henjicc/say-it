@@ -366,7 +366,10 @@ pub enum Event {
     #[cfg(windows)]
     Delivered(Option<crate::delivery::Previous>),
     #[cfg(windows)]
-    ClipboardFallback,
+    ClipboardFallback(String),
+    IdleStopped {
+        text: String,
+    },
     #[cfg(windows)]
     Assistant(intent::AssistantOutput),
     #[cfg(windows)]
@@ -439,6 +442,7 @@ pub enum Event {
 #[derive(Default)]
 pub(crate) struct Stop {
     capture: AtomicBool,
+    idle_stopped: AtomicBool,
     skip: crate::cancellation::CancellationFlag,
     translation: Arc<crate::cancellation::CancellationFlag>,
 }
@@ -452,8 +456,80 @@ impl Stop {
         self.translation.store(true, Ordering::Release);
         self.capture.store(true, Ordering::Release);
     }
+    pub(crate) fn request_idle_stop(&self) {
+        self.idle_stopped.store(true, Ordering::Release);
+        self.request();
+    }
+    pub(crate) fn is_idle_stopped(&self) -> bool {
+        self.idle_stopped.load(Ordering::Acquire)
+    }
     pub(crate) fn requested(&self) -> bool {
         self.capture.load(Ordering::Acquire)
+    }
+}
+
+/// 误触发或忘了结束时，两分钟没有新识别文字（文件模式为从头到尾没人说话）自动结束听写，
+/// 原文只存历史，不切窗口、不粘贴、不调用智能处理。
+const IDLE_AUTO_STOP: Duration = Duration::from_secs(120);
+const IDLE_VOICE_RMS_FLOOR: f32 = 0.004;
+
+struct IdleWatchdog {
+    enabled: bool,
+    file_mode: bool,
+    last_activity: Option<std::time::Instant>,
+    last_partial: String,
+}
+
+impl IdleWatchdog {
+    fn new(enabled: bool, file_mode: bool, now: std::time::Instant) -> Self {
+        Self {
+            enabled,
+            file_mode,
+            last_activity: enabled.then_some(now),
+            last_partial: String::new(),
+        }
+    }
+
+    fn note_pcm(&mut self, pcm: &[f32]) {
+        if !self.enabled || !self.file_mode || self.last_activity.is_none() || pcm.is_empty() {
+            return;
+        }
+        let energy: f32 = pcm.iter().map(|s| s * s).sum();
+        let rms = (energy / pcm.len() as f32).sqrt();
+        if rms >= IDLE_VOICE_RMS_FLOOR {
+            // 文件模式结束后才识别，一旦录到人声便不再触发空闲停录，避免丢弃已录内容。
+            self.last_activity = None;
+        }
+    }
+
+    fn note_final(&mut self, text: &str, now: std::time::Instant) {
+        if !self.enabled || self.file_mode {
+            return;
+        }
+        if !text.trim().is_empty() {
+            self.last_activity = Some(now);
+            self.last_partial.clear();
+        }
+    }
+
+    fn note_partial(&mut self, text: &str, now: std::time::Instant) {
+        if !self.enabled || self.file_mode {
+            return;
+        }
+        if text != self.last_partial {
+            if !text.trim().is_empty() {
+                self.last_activity = Some(now);
+            }
+            self.last_partial.clear();
+            self.last_partial.push_str(text);
+        }
+    }
+
+    fn is_expired(&self, now: std::time::Instant) -> bool {
+        self.enabled
+            && self
+                .last_activity
+                .is_some_and(|at| now.saturating_duration_since(at) >= IDLE_AUTO_STOP)
     }
 }
 
@@ -788,6 +864,23 @@ impl Job {
             .and_then(Output::text)
     }
 
+    pub fn run_event(&self) -> Event {
+        if self.page == Page::Dictation && matches!(self.source, Source::Live) {
+            return match self
+                .settings
+                .check_source(self.page, &self.source)
+                .map_err(String::from)
+                .and_then(|()| self.recognize(None, None, None, None))
+            {
+                Ok(Output::Text(s)) => Event::Complete(Ok(s)),
+                Ok(Output::IdleStopped(text)) => Event::IdleStopped { text },
+                Ok(Output::Assistant(_)) => Event::Complete(Err("此操作需要在助手中确认".into())),
+                Err(e) => Event::Complete(Err(e)),
+            };
+        }
+        Event::Complete(self.run())
+    }
+
     #[cfg(windows)]
     pub(crate) fn external(&self, context: DictationContext<'_>) -> Result<Output, String> {
         self.settings.check_source(self.page, &self.source)?;
@@ -827,13 +920,20 @@ impl Job {
             };
         let mut samples = 0u64;
         let mut lines = Vec::new();
+        let file_mode_asr = online.as_ref().is_some_and(|m| m.category == "file");
+        let mut idle_watchdog = IdleWatchdog::new(
+            self.page == Page::Dictation && matches!(self.source, Source::Live),
+            file_mode_asr,
+            std::time::Instant::now(),
+        );
         // 实时字幕词语过滤仅作用于直播/预览展示边界（state.rs/interpret.rs），文件生成字幕仅应用 media_rules。
         let filter = crate::application::local_rules_schema::SubtitleFilterConfig::default();
         let format = (self.page == Page::Captions
             && matches!(self.source, Source::File(..))
             && !self.settings.disable_caption_format)
             .then(|| self.settings.typography());
-        let mut receive = |out: recognition::Output| -> Result<(), String> {
+        let mut receive = |out: recognition::Output, idle: &mut IdleWatchdog| -> Result<(), String> {
+            let now = std::time::Instant::now();
             for (mut cue, mut words) in out.finals {
                 if self.settings.media_rules && matches!(self.source, Source::File(..)) {
                     let value = self.settings.apply_rules(&cue.text)?;
@@ -863,6 +963,7 @@ impl Job {
                 for (cue, words) in rendered {
                     let start = cue.start;
                     let text = cue.text.clone();
+                    idle.note_final(&text, now);
                     self.send(Event::Sentence(cue, words))?;
                     if let Some(tx) = &translate
                         && !self.stop.requested()
@@ -880,6 +981,7 @@ impl Job {
                 }
             }
             if let Some(s) = out.partial {
+                idle.note_partial(&s, now);
                 self.send(Event::Partial(s))?;
             }
             Ok(())
@@ -899,6 +1001,7 @@ impl Job {
                 {
                     start();
                 }
+                idle_watchdog.note_pcm(pcm);
                 if save_audio && history_pcm.len() < MAX_HISTORY_AUDIO_SAMPLES {
                     let room = MAX_HISTORY_AUDIO_SAMPLES - history_pcm.len();
                     history_pcm.extend(
@@ -909,16 +1012,33 @@ impl Job {
                 }
                 samples += pcm.len() as u64;
                 let elapsed = samples * 1000 / TARGET_SAMPLE_RATE as u64;
-                receive(session.accept(pcm, elapsed, &self.stop.capture)?)
+                if !pcm.is_empty() {
+                    receive(session.accept(pcm, elapsed, &self.stop.capture)?, &mut idle_watchdog)?;
+                }
+                if !self.stop.requested() && idle_watchdog.is_expired(std::time::Instant::now()) {
+                    self.stop.request_idle_stop();
+                }
+                Ok(())
             },
             recording,
         )?;
+        if self.stop.is_idle_stopped() {
+            let mut recognized = lines.join(" ");
+            let tail = idle_watchdog.last_partial.trim();
+            if !tail.is_empty() {
+                if !recognized.is_empty() {
+                    recognized.push(' ');
+                }
+                recognized.push_str(tail);
+            }
+            return Ok(Output::IdleStopped(recognized.trim().to_owned()));
+        }
         if matches!(self.page, Page::Dictation | Page::Assistant)
             && matches!(self.source, Source::Live)
         {
             self.send(Event::Processing(Stage::Recognize))?;
         }
-        receive(session.finish(samples * 1000 / TARGET_SAMPLE_RATE as u64)?)?;
+        receive(session.finish(samples * 1000 / TARGET_SAMPLE_RATE as u64)?, &mut idle_watchdog)?;
         self.check_file_cancelled()?;
         if lines.is_empty() {
             return Err("没有识别到语音".into());
@@ -1050,6 +1170,15 @@ impl Job {
                         // 系统回环在静音时可能没有采样回调，同传仍需接收译音、尾句和断连事件。
                         loop {
                             match rx.recv_timeout(Duration::from_millis(30)) {
+                                Ok(pcm) => feed(&mut session, &pcm)?,
+                                Err(mpsc::RecvTimeoutError::Timeout) => feed(&mut session, &[])?,
+                                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                            }
+                        }
+                    } else if self.page == Page::Dictation && matches!(self.source, Source::Live) {
+                        // 即使声卡短暂无采样回调，也定时推进空闲自动结束检查。
+                        loop {
+                            match rx.recv_timeout(Duration::from_millis(250)) {
                                 Ok(pcm) => feed(&mut session, &pcm)?,
                                 Err(mpsc::RecvTimeoutError::Timeout) => feed(&mut session, &[])?,
                                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -2212,5 +2341,28 @@ mod tests {
         );
         let unix = format!("/home/{}/models/qwen.gguf", "example");
         assert_eq!(redact_paths(&unix), "/home/<user>/models/qwen.gguf");
+    }
+
+    #[test]
+    fn idle_watchdog_tracks_new_text_in_streaming_and_disarms_after_voice_in_file_mode() {
+        let t0 = std::time::Instant::now();
+        let mut streaming = IdleWatchdog::new(true, false, t0);
+        // 仅声音不重置实时模式空闲计时，重复相同 partial 也不重置。
+        streaming.note_pcm(&[0.5; 320]);
+        streaming.note_partial("你好", t0 + Duration::from_secs(10));
+        streaming.note_partial("你好", t0 + Duration::from_secs(125));
+        assert!(!streaming.is_expired(t0 + Duration::from_secs(129)));
+        assert!(streaming.is_expired(t0 + Duration::from_secs(130)));
+        streaming.note_final("世界", t0 + Duration::from_secs(130));
+        assert!(!streaming.is_expired(t0 + Duration::from_secs(249)));
+        assert!(streaming.is_expired(t0 + Duration::from_secs(250)));
+
+        // 文件模式从头静音两分钟过期，但一旦检测到人声即永久撤防避免丢弃已录内容。
+        let mut silent_file = IdleWatchdog::new(true, true, t0);
+        silent_file.note_pcm(&[0.0; 320]);
+        assert!(silent_file.is_expired(t0 + IDLE_AUTO_STOP));
+        let mut voiced_file = IdleWatchdog::new(true, true, t0);
+        voiced_file.note_pcm(&[0.05; 320]);
+        assert!(!voiced_file.is_expired(t0 + IDLE_AUTO_STOP + Duration::from_secs(600)));
     }
 }

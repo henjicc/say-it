@@ -596,6 +596,50 @@ impl Session {
             self.update();
         }
     }
+    pub fn hotkey_follows_up(&self) -> bool {
+        self.mode == Mode::Open
+            && self.focused
+            && self.view.can_follow_up
+            && !self.active()
+            && !self.inserting
+    }
+
+    /// 准备通过全局听写快捷键在回答窗内语音追问；只更新会话态并投递 UI 命令，
+    /// 调用方须在释放 `s.answer` 借用后再调用 `s.start(Page::Assistant, Source::Live)`。
+    pub fn prepare_voice_from_hotkey(&mut self, s: Studio) -> Result<bool, String> {
+        if !self.hotkey_follows_up() || s.busy.get_untracked().is_some() {
+            return Ok(false);
+        }
+        s.prefs
+            .with_untracked(|p| p.online_asr(Recognition::Dictation))
+            .map_err(|e| e.to_string())?;
+        self.stop_speech();
+        self.update();
+        self.pending = Pending::Voice;
+        post(Command::Voice {
+            active: true,
+            text: String::new(),
+            hotkey: true,
+        });
+        Ok(true)
+    }
+
+    pub fn stop_voice_from_hotkey(&mut self, s: Studio, cancel: bool) -> bool {
+        if self.pending != Pending::Voice {
+            return false;
+        }
+        if cancel {
+            self.pending = Pending::Discard;
+            post(Command::Voice {
+                active: false,
+                text: String::new(),
+                hotkey: false,
+            });
+        }
+        s.stop();
+        true
+    }
+
     pub fn manual(&mut self, s: Studio, text: &str) -> Result<(), String> {
         let targets = s.take_pending_ask_targets();
         self.park()?;
@@ -955,13 +999,9 @@ impl Session {
                 return self.request(s, None).map(Some);
             }
             StartVoice if !busy && self.view.can_follow_up => {
-                if s.prefs
+                s.prefs
                     .with_untracked(|p| p.online_asr(Recognition::Dictation))
-                    .map_err(|e| e.to_string())?
-                    .is_some()
-                {
-                    return Err("请在助手主界面确认云端语音输入，或选择本地识别模型。".into());
-                }
+                    .map_err(|e| e.to_string())?;
                 self.stop_speech();
                 self.update();
                 self.pending = Pending::Voice;

@@ -839,7 +839,7 @@ fn fallback_to_clipboard(job: &Job, delivered: &str, inject_error: &str) -> Resu
     match crate::windows_native::write_clipboard_text(delivered) {
         Ok(()) => {
             job.tx
-                .send(Event::ClipboardFallback)
+                .send(Event::ClipboardFallback(inject_error.to_owned()))
                 .map_err(|e| e.to_string())?;
             Ok(false)
         }
@@ -1170,12 +1170,14 @@ pub fn run(
     profile_id: Option<String>,
 ) -> Result<Event, String> {
     let auto_enter = auto_enter && origin != Origin::Shortcut;
+    let own_window = target.is_own_process();
     let same_target = Target::foreground().is_some_and(|now| now.same_window(target));
     let (initial_inject_check, initial) = match same_target.then(|| probe_target_uia(target).ok()).flatten() {
         Some((check, field)) => (Some(check), field),
         None => (None, None),
     };
-    let app = target.app_name();
+    // 本进程主窗口内输入不读取自身窗口上下文或应用外部场景规则。
+    let app = (!own_window).then(|| target.app_name()).flatten();
     let matched_profile = job
         .settings
         .select_dictation_profile(profile_id.as_deref(), app.as_deref())
@@ -1239,6 +1241,9 @@ pub fn run(
         .filter(|s| job.settings.auto_intent && !s.text.trim().is_empty());
     let pending = std::cell::OnceCell::new();
     let prepare = || {
+        if own_window {
+            return;
+        }
         let Some(name) = app.as_deref() else { return };
         if !job.settings.permits_window_ocr(name)
             || selection.as_ref().is_some_and(|sel| !sel.text.is_empty())
@@ -1263,7 +1268,8 @@ pub fn run(
         {
             return Err("输入焦点或选区已改变，已保留原文。".into());
         }
-        let screen = if normal || (selected.is_some() && job.settings.dictation_service().is_some())
+        let screen = if !own_window
+            && (normal || (selected.is_some() && job.settings.dictation_service().is_some()))
         {
             crate::context::window_text(
                 &job.settings,
@@ -1311,6 +1317,9 @@ pub fn run(
     drop(pending);
     let text = match output {
         engine::intent::Output::Text(text) => text,
+        engine::intent::Output::IdleStopped(text) => {
+            return Ok(Event::IdleStopped { text });
+        }
         engine::intent::Output::Assistant(result) => {
             if job.cancel.load(Ordering::Acquire)
                 || !Target::foreground().is_some_and(|now| now.same_window(target))
@@ -1344,7 +1353,8 @@ pub fn run(
         return Err("已取消处理".into());
     }
     let delivered = delivered_text(&text);
-    let observe_snapshot = (!auto_enter
+    let observe_snapshot = (!own_window
+        && !auto_enter
         && job.settings.history
         && job.settings.history_prefs.observe_edits
         && !app
@@ -1519,18 +1529,28 @@ pub fn capture_verified_input_target() -> Option<VerifiedInputTarget> {
         .flatten()
 }
 
-fn modifiers_pressed() -> bool {
-    [VK_CONTROL, VK_MENU, VK_SHIFT, VK_LWIN, VK_RWIN]
+fn modifiers_pressed_impl(check_ctrl: bool) -> bool {
+    if check_ctrl && unsafe { GetAsyncKeyState(i32::from(VK_CONTROL.0)) } < 0 {
+        return true;
+    }
+    [VK_MENU, VK_SHIFT, VK_LWIN, VK_RWIN]
         .iter()
         .any(|key| unsafe { GetAsyncKeyState(i32::from(key.0)) } < 0)
 }
 
-fn wait_modifiers_released(cancel: &crate::cancellation::CancellationFlag) -> Result<(), &'static str> {
-    if !modifiers_pressed() {
+fn modifiers_pressed() -> bool {
+    modifiers_pressed_impl(true)
+}
+
+fn wait_modifiers_released(
+    cancel: &crate::cancellation::CancellationFlag,
+    check_ctrl: bool,
+) -> Result<(), &'static str> {
+    if !modifiers_pressed_impl(check_ctrl) {
         return Ok(());
     }
     let deadline = Instant::now() + MODIFIER_RELEASE_WAIT;
-    while modifiers_pressed() {
+    while modifiers_pressed_impl(check_ctrl) {
         if cancel.load(Ordering::Acquire) {
             return Err("已取消处理");
         }
@@ -1715,9 +1735,14 @@ impl Target {
         self.process == other.process && self.window == other.window
     }
 
+    pub fn is_own_process(self) -> bool {
+        self.process == std::process::id()
+    }
+
     pub fn foreground() -> Option<Self> {
-        // 读取当前前台外部窗口。跨线程/自绘框架（Electron/Chromium/WinUI/Terminal）的
-        // GUITHREADINFO.hwndFocus 可能为空，不以此判死；仅在确认存在弹出菜单或归属本进程时排除。
+        // 对齐正式版 active_app_context::windows::activation_target：
+        // 仅排除本进程悬浮窗（WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE），允许本进程常规主窗口的任意输入框；
+        // 跨线程/自绘框架的 GUITHREADINFO.hwndFocus 可能为空，不以此判死。
         unsafe {
             let window = WinGetForegroundWindow();
             if window.0.is_null() {
@@ -1725,20 +1750,18 @@ impl Target {
             }
             let mut process = 0u32;
             let thread = WinGetWindowThreadProcessId(window, Some(&mut process));
-            if thread == 0 || process == 0 || process == std::process::id() {
+            if thread == 0 || process == 0 || is_own_overlay_window(window, process) {
                 return None;
             }
             let mut info = GUITHREADINFO {
                 cbSize: size_of::<GUITHREADINFO>() as u32,
                 ..Default::default()
             };
-            let mut focus = 0usize;
-            if WinGetGUIThreadInfo(thread, &mut info).is_ok() {
-                if !info.hwndMenuOwner.0.is_null() {
-                    return None;
-                }
-                focus = info.hwndFocus.0 as usize;
-            }
+            let focus = if WinGetGUIThreadInfo(thread, &mut info).is_ok() {
+                info.hwndFocus.0 as usize
+            } else {
+                0
+            };
             Some(Self {
                 process,
                 window: window.0 as usize,
@@ -1804,7 +1827,7 @@ impl Target {
     }
 
     fn wait_ready(self, cancel: &crate::cancellation::CancellationFlag) -> Result<(), &'static str> {
-        wait_modifiers_released(cancel)?;
+        wait_modifiers_released(cancel, true)?;
         self.ensure_foreground(false)?;
         if cancel.load(Ordering::Acquire) {
             return Err("已取消处理");
@@ -1815,10 +1838,11 @@ impl Target {
     fn prepare_for_injection(
         self,
         allow_reactivate: bool,
+        check_ctrl: bool,
         cancel: &crate::cancellation::CancellationFlag,
     ) -> Result<(), &'static str> {
         self.ensure_foreground(allow_reactivate)?;
-        wait_modifiers_released(cancel)?;
+        wait_modifiers_released(cancel, check_ctrl)?;
         if cancel.load(Ordering::Acquire) {
             return Err("已取消处理");
         }
@@ -1831,19 +1855,20 @@ impl Target {
         if text.trim().is_empty() {
             return Err("没有可输入的文字".into());
         }
-        self.prepare_for_injection(allow_reactivate, &job.cancel)?;
-        let verify = || -> Result<(), String> {
-            self.wait_ready(&job.cancel).map_err(String::from)
-        };
+        self.prepare_for_injection(allow_reactivate, !job.settings.paste, &job.cancel)?;
+        // 与正式版对齐：注入前同步收起胶囊，避免文字已上屏后胶囊残留；注入失败时剪贴板兜底会重新弹出提示。
+        crate::indicator::hide_before_inject();
         if job.settings.paste {
             let value = paste_value(text)?;
-            crate::windows_native::paste_text_checked(&value, Some(&verify))?;
+            // 对齐正式版 commands::dictation::inject_text_inner：使用异步恢复的 paste_text，
+            // 避免 checked=true 阻塞 1.5s 或在 Ctrl+V 已发出后因目标未读完误报失败。
+            crate::windows_native::paste_text(&value)?;
             job.tx
                 .send(Event::Delivered(None))
                 .map_err(|e| e.to_string())
         } else {
             let events = unicode_events(text)?;
-            verify()?;
+            self.wait_ready(&job.cancel).map_err(String::from)?;
             self.deliver(job, &events).map_err(String::from)
         }
     }
@@ -1887,6 +1912,20 @@ impl Target {
         }
         Ok(())
     }
+}
+
+/// 悬浮球听写完成后的快捷回车：切回原输入目标（非密码框/非不可写控件）并发送一次 Enter。
+pub fn submit_enter(target: Target) -> Result<(), String> {
+    let cancel = crate::cancellation::CancellationFlag::new(false);
+    target
+        .prepare_for_injection(true, true, &cancel)
+        .map_err(String::from)?;
+    let events = return_events();
+    let sent = unsafe { SendInput(&events, size_of::<INPUT>() as i32) };
+    if sent as usize != events.len() {
+        return Err("系统未接受回车按键".into());
+    }
+    Ok(())
 }
 
 fn return_events() -> [INPUT; 2] {
@@ -1977,7 +2016,7 @@ pub fn start_external(s: Studio, target: Target, origin: Origin) {
         && !s.exiting.get()
         && s.busy.get_untracked().is_none()
         && s.recording_key.get_untracked().is_none()
-        && s.modal.get_untracked().is_none()
+        && s.modal.get_untracked() != Some(crate::onboarding::DIALOG)
         && !s.prefs.with_untracked(|p| p.needs_setup)
         && untracked(|| origin.enabled(s))
     {
@@ -1996,7 +2035,7 @@ pub fn start_external(s: Studio, target: Target, origin: Origin) {
 pub fn trigger_assistant(s: Studio, tab: usize) {
     if s.preview
         || s.exiting.get()
-        || s.modal.get_untracked().is_some()
+        || s.modal.get_untracked() == Some(crate::onboarding::DIALOG)
         || s.recording_key.get_untracked().is_some()
     {
         return;
@@ -2014,6 +2053,13 @@ pub fn trigger_assistant(s: Studio, tab: usize) {
         return;
     }
     if let Some(target) = Target::foreground() {
+        if target.is_own_process()
+            && s.page.get_untracked() == Page::Assistant
+            && s.modal.get_untracked().is_none()
+        {
+            s.voice_input(tab);
+            return;
+        }
         if !s.external_ready(tab) {
             let prefs = s.prefs.get_untracked();
             crate::indicator::show_notice(&prefs, "请先配置语音识别和助手模型");
@@ -2051,7 +2097,11 @@ fn trigger_with_profile(s: Studio, target: Option<Target>, profile_id: Option<St
         return;
     }
     s.active_profile_id.replace(profile_id);
-    if let Some(target) = target {
+    // 正在主窗口「试说区」内试说时走内嵌试说流；主窗口内其余输入框（含各类弹窗）走统一前台注入流。
+    let use_inline_trial = target.is_some_and(Target::is_own_process)
+        && s.trying.get_untracked()
+        && s.modal.get_untracked().is_none();
+    if let Some(target) = target.filter(|_| !use_inline_trial) {
         start_external(s, target, Origin::Shortcut);
         if s.busy.get_untracked().is_none() {
             s.active_profile_id.replace(None);

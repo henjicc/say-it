@@ -2,7 +2,8 @@ use crate::application::{Preferences, Recognition};
 use serde_json::{Map, Value};
 use std::path::PathBuf;
 
-const MARKER: &str = "formal_preferences_import_v14";
+const MARKER: &str = "formal_preferences_import_v15";
+const INJECT_METHOD_V15_IMPORTED: &str = "formal_preferences_import_inject_method_v15";
 const TRIGGERS_V14_IMPORTED: &str = "formal_preferences_import_triggers_v14";
 const HISTORY_PREFS_IMPORTED: &str = "formal_preferences_import_history_prefs_v13";
 const DEFAULT_LLM_IMPORTED: &str = "formal_preferences_import_v11";
@@ -18,7 +19,20 @@ pub(crate) fn import_once(
     if nsh_core::storage::Storage::get_item(MARKER).is_some() {
         return Ok(None);
     }
+    let import_inject_method_v15 =
+        nsh_core::storage::Storage::get_item(INJECT_METHOD_V15_IMPORTED).is_none();
     let Some(state) = read_formal_state()? else {
+        // 从未安装正式版的早期测试版 Windows 老用户：若本地配置曾落盘为 paste=false，一次性恢复默认粘贴模式。
+        if import_inject_method_v15
+            && cfg!(windows)
+            && let Some(existing) = current
+            && !existing.paste
+        {
+            let mut repaired = existing.clone();
+            repaired.paste = true;
+            return Ok(Some(repaired));
+        }
+        mark_all_markers("no-formal-state")?;
         return Ok(None);
     };
     let current = current.cloned().unwrap_or_else(|| fresh.clone());
@@ -44,6 +58,9 @@ pub(crate) fn import_once(
     if import_history_prefs {
         copy_history_prefs(&mut target, &current_value, &fresh_value, &state);
     }
+    if import_inject_method_v15 {
+        copy_v15_overlay_fields(&mut target, &current_value, &fresh_value, &state);
+    }
     let mut imported: Preferences =
         serde_json::from_value(target).map_err(|e| format!("正式版偏好迁移失败：{e}"))?;
     if import_llm {
@@ -51,6 +68,9 @@ pub(crate) fn import_once(
     }
     if import_triggers_v14 {
         repair_v14_shortcuts_and_triggers(&mut imported, &current, fresh, &state);
+    }
+    if import_inject_method_v15 {
+        repair_v15_inject_method(&mut imported, &state);
     }
     #[cfg(windows)]
     if let Some(apps) = state
@@ -60,20 +80,92 @@ pub(crate) fn import_once(
         imported.extend_context_blocks(apps.iter().filter_map(Value::as_str));
     }
     if imported == current {
-        let _ = nsh_core::storage::Storage::set_item(TRIGGERS_V14_IMPORTED, "v14");
-        let _ = nsh_core::storage::Storage::set_item(HISTORY_PREFS_IMPORTED, "v13");
-        nsh_core::storage::Storage::set_item(MARKER, "no-compatible-settings")
-            .map_err(|e| format!("迁移标记写入失败：{e}"))?;
+        mark_all_markers("no-compatible-settings")?;
         return Ok(None);
     }
     Ok(Some(imported))
 }
 
-pub(crate) fn mark_imported() -> Result<(), String> {
-    let _ = nsh_core::storage::Storage::set_item(TRIGGERS_V14_IMPORTED, "v14");
-    let _ = nsh_core::storage::Storage::set_item(HISTORY_PREFS_IMPORTED, "v13");
-    nsh_core::storage::Storage::set_item(MARKER, "v14")
+fn mark_all_markers(marker_value: &str) -> Result<(), String> {
+    for (key, val) in [
+        (BASE_IMPORTED, "v8"),
+        (ROUTES_IMPORTED, "v9"),
+        (INDICATOR_IMPORTED, "v10"),
+        (DEFAULT_LLM_IMPORTED, "v11"),
+        (HISTORY_PREFS_IMPORTED, "v13"),
+        (TRIGGERS_V14_IMPORTED, "v14"),
+        (INJECT_METHOD_V15_IMPORTED, "v15"),
+    ] {
+        let _ = nsh_core::storage::Storage::set_item(key, val);
+    }
+    nsh_core::storage::Storage::set_item(MARKER, marker_value)
         .map_err(|e| format!("迁移标记写入失败：{e}"))
+}
+
+pub(crate) fn mark_imported() -> Result<(), String> {
+    mark_all_markers("v15")
+}
+
+/// 独立于 v8..v11 的 v15 增量迁移：补迁悬浮球位置、会议录制条位置、字幕鼠标穿透与字幕偏移换算。
+fn copy_v15_overlay_fields(target: &mut Value, current: &Value, fresh: &Value, state: &Value) {
+    if let Some(pos) = state.pointer("/floating_orb/position")
+        && let (Some(x), Some(y)) = (
+            pos.get("x").and_then(Value::as_i64),
+            pos.get("y").and_then(Value::as_i64),
+        )
+    {
+        set_if_default(
+            target,
+            current,
+            fresh,
+            &["orb", "position"],
+            serde_json::json!([x, y]),
+        );
+    }
+    if let Some(pos) = state.get("meeting_bar_position")
+        && let (Some(x), Some(y)) = (
+            pos.get("x").and_then(Value::as_i64),
+            pos.get("y").and_then(Value::as_i64),
+        )
+    {
+        set_if_default(
+            target,
+            current,
+            fresh,
+            &["recorder_position"],
+            serde_json::json!([x, y]),
+        );
+    }
+    if let Some(subtitle) = state.pointer("/app_settings/subtitlePrefs") {
+        if let Some(ct) = subtitle.get("clickThrough").and_then(Value::as_bool) {
+            set_if_default(
+                target,
+                current,
+                fresh,
+                &["style", "click_through"],
+                Value::Bool(ct),
+            );
+        }
+        if let Some(pct) = subtitle.get("offsetYPercent").and_then(Value::as_f64) {
+            let units = (pct * 2.0).round().clamp(-34.0, 40.0) as i64;
+            set_if_default(target, current, fresh, &["style", "offset"], Value::from(units));
+        }
+    }
+}
+
+fn repair_v15_inject_method(imported: &mut Preferences, state: &Value) {
+    if !cfg!(windows) {
+        return;
+    }
+    // 早期测试版未同步正式版默认粘贴方式，导致大量用户存储落盘为 paste=false（逐字输入），
+    // 遇到换行或控制字符即强制回退剪贴板。若正式版未显式配置为 type，则一次性恢复为粘贴模式。
+    let formal_is_type = state
+        .pointer("/dictation/inject_method")
+        .and_then(Value::as_str)
+        .is_some_and(|m| m.eq_ignore_ascii_case("type"));
+    if !formal_is_type && !imported.paste {
+        imported.paste = true;
+    }
 }
 
 fn copy_history_prefs(target: &mut Value, current: &Value, fresh: &Value, state: &Value) {
@@ -995,7 +1087,30 @@ fn copy_orb(target: &mut Value, current: &Value, fresh: &Value, state: &Value) {
             object.insert(dest.into(), Value::Bool(v));
         }
     }
+    if let Some(pos) = orb.get("position")
+        && let (Some(x), Some(y)) = (
+            pos.get("x").and_then(Value::as_i64),
+            pos.get("y").and_then(Value::as_i64),
+        )
+        && value_at(current, &["orb", "position"]) == value_at(fresh, &["orb", "position"])
+    {
+        object.insert("position".into(), serde_json::json!([x, y]));
+    }
     set_value(target, &["orb"], next);
+    if let Some(pos) = state.get("meeting_bar_position")
+        && let (Some(x), Some(y)) = (
+            pos.get("x").and_then(Value::as_i64),
+            pos.get("y").and_then(Value::as_i64),
+        )
+    {
+        set_if_default(
+            target,
+            current,
+            fresh,
+            &["recorder_position"],
+            serde_json::json!([x, y]),
+        );
+    }
 }
 
 fn copy_mouse_gesture(target: &mut Value, current: &Value, fresh: &Value, state: &Value) {
@@ -1118,18 +1233,24 @@ fn copy_caption_settings(target: &mut Value, current: &Value, fresh: &Value, sub
         ("widthPercent", "width"),
         ("backgroundOpacity", "opacity"),
         ("rounded", "radius"),
-        ("offsetYPercent", "offset"),
         ("fontFamily", "font"),
         ("motionEnabled", "motion"),
         ("fadeEnabled", "fade"),
         ("motionDurationMs", "motion_ms"),
         ("fadeDurationMs", "fade_ms"),
+        ("clickThrough", "click_through"),
     ] {
         if let Some(v) = subtitle.get(source) {
             if value_at(current, &["style", dest]) == value_at(fresh, &["style", dest]) {
                 object.insert(dest.into(), v.clone());
             }
         }
+    }
+    if let Some(pct) = subtitle.get("offsetYPercent").and_then(Value::as_f64)
+        && value_at(current, &["style", "offset"]) == value_at(fresh, &["style", "offset"])
+    {
+        let units = (pct * 2.0).round().clamp(-34.0, 40.0) as i64;
+        object.insert("offset".into(), Value::from(units));
     }
     if let Some(v) = subtitle.get("translationEnabled").and_then(Value::as_bool) {
         if value_at(current, &["style", "translate"]) == value_at(fresh, &["style", "translate"]) {
@@ -2122,5 +2243,47 @@ mod tests {
         assert!(imported.history_prefs.correction_learning);
         assert_eq!(imported.history_prefs.learning_retention_days, 90);
         assert_eq!(imported.history_prefs.excluded_apps, vec!["1Password.exe"]);
+    }
+
+    #[test]
+    fn v15_repair_restores_paste_unless_formal_explicitly_uses_type() {
+        let mut legacy = crate::settings::fresh_install_preferences(true);
+        legacy.paste = false;
+        let state_paste = serde_json::json!({
+            "dictation": { "inject_method": "paste" }
+        });
+        repair_v15_inject_method(&mut legacy, &state_paste);
+        assert_eq!(legacy.paste, cfg!(windows));
+
+        let mut legacy_default = crate::settings::fresh_install_preferences(true);
+        legacy_default.paste = false;
+        repair_v15_inject_method(&mut legacy_default, &serde_json::json!({}));
+        assert_eq!(legacy_default.paste, cfg!(windows));
+
+        let mut explicit_type = crate::settings::fresh_install_preferences(true);
+        explicit_type.paste = false;
+        let state_type = serde_json::json!({
+            "dictation": { "inject_method": "type" }
+        });
+        repair_v15_inject_method(&mut explicit_type, &state_type);
+        assert!(!explicit_type.paste);
+
+        // v15 悬浮窗字段独立于 v8..v11 迁移，且 offsetYPercent 正确折算为 0.5% 步进单位。
+        let fresh = crate::settings::fresh_install_preferences(true);
+        let fresh_val = serde_json::to_value(&fresh).unwrap();
+        let mut target = fresh_val.clone();
+        let overlay_state = serde_json::json!({
+            "floating_orb": { "position": { "x": 1200, "y": 800 } },
+            "meeting_bar_position": { "x": 640, "y": 32 },
+            "app_settings": {
+                "subtitlePrefs": { "clickThrough": true, "offsetYPercent": 10.5 }
+            }
+        });
+        copy_v15_overlay_fields(&mut target, &fresh_val, &fresh_val, &overlay_state);
+        let imported: Preferences = serde_json::from_value(target).unwrap();
+        assert_eq!(imported.orb.position, Some((1200, 800)));
+        assert_eq!(imported.recorder_position, Some((640, 32)));
+        assert!(imported.style.click_through);
+        assert_eq!(imported.style.offset, 21);
     }
 }
