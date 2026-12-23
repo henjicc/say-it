@@ -1302,12 +1302,22 @@ fn profile_item(
                                                             m.title(Recognition::Dictation).into(),
                                                         ));
                                                     }
+                                                    s.prefs.with(|p| {
+                                                        for m in p.offered_local_builtin_asr_models(
+                                                            Recognition::Dictation,
+                                                        ) {
+                                                            opts.push((
+                                                                m.id.clone(),
+                                                                m.label.clone(),
+                                                            ));
+                                                        }
+                                                    });
                                                 }
                                                 if exec != ExecutionMode::Local {
                                                     s.prefs.with(|p| {
-                                                        for m in engine::cloud::models().filter(|m| {
-                                                            p.offers_asr(m, Recognition::Dictation)
-                                                        }) {
+                                                        for m in p.offered_cloud_asr_models(
+                                                            Recognition::Dictation,
+                                                        ) {
                                                             opts.push((
                                                                 m.id.clone(),
                                                                 m.label.clone(),

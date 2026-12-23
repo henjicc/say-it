@@ -159,6 +159,136 @@ use nsh_core::desktop::{WindowKind, WindowLevel};
 use state::{Activity, Studio};
 use widgets::*;
 
+/// 按当前显示器可用工作区的逻辑尺寸计算首次打开的舒适窗口大小（与主分支 `desktop/window.rs` 一致）。
+pub fn compute_initial_main_window_size(
+    work_width_logical: f64,
+    work_height_logical: f64,
+) -> (f32, f32) {
+    const MAIN_MIN_W: f64 = 400.0;
+    const MAIN_MIN_H: f64 = 360.0;
+    const PREF_MIN_W: f64 = 920.0;
+    const PREF_MAX_W: f64 = 1120.0;
+    const PREF_MIN_H: f64 = 620.0;
+    const PREF_MAX_H: f64 = 760.0;
+    const MARGIN: f64 = 48.0;
+    let max_w = (work_width_logical - MARGIN).max(MAIN_MIN_W);
+    let max_h = (work_height_logical - MARGIN).max(MAIN_MIN_H);
+    let w = (work_width_logical * 0.72)
+        .clamp(PREF_MIN_W, PREF_MAX_W)
+        .min(max_w)
+        .max(MAIN_MIN_W)
+        .round() as f32;
+    let h = (work_height_logical * 0.78)
+        .clamp(PREF_MIN_H, PREF_MAX_H)
+        .min(max_h)
+        .max(MAIN_MIN_H)
+        .round() as f32;
+    (w, h)
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+fn studio_default_size() -> Size<Points> {
+    if let Some(d) = desk::displays().into_iter().find(|d| d.primary) {
+        let work_w = d.visible_bounds.size.width.0 as f64;
+        let work_h = d.visible_bounds.size.height.0 as f64;
+        if work_w > 0.0 && work_h > 0.0 {
+            let (w, h) = compute_initial_main_window_size(work_w, work_h);
+            return size(px(w), px(h));
+        }
+    }
+    size(px(1060.), px(720.))
+}
+
+#[cfg(target_os = "macos")]
+fn set_macos_dock_visibility(visible: bool) {
+    // AppKit NSApplication.setActivationPolicy 必须在主线程调用，禁止在引擎线程直接发送 ObjC 消息。
+    let _ = nsh_core::element::run_on_main_thread(move || {
+        use std::ffi::{c_char, c_void};
+        #[link(name = "AppKit", kind = "framework")]
+        unsafe extern "C" {}
+        #[link(name = "objc")]
+        unsafe extern "C" {
+            fn objc_getClass(name: *const c_char) -> *mut c_void;
+            fn sel_registerName(name: *const c_char) -> *mut c_void;
+            fn objc_msgSend();
+        }
+        unsafe {
+            let cls = objc_getClass(c"NSApplication".as_ptr());
+            if cls.is_null() {
+                return;
+            }
+            let send_obj: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
+                std::mem::transmute(objc_msgSend as *const ());
+            let send_policy: unsafe extern "C" fn(*mut c_void, *mut c_void, isize) -> bool =
+                std::mem::transmute(objc_msgSend as *const ());
+            let app = send_obj(cls, sel_registerName(c"sharedApplication".as_ptr()));
+            if !app.is_null() {
+                // 0 = NSApplicationActivationPolicyRegular (显示 Dock 图标)
+                // 1 = NSApplicationActivationPolicyAccessory (隐藏 Dock 图标，仅保留状态栏图标)
+                let policy: isize = if visible { 0 } else { 1 };
+                let _ = send_policy(
+                    app,
+                    sel_registerName(c"setActivationPolicy:".as_ptr()),
+                    policy,
+                );
+            }
+        }
+    });
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+fn tray_icon_src() -> nsh_core::element::ImageSrc {
+    // macOS 状态栏与 Windows 托盘底层均由 nsh 平台层按系统深浅色自动着色模板 SVG。
+    #[cfg(target_os = "macos")]
+    {
+        nsh_core::element::ImageSrc::svg_markup(include_str!(
+            "../../src-tauri/icons/source/tray-macos.svg"
+        ))
+    }
+    #[cfg(windows)]
+    {
+        nsh_core::element::ImageSrc::svg_markup(include_str!(
+            "../../src-tauri/icons/source/tray-windows-light.svg"
+        ))
+    }
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+fn collect_sayit_paths<I, S>(args: I, cwd: &str) -> Vec<std::path::PathBuf>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<std::ffi::OsStr>,
+{
+    let base = (!cwd.trim().is_empty()).then(|| std::path::PathBuf::from(cwd));
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for raw in args {
+        let mut path = std::path::PathBuf::from(raw.as_ref());
+        if path.is_relative()
+            && let Some(dir) = &base
+        {
+            path = dir.join(path);
+        }
+        let is_sayit = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("sayit"));
+        if !is_sayit || !path.is_file() {
+            continue;
+        }
+        let canon = std::fs::canonicalize(&path).unwrap_or(path);
+        let dedup_key = if cfg!(windows) {
+            canon.to_string_lossy().to_ascii_lowercase()
+        } else {
+            canon.to_string_lossy().into_owned()
+        };
+        if seen.insert(dedup_key) {
+            out.push(canon);
+        }
+    }
+    out
+}
+
 #[cfg(any(windows, target_os = "macos"))]
 fn studio_attributes() -> WindowAttributes {
     let mut attrs = WindowAttributes::default();
@@ -176,11 +306,13 @@ fn studio_window(s: Studio) {
     if s.preview {
         return;
     }
+    #[cfg(target_os = "macos")]
+    set_macos_dock_visibility(true);
     let attrs = studio_attributes();
     let window = desk::window()
         .id("studio")
         .title(i18n::t("说吧！测试版").into_owned())
-        .default_size(size(px(1060.), px(720.)))
+        .default_size(studio_default_size())
         .restore_bounds(true)
         .attributes(attrs)
         .on_close_press(move |_| {
@@ -188,6 +320,8 @@ fn studio_window(s: Studio) {
             // 同时复位快捷键录制态避免钩子继续吞键。
             #[cfg(windows)]
             crate::win_hotkey::set_capturing(false);
+            #[cfg(target_os = "macos")]
+            set_macos_dock_visibility(false);
         })
         .content(move || {
             engine::residency::studio_opened();
@@ -309,13 +443,32 @@ fn desktop_app() -> AnyElement {
             .with(|p| s.downloads.visible_update_count(p, installed));
         let plugin_updates = s.plugins.update_count();
         let app_update = s.update_check.with(|u| u.available.is_some());
-        let has_updates = app_update || model_updates > 0 || plugin_updates > 0;
-        (loc, captions_running, mode_locked, orb_enabled, polish, execution, mic, mics, has_updates)
+        let update_total = usize::from(app_update) + model_updates + plugin_updates;
+        (
+            loc,
+            captions_running,
+            mode_locked,
+            orb_enabled,
+            polish,
+            execution,
+            mic,
+            mics,
+            update_total,
+        )
     });
     effect(move || {
         use application::ExecutionMode;
-        let (loc, captions_running, mode_locked, orb_enabled, polish, execution, mic, mics, has_updates) =
-            tray_state.get();
+        let (
+            loc,
+            captions_running,
+            mode_locked,
+            orb_enabled,
+            polish,
+            execution,
+            mic,
+            mics,
+            update_total,
+        ) = tray_state.get();
         i18n::set_active(loc);
         let tr = |zh: &str, hant: &str, en: &str| match loc {
             i18n::Locale::ZhHans => zh.to_owned(),
@@ -376,97 +529,127 @@ fn desktop_app() -> AnyElement {
             studio_window(s);
             let _ = s.try_go(page);
         };
+        let mut items = vec![
+            desk::MenuItem::new(tr("打开说吧!", "開啟說吧!", "Open SayIt")).on_select(move || {
+                refresh_tray_mics();
+                studio_window(s);
+            }),
+        ];
+        if update_total > 0 {
+            let label = match loc {
+                i18n::Locale::ZhHans => format!("有可用更新（{update_total}）"),
+                i18n::Locale::ZhHant => format!("有可用更新（{update_total}）"),
+                i18n::Locale::En => format!("Updates Available ({update_total})"),
+            };
+            items.push(desk::MenuItem::new(label).on_select(move || {
+                studio_window(s);
+                let app_avail = s.update_check.with_untracked(|u| u.available.is_some());
+                let plugin_n = s.plugins.update_count_untracked();
+                let installed = s.installed.get_untracked();
+                let model_n = s
+                    .prefs
+                    .with_untracked(|p| s.downloads.visible_update_count_untracked(p, installed));
+                if app_avail {
+                    s.modal.set(Some(crate::settings_ext::UPDATE_DIALOG));
+                } else if plugin_n > 0 {
+                    if s.try_go(Page::Models) {
+                        s.tab.set(crate::plugins::TAB);
+                    }
+                } else if model_n > 0 {
+                    if s.try_go(Page::Models) {
+                        s.tab.set(1);
+                    }
+                } else {
+                    let _ = s.try_go(Page::Settings);
+                    crate::settings_ext::check_updates_now(s, true);
+                }
+            }));
+        }
+        items.extend([
+            desk::MenuItem::separator(),
+            desk::MenuItem::new(if captions_running {
+                tr("停止实时字幕", "停止即時字幕", "Stop Live Subtitles")
+            } else {
+                tr("开始实时字幕", "開始即時字幕", "Start Live Subtitles")
+            })
+            .on_select(move || {
+                if s.busy.get_untracked() == Some((Page::Captions, Activity::Mic)) {
+                    s.stop();
+                } else if s.busy.get_untracked().is_none()
+                    && !s.prefs.with_untracked(|p| p.needs_setup)
+                    && s.modal.get_untracked() != Some(crate::onboarding::DIALOG)
+                {
+                    s.start(Page::Captions, engine::Source::Live);
+                }
+            }),
+            desk::MenuItem::new(tr("悬浮球", "懸浮球", "Floating Orb"))
+                .checked(orb_enabled)
+                .on_select(move || s.prefs.update(|p| p.orb.enabled = !p.orb.enabled)),
+            desk::MenuItem::new(tr("智能处理", "智慧處理", "Smart Polish"))
+                .checked(polish)
+                .on_select(move || s.prefs.update(|p| p.polish = !p.polish)),
+            mode_menu,
+            mic_menu,
+            desk::MenuItem::separator(),
+            desk::MenuItem::new(tr("转写录音…", "轉錄錄音…", "Transcribe Audio…"))
+                .on_select(move || open_page(Page::Transcript)),
+            desk::MenuItem::new(tr("历史记录", "歷史紀錄", "History"))
+                .on_select(move || open_page(Page::History)),
+            desk::MenuItem::new(tr("设置…", "設定…", "Settings…"))
+                .on_select(move || open_page(Page::Settings)),
+            desk::MenuItem::separator(),
+            desk::MenuItem::new(tr("退出说吧!", "結束說吧!", "Quit SayIt"))
+                .on_select(move || s.quit()),
+        ]);
         desk::set_tray(
             desk::tray()
+                .icon(tray_icon_src())
                 .tooltip(i18n::t_for(loc, "说吧！测试版").into_owned())
                 .on_click(move |_| {
                     refresh_tray_mics();
                     studio_window(s);
                 })
-                .menu([
-                    desk::MenuItem::new(tr("打开说吧!", "開啟說吧!", "Open SayIt"))
-                        .on_select(move || {
-                            refresh_tray_mics();
-                            studio_window(s);
-                        }),
-                    desk::MenuItem::separator(),
-                    desk::MenuItem::new(if captions_running {
-                        tr("停止实时字幕", "停止即時字幕", "Stop Live Subtitles")
-                    } else {
-                        tr("开始实时字幕", "開始即時字幕", "Start Live Subtitles")
-                    })
-                    .on_select(move || {
-                        if s.busy.get_untracked() == Some((Page::Captions, Activity::Mic)) {
-                            s.stop();
-                        } else if s.busy.get_untracked().is_none()
-                            && !s.prefs.with_untracked(|p| p.needs_setup)
-                            && s.modal.get_untracked() != Some(crate::onboarding::DIALOG)
-                        {
-                            s.start(Page::Captions, engine::Source::Live);
-                        }
-                    }),
-                    desk::MenuItem::new(tr("悬浮球", "懸浮球", "Floating Orb"))
-                        .checked(orb_enabled)
-                        .on_select(move || s.prefs.update(|p| p.orb.enabled = !p.orb.enabled)),
-                    desk::MenuItem::new(tr("智能处理", "智慧處理", "Smart Polish"))
-                        .checked(polish)
-                        .on_select(move || s.prefs.update(|p| p.polish = !p.polish)),
-                    mode_menu,
-                    mic_menu,
-                    desk::MenuItem::separator(),
-                    desk::MenuItem::new(tr("转写录音…", "轉錄錄音…", "Transcribe Audio…"))
-                        .on_select(move || open_page(Page::Transcript)),
-                    desk::MenuItem::new(tr("历史记录", "歷史紀錄", "History"))
-                        .on_select(move || open_page(Page::History)),
-                    desk::MenuItem::new(tr("设置…", "設定…", "Settings…"))
-                        .on_select(move || open_page(Page::Settings)),
-                    desk::MenuItem::new(if has_updates {
-                        tr("检查更新（有可用更新）", "檢查更新（有可用更新）", "Updates Available")
-                    } else {
-                        tr("检查更新", "檢查更新", "Check for Updates")
-                    })
-                    .on_select(move || {
-                        studio_window(s);
-                        let installed = s.installed.get_untracked();
-                        let model_n = s
-                            .prefs
-                            .with_untracked(|p| s.downloads.visible_update_count_untracked(p, installed));
-                        if s.plugins.update_count() > 0 || model_n > 0 {
-                            let _ = s.try_go(Page::Models);
-                        } else {
-                            let _ = s.try_go(Page::Settings);
-                            crate::settings_ext::check_updates_now(s, true);
-                        }
-                    }),
-                    desk::MenuItem::separator(),
-                    desk::MenuItem::new(tr("退出说吧!", "結束說吧!", "Quit SayIt"))
-                        .on_select(move || s.quit()),
-                ]),
+                .menu(items),
         );
     });
-    desk::on_reopen(move || studio_window(s));
+    desk::on_reopen(move || {
+        refresh_tray_mics();
+        studio_window(s);
+    });
     spawn(async move {
         loop {
-            next_second_instance().await;
+            let launch = next_second_instance().await;
             studio_window(s);
+            let files = collect_sayit_paths(launch.args.iter().map(String::as_str), &launch.cwd);
+            if !files.is_empty() {
+                s.plugins.enqueue_inspect(s, files);
+            }
+        }
+    });
+    spawn(async move {
+        loop {
+            let opened = nsh_core::element::next_open_files().await;
+            let files = collect_sayit_paths(opened.iter(), "");
+            if !files.is_empty() {
+                studio_window(s);
+                s.plugins.enqueue_inspect(s, files);
+            }
         }
     });
     if !startup::tray_only(s) {
         studio_window(s);
+    } else {
+        #[cfg(target_os = "macos")]
+        set_macos_dock_visibility(false);
     }
-    // 支持双击或命令行传入 .sayit 插件/模型包自动打开安装预览（对齐主分支）。
-    if let Some(sayit_path) = std::env::args_os()
-        .skip(1)
-        .map(std::path::PathBuf::from)
-        .find(|p| {
-            p.extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case("sayit"))
-                && p.is_file()
-        })
-    {
+    // 支持双击或命令行传入一个或多个 .sayit 插件/模型包自动打开安装预览（对齐主分支）。
+    let cwd = std::env::current_dir()
+        .map(|d| d.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let cli_sayit_files = collect_sayit_paths(std::env::args_os().skip(1), &cwd);
+    if !cli_sayit_files.is_empty() {
         studio_window(s);
-        s.plugins.enqueue_inspect(s, vec![sayit_path]);
+        s.plugins.enqueue_inspect(s, cli_sayit_files);
     }
     let desktop_caption = broadcast::route(s);
     #[cfg(windows)]

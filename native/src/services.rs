@@ -843,7 +843,9 @@ impl Preferences {
             }
             ExecutionMode::Local => {
                 self.selection.routes.clear();
-                self.selection.online_asr.clear();
+                self.selection
+                    .online_asr
+                    .retain(|_, id| crate::engine::cloud::is_apple_speech_id(id));
                 if let Some(speech) = SpeechModel::ALL
                     .into_iter()
                     .find(|&model| models.has(model))

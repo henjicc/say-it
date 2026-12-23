@@ -143,6 +143,53 @@ pub fn workspace(s: Studio) -> View {
             } else {
                 rgb(t.bg)
             };
+            let mac_ax_ok = signal(if s.preview {
+                true
+            } else {
+                crate::onboarding::mac_perm::accessibility_granted()
+            });
+            let mac_mic_denied = signal(if s.preview {
+                false
+            } else {
+                crate::onboarding::microphone_permission_denied()
+            });
+            let mac_perm_busy = signal(false);
+            #[cfg(target_os = "macos")]
+            if !s.preview {
+                effect(move || {
+                    let _ = s.foreground.get();
+                    mac_ax_ok.set(crate::onboarding::mac_perm::accessibility_granted());
+                    mac_mic_denied.set(crate::onboarding::microphone_permission_denied());
+                });
+                let poll_gen = stored(0u64);
+                effect(move || {
+                    let suppressed = s.modal.get() == Some(crate::onboarding::DIALOG);
+                    let missing = !suppressed && (!mac_ax_ok.get() || mac_mic_denied.get());
+                    let epoch = poll_gen.with(|g| {
+                        *g = g.wrapping_add(1);
+                        *g
+                    });
+                    if missing {
+                        spawn(async move {
+                            while poll_gen.get() == epoch {
+                                timer(std::time::Duration::from_millis(1500)).await;
+                                if poll_gen.get() != epoch {
+                                    break;
+                                }
+                                let _ = mac_ax_ok
+                                    .try_set(crate::onboarding::mac_perm::accessibility_granted());
+                                let _ = mac_mic_denied
+                                    .try_set(crate::onboarding::microphone_permission_denied());
+                            }
+                        });
+                    }
+                });
+            }
+            let mac_banner_visible = computed(move || {
+                cfg!(target_os = "macos")
+                    && s.modal.get() != Some(crate::onboarding::DIALOG)
+                    && (!mac_ax_ok.get() || mac_mic_denied.get())
+            });
             view()
                 .flex_1()
                 .flex_col()
@@ -161,31 +208,138 @@ pub fn workspace(s: Studio) -> View {
                             move || s.layout.get() == Layout::Pro,
                             move || dynamic(move || rail(s, s.page.get())),
                         ))
-                        .child(cross_slide(
-                            true,
-                            move || {
-                                let mode = s.layout.get();
-                                let page = s.page.get();
-                                (
-                                    mode,
-                                    page,
-                                    page == Assistant && mode != Layout::Pro && s.more.get(),
-                                )
-                            },
-                            navigation_motion,
-                            move |(mode, page, detail)| {
-                                let body = if page == Assistant && mode != Layout::Pro && !detail {
-                                    panels::more(s)
-                                } else {
-                                    workspace_body(s, page, mode, split)
-                                };
-                                if glass_on {
-                                    body.bg(rgba(0))
-                                } else {
-                                    body.bg(rgb(t.bg))
-                                }
-                            },
-                        )),
+                        .child(
+                            view()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .min_h(px(0.))
+                                .flex_col()
+                                .overflow_hidden()
+                                .child(dynamic(move || {
+                                    if !mac_banner_visible.get() {
+                                        return view();
+                                    }
+                                    let mac_pro = cfg!(target_os = "macos")
+                                        && s.layout.get() == Layout::Pro;
+                                    let ax_missing = !mac_ax_ok.get();
+                                    let mic_blocked = mac_mic_denied.get();
+                                    let is_error = !ax_missing && mic_blocked;
+                                    let tone = if is_error { t.err } else { t.warn };
+                                    let busy = mac_perm_busy.get();
+                                    view()
+                                        .flex_col()
+                                        .flex_none()
+                                        .when(mac_pro, |v| {
+                                            v.child(
+                                                view()
+                                                    .h(px(41.))
+                                                    .flex_none()
+                                                    .self_stretch()
+                                                    .window_drag(true),
+                                            )
+                                        })
+                                        .child(
+                                            view()
+                                                .flex_none()
+                                                .flex_row()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap(px(12.))
+                                                .px(px(20.))
+                                                .py(px(10.))
+                                                .when(mac_pro, |b| b.border_t_1())
+                                                .border_b_1()
+                                                .border_color(rgb(t.line))
+                                                .bg(rgb(blend(t.bg, tone, 10)))
+                                                .child(
+                                                    view()
+                                                        .flex_1()
+                                                        .min_w(px(0.))
+                                                        .flex_row()
+                                                        .items_center()
+                                                        .gap(px(10.))
+                                                        .child(glyph(
+                                                            "M12 2 4 5v6c0 5.5 3.4 9.7 8 11 4.6-1.3 8-5.5 8-11V5l-8-3m0 6v4m0 4h.01",
+                                                            tone,
+                                                            16.,
+                                                        ))
+                                                        .child(
+                                                            line(
+                                                                if ax_missing {
+                                                                    "缺少「辅助功能」权限，语音识别后将无法自动输入到输入框（仅复制到剪贴板）"
+                                                                } else {
+                                                                    "麦克风权限已被拒绝，语音输入暂时无法收音"
+                                                                },
+                                                                12.,
+                                                                t.fg,
+                                                            )
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .flex_1()
+                                                            .min_w(px(0.))
+                                                            .truncate(),
+                                                        ),
+                                                )
+                                                .child(
+                                                    button(
+                                                        if ax_missing {
+                                                            if busy {
+                                                                "请求中…"
+                                                            } else {
+                                                                "授予权限"
+                                                            }
+                                                        } else {
+                                                            "打开系统设置"
+                                                        },
+                                                        true,
+                                                        move || {
+                                                            if mac_perm_busy.get_untracked() {
+                                                                return;
+                                                            }
+                                                            if ax_missing {
+                                                                mac_perm_busy.set(true);
+                                                                spawn(async move {
+                                                                    let ok = crate::onboarding::mac_perm::request_accessibility_async().await;
+                                                                    let _ = mac_ax_ok.try_set(ok);
+                                                                    let _ = mac_perm_busy.try_set(false);
+                                                                });
+                                                            } else {
+                                                                crate::onboarding::mac_perm::open_privacy_settings(
+                                                                    "Privacy_Microphone",
+                                                                );
+                                                            }
+                                                        },
+                                                    )
+                                                    .disabled(move || mac_perm_busy.get())
+                                                    .h(px(28.)),
+                                                ),
+                                        )
+                                }))
+                                .child(cross_slide(
+                                    true,
+                                    move || {
+                                        let mode = s.layout.get();
+                                        let page = s.page.get();
+                                        (
+                                            mode,
+                                            page,
+                                            page == Assistant && mode != Layout::Pro && s.more.get(),
+                                        )
+                                    },
+                                    navigation_motion,
+                                    move |(mode, page, detail)| {
+                                        let body = if page == Assistant && mode != Layout::Pro && !detail {
+                                            panels::more(s)
+                                        } else {
+                                            workspace_body(s, page, mode, split, mac_banner_visible)
+                                        };
+                                        if glass_on {
+                                            body.bg(rgba(0))
+                                        } else {
+                                            body.bg(rgb(t.bg))
+                                        }
+                                    },
+                                )),
+                        ),
                 )
         }))
         // 弹窗、轻提示、更新浮卡与拖放遮罩独立挂载在调色板重建边界之外，避免调色时销毁已打开弹窗与提示。
@@ -229,7 +383,13 @@ pub(super) fn select_tab(s: Studio, tab: usize) {
     }
     s.tab.set(tab);
 }
-fn workspace_body(s: Studio, page: Page, mode: Layout, split: Signal<f32>) -> View {
+fn workspace_body(
+    s: Studio,
+    page: Page,
+    mode: Layout,
+    split: Signal<f32>,
+    mac_banner_visible: Memo<bool>,
+) -> View {
     let target = search::Target::new();
     #[cfg(windows)]
     if s.preview
@@ -689,6 +849,12 @@ fn workspace_body(s: Studio, page: Page, mode: Layout, split: Signal<f32>) -> Vi
                 .w(move || Length::from(px(clamp_width(split.get(), s.width.get()))))
         })
         .when(!dual, |v| v.flex_1())
+        .when(cfg!(target_os = "macos") && pro, |v| {
+            v.child(when(
+                move || !mac_banner_visible.get(),
+                || view().h(px(41.)).flex_none().self_stretch().window_drag(true),
+            ))
+        })
         .child(scroll_fade_at(
             target.scroll,
             target.offset,
@@ -724,7 +890,7 @@ fn workspace_body(s: Studio, page: Page, mode: Layout, split: Signal<f32>) -> Vi
         .overflow_hidden()
         .when(directory, |v| v.child(settings_nav(s, page)))
         .when(master_detail && !compact && page != History, |v| {
-            v.child(nodes(s, page, target, pro, show_directory))
+            v.child(nodes(s, page, target, pro, show_directory, mac_banner_visible))
         })
         .when(compact && model_directory, |v| {
             v.child(when(move || show_directory.get(), move || {
@@ -734,7 +900,11 @@ fn workspace_body(s: Studio, page: Page, mode: Layout, split: Signal<f32>) -> Vi
                     .on_cancel(move || show_directory.set(false))
                     .child(view().absolute().inset(px(0.)).bg(rgba(0x0f172a4d))
                         .on_press(move || show_directory.set(false)))
-                    .child(nodes(s, page, target, false, show_directory).h_full().bg(rgb(t.bg)))
+                    .child(
+                        nodes(s, page, target, false, show_directory, mac_banner_visible)
+                            .h_full()
+                            .bg(rgb(t.bg)),
+                    )
             }))
         })
         .child(inspector)
@@ -1324,6 +1494,9 @@ fn toolbar(s: Studio, page: Page, mode: Layout, _short: bool) -> View {
     let bar = desk::title_bar();
     let narrow = mode == Layout::Single;
     let pro = mode == Layout::Pro;
+    if cfg!(target_os = "macos") && pro {
+        return view();
+    }
     let compact = narrow;
     let right = if cfg!(windows) {
         bar.right.0.max(138.)
@@ -1473,7 +1646,11 @@ fn rail(s: Studio, page: Page) -> View {
         .w(px(if en { 66. } else { 60. }))
         .border_r_1()
         .border_color(rgb(t.line))
-        .py(px(10.))
+        .pb(px(10.))
+        .when(cfg!(target_os = "macos"), |v| {
+            v.child(view().h(px(41.)).flex_none().self_stretch().window_drag(true))
+        })
+        .when(!cfg!(target_os = "macos"), |v| v.pt(px(10.)))
         .child(
             scroll().flex_1().child(
                 view()
@@ -1535,7 +1712,7 @@ pub(super) fn node(label: &str, active: bool, graphic: impl IntoElement, go: imp
                 .truncate(),
         )
 }
-fn catalog(title: &str) -> View {
+fn catalog(title: &str, pro: bool, mac_banner_visible: Memo<bool>) -> View {
     let t = theme();
     let en = crate::i18n::current() == crate::i18n::Locale::En;
     view()
@@ -1545,6 +1722,12 @@ fn catalog(title: &str) -> View {
         .border_r_1()
         .border_color(rgb(t.line))
         .px(px(12.))
+        .when(cfg!(target_os = "macos") && pro, |v| {
+            v.child(when(
+                move || !mac_banner_visible.get(),
+                || view().h(px(41.)).flex_none().self_stretch().window_drag(true),
+            ))
+        })
         .child(
             view()
                 .h(px(60.))
@@ -1554,19 +1737,30 @@ fn catalog(title: &str) -> View {
                 .child(line(title, 14.5, t.fg).font_weight(FontWeight::SEMIBOLD)),
         )
 }
-fn nodes(s: Studio, page: Page, target: search::Target, pro: bool, open: Signal<bool>) -> View {
+fn nodes(
+    s: Studio,
+    page: Page,
+    target: search::Target,
+    pro: bool,
+    open: Signal<bool>,
+    mac_banner_visible: Memo<bool>,
+) -> View {
     let t = theme();
     let select = move |id| {
         open.set(false);
         select_tab(s, id);
     };
-    catalog(match page {
-        Captions => "字幕",
-        Transcript => "转写",
-        Lexicon => "词库",
-        Assistant => "助手",
-        _ => page.name(),
-    })
+    catalog(
+        match page {
+            Captions => "字幕",
+            Transcript => "转写",
+            Lexicon => "词库",
+            Assistant => "助手",
+            _ => page.name(),
+        },
+        pro,
+        mac_banner_visible,
+    )
     .when(page == Settings, |v| v.child(search::field(s, target)))
     .child(
         scroll()

@@ -20,6 +20,181 @@ pub const DIALOG: (Page, usize) = (Page::Settings, 4);
 const FOLDER_ICON: &str = "M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z";
 const PAUSE_ICON: &str = "M10 5H7v14h3zM17 5h-3v14h3z";
 const PLAY_ICON: &str = "M6 4v16l14-8z";
+const ALERT_CIRCLE_ICON: &str = "M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20m0 6v4m0 4h.01";
+const SHIELD_ALERT_ICON: &str = "M12 2 4 5v6c0 5.5 3.4 9.7 8 11 4.6-1.3 8-5.5 8-11V5l-8-3m0 6v4m0 4h.01";
+const CHECK_CIRCLE_ICON: &str = "M22 11.08V12a10 10 0 1 1-5.93-9.14M22 4 12 14.01l-3-3";
+
+pub(crate) mod mac_perm {
+    use nsh_core::prelude::spawn;
+
+    pub(crate) fn open_privacy_settings(pane: &'static str) {
+        let url = format!("x-apple.systempreferences:com.apple.preference.security?{pane}");
+        spawn(async move {
+            let _ = nsh_core::element::open_url(url).await;
+        });
+    }
+
+    #[cfg(target_os = "macos")]
+    #[link(name = "ApplicationServices", kind = "framework")]
+    unsafe extern "C" {
+        fn AXIsProcessTrusted() -> bool;
+        fn AXIsProcessTrustedWithOptions(options: *const std::ffi::c_void) -> bool;
+        static kAXTrustedCheckOptionPrompt: *const std::ffi::c_void;
+    }
+
+    #[cfg(target_os = "macos")]
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        static kCFBooleanTrue: *const std::ffi::c_void;
+        static kCFTypeDictionaryKeyCallBacks: u8;
+        static kCFTypeDictionaryValueCallBacks: u8;
+        fn CFDictionaryCreate(
+            allocator: *const std::ffi::c_void,
+            keys: *const *const std::ffi::c_void,
+            values: *const *const std::ffi::c_void,
+            num_values: isize,
+            key_callbacks: *const u8,
+            value_callbacks: *const u8,
+        ) -> *const std::ffi::c_void;
+        fn CFRelease(cf: *const std::ffi::c_void);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGPreflightScreenCaptureAccess() -> bool;
+        fn CGRequestScreenCaptureAccess() -> bool;
+        fn CGPreflightListenEventAccess() -> bool;
+        fn CGRequestListenEventAccess() -> bool;
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn accessibility_granted() -> bool {
+        unsafe { AXIsProcessTrusted() }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub(crate) fn accessibility_granted() -> bool {
+        true
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) async fn request_accessibility_async() -> bool {
+        let ok = nsh_core::element::run_on_main_thread(|| unsafe {
+            let keys = [kAXTrustedCheckOptionPrompt];
+            let values = [kCFBooleanTrue];
+            let dict = CFDictionaryCreate(
+                std::ptr::null(),
+                keys.as_ptr(),
+                values.as_ptr(),
+                1,
+                &raw const kCFTypeDictionaryKeyCallBacks,
+                &raw const kCFTypeDictionaryValueCallBacks,
+            );
+            if dict.is_null() {
+                AXIsProcessTrusted()
+            } else {
+                let res = AXIsProcessTrustedWithOptions(dict);
+                CFRelease(dict);
+                res
+            }
+        })
+        .await
+        .unwrap_or_else(|_| accessibility_granted());
+        if !ok {
+            open_privacy_settings("Privacy_Accessibility");
+        }
+        ok
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub(crate) async fn request_accessibility_async() -> bool {
+        true
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn screen_recording_granted() -> bool {
+        unsafe { CGPreflightScreenCaptureAccess() }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub(crate) fn screen_recording_granted() -> bool {
+        true
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn input_monitoring_granted() -> bool {
+        unsafe { CGPreflightListenEventAccess() }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub(crate) fn input_monitoring_granted() -> bool {
+        true
+    }
+
+    pub(crate) fn open_screen_recording_settings() {
+        #[cfg(target_os = "macos")]
+        {
+            let _ = nsh_core::element::run_on_main_thread(|| unsafe {
+                let _ = CGRequestScreenCaptureAccess();
+            });
+        }
+        open_privacy_settings("Privacy_ScreenCapture");
+    }
+
+    pub(crate) fn open_input_monitoring_settings() {
+        #[cfg(target_os = "macos")]
+        {
+            let _ = nsh_core::element::run_on_main_thread(|| unsafe {
+                let _ = CGRequestListenEventAccess();
+            });
+        }
+        open_privacy_settings("Privacy_ListenEvent");
+    }
+}
+
+fn permission_callout(
+    is_error: bool,
+    heading: &'static str,
+    desc: &'static str,
+    action_label: &'static str,
+    on_action: impl Fn() + 'static,
+) -> View {
+    let t = theme();
+    let tone = if is_error { t.err } else { t.warn };
+    view()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(12.))
+        .rounded(px(6.))
+        .border_1()
+        .border_color(rgb(blend(t.bg, tone, 34)))
+        .bg(rgb(blend(t.bg, tone, 8)))
+        .px(px(12.))
+        .py(px(10.))
+        .child(
+            view()
+                .flex_1()
+                .min_w(px(0.))
+                .flex_row()
+                .items_start()
+                .gap(px(8.))
+                .child(view().mt(px(1.)).child(glyph(ALERT_CIRCLE_ICON, tone, 15.)))
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .gap(px(2.))
+                        .child(line(heading, 12., t.fg).font_weight(FontWeight::MEDIUM))
+                        .child(
+                            line(desc, 11.5, t.muted)
+                                .line_height(nsh_core::LineHeight::Multiple(1.5)),
+                        ),
+                ),
+        )
+        .child(button(action_label, is_error, on_action).h(px(28.)))
+}
 
 pub(crate) fn microphone_permission_denied() -> bool {
     #[cfg(windows)]
@@ -36,7 +211,36 @@ pub(crate) fn microphone_permission_denied() -> bool {
         denied(HKEY_LOCAL_MACHINE, STORE)
             || denied(HKEY_CURRENT_USER, &format!(r"{STORE}\NonPackaged"))
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        use std::ffi::{c_char, c_void};
+        #[link(name = "AVFoundation", kind = "framework")]
+        unsafe extern "C" {
+            static AVMediaTypeAudio: *const c_void;
+        }
+        #[link(name = "objc")]
+        unsafe extern "C" {
+            fn objc_getClass(name: *const c_char) -> *mut c_void;
+            fn sel_registerName(name: *const c_char) -> *mut c_void;
+            fn objc_msgSend();
+        }
+        unsafe {
+            let cls = objc_getClass(c"AVCaptureDevice".as_ptr());
+            if cls.is_null() || AVMediaTypeAudio.is_null() {
+                return false;
+            }
+            let send: unsafe extern "C" fn(*mut c_void, *mut c_void, *const c_void) -> isize =
+                std::mem::transmute(objc_msgSend as *const ());
+            let status = send(
+                cls,
+                sel_registerName(c"authorizationStatusForMediaType:".as_ptr()),
+                AVMediaTypeAudio,
+            );
+            // AVAuthorizationStatusRestricted = 1, AVAuthorizationStatusDenied = 2
+            matches!(status, 1 | 2)
+        }
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         false
     }
@@ -256,6 +460,10 @@ struct Guide {
     mic_heard: Signal<bool>,
     mic_error: Signal<Option<String>>,
     mic_denied: Signal<bool>,
+    mac_ax_ok: Signal<bool>,
+    mac_screen_ok: Signal<bool>,
+    mac_input_ok: Signal<bool>,
+    mac_perm_busy: Signal<bool>,
 }
 
 fn title(heading: &str, detail: &str) -> View {
@@ -493,8 +701,16 @@ impl Guide {
         let t = theme();
         view()
             .child(title(
-                "收音与目录准备",
-                "先确认麦克风正常收音，并选择测试版模型权重与数据的存放位置",
+                if cfg!(target_os = "macos") {
+                    "权限与目录准备"
+                } else {
+                    "收音与目录准备"
+                },
+                if cfg!(target_os = "macos") {
+                    "先确认麦克风收音、数据存放位置与系统权限，后续可随时在设置中调整"
+                } else {
+                    "先确认麦克风正常收音，并选择测试版模型权重与数据的存放位置"
+                },
             ))
             .child(
                 columns(s)
@@ -674,6 +890,105 @@ impl Guide {
                         ),
                     ),
             )
+            .when(cfg!(target_os = "macos"), |v| {
+                v.child(
+                    view()
+                        .mt(px(16.))
+                        .gap(px(10.))
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .px(px(2.))
+                                .child(
+                                    line("macOS 系统权限", 13., t.fg)
+                                        .font_weight(FontWeight::SEMIBOLD),
+                                )
+                                .child(line("授权后回到窗口将自动刷新", 12., t.subtle)),
+                        )
+                        .child(dynamic(move || {
+                            let granted = self.mac_ax_ok.get();
+                            let busy = self.mac_perm_busy.get();
+                            card()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(16.))
+                                .when(!granted, |c| {
+                                    c.border_color(rgb(blend(t.bg, t.accent, 40)))
+                                })
+                                .child(
+                                    view()
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .flex_row()
+                                        .items_start()
+                                        .gap(px(10.))
+                                        .child(
+                                            view().mt(px(2.)).child(glyph(
+                                                if granted {
+                                                    CHECK_CIRCLE_ICON
+                                                } else {
+                                                    SHIELD_ALERT_ICON
+                                                },
+                                                if granted { t.success } else { t.accent },
+                                                16.,
+                                            )),
+                                        )
+                                        .child(
+                                            view()
+                                                .flex_1()
+                                                .min_w(px(0.))
+                                                .gap(px(4.))
+                                                .child(
+                                                    view()
+                                                        .flex_row()
+                                                        .items_center()
+                                                        .gap(px(8.))
+                                                        .child(
+                                                            line("辅助功能", 14., t.fg)
+                                                                .font_weight(FontWeight::SEMIBOLD),
+                                                        )
+                                                        .child(badge("必选", t.soft, t.accent)),
+                                                )
+                                                .child(
+                                                    line(
+                                                        "用于将语音识别的文字自动输入当前光标处；未授权时无法自动上屏，只能手动粘贴。",
+                                                        12.,
+                                                        t.muted,
+                                                    )
+                                                    .line_height(nsh_core::LineHeight::Multiple(1.55)),
+                                                ),
+                                        ),
+                                )
+                                .child(if granted {
+                                    view().child(
+                                        line("✓ 已授权", 12., t.success)
+                                            .font_weight(FontWeight::MEDIUM),
+                                    )
+                                } else {
+                                    button(
+                                        if busy { "请求中…" } else { "授予权限" },
+                                        true,
+                                        move || {
+                                            if self.mac_perm_busy.get_untracked() {
+                                                return;
+                                            }
+                                            self.mac_perm_busy.set(true);
+                                            spawn(async move {
+                                                let ok = mac_perm::request_accessibility_async().await;
+                                                let _ = self.mac_ax_ok.try_set(ok);
+                                                let _ = self.mac_perm_busy.try_set(false);
+                                            });
+                                        },
+                                    )
+                                    .disabled(move || self.mac_perm_busy.get())
+                                    .h(px(30.))
+                                })
+                        })),
+                )
+            })
     }
 
     fn mode(self) -> View {
@@ -1717,6 +2032,23 @@ impl Guide {
                     .w_full()
                     .when(has_polish(), |v| {
                         v.child(crate::context_panel::guide(self.nested, card().mx(px(-4.))))
+                        .when(cfg!(target_os = "macos"), |vv| {
+                            vv.child(dynamic(move || {
+                                let wants_screen =
+                                    self.nested.prefs.with(|p| p.context_enabled());
+                                if !wants_screen || self.mac_screen_ok.get() {
+                                    return view();
+                                }
+                                permission_callout(
+                                    false,
+                                    "开启看屏识词需要「屏幕录制」权限",
+                                    "用于在本地读取当前窗口文字以提升专有名词准确率；在系统设置允许后需重启说吧!生效，现在也可先继续。",
+                                    "打开系统设置",
+                                    mac_perm::open_screen_recording_settings,
+                                )
+                                .mb(px(14.))
+                            }))
+                        })
                         .child(
                             view()
                                 .flex_row()
@@ -2238,6 +2570,23 @@ impl Guide {
                             )
                     }),
             )
+            .when(cfg!(target_os = "macos"), |v| {
+                v.child(dynamic(move || {
+                    if self.mac_screen_ok.get() {
+                        return view();
+                    }
+                    permission_callout(
+                        false,
+                        "看屏提问需要「屏幕录制」权限",
+                        "用于在提问时截取当前窗口画面给模型；在系统设置允许后需重启说吧!生效，现在也可先启用完成。",
+                        "打开系统设置",
+                        mac_perm::open_screen_recording_settings,
+                    )
+                    .max_w(px(592.))
+                    .w_full()
+                    .mt(px(12.))
+                }))
+            })
             .child(when(
                 move || !self.step_error.with(String::is_empty),
                 move || {
@@ -2270,7 +2619,27 @@ impl Guide {
                     .mb(px(16.)),
                 )
                 .child(demo::trigger_guide(s))
-                .child(shortcuts::guide(s).mt(px(16.))),
+                .child(shortcuts::guide(s).mt(px(16.)))
+                .when(cfg!(target_os = "macos"), |v| {
+                    v.child(dynamic(move || {
+                        let caps = s.prefs.with(|p| {
+                            p.shortcuts.0[0].key.eq_ignore_ascii_case("capslock")
+                        });
+                        if !caps || self.mac_input_ok.get() {
+                            return view();
+                        }
+                        permission_callout(
+                            true,
+                            "使用 CapsLock 快捷键需要「输入监控」权限",
+                            "未授权时按下 CapsLock 不会触发听写；请打开系统设置授权，或改选无需此权限的 Fn / ⌥ + Space。",
+                            "打开系统设置",
+                            mac_perm::open_input_monitoring_settings,
+                        )
+                        .max_w(px(592.))
+                        .w_full()
+                        .mt(px(12.))
+                    }))
+                }),
             _ => self.assistant_step(),
         }
     }
@@ -2690,12 +3059,27 @@ impl Guide {
                                     true
                                 };
                                 let mic_blocked = cur == 1 && self.mic_denied.get();
+                                let mac_ax_blocked = cfg!(target_os = "macos")
+                                    && cur == 1
+                                    && !self.mac_ax_ok.get();
+                                let mac_caps_blocked = cfg!(target_os = "macos")
+                                    && cur == 5
+                                    && !self.mac_input_ok.get()
+                                    && s.prefs.with(|p| {
+                                        p.shortcuts.0[0].key.eq_ignore_ascii_case("capslock")
+                                    });
                                 let blocked = mic_blocked
+                                    || mac_ax_blocked
+                                    || mac_caps_blocked
                                     || missing.get()
                                     || s.recording_key.get().is_some()
                                     || (finish && (!agent_ready || !cloud_ready));
                                 let hint_text = if mic_blocked {
                                     Some("请先开启系统麦克风权限")
+                                } else if mac_ax_blocked {
+                                    Some("请先授予辅助功能权限，才能自动上屏")
+                                } else if mac_caps_blocked {
+                                    Some("使用 CapsLock 需授予输入监控权限，或改选其他按键")
                                 } else if missing.get() && !can_skip_local.get() {
                                     Some("请先下载所需本地模型")
                                 } else if finish && !agent_ready {
@@ -2875,6 +3259,22 @@ pub fn show(s: Studio) -> AnyElement {
     } else {
         microphone_permission_denied()
     });
+    let mac_ax_ok = signal(if s.preview {
+        true
+    } else {
+        mac_perm::accessibility_granted()
+    });
+    let mac_screen_ok = signal(if s.preview {
+        true
+    } else {
+        mac_perm::screen_recording_granted()
+    });
+    let mac_input_ok = signal(if s.preview {
+        true
+    } else {
+        mac_perm::input_monitoring_granted()
+    });
+    let mac_perm_busy = signal(false);
     if !s.preview {
         let selected_mic = computed(move || s.prefs.with(|p| p.mic.clone()));
         effect(move || {
@@ -2887,7 +3287,45 @@ pub fn show(s: Studio) -> AnyElement {
             if step.get() == 1 {
                 mic_denied.set(microphone_permission_denied());
             }
+            #[cfg(target_os = "macos")]
+            {
+                mac_ax_ok.set(mac_perm::accessibility_granted());
+                mac_screen_ok.set(mac_perm::screen_recording_granted());
+                mac_input_ok.set(mac_perm::input_monitoring_granted());
+            }
         });
+        #[cfg(target_os = "macos")]
+        {
+            let poll_gen = stored(0u64);
+            effect(move || {
+                let cur = step.get();
+                let wants_screen = cur == 4 && nested.prefs.with(|p| p.context_enabled());
+                let wants_caps = cur == 5
+                    && s.prefs
+                        .with(|p| p.shortcuts.0[0].key.eq_ignore_ascii_case("capslock"));
+                let need_poll = (cur == 1 && !mac_ax_ok.get())
+                    || (wants_screen && !mac_screen_ok.get())
+                    || (wants_caps && !mac_input_ok.get())
+                    || (cur == 6 && !mac_screen_ok.get());
+                let epoch = poll_gen.with(|g| {
+                    *g = g.wrapping_add(1);
+                    *g
+                });
+                if need_poll {
+                    spawn(async move {
+                        while poll_gen.get() == epoch && s.modal.try_get() == Some(Some(DIALOG)) {
+                            timer(std::time::Duration::from_millis(1500)).await;
+                            if poll_gen.get() != epoch {
+                                break;
+                            }
+                            let _ = mac_ax_ok.try_set(mac_perm::accessibility_granted());
+                            let _ = mac_screen_ok.try_set(mac_perm::screen_recording_granted());
+                            let _ = mac_input_ok.try_set(mac_perm::input_monitoring_granted());
+                        }
+                    });
+                }
+            });
+        }
     }
     let g = Guide {
         s,
@@ -2923,6 +3361,10 @@ pub fn show(s: Studio) -> AnyElement {
         mic_heard,
         mic_error,
         mic_denied,
+        mac_ax_ok,
+        mac_screen_ok,
+        mac_input_ok,
+        mac_perm_busy,
     };
 
     let compact = computed(move || s.width.get() < 552.);
@@ -2956,9 +3398,12 @@ pub fn show(s: Studio) -> AnyElement {
                     .justify_end()
                     .items_center()
                     .gap(px(10.))
-                    .min_h(px(36.))
-                    .pt(px(6.))
-                    .px(px(24.))
+                    .when(cfg!(target_os = "macos"), |hdr| {
+                        hdr.h(px(40.)).pl(px(86.)).pr(px(20.)).window_drag(true)
+                    })
+                    .when(!cfg!(target_os = "macos"), |hdr| {
+                        hdr.min_h(px(36.)).pt(px(6.)).px(px(24.))
+                    })
                     .when(!required, |v| v.child(button("关闭", false, close))),
             )
         })

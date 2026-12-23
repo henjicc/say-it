@@ -36,8 +36,36 @@ pub(crate) fn account(id: &str) -> String {
 pub(crate) fn account_field(id: &str, field: &str) -> String {
     format!("credential:v1:provider:{id}:{field}")
 }
+pub(crate) const APPLE_SPEECH_MODEL_ID: &str = "apple-speech-transcriber-live";
+
+pub(crate) fn is_apple_speech_id(id: &str) -> bool {
+    id == APPLE_SPEECH_MODEL_ID
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn apple_speech_runtime_available() -> bool {
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+        && dir.join("sayit-apple-speech").is_file()
+    {
+        return true;
+    }
+    let dev = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../src-tauri/binaries/SayItAppleSpeech.app/Contents/MacOS/sayit-apple-speech");
+    dev.is_file()
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn apple_speech_runtime_available() -> bool {
+    false
+}
+
 pub(crate) fn models() -> impl Iterator<Item = &'static registry::ModelInfo> {
     registry::models().iter().filter(|m| {
+        #[cfg(target_os = "macos")]
+        if m.protocol == "builtin-macos-speech" {
+            return apple_speech_runtime_available();
+        }
         matches!(m.category.as_str(), "file" | "realtime")
             && m.sdk_capability_source.is_some()
             && m.capability_id.is_some()
@@ -130,7 +158,7 @@ impl Choice {
             model: id.into(),
             extension: None,
             credential_provider: None,
-            account: Some(account(provider)),
+            account: (provider != "apple-speech").then(|| account(provider)),
             extra_accounts: Vec::new(),
             browser_session_account: None,
         }
@@ -288,10 +316,26 @@ impl Preferences {
             .unwrap_or(true)
     }
     pub(crate) fn offers_asr(&self, m: &registry::ModelInfo, usage: Recognition) -> bool {
+        if m.protocol == "builtin-macos-speech" {
+            // Apple 系统本地识别归属本机执行，仅离线/自定义模式且原生助手就绪时提供，纯云端不提供。
+            return self.execution != ExecutionMode::Cloud
+                && apple_speech_runtime_available()
+                && self.visible_asr(m)
+                && scene_matches(&m.scenes, usage);
+        }
         self.execution != ExecutionMode::Local
             && self.asr_keys.contains(&m.provider_id)
             && self.visible_asr(m)
             && scene_matches(&m.scenes, usage)
+    }
+    /// 返回仅属本机的内置系统识别模型（当前为 macOS Apple Speech），供非纯云端下拉框展示。
+    pub(crate) fn offered_local_builtin_asr_models(
+        &self,
+        usage: Recognition,
+    ) -> Vec<&'static registry::ModelInfo> {
+        models()
+            .filter(|m| m.protocol == "builtin-macos-speech" && self.offers_asr(m, usage))
+            .collect()
     }
     /// 返回指定用途下拉框应展示的内置云端识别模型列表：
     /// 语音输入优先列出实时模型，但同时保留「仅提供整段识别的供应商（如 DeepSeek、MiMo、智谱、Groq、硅基流动）」
@@ -301,7 +345,7 @@ impl Preferences {
         usage: Recognition,
     ) -> Vec<&'static registry::ModelInfo> {
         let offered: Vec<&'static registry::ModelInfo> = models()
-            .filter(|m| self.offers_asr(m, usage))
+            .filter(|m| m.protocol != "builtin-macos-speech" && self.offers_asr(m, usage))
             .collect();
         if usage != Recognition::Dictation {
             return offered;
@@ -356,10 +400,22 @@ impl Preferences {
     }
 
     pub(crate) fn online_asr(&self, usage: Recognition) -> Result<Option<Choice>, &'static str> {
-        if self.execution == ExecutionMode::Local {
-            return Ok(None);
-        }
         if let Some(id) = self.selection.online_asr.get(&usage) {
+            #[cfg(target_os = "macos")]
+            if let Some(m) = models().find(|m| {
+                m.id == *id && m.protocol == "builtin-macos-speech" && self.offers_asr(m, usage)
+            }) {
+                return Ok(Some(Choice::builtin(
+                    &m.id,
+                    &m.label,
+                    &m.provider_id,
+                    &m.category,
+                    m.supports_alignment_timestamps,
+                )));
+            }
+            if self.execution == ExecutionMode::Local {
+                return Ok(None);
+            }
             return models()
                 .find(|m| m.id == *id && self.offers_asr(m, usage))
                 .map(|m| {
@@ -374,6 +430,9 @@ impl Preferences {
                 .or_else(|| self.plugin_choices(Some(usage)).find(|m| m.id == *id))
                 .map(Some)
                 .ok_or("所选云端模型不可用，请检查密钥和模型显示设置");
+        }
+        if self.execution == ExecutionMode::Local {
+            return Ok(None);
         }
         if self.execution == ExecutionMode::Cloud {
             return Err("请先为此用途选择云端识别模型");

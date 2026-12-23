@@ -432,19 +432,29 @@ fn checks(s: Studio, orb_trigger: bool) -> Vec<Check> {
     ];
     #[cfg(target_os = "macos")]
     {
+        let ax_ok = crate::onboarding::mac_perm::accessibility_granted();
+        let screen_ok = crate::onboarding::mac_perm::screen_recording_granted();
         items.push(Check {
             title: "辅助功能权限",
-            ok: false,
-            detail: "用于全局快捷键与自动上屏文字；如未生效请前往系统设置授权。".into(),
-            settings_url: Some(
+            ok: ax_ok,
+            detail: if ax_ok {
+                "已授权，可正常响应全局快捷键与自动上屏文字。".into()
+            } else {
+                "用于全局快捷键与自动上屏文字；如未生效请前往系统设置授权。".into()
+            },
+            settings_url: (!ax_ok).then_some(
                 "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
             ),
         });
         items.push(Check {
             title: "屏幕录制权限",
             ok: true,
-            detail: "开启看屏识词或智能助手看屏截图时按需授权。".into(),
-            settings_url: Some(
+            detail: if screen_ok {
+                "已授权，可使用看屏识词与智能助手看屏截图。".into()
+            } else {
+                "开启看屏识词或智能助手看屏截图时按需授权。".into()
+            },
+            settings_url: (!screen_ok).then_some(
                 "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture",
             ),
         });

@@ -1651,6 +1651,12 @@ impl Preferences {
                 if self.execution != ExecutionMode::Cloud {
                     self.select_local_asr(Recognition::Dictation, local);
                 }
+            } else if crate::engine::cloud::is_apple_speech_id(asr) {
+                if self.execution != ExecutionMode::Cloud {
+                    self.selection
+                        .online_asr
+                        .insert(Recognition::Dictation, asr.to_owned());
+                }
             } else if self.execution != ExecutionMode::Local {
                 self.selection
                     .online_asr

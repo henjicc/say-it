@@ -520,6 +520,11 @@ impl Picker {
                 let mut entries: Vec<String> = s.prefs.with(|p| {
                     local_asr(s, usage)
                         .chain(
+                            p.offered_local_builtin_asr_models(usage)
+                                .into_iter()
+                                .map(|m| m.label.clone()),
+                        )
+                        .chain(
                             p.offered_cloud_asr_models(usage)
                                 .into_iter()
                                 .map(|m| m.label.clone()),
@@ -532,6 +537,11 @@ impl Picker {
             }
             Self::Asr(usage) => Ok(s.prefs.with(|p| {
                 local_asr(s, usage)
+                    .chain(
+                        p.offered_local_builtin_asr_models(usage)
+                            .into_iter()
+                            .map(|m| m.label.clone()),
+                    )
                     .chain(
                         p.offered_cloud_asr_models(usage)
                             .into_iter()

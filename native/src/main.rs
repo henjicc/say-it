@@ -17,11 +17,14 @@ fn embedded_icon_path() -> Option<std::path::PathBuf> {
 }
 
 #[cfg(windows)]
-fn adaptive_initial_size() -> (u32, u32) {
+fn adaptive_initial_size() -> (i32, i32) {
     use windows::Win32::{
         Foundation::RECT,
-        UI::WindowsAndMessaging::{
-            SPI_GETWORKAREA, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
+        UI::{
+            HiDpi::GetDpiForSystem,
+            WindowsAndMessaging::{
+                SPI_GETWORKAREA, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
+            },
         },
     };
     let mut work = RECT::default();
@@ -35,12 +38,13 @@ fn adaptive_initial_size() -> (u32, u32) {
     }
     .is_ok();
     if ok {
-        let w = (work.right - work.left).max(0) as f64;
-        let h = (work.bottom - work.top).max(0) as f64;
-        if w > 0.0 && h > 0.0 {
-            let target_w = (w * 0.72).round().clamp(900.0, 1280.0) as u32;
-            let target_h = (h * 0.78).round().clamp(640.0, 860.0) as u32;
-            return (target_w, target_h);
+        let dpi = unsafe { GetDpiForSystem() }.max(96) as f64;
+        let scale = (dpi / 96.0).max(1.0);
+        let work_w = (work.right - work.left).max(0) as f64 / scale;
+        let work_h = (work.bottom - work.top).max(0) as f64 / scale;
+        if work_w > 0.0 && work_h > 0.0 {
+            let (w, h) = sayit_nsh::compute_initial_main_window_size(work_w, work_h);
+            return (w as i32, h as i32);
         }
     }
     (1060, 720)

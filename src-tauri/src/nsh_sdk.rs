@@ -2209,6 +2209,16 @@ fn dispatch() -> Result<(), String> {
             providers::plugin_package::native::open(id, digest, &request.provider, &request.model)
         })
         .transpose()?;
+    #[cfg(target_os = "macos")]
+    if active.is_none()
+        && request.interpret.is_none()
+        && request.translation.is_none()
+        && request.audio.is_none()
+        && request.provider == providers::apple_speech::PROVIDER_ID
+    {
+        run_apple_speech_realtime()?;
+        return send(Reply::Done);
+    }
     let (mut profile, route) = if request.interpret.is_some() {
         let plugin = active.as_ref().ok_or("同声传译需要插件")?;
         if request.audio.is_some()
@@ -2418,6 +2428,232 @@ fn dispatch() -> Result<(), String> {
             .map_err(|_| "实时识别失败，请检查密钥、额度与网络")?;
     }
     send(Reply::Done)
+}
+
+#[cfg(target_os = "macos")]
+fn run_apple_speech_realtime() -> Result<(), String> {
+    use std::process::Stdio;
+    use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+    type DynReader = Box<dyn AsyncRead + Unpin + Send>;
+    type DynWriter = Box<dyn AsyncWrite + Unpin + Send>;
+
+    let mut capability = providers::apple_speech::refresh_status();
+    if !capability.identity_valid {
+        return Err(if capability.message.trim().is_empty() {
+            "Apple 语音识别助手缺少 macOS 权限身份，请重新安装应用".into()
+        } else {
+            capability.message
+        });
+    }
+    if !capability.available {
+        return Err(if capability.message.trim().is_empty() {
+            "当前设备或系统语言不支持 Apple 系统本地识别".into()
+        } else {
+            capability.message
+        });
+    }
+    if matches!(capability.authorization.as_str(), "denied" | "restricted") {
+        return Err(if capability.message.trim().is_empty() {
+            "请在 macOS「系统设置 → 隐私与安全性 → 语音识别」中允许说吧!".into()
+        } else {
+            capability.message
+        });
+    }
+    if !capability.installed {
+        capability = tauri::async_runtime::block_on(providers::apple_speech::prepare())
+            .map_err(|e| format!("准备 Apple 本地语音识别资源失败：{e}"))?;
+    }
+    if !capability.available || !capability.installed {
+        return Err("macOS 未能准备当前系统语言的本地语音识别资源".into());
+    }
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(16);
+    std::thread::Builder::new()
+        .name("nsh-apple-input".into())
+        .spawn(move || {
+            let mut reader = io::stdin().lock();
+            loop {
+                let mut len = [0u8; 4];
+                if reader.read_exact(&mut len).is_err() {
+                    break;
+                }
+                let n = u32::from_le_bytes(len) as usize;
+                if n > 65536 || n % 2 != 0 {
+                    break;
+                }
+                let mut frame = vec![0u8; n];
+                if reader.read_exact(&mut frame).is_err()
+                    || tx.blocking_send(frame).is_err()
+                    || n == 0
+                {
+                    break;
+                }
+            }
+        })
+        .map_err(|e| e.to_string())?;
+    tauri::async_runtime::block_on(async move {
+        let (mut writer, mut lines, mut child, mut stderr): (
+            Option<DynWriter>,
+            tokio::io::Lines<tokio::io::BufReader<DynReader>>,
+            Option<tokio::process::Child>,
+            Option<tokio::process::ChildStderr>,
+        ) = if providers::apple_speech::uses_development_bundle() {
+            use std::os::unix::fs::PermissionsExt;
+            let socket_dir =
+                std::path::PathBuf::from(format!("/tmp/sayit-asr-{}", std::process::id()));
+            std::fs::create_dir_all(&socket_dir)
+                .map_err(|e| format!("创建 Apple 开发语音目录失败：{e}"))?;
+            let _ = std::fs::set_permissions(&socket_dir, std::fs::Permissions::from_mode(0o700));
+            let short_id = &uuid::Uuid::new_v4().simple().to_string()[..12];
+            let socket_path = socket_dir.join(format!("{short_id}.sock"));
+            let listener = tokio::net::UnixListener::bind(&socket_path)
+                .map_err(|e| format!("创建 Apple 开发语音通道失败：{e}"))?;
+            let _ = std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600));
+            let bundle = providers::apple_speech::development_bundle_path();
+            let output = tokio::process::Command::new("/usr/bin/open")
+                .args(["-n", "-g"])
+                .arg(&bundle)
+                .args(["--args", "--socket"])
+                .arg(&socket_path)
+                .args(["--sample-rate", "16000"])
+                .output()
+                .await
+                .map_err(|e| format!("启动 Apple 开发语音辅助进程失败：{e}"))?;
+            if !output.status.success() {
+                let _ = std::fs::remove_file(&socket_path);
+                return Err(format!(
+                    "启动 Apple 开发语音辅助进程失败：{}",
+                    String::from_utf8_lossy(&output.stderr).trim()
+                ));
+            }
+            let accepted =
+                tokio::time::timeout(Duration::from_secs(15), listener.accept()).await;
+            let _ = std::fs::remove_file(&socket_path);
+            let (stream, _) = accepted
+                .map_err(|_| "等待 Apple 开发语音辅助进程连接超时".to_string())?
+                .map_err(|e| format!("Apple 开发语音辅助进程连接失败：{e}"))?;
+            if let Ok(cred) = stream.peer_cred() {
+                unsafe extern "C" {
+                    fn geteuid() -> u32;
+                }
+                let expected_uid = unsafe { geteuid() };
+                if cred.uid() != expected_uid {
+                    return Err("拒绝非当前用户的 Apple 开发语音连接".into());
+                }
+            }
+            let (reader, writer) = stream.into_split();
+            (
+                Some(Box::new(writer) as DynWriter),
+                tokio::io::BufReader::new(Box::new(reader) as DynReader).lines(),
+                None,
+                None,
+            )
+        } else {
+            let mut cmd = providers::apple_speech::command(16000);
+            let mut proc = cmd
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()
+                .map_err(|e| format!("启动 Apple 语音识别助手失败：{e}"))?;
+            let w = proc
+                .stdin
+                .take()
+                .ok_or_else(|| "Apple 语音识别标准输入不可用".to_string())?;
+            let r = proc
+                .stdout
+                .take()
+                .ok_or_else(|| "无法读取 Apple 语音识别输出".to_string())?;
+            let err = proc.stderr.take();
+            (
+                Some(Box::new(w) as DynWriter),
+                tokio::io::BufReader::new(Box::new(r) as DynReader).lines(),
+                Some(proc),
+                err,
+            )
+        };
+
+        let mut opened = false;
+        let res: Result<(), String> = loop {
+            tokio::select! {
+                frame = rx.recv(), if opened && writer.is_some() => match frame {
+                    Some(bytes) if !bytes.is_empty() => {
+                        let mut f32_bytes = Vec::with_capacity(bytes.len() * 2);
+                        for chunk in bytes.chunks_exact(2) {
+                            let sample = i16::from_le_bytes([chunk[0], chunk[1]]) as f32 / 32768.0;
+                            f32_bytes.extend_from_slice(&sample.to_le_bytes());
+                        }
+                        if let Some(w) = writer.as_mut() {
+                            if let Err(e) = w.write_all(&f32_bytes).await {
+                                break Err(format!("发送音频到 Apple 本地识别失败：{e}"));
+                            }
+                        }
+                    }
+                    _ => {
+                        if let Some(mut w) = writer.take() {
+                            let _ = w.shutdown().await;
+                        }
+                    }
+                },
+                line = lines.next_line() => match line {
+                    Ok(Some(raw)) => {
+                        let Ok(ev) = serde_json::from_str::<serde_json::Value>(&raw) else {
+                            continue;
+                        };
+                        match ev["kind"].as_str().unwrap_or_default() {
+                            "opened" if !opened => {
+                                opened = true;
+                                if let Err(e) = send(Reply::Ready) {
+                                    break Err(e);
+                                }
+                            }
+                            "result" => {
+                                let text = ev["text"].as_str().unwrap_or_default().to_owned();
+                                if !text.is_empty() {
+                                    let is_final = ev["final"].as_bool().unwrap_or(false);
+                                    let reply = if is_final {
+                                        Reply::Final(text)
+                                    } else {
+                                        Reply::Partial(text)
+                                    };
+                                    if let Err(e) = send(reply) {
+                                        break Err(e);
+                                    }
+                                }
+                            }
+                            "finish" => break Ok(()),
+                            "error" => {
+                                let msg = ev["message"]
+                                    .as_str()
+                                    .filter(|s| !s.trim().is_empty())
+                                    .unwrap_or("Apple 系统本地识别失败");
+                                break Err(msg.to_owned());
+                            }
+                            _ => {}
+                        }
+                    }
+                    Ok(None) => {
+                        let mut err_buf = String::new();
+                        if let Some(mut err_pipe) = stderr.take() {
+                            let _ = err_pipe.read_to_string(&mut err_buf).await;
+                        }
+                        let detail = err_buf.trim();
+                        if !detail.is_empty() {
+                            break Err(format!("Apple 语音识别助手异常退出：{detail}"));
+                        }
+                        break Err("Apple 语音识别助手提前结束，未返回完成信号".into());
+                    }
+                    Err(e) => break Err(format!("读取 Apple 本地识别输出失败：{e}")),
+                }
+            }
+        };
+        if let Some(mut proc) = child.take() {
+            let _ = proc.kill().await;
+            let _ = proc.wait().await;
+        }
+        res
+    })
 }
 
 fn interpret_event(e: &serde_json::Value, audio: bool) -> Result<Option<Interpreted>, String> {

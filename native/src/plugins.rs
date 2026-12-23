@@ -481,6 +481,19 @@ impl Manager {
             .count()
     }
 
+    pub(crate) fn update_count_untracked(self) -> usize {
+        let installed = self.installed.get_untracked();
+        let catalog = self.catalog.get_untracked();
+        installed
+            .iter()
+            .filter(|p| {
+                catalog.iter().any(|e| {
+                    e.id == p.id && version::is_newer_model_version(&e.version, &p.version)
+                })
+            })
+            .count()
+    }
+
     pub(crate) fn rescan(self) {
         self.installed.try_set(Vec::new());
         self.dispatch(Packages::Scan);
