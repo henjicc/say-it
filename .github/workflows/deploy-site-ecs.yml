@@ -91,6 +91,102 @@ jobs:
             -e "ssh -i $ssh_dir/deploy_key -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$ssh_dir/known_hosts -o ConnectTimeout=20 -o ServerAliveInterval=15" \
             site/dist/ "${ECS_USER}@${ECS_HOST}:${remote_dir}"
 
+      - name: 刷新 ESA 边缘缓存
+        continue-on-error: true
+        shell: bash
+        env:
+          ESA_ACCESS_KEY_ID: ${{ secrets.ESA_ACCESS_KEY_ID }}
+          ESA_ACCESS_KEY_SECRET: ${{ secrets.ESA_ACCESS_KEY_SECRET }}
+          ESA_SITE_ID: ${{ secrets.ESA_SITE_ID }}
+        run: |
+          node --input-type=module <<'EOF'
+          import crypto from 'node:crypto';
+
+          const accessKeyId = (process.env.ESA_ACCESS_KEY_ID || '').trim();
+          const accessKeySecret = (process.env.ESA_ACCESS_KEY_SECRET || '').trim();
+          const siteId = (process.env.ESA_SITE_ID || '').trim();
+          if (!accessKeyId || !accessKeySecret || !siteId) {
+            console.log('::notice::未配置 ESA 缓存刷新 Secrets，跳过刷新');
+            process.exit(0);
+          }
+
+          const urls = [
+            'https://henjicc.com/t/sayit/',
+            'https://henjicc.com/t/sayit/llms.txt',
+            'https://henjicc.com/t/sayit/robots.txt',
+            'https://henjicc.com/t/sayit/sitemap.xml',
+          ];
+
+          const pct = (s) =>
+            encodeURIComponent(String(s)).replace(
+              /[!'()*]/g,
+              (c) => '%' + c.charCodeAt(0).toString(16).toUpperCase(),
+            );
+
+          const host = 'esa.cn-hangzhou.aliyuncs.com';
+          const query = {
+            Content: JSON.stringify({ Files: urls }),
+            SiteId: siteId,
+            Type: 'file',
+          };
+          const canonicalQuery = Object.entries(query)
+            .map(([k, v]) => [pct(k), pct(v)])
+            .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+            .map(([k, v]) => `${k}=${v}`)
+            .join('&');
+
+          const emptyHash = crypto.createHash('sha256').update('').digest('hex');
+          const acsHeaders = {
+            'x-acs-action': 'PurgeCaches',
+            'x-acs-content-sha256': emptyHash,
+            'x-acs-date': new Date().toISOString().replace(/\.\d{3}Z$/, 'Z'),
+            'x-acs-signature-nonce': crypto.randomUUID(),
+            'x-acs-version': '2024-09-10',
+          };
+          const signedMap = { host, ...acsHeaders };
+          const headerKeys = Object.keys(signedMap).sort();
+          const canonicalHeaders = headerKeys.map((k) => `${k}:${signedMap[k]}\n`).join('');
+          const signedHeaders = headerKeys.join(';');
+          const canonicalRequest = [
+            'POST',
+            '/',
+            canonicalQuery,
+            canonicalHeaders,
+            signedHeaders,
+            emptyHash,
+          ].join('\n');
+          const stringToSign =
+            'ACS3-HMAC-SHA256\n' +
+            crypto.createHash('sha256').update(canonicalRequest, 'utf8').digest('hex');
+          const signature = crypto
+            .createHmac('sha256', accessKeySecret)
+            .update(stringToSign, 'utf8')
+            .digest('hex');
+
+          (async () => {
+            const res = await fetch(`https://${host}/?${canonicalQuery}`, {
+              method: 'POST',
+              headers: {
+                ...acsHeaders,
+                Accept: 'application/json',
+                Authorization: `ACS3-HMAC-SHA256 Credential=${accessKeyId},SignedHeaders=${signedHeaders},Signature=${signature}`,
+              },
+              signal: AbortSignal.timeout(15000),
+            });
+            const text = await res.text();
+            if (!res.ok) {
+              console.error(`ESA PurgeCaches failed (${res.status}): ${text}`);
+              process.exit(1);
+            }
+            const data = JSON.parse(text);
+            console.log(`ESA 缓存刷新已提交：TaskId=${data.TaskId || ''} RequestId=${data.RequestId || ''}`);
+            await new Promise((r) => setTimeout(r, 3000));
+          })().catch((err) => {
+            console.error('ESA PurgeCaches error:', err);
+            process.exit(1);
+          });
+          EOF
+
       - name: 预热 ESA 边缘与静态资源缓存
         continue-on-error: true
         shell: bash
