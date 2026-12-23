@@ -147,3 +147,14 @@ export function detectPlatform(): "mac" | "win" {
   if (/Mac/i.test(ua) && !/iPhone|iPad/i.test(ua)) return "mac";
   return "win";
 }
+
+export async function fetchStarCount(signal?: AbortSignal): Promise<number | null> {
+  try {
+    const res = await fetch(`https://api.github.com/repos/${REPO}`, { signal });
+    if (!res.ok) return null;
+    const count = ((await res.json()) as { stargazers_count?: unknown }).stargazers_count;
+    return typeof count === "number" ? count : null;
+  } catch {
+    return null;
+  }
+}

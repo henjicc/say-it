@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * 「说吧!」官网构建后静态预渲染脚本：
- * 将 React <App /> 预渲染为真实首屏与 9 幕完整语义 HTML 写入 site/dist/index.html，
+ * 将 React <App /> 预渲染为真实全部章节的语义 HTML 写入 site/dist/index.html，
  * 使不执行客户端 JS 的国内搜索引擎与 AI 抓取器直接获取完整产品正文与下载链接。
  */
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -36,7 +36,7 @@ try {
 
   const ssrModule = await import(pathToFileURL(resolve(ssrOutDir, "entry-server.mjs")).href);
   const appHtml = ssrModule.render();
-  if (typeof appHtml !== "string" || !appHtml.includes("说了，就写好了") || !appHtml.includes("SayIt-Polish")) {
+  if (typeof appHtml !== "string" || !appHtml.includes("说话就能打字") || !appHtml.includes("SayIt-Polish")) {
     throw new Error("官网预渲染输出缺少预期核心文案，构建中止");
   }
 
