@@ -199,7 +199,7 @@ pub fn about(s: Studio) -> View {
                 ))
                 .child(
                     view()
-                        .rounded(px(999.))
+                        .rounded(px(4.))
                         .bg(rgb(t.hover))
                         .px(px(6.))
                         .py(px(1.))
@@ -266,7 +266,7 @@ pub fn about_info_section(s: Studio) -> View {
                                 ))
                                 .child(
                                     view()
-                                        .rounded(px(999.))
+                                        .rounded(px(4.))
                                         .bg(rgb(t.hover))
                                         .px(px(6.))
                                         .py(px(1.))

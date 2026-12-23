@@ -1470,36 +1470,33 @@ fn clear_confirm_modal(s: Studio, open: Signal<bool>) -> View {
                         view()
                             .flex_row()
                             .justify_end()
+                            .items_center()
                             .gap(px(8.))
                             .px(px(20.))
                             .py(px(12.))
                             .border_t_1()
                             .border_color(rgb(t.line))
                             .child(
-                                secondary("取消", close).disabled(move || s.lexicon.busy.get()),
-                            )
-                            .child(
-                                action("清除词表", move || {
-                                    clear_now(s, move || {
-                                        open.try_set(false);
-                                    });
-                                })
-                                .h(px(28.))
-                                .bg(rgb(RED))
-                                .hover(move |v| v.bg(rgb(blend(RED, 0, 10))))
-                                .disabled(move || s.lexicon.busy.get())
-                                .child(dynamic(move || {
-                                    line(
+                                danger_hover_dynamic(
+                                    "清除词表",
+                                    move || {
                                         if s.lexicon.busy.get() {
-                                            "正在清除..."
+                                            "正在清除…"
                                         } else {
                                             "清除词表"
-                                        },
-                                        12.5,
-                                        0xffffff,
-                                    )
-                                    .font_weight(FontWeight::MEDIUM)
-                                })),
+                                        }
+                                    },
+                                    move || {
+                                        clear_now(s, move || {
+                                            open.try_set(false);
+                                        });
+                                    },
+                                )
+                                .disabled(move || s.lexicon.busy.get()),
+                            )
+                            .child(
+                                cancel_primary_button("取消", !s.preview, close)
+                                    .disabled(move || s.lexicon.busy.get()),
                             ),
                     ),
             )
@@ -1737,9 +1734,72 @@ pub fn context_tab(s: Studio) -> View {
                     if rendered.is_empty() {
                         line("（未填写，识别时不使用背景文字）", 12.5, t.subtle)
                     } else {
-                        raw_line(rendered, 13., t.muted)
+                        text(rendered)
+                            .font_family(MONO_FONT)
+                            .text_size(px(12.5))
+                            .line_height(nsh_core::LineHeight::Multiple(1.55))
+                            .text_color(rgb(t.muted))
                     }
                 }))),
+        )
+}
+
+fn simple_hotwords_tab(s: Studio) -> View {
+    let t = theme();
+    view()
+        .gap(px(12.))
+        .child(add_bar(s))
+        .child(dynamic(move || {
+            let _rev = s.lexicon.list_rev.get();
+            let snapshot = s.prefs.with_untracked(|p| p.hotwords.clone());
+            if snapshot.is_empty() {
+                return view()
+                    .items_center()
+                    .py(px(28.))
+                    .child(line(
+                        "还没有常用词，输入人名、产品名或专有名词后按回车添加。",
+                        12.5,
+                        t.subtle,
+                    ));
+            }
+            view()
+                .flex_row()
+                .flex_wrap()
+                .gap(px(8.))
+                .children(snapshot.into_iter().enumerate().map(|(idx, item)| {
+                    let word = item.text;
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(4.))
+                        .rounded(px(4.))
+                        .border_1()
+                        .border_color(rgb(t.line))
+                        .bg(t.surface_bg())
+                        .pl(px(8.))
+                        .pr(px(4.))
+                        .py(px(3.))
+                        .child(raw_line(word.clone(), 12.5, t.fg))
+                        .child(
+                            action(&format!("删除 {word}"), move || {
+                                remove_hotword_at(s, idx);
+                            })
+                            .disabled(move || s.lexicon.locking.get())
+                            .w(px(18.))
+                            .h(px(18.))
+                            .px(px(0.))
+                            .rounded(px(4.))
+                            .child(glyph(CLOSE, t.subtle, 11.)),
+                        )
+                }))
+        }))
+        .child(
+            line(
+                "添加常用人名、公司名或专业术语后，语音识别与润色会优先按这些词输出；如需权重调节或云端词表管理，可在专业模式「词库」中查看。",
+                12.,
+                t.subtle,
+            )
+            .line_height(nsh_core::LineHeight::Multiple(1.5)),
         )
 }
 
@@ -1776,7 +1836,7 @@ pub fn persona_modal(s: Studio) -> View {
                 scroll()
                     .flex_1()
                     .min_h(px(0.))
-                    .child(view().px(px(20.)).py(px(16.)).child(hotwords_tab(s)))
+                    .child(view().px(px(20.)).py(px(16.)).child(simple_hotwords_tab(s)))
                     .into_element()
             } else {
                 view()

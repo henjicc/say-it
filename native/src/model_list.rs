@@ -442,7 +442,7 @@ pub fn item(s: Studio, pack: Pack, plan: residency::Recommendation, compact: boo
                                 .border_t_1()
                                 .border_color(rgb(t.line))
                                 .child(
-                                    secondary("确认卸载", move || {
+                                    danger_hover_button("确认卸载", move || {
                                         if uninstalling.get_untracked() {
                                             return;
                                         }
@@ -469,10 +469,9 @@ pub fn item(s: Studio, pack: Pack, plan: residency::Recommendation, compact: boo
                                                 }
                                             }
                                         });
-                                    })
-                                    .hover(|v| v.border_color(rgb(RED))),
+                                    }),
                                 )
-                                .child(button("取消", true, close)),
+                                .child(cancel_primary_button("取消", !s.preview, close)),
                         ),
                 )
                 .into_element()

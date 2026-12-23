@@ -4,7 +4,6 @@ use nsh_core::overlay::{Align, Placement};
 use picker::{Picker, dropdown};
 use templates::{AcpPermissionMode, LIMIT};
 
-pub const VISION_NOTICE: (Page, usize) = (Page::Assistant, 5);
 pub const ACP_BYPASS: (Page, usize) = (Page::Assistant, 6);
 
 const BRAIN: &str = "M12 5a3 3 0 0 0-6 0 4 4 0 0 0-2 6 4 4 0 0 0 1 6 4 4 0 0 0 7 2V5a3 3 0 0 1 6 0 4 4 0 0 1 2 6 4 4 0 0 1-1 6 4 4 0 0 1-7 2M6 5v2m12-2v2M8 13a4 4 0 0 0 4-4 4 4 0 0 0 4 4";
@@ -664,150 +663,33 @@ fn acp_controls(s: Studio, pro: bool) -> View {
 
 pub fn acp_bypass_dialog(s: Studio) -> View {
     let t = theme();
+    let close = move || s.modal.set(None);
     view()
         .gap(px(16.))
-        .child(line(
-            "开启后，Agent 在智能助手问答中执行文件修改、终端命令或其他操作时将跳过所有确认提示。建议仅在受信任的工作目录中使用，或改用「保守」/「自动批准」模式。",
-            13.,
-            t.muted,
-        ))
+        .child(
+            line(
+                "开启后，Agent 在智能助手问答中执行文件修改、终端命令或其他操作时将跳过所有确认提示。建议仅在受信任的工作目录中使用，或改用「保守」/「自动批准」模式。",
+                13.,
+                t.subtle,
+            )
+            .line_height(nsh_core::LineHeight::Multiple(1.6)),
+        )
         .child(
             view()
                 .flex_row()
                 .justify_end()
-                .gap(px(8.))
-                .child(secondary("取消", move || s.modal.set(None)))
-                .child(
-                    action("确认开启 Bypass", move || {
-                        s.modal.set(None);
-                        s.prefs.update(|p| {
-                            p.assistant.acp_permission_mode = AcpPermissionMode::Bypass
-                        });
-                    })
-                    .h(px(28.))
-                    .bg(rgb(RED))
-                    .hover(move |v| v.bg(rgb(blend(RED, 0, 10))))
-                    .child(
-                        line("确认开启 Bypass", 12.5, 0xffffff)
-                            .font_weight(FontWeight::MEDIUM),
-                    ),
-                ),
-        )
-}
-
-pub fn vision_notice_dialog(s: Studio) -> View {
-    let t = theme();
-    let dont_remind = signal(false);
-    let pending = s.pending_vision_switch.get_untracked();
-    let is_switch = pending.is_some();
-    let model_label = pending
-        .as_ref()
-        .map(|(_, _, label)| label.clone())
-        .unwrap_or_else(|| {
-            s.prefs.with_untracked(|p| {
-                p.ask_capabilities()
-                    .map(|c| c.display_label)
-                    .filter(|v| !v.is_empty())
-                    .unwrap_or_else(|| "在线视觉模型".into())
-            })
-        });
-    let main = if is_switch {
-        format!(
-            "当前已开启「提问时允许看屏截图」。切换为支持视觉的 {model_label} 后，提问时会发送当前窗口截图，帮助助手直接看懂屏幕内容。"
-        )
-    } else {
-        format!(
-            "当前智能助手使用的是支持视觉的在线模型 {model_label}。开启后，提问时会发送当前窗口截图，帮助助手直接看懂屏幕内容。"
-        )
-    };
-    let sub = if is_switch {
-        "本机已自动跳过密码框、失焦切换窗口与黑名单软件；如不希望发送截图，可选择下方「切换并关闭截图」。"
-    } else {
-        "本机已自动跳过密码框、失焦切换窗口与黑名单软件，可随时关闭。"
-    };
-    let close = move || {
-        s.pending_vision_switch.set(None);
-        s.modal.set(None);
-    };
-    let pending_disable = pending.clone();
-    let pending_confirm = pending;
-    view()
-        .gap(px(14.))
-        .child(line(main, 13.5, t.fg))
-        .child(line(sub, 12., t.subtle))
-        .child(
-            view()
-                .flex_row()
-                .flex_wrap()
                 .items_center()
-                .justify_between()
                 .gap(px(8.))
-                .pt(px(8.))
+                .pt(px(12.))
                 .border_t_1()
                 .border_color(rgb(t.line))
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(6.))
-                        .child(
-                            checkbox(
-                                "不再提醒",
-                                move || dont_remind.get(),
-                                move || dont_remind.update(|v| *v = !*v),
-                            )
-                            .ml(px(-9.)),
-                        )
-                        .child(
-                            view()
-                                .cursor_pointer()
-                                .on_press(move || dont_remind.update(|v| *v = !*v))
-                                .child(line("不再提醒", 12., t.muted)),
-                        ),
-                )
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(8.))
-                        .child(secondary("取消", close))
-                        .when_some(pending_disable, |v, (key, route_val, _)| {
-                            v.child(secondary("切换并关闭截图", move || {
-                                let key = key.clone();
-                                let route_val = route_val.clone();
-                                s.update_models(|p| {
-                                    p.selection.routes.insert(key, route_val);
-                                    p.assistant.screen_vision_enabled = false;
-                                    p.session_vision_consent = None;
-                                });
-                                close();
-                            }))
-                        })
-                        .child(button(
-                            if is_switch { "确认切换" } else { "确认开启" },
-                            true,
-                            move || {
-                                let remember = dont_remind.get_untracked();
-                                if let Some((key, route_val, _)) = pending_confirm.clone() {
-                                    s.update_models(|p| {
-                                        p.selection.routes.insert(key, route_val);
-                                        if let Some(svc) = p.service(Task::Ask).cloned() {
-                                            p.grant_vision_consent(&svc, remember);
-                                            p.assistant.screen_vision_enabled = true;
-                                        }
-                                    });
-                                } else {
-                                    s.prefs.update(|p| {
-                                        if let Some(svc) = p.service(Task::Ask).cloned() {
-                                            p.grant_vision_consent(&svc, remember);
-                                            p.assistant.screen_vision_enabled = true;
-                                        }
-                                    });
-                                }
-                                close();
-                            },
-                        )),
-                ),
+                .child(danger_hover_button("确认开启 Bypass", move || {
+                    s.modal.set(None);
+                    s.prefs.update(|p| {
+                        p.assistant.acp_permission_mode = AcpPermissionMode::Bypass
+                    });
+                }))
+                .child(cancel_primary_button("取消", !s.preview, close)),
         )
 }
 
@@ -909,8 +791,29 @@ pub fn controls(s: Studio, tab: usize, pro: bool) -> View {
                                     p.session_vision_consent = None;
                                 });
                             } else if supports_vision && !consented {
-                                s.pending_vision_switch.set(None);
-                                s.modal.set(Some(VISION_NOTICE));
+                                let dismissed = s.prefs.with_untracked(|p| {
+                                    p.assistant.screen_vision_notice_dismissed
+                                });
+                                if dismissed {
+                                    s.prefs.update(|p| {
+                                        if let Some(svc) = p.service(Task::Ask).cloned() {
+                                            p.grant_vision_consent(&svc, true);
+                                            p.assistant.screen_vision_enabled = true;
+                                        }
+                                    });
+                                } else {
+                                    let label = s.prefs.with_untracked(|p| {
+                                        p.service(Task::Ask)
+                                            .map(|svc| svc.title())
+                                            .unwrap_or_else(|| "在线视觉模型".into())
+                                    });
+                                    s.pending_screen_notice.set(Some(
+                                        crate::context_panel::PendingScreenNotice::AssistantVisionToggle {
+                                            model_label: label,
+                                        },
+                                    ));
+                                    s.modal.set(Some(crate::context_panel::NOTICE));
+                                }
                             } else if supports_vision {
                                 s.prefs
                                     .update(|p| p.assistant.screen_vision_enabled = true);

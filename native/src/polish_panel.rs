@@ -599,7 +599,6 @@ impl Manager {
     }
 
     fn confirm(self, pending: Confirm) -> AnyElement {
-        let t = theme();
         let (title, description, button_label) = self.read(|c| match pending {
             Confirm::Delete(i) => {
                 let mut body =
@@ -630,69 +629,41 @@ impl Manager {
             ),
         });
         let close = move || self.pending.set(None);
-        overlay()
-            .on_cancel(close)
-            .absolute()
-            .inset(px(0.))
-            .items_center()
-            .justify_center()
-            .child(
-                view()
-                    .absolute()
-                    .inset(px(0.))
-                    .bg(rgba(0x00000048))
-                    .on_press(close),
-            )
-            .child(
-                view()
-                    .w(px(400.))
-                    .max_w(relative(0.9))
-                    .rounded(px(10.))
-                    .p(px(18.))
-                    .gap(px(15.))
-                    .bg(rgb(t.overlay))
-                    .shadow(menu_shadow())
-                    .child(line(title, 15., t.fg).font_weight(FontWeight::SEMIBOLD))
-                    .child(line(description, 13., t.fg))
-                    .child(
-                        view()
-                            .flex_row()
-                            .justify_end()
-                            .gap(px(8.))
-                            .child(secondary("取消", close))
-                            .child(button(button_label, true, move || {
-                                close();
-                                let mut removed_id: Option<String> = None;
-                                self.edit(|c| match pending {
-                                    Confirm::Delete(i) => {
-                                        removed_id = c.items.get(i).map(|t| t.id.clone());
-                                        self.select(c.remove(i));
-                                    }
-                                    Confirm::Purge(i) => {
-                                        removed_id =
-                                            c.trash.get(i).map(|t| t.template.id.clone());
-                                        c.trash.remove(i);
-                                    }
-                                    Confirm::Reset(i) => {
-                                        if let Some(original) = c.original(i) {
-                                            c.items[i] = original.clone()
-                                        }
-                                    }
-                                });
-                                if let Some(tid) = removed_id {
-                                    self.s.prefs.update(|p| {
-                                        for prof in &mut p.profiles {
-                                            if prof.smart_template_id.as_deref() == Some(tid.as_str())
-                                            {
-                                                prof.smart_template_id = None;
-                                            }
-                                        }
-                                    });
-                                }
-                            })),
-                    ),
-            )
-            .into_element()
+        confirm_modal_overlay(
+            title,
+            description,
+            button_label,
+            true,
+            move || {
+                close();
+                let mut removed_id: Option<String> = None;
+                self.edit(|c| match pending {
+                    Confirm::Delete(i) => {
+                        removed_id = c.items.get(i).map(|t| t.id.clone());
+                        self.select(c.remove(i));
+                    }
+                    Confirm::Purge(i) => {
+                        removed_id = c.trash.get(i).map(|t| t.template.id.clone());
+                        c.trash.remove(i);
+                    }
+                    Confirm::Reset(i) => {
+                        if let Some(original) = c.original(i) {
+                            c.items[i] = original.clone()
+                        }
+                    }
+                });
+                if let Some(tid) = removed_id {
+                    self.s.prefs.update(|p| {
+                        for prof in &mut p.profiles {
+                            if prof.smart_template_id.as_deref() == Some(tid.as_str()) {
+                                prof.smart_template_id = None;
+                            }
+                        }
+                    });
+                }
+            },
+            close,
+        )
     }
 }
 pub fn dialog(s: Studio) -> View {

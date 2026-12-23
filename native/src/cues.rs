@@ -567,10 +567,32 @@ pub fn sound(s: Studio, pro: bool) -> View {
                         .min_w(px(0.))
                         .truncate()
                 }))
+                .when(!pro, |v| {
+                    v.child(
+                        button("试听", false, move || {
+                            if s.preview {
+                                return;
+                            }
+                            let id = s.prefs.with_untracked(|p| p.cues.tones[0].clone());
+                            if id == "none" {
+                                s.message.set("当前开始提示音已设为无".into());
+                                return;
+                            }
+                            let dir = directory();
+                            if let Err(err) = play(dir.as_deref(), &id, 0) {
+                                s.message.set(err);
+                            }
+                        })
+                        .h(px(26.)),
+                    )
+                })
                 .child(
                     secondary(
-                        if pro { "选择…" } else { "更换音色…" },
-                        move || s.modal.set(Some((Page::Settings, 2))),
+                        if pro { "选择…" } else { "设置…" },
+                        move || {
+                            s.modal
+                                .set(Some((Page::Settings, if pro { 2 } else { 3 })))
+                        },
                     )
                     .h(px(26.)),
                 );
@@ -580,27 +602,29 @@ pub fn sound(s: Studio, pro: bool) -> View {
                 row(if pro { "提示音" } else { "当前音色" }, buttons)
             }
         }))
-        .child(toggle(
-            "保持音频输出",
-            move || hold.get(),
-            move || s.prefs.update(|p| p.cues.hold = !p.cues.hold),
-        ))
-        .child(
-            dropdown(s, Picker::CueHold)
-                .disabled(move || !hold.get())
-                .opacity(move || if hold.get() { 1. } else { 0.5_f32 }),
-        )
-        .child(dynamic(move || {
-            if enabled.get() && hold.get() && s.prefs.with(|p| p.cues.minutes == 0) {
-                view().child(line(
-                    "一直保持时，系统不会自动睡眠，蓝牙耳机也不会待机。",
-                    12.,
-                    t.muted,
-                ))
-            } else {
-                view()
-            }
-        }))
+        .when(pro, |v| {
+            v.child(toggle(
+                "保持音频输出",
+                move || hold.get(),
+                move || s.prefs.update(|p| p.cues.hold = !p.cues.hold),
+            ))
+            .child(
+                dropdown(s, Picker::CueHold)
+                    .disabled(move || !hold.get())
+                    .opacity(move || if hold.get() { 1. } else { 0.5_f32 }),
+            )
+            .child(dynamic(move || {
+                if enabled.get() && hold.get() && s.prefs.with(|p| p.cues.minutes == 0) {
+                    view().child(line(
+                        "一直保持时，系统不会自动睡眠，蓝牙耳机也不会待机。",
+                        12.,
+                        t.muted,
+                    ))
+                } else {
+                    view()
+                }
+            }))
+        })
 }
 
 pub fn picker(s: Studio) -> View {

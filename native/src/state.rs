@@ -414,6 +414,12 @@ impl Drop for ActiveTask {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToastTone {
+    Info,
+    Err,
+}
+
 #[derive(Clone, Copy)]
 pub struct Studio {
     pub page: Signal<Page>,
@@ -451,11 +457,13 @@ pub struct Studio {
     job_tab: Stored<usize>,
     pub trials: [crate::template_panel::Trial; 3],
     pub trial: Signal<Option<usize>>,
-    pub pending_vision_switch: Signal<Option<(String, String, String)>>,
     pub pending_screen_notice: Signal<Option<crate::context_panel::PendingScreenNotice>>,
     pub shortcut_conflict: Signal<Option<String>>,
-    /// 模型显示开关隐藏后的「撤销」提示动作：(asr_visibility_key, display_label)。
-    pub toast_undo: Signal<Option<(String, String)>>,
+    /// 显式 Toast 样式，按当前消息文本匹配，避免旧状态串扰直接写入 `s.message` 的普通提示。
+    pub toast_tone: Signal<Option<(String, ToastTone)>>,
+    /// 通用 Toast 动作回调 `(关联消息文本, 按钮文案, 回调)`，替代硬编码的撤销状态。
+    pub toast_action: Stored<Option<(String, String, Arc<dyn Fn() + Send + Sync>)>>,
+    pub init_error: Stored<Option<String>>,
     pub pending_ocr_switch: Signal<Option<(String, String, String)>>,
     pub renaming_speaker: Signal<Option<String>>,
     pub active_custom_provider: Signal<Option<String>>,
@@ -1004,7 +1012,7 @@ impl Studio {
     }
     pub fn new(persist: bool) -> Self {
         let message = signal(String::new());
-        let (prefs, can_save) = crate::settings::preferences(persist, message);
+        let (prefs, can_save, init_error) = crate::settings::preferences(persist, message);
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let installed = signal(crate::engine::Models {
             speech: [false; crate::application::SpeechModel::ALL.len()],
@@ -1048,10 +1056,11 @@ impl Studio {
             job_tab: stored(0),
             trials: std::array::from_fn(crate::template_panel::Trial::new),
             trial: signal(None),
-            pending_vision_switch: signal(None),
             pending_screen_notice: signal(None),
             shortcut_conflict: signal(None),
-            toast_undo: signal(None),
+            toast_tone: signal(None),
+            toast_action: stored(None),
+            init_error: stored(init_error),
             pending_ocr_switch: signal(None),
             renaming_speaker: signal(None),
             active_custom_provider: signal(None),
@@ -1493,7 +1502,6 @@ impl Studio {
     }
 
     pub fn clear_modal_state(self) {
-        self.pending_vision_switch.set(None);
         self.pending_screen_notice.set(None);
         self.shortcut_conflict.set(None);
         self.renaming_speaker.set(None);
@@ -1528,6 +1536,26 @@ impl Studio {
     pub fn go(self, page: Page) {
         self.try_go(page);
     }
+    pub fn show_toast(self, text: impl Into<String>, tone: ToastTone) {
+        let msg = text.into();
+        self.toast_action.replace(None);
+        self.toast_tone.set(Some((msg.clone(), tone)));
+        self.message.set(msg);
+    }
+    pub fn show_toast_with_action(
+        self,
+        text: impl Into<String>,
+        tone: ToastTone,
+        label: impl Into<String>,
+        action: impl Fn() + Send + Sync + 'static,
+    ) {
+        let msg = text.into();
+        self.toast_action
+            .replace(Some((msg.clone(), label.into(), Arc::new(action))));
+        self.toast_tone.set(Some((msg.clone(), tone)));
+        self.message.set(msg);
+    }
+
     pub fn try_go(self, page: Page) -> bool {
         if self.resetting.get_untracked() || self.prefs.with_untracked(|p| p.needs_setup) {
             return false;

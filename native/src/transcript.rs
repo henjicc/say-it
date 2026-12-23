@@ -86,7 +86,9 @@ pub fn rename_speaker_dialog(s: Studio) -> View {
                 .items_center()
                 .justify_end()
                 .gap(px(8.))
-                .pt(px(4.))
+                .pt(px(12.))
+                .border_t_1()
+                .border_color(rgb(t.line))
                 .child(secondary("取消", close))
                 .child(button("确定", true, commit)),
         )

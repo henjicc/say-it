@@ -2486,7 +2486,7 @@ pub fn data_dir_dialog(
                         .flex_row()
                         .items_center()
                         .justify_between()
-                        .child(line("目标位置", 12.5, t.muted).font_weight(FontWeight::MEDIUM))
+                        .child(line("目录路径", 12.5, t.muted).font_weight(FontWeight::MEDIUM))
                         .child(
                             view()
                                 .flex_row()
@@ -2510,7 +2510,7 @@ pub fn data_dir_dialog(
                                     },
                                 ))
                                 .child(
-                                    secondary("浏览…", move || {
+                                    secondary("浏览文件夹", move || {
                                         if s.preview || busy.get_untracked() {
                                             return;
                                         }
@@ -2554,7 +2554,7 @@ pub fn data_dir_dialog(
                 .px(px(12.))
                 .py(px(9.))
                 .gap(px(4.))
-                .child(line("实际将使用目录", 12., t.accent).font_weight(FontWeight::MEDIUM))
+                .child(line("实际将存放在：", 12., t.accent).font_weight(FontWeight::MEDIUM))
                 .child(dynamic(move || {
                     let preview = status.with(|st| preview_target_root(&draft.get(), &st.default_root));
                     text(if preview.is_empty() { "—".into() } else { preview })
@@ -2576,7 +2576,11 @@ pub fn data_dir_dialog(
             view()
                 .flex_row()
                 .justify_end()
+                .items_center()
                 .gap(px(8.))
+                .pt(px(12.))
+                .border_t_1()
+                .border_color(rgb(t.line))
                 .child(dynamic(move || {
                     if busy.get() {
                         let cancel_btn = cancel_for_btn.clone();
@@ -2596,7 +2600,7 @@ pub fn data_dir_dialog(
                     }
                 }))
                 .child(
-                    button("确认更改", true, move || {
+                    button("确定使用此目录", true, move || {
                         if busy.get_untracked() {
                             return;
                         }
@@ -4978,14 +4982,18 @@ pub fn content_diag_dialog(s: Studio) -> View {
     view()
         .gap(px(16.))
         .child(
-            line("临时正文日志会记录输入文本，可能包含隐私内容。确定开启 30 分钟吗？", 14., t.muted)
+            line("临时正文日志会记录输入文本，可能包含隐私内容。确定开启 30 分钟吗？", 13.5, t.subtle)
                 .line_height(nsh_core::LineHeight::Multiple(1.6)),
         )
         .child(
             view()
                 .flex_row()
                 .justify_end()
+                .items_center()
                 .gap(px(8.))
+                .pt(px(12.))
+                .border_t_1()
+                .border_color(rgb(t.line))
                 .child(secondary("取消", close))
                 .child(button("开启 30 分钟", true, move || {
                     s.content_diag_until
@@ -5001,38 +5009,35 @@ pub fn clear_logs_dialog(s: Studio) -> View {
     view()
         .gap(px(16.))
         .child(
-            line("将清空测试版全部诊断日志，包括正文日志。此操作不可撤销。", 14., t.muted)
+            line("将清空测试版全部诊断日志，包括正文日志。此操作不可撤销。", 13.5, t.subtle)
                 .line_height(nsh_core::LineHeight::Multiple(1.6)),
         )
         .child(
             view()
                 .flex_row()
                 .justify_end()
+                .items_center()
                 .gap(px(8.))
-                .child(secondary("取消", close))
-                .child(
-                    action("清空日志", move || {
-                        close();
-                        if s.preview {
-                            return;
-                        }
-                        if let Some(root) = effective_data_dir() {
-                            match clear_diagnostic_logs(&root) {
-                                Ok(_) => {
-                                    s.content_diag_until.set(None);
-                                    s.diag_log.set(Vec::new());
-                                    s.message.set("诊断日志已清空".into());
-                                }
-                                Err(err) => s.message.set(err),
+                .pt(px(12.))
+                .border_t_1()
+                .border_color(rgb(t.line))
+                .child(danger_hover_button("清空日志", move || {
+                    close();
+                    if s.preview {
+                        return;
+                    }
+                    if let Some(root) = effective_data_dir() {
+                        match clear_diagnostic_logs(&root) {
+                            Ok(_) => {
+                                s.content_diag_until.set(None);
+                                s.diag_log.set(Vec::new());
+                                s.message.set("诊断日志已清空".into());
                             }
+                            Err(err) => s.message.set(err),
                         }
-                    })
-                    .h(px(30.))
-                    .px(px(14.))
-                    .rounded(px(6.))
-                    .bg(rgb(RED))
-                    .child(line("清空日志", 13., 0xffffff)),
-                ),
+                    }
+                }))
+                .child(cancel_primary_button("取消", !s.preview, close)),
         )
 }
 
@@ -5047,7 +5052,7 @@ pub fn reset_data_dialog(s: Studio) -> View {
     view()
         .gap(px(16.))
         .child(
-            line("将清空测试版设置、历史记录、已安装插件和本地模型等全部本地数据，恢复到刚安装时的状态；已保存的 API 密钥/凭据与正式版数据不受影响。此操作不可撤销。", 14., t.muted)
+            line("将清空测试版设置、历史记录、已安装插件和本地模型等全部本地数据，恢复到刚安装时的状态；已保存的 API 密钥/凭据与正式版数据不受影响。此操作不可撤销。", 13.5, t.subtle)
                 .line_height(nsh_core::LineHeight::Multiple(1.6)),
         )
         .child(when(
@@ -5063,101 +5068,105 @@ pub fn reset_data_dialog(s: Studio) -> View {
             view()
                 .flex_row()
                 .justify_end()
+                .items_center()
                 .gap(px(8.))
+                .pt(px(12.))
+                .border_t_1()
+                .border_color(rgb(t.line))
                 .child(
-                    action("确认重置", move || {
-                        if s.resetting.get_untracked() {
-                            return;
-                        }
-                        if s.preview {
-                            close();
-                            return;
-                        }
-                        if let Some(reason) = migration_blocker(s) {
-                            err_msg.set(reason.into());
-                            return;
-                        }
-                        let (Some(default_root), Some(active_root)) =
-                            (nsh_core::element::data_dir(), effective_data_dir())
-                        else {
-                            err_msg.set("无法定位测试版数据目录".into());
-                            return;
-                        };
-                        // 重置开始前立即作废并取消在途云端热词同步及防抖定时器，避免异步重置窗口内写回旧配置。
-                        crate::lexicon_panel::invalidate_binding(s, true);
-                        s.resetting.set(true);
-                        err_msg.set(String::new());
-                        spawn(async move {
-                            // 重置前必须关闭插件登录窗口与输入法服务，并排空 MCP 异步写队列，避免旧数据回写磁盘或复活回内存。
-                            s.pause_and_drain_mcp().await;
-                            s.plugins.close_login_and_wait(None).await;
-                            #[cfg(windows)]
-                            s.ime.stop_and_wait().await;
-                            let res = nsh_core::element::blocking(move || {
-                                reset_isolated_test_data(&default_root, &active_root)
-                            })
-                            .await
-                            .map_err(|e| e.to_string())
-                            .and_then(|r| r);
-                            match res {
-                                Ok(()) => {
-                                    let fresh = crate::settings::fresh_install_preferences(true);
-                                    nsh_core::storage::Storage::remove_item("preferences");
-                                    s.history.reset_all();
-                                    let save_res = crate::settings::save(&fresh);
-                                    let models = engine::Models::detect(&fresh);
-                                    // 无论偏好落盘是否成功，都必须先刷新内存态再恢复 MCP，避免旧内存偏好/过滤规则回写已清空目录。
-                                    s.prefs.set(fresh);
-                                    crate::lexicon_panel::invalidate_binding(s, true);
-                                    s.plugins.rescan();
-                                    s.plugins.refresh_catalog(s);
-                                    s.downloads.refresh_extra();
-                                    s.installed.set(models);
-                                    s.developer.set(false);
-                                    s.diag_log.set(Vec::new());
-                                    s.content_diag_until.set(None);
-                                    s.update_check.set(UpdateSnapshot::default());
-                                    s.lexicon.proposal.set(None);
-                                    s.resetting.set(false);
-                                    if let Some(v) = s.data_root_rev.try_get() {
-                                        let _ = s.data_root_rev.try_set(v.wrapping_add(1));
-                                    }
-                                    s.resume_mcp(true);
-                                    s.finish_exit();
-                                    if let Err(storage_err) = save_res {
-                                        err_msg.try_set(format!(
-                                            "磁盘数据已清理，但重置偏好写入失败：{storage_err}"
-                                        ));
-                                    } else {
-                                        s.modal.set(None);
-                                        s.message.set("测试版本地数据已重置".into());
-                                    }
-                                }
-                                Err(err) => {
-                                    s.resetting.set(false);
-                                    s.resume_mcp(false);
-                                    s.finish_exit();
-                                    err_msg.try_set(format!("重置失败：{err}"));
-                                }
+                    danger_hover_dynamic(
+                        "确认重置",
+                        move || {
+                            if s.resetting.get() {
+                                "正在重置…"
+                            } else {
+                                "确认重置"
                             }
-                        });
-                    })
-                    .h(px(30.))
-                    .px(px(14.))
-                    .rounded(px(6.))
-                    .bg(rgb(t.err))
-                    .hover(move |v| v.bg(rgb(blend(t.err, 0, 12))))
-                    .disabled(move || s.resetting.get())
-                    .child(dynamic(move || {
-                        line(
-                            if s.resetting.get() { "正在重置…" } else { "确认重置" },
-                            13.,
-                            0xffffff,
-                        )
-                        .font_weight(FontWeight::MEDIUM)
-                    })),
+                        },
+                        move || {
+                            if s.resetting.get_untracked() {
+                                return;
+                            }
+                            if s.preview {
+                                close();
+                                return;
+                            }
+                            if let Some(reason) = migration_blocker(s) {
+                                err_msg.set(reason.into());
+                                return;
+                            }
+                            let (Some(default_root), Some(active_root)) =
+                                (nsh_core::element::data_dir(), effective_data_dir())
+                            else {
+                                err_msg.set("无法定位测试版数据目录".into());
+                                return;
+                            };
+                            // 重置开始前立即作废并取消在途云端热词同步及防抖定时器，避免异步重置窗口内写回旧配置。
+                            crate::lexicon_panel::invalidate_binding(s, true);
+                            s.resetting.set(true);
+                            err_msg.set(String::new());
+                            spawn(async move {
+                                // 重置前必须关闭插件登录窗口与输入法服务，并排空 MCP 异步写队列，避免旧数据回写磁盘或复活回内存。
+                                s.pause_and_drain_mcp().await;
+                                s.plugins.close_login_and_wait(None).await;
+                                #[cfg(windows)]
+                                s.ime.stop_and_wait().await;
+                                let res = nsh_core::element::blocking(move || {
+                                    reset_isolated_test_data(&default_root, &active_root)
+                                })
+                                .await
+                                .map_err(|e| e.to_string())
+                                .and_then(|r| r);
+                                match res {
+                                    Ok(()) => {
+                                        let fresh = crate::settings::fresh_install_preferences(true);
+                                        nsh_core::storage::Storage::remove_item("preferences");
+                                        s.history.reset_all();
+                                        let save_res = crate::settings::save(&fresh);
+                                        let models = engine::Models::detect(&fresh);
+                                        // 无论偏好落盘是否成功，都必须先刷新内存态再恢复 MCP，避免旧内存偏好/过滤规则回写已清空目录。
+                                        s.prefs.set(fresh);
+                                        crate::lexicon_panel::invalidate_binding(s, true);
+                                        s.plugins.rescan();
+                                        s.plugins.refresh_catalog(s);
+                                        s.downloads.refresh_extra();
+                                        s.installed.set(models);
+                                        s.developer.set(false);
+                                        s.diag_log.set(Vec::new());
+                                        s.content_diag_until.set(None);
+                                        s.update_check.set(UpdateSnapshot::default());
+                                        s.lexicon.proposal.set(None);
+                                        s.resetting.set(false);
+                                        if let Some(v) = s.data_root_rev.try_get() {
+                                            let _ = s.data_root_rev.try_set(v.wrapping_add(1));
+                                        }
+                                        s.resume_mcp(true);
+                                        s.finish_exit();
+                                        if let Err(storage_err) = save_res {
+                                            err_msg.try_set(format!(
+                                                "磁盘数据已清理，但重置偏好写入失败：{storage_err}"
+                                            ));
+                                        } else {
+                                            s.modal.set(None);
+                                            s.message.set("测试版本地数据已重置".into());
+                                        }
+                                    }
+                                    Err(err) => {
+                                        s.resetting.set(false);
+                                        s.resume_mcp(false);
+                                        s.finish_exit();
+                                        err_msg.try_set(format!("重置失败：{err}"));
+                                    }
+                                }
+                            });
+                        },
+                    )
+                    .disabled(move || s.resetting.get()),
                 )
-                .child(secondary("取消", close).disabled(move || s.resetting.get())),
+                .child(
+                    cancel_primary_button("取消", !s.preview, close)
+                        .disabled(move || s.resetting.get()),
+                ),
         )
 }
 

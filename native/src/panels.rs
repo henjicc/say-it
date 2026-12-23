@@ -2191,19 +2191,47 @@ pub fn more(s: Studio) -> View {
                         .gap(px(8.))
                         .items_center()
                         .when_some(crate::shortcuts::assistant_label(s, i), |v, key| {
-                            v.child(line(key, 11., t.muted))
-                        })
-                        .when(i == 3, |v| {
                             v.child(
                                 view()
-                                    .border_1()
-                                    .border_color(rgb(t.line))
                                     .rounded(px(4.))
-                                    .bg(rgb(t.bg))
+                                    .border_1()
+                                    .border_color(rgb(t.edge))
+                                    .bg(t.surface_bg())
                                     .px(px(6.))
-                                    .py(px(2.))
-                                    .child(line("需插件", 11., t.subtle)),
+                                    .py(px(1.5))
+                                    .child(
+                                        text(key)
+                                            .font_family(MONO_FONT)
+                                            .text_size(px(11.))
+                                            .text_color(rgb(t.muted)),
+                                    ),
                             )
+                        })
+                        .when(i == 3, |v| {
+                            v.child(dynamic(move || {
+                                if s.interpreting.active.get() {
+                                    return view()
+                                        .border_1()
+                                        .border_color(rgb(blend(t.bg, t.success, 32)))
+                                        .rounded(px(4.))
+                                        .bg(rgb(blend(t.bg, t.success, 14)))
+                                        .px(px(6.))
+                                        .py(px(2.))
+                                        .child(line("进行中", 11., t.success));
+                                }
+                                let installed = crate::interpret::installed(s);
+                                if !installed {
+                                    return view()
+                                        .border_1()
+                                        .border_color(rgb(t.line))
+                                        .rounded(px(4.))
+                                        .bg(t.surface_bg())
+                                        .px(px(6.))
+                                        .py(px(2.))
+                                        .child(line("需插件", 11., t.subtle));
+                                }
+                                view()
+                            }))
                         })
                         .child(glyph(NEXT, t.faint, 16.)),
                 ),

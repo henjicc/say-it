@@ -35,7 +35,7 @@ pub(crate) fn key_url_for(id: &str) -> Option<&'static str> {
         "llm-minimax" => Some("https://platform.minimaxi.com/console/access?tab=api-keys"),
         "openai" => Some("https://platform.openai.com/api-keys"),
         "anthropic" => Some("https://platform.claude.com/settings/keys"),
-        "kimi" => Some("https://platform.kimi.com/console/api-keys"),
+        "kimi" | "llm-kimi" => Some("https://platform.kimi.com/console/api-keys"),
         "ppio" => Some("https://ppio.com/settings/key-management"),
         "open_router" => Some("https://openrouter.ai/settings/keys"),
         _ => None,
@@ -482,8 +482,19 @@ fn model_row(s: Studio, m: &'static cloud::registry::ModelInfo) -> View {
                             p.asr_visibility.insert(m.id.clone(), next);
                         });
                         if !next {
-                            s.toast_undo.set(Some((m.id.clone(), m.label.clone())));
-                            s.message.set(format!("已隐藏 {}", m.label));
+                            let undo_key = m.id.clone();
+                            s.show_toast_with_action(
+                                format!("已隐藏 {}", m.label),
+                                crate::state::ToastTone::Info,
+                                "撤销",
+                                move || {
+                                    let k = undo_key.clone();
+                                    s.update_models(|p| {
+                                        p.asr_visibility.insert(k, true);
+                                        p.sync_provider_services();
+                                    });
+                                },
+                            );
                         }
                     }
                 },
@@ -1205,8 +1216,18 @@ fn llm_group(
                                     } else {
                                         format!("已隐藏 {label_undo}")
                                     };
-                                    s.toast_undo.set(Some((key_undo, label_undo)));
-                                    s.message.set(msg);
+                                    s.show_toast_with_action(
+                                        msg,
+                                        crate::state::ToastTone::Info,
+                                        "撤销",
+                                        move || {
+                                            let k = key_undo.clone();
+                                            s.update_models(|p| {
+                                                p.asr_visibility.insert(k, true);
+                                                p.sync_provider_services();
+                                            });
+                                        },
+                                    );
                                 }
                             },
                         )
@@ -1571,11 +1592,19 @@ pub fn panel(s: Studio, tab: usize, all: bool) -> View {
                                                             .insert(m.id.into(), value);
                                                     });
                                                     if !value {
-                                                        s.toast_undo.set(Some((
-                                                            m.id.into(),
-                                                            m.label.into(),
-                                                        )));
-                                                        s.message.set(format!("已隐藏 {}", m.label));
+                                                        let undo_key = m.id.to_owned();
+                                                        s.show_toast_with_action(
+                                                            format!("已隐藏 {}", m.label),
+                                                            crate::state::ToastTone::Info,
+                                                            "撤销",
+                                                            move || {
+                                                                let k = undo_key.clone();
+                                                                s.update_models(|p| {
+                                                                    p.asr_visibility.insert(k, true);
+                                                                    p.sync_provider_services();
+                                                                });
+                                                            },
+                                                        );
                                                     }
                                                 })
                                                 .disabled(disabled),
@@ -1642,8 +1671,19 @@ pub fn panel(s: Studio, tab: usize, all: bool) -> View {
                                             });
                                             if !next {
                                                 let lbl = lbl_for_cb.clone();
-                                                s.toast_undo.set(Some((mid_slot.get(), lbl.clone())));
-                                                s.message.set(format!("已隐藏 {lbl}"));
+                                                let undo_key = mid_slot.get();
+                                                s.show_toast_with_action(
+                                                    format!("已隐藏 {lbl}"),
+                                                    crate::state::ToastTone::Info,
+                                                    "撤销",
+                                                    move || {
+                                                        let k = undo_key.clone();
+                                                        s.update_models(|p| {
+                                                            p.asr_visibility.insert(k, true);
+                                                            p.sync_provider_services();
+                                                        });
+                                                    },
+                                                );
                                             }
                                         })
                                         .disabled(disabled)
@@ -2561,8 +2601,18 @@ pub fn llm_picker_dialog(s: Studio) -> View {
                                         } else {
                                             format!("已隐藏 {lbl_undo}")
                                         };
-                                        s.toast_undo.set(Some((key_undo, lbl_undo)));
-                                        s.message.set(msg);
+                                        s.show_toast_with_action(
+                                            msg,
+                                            crate::state::ToastTone::Info,
+                                            "撤销",
+                                            move || {
+                                                let k = key_undo.clone();
+                                                s.update_models(|p| {
+                                                    p.asr_visibility.insert(k, true);
+                                                    p.sync_provider_services();
+                                                });
+                                            },
+                                        );
                                     }
                                 })
                             })
@@ -2640,8 +2690,9 @@ pub fn remove_provider_dialog(s: Studio) -> View {
                     .pt(px(12.))
                     .border_t_1()
                     .border_color(rgb(t.line))
-                    .child(
-                        secondary(if is_builtin { "移除" } else { "删除" }, move || {
+                    .child(danger_hover_button(
+                        if is_builtin { "移除" } else { "删除" },
+                        move || {
                             if is_builtin {
                                 s.update_models(|p| {
                                     if !p.hidden_builtin_providers.iter().any(|h| h == &cid_confirm) {
@@ -2706,10 +2757,9 @@ pub fn remove_provider_dialog(s: Studio) -> View {
                             }
                             s.pending_remove_provider.set(None);
                             s.modal.set(None);
-                        })
-                        .hover(|v| v.border_color(rgb(RED))),
-                    )
-                    .child(button("取消", true, move || {
+                        },
+                    ))
+                    .child(cancel_primary_button("取消", !s.preview, move || {
                         s.pending_remove_provider.set(None);
                         s.modal.set(None);
                     })),

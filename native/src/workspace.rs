@@ -49,25 +49,30 @@ pub fn workspace(s: Studio) -> View {
     );
     let short = computed(move || s.width.get() < 820.);
     let drag_sayit = signal(false);
-    let update_card_dismissed = signal(false);
-    // 自动 3.2 秒消退普通提示，报错保留至手动关闭（对齐 ui/src/components/ui/Toast.tsx）。
+    let settings_btn_ref = element_ref();
+    // 自动 3 秒消退普通提示，报错保留至手动关闭（对齐 ui/src/components/ui/Toast.tsx）。
     let toast_gen = stored(0u64);
     effect(move || {
         let msg = s.message.get();
         if msg.is_empty() {
             return;
         }
-        let is_err = is_error_toast(&msg);
+        let is_err = match s.toast_tone.get_untracked() {
+            Some((ref m, crate::state::ToastTone::Err)) if m == &msg => true,
+            Some((ref m, crate::state::ToastTone::Info)) if m == &msg => false,
+            _ => is_error_toast(&msg),
+        };
         let gen_now = toast_gen.with(|g| {
             *g = g.wrapping_add(1);
             *g
         });
         if !is_err {
             spawn(async move {
-                timer(std::time::Duration::from_millis(3200)).await;
+                timer(std::time::Duration::from_millis(3000)).await;
                 if toast_gen.get() == gen_now {
                     let _ = s.message.try_set(String::new());
-                    let _ = s.toast_undo.try_set(None);
+                    let _ = s.toast_tone.try_set(None);
+                    s.toast_action.replace(None);
                 }
             });
         }
@@ -134,11 +139,15 @@ pub fn workspace(s: Studio) -> View {
         })
         .child(dynamic(move || {
             crate::i18n::set_active(locale.get());
-            nsh_core::element::provide_context(Theme::resolve(palette.get(), dark()));
-            let t = theme();
             let (glass_on, glass_tint, _) = glass.get();
+            nsh_core::element::provide_context(Theme::resolve_with_glass(
+                palette.get(),
+                dark(),
+                glass_on,
+            ));
+            let t = theme();
             let root_bg = if glass_on {
-                let alpha = ((glass_tint.clamp(0, 40) as u32 * 255) / 100).max(0x52);
+                let alpha = (glass_tint.clamp(0, 40) as u32 * 255) / 100;
                 rgba((t.bg << 8) | alpha)
             } else {
                 rgb(t.bg)
@@ -196,7 +205,13 @@ pub fn workspace(s: Studio) -> View {
                 .relative()
                 .bg(root_bg)
                 .child(dynamic(move || {
-                    toolbar(s, s.page.get(), s.layout.get(), short.get())
+                    toolbar(
+                        s,
+                        s.page.get(),
+                        s.layout.get(),
+                        short.get(),
+                        settings_btn_ref,
+                    )
                 }))
                 .child(notice(s))
                 .child(
@@ -345,31 +360,40 @@ pub fn workspace(s: Studio) -> View {
         // 弹窗、轻提示、更新浮卡与拖放遮罩独立挂载在调色板重建边界之外，避免调色时销毁已打开弹窗与提示。
         .child(dialog(s))
         .child(shortcut_conflict_overlay(s))
-        .child(pro_mode_tip(s))
+        .child(pro_mode_tip(s, settings_btn_ref))
         .child(toast_host(s))
-        .child(update_floating_card(s, update_card_dismissed))
+        .child(update_floating_card(s))
         .child(when(
             move || drag_sayit.get(),
             move || {
                 let t = Theme::resolve(palette.get_untracked(), dark());
                 view()
                     .absolute()
-                    .inset(px(12.))
+                    .inset(px(0.))
                     .z_index(80)
-                    .rounded(px(12.))
-                    .border_2()
-                    .border_color(rgb(t.accent))
-                    .bg(rgba((t.bg << 8) | 0xe6))
+                    .bg(rgba((t.accent << 8) | 0x1a))
                     .items_center()
                     .justify_center()
-                    .gap(px(8.))
                     .pointer_events(PointerEvents::None)
-                    .child(glyph(crate::plugins::ICON, t.accent, 32.))
                     .child(
-                        line("松开以安装 .sayit 插件或模型包", 15., t.fg)
-                            .font_weight(FontWeight::SEMIBOLD),
+                        view()
+                            .px(px(36.))
+                            .py(px(28.))
+                            .rounded(px(10.))
+                            .border_2()
+                            .border_color(rgb(t.accent))
+                            .bg(rgb(t.overlay))
+                            .shadow(menu_shadow())
+                            .items_center()
+                            .justify_center()
+                            .gap(px(8.))
+                            .child(glyph(crate::plugins::ICON, t.accent, 28.))
+                            .child(
+                                line("松开以安装说吧插件", 15., t.fg)
+                                    .font_weight(FontWeight::SEMIBOLD),
+                            )
+                            .child(line("支持 .sayit 插件包和模型包", 12.5, t.subtle)),
                     )
-                    .child(line("支持一次拖入多个 .sayit 安装包", 12.5, t.muted))
             },
         ))
 }
@@ -881,7 +905,7 @@ fn workspace_body(
                 } else {
                     controls(s, page, selected, pro)
                 };
-                content.bg(rgb(t.bg))
+                content.bg(t.canvas_bg())
             },
         ))
         .when(compact && work, |v| {
@@ -997,17 +1021,19 @@ fn workspace_body(
                         return view()
                             .flex_1()
                             .min_h(px(0.))
-                            .bg(rgb(t.bg))
+                            .bg(t.canvas_bg())
                             .child(stage(s, page, false, id))
                             .into_element();
                     }
                     scroll()
                         .flex_1()
-                        .bg(rgb(if page == Transcript || page == Captions && id != 1 {
-                            t.bg
+                        .bg(if page == Transcript || page == Captions && id != 1 {
+                            t.canvas_bg()
+                        } else if t.glass {
+                            rgba((t.stage << 8) | 0x26)
                         } else {
-                            t.stage
-                        }))
+                            rgb(t.stage)
+                        })
                         .child(
                             view()
                                 .min_h(move || Length::from(px(available.get().max(490.))))
@@ -1179,8 +1205,16 @@ fn toast_host(s: Studio) -> AnyElement {
             return view().into_element();
         }
         let t = Theme::resolve(s.prefs.with_untracked(|p| p.colors), dark());
-        let err = is_error_toast(&msg);
-        let undo = s.toast_undo.get();
+        let err = match s.toast_tone.get() {
+            Some((ref m, crate::state::ToastTone::Err)) if m == &msg => true,
+            Some((ref m, crate::state::ToastTone::Info)) if m == &msg => false,
+            _ => is_error_toast(&msg),
+        };
+        let custom_action = s
+            .toast_action
+            .get()
+            .filter(|(m, _, _)| m == &msg)
+            .map(|(_, label, cb)| (label, cb));
         view()
             .absolute()
             .bottom(px(20.))
@@ -1207,20 +1241,18 @@ fn toast_host(s: Studio) -> AnyElement {
                     .bg(rgb(t.overlay))
                     .shadow(menu_shadow())
                     .child(line(msg, 13., if err { t.err } else { t.fg }).flex_1().min_w(px(0.)))
-                    .when_some(undo, |v, (vis_key, _label)| {
-                        v.child(link_button("撤销", move || {
-                            let key = vis_key.clone();
-                            s.update_models(|p| {
-                                p.asr_visibility.insert(key, true);
-                                p.sync_provider_services();
-                            });
-                            s.toast_undo.set(None);
+                    .when_some(custom_action, |v, (act_label, cb)| {
+                        v.child(link_button(&act_label, move || {
+                            s.toast_action.replace(None);
+                            s.toast_tone.set(None);
                             s.message.set(String::new());
+                            cb();
                         }))
                     })
                     .when(err, |v| {
                         v.child(tool("关闭", CLOSE, move || {
-                            s.toast_undo.set(None);
+                            s.toast_tone.set(None);
+                            s.toast_action.replace(None);
                             s.message.set(String::new());
                         }))
                     }),
@@ -1236,6 +1268,8 @@ fn shortcut_conflict_overlay(s: Studio) -> AnyElement {
         };
         let t = Theme::resolve(s.prefs.with_untracked(|p| p.colors), dark());
         let close = move || s.shortcut_conflict.set(None);
+        const TRIANGLE_ALERT: &str =
+            "m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3M12 9v4M12 17h.01";
         overlay()
             .on_cancel(close)
             .absolute()
@@ -1254,23 +1288,47 @@ fn shortcut_conflict_overlay(s: Studio) -> AnyElement {
             .child(
                 view()
                     .w_full()
-                    .max_w(px(400.))
+                    .max_w(px(420.))
                     .rounded(px(10.))
                     .border_1()
                     .border_color(rgb(t.edge))
                     .bg(rgb(t.overlay))
                     .shadow(menu_shadow())
-                    .p(px(20.))
-                    .gap(px(14.))
-                    .child(line("快捷键冲突", 15., t.fg).font_weight(FontWeight::SEMIBOLD))
                     .child(
-                        line(reason, 13., t.muted)
-                            .line_height(nsh_core::LineHeight::Multiple(1.6)),
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .px(px(20.))
+                            .py(px(14.))
+                            .border_b_1()
+                            .border_color(rgb(t.line))
+                            .child(line("快捷键冲突", 15., t.fg).font_weight(FontWeight::SEMIBOLD))
+                            .child(tool("关闭", CLOSE, close).w(px(26.)).h(px(26.))),
+                    )
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_start()
+                            .gap(px(10.))
+                            .px(px(20.))
+                            .py(px(16.))
+                            .child(view().mt(px(1.)).child(glyph(TRIANGLE_ALERT, t.warn, 18.)))
+                            .child(
+                                line(reason, 13., t.subtle)
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .line_height(nsh_core::LineHeight::Multiple(1.6)),
+                            ),
                     )
                     .child(
                         view()
                             .flex_row()
                             .justify_end()
+                            .px(px(20.))
+                            .py(px(12.))
+                            .border_t_1()
+                            .border_color(rgb(t.line))
                             .child(button("知道了", true, close)),
                     ),
             )
@@ -1278,96 +1336,305 @@ fn shortcut_conflict_overlay(s: Studio) -> AnyElement {
     })
 }
 
-fn pro_mode_tip(s: Studio) -> AnyElement {
+fn pro_mode_tip(s: Studio, settings_anchor: ElementRef) -> AnyElement {
     dynamic(move || {
         if s.preview
             || s.layout.get() == Layout::Pro
             || s.modal.get().is_some()
-            || s.prefs
-                .with(|p| p.needs_setup || p.pro_mode_tip_dismissed || p.pro)
+            || s.prefs.with(|p| {
+                p.needs_setup || !p.pro_mode_tip_pending || p.pro_mode_tip_dismissed || p.pro
+            })
         {
             return view().into_element();
         }
         let t = Theme::resolve(s.prefs.with_untracked(|p| p.colors), dark());
-        view()
-            .absolute()
-            .top(px(48.))
-            .right(px(16.))
-            .z_index(62)
-            .w(px(268.))
-            .p(px(12.))
-            .gap(px(8.))
-            .rounded(px(10.))
-            .border_1()
-            .border_color(rgb(t.soft_border))
-            .bg(rgb(t.overlay))
-            .shadow(menu_shadow())
+        let dismiss = move || {
+            s.prefs.update(|p| {
+                p.pro_mode_tip_pending = false;
+                p.pro_mode_tip_dismissed = true;
+            });
+        };
+        overlay()
+            .anchor(&settings_anchor)
+            .placement(Placement::Bottom)
+            .align(Align::End)
+            .offset(px(8.))
+            .on_press_outside(move |_: &Point<Points>| dismiss())
+            .on_cancel(dismiss)
             .child(
                 view()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .child(line("想解锁更多精细设置？", 13., t.fg).font_weight(FontWeight::SEMIBOLD))
-                    .child(tool("关闭", CLOSE, move || {
-                        s.prefs.update(|p| p.pro_mode_tip_dismissed = true);
-                    })),
-            )
-            .child(
-                line(
-                    "切换到「专业模式」可管理听写方案、词库、OBS 推流、模型对比与详细历史。",
-                    12.,
-                    t.muted,
-                )
-                .line_height(nsh_core::LineHeight::Multiple(1.5)),
-            )
-            .child(
-                view()
-                    .flex_row()
-                    .justify_end()
-                    .gap(px(6.))
-                    .child(secondary("稍后再说", move || {
-                        s.prefs.update(|p| p.pro_mode_tip_dismissed = true);
-                    }))
-                    .child(button("切换专业模式", true, move || {
-                        s.prefs.update(|p| {
-                            p.pro_mode_tip_dismissed = true;
-                            p.pro = true;
-                        });
-                    })),
+                    .relative()
+                    .w(px(276.))
+                    .pt(px(4.))
+                    .child(
+                        view()
+                            .w_full()
+                            .p(px(14.))
+                            .gap(px(8.))
+                            .rounded(px(8.))
+                            .border_1()
+                            .border_color(rgb(t.edge))
+                            .bg(rgb(t.overlay))
+                            .shadow(menu_shadow())
+                            .child(
+                                line("想尝试更多进阶功能？", 13., t.fg)
+                                    .font_weight(FontWeight::SEMIBOLD),
+                            )
+                            .child(
+                                line(
+                                    "可在「设置」里切换到专业模式，解锁听写历史、应用规则、快捷键方案与高级调试。",
+                                    12.,
+                                    t.subtle,
+                                )
+                                .line_height(nsh_core::LineHeight::Multiple(1.55)),
+                            )
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .justify_end()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .pt(px(2.))
+                                    .child(button("知道了", false, dismiss))
+                                    .child(button("去设置", true, move || {
+                                        dismiss();
+                                        let _ = s.try_go(Settings);
+                                        s.tab.set(0);
+                                    })),
+                            ),
+                    )
+                    .child(
+                        view()
+                            .absolute()
+                            .top(px(0.))
+                            .right(px(22.))
+                            .w(px(8.))
+                            .h(px(8.))
+                            .rotate(deg(45.))
+                            .bg(rgb(t.overlay))
+                            .border_t_1()
+                            .border_l_1()
+                            .border_color(rgb(t.edge))
+                            .pointer_events(PointerEvents::None),
+                    ),
             )
             .into_element()
     })
 }
 
-fn update_floating_card(s: Studio, dismissed: Signal<bool>) -> AnyElement {
+fn update_floating_card(s: Studio) -> AnyElement {
     dynamic(move || {
-        if s.preview || dismissed.get() || s.modal.get() == Some(crate::onboarding::DIALOG) {
+        if s.preview
+            || s.modal.get() == Some(crate::onboarding::DIALOG)
+            || s.modal.get() == Some(crate::settings_ext::UPDATE_DIALOG)
+        {
             return view().into_element();
         }
-        let (app_avail, model_n, plugin_n) = unified_update_counts(s);
-        if !app_avail && model_n == 0 && plugin_n == 0 {
+        let snap = s.update_check.get();
+        let installed = s.installed.get();
+        let (auto_check, dismissed_sig, app_rel, model_updates, extra_updates, plugin_updates) =
+            s.prefs.with(|p| {
+                let rel = snap.available.clone().filter(|r| {
+                    p.updater.ignored_app_version != r.version
+                        || snap.downloading
+                        || snap.ready_path.is_some()
+                });
+                let models = s.downloads.visible_updates(p, installed);
+                let extras = s.downloads.visible_extra_updates(p);
+                let plugins = s.plugins.available_updates(p);
+                (
+                    p.updater.auto_check,
+                    p.updater.dismissed_update_signature.clone(),
+                    rel,
+                    models,
+                    extras,
+                    plugins,
+                )
+            });
+        if !auto_check {
             return view().into_element();
         }
+        let model_n = model_updates.len() + extra_updates.len();
+        let plugin_n = plugin_updates.len();
+        if app_rel.is_none() && model_n == 0 && plugin_n == 0 {
+            return view().into_element();
+        }
+        let mut sig_parts = Vec::new();
+        if let Some(ref rel) = app_rel {
+            sig_parts.push(format!("app:{}", rel.version));
+        }
+        for (pack, upd) in &model_updates {
+            sig_parts.push(format!("m:{}:{}", pack.manifest().id, upd.version));
+        }
+        for (_, upd) in &extra_updates {
+            sig_parts.push(format!("m:{}:{}", upd.id, upd.version));
+        }
+        for (_, next) in &plugin_updates {
+            sig_parts.push(format!("p:{}:{}", next.id, next.version));
+        }
+        let signature = sig_parts.join("|");
+        if signature.is_empty() || dismissed_sig == signature {
+            return view().into_element();
+        }
+
+        let badge = match (app_rel.is_some(), model_n > 0, plugin_n > 0) {
+            (true, true, true) => "软件 + 模型与插件",
+            (true, false, true) => "软件 + 插件",
+            (true, true, false) => "软件 + 模型",
+            (true, false, false) => "软件更新",
+            (false, true, true) => "模型与插件更新",
+            (false, false, true) => "插件更新",
+            (false, true, false) => "模型更新",
+            _ => "软件更新",
+        };
+        let fmt_v = |v: &str| {
+            let trimmed = v.trim();
+            if trimmed.starts_with('v') || trimmed.starts_with('V') {
+                trimmed.to_owned()
+            } else {
+                format!("v{trimmed}")
+            }
+        };
+        let (title, description) = if let Some(ref rel) = app_rel {
+            let v = fmt_v(&rel.version);
+            if model_n > 0 || plugin_n > 0 {
+                let mut extras = Vec::new();
+                if model_n > 0 {
+                    extras.push(format!("{model_n} 个模型"));
+                }
+                if plugin_n > 0 {
+                    extras.push(format!("{plugin_n} 个插件"));
+                }
+                let mut names = Vec::new();
+                for (pack, _) in &model_updates {
+                    names.push(pack.manifest().name.clone());
+                }
+                for (_, upd) in &extra_updates {
+                    names.push(upd.name.clone());
+                }
+                for (inst, _) in &plugin_updates {
+                    names.push(inst.name.clone());
+                }
+                (
+                    format!("发现软件 {v} 及 {}更新", extras.join("、")),
+                    format!("{} 也有新版本可升级", names.join("、")),
+                )
+            } else if snap.ready_path.is_some() {
+                (
+                    format!("软件 {v} 已就绪"),
+                    "安装包已下载并校验通过，随时可以安装".to_owned(),
+                )
+            } else {
+                let excerpt = rel
+                    .body
+                    .lines()
+                    .map(str::trim)
+                    .find(|l| !l.is_empty())
+                    .map(|l| l.trim_start_matches('#').trim().to_owned());
+                let size_str = snap
+                    .wire_available
+                    .as_ref()
+                    .filter(|w| w.size_bytes > 0)
+                    .map(|w| crate::model_list::bytes(w.size_bytes));
+                let desc = match (size_str, excerpt) {
+                    (Some(sz), Some(ex)) => format!("{sz} · {ex}"),
+                    (Some(sz), None) => format!("{sz} · 点击查看更新内容并下载"),
+                    (None, Some(ex)) => ex,
+                    (None, None) => "点击查看更新内容与下载方式".to_owned(),
+                };
+                (format!("发现软件新版本 {v}"), desc)
+            }
+        } else if model_n == 1 && plugin_n == 0 {
+            if let Some((pack, upd)) = model_updates.first() {
+                let cur = s.prefs.with_untracked(|p| pack.manifest_for(p).version);
+                let desc = if upd.size_bytes > 0 {
+                    format!(
+                        "当前 {} · {}",
+                        fmt_v(&cur),
+                        crate::model_list::bytes(upd.size_bytes)
+                    )
+                } else {
+                    format!("当前 {}", fmt_v(&cur))
+                };
+                (
+                    format!("{} 可更新至 {}", pack.manifest().name, fmt_v(&upd.version)),
+                    desc,
+                )
+            } else {
+                let (cur, upd) = &extra_updates[0];
+                let desc = if upd.size_bytes > 0 {
+                    format!(
+                        "当前 {} · {}",
+                        fmt_v(cur),
+                        crate::model_list::bytes(upd.size_bytes)
+                    )
+                } else {
+                    format!("当前 {}", fmt_v(cur))
+                };
+                (
+                    format!("{} 可更新至 {}", upd.name, fmt_v(&upd.version)),
+                    desc,
+                )
+            }
+        } else if plugin_n == 1 && model_n == 0 {
+            let (inst, next) = &plugin_updates[0];
+            let desc = if next.bytes > 0 {
+                format!(
+                    "当前 {} · {}",
+                    fmt_v(&inst.version),
+                    crate::model_list::bytes(next.bytes)
+                )
+            } else {
+                format!("当前 {}", fmt_v(&inst.version))
+            };
+            (
+                format!("{} 可更新至 {}", inst.name, fmt_v(&next.version)),
+                desc,
+            )
+        } else if model_n > 0 && plugin_n > 0 {
+            let mut names = Vec::new();
+            for (pack, upd) in &model_updates {
+                names.push(format!("{} ({})", pack.manifest().name, fmt_v(&upd.version)));
+            }
+            for (_, upd) in &extra_updates {
+                names.push(format!("{} ({})", upd.name, fmt_v(&upd.version)));
+            }
+            for (inst, next) in &plugin_updates {
+                names.push(format!("{} ({})", inst.name, fmt_v(&next.version)));
+            }
+            (
+                format!("{model_n} 个本地模型与 {plugin_n} 个插件有更新"),
+                names.join("、"),
+            )
+        } else if plugin_n > 0 {
+            let names: Vec<String> = plugin_updates
+                .iter()
+                .map(|(inst, next)| format!("{} ({})", inst.name, fmt_v(&next.version)))
+                .collect();
+            (format!("{plugin_n} 个官方插件有更新"), names.join("、"))
+        } else {
+            let mut names = Vec::new();
+            for (pack, upd) in &model_updates {
+                names.push(format!("{} ({})", pack.manifest().name, fmt_v(&upd.version)));
+            }
+            for (_, upd) in &extra_updates {
+                names.push(format!("{} ({})", upd.name, fmt_v(&upd.version)));
+            }
+            (format!("{model_n} 个本地模型有更新"), names.join("、"))
+        };
+
         let t = Theme::resolve(s.prefs.with_untracked(|p| p.colors), dark());
-        let mut parts = Vec::new();
-        if app_avail {
-            parts.push("新版本客户端".to_owned());
-        }
-        if model_n > 0 {
-            parts.push(format!("{model_n} 个本地模型"));
-        }
-        if plugin_n > 0 {
-            parts.push(format!("{plugin_n} 个插件"));
-        }
-        let summary = format!("发现可更新项：{}", parts.join("、"));
+        let sig_close = signature.clone();
+        let sig_later = signature;
         view()
             .absolute()
-            .bottom(px(18.))
-            .right(px(18.))
+            .bottom(px(16.))
+            .right(px(16.))
             .z_index(60)
-            .w(px(280.))
-            .p(px(12.))
-            .gap(px(8.))
+            .w(px(328.))
+            .max_w(relative(0.92))
+            .p(px(14.))
+            .gap(px(10.))
             .rounded(px(10.))
             .border_1()
             .border_color(rgb(t.edge))
@@ -1376,20 +1643,53 @@ fn update_floating_card(s: Studio, dismissed: Signal<bool>) -> AnyElement {
             .child(
                 view()
                     .flex_row()
-                    .items_center()
+                    .items_start()
                     .justify_between()
-                    .child(line("有可用更新", 13., t.fg).font_weight(FontWeight::SEMIBOLD))
-                    .child(tool("关闭", CLOSE, move || dismissed.set(true))),
+                    .gap(px(8.))
+                    .child(
+                        view()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .gap(px(4.))
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .child(view().size(px(8.)).rounded_full().bg(rgb(t.accent)))
+                                    .child(
+                                        line(badge, 12., t.accent)
+                                            .font_weight(FontWeight::MEDIUM),
+                                    ),
+                            )
+                            .child(
+                                line(title, 13., t.fg).font_weight(FontWeight::SEMIBOLD),
+                            )
+                            .child(
+                                line(description, 12., t.subtle)
+                                    .line_height(nsh_core::LineHeight::Multiple(1.5)),
+                            ),
+                    )
+                    .child(
+                        tool("稍后提醒", CLOSE, move || {
+                            let sig = sig_close.clone();
+                            s.prefs.update(|p| p.updater.dismissed_update_signature = sig);
+                        })
+                        .w(px(24.))
+                        .h(px(24.)),
+                    ),
             )
-            .child(line(summary, 12., t.muted))
             .child(
                 view()
                     .flex_row()
                     .justify_end()
-                    .gap(px(6.))
-                    .child(secondary("稍后", move || dismissed.set(true)))
+                    .items_center()
+                    .gap(px(8.))
+                    .child(button("稍后再说", false, move || {
+                        let sig = sig_later.clone();
+                        s.prefs.update(|p| p.updater.dismissed_update_signature = sig);
+                    }))
                     .child(button("查看更新", true, move || {
-                        dismissed.set(true);
                         s.modal.set(Some(crate::settings_ext::UPDATE_DIALOG));
                     })),
             )
@@ -1408,25 +1708,39 @@ fn notice(s: Studio) -> AnyElement {
             .flex_none()
             .flex_col()
             .when(!s.preview && !s.can_save, |v| {
+                let err_detail = s.init_error.get();
                 v.child(
                     view()
                         .flex_row()
-                        .items_center()
+                        .items_start()
                         .justify_between()
                         .gap(px(12.))
-                        .px(px(16.))
-                        .py(px(8.))
-                        .bg(rgb(blend(t.bg, t.err, 14)))
+                        .px(px(24.))
+                        .py(px(10.))
+                        .bg(rgba((t.err << 8) | 0x1a))
                         .border_b_1()
-                        .border_color(rgb(blend(t.bg, t.err, 30)))
+                        .border_color(rgb(t.line))
                         .child(
-                            line(
-                                "配置文件读取失败，已暂停自动保存，请重启应用以恢复正常。",
-                                12.5,
-                                t.err,
-                            )
-                            .flex_1()
-                            .min_w(px(0.)),
+                            view()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .gap(px(4.))
+                                .child(
+                                    line(
+                                        "应用设置加载失败，当前显示的可能不是你的真实配置。请先重启应用；在此之前请勿修改设置，以免覆盖磁盘上的配置。",
+                                        12.,
+                                        t.err,
+                                    )
+                                    .line_height(nsh_core::LineHeight::Multiple(1.5)),
+                                )
+                                .when_some(err_detail, |v, detail| {
+                                    v.child(
+                                        text(detail)
+                                            .font_family(MONO_FONT)
+                                            .text_size(px(11.5))
+                                            .text_color(rgba((t.err << 8) | 0xb3)),
+                                    )
+                                }),
                         )
                         .child(button("立即重启", true, move || s.relaunch()).h(px(26.))),
                 )
@@ -1521,8 +1835,8 @@ fn nav(s: Studio, p: Page, label: &str, active: bool, vertical: bool, small: boo
                 .w(px(if en { 56. } else { 48. }))
                 .h(px(46.))
         })
-        .bg(rgb(if active { t.soft } else { t.bg }))
-        .border_color(rgb(if active { t.soft_border } else { t.bg }))
+        .bg(if active { rgb(t.soft) } else { t.canvas_bg() })
+        .border_color(if active { rgb(t.soft_border) } else { rgba(0) })
         .when(!small, |v| {
             v.child(glyph(
                 if p == Assistant && !vertical {
@@ -1555,7 +1869,13 @@ fn nav(s: Studio, p: Page, label: &str, active: bool, vertical: bool, small: boo
         )
 }
 
-fn toolbar(s: Studio, page: Page, mode: Layout, _short: bool) -> View {
+fn toolbar(
+    s: Studio,
+    page: Page,
+    mode: Layout,
+    _short: bool,
+    settings_btn_ref: ElementRef,
+) -> View {
     let t = theme();
     let bar = desk::title_bar();
     let narrow = mode == Layout::Single;
@@ -1585,14 +1905,19 @@ fn toolbar(s: Studio, page: Page, mode: Layout, _short: bool) -> View {
                     (Settings, "设置"),
                 ]
                 .map(|(p, label)| {
-                    nav(
+                    let btn = nav(
                         s,
                         p,
                         label,
                         p == page || p == Settings && matches!(page, Lexicon | Models),
                         false,
                         compact,
-                    )
+                    );
+                    if p == Settings {
+                        btn.element_ref(&settings_btn_ref)
+                    } else {
+                        btn
+                    }
                 }),
             )
     };
@@ -1648,14 +1973,14 @@ fn toolbar(s: Studio, page: Page, mode: Layout, _short: bool) -> View {
                             .flex_row()
                             .items_center()
                             .gap(px(6.))
-                            .when(has_upd, |v| {
+                            .when(!pro && has_upd, |v| {
                                 v.child(
-                                    action("有更新", move || {
+                                    action("查看可用更新", move || {
                                         s.modal.set(Some(crate::settings_ext::UPDATE_DIALOG));
                                     })
                                     .h(px(24.))
                                     .px(px(8.))
-                                    .rounded_full()
+                                    .rounded(px(6.))
                                     .bg(rgb(t.soft))
                                     .border_1()
                                     .border_color(rgb(t.soft_border))
@@ -1682,18 +2007,28 @@ fn rail(s: Studio, page: Page) -> View {
     let (app_avail, model_n, plugin_n) = unified_update_counts(s);
     let item = move |(p, label)| {
         let dot = (p == Models && (model_n > 0 || plugin_n > 0)) || (p == Settings && app_avail);
+        let tip_text = if dot {
+            format!("{}（有可用更新）", crate::i18n::t(label))
+        } else {
+            crate::i18n::t(label).into_owned()
+        };
         view()
             .relative()
-            .child(nav(s, p, label, p == page, true, false))
+            .child(
+                nav(s, p, label, p == page, true, false)
+                    .tooltip(raw_line(tip_text, 12., t.fg)),
+            )
             .when(dot, |v| {
                 v.child(
                     view()
                         .absolute()
-                        .top(px(5.))
-                        .right(px(8.))
-                        .size(px(6.))
+                        .top(px(4.))
+                        .right(px(7.))
+                        .size(px(8.))
                         .rounded_full()
-                        .bg(rgb(t.err))
+                        .border_2()
+                        .border_color(rgb(t.bg))
+                        .bg(rgb(t.control.bg))
                         .pointer_events(PointerEvents::None),
                 )
             })
@@ -1754,8 +2089,8 @@ fn node_button(label: &str, active: bool, go: impl Fn() + 'static) -> View {
         .h(px(34.))
         .mb(px(2.))
         .border_1()
-        .border_color(rgb(if active { t.soft_border } else { t.bg }))
-        .bg(rgb(if active { t.soft } else { t.bg }))
+        .border_color(if active { rgb(t.soft_border) } else { rgba(0) })
+        .bg(if active { rgb(t.soft) } else { t.canvas_bg() })
         .hover(move |v| v.bg(rgb(if active { t.soft } else { t.hover })))
 }
 
@@ -2602,7 +2937,6 @@ pub fn dialog(s: Studio) -> AnyElement {
         let scenes = (page, tab) == crate::scenes::DIALOG;
         let templates = (page, tab) == crate::polish_panel::DIALOG;
         let notice = (page, tab) == crate::context_panel::NOTICE;
-        let vision_notice = (page, tab) == crate::template_panel::VISION_NOTICE;
         let acp_bypass = (page, tab) == crate::template_panel::ACP_BYPASS;
         let rename_speaker = (page, tab) == crate::transcript::RENAME_SPEAKER;
         let update_modal = (page, tab) == crate::settings_ext::UPDATE_DIALOG;
@@ -2612,6 +2946,9 @@ pub fn dialog(s: Studio) -> AnyElement {
         let delete_profile_modal = (page, tab) == crate::profile_panel::DELETE_DIALOG;
         let trial_perm_modal = (page, tab) == crate::demo::TRIAL_PERM_DIALOG;
         let ocr_confirm_modal = (page, tab) == crate::picker::OCR_CONFIRM_DIALOG;
+        let asr_start = crate::provider::FIRST + engine::cloud::PROVIDERS.len();
+        let asr_end = asr_start + engine::cloud::PROVIDERS.len();
+        let adding_asr_modal = page == Models && (asr_start..asr_end).contains(&tab);
         let title = match (page, tab) {
             (Settings, 1) => "环境状态",
             (Settings, 2) => "选择提示音",
@@ -2637,9 +2974,7 @@ pub fn dialog(s: Studio) -> AnyElement {
             crate::provider::CUSTOM_DIALOG => "供应商配置",
             crate::provider::REMOVE_DIALOG => "确认删除供应商",
             crate::provider::LLM_PICKER_DIALOG => "添加大模型",
-            (Models, i) if i >= crate::provider::FIRST + engine::cloud::PROVIDERS.len() => {
-                "添加识别模型"
-            }
+            (Models, i) if (asr_start..asr_end).contains(&i) => "添加识别模型",
             (Models, i) if crate::provider::provider(i).is_some() => {
                 crate::provider::provider(i).unwrap().1
             }
@@ -2655,13 +2990,6 @@ pub fn dialog(s: Studio) -> AnyElement {
             crate::polish_panel::DIALOG => "管理模板",
             crate::context_panel::NOTICE => crate::context_panel::dialog_title(s),
             (History, _) => "听写历史",
-            (Assistant, 5) => {
-                if s.pending_vision_switch.with_untracked(Option::is_some) {
-                    "提问时将附带窗口截图"
-                } else {
-                    "开启提问时看屏截图"
-                }
-            }
             (Assistant, 6) => "确认开启完全放开（Bypass）？",
             (Assistant, 7) => "导出同声传译内容",
             (Assistant, 9) => "OBS 独立译音源",
@@ -2694,9 +3022,7 @@ pub fn dialog(s: Studio) -> AnyElement {
             let _ = offset.timing(dy, duration(ms), easing);
         });
         let close_button = element_ref();
-        let pending_focus = stored(
-            (intent || vision_notice || acp_bypass || (page == Assistant && tab >= 7)) && !s.preview,
-        );
+        let pending_focus = stored((intent || (page == Assistant && tab >= 7)) && !s.preview);
         overlay()
             .absolute()
             .inset(px(0.))
@@ -2720,7 +3046,7 @@ pub fn dialog(s: Studio) -> AnyElement {
                     .w_full()
                     .when(scenes, |v|v.w(relative(0.8)))
                     .when(templates,|v|v.w(relative(0.86)))
-                    .max_w(px(if matches!((page,tab),(Lexicon,1)|(Lexicon,3)|(Captions,4)){672.}else if persona{540.}else if page==Assistant && tab>=7{if tab==9{480.}else{460.}}else if intent{512.}else if notice || vision_notice || trial_perm_modal{472.}else if acp_bypass{448.}else if rename_speaker{384.}else if templates{980.}else if scenes{820.}else if model_import || remove_plugin || confirm_plugin_action || remove_provider_modal || content_diag_modal || clear_logs_modal || reset_data_modal || delete_profile_modal{430.}else if update_modal{520.}else if guide{660.}else if position{448.}else if script {
+                    .max_w(px(if matches!((page,tab),(Lexicon,1)|(Lexicon,3)|(Captions,4)){672.}else if persona{540.}else if page==Assistant && tab>=7{if tab==9{480.}else{460.}}else if intent{512.}else if notice || trial_perm_modal{472.}else if acp_bypass{448.}else if rename_speaker{384.}else if templates{980.}else if scenes{820.}else if model_import || remove_plugin || confirm_plugin_action || remove_provider_modal || content_diag_modal || clear_logs_modal || reset_data_modal || delete_profile_modal{430.}else if update_modal{520.}else if guide{660.}else if position{448.}else if script {
                         600.
                     } else if about {
                         380.
@@ -2739,7 +3065,7 @@ pub fn dialog(s: Studio) -> AnyElement {
                         0.8
                     }))
                     .max_h(move || {
-                        Length::from(px(if matches!((page,tab),(Lexicon,1)|(Lexicon,3)|(Captions,4)){680.}else if persona{560.}else if page==Assistant && tab>=7{crate::interpret::dialog_height(s,tab)}else if intent {if detailed{542.+s.prefs.with(|p|p.intent_scope.ignored.len().min(6)) as f32*34.}else{352.}}else if notice{276.}else if vision_notice{268.}else if acp_bypass{228.}else if rename_speaker{248.}else if position{216.}else if script {
+                        Length::from(px(if matches!((page,tab),(Lexicon,1)|(Lexicon,3)|(Captions,4)){680.}else if persona{560.}else if page==Assistant && tab>=7{crate::interpret::dialog_height(s,tab)}else if intent {if detailed{542.+s.prefs.with(|p|p.intent_scope.ignored.len().min(6)) as f32*34.}else{352.}}else if notice{276.}else if acp_bypass{228.}else if rename_speaker{248.}else if position{216.}else if script {
                             580.
                         } else if about {
                             if s.developer.get() { 504. } else { 462. }
@@ -2791,6 +3117,13 @@ pub fn dialog(s: Studio) -> AnyElement {
                                                 crate::provider::provider_display_name(p, &pid)
                                             });
                                             format!("{name} · 添加大模型")
+                                        } else {
+                                            title.to_owned()
+                                        }
+                                    } else if adding_asr_modal {
+                                        let base = tab.saturating_sub(engine::cloud::PROVIDERS.len());
+                                        if let Some((_, pname)) = crate::provider::provider(base) {
+                                            format!("{pname} · 添加识别模型")
                                         } else {
                                             title.to_owned()
                                         }
@@ -2852,8 +3185,6 @@ pub fn dialog(s: Studio) -> AnyElement {
                                         about::environment(s)
                                     } else if guide {
                                         view().child(dynamic(move||crate::interpret::guide(lang.get()==1)))
-                                    } else if vision_notice {
-                                        crate::template_panel::vision_notice_dialog(s)
                                     } else if acp_bypass {
                                         crate::template_panel::acp_bypass_dialog(s)
                                     } else if rename_speaker {
@@ -2913,6 +3244,21 @@ pub fn dialog(s: Studio) -> AnyElement {
                         .when((page,tab)==(Captions,4) || persona,|v|{
                             v.child(view().flex_row().items_center().justify_end().gap(px(8.)).px(px(20.)).py(px(12.)).border_t_1().border_color(rgb(t.line))
                                 .child(button("完成",true,close)))
+                        })
+                        .when(adding_asr_modal, |v| {
+                            v.child(
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(12.))
+                                    .px(px(20.))
+                                    .py(px(12.))
+                                    .border_t_1()
+                                    .border_color(rgb(t.line))
+                                    .child(line("开启后将立即出现在用途下拉框中", 12., t.subtle))
+                                    .child(button("完成", true, close)),
+                            )
                         })
                     .when(guide,|v|v.child(crate::interpret::footer(s,lang)))
                          .when(page==Assistant && tab>=7,|v|v.child(crate::interpret::dialog_footer(s,tab)))

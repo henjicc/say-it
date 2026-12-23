@@ -663,7 +663,12 @@ fn Preview() -> impl IntoElement {
                 p.assistant.acp_workspace_dir = "D:\\Workspace\\Demo".into();
             });
             if op == "askvisionnotice" {
-                s.modal.set(Some(crate::template_panel::VISION_NOTICE));
+                s.pending_screen_notice.set(Some(
+                    crate::context_panel::PendingScreenNotice::AssistantVisionToggle {
+                        model_label: "Qwen3.5-Plus".into(),
+                    },
+                ));
+                s.modal.set(Some(crate::context_panel::NOTICE));
             } else if op == "askacpbypass" {
                 s.modal.set(Some(crate::template_panel::ACP_BYPASS));
             }

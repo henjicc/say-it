@@ -2207,12 +2207,8 @@ pub fn dialog(s: Studio) -> View {
     let _ = model;
     body.child(if remove || danger {
         footer
-            .child(
-                secondary(label, submit)
-                    .hover(|v| v.border_color(rgb(RED)))
-                    .disabled(disabled),
-            )
-            .child(button("取消", true, close))
+            .child(danger_hover_button(label, submit).disabled(disabled))
+            .child(cancel_primary_button("取消", !s.preview, close))
     } else {
         footer
             .child(secondary("取消", close))

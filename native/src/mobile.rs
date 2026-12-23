@@ -185,7 +185,7 @@ pub(crate) fn home_with(
     preview_snippets: Vec<Snippet>,
 ) -> AnyElement {
     let message = signal(String::new());
-    let (prefs, _) = settings::preferences(persist, message);
+    let (prefs, _, _) = settings::preferences(persist, message);
     if !persist && !preview_snippets.is_empty() {
         prefs.update(|p| {
             p.snippets_enabled = true;

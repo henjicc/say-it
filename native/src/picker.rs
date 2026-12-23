@@ -694,47 +694,11 @@ impl Picker {
                 Self::Usage(engine::Task::Translate).choose(s, index, entries, devices)
             }
             Self::Polish | Self::DefaultModel | Self::Usage(_) => {
-                if matches!(self, Self::DefaultModel | Self::Usage(engine::Task::Ask)) {
-                    let key = self.title();
-                    let pending = s.prefs.with_untracked(|p| {
-                        if !p.active_ask_vision_authorized() {
-                            return None;
-                        }
-                        let route_val = if let Some(service) = p
-                            .services
-                            .iter()
-                            .find(|v| entries.with_untracked(|list| v.title() == list[index]))
-                        {
-                            service.id.clone()
-                        } else if entries.with_untracked(|list| list[index] == services::FOLLOW) {
-                            services::FOLLOW.to_owned()
-                        } else {
-                            return None;
-                        };
-                        let mut candidate = p.clone();
-                        candidate.selection.routes.insert(key.to_owned(), route_val.clone());
-                        let target = candidate.service(engine::Task::Ask)?;
-                        if p.service(engine::Task::Ask) == Some(target) {
-                            return None;
-                        }
-                        (candidate.ask_capabilities_for(target).vision
-                            && !candidate.has_vision_consent_for(target))
-                        .then(|| (key.to_owned(), route_val, target.title()))
-                    });
-                    if let Some(item) = pending {
-                        s.pending_vision_switch.set(Some(item));
-                        s.modal.set(Some(crate::template_panel::VISION_NOTICE));
-                        return;
-                    }
-                }
                 if matches!(
                     self,
                     Self::DefaultModel | Self::Polish | Self::Usage(engine::Task::Ask)
                 ) {
                     let notice = s.prefs.with_untracked(|p| {
-                        if p.context_online_notice_dismissed {
-                            return None;
-                        }
                         let selected_label = entries.with_untracked(|list| list[index].clone());
                         let chosen_service = p
                             .services
@@ -743,20 +707,40 @@ impl Picker {
                         match self {
                             Self::DefaultModel => {
                                 let svc = chosen_service?;
-                                if !p.context_enabled() && !p.assistant.screen_vision_enabled {
-                                    return None;
-                                }
                                 let prev = p.default_service().map(|v| v.id.as_str());
                                 if prev == Some(svc.id.as_str()) {
+                                    return None;
+                                }
+                                let mut candidate = p.clone();
+                                candidate
+                                    .selection
+                                    .routes
+                                    .insert(self.title().to_owned(), svc.id.clone());
+                                let dict_affected = p.polish
+                                    && p.selection.routes.get(services::DICTATION_POLISH).is_none()
+                                    && candidate.dictation_service() != p.dictation_service();
+                                let needs_ctx = p.context_enabled()
+                                    && dict_affected
+                                    && !p.context_online_notice_dismissed;
+                                let needs_vision = p.active_ask_vision_authorized()
+                                    && candidate.service(engine::Task::Ask).is_some_and(|target| {
+                                        p.service(engine::Task::Ask) != Some(target)
+                                            && candidate.ask_capabilities_for(target).vision
+                                            && !candidate.has_vision_consent_for(target)
+                                            && !p.assistant.screen_vision_notice_dismissed
+                                    });
+                                if !needs_ctx && !needs_vision {
                                     return None;
                                 }
                                 Some(crate::context_panel::PendingScreenNotice::UsageDefaultModelSwitch {
                                     service_id: svc.id.clone(),
                                     model_label: svc.title(),
+                                    both: needs_ctx && needs_vision,
+                                    vision_only: !needs_ctx && needs_vision,
                                 })
                             }
                             Self::Polish => {
-                                if !p.context_enabled() {
+                                if !p.context_enabled() || p.context_online_notice_dismissed {
                                     return None;
                                 }
                                 let (route_value, target_label) = if let Some(svc) = chosen_service {
@@ -779,9 +763,6 @@ impl Picker {
                                 })
                             }
                             Self::Usage(engine::Task::Ask) => {
-                                if !p.context_enabled() {
-                                    return None;
-                                }
                                 let route_val = if let Some(svc) = chosen_service {
                                     svc.id.clone()
                                 } else if selected_label == services::FOLLOW {
@@ -795,9 +776,25 @@ impl Picker {
                                     .routes
                                     .insert(self.title().to_owned(), route_val.clone());
                                 let target = candidate.service(engine::Task::Ask)?;
-                                if p.service(engine::Task::Ask) == Some(target)
-                                    || candidate.ask_capabilities_for(target).vision
-                                {
+                                if p.service(engine::Task::Ask) == Some(target) {
+                                    return None;
+                                }
+                                if candidate.ask_capabilities_for(target).vision {
+                                    if p.active_ask_vision_authorized()
+                                        && !candidate.has_vision_consent_for(target)
+                                        && !p.assistant.screen_vision_notice_dismissed
+                                    {
+                                        return Some(
+                                            crate::context_panel::PendingScreenNotice::AssistantVisionSwitch {
+                                                route_key: self.title().to_owned(),
+                                                route_value: route_val,
+                                                model_label: target.title(),
+                                            },
+                                        );
+                                    }
+                                    return None;
+                                }
+                                if !p.context_enabled() || p.context_online_notice_dismissed {
                                     return None;
                                 }
                                 Some(crate::context_panel::PendingScreenNotice::AssistantTextSwitch {
@@ -809,12 +806,17 @@ impl Picker {
                             _ => None,
                         }
                     });
-                    if let Some(pending) = notice
-                        && crate::context_panel::request_online_switch_notice(s, pending)
-                    {
+                    if let Some(pending) = notice {
+                        s.pending_screen_notice.set(Some(pending));
+                        s.modal.set(Some(crate::context_panel::NOTICE));
                         return;
                     }
                 }
+                let keep_vision_on_dismissed = s.prefs.with_untracked(|p| {
+                    matches!(self, Self::DefaultModel | Self::Usage(engine::Task::Ask))
+                        && p.active_ask_vision_authorized()
+                        && p.assistant.screen_vision_notice_dismissed
+                });
                 s.update_models(|p| {
                     let key = if self == Self::Polish {
                         services::DICTATION_POLISH
@@ -863,6 +865,13 @@ impl Picker {
                                 .assistant_models
                                 .insert(task.usage().into(), model);
                         }
+                    }
+                    if keep_vision_on_dismissed
+                        && let Some(ask_svc) = p.service(engine::Task::Ask).cloned()
+                        && p.ask_capabilities_for(&ask_svc).vision
+                    {
+                        p.grant_vision_consent(&ask_svc, true);
+                        p.assistant.screen_vision_enabled = true;
                     }
                 })
             }
@@ -915,7 +924,7 @@ impl Picker {
     }
 }
 
-pub const OCR_CONFIRM_DIALOG: (Page, usize) = (Page::Models, 19);
+pub const OCR_CONFIRM_DIALOG: (Page, usize) = (Page::Models, 103);
 
 pub fn ocr_confirm_dialog(s: Studio) -> View {
     let t = theme();

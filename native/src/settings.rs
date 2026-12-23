@@ -547,7 +547,10 @@ pub(crate) fn fresh_install_preferences(_needs_setup: bool) -> Preferences {
     prefs
 }
 
-pub fn preferences(persist: bool, message: Signal<String>) -> (Signal<Preferences>, bool) {
+pub fn preferences(
+    persist: bool,
+    message: Signal<String>,
+) -> (Signal<Preferences>, bool, Option<String>) {
     let loaded = if persist {
         Storage::get_item("preferences")
     } else {
@@ -582,16 +585,20 @@ pub fn preferences(persist: bool, message: Signal<String>) -> (Signal<Preference
     normalize_preferences(&mut prefs);
     let signal = signal(prefs);
     let writable = persist && loaded.is_ok();
-    if let Err(error) = loaded {
-        message.set(format!("偏好读取失败，已暂停自动保存：{error}"))
-    } else if persist {
-        effect(move || {
-            if let Err(error) = signal.with(save) {
-                message.set(error)
+    let init_error = match loaded {
+        Err(error) => Some(error.to_string()),
+        Ok(_) => {
+            if persist {
+                effect(move || {
+                    if let Err(error) = signal.with(save) {
+                        message.set(error)
+                    }
+                });
             }
-        });
-    }
-    (signal, writable)
+            None
+        }
+    };
+    (signal, writable, init_error)
 }
 
 #[cfg(any(windows, target_os = "macos"))]

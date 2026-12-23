@@ -793,7 +793,7 @@ pub fn field(s: Studio, target: Target) -> View {
                     view().children(hits.into_iter().enumerate().map(move |(i, h)| {
                         let group = match h.page {
                             Settings => panels::title(h.page, h.tab, true),
-                            Models => "模型与密钥",
+                            Models => "模型与服务",
                             _ => h.page.name(),
                         };
                         action(h.label, move || choose(h))

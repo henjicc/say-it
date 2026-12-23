@@ -15,9 +15,19 @@ pub enum PendingScreenNotice {
     UsageDefaultModelSwitch {
         service_id: String,
         model_label: String,
+        both: bool,
+        vision_only: bool,
     },
     DictationModelSwitch {
         route_value: Option<String>,
+        model_label: String,
+    },
+    AssistantVisionSwitch {
+        route_key: String,
+        route_value: String,
+        model_label: String,
+    },
+    AssistantVisionToggle {
         model_label: String,
     },
     AssistantTextSwitch {
@@ -102,19 +112,28 @@ fn privacy_switch(s: Studio, label: &'static str) -> View {
     .disabled(move || s.mode_locked() || !s.prefs.with(|p| p.polish && p.context_enabled()))
 }
 
-pub fn guide(s: Studio, card: View) -> View {
+pub fn guide_draft(
+    card: View,
+    draft_context: Signal<bool>,
+    draft_redact: Signal<bool>,
+    local_polish: impl Fn() -> bool + Copy + 'static,
+) -> View {
     let t = theme();
-    let enabled = move || s.prefs.with(Preferences::context_enabled);
     let example = move |masked: &'static str, visible: &'static str| {
         dynamic(move || {
-            let private = s.prefs.with(|p| !p.allow_unredacted);
+            let private = draft_redact.get();
             let fg = if private { t.success } else { t.warn };
             view()
                 .rounded(px(4.))
                 .bg(rgb(blend(t.surface, fg, 14)))
                 .px(px(6.))
                 .py(px(2.))
-                .child(line(if private { masked } else { visible }, 11., fg))
+                .child(
+                    text(if private { masked } else { visible })
+                        .font_family(MONO_FONT)
+                        .text_size(px(11.))
+                        .text_color(rgb(fg)),
+                )
         })
     };
     card.gap(px(14.)).mb(px(15.)).child(
@@ -122,29 +141,51 @@ pub fn guide(s: Studio, card: View) -> View {
             .child(view().flex_row().gap(px(8.)).items_center()
                 .child(line("看屏识词",14.,t.fg).font_weight(FontWeight::SEMIBOLD))
                 .child(dynamic(move || {
-                    let is_local = s.prefs.with(|p| p.dictation_service().is_none());
-                    let (lbl, bg_c, fg_c) = if is_local {
-                        ("默认开启", t.soft, t.accent)
+                    let is_local = local_polish();
+                    if is_local {
+                        view()
+                            .px(px(6.))
+                            .py(px(2.))
+                            .bg(rgb(t.soft))
+                            .rounded(px(4.))
+                            .child(line("已为你默认开启", 11., t.accent))
                     } else {
-                        ("默认关闭", t.line, t.muted)
-                    };
-                    view()
-                        .px(px(6.))
-                        .py(px(2.))
-                        .bg(rgb(bg_c))
-                        .rounded(px(4.))
-                        .child(line(lbl, 11., fg_c))
+                        view()
+                            .px(px(6.))
+                            .py(px(2.))
+                            .bg(rgb(t.line))
+                            .rounded(px(4.))
+                            .child(line("默认关闭", 11., t.muted))
+                    }
                 })))
-            .child(line("结合当前窗口中的文字识别专有名词与指代。截图仅在本机识别，使用在线润色时会单独提醒。",12.,t.muted)))
-            .child(reading_switch(s,"看屏识词")))
-        .child(when(enabled,move||slide(view().border_t_1().border_color(rgb(t.line)).pt(px(12.)).gap(px(10.))
+            .child(dynamic(move || {
+                let desc = if local_polish() {
+                    "结合当前窗口文字识别专有名词与指代，当前使用本地模型，所有文字仅在本机处理。"
+                } else {
+                    "结合当前窗口文字识别专有名词与指代；截图仅在本机 OCR，使用在线润色时会把识别出的窗口文字发给在线模型。"
+                };
+                line(desc, 12., t.muted)
+            })))
+            .child(switch(
+                "看屏识词",
+                move || draft_context.get(),
+                move || {
+                    reveal();
+                    draft_context.update(|v| *v = !*v);
+                },
+            )))
+        .child(when(move || draft_context.get(), move || slide(view().border_t_1().border_color(rgb(t.line)).pt(px(12.)).gap(px(10.))
             .child(view().flex_row().gap(px(16.)).items_center()
                 .child(view().flex_1().min_w(px(0.)).child(line("屏幕隐私脱敏",13.,t.fg).font_weight(FontWeight::MEDIUM))
                     .child(line("自动遮蔽常见 API 密钥、手机号、证件号与银行卡号，脱敏可能有遗漏。",12.,t.subtle)))
-                .child(privacy_switch(s,"屏幕隐私脱敏")))
+                .child(switch(
+                    "屏幕隐私脱敏",
+                    move || draft_redact.get(),
+                    move || draft_redact.update(|v| *v = !*v),
+                )))
             .child(view().flex_row().flex_wrap().gap(px(6.)).items_center().border_1().border_color(rgb(t.line)).rounded(px(6.)).bg(rgb(t.bg)).px(px(12.)).py(px(8.))
                 .child(line("脱敏效果",11.,t.faint)).child(line("请把密钥",12.,t.muted))
-                .child(example("[已脱敏密钥]","示例密钥")).child(line("发给",12.,t.muted)).child(example("138****0000","13800000000"))),
+                .child(example("[已脱敏密钥]","sk-demo-0000xxxx")).child(line("发给",12.,t.muted)).child(example("138****1234","13800001234"))),
             -4.,true,180.)))
 }
 
@@ -183,6 +224,14 @@ pub fn controls(s: Studio, pro: bool) -> View {
 
 pub fn dialog_title(s: Studio) -> &'static str {
     match s.pending_screen_notice.get_untracked() {
+        Some(PendingScreenNotice::UsageDefaultModelSwitch { both: true, .. }) => {
+            "默认大模型将使用屏幕内容"
+        }
+        Some(PendingScreenNotice::UsageDefaultModelSwitch {
+            vision_only: true, ..
+        })
+        | Some(PendingScreenNotice::AssistantVisionSwitch { .. }) => "提问时将附带窗口截图",
+        Some(PendingScreenNotice::AssistantVisionToggle { .. }) => "开启提问时看屏截图",
         Some(
             PendingScreenNotice::UsageDefaultModelSwitch { .. }
             | PendingScreenNotice::DictationModelSwitch { .. }
@@ -216,6 +265,7 @@ pub fn dialog(s: Studio) -> View {
     let is_switch = !matches!(
         pending,
         PendingScreenNotice::EnableDictationOnline
+            | PendingScreenNotice::AssistantVisionToggle { .. }
             | PendingScreenNotice::ProfileOnlineSwitch {
                 target_context: Some(_),
                 ..
@@ -228,6 +278,8 @@ pub fn dialog(s: Studio) -> View {
             .unwrap_or_else(|| "在线大模型".into()),
         PendingScreenNotice::UsageDefaultModelSwitch { model_label, .. }
         | PendingScreenNotice::DictationModelSwitch { model_label, .. }
+        | PendingScreenNotice::AssistantVisionSwitch { model_label, .. }
+        | PendingScreenNotice::AssistantVisionToggle { model_label }
         | PendingScreenNotice::AssistantTextSwitch { model_label, .. }
         | PendingScreenNotice::ProfileOnlineSwitch { model_label, .. } => model_label.clone(),
     };
@@ -239,12 +291,31 @@ pub fn dialog(s: Studio) -> View {
         } => format!(
             "听写时会截取当前输入窗口，在本机识别文字并发送给 {model_name} 润色。截图不会保存或上传。"
         ),
+        PendingScreenNotice::UsageDefaultModelSwitch { both: true, .. } => format!(
+            "当前同时开启了「看屏识词」与「提问时允许看屏截图」。切换默认大模型为 {model_name} 后，听写时会发送本机识别的窗口文字，提问时会附带当前窗口截图。"
+        ),
+        PendingScreenNotice::UsageDefaultModelSwitch {
+            vision_only: true, ..
+        }
+        | PendingScreenNotice::AssistantVisionSwitch { .. } => format!(
+            "当前已开启「提问时允许看屏截图」。切换至支持视觉的 {model_name} 后，提问时会发送当前窗口截图，帮助助手直接看懂屏幕内容。"
+        ),
+        PendingScreenNotice::AssistantVisionToggle { .. } => format!(
+            "当前智能助手使用的是支持视觉的在线模型 {model_name}。开启后，提问时会发送当前窗口截图，帮助助手直接看懂屏幕内容。"
+        ),
         PendingScreenNotice::AssistantTextSwitch { .. } => format!(
             "当前已开启「软件上下文」。切换至 {model_name} 后，提问时会将本机识别的当前窗口文字发送给该在线模型（截图不会上传）。"
         ),
         _ => format!(
             "当前已开启「软件上下文 / 看屏识词」。切换至 {model_name} 后，本机识别的当前窗口文字会发送给该在线模型（截图不会上传）。"
         ),
+    };
+    let disable_label = match &pending {
+        PendingScreenNotice::UsageDefaultModelSwitch {
+            vision_only: true, ..
+        }
+        | PendingScreenNotice::AssistantVisionSwitch { .. } => "切换并关闭截图",
+        _ => "关闭看屏并切换",
     };
     let sub = "自动跳过密码框和隐私黑名单软件，默认遮蔽常见 API 密钥与手机号，仍可能有遗漏。";
 
@@ -293,7 +364,7 @@ pub fn dialog(s: Studio) -> View {
                         .when(is_switch, |v| {
                             let target = pending_disable.clone();
                             v.child(
-                                secondary("关闭看屏并切换", move || {
+                                secondary(disable_label, move || {
                                     if s.mode_locked() {
                                         return;
                                     }
@@ -349,33 +420,87 @@ fn apply_screen_notice_choice(
                 }
             });
         }
-        PendingScreenNotice::UsageDefaultModelSwitch { service_id, .. } => {
+        PendingScreenNotice::UsageDefaultModelSwitch {
+            service_id,
+            both,
+            vision_only,
+            ..
+        } => {
             s.update_models(|p| {
                 let had_context = p.context_enabled();
                 let had_vision = p.assistant.screen_vision_enabled;
                 if remember {
-                    p.context_online_notice_dismissed = true;
+                    if !vision_only {
+                        p.context_online_notice_dismissed = true;
+                    }
+                    if both || vision_only {
+                        p.assistant.screen_vision_notice_dismissed = true;
+                    }
                 }
                 p.selection.routes.insert(
                     crate::picker::Picker::DefaultModel.title().into(),
                     service_id,
                 );
                 if keep_screen_context {
-                    if had_context
+                    if !vision_only
+                        && had_context
                         && let Some(svc) = p.dictation_service().cloned()
                     {
                         p.read_context = Permission::Online(svc);
                     }
-                    if had_vision
+                    if (both || vision_only)
+                        && had_vision
                         && let Some(ask_svc) = p.service(crate::engine::Task::Ask).cloned()
+                        && p.ask_capabilities_for(&ask_svc).vision
                     {
                         p.grant_vision_consent(&ask_svc, remember);
                         p.assistant.screen_vision_enabled = true;
                     }
                 } else {
-                    p.clear_context_access();
+                    if !vision_only
+                        && p.selection
+                            .routes
+                            .get(crate::services::DICTATION_POLISH)
+                            .is_none()
+                    {
+                        p.clear_context_access();
+                    }
+                    if both || vision_only {
+                        p.assistant.screen_vision_enabled = false;
+                        p.session_vision_consent = None;
+                    }
+                }
+            });
+        }
+        PendingScreenNotice::AssistantVisionSwitch {
+            route_key,
+            route_value,
+            ..
+        } => {
+            s.update_models(|p| {
+                if remember {
+                    p.assistant.screen_vision_notice_dismissed = true;
+                }
+                p.selection.routes.insert(route_key, route_value);
+                if keep_screen_context {
+                    if let Some(ask_svc) = p.service(crate::engine::Task::Ask).cloned() {
+                        p.grant_vision_consent(&ask_svc, remember);
+                        p.assistant.screen_vision_enabled = true;
+                    }
+                } else {
                     p.assistant.screen_vision_enabled = false;
                     p.session_vision_consent = None;
+                }
+            });
+        }
+        PendingScreenNotice::AssistantVisionToggle { .. } => {
+            s.prefs.update(|p| {
+                if remember {
+                    p.assistant.screen_vision_notice_dismissed = true;
+                }
+                if let Some(ask_svc) = p.service(crate::engine::Task::Ask).cloned() {
+                    p.grant_vision_consent(&ask_svc, remember);
+                    p.assistant.screen_vision_enabled = true;
                 }
             });
         }

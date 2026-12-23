@@ -29,6 +29,7 @@ pub struct Theme {
     pub success: u32,
     pub warn: u32,
     pub err: u32,
+    pub glass: bool,
 }
 
 const WHITE: u32 = 0xffffff;
@@ -114,6 +115,13 @@ pub fn theme() -> Theme {
 }
 impl Theme {
     pub fn resolve(colors: crate::application::Colors, dark: bool) -> Self {
+        Self::resolve_with_glass(colors, dark, false)
+    }
+    pub fn resolve_with_glass(
+        colors: crate::application::Colors,
+        dark: bool,
+        glass: bool,
+    ) -> Self {
         let a = colors.accent;
         let base = if dark { 0x121212 } else { 0xf8f9fb };
         let bg = if colors.soft {
@@ -163,6 +171,21 @@ impl Theme {
             success: if dark { 0x34d399 } else { 0x059669 },
             warn: if dark { 0xfbbf24 } else { 0xd97706 },
             err: if dark { 0xf87171 } else { 0xdc2626 },
+            glass,
+        }
+    }
+    pub fn canvas_bg(self) -> nsh_core::Rgba {
+        if self.glass {
+            rgba(0)
+        } else {
+            rgb(self.bg)
+        }
+    }
+    pub fn surface_bg(self) -> nsh_core::Rgba {
+        if self.glass {
+            rgba((self.overlay << 8) | 0x3d)
+        } else {
+            rgb(self.surface)
         }
     }
 }
@@ -202,7 +225,7 @@ mod palette_tests {
 }
 use nsh_core::{Checked, LayoutAnimation, LayoutCurve, LayoutTransition, LineHeight};
 pub const FONT: &str = "HarmonyOS Sans SC, MiSans, Source Han Sans SC, Noto Sans SC, system-ui, Segoe UI, Microsoft YaHei UI, Microsoft YaHei, PingFang SC, sans-serif";
-pub const MONO_FONT: &str = "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, Liberation Mono, Courier New, monospace";
+pub const MONO_FONT: &str = "Cascadia Mono, JetBrains Mono, ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, Liberation Mono, Courier New, PingFang SC, Microsoft YaHei UI, monospace";
 pub const FAST: f32 = 120.;
 pub const COPY: &str = "M9 9h12v12H9z M5 15H3V3h12v2";
 pub const NEXT: &str = "m9 6 6 6-6 6";
@@ -380,9 +403,53 @@ pub fn secondary(label: &str, f: impl Fn() + 'static) -> View {
         .h(px(30.))
         .border_1()
         .border_color(rgb(t.edge))
-        .bg(rgb(t.surface))
+        .bg(t.surface_bg())
         .shadow_sm()
         .child(line(label, 12.5, t.fg))
+}
+
+/// 对齐 ui/src/components/ui/Button.tsx `dangerHover`：平时描边浅底，悬停浮现柔和红底红字。
+pub fn danger_hover_button(label: &str, f: impl Fn() + 'static) -> View {
+    let label_owned = crate::i18n::t(label).into_owned();
+    danger_hover_face(action(label, f)).child(
+        text(label_owned)
+            .font_family(FONT)
+            .text_size(px(12.5))
+            .line_height(LineHeight::Multiple(1.45)),
+    )
+}
+
+/// 动态文案版 `dangerHover` 按钮，避免在外部 `dynamic` 中读取忙碌状态导致整个弹层重建。
+pub fn danger_hover_dynamic(
+    aria_label: &str,
+    label: impl Fn() -> &'static str + 'static,
+    f: impl Fn() + 'static,
+) -> View {
+    danger_hover_face(action(aria_label, f)).child(
+        text(move || crate::i18n::t(label()).into_owned())
+            .font_family(FONT)
+            .text_size(px(12.5))
+            .line_height(LineHeight::Multiple(1.45)),
+    )
+}
+
+fn danger_hover_face(v: View) -> View {
+    let t = theme();
+    let hover_bg = blend(t.bg, REC, 14);
+    let hover_border = blend(t.bg, REC, 32);
+    let active_bg = blend(t.bg, REC, 22);
+    v.h(px(30.))
+        .px(px(12.))
+        .border_1()
+        .border_color(rgb(t.edge))
+        .bg(t.surface_bg())
+        .text_color(rgb(t.fg))
+        .hover(move |v| {
+            v.bg(rgb(hover_bg))
+                .border_color(rgb(hover_border))
+                .text_color(rgb(t.err))
+        })
+        .active(move |v| v.opacity(1.).bg(rgb(active_bg)).text_color(rgb(t.err)))
 }
 
 pub fn danger_text_button(label: &str, f: impl Fn() + 'static) -> View {
@@ -403,7 +470,28 @@ pub fn link_button(label: &str, f: impl Fn() + 'static) -> View {
         .child(line(label, 12., t.accent))
 }
 
-/// 统一视口居中模态确认弹层（对齐 ui/src/components/ui/Modal.tsx + useConfirm.tsx）。
+/// 破坏性确认框右侧主色「取消」按钮，挂载时自动聚焦以防回车误触发危险操作。
+pub fn cancel_primary_button(
+    label: &str,
+    auto_focus: bool,
+    on_click: impl Fn() + 'static,
+) -> View {
+    if !auto_focus {
+        return button(label, true, on_click);
+    }
+    let cancel_ref = element_ref();
+    let did_focus = stored(false);
+    button(label, true, on_click)
+        .element_ref(&cancel_ref)
+        .on_layout(move |_: &Bounds<Points>| {
+            if !did_focus.replace(true) {
+                cancel_ref.focus();
+            }
+        })
+}
+
+/// 统一视口居中模态确认弹层（对齐 DESIGN.md + Modal.tsx + useConfirm.tsx：
+/// 头部/底栏 1px 分隔线；破坏性确认时危险按钮 `dangerHover` 放左侧，主色自动聚焦「取消」放右侧）。
 pub fn confirm_modal_overlay(
     title: &str,
     description: impl Into<String>,
@@ -414,16 +502,30 @@ pub fn confirm_modal_overlay(
 ) -> AnyElement {
     let t = theme();
     let desc = description.into();
-    let confirm_btn = if danger {
-        action(confirm_label, on_confirm)
-            .h(px(30.))
-            .px(px(14.))
-            .rounded(px(6.))
-            .bg(rgb(t.err))
-            .hover(move |v| v.bg(rgb(blend(t.err, 0, 12))))
-            .child(line(confirm_label, 13., WHITE).font_weight(FontWeight::MEDIUM))
+    let footer = if danger {
+        view()
+            .flex_row()
+            .justify_end()
+            .items_center()
+            .gap(px(8.))
+            .px(px(20.))
+            .py(px(12.))
+            .border_t_1()
+            .border_color(rgb(t.line))
+            .child(danger_hover_button(confirm_label, on_confirm))
+            .child(cancel_primary_button("取消", true, on_cancel))
     } else {
-        button(confirm_label, true, on_confirm)
+        view()
+            .flex_row()
+            .justify_end()
+            .items_center()
+            .gap(px(8.))
+            .px(px(20.))
+            .py(px(12.))
+            .border_t_1()
+            .border_color(rgb(t.line))
+            .child(secondary("取消", on_cancel))
+            .child(button(confirm_label, true, on_confirm))
     };
     overlay()
         .on_cancel(on_cancel)
@@ -443,29 +545,30 @@ pub fn confirm_modal_overlay(
         .child(
             view()
                 .w_full()
-                .max_w(px(420.))
+                .max_w(px(430.))
                 .rounded(px(10.))
                 .border_1()
                 .border_color(rgb(t.edge))
                 .bg(rgb(t.overlay))
                 .shadow(menu_shadow())
-                .p(px(20.))
-                .gap(px(14.))
-                .child(line(title, 15., t.fg).font_weight(FontWeight::SEMIBOLD))
                 .child(
-                    line(desc, 13., t.muted)
-                        .line_height(LineHeight::Multiple(1.6)),
+                    view()
+                        .px(px(20.))
+                        .py(px(14.))
+                        .border_b_1()
+                        .border_color(rgb(t.line))
+                        .child(line(title, 15., t.fg).font_weight(FontWeight::SEMIBOLD)),
                 )
                 .child(
                     view()
-                        .flex_row()
-                        .justify_end()
-                        .items_center()
-                        .gap(px(8.))
-                        .pt(px(4.))
-                        .child(secondary("取消", on_cancel))
-                        .child(confirm_btn),
-                ),
+                        .px(px(20.))
+                        .py(px(16.))
+                        .child(
+                            line(desc, 13., t.subtle)
+                                .line_height(LineHeight::Multiple(1.6)),
+                        ),
+                )
+                .child(footer),
         )
         .into_element()
 }
