@@ -1,50 +1,59 @@
 use super::*;
 use hound::{WavSpec, WavWriter};
-use std::{collections::VecDeque, fs::File, io::BufWriter, time::Instant};
+use std::{
+    fs::File,
+    io::{BufReader, BufWriter, Read},
+    time::{Instant, SystemTime, UNIX_EPOCH},
+};
 
 const RATE: usize = TARGET_SAMPLE_RATE as usize;
 const HOLD: usize = RATE / 5;
+const HEADER_SYNC_SAMPLES: usize = RATE * 5;
 const LIMIT: usize = 12 * 3600 * RATE;
+const MIX_BLOCK: usize = 4096;
+const WAV_HEADER_BYTES: usize = 44;
 type Writer = WavWriter<BufWriter<File>>;
 
-#[derive(Default)]
-struct Mix {
-    pending: VecDeque<f32>,
+struct TrackWriter {
+    path: PathBuf,
+    wav: Option<Writer>,
     written: usize,
-    end: [usize; 2],
 }
-impl Mix {
-    // 回环在播放停止时可能完全没有回调。按同一个时钟定位恢复后的首包，
-    // 连续包仍按样本计数，避免调度抖动造成重叠或断音。
-    fn add(&mut self, track: usize, at: usize, pcm: &[f32]) -> Result<(), String> {
-        let expected = self.end[track];
-        let start = if expected == 0 || at > expected + HOLD / 2 {
-            at
-        } else {
-            expected
-        };
-        let start = start.max(self.written);
-        let end = start + pcm.len();
-        if end - self.written > 3 * RATE {
-            return Err("录音写入过慢，请检查磁盘".into());
+
+impl TrackWriter {
+    fn create(path: PathBuf) -> Result<Self, String> {
+        let wav = writer(&path)?;
+        Ok(Self {
+            path,
+            wav: Some(wav),
+            written: 0,
+        })
+    }
+
+    fn append(&mut self, samples: &[f32]) -> Result<(), String> {
+        let wav = self.wav.as_mut().ok_or("会议录音轨道已关闭")?;
+        let before = self.written;
+        for &v in samples {
+            wav.write_sample((v.clamp(-1.0, 1.0) * i16::MAX as f32).round() as i16)
+                .map_err(|e| format!("写入会议录音失败：{e}"))?;
         }
-        self.end[track] = end;
-        self.pending
-            .resize(self.pending.len().max(end - self.written), 0.);
-        for (out, v) in self.pending.iter_mut().skip(start - self.written).zip(pcm) {
-            *out += v;
+        self.written += samples.len();
+        if before / HEADER_SYNC_SAMPLES != self.written / HEADER_SYNC_SAMPLES {
+            // hound 3.5 的 WavWriter::flush() 会同步回写 RIFF/data 头，意外退出时分轨仍可播放。
+            wav.flush().map_err(|e| format!("写入会议录音失败：{e}"))?;
         }
         Ok(())
     }
-    fn read(
+
+    fn read_capture(
         &mut self,
-        track: usize,
         start: Instant,
         input: &mut Capture,
         finished: bool,
     ) -> Result<f32, String> {
-        let mut energy = 0.;
-        let mut count = 0;
+        let mut energy = 0.0f32;
+        let mut count = 0usize;
+        let silence = [0.0f32; MIX_BLOCK];
         loop {
             let chunk = match input.rx.try_recv() {
                 Ok(value) => value?,
@@ -53,13 +62,19 @@ impl Mix {
                 }
                 Err(_) => break,
             };
-            let mut at = samples(chunk.at.saturating_duration_since(start));
+            let at = samples(chunk.at.saturating_duration_since(start));
+            if at > self.written + HOLD {
+                let mut gap = at - self.written;
+                while gap > 0 {
+                    let n = gap.min(MIX_BLOCK);
+                    self.append(&silence[..n])?;
+                    gap -= n;
+                }
+            }
             input.converter.push(&chunk.samples, &mut |pcm| {
                 energy += pcm.iter().map(|v| v * v).sum::<f32>();
                 count += pcm.len();
-                self.add(track, at, pcm)?;
-                at += pcm.len();
-                Ok(())
+                self.append(pcm)
             })?;
         }
         if input.overrun.load(Ordering::Acquire) {
@@ -67,18 +82,13 @@ impl Mix {
         }
         Ok((energy / count.max(1) as f32).sqrt())
     }
-    fn drain(&mut self, wav: &mut Writer, to: usize) -> Result<(), String> {
-        let last = self.written;
-        for _ in self.written..to {
-            let v = self.pending.pop_front().unwrap_or_default().clamp(-1., 1.);
-            wav.write_sample((v * i16::MAX as f32).round() as i16)
-                .map_err(|e| e.to_string())?;
-            self.written += 1;
+
+    fn finalize(mut self) -> Result<(PathBuf, usize), String> {
+        if let Some(wav) = self.wav.take() {
+            wav.finalize()
+                .map_err(|e| format!("保存分轨录音失败：{e}"))?;
         }
-        if last / (5 * RATE) != self.written / (5 * RATE) {
-            wav.flush().map_err(|e| e.to_string())?
-        }
-        Ok(())
+        Ok((self.path, self.written))
     }
 }
 
@@ -95,8 +105,56 @@ fn writer(path: &Path) -> Result<Writer, String> {
     )
     .map_err(|e| e.to_string())
 }
+
 fn samples(time: Duration) -> usize {
     (time.as_secs_f64() * RATE as f64).round() as usize
+}
+
+/// 离线把各分轨 WAV 按样本位置相加混成单一 16kHz 单声道 WAV；短轨末尾补静音，相加削顶。
+fn mix_tracks(output: &Path, tracks: &[(PathBuf, usize)]) -> Result<(), String> {
+    let len = tracks.iter().map(|(_, n)| *n).max().unwrap_or(0);
+    if len == 0 {
+        return Err("没有录到声音".into());
+    }
+    let read_err = |e: std::io::Error| format!("读取分轨录音失败：{e}");
+    let mut readers: Vec<(BufReader<File>, usize)> = tracks
+        .iter()
+        .filter(|(_, n)| *n > 0)
+        .map(|(path, n)| {
+            let mut r = BufReader::new(File::open(path)?);
+            let mut hdr = [0u8; WAV_HEADER_BYTES];
+            r.read_exact(&mut hdr)?;
+            Ok((r, *n))
+        })
+        .collect::<std::io::Result<Vec<_>>>()
+        .map_err(read_err)?;
+    let mut mixed = writer(output)?;
+    let mut bytes = vec![0u8; MIX_BLOCK * 2];
+    let mut sum = vec![0.0f32; MIX_BLOCK];
+    for start in (0..len).step_by(MIX_BLOCK) {
+        let size = MIX_BLOCK.min(len - start);
+        sum[..size].fill(0.0);
+        for (reader, total_samples) in &mut readers {
+            let avail = total_samples.saturating_sub(start).min(size);
+            if avail == 0 {
+                continue;
+            }
+            reader
+                .read_exact(&mut bytes[..avail * 2])
+                .map_err(read_err)?;
+            for (acc, pair) in sum.iter_mut().zip(bytes[..avail * 2].chunks_exact(2)) {
+                *acc += i16::from_le_bytes([pair[0], pair[1]]) as f32 / i16::MAX as f32;
+            }
+        }
+        for &v in &sum[..size] {
+            mixed
+                .write_sample((v.clamp(-1.0, 1.0) * i16::MAX as f32).round() as i16)
+                .map_err(|e| format!("合成会议录音失败：{e}"))?;
+        }
+    }
+    mixed
+        .finalize()
+        .map_err(|e| format!("合成会议录音失败：{e}"))
 }
 
 impl Job {
@@ -127,17 +185,22 @@ impl Job {
         if stopped() {
             return Err("已取消录音".into());
         }
+        let started_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis();
+        let stem = format!("meeting-{started_ms}");
+        let track_names = ["mic", "system"];
+        let mut tracks: Vec<TrackWriter> = (0..streams.len())
+            .map(|i| TrackWriter::create(dir.join(format!("{stem}.{}.wav", track_names[i]))))
+            .collect::<Result<_, _>>()?;
         let start = Instant::now();
         for input in streams.iter().flatten() {
             input.play().map_err(|e| e.to_string())?;
         }
-        let name = format!("会议-{}.wav", uuid::Uuid::new_v4());
-        let path = dir.join(&name);
-        let mut wav = writer(&path)?;
-        let mut mix = Mix::default();
         let mut warnings = Vec::new();
         let labels = ["麦克风", "系统音频"];
-        let result = (|| -> Result<(), String> {
+        let loop_result = (|| -> Result<(), String> {
             self.send(Event::Recording)?;
             while !stopped() {
                 let now = samples(start.elapsed());
@@ -146,15 +209,15 @@ impl Job {
                     break;
                 }
                 let mut levels = [None; 2];
-                for (track, input) in inputs.iter_mut().enumerate() {
-                    if streams[track].is_none() {
+                for (track_idx, input) in inputs.iter_mut().enumerate() {
+                    if streams[track_idx].is_none() {
                         continue;
                     }
-                    match mix.read(track, start, input, false) {
-                        Ok(v) => levels[track] = Some(v),
+                    match tracks[track_idx].read_capture(start, input, false) {
+                        Ok(v) => levels[track_idx] = Some(v),
                         Err(e) => {
-                            streams[track].take();
-                            let message = format!("{}停止录制：{e}", labels[track]);
+                            streams[track_idx].take();
+                            let message = format!("{}停止录制：{e}", labels[track_idx]);
                             self.send(Event::Notice(message.clone()))?;
                             warnings.push(message);
                         }
@@ -163,63 +226,108 @@ impl Job {
                 if streams.iter().all(Option::is_none) {
                     break;
                 }
-                mix.drain(&mut wav, now.saturating_sub(HOLD))?;
                 self.send(Event::MeetingLevel(levels, (now * 1000 / RATE) as u64))?;
                 std::thread::sleep(Duration::from_millis(50));
             }
-            let now = samples(start.elapsed());
             drop(streams);
             self.send(Event::Saving)?;
-            for (track, mut input) in inputs.into_iter().enumerate() {
-                if let Err(e) = mix.read(track, start, &mut input, true) {
-                    let message = format!("{}停止录制：{e}", labels[track]);
+            for (track_idx, mut input) in inputs.into_iter().enumerate() {
+                if let Err(e) = tracks[track_idx].read_capture(start, &mut input, true) {
+                    let message = format!("{}停止录制：{e}", labels[track_idx]);
                     if !warnings.contains(&message) {
-                        warnings.push(message)
+                        warnings.push(message);
                     }
                 }
-                input.converter.finish(&mut |v| mix.add(track, 0, v))?;
+                let _ = input.converter.finish(&mut |v| tracks[track_idx].append(v));
             }
-            mix.drain(&mut wav, now.max(mix.written + mix.pending.len()))
+            Ok(())
         })();
-        wav.finalize()
-            .map_err(|e| format!("会议录音写入失败（{name}）：{e}"))?;
-        result.map_err(|e| format!("{e}。可在录音文件夹检查 {name}"))?;
-        Ok((path, warnings.join("；")))
+        let mut finished_tracks = Vec::new();
+        for track in tracks {
+            match track.finalize() {
+                Ok(done) => finished_tracks.push(done),
+                Err(e) => {
+                    if !warnings.contains(&e) {
+                        warnings.push(e);
+                    }
+                }
+            }
+        }
+        if let Err(e) = loop_result {
+            return Err(format!(
+                "{e}。分轨录音保留在 {}",
+                dir.display()
+            ));
+        }
+        if finished_tracks.iter().all(|(_, n)| *n == 0) {
+            for (path, _) in &finished_tracks {
+                let _ = std::fs::remove_file(path);
+            }
+            return Err(if warnings.is_empty() {
+                "没有录到声音".into()
+            } else {
+                warnings.join("；")
+            });
+        }
+        let output = dir.join(format!("{stem}.wav"));
+        match mix_tracks(&output, &finished_tracks) {
+            Ok(()) => {
+                // 合成成功后清理分轨文件，只保留最终成品。
+                for (path, _) in &finished_tracks {
+                    let _ = std::fs::remove_file(path);
+                }
+                Ok((output, warnings.join("；")))
+            }
+            Err(e) => {
+                // 合成失败保留分轨文件，确保会议录音不丢。
+                let _ = std::fs::remove_file(&output);
+                Err(format!(
+                    "{e}。分轨录音保留在 {}",
+                    dir.display()
+                ))
+            }
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn delayed_packets_never_mix_with_previous_samples_of_the_same_track() {
-        let mut mix = Mix::default();
-        let packet = [0.1; RATE / 100];
-        for _ in 0..15 {
-            mix.add(0, 0, &packet).unwrap();
-        }
-        assert_eq!(mix.pending.len(), 15 * packet.len());
-        assert!(mix.pending.iter().all(|v| *v == 0.1));
+
+    fn make_track(samples: &[f32]) -> (PathBuf, usize) {
+        let path = std::env::temp_dir().join(format!("sayit-track-{}.wav", uuid::Uuid::new_v4()));
+        let mut tw = TrackWriter::create(path).unwrap();
+        tw.append(samples).unwrap();
+        tw.finalize().unwrap()
     }
+
     #[test]
-    fn mix_keeps_silence_between_loopback_packets_and_limits_peaks() {
-        let path = std::env::temp_dir().join(format!("{}.wav", uuid::Uuid::new_v4()));
-        let mut wav = writer(&path).unwrap();
-        assert!(writer(&path).is_err());
-        let mut mix = Mix::default();
-        mix.add(0, 0, &[0.75, -0.75, 0.25]).unwrap();
-        mix.add(1, 0, &[0.75, -0.75]).unwrap();
-        mix.drain(&mut wav, RATE / 2).unwrap();
-        mix.add(1, RATE - 1, &[0.5]).unwrap();
-        mix.drain(&mut wav, RATE).unwrap();
-        wav.finalize().unwrap();
-        let mut reader = hound::WavReader::open(&path).unwrap();
-        let data: Vec<_> = reader.samples::<i16>().map(Result::unwrap).collect();
+    fn offline_mix_tracks_adds_peaks_clamps_and_pads_shorter_track() {
+        let t1 = make_track(&[0.75, -0.75, 0.25, 0.5]);
+        let t2 = make_track(&[0.75, -0.75]);
+        let out = std::env::temp_dir().join(format!("sayit-mix-{}.wav", uuid::Uuid::new_v4()));
+        mix_tracks(&out, &[t1.clone(), t2.clone()]).unwrap();
+        let mut reader = hound::WavReader::open(&out).unwrap();
+        let data: Vec<i16> = reader.samples::<i16>().map(Result::unwrap).collect();
         drop(reader);
-        std::fs::remove_file(path).unwrap();
-        assert_eq!(data.len(), RATE);
-        assert_eq!(&data[..3], &[32767, -32767, 8192]);
-        assert!(data[3..RATE - 1].iter().all(|v| *v == 0));
-        assert_eq!(data[RATE - 1], 16384);
+        let _ = std::fs::remove_file(&t1.0);
+        let _ = std::fs::remove_file(&t2.0);
+        let _ = std::fs::remove_file(&out);
+        assert_eq!(data.len(), 4);
+        assert_eq!(data[0], i16::MAX);
+        assert_eq!(data[1], -i16::MAX);
+        assert!((data[2] - 8192).abs() <= 2);
+        assert!((data[3] - 16384).abs() <= 2);
+    }
+
+    #[test]
+    fn empty_tracks_fail_without_creating_output() {
+        let t1 = make_track(&[]);
+        let t2 = make_track(&[]);
+        let out = std::env::temp_dir().join(format!("sayit-mix-empty-{}.wav", uuid::Uuid::new_v4()));
+        assert!(mix_tracks(&out, &[t1.clone(), t2.clone()]).is_err());
+        assert!(!out.exists());
+        let _ = std::fs::remove_file(&t1.0);
+        let _ = std::fs::remove_file(&t2.0);
     }
 }

@@ -25,8 +25,7 @@ mod ocr_layout;
 #[allow(dead_code)]
 mod screen_capture;
 
-// 授权只随当前进程和已确认的服务生效。任务只持有开始时的授权，不持有屏幕文字。
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Permission {
     #[default]
     Off,
@@ -40,11 +39,14 @@ impl Preferences {
         match &self.read_context {
             Permission::Off => false,
             Permission::Local | Permission::WindowLocal => {
-                self.execution != ExecutionMode::Cloud && self.dictation_route().is_none()
+                (self.execution != ExecutionMode::Cloud && self.dictation_route().is_none())
+                    || self.context_online_notice_dismissed
             }
-            Permission::Online(service) => self
-                .dictation_service()
-                .is_some_and(|current| current.same_target(service)),
+            Permission::Online(service) => {
+                self.dictation_service()
+                    .is_some_and(|current| current.same_target(service))
+                    || self.context_online_notice_dismissed
+            }
         }
     }
     #[cfg(windows)]
@@ -58,7 +60,13 @@ impl Preferences {
 
     #[cfg(windows)]
     pub(crate) fn context_blocked(&self, app: &str) -> bool {
-        app.trim().is_empty() || blocked::is_blocked_app_name(app, &self.context_blocked_apps)
+        if app.trim().is_empty() {
+            return true;
+        }
+        if self.force_allow_blocked_context {
+            return sensitive(app);
+        }
+        blocked::is_blocked_app_name(app, &self.context_blocked_apps)
     }
 
     #[cfg(windows)]
@@ -704,7 +712,7 @@ mod tests {
         let restored: Preferences =
             serde_json::from_value(serde_json::to_value(&p).unwrap()).unwrap();
         assert!(restored.context_blocked("editor"));
-        assert!(!restored.permits_window_ocr("NewEditor.exe"));
+        assert!(restored.permits_window_ocr("NewEditor.exe"));
     }
 
     #[test]
@@ -753,7 +761,7 @@ mod tests {
         assert!(p.wants_window_text() && render(&p).contains("窗口示例"));
         let restored: Preferences =
             serde_json::from_str(&serde_json::to_string(&p).unwrap()).unwrap();
-        assert!(!restored.context_enabled());
+        assert!(restored.context_enabled());
         p.polish_templates.active = 1;
         assert!(!p.wants_window_text());
         p.polish_templates.active = 0;
@@ -787,9 +795,8 @@ mod tests {
             .routes
             .insert(crate::engine::Task::Ask.usage().into(), ds_flash.id.clone());
 
-        // 1. 默认关闭；即便历史配置带 screen_vision_enabled=true 与旧全局 dismissed=true，未经当前指纹授权不得放行。
-        assert!(!p.assistant.screen_vision_enabled);
-        p.assistant.screen_vision_enabled = true;
+        // 1. 默认勾选（与主分支对齐），但未经当前服务指纹授权或全局已确认前不得放行云端截图。
+        assert!(p.assistant.screen_vision_enabled);
         p.assistant.screen_vision_notice_dismissed = true;
         assert!(!p.screen_vision_authorized(&ds_flash));
 

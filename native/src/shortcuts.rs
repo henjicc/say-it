@@ -1402,7 +1402,10 @@ fn start_win_hotkey_task(s: Studio) {
                     }
                     if matches!(
                         s.busy.get_untracked(),
-                        Some((Page::Dictation, Activity::Mic | Activity::Processing))
+                        Some((
+                            Page::Dictation | Page::Assistant,
+                            Activity::Preparing | Activity::Mic | Activity::Processing
+                        ))
                     ) {
                         s.cancel_active();
                     }
@@ -1437,7 +1440,13 @@ fn start_win_hotkey_task(s: Studio) {
                     }
                 }
                 crate::win_hotkey::Event::DictationPressStart { profile_id } => {
-                    if s.busy.get_untracked().is_some() {
+                    if s.answer.with(|c| c.stop_voice_from_hotkey(s, false)) {
+                        continue;
+                    }
+                    if let Some(active) = s.busy.get_untracked() {
+                        if active == (Page::Dictation, Activity::Mic) {
+                            s.stop();
+                        }
                         continue;
                     }
                     if s.answer.with(|c| c.hotkey_follows_up()) {
@@ -1514,7 +1523,10 @@ pub fn bind(s: Studio, global: bool) {
         effect(move || {
             let active = matches!(
                 s.busy.get(),
-                Some((Page::Dictation, Activity::Mic | Activity::Processing))
+                Some((
+                    Page::Dictation | Page::Assistant,
+                    Activity::Preparing | Activity::Mic | Activity::Processing
+                ))
             );
             crate::win_hotkey::set_dictation_active(active);
         });
@@ -2487,6 +2499,11 @@ pub fn overview(s: Studio) -> View {
                                         p.profiles.iter_mut().find(|v| v.id == target)
                                     {
                                         prof.shortcut_key = key;
+                                        if prof.shortcut_key.trim().is_empty()
+                                            && !prof.has_matchers()
+                                        {
+                                            prof.enabled = false;
+                                        }
                                     }
                                 });
                             },
@@ -2552,7 +2569,15 @@ mod tests {
     fn shortcuts_keep_the_default_for_existing_preferences_and_reject_conflicts() {
         assert!(serde_json::from_str::<Preferences>(r#"{"shortcuts":[]}"#).is_err());
         let mut p: Preferences = serde_json::from_str("{}").unwrap();
-        assert_eq!(p.shortcuts.0[0].key, "mod+shift+d");
+        assert_eq!(
+            p.shortcuts.0[0].key,
+            if cfg!(target_os = "macos") {
+                "fn"
+            } else {
+                "capslock"
+            }
+        );
+        p.shortcuts.0[0].key = "mod+shift+d".into();
         p.shortcuts.0.push(Binding {
             key: "ctrl+shift+d".into(),
             hold: true,

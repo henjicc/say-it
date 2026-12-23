@@ -455,9 +455,23 @@ fn workspace_body(s: Studio, page: Page, mode: Layout, split: Signal<f32>) -> Vi
                                                 .flex_row()
                                                 .gap(px(8.))
                                                 .child(when(
-                                                    move || s.live.text.with(|v| !v.is_empty()),
+                                                    move || s.has_live_captions(),
                                                     move || {
-                                                        crate::timeline::exports(s, true, false)
+                                                        view()
+                                                            .flex_row()
+                                                            .gap(px(6.))
+                                                            .child(crate::timeline::exports(
+                                                                s, true, false,
+                                                            ))
+                                                            .child(
+                                                                button("清空", false, move || {
+                                                                    s.clear_live_captions()
+                                                                })
+                                                                .border_1()
+                                                                .border_color(rgb(theme().edge))
+                                                                .bg(rgb(theme().surface))
+                                                                .disabled(move || !idle),
+                                                            )
                                                     },
                                                 ))
                                                 .child(

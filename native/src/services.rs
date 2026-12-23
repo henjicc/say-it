@@ -699,10 +699,16 @@ impl Preferences {
     pub(crate) fn voice(&self) -> Option<(engine::cloud::wire::VoiceProvider, String)> {
         use engine::cloud::wire::VoiceProvider::*;
         let service = self.service(Task::Ask)?;
-        // 只有官方问答地址能复用对应凭据。方舟和豆包语音使用不同密钥。
+        if service.provider_id.as_deref() == Some("llm-deepseek")
+            || matches!(
+                service.endpoint.as_str(),
+                "https://api.deepseek.com/v1/chat/completions"
+                    | "https://api.deepseek.com/chat/completions"
+            )
+        {
+            return Some((DeepSeek, service.account()));
+        }
         match service.endpoint.as_str() {
-            "https://api.deepseek.com/v1/chat/completions"
-            | "https://api.deepseek.com/chat/completions" => Some((DeepSeek, service.account())),
             "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions" => {
                 Some((Bailian, service.account()))
             }
@@ -716,10 +722,12 @@ impl Preferences {
     }
     #[cfg(windows)]
     pub(crate) fn auto_speak(&self) -> bool {
-        self.assistant
-            .auto_speak
-            .as_ref()
-            .is_some_and(|id| self.service(Task::Ask).is_some_and(|s| &s.id == id))
+        (self.assistant.auto_speak_enabled
+            || self
+                .assistant
+                .auto_speak
+                .as_ref()
+                .is_some_and(|id| self.service(Task::Ask).is_some_and(|s| &s.id == id)))
             && self.voice().is_some()
     }
 

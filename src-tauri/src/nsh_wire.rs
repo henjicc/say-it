@@ -349,13 +349,13 @@ pub(crate) struct ReadAloud {
     pub answer: String,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Translation {
     pub source: String,
     pub target: String,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Interpret {
     pub target: String,
     pub voice: String,
@@ -576,7 +576,7 @@ impl<'de> Deserialize<'de> for SecretString {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Request {
     #[serde(default)]
     pub interpret: Option<Interpret>,

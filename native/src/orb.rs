@@ -34,16 +34,21 @@ use windows::Win32::{
 };
 
 const ORB_SUBMIT_ENTER_WINDOW_MS: u64 = 5000;
+const ORB_SUBMIT_ENTER_PRE_DELAY_MS: u64 = 40;
+const ORB_SUBMIT_ENTER_SPINNER_DELAY_MS: u64 = 150;
 const ORB_SUBMITTED_FEEDBACK_MS: u64 = 500;
 const ORB_FEEDBACK_HIDE_MS: u64 = 1200;
+const ORB_BUSY_FEEDBACK_MS: u64 = 1500;
 const ORB_FALLBACK_HIDE_MS: u64 = 2400;
 const ORB_ERROR_HIDE_MS: u64 = 2500;
 const ORB_CANCELLED_HIDE_MS: u64 = 700;
 const ORB_ARMED_INITIAL_MS: u64 = 5000;
 const ORB_ARMED_LEAVE_DISMISS_MS: u64 = 2000;
 const ORB_ARMED_POLL_MS: u64 = 100;
+const ORB_MOVE_DURATION_MS: u32 = 200;
+const ORB_RECENT_INJECTED_WINDOW_SECS: u64 = 60;
+const MIN_VISIBLE_EDGE_PX: i32 = 16;
 const DEFAULT_MARGIN_DIP: f64 = 24.0;
-const CURSOR_OFFSET_DIP: f64 = 12.0;
 
 static MIRRORS: OrbMirrors = OrbMirrors::new();
 static ACTIONS: OnceLock<tokio::sync::mpsc::UnboundedSender<OrbAction>> = OnceLock::new();
@@ -82,6 +87,8 @@ struct Controller {
     session_active: bool,
     session_transient: bool,
     session_target: Option<Target>,
+    recent_injected_target: Option<(Target, Instant)>,
+    last_transient_gesture: Option<ArmedGesture>,
     armed: Option<ArmedGesture>,
     armed_epoch: u64,
     pending_submit: Option<(u64, Target)>,
@@ -181,6 +188,14 @@ fn orb_physical_size(size_percent: i32, monitor: PxRect, dpi: u32) -> i32 {
 }
 
 fn clamp_origin(x: i32, y: i32, size: i32, work: PxRect) -> (i32, i32) {
+    let min_x = work.x - (size - MIN_VISIBLE_EDGE_PX).max(0);
+    let max_x = (work.right() - MIN_VISIBLE_EDGE_PX.min(size)).max(work.x);
+    let min_y = work.y - (size - MIN_VISIBLE_EDGE_PX).max(0);
+    let max_y = (work.bottom() - MIN_VISIBLE_EDGE_PX.min(size)).max(work.y);
+    (x.clamp(min_x, max_x), y.clamp(min_y, max_y))
+}
+
+fn clamp_fully_inside(x: i32, y: i32, size: i32, work: PxRect) -> (i32, i32) {
     let max_x = (work.right() - size).max(work.x);
     let max_y = (work.bottom() - size).max(work.y);
     (x.clamp(work.x, max_x), y.clamp(work.y, max_y))
@@ -198,29 +213,25 @@ fn default_permanent_rect(size_percent: i32, saved: Option<(i32, i32)>) -> (i32,
     let (work, monitor, dpi) = primary_monitor_metrics();
     let size = orb_physical_size(size_percent, monitor, dpi);
     let margin = (DEFAULT_MARGIN_DIP * f64::from(dpi) / 96.0).round() as i32;
-    let (x, y) = clamp_origin(work.right() - size - margin, work.bottom() - size - margin, size, work);
+    // 默认停靠屏幕右中位置，对齐正式版 floating_orb.rs。
+    let (x, y) = clamp_fully_inside(
+        work.right() - size - margin,
+        work.y + (work.height - size) / 2,
+        size,
+        work,
+    );
     (x, y, size)
 }
 
 fn cursor_near_rect((cx, cy): (i32, i32), size_percent: i32) -> (i32, i32, i32) {
     let (work, monitor, dpi) = monitor_metrics_at(cx, cy);
     let size = orb_physical_size(size_percent, monitor, dpi);
-    let offset = (CURSOR_OFFSET_DIP * f64::from(dpi) / 96.0).round() as i32;
-    let mut x = cx + offset;
-    if x + size > work.right() {
-        x = cx - size - offset;
-    }
-    let mut y = cy - size / 2;
-    if y < work.y {
-        y = work.y;
-    } else if y + size > work.bottom() {
-        y = work.bottom() - size;
-    }
-    let (x, y) = clamp_origin(x, y, size, work);
+    // 临时待命球以光标为中心展开，夹紧在显示器工作区内，对齐正式版。
+    let (x, y) = clamp_fully_inside(cx - size / 2, cy - size / 2, size, work);
     (x, y, size)
 }
 
-fn cursor_over_orb() -> bool {
+pub(crate) fn cursor_over_orb() -> bool {
     let Some((x, y, size)) = MIRRORS.rect() else {
         return false;
     };
@@ -291,10 +302,14 @@ fn settle_to_rest(s: Studio) {
             if !ctrl.configured {
                 ensure_configured(&mut ctrl, &prefs, None);
             } else if was_transient {
-                // 从手势待命球/临时球回落到常驻球时，按保存坐标或默认右下角归位，避免滞留光标旧位置。
+                // 从手势待命球/临时球回落到常驻球时，以 200ms 动画平滑归位。
                 let (x, y, size) = default_permanent_rect(prefs.orb.size, prefs.orb.position);
                 MIRRORS.set_rect(x, y, size);
-                host::post_if_started::<OrbWindow>(Command::SetRect { x, y, size });
+                host::post_if_started::<OrbWindow>(Command::AnimateTo {
+                    x,
+                    y,
+                    duration_ms: ORB_MOVE_DURATION_MS,
+                });
             }
             set_orb_phase(OrbPhase::Idle, false, false, true);
             show_orb_window();
@@ -439,8 +454,20 @@ pub(crate) fn finish_session(
     }
     match result {
         Ok(text) if !text.trim().is_empty() => {
-            if !auto_enter && let Some(submit_target) = target {
-                // 对齐正式版：非自动回车时开放 5 秒快捷回车点击窗口。
+            if let Some(injected_target) = target {
+                CTRL.with(|cell| {
+                    cell.borrow_mut().recent_injected_target = Some((injected_target, Instant::now()));
+                });
+            }
+            if auto_enter {
+                set_orb_phase(OrbPhase::Submitted, transient, false, false);
+                if transient {
+                    schedule_rearm_or_settle(s, epoch, ORB_SUBMITTED_FEEDBACK_MS);
+                } else {
+                    schedule_settle(s, epoch, ORB_SUBMITTED_FEEDBACK_MS);
+                }
+            } else if let Some(submit_target) = target {
+                // 非自动回车时开放 5 秒快捷回车点击窗口。
                 CTRL.with(|cell| {
                     cell.borrow_mut().pending_submit = Some((epoch, submit_target));
                 });
@@ -480,6 +507,45 @@ pub(crate) fn finish_idle_stopped(s: Studio) {
     schedule_settle(s, epoch, ORB_CANCELLED_HIDE_MS);
 }
 
+fn schedule_rearm_or_settle(s: Studio, epoch: u64, delay_ms: u64) {
+    spawn(async move {
+        timer(Duration::from_millis(delay_ms)).await;
+        let next = CTRL.with(|cell| {
+            let ctrl = cell.borrow();
+            if ctrl.feedback_epoch != epoch || ctrl.session_active || ctrl.armed.is_some() {
+                return None;
+            }
+            Some(ctrl.last_transient_gesture)
+        });
+        let Some(gesture) = next else { return };
+        if let Some(g) = gesture
+            && let Some((x, y, size)) = MIRRORS.rect()
+            && !s.exiting.get()
+            && s.busy.get_untracked().is_none()
+        {
+            show_transient_armed(s, (x + size / 2, y + size / 2), Target::foreground().or(g.target), g.origin, g.options);
+        } else {
+            settle_to_rest(s);
+        }
+    });
+}
+
+pub(crate) fn show_busy_feedback(s: Studio) {
+    let (transient, epoch) = CTRL.with(|cell| {
+        let mut ctrl = cell.borrow_mut();
+        if !ctrl.permanent_visible && !ctrl.transient_visible {
+            return (false, 0);
+        }
+        ctrl.feedback_epoch = ctrl.feedback_epoch.wrapping_add(1);
+        (ctrl.transient_visible, ctrl.feedback_epoch)
+    });
+    if epoch == 0 {
+        return;
+    }
+    set_orb_phase(OrbPhase::Busy, transient, false, true);
+    schedule_settle(s, epoch, ORB_BUSY_FEEDBACK_MS);
+}
+
 /// 鼠标晃动 / 连续点击处于「显示悬浮球，点击后开始」模式时，在光标附近弹出一颗待命原生 Direct2D 悬浮球。
 pub(crate) fn show_transient_armed(
     s: Studio,
@@ -488,7 +554,11 @@ pub(crate) fn show_transient_armed(
     origin: Origin,
     options: MouseGestureOptions,
 ) {
-    if s.preview || s.exiting.get() || s.busy.get_untracked().is_some() {
+    if s.preview || s.exiting.get() {
+        return;
+    }
+    if s.busy.get_untracked().is_some() {
+        show_busy_feedback(s);
         return;
     }
     let prefs = s.prefs.get_untracked();
@@ -500,11 +570,13 @@ pub(crate) fn show_transient_armed(
         ctrl.pending_submit = None;
         ensure_configured(&mut ctrl, &prefs, Some(rect));
         ctrl.transient_visible = true;
-        ctrl.armed = Some(ArmedGesture {
+        let g = ArmedGesture {
             target,
             origin,
             options,
-        });
+        };
+        ctrl.armed = Some(g);
+        ctrl.last_transient_gesture = Some(g);
         set_orb_phase(OrbPhase::Armed, true, false, true);
         show_orb_window();
         ctrl.armed_epoch
@@ -570,34 +642,76 @@ fn handle_action(s: Studio, action: OrbAction) {
         OrbAction::Click(OrbClickAction::Activate) => {
             crate::orb_menu::hide();
             if s.busy.get_untracked().is_some() {
+                show_busy_feedback(s);
                 return;
             }
             let armed = CTRL.with(|cell| cell.borrow_mut().armed.take());
             if let Some(gesture) = armed {
-                if let Some(target) = gesture.target {
-                    if Target::foreground().is_some_and(|now| now.same_window(target)) {
-                        crate::delivery::start_external(s, target, gesture.origin);
-                    } else {
-                        settle_to_rest(s);
-                    }
+                // 若前台已切到其他外部窗口则自动跟进最新前台目标，对齐正式版。
+                let active_target = Target::foreground().or(gesture.target);
+                if let Some(target) = active_target {
+                    crate::delivery::start_external(s, target, gesture.origin);
                     if s.busy.get_untracked().is_none() {
                         settle_to_rest(s);
                     }
                 } else {
-                    // 无外部注入目标时切回主窗试说，先收起临时待命球，避免滞留 Armed 态。
                     settle_to_rest(s);
                     crate::toggle_dictation(s);
                 }
                 return;
             }
-            if let Some(target) = Target::foreground() {
-                crate::delivery::start_external(s, target, Origin::Orb);
-                if s.busy.get_untracked().is_none() {
-                    set_orb_phase(OrbPhase::Idle, false, false, true);
+            // 常驻悬浮球点击：探测焦点可编辑性，必要时临时鼠标穿透转发点击激活下方输入框（60s 同窗续录保护）。
+            let initial_target = Target::foreground();
+            let recent = CTRL.with(|cell| cell.borrow().recent_injected_target);
+            spawn(async move {
+                let editability = if let Some(t) = initial_target {
+                    match tokio::time::timeout(
+                        Duration::from_millis(180),
+                        nsh_core::element::blocking(move || crate::delivery::probe_target_editability(t)),
+                    )
+                    .await
+                    {
+                        Ok(Ok(v)) => v,
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                if s.exiting.get() || s.busy.get_untracked().is_some() {
+                    return;
                 }
-            } else {
-                crate::toggle_dictation(s);
-            }
+                let should_forward = match editability {
+                    Some(true) => false,
+                    Some(false) => true,
+                    None => !matches!(
+                        (initial_target, recent),
+                        (Some(cur), Some((prev, at)))
+                            if at.elapsed() <= Duration::from_secs(ORB_RECENT_INJECTED_WINDOW_SECS)
+                                && cur.same_window(prev)
+                    ),
+                };
+                let target = if should_forward {
+                    set_orb_phase(OrbPhase::Moving, false, false, false);
+                    let _ = nsh_core::element::blocking(forward_left_click_at_cursor).await;
+                    timer(Duration::from_millis(80)).await;
+                    host::post_if_started::<OrbWindow>(Command::SetInteractive(true));
+                    Target::foreground().or(initial_target)
+                } else {
+                    initial_target
+                };
+                if s.exiting.get() || s.busy.get_untracked().is_some() {
+                    return;
+                }
+                if let Some(target) = target {
+                    crate::delivery::start_external(s, target, Origin::Orb);
+                    if s.busy.get_untracked().is_none() {
+                        set_orb_phase(OrbPhase::Idle, false, false, true);
+                    }
+                } else {
+                    set_orb_phase(OrbPhase::Idle, false, false, true);
+                    crate::toggle_dictation(s);
+                }
+            });
         }
         OrbAction::Click(OrbClickAction::Stop) => {
             if s.busy.get_untracked() == Some((Page::Dictation, Activity::Mic)) {
@@ -614,11 +728,27 @@ fn handle_action(s: Studio, action: OrbAction) {
             let (Some(target), transient, epoch) = pending else {
                 return;
             };
-            set_orb_phase(OrbPhase::Submitting, transient, false, false);
+            // 延迟 150ms 再展示旋转态，避免快速回车闪烁；先等 40ms 再派发 Enter。
+            let spinner_done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let spinner_flag = spinner_done.clone();
             spawn(async move {
+                timer(Duration::from_millis(ORB_SUBMIT_ENTER_SPINNER_DELAY_MS)).await;
+                if !spinner_flag.load(std::sync::atomic::Ordering::Acquire) {
+                    let still_current = CTRL.with(|cell| {
+                        let ctrl = cell.borrow();
+                        ctrl.feedback_epoch == epoch && !ctrl.session_active && ctrl.armed.is_none()
+                    });
+                    if still_current {
+                        set_orb_phase(OrbPhase::Submitting, transient, false, false);
+                    }
+                }
+            });
+            spawn(async move {
+                timer(Duration::from_millis(ORB_SUBMIT_ENTER_PRE_DELAY_MS)).await;
                 let res = nsh_core::element::blocking(move || crate::delivery::submit_enter(target))
                     .await
                     .unwrap_or_else(|_| Err("回车发送线程异常退出".into()));
+                spinner_done.store(true, std::sync::atomic::Ordering::Release);
                 if s.exiting.get() {
                     return;
                 }
@@ -633,7 +763,11 @@ fn handle_action(s: Studio, action: OrbAction) {
                     Ok(()) => {
                         s.clear_previous_delivery();
                         set_orb_phase(OrbPhase::Submitted, transient, false, false);
-                        schedule_settle(s, epoch, ORB_SUBMITTED_FEEDBACK_MS);
+                        if transient {
+                            schedule_rearm_or_settle(s, epoch, ORB_SUBMITTED_FEEDBACK_MS);
+                        } else {
+                            schedule_settle(s, epoch, ORB_SUBMITTED_FEEDBACK_MS);
+                        }
                     }
                     Err(_) => {
                         set_orb_phase(OrbPhase::Error, transient, false, true);
@@ -658,13 +792,26 @@ fn handle_action(s: Studio, action: OrbAction) {
                 s.cancel_active();
             }
         }
-        OrbAction::Context(OrbContextAction::DismissError | OrbContextAction::DismissSubmit) => {
+        OrbAction::Context(OrbContextAction::DismissError) => {
             CTRL.with(|cell| {
                 let mut ctrl = cell.borrow_mut();
                 ctrl.feedback_epoch = ctrl.feedback_epoch.wrapping_add(1);
                 ctrl.pending_submit = None;
             });
             settle_to_rest(s);
+        }
+        OrbAction::Context(OrbContextAction::DismissSubmit) => {
+            let (transient, epoch) = CTRL.with(|cell| {
+                let mut ctrl = cell.borrow_mut();
+                ctrl.feedback_epoch = ctrl.feedback_epoch.wrapping_add(1);
+                ctrl.pending_submit = None;
+                (ctrl.session_transient, ctrl.feedback_epoch)
+            });
+            if transient {
+                schedule_rearm_or_settle(s, epoch, 0);
+            } else {
+                settle_to_rest(s);
+            }
         }
         OrbAction::Context(OrbContextAction::Menu) => {
             crate::orb_menu::open(s);
@@ -773,6 +920,24 @@ pub fn attach(s: Studio) {
     cleanup(shutdown);
 }
 
+fn forward_left_click_at_cursor() {
+    use windows_nsh::Win32::UI::Input::KeyboardAndMouse::{
+        INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEINPUT,
+        SendInput,
+    };
+    let inputs = [MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP].map(|flags| INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dwFlags: flags,
+                dwExtraInfo: crate::windows_native::INTERNAL_EXTRA_INFO,
+                ..Default::default()
+            },
+        },
+    });
+    let _ = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -780,8 +945,10 @@ mod tests {
     #[test]
     fn clamp_origin_keeps_orb_inside_work_area() {
         let work = PxRect::new(0, 0, 1920, 1040);
-        assert_eq!(clamp_origin(-20, -10, 64, work), (0, 0));
-        assert_eq!(clamp_origin(2000, 1100, 64, work), (1856, 976));
+        assert_eq!(clamp_fully_inside(-20, -10, 64, work), (0, 0));
+        assert_eq!(clamp_fully_inside(2000, 1100, 64, work), (1856, 976));
+        assert_eq!(clamp_origin(-200, -200, 64, work), (-48, -48));
+        assert_eq!(clamp_origin(2000, 1100, 64, work), (1904, 1024));
         assert_eq!(clamp_origin(500, 300, 64, work), (500, 300));
     }
 

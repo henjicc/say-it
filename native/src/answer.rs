@@ -171,6 +171,7 @@ enum Pending {
 }
 struct Parked {
     view: AnswerView,
+    unread: bool,
     service: Option<Service>,
     acp_session: Option<crate::engine::AcpResumeInfo>,
     screen_target: Option<crate::context::ScreenCaptureTarget>,
@@ -183,6 +184,9 @@ pub struct Session {
     previous: Option<AnswerView>,
     steers: Vec<String>,
     view: AnswerView,
+    unread: bool,
+    voice_hotkey: bool,
+    last_anchor: Option<(i32, i32)>,
     service: Option<Service>,
     acp_session: Option<crate::engine::AcpResumeInfo>,
     screen_target: Option<crate::context::ScreenCaptureTarget>,
@@ -257,6 +261,7 @@ impl Session {
         self.step_ids.clear();
         self.parked.push(Parked {
             view: std::mem::take(&mut self.view),
+            unread: std::mem::take(&mut self.unread),
             service: self.service.take(),
             acp_session: self.acp_session.take(),
             screen_target: self.screen_target.take(),
@@ -305,8 +310,9 @@ impl Session {
             self.view.has_web = false;
         }
         self.view.can_insert = self.compute_can_insert();
+        self.unread = false;
         self.monitor = Some(m);
-        let mut pointer = m.pointer;
+        let mut pointer = self.last_anchor.unwrap_or(m.pointer);
         let mut motion = MotionKind::Appear;
         let mut dock_rect = None;
         if let Some(rect) = origin {
@@ -352,7 +358,7 @@ impl Session {
             _ => post(Command::Update(self.view.clone())),
         }
     }
-    fn bubble(view: &AnswerView) -> DockBubble {
+    fn bubble(view: &AnswerView, unread: bool) -> DockBubble {
         let status = if view.streaming {
             DockStatus::Running
         } else if view.error.is_some() {
@@ -370,15 +376,19 @@ impl Session {
                 .take(40)
                 .collect(),
             status,
-            unread: !view.streaming,
+            unread,
             ..Default::default()
         }
     }
     fn sync_dock(&self) {
         let Some(m) = self.monitor else { return };
-        let mut bubbles: Vec<_> = self.parked.iter().map(|c| Self::bubble(&c.view)).collect();
+        let mut bubbles: Vec<_> = self
+            .parked
+            .iter()
+            .map(|c| Self::bubble(&c.view, c.unread))
+            .collect();
         if self.mode == Mode::Folded {
-            bubbles.push(Self::bubble(&self.view));
+            bubbles.push(Self::bubble(&self.view, self.unread));
         }
         if bubbles.is_empty() {
             hide_dock()
@@ -616,6 +626,7 @@ impl Session {
         self.stop_speech();
         self.update();
         self.pending = Pending::Voice;
+        self.voice_hotkey = true;
         post(Command::Voice {
             active: true,
             text: String::new(),
@@ -821,7 +832,7 @@ impl Session {
             post(Command::Voice {
                 active: true,
                 text: text.into(),
-                hotkey: false,
+                hotkey: self.voice_hotkey,
             })
         }
     }
@@ -858,6 +869,7 @@ impl Session {
             Pending::None => return false,
             Pending::Discard => return true,
             Pending::Voice => {
+                self.voice_hotkey = false;
                 post(Command::Voice {
                     active: false,
                     text: String::new(),
@@ -865,7 +877,35 @@ impl Session {
                 });
                 if !cancelled {
                     match result {
-                        Ok(text) => post(Command::Paste(text.clone())),
+                        Ok(text) => {
+                            let trimmed = text.trim();
+                            if !trimmed.is_empty()
+                                && self.view.can_follow_up
+                                && self.service.is_some()
+                            {
+                                let followup = trimmed.to_owned();
+                                spawn(async move {
+                                    if s.exiting.get() {
+                                        return;
+                                    }
+                                    let next = s
+                                        .answer
+                                        .with(|c| c.command(s, AnswerAction::Send(followup)));
+                                    match next {
+                                        Ok(Some(source)) => s.start(Page::Assistant, source),
+                                        Ok(None) => {}
+                                        Err(err) => {
+                                            s.answer.with(|c| {
+                                                c.view.error = Some(err);
+                                                c.update();
+                                            });
+                                        }
+                                    }
+                                });
+                            } else {
+                                post(Command::Paste(text.clone()));
+                            }
+                        }
                         Err(e) => {
                             self.view.error = Some(e.clone());
                             self.update();
@@ -880,6 +920,9 @@ impl Session {
                 self.queued_permissions.clear();
                 self.step_ids.clear();
                 self.view.steps.retain(|step| step.state == StepState::Done);
+                if self.mode == Mode::Folded {
+                    self.unread = true;
+                }
                 if let Ok(text) = result
                     && !cancelled
                 {
@@ -897,7 +940,7 @@ impl Session {
                             crate::history::Record::new(Task::Ask.usage(), "已完成", text.clone());
                         record.source = self.view.question.clone().unwrap_or_default();
                         record.question_service = self.service.clone();
-                        s.history.insert(record, false, s.message);
+                        s.history.insert(record, true, s.message);
                     }
                     if self.view.tts_supported
                         && s.prefs.with_untracked(|p| p.auto_speak())
@@ -935,9 +978,17 @@ impl Session {
                 if lost
                     && !self.inserting
                     && !self.view.pinned
-                    && s.prefs.with_untracked(|p| p.assistant.auto_fold)
+                    && !foreground_is_screen_capture()
                 {
-                    self.fold();
+                    let is_empty_blank =
+                        self.view.is_blank && self.view.question.is_none() && !self.active();
+                    if is_empty_blank {
+                        self.close(s);
+                    } else if s.prefs.with_untracked(|p| p.assistant.auto_fold) {
+                        self.fold();
+                    } else if !self.active() {
+                        self.close(s);
+                    }
                 }
             }
             Fold => self.fold(),
@@ -962,11 +1013,10 @@ impl Session {
                 self.view.question = Some(record.source);
                 self.view.text = record.text;
                 if self.service != record.question_service {
-                    self.view.can_follow_up = false;
-                    self.service = None;
-                    self.view.tts_supported = false;
-                    self.view.label = "历史记录".into();
-                    self.view.error = Some("问答模型已切换，当前记录仅供查看。".into());
+                    // 模型切换后仍允许用当前问答模型继续追问（对齐主分支），仅清理旧 ACP 会话。
+                    self.acp_session = None;
+                    self.service = s.prefs.with_untracked(|p| p.service(Task::Ask).cloned());
+                    self.view.can_follow_up = self.service.is_some();
                 }
                 self.show(s, false, None);
             }
@@ -1005,6 +1055,7 @@ impl Session {
                 self.stop_speech();
                 self.update();
                 self.pending = Pending::Voice;
+                self.voice_hotkey = false;
                 post(Command::Voice {
                     active: true,
                     text: String::new(),
@@ -1052,20 +1103,37 @@ impl Session {
                 });
             }
             OpenLink(link) => {
-                let url = reqwest::Url::parse(&link).map_err(|_| "无法打开此链接")?;
-                if !matches!(url.scheme(), "http" | "https")
-                    || !url.username().is_empty()
-                    || url.password().is_some()
+                let trimmed = link.trim();
+                if let Ok(url) = reqwest::Url::parse(trimmed)
+                    && matches!(url.scheme(), "http" | "https")
                 {
-                    return Err("仅支持打开网页链接".into());
-                }
-                spawn(async move {
-                    if !nsh_core::element::open_url(url.to_string()).await {
-                        s.message.set("无法打开网页".into())
+                    if !url.username().is_empty() || url.password().is_some() {
+                        return Err("仅支持打开安全的网页链接".into());
                     }
-                });
+                    let target = url.to_string();
+                    spawn(async move {
+                        if !nsh_core::element::open_url(target).await {
+                            s.message.set("无法打开网页".into())
+                        }
+                    });
+                } else {
+                    let path_str = trimmed
+                        .strip_prefix("file:///")
+                        .or_else(|| trimmed.strip_prefix("file://"))
+                        .unwrap_or(trimmed);
+                    let path = std::path::PathBuf::from(path_str);
+                    if !path.is_absolute() || !path.exists() {
+                        return Err("无法打开此链接或本地路径不存在".into());
+                    }
+                    spawn(async move {
+                        if !nsh_core::element::open_url(path.to_string_lossy().into_owned()).await {
+                            s.message.set("无法打开本地路径".into())
+                        }
+                    });
+                }
             }
-            Dragged { work, .. } => {
+            Dragged { bounds, work, .. } => {
+                self.last_anchor = Some((bounds.x, bounds.y));
                 if let Some(m) = &mut self.monitor {
                     m.work = work;
                 }
@@ -1221,6 +1289,7 @@ impl Session {
                 let item = self.parked.remove(i);
                 self.park().expect("已取出待恢复的会话");
                 self.view = item.view;
+                self.unread = false;
                 self.service = item.service;
                 self.acp_session = item.acp_session;
                 self.screen_target = item.screen_target;
@@ -1269,6 +1338,26 @@ impl Session {
             _ => s.message.set("请先结束当前任务。".into()),
         }
     }
+}
+
+fn foreground_is_screen_capture() -> bool {
+    let hwnd = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
+    if hwnd.0.is_null() {
+        return false;
+    }
+    let (_, app) = crate::context::resolve_window_pid_and_name(hwnd);
+    let lower = app.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "snippingtool.exe"
+            | "screenclippinghost.exe"
+            | "snipaste.exe"
+            | "pixpin.exe"
+            | "sharex.exe"
+            | "flameshot.exe"
+            | "faststonecapture.exe"
+            | "wechatocr.exe"
+    )
 }
 
 fn extract_citations(markdown: &str) -> Vec<Citation> {

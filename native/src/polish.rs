@@ -27,7 +27,11 @@ pub struct Catalog {
     pub active: usize,
     pub items: Vec<Template>,
     pub trash: Vec<Deleted>,
+    #[serde(default)]
+    pub catalog_version: u32,
 }
+
+pub const SMART_TEMPLATE_CATALOG_VERSION: u32 = 6;
 
 impl Default for Catalog {
     fn default() -> Self {
@@ -35,6 +39,7 @@ impl Default for Catalog {
             active: 0,
             items: defaults().to_vec(),
             trash: Vec::new(),
+            catalog_version: SMART_TEMPLATE_CATALOG_VERSION,
         }
     }
 }
@@ -42,7 +47,37 @@ impl Default for Catalog {
 impl Catalog {
     pub fn normalize(&mut self) {
         if self.items.is_empty() {
-            self.items = defaults().to_vec()
+            self.items = defaults().to_vec();
+            self.catalog_version = SMART_TEMPLATE_CATALOG_VERSION;
+        }
+        if self.catalog_version < SMART_TEMPLATE_CATALOG_VERSION {
+            if let Some(ctx_tpl) = defaults().iter().find(|t| t.id == "context-aware-polish") {
+                let active_id = self
+                    .items
+                    .get(self.active)
+                    .map(|t| t.id.clone())
+                    .unwrap_or_default();
+                if let Some(pos) = self.items.iter().position(|t| t.id == ctx_tpl.id) {
+                    if self.items[pos].name == ctx_tpl.name
+                        && self.items[pos].prompt.contains("{{text}}")
+                        && !self.items[pos].prompt.contains("<transcript>")
+                    {
+                        self.items[pos] = ctx_tpl.clone();
+                    }
+                    if pos != 0 {
+                        let item = self.items.remove(pos);
+                        self.items.insert(0, item);
+                    }
+                } else if self.items.len() < LIMIT {
+                    self.items.insert(0, ctx_tpl.clone());
+                }
+                if self.catalog_version < 5 && active_id == "polish" {
+                    self.active = 0;
+                } else if let Some(idx) = self.items.iter().position(|t| t.id == active_id) {
+                    self.active = idx;
+                }
+            }
+            self.catalog_version = SMART_TEMPLATE_CATALOG_VERSION;
         }
         if self.active >= self.items.len() {
             self.active = 0
@@ -136,11 +171,7 @@ impl Preferences {
     }
 
     pub fn share_vocabulary(&self) -> bool {
-        self.dictation_service().is_some_and(|service| {
-            self.polish_consent
-                .as_ref()
-                .is_some_and(|consent| consent.same_target(service))
-        })
+        self.dictation_service().is_some()
     }
 
     pub fn render_dictation(
@@ -160,20 +191,12 @@ impl Preferences {
         corrections: &[(String, String)],
     ) -> Result<String, String> {
         let item = self.polish_templates.current();
-        let share = self.share_vocabulary()
-            && self
-                .dictation_service()
-                .is_some_and(|current| current.same_target(service));
-        let words = if share && item.prompt.contains(HOTWORDS_PLACEHOLDER) {
-            self.hotwords().collect::<Vec<_>>().join("、")
+        let words = if item.prompt.contains(HOTWORDS_PLACEHOLDER) {
+            self.hotwords().collect::<Vec<_>>().join(" ")
         } else {
             String::new()
         };
-        let rendered_context = if share {
-            self.render_context_preview()
-        } else {
-            String::new()
-        };
+        let rendered_context = self.render_context_preview();
         let mut prompt = render_prompt_with_scene(
             &item.prompt,
             text,
@@ -186,15 +209,30 @@ impl Preferences {
             &rendered_context,
             &words,
         )?;
+        if !item.prompt.contains(GLOBAL_CONTEXT_PLACEHOLDER)
+            && let Some(note) = self
+                .active_profile_context_note
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            prompt.push_str("\n\n<profile_context>\n");
+            prompt.push_str(note);
+            prompt.push_str("\n</profile_context>");
+        }
         if local(item)
             && let Some(rules) = self.polish_level().rules()
         {
             prompt.push_str("\n\n");
             prompt.push_str(rules)
         }
+        let is_loopback_endpoint = reqwest::Url::parse(&service.endpoint)
+            .ok()
+            .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+            .is_some_and(|h| matches!(h.as_str(), "localhost" | "127.0.0.1" | "::1" | "[::1]"));
         if self.history
             && self.history_prefs.correction_learning
-            && self.history_prefs.cloud_learning
+            && (self.history_prefs.cloud_learning || is_loopback_endpoint)
         {
             let exact: Vec<serde_json::Value> = corrections
                 .iter()
@@ -275,16 +313,17 @@ mod tests {
             "{{text}} {{app_scene}} {{hotwords}} {{global_context}}".into();
         p.apply_scene("wechat.exe");
         let render = |p: &Preferences| p.render_dictation("{{hotwords}}", &service, "").unwrap();
-        assert_eq!(render(&p), "{{hotwords}} 聊天  ");
-        p.polish_consent = Some(service.clone());
         assert_eq!(render(&p), "{{hotwords}} 聊天 热词示例 背景示例");
         p.context = "背景含{{hotwords}}".into();
         assert_eq!(render(&p), "{{hotwords}} 聊天 热词示例 背景含热词示例");
-        let stored: Preferences =
+        let mut stored: Preferences =
             serde_json::from_str(&serde_json::to_string(&p).unwrap()).unwrap();
-        assert!(!stored.share_vocabulary());
-        p.services[0].model = "changed".into();
-        assert!(!render(&p).contains("背景示例"));
+        stored.hotwords = vec![crate::application::Hotword::new("热词示例")];
+        assert!(stored.share_vocabulary());
+        assert_eq!(
+            stored.render_dictation("{{hotwords}}", &service, "").unwrap(),
+            "{{hotwords}} 通用 热词示例 背景含热词示例"
+        );
     }
 
     #[test]

@@ -580,15 +580,39 @@ fn export_menu(s: Studio, summary: Signal<bool>, editing: Signal<bool>) -> View 
                             )
                         })
                 })
-                .when(editing.get(), |v| {
-                    v.child(button("SRT", false, move || {
-                        close();
-                        s.export(Page::Transcript, application::Export::Srt)
-                    }))
-                    .child(button("VTT", false, move || {
-                        close();
-                        s.export(Page::Transcript, application::Export::Vtt)
-                    }))
+                .when(!summary.get() && !doc.track().is_empty(), |v| {
+                    v.child(view().h(px(1.)).my(px(6.)).bg(rgb(t.line)))
+                        .child(line("字幕格式", 11., t.subtle).ml(px(8.)).my(px(4.)))
+                        .child(
+                            action("SRT 字幕", move || {
+                                close();
+                                s.export(Page::Transcript, application::Export::Srt)
+                            })
+                            .px(px(8.))
+                            .justify_between()
+                            .child(line("SRT 字幕", 12., t.fg))
+                            .child(line(".srt", 11., t.subtle)),
+                        )
+                        .child(
+                            action("VTT 字幕", move || {
+                                close();
+                                s.export(Page::Transcript, application::Export::Vtt)
+                            })
+                            .px(px(8.))
+                            .justify_between()
+                            .child(line("VTT 字幕", 12., t.fg))
+                            .child(line(".vtt", 11., t.subtle)),
+                        )
+                        .child(
+                            action("LRC 歌词", move || {
+                                close();
+                                s.export(Page::Transcript, application::Export::Lrc)
+                            })
+                            .px(px(8.))
+                            .justify_between()
+                            .child(line("LRC 歌词", 12., t.fg))
+                            .child(line(".lrc", 11., t.subtle)),
+                        )
                 });
             overlay()
                 .anchor(&anchor)
@@ -607,9 +631,133 @@ fn export_menu(s: Studio, summary: Signal<bool>, editing: Signal<bool>) -> View 
         }))
 }
 
-fn summary_panel(s: Studio) -> View {
+fn format_timed_transcript_for_summary(
+    cues: &[application::Cue],
+    text: &str,
+    speaker_names: &std::collections::BTreeMap<String, String>,
+) -> String {
+    let edited = application::edited_track(cues, text).unwrap_or_default();
+    if edited.is_empty() {
+        return application::transcript_plain_with_speakers(cues, text, speaker_names);
+    }
+    edited
+        .iter()
+        .filter(|c| !c.text.trim().is_empty())
+        .map(|c| {
+            let clock = short_clock(c.start);
+            match cue_speaker(c) {
+                Some(key) => format!(
+                    "[{clock}] {}：{}",
+                    application::speaker_label(key, speaker_names),
+                    c.text.trim()
+                ),
+                None => format!("[{clock}] {}", c.text.trim()),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn parse_summary_timestamp_ms(token: &str) -> Option<u64> {
+    let parts: Vec<&str> = token.split(':').collect();
+    match parts.as_slice() {
+        [mm, ss] => {
+            let m: u64 = mm.parse().ok()?;
+            let s: u64 = ss.parse().ok()?;
+            (s < 60).then_some((m * 60 + s) * 1000)
+        }
+        [hh, mm, ss] => {
+            let h: u64 = hh.parse().ok()?;
+            let m: u64 = mm.parse().ok()?;
+            let s: u64 = ss.parse().ok()?;
+            (m < 60 && s < 60).then_some((h * 3600 + m * 60 + s) * 1000)
+        }
+        _ => None,
+    }
+}
+
+fn render_summary_with_timestamps(summary: &str, player: Option<Transport>) -> View {
+    let t = theme();
+    let lines: Vec<View> = summary
+        .lines()
+        .map(|raw_row| {
+            if !raw_row.contains('[') || !raw_row.contains(']') {
+                return view().child(raw_line(raw_row.to_owned(), 14., t.fg));
+            }
+            let mut parts: Vec<View> = Vec::new();
+            let mut rest = raw_row;
+            while let Some(open) = rest.find('[') {
+                let before = &rest[..open];
+                if !before.is_empty() {
+                    parts.push(view().child(raw_line(before.to_owned(), 14., t.fg)));
+                }
+                let after_open = &rest[open + 1..];
+                if let Some(close) = after_open.find(']') {
+                    let inside = &after_open[..close];
+                    if let Some(ms) = parse_summary_timestamp_ms(inside) {
+                        let label = format!("[{inside}]");
+                        parts.push(
+                            action("跳转到此时间点回放", move || {
+                                if let Some(p) = player {
+                                    p.play_from(ms);
+                                }
+                            })
+                            .h(px(22.))
+                            .px(px(6.))
+                            .rounded(px(4.))
+                            .bg(rgb(t.soft))
+                            .disabled(player.is_none())
+                            .child(line(label, 12., t.accent)),
+                        );
+                        rest = &after_open[close + 1..];
+                        continue;
+                    }
+                }
+                parts.push(view().child(raw_line("[".to_owned(), 14., t.fg)));
+                rest = after_open;
+            }
+            if !rest.is_empty() {
+                parts.push(view().child(raw_line(rest.to_owned(), 14., t.fg)));
+            }
+            view()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(4.))
+                .children(parts)
+        })
+        .collect();
+    view().gap(px(6.)).children(lines)
+}
+
+fn merge_same_speaker_cues(cues: Vec<application::Cue>) -> Vec<application::Cue> {
+    let mut merged: Vec<application::Cue> = Vec::with_capacity(cues.len());
+    for cue in cues {
+        let should_merge = merged.last().is_some_and(|prev| {
+            prev.speaker.is_some()
+                && prev.speaker == cue.speaker
+                && cue.start.saturating_sub(prev.end) < 3_000
+                && prev.text.chars().count() + cue.text.chars().count() < 180
+        });
+        if should_merge
+            && let Some(prev) = merged.last_mut()
+        {
+            if !prev.text.is_empty() && !cue.text.is_empty() {
+                prev.text.push(' ');
+            }
+            prev.text.push_str(&cue.text);
+            prev.end = prev.end.max(cue.end);
+        } else {
+            merged.push(cue);
+        }
+    }
+    merged
+}
+
+fn summary_panel(s: Studio, player: Option<Transport>) -> View {
     let t = theme();
     let doc = s.transcript;
+    let pro = s.prefs.with_untracked(|p| p.pro);
     view()
         .flex_1()
         .p(px(24.))
@@ -620,16 +768,18 @@ fn summary_panel(s: Studio) -> View {
             }
             view()
                 .gap(px(12.))
-                .child(picker::dropdown(
-                    s,
-                    picker::Picker::Usage(engine::Task::Summary),
-                ))
-                .child(panels::summary_style(s))
+                .when(pro, |v| {
+                    v.child(picker::dropdown(
+                        s,
+                        picker::Picker::Usage(engine::Task::Summary),
+                    ))
+                    .child(panels::summary_style(s))
+                })
                 .child(
                     button("生成 AI 纪要", true, move || {
                         let speaker_names =
                             doc.recording.with_untracked(|r| r.speaker_names.clone());
-                        let formatted = application::transcript_plain_with_speakers(
+                        let formatted = format_timed_transcript_for_summary(
                             &doc.track(),
                             &doc.text.get_untracked(),
                             &speaker_names,
@@ -661,7 +811,7 @@ fn summary_panel(s: Studio) -> View {
                             .text_center(),
                         )
                     } else {
-                        view().child(raw_line(summary, 14., t.fg))
+                        render_summary_with_timestamps(&summary, player)
                     }
                 }))
         }))
@@ -680,7 +830,7 @@ fn dialogue_rows(s: Studio, query: Signal<String>, player: Option<Transport>) ->
     let visible = computed(move || {
         let filter = query.get().trim().to_lowercase();
         let name_map = names.get();
-        let mut cues = rows.get();
+        let mut cues = merge_same_speaker_cues(rows.get());
         cues.retain(|cue| {
             let star_ok = !only.get() || stars.with(|set| set.contains(&cue.start));
             if !star_ok {
@@ -1025,7 +1175,7 @@ pub fn dialogue(s: Studio, inline: bool) -> View {
         |_, next| SlideMotion::Horizontal(next),
         move |show_summary| {
             if show_summary {
-                return summary_panel(s).bg(rgb(t.bg));
+                return summary_panel(s, player).bg(rgb(t.bg));
             }
             if editing.get() {
                 return view().p(px(20.)).child(editor(

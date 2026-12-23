@@ -520,7 +520,7 @@ impl Manager {
             .get()
             .store(true, std::sync::atomic::Ordering::Release);
     }
-    fn refresh_catalog(self, s: Studio) {
+    pub(crate) fn refresh_catalog(self, s: Studio) {
         if self.refreshing.get_untracked() {
             return;
         }

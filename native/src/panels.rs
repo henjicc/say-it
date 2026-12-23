@@ -628,8 +628,7 @@ fn translation(s: Studio, pro: bool) -> View {
                 switch(title, enabled, move || {
                     reveal();
                     s.prefs.update(|p| p.style.translate = !p.style.translate)
-                })
-                .disabled(active),
+                }),
             )
             .tooltip(line("每句话识别完成后自动翻译。", 12., t.fg)),
         )
@@ -670,32 +669,6 @@ fn translation(s: Studio, pro: bool) -> View {
                 ))
             })
         }))
-        .child(when(
-            move || pro && !s.captions.text.with(String::is_empty),
-            move || {
-                view()
-                    .child(group("已有字幕"))
-                    .child(when(move || !enabled(), fields))
-                    .child(pref(s, "双语字幕", |p| &mut p.caption_bilingual))
-                    .child(
-                        button("翻译字幕", true, move || s.translate_track()).disabled(move || {
-                            s.prefs.with(|p| p.check_translation(true).is_err())
-                                || s.busy.get().is_some()
-                        }),
-                    )
-                    .child(dynamic(move || {
-                        view().child(line(
-                            if s.prefs.with(|p| p.cloud_captions()) {
-                                "按句发送当前字幕，可能产生费用。"
-                            } else {
-                                "使用本地模型翻译当前字幕，保留时间轴。"
-                            },
-                            12.,
-                            t.muted,
-                        ))
-                    }))
-            },
-        ))
 }
 
 fn filter_row(s: Studio) -> View {

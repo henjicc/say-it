@@ -93,6 +93,9 @@ fn recognize(rx: mpsc::Receiver<Event>, tx: tokio::sync::mpsc::UnboundedSender<T
                 continue;
             }
             Some(Event::Sample(sample)) => {
+                if sample.button_down {
+                    shake.reset_all();
+                }
                 if options.shake {
                     shake.push(sample)
                 }
@@ -102,6 +105,7 @@ fn recognize(rx: mpsc::Receiver<Event>, tx: tokio::sync::mpsc::UnboundedSender<T
                 let Some(click) = rapid.push(sample, options.count) else {
                     continue;
                 };
+                shake.reset_all();
                 (Origin::Rapid, click.position, click.cursor_is_ibeam)
             }
             None => {
@@ -166,6 +170,17 @@ pub fn bind(s: Studio) {
         }
     });
     spawn(async move {
+        loop {
+            timer(Duration::from_secs(1)).await;
+            if s.exiting.get() {
+                break;
+            }
+            if running.get() {
+                let _ = platform::ensure_enabled();
+            }
+        }
+    });
+    spawn(async move {
         while let Some(trigger) = rx.recv().await {
             handle(s, trigger)
         }
@@ -211,6 +226,12 @@ fn handle(s: Studio, event: Trigger) {
     {
         return;
     }
+    if event.origin == Origin::Rapid && crate::orb::cursor_over_orb() {
+        return;
+    }
+    if !event.options.direct && crate::orb::cursor_over_orb() {
+        return;
+    }
     if let Some((page, activity)) = s.busy.get_untracked() {
         if event.options.direct
             && page == Page::Dictation
@@ -221,10 +242,12 @@ fn handle(s: Studio, event: Trigger) {
                         && s.page.get_untracked() == Page::Dictation
                         && s.trying.get_untracked()
                 },
-                |(_, origin)| origin == event.origin,
+                |(_, origin)| matches!(origin, Origin::Shake | Origin::Rapid),
             )
         {
             s.stop()
+        } else if !event.options.direct {
+            crate::orb::show_busy_feedback(s);
         }
         return;
     }

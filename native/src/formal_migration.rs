@@ -576,22 +576,63 @@ fn apply_mapping(target: &mut Value, current: &Value, fresh: &Value, state: &Val
         state,
         &["startup", "silent_start"],
     );
+    let updater_src = value_at(state, &["app_settings", "updaterPrefs"])
+        .or_else(|| value_at(state, &["updater"]))
+        .unwrap_or(&Value::Null);
     copy_string(
         target,
         current,
         fresh,
         &["updater", "channel"],
-        state,
-        &["updater", "channel"],
+        updater_src,
+        &["channel"],
     );
     copy_bool(
         target,
         current,
         fresh,
         &["updater", "auto_check"],
-        state,
-        &["updater", "autoCheck"],
+        updater_src,
+        &["autoCheck"],
     );
+    if let Some(dev_mode) = value_at(state, &["app_settings", "diagnosticsPrefs", "developerMode"])
+        .and_then(Value::as_bool)
+    {
+        set_if_default(target, current, fresh, &["developer_mode"], Value::Bool(dev_mode));
+    }
+    if let Some(dismissed) = value_at(dict, &["activeAppContextOnlineNoticeDismissed"])
+        .and_then(Value::as_bool)
+    {
+        set_if_default(
+            target,
+            current,
+            fresh,
+            &["context_online_notice_dismissed"],
+            Value::Bool(dismissed),
+        );
+    }
+    if let Some(dismissed) = value_at(state, &["assistant", "screenVisionOnlineNoticeDismissed"])
+        .and_then(Value::as_bool)
+    {
+        set_if_default(
+            target,
+            current,
+            fresh,
+            &["vision_online_notice_dismissed"],
+            Value::Bool(dismissed),
+        );
+    }
+    if let Some(redaction) =
+        value_at(dict, &["activeAppContextRedactionEnabled"]).and_then(Value::as_bool)
+    {
+        set_if_default(
+            target,
+            current,
+            fresh,
+            &["allow_unredacted"],
+            Value::Bool(!redaction),
+        );
+    }
     copy_ime(target, current, fresh, state);
     copy_theme(target, current, fresh, theme);
     copy_orb(target, current, fresh, state);
@@ -1320,7 +1361,7 @@ fn copy_hotwords(target: &mut Value, current: &Value, fresh: &Value, customizati
             let weight = item
                 .get("weight")
                 .cloned()
-                .unwrap_or_else(|| Value::from(100));
+                .unwrap_or_else(|| Value::from(crate::application::DEFAULT_HOTWORD_WEIGHT));
             Some(serde_json::json!({"text": text, "weight": weight}))
         })
         .collect();
@@ -1406,6 +1447,8 @@ fn copy_ime(target: &mut Value, current: &Value, fresh: &Value, state: &Value) {
         ("screenHotwordsEnabled", "screen_hotwords_enabled"),
         ("rankingMode", "ranking_mode"),
         ("aiCorrectionEnabled", "ai_correction_enabled"),
+        ("aiCompletionEnabled", "ai_completion_enabled"),
+        ("grammarModelEnabled", "grammar_model_enabled"),
     ] {
         if let Some(v) = source.get(source_key) {
             if value_at(current, &["ime", dest]) == value_at(fresh, &["ime", dest]) {
@@ -2112,7 +2155,7 @@ mod tests {
     fn preserves_beta_overrides_when_they_are_not_fresh_defaults() {
         let fresh = crate::settings::fresh_install_preferences(true);
         let mut current = fresh.clone();
-        current.shortcuts.0[0].key = "capslock".into();
+        current.shortcuts.0[0].key = "f8".into();
         current.assistant_keys = ["a".into(), String::new(), "q".into()];
         current.mic = "beta-mic".into();
         current.assistant.auto_fold = false;
@@ -2143,7 +2186,7 @@ mod tests {
         apply_mapping(&mut target, &current_value, &fresh_value, &state);
         let imported: Preferences = serde_json::from_value(target).unwrap();
         assert_eq!(imported.mic, "beta-mic");
-        assert_eq!(imported.shortcuts.0[0].key, "capslock");
+        assert_eq!(imported.shortcuts.0[0].key, "f8");
         if cfg!(windows) {
             assert_eq!(
                 imported.assistant_keys,

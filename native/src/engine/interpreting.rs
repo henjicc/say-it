@@ -136,6 +136,8 @@ impl Preferences {
 pub struct Turn {
     pub source: String,
     pub translation: String,
+    pub source_done: bool,
+    pub translation_done: bool,
     start: u64,
     end: u64,
     offset: u64,
@@ -147,17 +149,26 @@ impl Turn {
         Self {
             source: source.into(),
             translation: translation.into(),
+            source_done: true,
+            translation_done: true,
             ..Default::default()
         }
     }
     pub fn text(&self, mode: usize) -> String {
-        [self.source.trim(), self.translation.trim()]
-            .into_iter()
-            .enumerate()
-            .filter(|(i, s)| !s.is_empty() && (mode == 0 || *i + 1 == mode))
-            .map(|(_, s)| s)
-            .collect::<Vec<_>>()
-            .join("\n")
+        let src = self.source.trim();
+        let tr = self.translation.trim();
+        match mode {
+            1 => src.to_owned(),
+            2 => {
+                // 仅译文模式下译文为空时回退保留原文，避免静默丢弃轮次（对齐主分支 live_interpret.rs）。
+                if tr.is_empty() { src } else { tr }.to_owned()
+            }
+            _ => [src, tr]
+                .into_iter()
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n"),
+        }
     }
     pub fn empty(&self) -> bool {
         self.source.is_empty() && self.translation.is_empty()
@@ -194,6 +205,11 @@ impl Record {
         if done {
             if !text.trim().is_empty() {
                 *field = text
+            }
+            if source {
+                turn.source_done = true;
+            } else {
+                turn.translation_done = true;
             }
         } else if field.len() + text.len() <= 65536 {
             field.push_str(&text)

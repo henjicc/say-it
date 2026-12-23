@@ -222,6 +222,17 @@ fn run(commands: mpsc::Receiver<Command>) {
                 Command::Configure(name, next) => {
                     selected = name;
                     hold = next;
+                    if !recording && matches!(hold, MicHold::Always) {
+                        if live.as_ref().is_some_and(|v| !v.matches_input(&selected)) {
+                            live = None;
+                        }
+                        if live.is_none()
+                            && let Ok(mut opened) = Live::open(selected.clone())
+                        {
+                            opened.idle = Some(Instant::now());
+                            live = Some(opened);
+                        }
+                    }
                 }
                 Command::Begin(_, reply) if recording => {
                     let _ = reply.send(Err("麦克风正在录音".into()));

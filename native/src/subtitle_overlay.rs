@@ -187,6 +187,35 @@ pub fn attach(s: Studio, desktop_caption: Memo<bool>) {
             host::post::<SubtitleWindow>(Command::Show);
         }
     });
+    let preview_step = signal(0usize);
+    let preview_active = computed(move || {
+        !s.exiting.get()
+            && desktop_caption.get()
+            && s.busy.get() != Some((Page::Captions, Activity::Mic))
+            && !s.interpreting.sync.get()
+    });
+    let preview_gen = stored(0u64);
+    effect(move || {
+        let on = preview_active.get();
+        let epoch = preview_gen.get().wrapping_add(1);
+        preview_gen.replace(epoch);
+        if !on {
+            preview_step.set(0);
+            return;
+        }
+        // 本地样式预览启用 26ms 打字机循环动画，关闭或进入实时字幕后立即停止零空转。
+        spawn(async move {
+            let mut step = 0usize;
+            loop {
+                if preview_gen.get() != epoch || s.exiting.get() || !preview_active.get_untracked() {
+                    break;
+                }
+                preview_step.set(step);
+                step = step.wrapping_add(1);
+                timer(std::time::Duration::from_millis(26)).await;
+            }
+        });
+    });
     effect(move || {
         if s.exiting.get() || !desktop_caption.get() {
             return;
@@ -200,7 +229,18 @@ pub fn attach(s: Studio, desktop_caption: Memo<bool>) {
             let (filter, locale) = s
                 .prefs
                 .with(|p| (p.subtitle_filter.clone(), crate::i18n::resolve(&p.ui_locale)));
-            demo::subtitle_preview_sample(&style, &filter, locale)
+            let (full_src, full_tr) = demo::subtitle_preview_sample(&style, &filter, locale);
+            let src_chars: Vec<char> = full_src.chars().collect();
+            let tr_chars: Vec<char> = full_tr.chars().collect();
+            let total = src_chars.len().max(tr_chars.len()).max(1);
+            let cycle = total + 45; // 句末停顿约 1.2s 后重新循环
+            let pos = (preview_step.get() % cycle).min(total);
+            let src_take = (pos * src_chars.len()).div_ceil(total);
+            let tr_take = (pos * tr_chars.len()).div_ceil(total);
+            (
+                src_chars.into_iter().take(src_take).collect(),
+                tr_chars.into_iter().take(tr_take).collect(),
+            )
         };
         let (main, sub) = channel_texts(raw_source, raw_translation, &style);
         host::post_if_started::<SubtitleWindow>(Command::SetText {

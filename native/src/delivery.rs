@@ -863,6 +863,99 @@ fn deliver_or_fallback(
     }
 }
 
+pub(crate) fn probe_target_editability(target: Target) -> Option<bool> {
+    let (check, _) = probe_target_uia(target).ok()?;
+    if check.is_sensitive {
+        return Some(false);
+    }
+    check.editable
+}
+
+/// 浏览器 / Electron / PDF 等应用常不暴露 UIA TextPattern，在显式触发助手提问/选区编辑时
+/// 退回瞬态 `Ctrl+C` 抓取选区并在读取后立即恢复原剪贴板（对齐主分支 `capture_selection_for_target`）。
+fn capture_selection_via_clipboard(target: Target, cancel: &crate::cancellation::CancellationFlag) -> Option<String> {
+    use windows_nsh::Win32::System::DataExchange::{
+        CloseClipboard, GetClipboardData, GetClipboardSequenceNumber, OpenClipboard,
+    };
+    use windows_nsh::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+    use windows_nsh::Win32::System::Ole::CF_UNICODETEXT;
+    use windows_nsh::Win32::UI::Input::KeyboardAndMouse::{VIRTUAL_KEY, VK_CONTROL};
+
+    if !Target::foreground().is_some_and(|now| now.same_window(target))
+        || cancel.load(Ordering::Acquire)
+    {
+        return None;
+    }
+    let read_clip_text = || -> Option<String> {
+        unsafe {
+            if OpenClipboard(None).is_err() {
+                return None;
+            }
+            let result = GetClipboardData(u32::from(CF_UNICODETEXT.0))
+                .ok()
+                .and_then(|handle| {
+                    let hglobal = windows_nsh::Win32::Foundation::HGLOBAL(handle.0);
+                    let ptr = GlobalLock(hglobal) as *const u16;
+                    if ptr.is_null() {
+                        return None;
+                    }
+                    let mut len = 0usize;
+                    while *ptr.add(len) != 0 && len < 65_536 {
+                        len += 1;
+                    }
+                    let text = String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len));
+                    let _ = GlobalUnlock(hglobal);
+                    Some(text)
+                });
+            let _ = CloseClipboard();
+            result
+        }
+    };
+    let backup = read_clip_text();
+    let seq_before = unsafe { GetClipboardSequenceNumber() };
+    // 等待用户松开可能干扰 Ctrl+C 的 Alt/Shift/Win 修饰键。
+    let _ = target.wait_ready(cancel);
+    let vk_c = VIRTUAL_KEY(b'C' as u16);
+    let inputs = [
+        (VK_CONTROL, Default::default()),
+        (vk_c, Default::default()),
+        (vk_c, KEYEVENTF_KEYUP),
+        (VK_CONTROL, KEYEVENTF_KEYUP),
+    ]
+    .map(|(vk, flags)| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: vk,
+                dwExtraInfo: crate::windows_native::INTERNAL_EXTRA_INFO,
+                dwFlags: flags,
+                ..Default::default()
+            },
+        },
+    });
+    let sent = unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) };
+    if sent as usize != inputs.len() {
+        return None;
+    }
+    let deadline = Instant::now() + Duration::from_millis(160);
+    let mut changed = false;
+    while Instant::now() < deadline {
+        if cancel.load(Ordering::Acquire) {
+            break;
+        }
+        if unsafe { GetClipboardSequenceNumber() } != seq_before {
+            changed = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(12));
+    }
+    let captured = changed.then(read_clip_text).flatten();
+    if let Some(old) = backup {
+        let _ = crate::windows_native::write_clipboard_text(&old);
+    }
+    captured.filter(|s| !s.trim().is_empty())
+}
+
 pub fn assistant(
     mut job: Job,
     target: Target,
@@ -878,17 +971,24 @@ pub fn assistant(
     let cancelled = || job.cancel.load(Ordering::Acquire);
 
     if task == Task::Ask {
+        // 提问允许在只读网页/PDF/Electron 等非输入区域抓选区：优先 UIA，取不到则退回瞬态 Ctrl+C。
         let uia_probe = probe_target_uia(target).ok();
-        let session = uia_probe.and_then(|(check, field)| {
-            validate_injection_target(check).ok().and(field)
-        });
-        let initial_sel = session
-            .as_ref()
-            .and_then(|(_, field, _)| Selection::read(field).ok());
-        let selected_text = initial_sel
-            .as_ref()
-            .map(|s| s.text.clone())
-            .unwrap_or_default();
+        let is_sensitive = uia_probe.as_ref().is_some_and(|(check, _)| check.is_sensitive);
+        let uia_selected = if is_sensitive {
+            String::new()
+        } else {
+            uia_probe
+                .as_ref()
+                .and_then(|(_, session)| session.as_ref())
+                .and_then(|(_, field, _)| Selection::read(field).ok())
+                .map(|s| s.text)
+                .unwrap_or_default()
+        };
+        let selected_text = if !uia_selected.trim().is_empty() || is_sensitive {
+            uia_selected
+        } else {
+            capture_selection_via_clipboard(target, &job.cancel).unwrap_or_default()
+        };
         let spoken = job.run()?;
         if spoken.trim().is_empty() {
             return Err("没有识别到语音".into());
@@ -937,12 +1037,69 @@ pub fn assistant(
         return Ok(Event::Complete(Ok(result)));
     }
 
-    // Task::Edit：需要读取原控件选区或上一次听写锚点
-    let (check, session) = probe_target_uia(target)?;
-    validate_injection_target(check)?;
+    // Task::Edit：优先读 UIA 选区/上次输入锚点；网页/Electron/PDF 或只读文档退回 Ctrl+C 抓选区并在无法回填时展示在回答窗。
+    let uia_probe = probe_target_uia(target).ok();
+    let check_editable = uia_probe
+        .as_ref()
+        .is_none_or(|(check, _)| !check.is_sensitive && check.editable != Some(false));
+    if uia_probe.as_ref().is_some_and(|(check, _)| check.is_sensitive) {
+        return Err("当前输入框为受保护区域，已取消选区编辑".into());
+    }
+    let session = uia_probe.and_then(|(_, s)| s);
+    let uia_initial = session
+        .as_ref()
+        .and_then(|(_, field, _)| Selection::read(field).ok());
+    let has_uia_editable_selection = check_editable
+        && session.is_some()
+        && uia_initial
+            .as_ref()
+            .is_some_and(|sel| !sel.text.trim().is_empty());
+    let has_prior_anchor = check_editable
+        && session.is_some()
+        && uia_initial.as_ref().is_some_and(|sel| sel.text.is_empty())
+        && previous.is_some()
+        && session.as_ref().is_some_and(|(_, field, _)| {
+            previous
+                .as_ref()
+                .unwrap()
+                .before(target, field, uia_initial.as_ref().unwrap())
+                .is_ok()
+        });
+
+    if !has_uia_editable_selection && !has_prior_anchor {
+        let clip_selected = capture_selection_via_clipboard(target, &job.cancel)
+            .ok_or_else(|| NO_SELECTION.to_owned())?;
+        let spoken = job.run()?;
+        if spoken.trim().is_empty() {
+            return Err("没有识别到语音".into());
+        }
+        if cancelled() {
+            return Err("已取消处理".into());
+        }
+        let (text, command) = Task::Edit.input(clip_selected, spoken);
+        job.command = command;
+        let result = job.transform(Task::Edit, &text)?;
+        let delivered = delivered_text(&result);
+        if delivered.trim().is_empty() {
+            return Err("模型没有返回文字".into());
+        }
+        if check_editable && Target::foreground().is_some_and(|now| now.same_window(target)) {
+            job.tx
+                .send(Event::Processing(engine::Stage::Output))
+                .map_err(|e| e.to_string())?;
+            if deliver_or_fallback(&job, target, delivered, false)? {
+                return Ok(Event::Complete(Ok(result)));
+            }
+        }
+        // 只读网页/PDF 或焦点已切换时，直接在回答窗展示编辑/翻译结果，对齐主分支。
+        return Ok(Event::Assistant(engine::intent::AssistantOutput::Definition(
+            result,
+        )));
+    }
+
     let session = session.ok_or(NO_SELECTION)?;
     let (client, field, _) = &session;
-    let initial = Selection::read(field)?;
+    let initial = uia_initial.ok_or(NO_SELECTION)?;
     if !initial.text.is_empty() && initial.text.trim().is_empty() {
         return Err(NO_SELECTION.into());
     }
@@ -1022,12 +1179,17 @@ pub fn assistant(
         target.insert_checked(&job, delivered, || initial.unchanged(&current) && focused())
     };
     match write() {
-        Ok(()) => remember(&job, anchor, delivered)?,
-        Err(err) => {
-            fallback_to_clipboard(&job, delivered, &err)?;
+        Ok(()) => {
+            remember(&job, anchor, delivered)?;
+            Ok(Event::Complete(Ok(result)))
+        }
+        Err(_) => {
+            // 编辑期间选区已变更或无法原位写回时，降级展示到回答窗，对齐主分支。
+            Ok(Event::Assistant(engine::intent::AssistantOutput::Definition(
+                result,
+            )))
         }
     }
-    Ok(Event::Complete(Ok(result)))
 }
 
 // 只使用已验证编辑框的可见文字范围，不回退到剪贴板、全窗口或截图。
@@ -1169,13 +1331,18 @@ pub fn run(
     track: bool,
     profile_id: Option<String>,
 ) -> Result<Event, String> {
-    let auto_enter = auto_enter && origin != Origin::Shortcut;
     let own_window = target.is_own_process();
     let same_target = Target::foreground().is_some_and(|now| now.same_window(target));
     let (initial_inject_check, initial) = match same_target.then(|| probe_target_uia(target).ok()).flatten() {
         Some((check, field)) => (Some(check), field),
         None => (None, None),
     };
+    let target_is_sensitive = initial_inject_check.is_some_and(|c| c.is_sensitive);
+    if target_is_sensitive {
+        // 密码框或受保护输入框绝不落盘听写历史与听写录音（对齐主分支 dictation.rs:1266）。
+        job.settings.history = false;
+        job.settings.save_history = false;
+    }
     // 本进程主窗口内输入不读取自身窗口上下文或应用外部场景规则。
     let app = (!own_window).then(|| target.app_name()).flatten();
     let matched_profile = job
@@ -1188,13 +1355,16 @@ pub fn run(
     job.settings
         .check_source(job.page, &job.source)
         .map_err(String::from)?;
-    job.settings.auto_intent &= origin != Origin::Orb && job.settings.intent_scope.active();
+    job.settings.auto_intent &=
+        !matches!(origin, Origin::Orb | Origin::Shake | Origin::Rapid)
+            && job.settings.intent_scope.active();
     if let Some(name) = &app {
         if job.settings.polish {
             job.settings.apply_scene(name);
         }
         let force_intent = matched_profile.as_ref().and_then(|p| p.auto_intent) == Some(true);
-        if (!force_intent && job.settings.intent_scope.ignores(name))
+        if (!force_intent
+            && (job.settings.intent_scope.ignores(name) || job.settings.context_blocked(name)))
             || crate::context::sensitive(name)
         {
             job.settings.auto_intent = false;
@@ -1203,10 +1373,6 @@ pub fn run(
         job.settings.auto_intent = false;
     }
     let job = &job;
-    let empty = auto_enter
-        && initial
-            .as_ref()
-            .is_some_and(|(_, field, _)| field_is(field, ""));
     let selection = initial
         .as_ref()
         .and_then(|(_, field, _)| Selection::read(field).ok());
@@ -1245,9 +1411,7 @@ pub fn run(
             return;
         }
         let Some(name) = app.as_deref() else { return };
-        if !job.settings.permits_window_ocr(name)
-            || selection.as_ref().is_some_and(|sel| !sel.text.is_empty())
-        {
+        if !job.settings.permits_window_ocr(name) {
             return;
         }
         let expected = valid_field()
@@ -1301,9 +1465,19 @@ pub fn run(
         } else {
             String::new()
         };
-        let editable = initial_inject_check
+        let mut editable = initial_inject_check
             .map(|chk| !chk.is_sensitive && chk.editable != Some(false))
             .unwrap_or(true);
+        // 停录时复核焦点可编辑性（对齐主分支 recheck_editable_if_needed）：
+        // 避免先按快捷键说话、说话途中再点进输入框仍被开麦瞬间判成不可编辑。
+        if !editable && selected.is_none() && valid_window() {
+            if let Ok((recheck, _)) = probe_target_uia(target)
+                && !recheck.is_sensitive
+                && recheck.editable != Some(false)
+            {
+                editable = true;
+            }
+        }
         Ok(engine::intent::Focus {
             screen,
             selection: selected.map(|s| s.text.clone()).unwrap_or_default(),
@@ -1315,8 +1489,9 @@ pub fn run(
         collect: &context,
     })?;
     drop(pending);
-    let text = match output {
-        engine::intent::Output::Text(text) => text,
+    let (text, snippet_matched) = match output {
+        engine::intent::Output::Text(text) => (text, false),
+        engine::intent::Output::Snippet(text) => (text, true),
         engine::intent::Output::IdleStopped(text) => {
             return Ok(Event::IdleStopped { text });
         }
@@ -1333,6 +1508,7 @@ pub fn run(
             if matches!(
                 result,
                 engine::intent::AssistantOutput::Review { tab: 2, .. }
+                    | engine::intent::AssistantOutput::Ask(_)
             ) {
                 let screen = crate::context::screen_target_from_hwnd(
                     target.window as isize,
@@ -1354,7 +1530,9 @@ pub fn run(
     }
     let delivered = delivered_text(&text);
     let observe_snapshot = (!own_window
+        && !snippet_matched
         && !auto_enter
+        && !target_is_sensitive
         && job.settings.history
         && job.settings.history_prefs.observe_edits
         && !app
@@ -1383,13 +1561,10 @@ pub fn run(
     let injected = deliver_or_fallback(job, target, &text, allow_reactivate)?;
     if injected {
         if auto_enter && !delivered.trim().is_empty() {
-            // SendInput 只保证按键入队。只有空输入框内已出现完整听写结果才允许回车。
+            // 对齐主分支 auto_submit_floating_orb_enter：
+            // 仅校验窗口存活、前台仍为目标窗口且非敏感框，避免微信/Electron 无 UIA ValuePattern 导致必败。
             std::thread::sleep(Duration::from_millis(100));
-            let verified = empty
-                && !multiline(delivered)
-                && matched().is_some_and(|field| field_is(&field, delivered))
-                && matched().is_some();
-            let submit = verified && !job.cancel.load(Ordering::Acquire);
+            let submit = !target_is_sensitive && valid_window();
             if !submit {
                 remember(job, anchor, delivered)?;
             }
@@ -1960,29 +2135,71 @@ fn paste_value(text: &str) -> Result<String, &'static str> {
 }
 
 fn unicode_events(text: &str) -> Result<Vec<INPUT>, &'static str> {
-    let text = text.trim_end_matches(['\n', '\r']);
-    if text
+    use windows_nsh::Win32::UI::Input::KeyboardAndMouse::{VK_RETURN, VK_TAB};
+    let normalized = text
+        .trim_end_matches(['\n', '\r'])
+        .replace("\r\n", "\n")
+        .replace('\r', "\n");
+    if normalized
         .chars()
-        .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+        .any(|c| (c.is_control() && !matches!(c, '\n' | '\t')) || matches!(c, '\u{2028}' | '\u{2029}'))
     {
-        return Err("多行文字或控制字符需要手动复制");
+        return Err("文字包含控制字符，需要手动复制");
     }
-    Ok(text
-        .encode_utf16()
-        .flat_map(|unit| {
-            [KEYEVENTF_UNICODE, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP].map(|flags| INPUT {
-                r#type: INPUT_KEYBOARD,
-                Anonymous: INPUT_0 {
-                    ki: KEYBDINPUT {
-                        wScan: unit,
-                        dwExtraInfo: crate::windows_native::INTERNAL_EXTRA_INFO,
-                        dwFlags: flags,
-                        ..Default::default()
-                    },
-                },
-            })
-        })
-        .collect())
+    let mut events = Vec::with_capacity(normalized.len() * 2);
+    for ch in normalized.chars() {
+        match ch {
+            '\n' => {
+                for flags in [Default::default(), KEYEVENTF_KEYUP] {
+                    events.push(INPUT {
+                        r#type: INPUT_KEYBOARD,
+                        Anonymous: INPUT_0 {
+                            ki: KEYBDINPUT {
+                                wVk: VK_RETURN,
+                                dwExtraInfo: crate::windows_native::INTERNAL_EXTRA_INFO,
+                                dwFlags: flags,
+                                ..Default::default()
+                            },
+                        },
+                    });
+                }
+            }
+            '\t' => {
+                for flags in [Default::default(), KEYEVENTF_KEYUP] {
+                    events.push(INPUT {
+                        r#type: INPUT_KEYBOARD,
+                        Anonymous: INPUT_0 {
+                            ki: KEYBDINPUT {
+                                wVk: VK_TAB,
+                                dwExtraInfo: crate::windows_native::INTERNAL_EXTRA_INFO,
+                                dwFlags: flags,
+                                ..Default::default()
+                            },
+                        },
+                    });
+                }
+            }
+            other => {
+                let mut buf = [0u16; 2];
+                for &unit in other.encode_utf16(&mut buf).iter() {
+                    for flags in [KEYEVENTF_UNICODE, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP] {
+                        events.push(INPUT {
+                            r#type: INPUT_KEYBOARD,
+                            Anonymous: INPUT_0 {
+                                ki: KEYBDINPUT {
+                                    wScan: unit,
+                                    dwExtraInfo: crate::windows_native::INTERNAL_EXTRA_INFO,
+                                    dwFlags: flags,
+                                    ..Default::default()
+                                },
+                            },
+                        });
+                    }
+                }
+            }
+        }
+    }
+    Ok(events)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2244,7 +2461,8 @@ mod tests {
                 assert_eq!(key.dwFlags.contains(KEYEVENTF_KEYUP), i == 1)
             }
         }
-        for text in ["第一行\n第二行", "文\u{2028}字", "文\u{2029}字"] {
+        assert!(unicode_events("第一行\n第二行").is_ok());
+        for text in ["文\u{2028}字", "文\u{2029}字", "前\0后"] {
             assert!(unicode_events(text).is_err())
         }
     }

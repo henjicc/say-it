@@ -4,7 +4,7 @@
 mod pinyin_table;
 
 use std::collections::HashSet;
-use std::sync::OnceLock;
+use std::sync::{OnceLock, RwLock};
 
 use crate::application::Snippet;
 use pinyin_table::{PinyinTable, is_cjk};
@@ -43,10 +43,17 @@ pub struct MatchHit<'a> {
     pub kind: MatchKind,
 }
 
-static PINYIN: OnceLock<PinyinTable> = OnceLock::new();
+static PINYIN: OnceLock<RwLock<PinyinTable>> = OnceLock::new();
 
-fn pinyin_table() -> &'static PinyinTable {
-    PINYIN.get_or_init(PinyinTable::default)
+fn pinyin_lock() -> &'static RwLock<PinyinTable> {
+    PINYIN.get_or_init(|| RwLock::new(PinyinTable::default()))
+}
+
+#[allow(dead_code)]
+pub fn refresh_pinyin_table() {
+    if let Ok(mut guard) = pinyin_lock().write() {
+        *guard = PinyinTable::default();
+    }
 }
 
 pub fn normalize_shortcut_code(raw: &str) -> String {
@@ -233,7 +240,8 @@ pub fn match_voice<'a>(
     snippets: &'a [Snippet],
     homophone_enabled: bool,
 ) -> Option<MatchHit<'a>> {
-    match_voice_with_table(raw_text, snippets, homophone_enabled, pinyin_table())
+    let guard = pinyin_lock().read().unwrap_or_else(|e| e.into_inner());
+    match_voice_with_table(raw_text, snippets, homophone_enabled, &guard)
 }
 
 fn match_voice_with_table<'a>(

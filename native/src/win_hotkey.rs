@@ -1453,10 +1453,6 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
             }
         }
 
-        if is_up && clear_swallowed_key(vk) && !is_press_hold_vk_triggered(vk) {
-            return LRESULT(1);
-        }
-
         if vk == VK_ESCAPE {
             if is_down && DICTATION_ACTIVE.load(Ordering::SeqCst) {
                 if !ESCAPE_TRIGGERED.swap(true, Ordering::SeqCst) {
@@ -1897,6 +1893,38 @@ mod tests {
 
         set_assistant_hotkeys(&[]);
         assert!(!CAPSLOCK_MOD_ACTIVE.load(Ordering::SeqCst));
+        set_hotkeys(&[]).unwrap();
+    }
+
+    #[test]
+    fn non_lock_toggle_hotkey_resets_on_release_and_retriggers() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        set_capturing(false);
+        clear_subtitle_hotkey();
+        set_assistant_hotkeys(&[]);
+        let vk = 0x77u16; // VK_F8
+        set_hotkeys(&[HotkeyBinding {
+            vk,
+            mods: 0,
+            profile_id: None,
+            press_hold_mode: false,
+        }])
+        .unwrap();
+        let generation = HOTKEY_GENERATION.load(Ordering::SeqCst);
+
+        assert!(handle_binding_event(vk, true, false, 1000, generation, false));
+        assert!(TRIGGERED[0].load(Ordering::SeqCst));
+        assert!(handle_binding_event(vk, false, true, 1080, generation, false));
+        assert!(
+            !TRIGGERED[0].load(Ordering::SeqCst),
+            "松键必须复位 TRIGGERED，避免非锁定键 Toggle 热键一次后死锁"
+        );
+
+        let seq_before = PRESS_SEQUENCE[0].load(Ordering::SeqCst);
+        assert!(handle_binding_event(vk, true, false, 2000, generation, false));
+        assert_ne!(PRESS_SEQUENCE[0].load(Ordering::SeqCst), seq_before);
+        assert!(handle_binding_event(vk, false, true, 2080, generation, false));
+        assert!(!TRIGGERED[0].load(Ordering::SeqCst));
         set_hotkeys(&[]).unwrap();
     }
 

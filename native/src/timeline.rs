@@ -79,7 +79,7 @@ pub fn exports(s: Studio, live: bool, above: bool) -> View {
                 (Export::Lrc,"LRC 歌词",".lrc","M9 18V5l12-3v13M9 18a3 3 0 1 1-6 0 3 3 0 1 1 6 0M21 15a3 3 0 1 1-6 0 3 3 0 1 1 6 0")
             ].into_iter().filter(move|(k,..)|!live||*k!=Export::Lrc).map(move|(k,name,suffix,path)|{
                 let c=if k==Export::Srt{t.accent}else{t.fg};
-                action(name,move||{close();s.export(Captions,k)}).h(px(30.)).gap(px(8.))
+                action(name,move||{close();if live{s.export_live_captions(k)}else{s.export(Captions,k)}}).h(px(30.)).gap(px(8.))
                     .when(k==Export::Srt,|v|v.bg(rgb(t.soft)))
                     .child(glyph(path,c,14.)).child(line(name,12.,c).flex_1()).child(line(suffix,11.,t.subtle))
             })))

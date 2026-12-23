@@ -509,20 +509,132 @@ pub struct Studio {
     task: Stored<ActiveTask>,
 }
 
+const CAPTION_BUFFER_MAX_LINES: usize = 12;
+const CAPTION_BUFFER_MAX_CHARS: usize = 1800;
+const CAPTION_TRANSCRIPT_MAX_ENTRIES: usize = 10_000;
+const REPLACE_CONTINUE_GAP_MS: u64 = 2500;
+
 #[derive(Default)]
 struct CaptionBuffer {
     // 同一识别会话的分段起点严格递增，译文按该起点与原文配对。
     completed: Vec<(u64, String)>,
     translations: Vec<(u64, String)>,
+    /// 完整实时字幕记录（上限 10,000 条），用于脱敏+双语导出，支持迟到译文回填。
+    transcript: Vec<(u64, u64, String, String)>,
+    last_final_end_ms: Option<u64>,
     partial: String,
 }
 
 impl CaptionBuffer {
     fn push(lines: &mut Vec<(u64, String)>, at: u64, text: String) {
-        if lines.len() == 4 {
+        if lines.len() >= CAPTION_BUFFER_MAX_LINES {
             lines.remove(0);
         }
-        lines.push((at, text))
+        lines.push((at, text));
+        while lines.len() > 1
+            && lines.iter().map(|(_, s)| s.chars().count()).sum::<usize>() > CAPTION_BUFFER_MAX_CHARS
+        {
+            lines.remove(0);
+        }
+    }
+    fn push_final(&mut self, at: u64, end: u64, text: String, replace_mode: bool) {
+        let continuing = replace_mode
+            && self
+                .last_final_end_ms
+                .is_some_and(|prev_end| at.saturating_sub(prev_end) <= REPLACE_CONTINUE_GAP_MS);
+        self.last_final_end_ms = Some(end.max(at));
+        if continuing
+            && let Some((_, last_text)) = self.completed.last_mut()
+            && last_text.chars().count() + text.chars().count() < 120
+        {
+            if !last_text.is_empty() && !text.is_empty() {
+                last_text.push(' ');
+            }
+            last_text.push_str(&text);
+        } else {
+            Self::push(&mut self.completed, at, text.clone());
+        }
+        if self.transcript.len() >= CAPTION_TRANSCRIPT_MAX_ENTRIES {
+            self.transcript.remove(0);
+        }
+        self.transcript
+            .push((at, end.max(at.saturating_add(1)), text, String::new()));
+    }
+    fn push_translation(&mut self, at: u64, text: String) {
+        Self::push(&mut self.translations, at, text.clone());
+        if let Some(entry) = self
+            .transcript
+            .iter_mut()
+            .rev()
+            .find(|(ts, _, _, _)| *ts == at)
+        {
+            entry.3 = text;
+        }
+    }
+    fn flush_pending_partial(&mut self) {
+        let pending = std::mem::take(&mut self.partial);
+        let trimmed = pending.trim();
+        if !trimmed.is_empty() {
+            let at = self.last_final_end_ms.unwrap_or(0).saturating_add(1);
+            if self.transcript.len() >= CAPTION_TRANSCRIPT_MAX_ENTRIES {
+                self.transcript.remove(0);
+            }
+            self.transcript.push((
+                at,
+                at.saturating_add(1500),
+                trimmed.to_owned(),
+                String::new(),
+            ));
+        }
+    }
+    fn export_cues(
+        &self,
+        style: &crate::application::CaptionStyle,
+        filter: &crate::application::local_rules_schema::SubtitleFilterConfig,
+    ) -> Vec<crate::application::Cue> {
+        let mut out = Vec::with_capacity(self.transcript.len() + 1);
+        for (start, end, raw_src, raw_tr) in &self.transcript {
+            let src = crate::application::caption_text(raw_src, filter, true, false)
+                .unwrap_or_else(|_| raw_src.clone());
+            let tr = if raw_tr.is_empty() {
+                String::new()
+            } else {
+                crate::application::caption_text(raw_tr, filter, false, false)
+                    .unwrap_or_else(|_| raw_tr.clone())
+            };
+            let text = if !style.translate || tr.trim().is_empty() {
+                src
+            } else if style.translation_only {
+                tr
+            } else if style.source_first {
+                format!("{src}\n{tr}")
+            } else {
+                format!("{tr}\n{src}")
+            };
+            if !text.trim().is_empty() {
+                out.push(crate::application::Cue {
+                    start: *start,
+                    end: (*end).max(start.saturating_add(1)),
+                    text,
+                    speaker: None,
+                });
+            }
+        }
+        let pending = self.partial.trim();
+        if !pending.is_empty() {
+            let src = crate::application::caption_text(pending, filter, true, false)
+                .unwrap_or_else(|_| pending.to_owned());
+            if !src.trim().is_empty() {
+                let start = self.last_final_end_ms.unwrap_or(0).saturating_add(1);
+                out.push(crate::application::Cue {
+                    start,
+                    end: start.saturating_add(1500),
+                    text: src,
+                    speaker: None,
+                });
+            }
+        }
+        out
     }
     fn visible(
         &self,
@@ -786,7 +898,10 @@ impl Studio {
             pending_delete_profile: signal(None),
             source_file: stored(None),
             waveform: stored(Vec::new()),
-            developer: signal(false),
+            developer: signal(
+                prefs.with_untracked(|p| p.developer_mode)
+                    || (persist && cfg!(debug_assertions)),
+            ),
             tools: crate::developer::Tools::new(),
             mic_status: signal(None),
             recheck: signal(0),
@@ -2248,15 +2363,13 @@ impl Studio {
                 });
             }
             Update::Translation(at, text) => {
-                if !self.translation_error.get_untracked() {
-                    self.show_caption(|buffer| {
-                        CaptionBuffer::push(&mut buffer.translations, at, text)
-                    })
+                if self.prefs.with_untracked(|p| p.style.translate) {
+                    self.translation_error.set(false);
+                    self.show_caption(|buffer| buffer.push_translation(at, text));
                 }
             }
             Update::TranslationError(error) => {
                 self.translation_error.set(true);
-                self.translated.set(String::new());
                 self.message.set(error);
             }
             Update::AnswerDelta { delta, notes } => {
@@ -2369,9 +2482,10 @@ impl Studio {
                         doc.recording.update(|r| r.file = self.source_file.get());
                     }
                     if page == Page::Captions {
+                        let replace_mode = self.prefs.with_untracked(|p| p.style.scroll == 0);
                         self.show_caption(|buffer| {
                             buffer.partial.clear();
-                            CaptionBuffer::push(&mut buffer.completed, cue.start, cue.text.clone())
+                            buffer.push_final(cue.start, cue.end, cue.text.clone(), replace_mode);
                         });
                     }
                     doc.text.update(|text| {
@@ -2477,6 +2591,7 @@ impl Studio {
                     return;
                 }
                 if page == Page::Captions && activity == Activity::Mic {
+                    self.recent.with(|buffer| buffer.flush_pending_partial());
                     self.floating.set(self.preview_before_mic.get());
                     self.translated.set(String::new());
                     self.translation_error.set(false);
@@ -3113,14 +3228,75 @@ impl Studio {
                 .into_owned(),
         );
     }
-    pub fn export(self, page: Page, format: Export) {
-        let name = match format {
-            Export::Srt => "字幕.srt",
-            Export::Vtt => "字幕.vtt",
-            Export::Text => "转写.txt",
-            Export::Lrc => "歌词.lrc",
+    pub fn has_live_captions(self) -> bool {
+        self.live.text.with(|v| !v.is_empty())
+            || self
+                .recent
+                .with(|b| !b.transcript.is_empty() || !b.partial.trim().is_empty())
+    }
+    pub fn clear_live_captions(self) {
+        self.recent.with(|b| *b = CaptionBuffer::default());
+        self.live.replace(String::new());
+        self.live_caption.set(String::new());
+        self.translated.set(String::new());
+    }
+    pub fn export_live_captions(self, format: Export) {
+        if self.busy.get_untracked().is_some_and(|v| v.0 == Page::Captions) {
+            self.message.set("请在任务结束后导出".into());
+            return;
+        }
+        let cues = self.recent.with(|buffer| {
+            self.prefs
+                .with_untracked(|p| buffer.export_cues(&p.style, &p.subtitle_filter))
+        });
+        if cues.is_empty() {
+            self.message.set("当前没有可导出的实时字幕记录".into());
+            return;
+        }
+        let data = match format {
+            Export::Text => cues
+                .iter()
+                .map(|c| c.text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n\n"),
+            _ => match crate::application::export_text(&cues, "", format) {
+                Ok(v) => v,
+                Err(e) => {
+                    self.message.set(e);
+                    return;
+                }
+            },
         };
-        self.export_file(page, format, name.into());
+        let ext = match format {
+            Export::Srt => "srt",
+            Export::Vtt => "vtt",
+            Export::Text => "txt",
+            Export::Lrc => "lrc",
+        };
+        let stamp = chrono::Local::now().format("%Y%m%d-%H%M");
+        self.save_text(format!("subtitles-{stamp}.{ext}"), data);
+    }
+    pub fn export(self, page: Page, format: Export) {
+        let stem = match page {
+            Page::Captions => self
+                .caption_media
+                .get_untracked()
+                .and_then(|p| p.file_stem().map(|s| s.to_string_lossy().into_owned())),
+            Page::Transcript => self
+                .transcript_media
+                .get_untracked()
+                .and_then(|p| p.file_stem().map(|s| s.to_string_lossy().into_owned())),
+            _ => None,
+        }
+        .filter(|s| !s.trim().is_empty());
+        let (default_stem, ext) = match format {
+            Export::Srt => ("字幕", "srt"),
+            Export::Vtt => ("字幕", "vtt"),
+            Export::Text => ("转写", "txt"),
+            Export::Lrc => ("歌词", "lrc"),
+        };
+        let name = format!("{}.{ext}", stem.as_deref().unwrap_or(default_stem));
+        self.export_file(page, format, name);
     }
     fn export_file(self, page: Page, format: Export, name: String) {
         if page == Page::Captions && !self.finish_caption() {

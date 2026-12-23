@@ -81,6 +81,7 @@ fn about_info_rows(
                     || true,
                     move || {
                         s.developer.set(false);
+                        s.prefs.update(|p| p.developer_mode = false);
                         if s.busy
                             .get_untracked()
                             .is_some_and(|v| v.0 == Page::Developer)
@@ -114,6 +115,7 @@ fn tap_developer_icon(s: Studio, last: Stored<Option<(Instant, u8)>>, info: Sign
         _ => {
             last.replace(None);
             s.developer.set(true);
+            s.prefs.update(|p| p.developer_mode = true);
             info.set("已开启开发者模式，可在专业模式中查看运行记录".into())
         }
     }

@@ -95,7 +95,7 @@ pub(super) fn style(p: &CaptionStyle) -> ObsOverlayStyle {
         font_family: p.font.clone(),
         font_size: (1080. * p.size as f64 / 1000.).round() as u32,
         font_size_percent: p.size as f64 / 10.,
-        line_count: p.lines as u32,
+        line_count: if p.scroll == 1 { p.lines as u32 } else { 1 },
         width_percent: p.width as f64,
         text_color: format!("#{:06x}", p.ink),
         background_color: format!(
@@ -122,7 +122,7 @@ pub(super) fn style(p: &CaptionStyle) -> ObsOverlayStyle {
         translation_order: if !p.source_first {
             "translationFirst"
         } else {
-            "originalFirst"
+            "sourceFirst"
         }
         .into(),
     }
@@ -348,10 +348,28 @@ pub fn route(s: Studio) -> Memo<bool> {
             crate::texture::publish(original, translation, &appearance.get())
         });
     });
+    // OBS 浏览器源刷新时会短暂断开 WebSocket，延迟 2 秒再回落桌面浮窗，避免闪屏。
+    let debounced_connected = signal(o.connected.get_untracked());
+    let debounce_gen = stored(0u64);
+    effect(move || {
+        let now_connected = o.connected.get();
+        let next_gen = debounce_gen.get().wrapping_add(1);
+        debounce_gen.replace(next_gen);
+        if now_connected {
+            debounced_connected.set(true);
+        } else {
+            spawn(async move {
+                timer(Duration::from_secs(2)).await;
+                if debounce_gen.get() == next_gen && !o.connected.get_untracked() {
+                    debounced_connected.set(false);
+                }
+            });
+        }
+    });
     computed(move || {
         s.floating.get()
             && match mode.get() {
-                1 => !o.connected.get(),
+                1 => !debounced_connected.get(),
                 2 => !cfg!(windows),
                 _ => true,
             }
@@ -361,12 +379,11 @@ pub fn route(s: Studio) -> Memo<bool> {
 fn stream(s: Studio, active: Memo<bool>, send: impl Fn(String, String) + 'static) {
     let send = std::rc::Rc::new(send);
     effect(move || {
-        let phrase = if !s.floating.get() {
-            None
-        } else if active.get() {
+        // 严禁把本地样式预览样本推入 OBS / Spout2 直播画面（对齐主分支 subtitles/preview.rs:45）。
+        let phrase = if s.floating.get() && active.get() {
             Some([s.live_caption, s.translated])
         } else {
-            Some(demo::subtitle_sample(s))
+            None
         };
         let send = send.clone();
         effect(move || {

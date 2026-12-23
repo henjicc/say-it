@@ -72,11 +72,25 @@ impl Focus {
     }
 }
 
+pub(crate) const SELECTION_CHARS: usize = 2000;
+
 #[derive(Debug, PartialEq)]
 pub(crate) enum Output {
     Text(String),
+    Snippet(String),
     Assistant(AssistantOutput),
     IdleStopped(String),
+}
+
+#[derive(Debug, PartialEq)]
+pub(crate) enum OnlineResolution {
+    Dictate(String),
+    Dispatch {
+        action: Intent,
+        selection: String,
+        spoken: String,
+        editable: bool,
+    },
 }
 
 #[derive(Debug, PartialEq)]
@@ -92,7 +106,7 @@ pub enum AssistantOutput {
 impl Output {
     pub(super) fn text(self) -> Result<String, String> {
         match self {
-            Self::Text(s) => Ok(s),
+            Self::Text(s) | Self::Snippet(s) => Ok(s),
             Self::Assistant(_) => Err("此操作需要在助手中确认".into()),
             Self::IdleStopped(_) => Err("两分钟没有识别到内容，已自动结束".into()),
         }
@@ -102,6 +116,7 @@ impl Output {
 pub(super) struct Routing<'a> {
     plan: OnlineIntentPlan,
     selection: &'a str,
+    editable: bool,
     pub(super) language: &'static str,
 }
 impl<'a> Routing<'a> {
@@ -109,16 +124,14 @@ impl<'a> Routing<'a> {
         let scope = &p.intent_scope;
         let online = p.dictation_service().is_some();
         let mut selection = "";
+        let editable = focus.is_none_or(|f| f.editable);
         let mut plan = OnlineIntentPlan::PlainDictation;
         if automatic && p.auto_intent && (focus.is_some() || !online) {
-            // 只允许在线模型看到本次已授权、经脱敏且会随模板发送的输入框文字。
-            if let Some(f) = focus
-                && (!online || (p.wants_window_text() && f.screen.contains(&f.selection)))
-            {
+            if let Some(f) = focus {
                 selection = f.selection.trim();
             }
             plan = plan_online_intent(
-                focus.is_none_or(|f| f.editable),
+                editable,
                 selection,
                 OnlineIntentAllowlist {
                     edit: scope.edit,
@@ -131,6 +144,7 @@ impl<'a> Routing<'a> {
         Self {
             plan,
             selection,
+            editable,
             language: match p.assistant.languages.target.as_str() {
                 "ja" => "日文",
                 "ko" => "韩文",
@@ -144,6 +158,18 @@ impl<'a> Routing<'a> {
 
     pub fn has_selection(&self) -> bool {
         !self.selection.is_empty()
+    }
+    pub fn direct_action(&self, spoken: &str) -> Option<OnlineResolution> {
+        if let OnlineIntentPlan::Direct(action) = self.plan {
+            Some(OnlineResolution::Dispatch {
+                action,
+                selection: self.selection.to_owned(),
+                spoken: spoken.to_owned(),
+                editable: self.editable,
+            })
+        } else {
+            None
+        }
     }
     pub fn direct(&self, spoken: &str) -> Option<Output> {
         if let OnlineIntentPlan::Direct(action) = self.plan {
@@ -181,24 +207,36 @@ impl<'a> Routing<'a> {
         }
     }
 
-    pub fn online(&self, raw: String, spoken: &str) -> Result<Output, String> {
+    pub fn resolve_online(&self, raw: String, spoken: &str) -> Result<OnlineResolution, String> {
         let OnlineIntentPlan::Classify {
             candidates,
             fallback,
             ..
         } = &self.plan
         else {
-            return Ok(Output::Text(raw));
+            return Ok(OnlineResolution::Dictate(raw));
         };
         let (action, text) = parse_online_intent_output(&raw, *fallback)?;
         if !candidates.contains(&action) {
             return Err("模型返回了触发范围以外的操作".into());
         }
         Ok(if action == Intent::Dictate {
-            Output::Text(text)
+            OnlineResolution::Dictate(text)
         } else {
-            self.review(action, spoken)
+            OnlineResolution::Dispatch {
+                action,
+                selection: self.selection.to_owned(),
+                spoken: spoken.to_owned(),
+                editable: self.editable,
+            }
         })
+    }
+
+    pub fn online(&self, raw: String, spoken: &str) -> Result<Output, String> {
+        match self.resolve_online(raw, spoken)? {
+            OnlineResolution::Dictate(text) => Ok(Output::Text(text)),
+            OnlineResolution::Dispatch { action, spoken, .. } => Ok(self.review(action, &spoken)),
+        }
     }
 
     pub fn local_input(&self) -> prompt::IntentInput {
@@ -232,12 +270,39 @@ impl<'a> Routing<'a> {
             Intent::Define if !text.is_empty() => {
                 Some(Output::Assistant(AssistantOutput::Definition(text.into())))
             }
-            Intent::Ask | Intent::Define => Some(self.review(intent, spoken)),
-            Intent::Edit | Intent::Translate if text.is_empty() => {
-                Some(self.review(intent, spoken))
+            Intent::Ask | Intent::Define => Some(self.dispatch_fallback_output(intent, spoken)),
+            Intent::Edit | Intent::Translate
+                if text.is_empty()
+                    || (!self.selection.is_empty()
+                        && self.selection.chars().count() > SELECTION_CHARS) =>
+            {
+                Some(self.dispatch_fallback_output(intent, spoken))
             }
             _ if text.is_empty() => None,
+            Intent::Edit | Intent::Translate if !self.editable => {
+                Some(Output::Assistant(AssistantOutput::Definition(text.into())))
+            }
             _ => Some(Output::Text(text.into())),
+        }
+    }
+    fn dispatch_fallback_output(&self, action: Intent, spoken: &str) -> Output {
+        match action {
+            Intent::Ask => {
+                let (text, command) = Task::Ask.input(self.selection.into(), spoken.into());
+                let question = if command.trim().is_empty() {
+                    text
+                } else if text.trim().is_empty() {
+                    command
+                } else {
+                    format!("{command}\n\n{text}")
+                };
+                Output::Assistant(AssistantOutput::Ask(question))
+            }
+            Intent::Define => Output::Assistant(AssistantOutput::Ask(format!(
+                "请解释下列词语的含义和用法：\n{}",
+                self.selection
+            ))),
+            _ => self.review(action, spoken),
         }
     }
     fn review(&self, action: Intent, spoken: &str) -> Output {
@@ -364,7 +429,7 @@ mod tests {
     }
 
     #[test]
-    fn intent_online_prompt_keeps_unshared_selection_private() {
+    fn intent_online_selection_is_available_without_window_context() {
         let mut p = Preferences {
             auto_intent: true,
             ..Default::default()
@@ -382,16 +447,21 @@ mod tests {
         assert!(p.dictation_service().is_some());
         let focus = Focus {
             editable: true,
-            screen: "hidden-selection".into(),
-            selection: "hidden-selection".into(),
+            screen: String::new(),
+            selection: "selected text".into(),
         };
         let route = Routing::new(&p, Some(&focus), true);
         let (system, user) = route.online_prompt("test".into(), "通用");
-        assert!(!user.contains("hidden-selection"));
-        assert!(!system.contains("<edit>"));
+        assert!(user.contains("selected text"));
+        assert!(system.contains("<edit>"));
         assert!(matches!(
-            route.online("<translate>".into(), "翻译示例").unwrap(),
-            Output::Assistant(AssistantOutput::Review { tab: 0, .. })
+            route.resolve_online("<edit>".into(), "改短一点").unwrap(),
+            OnlineResolution::Dispatch {
+                action: Intent::Edit,
+                selection,
+                editable: true,
+                ..
+            } if selection == "selected text"
         ));
     }
 }

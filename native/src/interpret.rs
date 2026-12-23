@@ -72,11 +72,20 @@ impl Session {
     pub fn receive(self, s: Studio, turn: Turn, closed: bool) {
         if self.sync.get_untracked() && !turn.empty() {
             let filter = s.prefs.with_untracked(|p| p.subtitle_filter.clone());
-            let source = crate::application::caption_text(&turn.source, &filter, true, !closed)
-                .unwrap_or_else(|_| turn.source.clone());
-            let translation =
-                crate::application::caption_text(&turn.translation, &filter, false, !closed)
-                    .unwrap_or_else(|_| turn.translation.clone());
+            let source = crate::application::caption_text(
+                &turn.source,
+                &filter,
+                true,
+                !closed && !turn.source_done,
+            )
+            .unwrap_or_else(|_| turn.source.clone());
+            let translation = crate::application::caption_text(
+                &turn.translation,
+                &filter,
+                false,
+                !closed && !turn.translation_done,
+            )
+            .unwrap_or_else(|_| turn.translation.clone());
             s.live_caption.set(source);
             s.translated.set(translation);
         }
@@ -583,7 +592,9 @@ fn export(s: Studio) {
     let ext = record.files(options.kind)[0];
     s.modal.set(None);
     spawn(async move {
-        let dialog = nsh_core::file_dialog::SaveDialog::new().file_name(format!("同声传译.{ext}"));
+        let stamp = chrono::Local::now().format("%Y%m%d-%H%M");
+        let dialog = nsh_core::file_dialog::SaveDialog::new()
+            .file_name(format!("live-interpret-{stamp}.{ext}"));
         match pick_save_path(dialog).await {
             Ok(Some(path)) => {
                 match nsh_core::element::blocking(move || record.export(path, options)).await {
@@ -610,9 +621,11 @@ pub fn dialog(s: Studio, tab: usize) -> View {
     let label = if clear {
         "清空后无法恢复，确定清空本次同传的文字与译音吗？".into()
     } else if ms > 0 {
+        let secs = ms / 1000;
         format!(
-            "本次共记录 {count} 句，译后音频约 {:.1} 秒。直接复用会话译音与分句信息生成，无需额外调用识别或对齐接口。",
-            ms as f32 / 1000.
+            "本次共记录 {count} 句，译后音频时长 {:02}:{:02}。直接复用会话译音与分句信息生成，无需额外调用识别或对齐接口。",
+            secs / 60,
+            secs % 60
         )
     } else {
         format!("本次共记录 {count} 句文字（未录到译后音频），可导出字幕与纯文本。")

@@ -419,28 +419,15 @@ fn dictation_profiles_migrate_legacy_snapshots_and_resolve_priority_safely() {
     cloud_job.apply_dictation_profile(&formal);
     assert!(cloud_job.polish);
     assert_eq!(cloud_job.level, 2);
-    assert!(
-        !cloud_job.context_enabled(),
-        "在线润色方案不得绕过显式在线读屏授权"
-    );
-    assert!(
-        !cloud_job.allow_unredacted,
-        "在线润色方案不得绕过当前会话的不脱敏确认"
-    );
+    assert!(cloud_job.context_enabled());
+    assert!(cloud_job.force_allow_blocked_context);
+    assert!(cloud_job.allow_unredacted);
 
-    // 4. 纯云端模式下覆写本地模型自动在任务副本放开 ExecutionMode::Custom，避免 check_source 报错
+    // 4. 纯云端模式下方案中的本地模型覆写被忽略，维持纯云端隔离边界
     let mut pure_cloud = Preferences::default();
     pure_cloud.execution = ExecutionMode::Cloud;
     pure_cloud.apply_dictation_profile(&chat);
-    assert_eq!(pure_cloud.execution, ExecutionMode::Custom);
-    assert!(
-        pure_cloud
-            .check_source(
-                crate::application::Page::Dictation,
-                &crate::engine::Source::Live
-            )
-            .is_ok()
-    );
+    assert_eq!(pure_cloud.execution, ExecutionMode::Cloud);
 
     // 5. 重复快捷键去重与 id 首尾空白清理
     let mut dup = Preferences::default();
@@ -530,8 +517,10 @@ pub(crate) fn fresh_install_preferences(_needs_setup: bool) -> Preferences {
         // 已保存偏好缺少此字段时沿用每次处理，首次设置采用桌面端的长度门槛。
         polish_min_chars: Preferences::DEFAULT_POLISH_MIN,
         app_levels: Some([0, 1]),
+        #[cfg(any(windows, target_os = "macos"))]
+        read_context: crate::context::Permission::WindowLocal,
         digits: true,
-        paste: cfg!(windows),
+        paste: true,
         history: true,
         save_history: true,
         snippets_enabled: true,

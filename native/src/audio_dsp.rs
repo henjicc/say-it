@@ -1,6 +1,20 @@
 //! 原生窗口和主程序共用语音处理器。试听在内存中保存，使用实际送给识别器的输出。
 include!("../../src-tauri/src/audio_dsp/processor.rs");
 
+const NOISE_FLOOR_FAST_SECONDS: f32 = 2.0;
+const VOICE_OVER_NOISE_FLOOR: f32 = 1.41;
+
+impl NoiseFloor {
+    pub(crate) fn new() -> Self {
+        Self::with_fast_seconds(NOISE_FLOOR_FAST_SECONDS)
+    }
+
+    /// 同时满足用户设置的静音阈值和“高出底噪 3dB”才算有声音（对齐主分支 audio_dsp.rs）。
+    pub(crate) fn is_voice(&self, level: f32, threshold: f32) -> bool {
+        level > threshold.max(self.floor() * VOICE_OVER_NOISE_FLOOR)
+    }
+}
+
 use std::sync::Arc;
 pub struct Param {
     pub label: &'static str,

@@ -1828,8 +1828,18 @@ pub fn subtitles(s: Studio) -> View {
                     ),
                 )
                 .child(when(
-                    move || s.live.text.with(|v| !v.is_empty()),
-                    move || crate::timeline::exports(s, true, true),
+                    move || s.has_live_captions(),
+                    move || {
+                        view()
+                            .flex_row()
+                            .gap(px(6.))
+                            .items_center()
+                            .child(crate::timeline::exports(s, true, true))
+                            .child(
+                                button("清空", false, move || s.clear_live_captions())
+                                    .disabled(move || s.busy.get().is_some()),
+                            )
+                    },
                 )),
         )
 }

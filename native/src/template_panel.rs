@@ -917,11 +917,10 @@ pub fn controls(s: Studio, tab: usize, pro: bool) -> View {
                                 move || s.prefs.with(|p| p.auto_speak()),
                                 move || {
                                     s.prefs.update(|p| {
-                                        p.assistant.auto_speak = if p.auto_speak() {
-                                            None
-                                        } else {
-                                            p.service(Task::Ask).map(|v| v.id.clone())
-                                        }
+                                        let next = !p.auto_speak();
+                                        p.assistant.auto_speak_enabled = next;
+                                        p.assistant.auto_speak =
+                                            next.then(|| p.service(Task::Ask).map(|v| v.id.clone())).flatten();
                                     })
                                 },
                             )
@@ -931,11 +930,6 @@ pub fn controls(s: Studio, tab: usize, pro: bool) -> View {
                                 t.fg,
                             )),
                         )
-                        .child(line(
-                            "朗读会将回答发送给配套的语音服务，可能收费。",
-                            12.,
-                            t.muted,
-                        ))
                 },
             ))
             .child(row(

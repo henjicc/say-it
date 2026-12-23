@@ -179,12 +179,10 @@ fn studio_window(s: Studio) {
         .restore_bounds(true)
         .attributes(attrs)
         .on_close_press(move |_| {
-            if matches!(
-                s.busy.get_untracked(),
-                Some((_, Activity::Mic | Activity::Preparing))
-            ) {
-                s.stop()
-            }
+            // 关闭主窗口仅收起到托盘，绝不中断正在进行的实时字幕、会议录音或语音听写，
+            // 同时复位快捷键录制态避免钩子继续吞键。
+            #[cfg(windows)]
+            crate::win_hotkey::set_capturing(false);
         })
         .content(move || {
             engine::residency::studio_opened();

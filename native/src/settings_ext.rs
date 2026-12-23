@@ -46,7 +46,26 @@ const MIGRATABLE_FILES: &[&str] = &[
     crate::mcp::PROPOSAL_FILE,
     "subtitle-filter.json",
 ];
-const MIGRATABLE_DIRS: &[&str] = &["model-packs", "cues", "logs", "meetings", "dev-traces", "ime"];
+const MIGRATABLE_DIRS: &[&str] = &[
+    "model-packs",
+    "models",
+    "plugins",
+    "plugin-data",
+    "plugin-webviews",
+    "cues",
+    "logs",
+    "meetings",
+    "history-audio",
+    "transcription-cache",
+    "updates",
+    "dev-traces",
+    "ime",
+    "acp-sandbox",
+];
+const RUNTIME_LOG_MAX_BYTES: u64 = 5 * 1024 * 1024;
+const CONTENT_LOG_MAX_BYTES: u64 = 2 * 1024 * 1024;
+const RUNTIME_LOG_RETENTION: Duration = Duration::from_secs(7 * 24 * 3600);
+const CONTENT_LOG_RETENTION: Duration = Duration::from_secs(24 * 3600);
 /// 仅在执行测试版完整重置时额外清理的默认私有目录子项（`sayit-sdk` 固定读取默认私有目录下的插件）。
 const RESETTABLE_DEFAULT_DIRS: &[&str] = &["connectors", MIGRATED_BACKUPS_DIR];
 
@@ -1237,6 +1256,27 @@ fn migrate_test_data_root_impl(
     if let Err(err) = crate::mcp::revoke_dir(&canon_active) {
         crate::dlog!("[data-root] 原目录已撤权，清理 MCP 快照失败：{err}");
     }
+    // 校验复制与指针提交均成功后，清理源目录中已迁出的白名单数据，避免数 GB 模型/录音双份滞留旧盘。
+    for dir in MIGRATABLE_DIRS {
+        let src = canon_active.join(dir);
+        if let Ok(meta) = std::fs::symlink_metadata(&src)
+            && !meta.file_type().is_symlink()
+            && meta.is_dir()
+            && let Err(err) = std::fs::remove_dir_all(&src)
+        {
+            crate::dlog!("[data-root] 清理已迁移源目录 {dir} 失败：{err}");
+        }
+    }
+    for file in MIGRATABLE_FILES {
+        let src = canon_active.join(file);
+        if let Ok(meta) = std::fs::symlink_metadata(&src)
+            && !meta.file_type().is_symlink()
+            && meta.is_file()
+            && let Err(err) = std::fs::remove_file(&src)
+        {
+            crate::dlog!("[data-root] 清理已迁移源文件 {file} 失败：{err}");
+        }
+    }
     let is_custom = !path_eq(&canon_target, &canon_default);
     commit_active_root(canon_target.clone());
 
@@ -1392,18 +1432,91 @@ pub(crate) fn clear_diagnostic_logs(root: &Path) -> Result<usize, String> {
     Ok(removed)
 }
 
+fn redact_diag_line(line: &str) -> String {
+    let mut out = line.to_owned();
+    // 对常见凭据前缀与 Bearer token 做基础脱敏，防止意外写入日志。
+    for marker in ["Bearer ", "sk-", "gsk_", "xai-", "AIza"] {
+        let mut start = 0usize;
+        while let Some(rel) = out[start..].find(marker) {
+            let abs = start + rel + marker.len();
+            let end = out[abs..]
+                .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')))
+                .map_or(out.len(), |i| abs + i);
+            if end.saturating_sub(abs) >= 8 {
+                out.replace_range(abs..end, "***");
+                start = abs + 3;
+            } else {
+                start = end;
+            }
+        }
+    }
+    if let Some(home) = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(|s| s.to_string_lossy().into_owned())
+        .filter(|s| s.len() >= 4)
+    {
+        out = out.replace(&home, "~");
+        let slash = home.replace('\\', "/");
+        if slash != home {
+            out = out.replace(&slash, "~");
+        }
+    }
+    out
+}
+
+fn rotate_and_prune_logs(dir: &Path, file_name: &str, max_bytes: u64, retention: Duration) {
+    let path = dir.join(file_name);
+    if let Ok(meta) = std::fs::metadata(&path)
+        && meta.len() >= max_bytes
+    {
+        let stem = file_name.strip_suffix(".log").unwrap_or(file_name);
+        let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+        let rotated = dir.join(format!("{stem}-{stamp}.log"));
+        let _ = std::fs::rename(&path, rotated);
+    }
+    let now = std::time::SystemTime::now();
+    let is_content = is_content_log_name(file_name);
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name == file_name || is_content_log_name(&name) != is_content {
+                continue;
+            }
+            if let Ok(meta) = entry.metadata()
+                && meta.is_file()
+                && let Ok(modified) = meta.modified()
+                && now.duration_since(modified).is_ok_and(|age| age > retention)
+            {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+}
+
 fn append_log_line(root: &Path, file_name: &str, line: &str) {
     let dir = root.join(LOGS_DIR);
     if std::fs::create_dir_all(&dir).is_err() {
         return;
     }
+    let is_content = is_content_log_name(file_name);
+    let (max_bytes, retention) = if is_content {
+        (CONTENT_LOG_MAX_BYTES, CONTENT_LOG_RETENTION)
+    } else {
+        (RUNTIME_LOG_MAX_BYTES, RUNTIME_LOG_RETENTION)
+    };
+    rotate_and_prune_logs(&dir, file_name, max_bytes, retention);
+    let sanitized = if is_content {
+        line.to_owned()
+    } else {
+        redact_diag_line(line)
+    };
     let path = dir.join(file_name);
     if let Ok(mut f) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(&path)
     {
-        let _ = writeln!(f, "{line}");
+        let _ = writeln!(f, "{sanitized}");
     }
 }
 
@@ -1549,7 +1662,10 @@ fn read_tail_capped(path: &Path, max_bytes: usize) -> std::io::Result<Vec<u8>> {
 
 fn is_content_log_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    lower.starts_with("content-") || lower.starts_with("say-it-content-")
+    lower == CONTENT_LOG_FILE
+        || lower.starts_with("content-")
+        || lower.starts_with("say-it-content-")
+        || lower.starts_with("say-it-content.")
 }
 
 pub(crate) fn build_diagnostic_bundle(
@@ -1720,6 +1836,19 @@ pub fn export_diagnostic_bundle_dialog(
             return;
         };
         let root = effective_data_dir();
+        if let Some(root_dir) = root.as_deref() {
+            let dest_canon = canonical_or_lexical(&dest);
+            let root_canon = canonical_or_lexical(root_dir);
+            if dest_canon.starts_with(&root_canon) {
+                let err = "请将诊断包保存到数据目录之外的位置，避免把日志递归打包。".to_owned();
+                if let Some(sig) = feedback {
+                    sig.try_set(err);
+                } else {
+                    s.message.try_set(err);
+                }
+                return;
+            }
+        }
         let res = nsh_core::element::blocking(move || {
             let bytes = build_diagnostic_bundle(root.as_deref(), &meta_bytes, include_content)?;
             let mut f =
@@ -3878,6 +4007,7 @@ pub fn reset_data_dialog(s: Studio) -> View {
                                     // 无论偏好落盘是否成功，都必须先刷新内存态再恢复 MCP，避免旧内存偏好/过滤规则回写已清空目录。
                                     s.prefs.set(fresh);
                                     crate::lexicon_panel::invalidate_binding(s, true);
+                                    s.plugins.refresh_catalog(s);
                                     s.installed.set(models);
                                     s.developer.set(false);
                                     s.diag_log.set(Vec::new());
@@ -3980,6 +4110,7 @@ mod tests {
         std::fs::create_dir_all(root.join("logs")).unwrap();
         std::fs::create_dir_all(root.join("credentials")).unwrap();
         std::fs::write(root.join("logs/runtime.log"), b"ok-line").unwrap();
+        std::fs::write(root.join("logs/say-it-content.log"), b"secret-live").unwrap();
         std::fs::write(root.join("logs/content-2026.log"), b"secret-a").unwrap();
         std::fs::write(root.join("logs/Say-It-Content-2026.log"), b"secret-b").unwrap();
         std::fs::write(root.join("credentials/vault.enc"), b"master-secret").unwrap();
@@ -3992,14 +4123,17 @@ mod tests {
 
         let with_content = build_diagnostic_bundle(Some(&root), br#"{"ok":true}"#, true).unwrap();
         let parsed_wc = parse_zip_entries(&with_content);
-        assert_eq!(parsed_wc.len(), 4);
+        assert_eq!(parsed_wc.len(), 5);
+        assert!(parsed_wc
+            .iter()
+            .any(|(n, d)| n == "logs/say-it-content.log" && d == b"secret-live"));
         assert!(parsed_wc.iter().any(|(n, d)| n == "logs/content-2026.log" && d == b"secret-a"));
         assert!(parsed_wc
             .iter()
             .any(|(n, d)| n == "logs/Say-It-Content-2026.log" && d == b"secret-b"));
         assert!(!parsed_wc.iter().any(|(n, _)| n.contains("credentials")));
 
-        assert_eq!(clear_diagnostic_logs(&root).unwrap(), 3);
+        assert_eq!(clear_diagnostic_logs(&root).unwrap(), 4);
         assert!(root.join("credentials/vault.enc").is_file());
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -4247,6 +4381,8 @@ mod tests {
         )
         .unwrap();
         let custom_dir = migrated.status.configured_root.clone();
+        std::fs::create_dir_all(custom_dir.join("logs")).unwrap();
+        std::fs::create_dir_all(default_root.join("logs")).unwrap();
         std::fs::write(custom_dir.join("logs/runtime.log"), b"log-v2-from-custom").unwrap();
         std::fs::write(default_root.join("logs/runtime.log"), b"old-default-precious").unwrap();
 

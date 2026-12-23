@@ -1288,58 +1288,82 @@ impl BrowserLoginHandle {
 }
 
 enum Input {
-    Live(Process),
+    Live {
+        proc: Option<Process>,
+        req: Request,
+        preroll: std::collections::VecDeque<Vec<f32>>,
+        reconnect_attempts: u32,
+        connected_since: Option<Instant>,
+        is_captions: bool,
+    },
     Wave(
         TemporaryFile,
         hound::WavWriter<BufWriter<std::fs::File>>,
         Request,
     ),
 }
+const MAX_PREROLL_CHUNKS: usize = 240;
+const MAX_RECONNECT_ATTEMPTS: u32 = 6;
+const RECONNECT_STABLE_RESET_SECS: u64 = 30;
+
 struct SilenceGate {
     threshold: f32,
     limit_ms: u64,
     silent_ms: u64,
-    paused: bool,
+    noise_floor: Option<crate::audio_dsp::NoiseFloor>,
 }
 
 impl SilenceGate {
     fn for_job(job: &Job) -> Option<Self> {
         let s = &job.settings.silence;
+        let is_mic = matches!(
+            crate::engine::Device::selected(&job.settings, job.page),
+            crate::engine::Device::Input(_)
+        );
         match job.page {
             Page::Dictation if s.dictation_enabled => Some(Self {
                 threshold: s.dictation_threshold,
                 limit_ms: u64::from(s.dictation_ms),
                 silent_ms: 0,
-                paused: false,
+                noise_floor: is_mic.then(crate::audio_dsp::NoiseFloor::new),
             }),
             Page::Captions if s.subtitle_enabled => Some(Self {
                 threshold: s.subtitle_threshold,
                 limit_ms: u64::from(s.subtitle_ms),
                 silent_ms: 0,
-                paused: false,
+                noise_floor: is_mic.then(crate::audio_dsp::NoiseFloor::new),
             }),
             _ => None,
         }
     }
 
-    fn should_send(&mut self, pcm: &[f32]) -> bool {
+    fn is_voice(&mut self, pcm: &[f32]) -> bool {
         if pcm.is_empty() {
             return false;
         }
         let energy: f32 = pcm.iter().map(|&x| x * x).sum();
         let rms = (energy / pcm.len() as f32).sqrt();
-        if rms >= self.threshold {
+        let seconds = pcm.len() as f32 / 16_000.0;
+        if let Some(floor) = &mut self.noise_floor {
+            floor.update(rms, seconds);
+            floor.is_voice(rms, self.threshold)
+        } else {
+            rms > self.threshold
+        }
+    }
+
+    fn record_chunk(&mut self, pcm: &[f32]) -> bool {
+        if self.is_voice(pcm) {
             self.silent_ms = 0;
-            self.paused = false;
-            return true;
+            return false;
         }
         let chunk_ms = (pcm.len() as u64 * 1000) / 16_000;
         self.silent_ms = self.silent_ms.saturating_add(chunk_ms.max(1));
-        if self.silent_ms >= self.limit_ms {
-            self.paused = true;
-            return false;
-        }
-        true
+        self.silent_ms >= self.limit_ms
+    }
+
+    fn reset_silence(&mut self) {
+        self.silent_ms = 0;
     }
 }
 
@@ -1436,6 +1460,9 @@ impl Session {
         if cancel.load(Ordering::Acquire) {
             return Err("已取消识别".into());
         }
+        let silence = (m.category != "file")
+            .then(|| SilenceGate::for_job(job))
+            .flatten();
         let input = if m.category == "file" {
             let file = TemporaryFile::create_readable().map_err(|e| e.to_string())?;
             req.audio = Some(file.readable_path().into());
@@ -1450,25 +1477,79 @@ impl Session {
             )
             .map_err(|e| e.to_string())?;
             Input::Wave(file, writer, req)
+        } else if silence.is_some() {
+            // 启用静音断流时初始处于 WaitingForVoice，检测到人声后再建连并回放预缓冲，避免空白期计费。
+            Input::Live {
+                proc: None,
+                req,
+                preroll: std::collections::VecDeque::new(),
+                reconnect_attempts: 0,
+                connected_since: None,
+                is_captions: job.page == Page::Captions,
+            }
         } else {
-            let proc = Process::start(req)?;
+            let proc = Process::start(req.clone())?;
             if !matches!(
                 proc.next(&cancel, Instant::now() + Duration::from_secs(25))?,
                 Reply::Ready
             ) {
                 return Err("云端连接失败".into());
             }
-            Input::Live(proc)
+            Input::Live {
+                proc: Some(proc),
+                req,
+                preroll: std::collections::VecDeque::new(),
+                reconnect_attempts: 0,
+                connected_since: Some(Instant::now()),
+                is_captions: job.page == Page::Captions,
+            }
         };
-        let silence = matches!(input, Input::Live(_))
-            .then(|| SilenceGate::for_job(job))
-            .flatten();
         Ok(Self {
             input,
             cancel,
             start: 0,
             silence,
         })
+    }
+
+    fn connect_live(
+        req: &Request,
+        cancel: &Arc<crate::cancellation::CancellationFlag>,
+        preroll: &mut std::collections::VecDeque<Vec<f32>>,
+    ) -> Result<Process, String> {
+        let proc = Process::start(req.clone())?;
+        if !matches!(
+            proc.next(cancel, Instant::now() + Duration::from_secs(25))?,
+            Reply::Ready
+        ) {
+            return Err("云端连接失败".into());
+        }
+        while let Some(chunk) = preroll.pop_front() {
+            proc.audio(&chunk)?;
+        }
+        Ok(proc)
+    }
+
+    fn close_live_gracefully(
+        proc: Process,
+        cancel: &Arc<crate::cancellation::CancellationFlag>,
+        out: &mut Output,
+        start: &mut u64,
+        elapsed: u64,
+    ) {
+        if let Some(tx) = proc.input.as_ref() {
+            let _ = tx.try_send(vec![]);
+        }
+        let until = Instant::now() + Duration::from_secs(5);
+        while let Ok(reply) = proc.next(cancel, until) {
+            if matches!(reply, Reply::Done) {
+                out.partial = None;
+                break;
+            }
+            if consume(out, start, elapsed, reply).is_err() {
+                break;
+            }
+        }
     }
 
     pub(super) fn accept(&mut self, pcm: &[f32], elapsed: u64) -> Result<Output, String> {
@@ -1482,12 +1563,109 @@ impl Session {
                     writer.write_sample(sample(s)).map_err(|e| e.to_string())?
                 }
             }
-            Input::Live(proc) => {
-                while let Ok(reply) = proc.replies.try_recv() {
-                    consume(&mut out, &mut self.start, elapsed, reply)?;
-                }
-                if self.silence.as_mut().is_none_or(|gate| gate.should_send(pcm)) {
-                    proc.audio(pcm)?;
+            Input::Live {
+                proc,
+                req,
+                preroll,
+                reconnect_attempts,
+                connected_since,
+                is_captions,
+            } => {
+                if let Some(active) = proc.as_mut() {
+                    let mut stream_err: Option<String> = None;
+                    while let Ok(reply) = active.replies.try_recv() {
+                        if let Err(err) = consume(&mut out, &mut self.start, elapsed, reply) {
+                            stream_err = Some(err);
+                            break;
+                        }
+                    }
+                    if let Some(err) = stream_err {
+                        if *is_captions {
+                            if connected_since
+                                .is_some_and(|t| t.elapsed() >= Duration::from_secs(RECONNECT_STABLE_RESET_SECS))
+                            {
+                                *reconnect_attempts = 0;
+                            }
+                            if *reconnect_attempts < MAX_RECONNECT_ATTEMPTS {
+                                *reconnect_attempts += 1;
+                                let delay_ms = (500u64 << (*reconnect_attempts - 1).min(4)).min(8000);
+                                *proc = None;
+                                *connected_since = None;
+                                std::thread::sleep(Duration::from_millis(delay_ms));
+                                if !self.cancel.load(Ordering::Acquire) {
+                                    let reconnected = Self::connect_live(req, &self.cancel, preroll)?;
+                                    *proc = Some(reconnected);
+                                    *connected_since = Some(Instant::now());
+                                }
+                                return Ok(out);
+                            }
+                        }
+                        return Err(err);
+                    }
+                    let should_disconnect = self
+                        .silence
+                        .as_mut()
+                        .is_some_and(|gate| gate.record_chunk(pcm));
+                    if should_disconnect {
+                        if let Some(closing) = proc.take() {
+                            Self::close_live_gracefully(
+                                closing,
+                                &self.cancel,
+                                &mut out,
+                                &mut self.start,
+                                elapsed,
+                            );
+                        }
+                        *connected_since = None;
+                        preroll.clear();
+                        if let Some(gate) = self.silence.as_mut() {
+                            gate.reset_silence();
+                        }
+                        return Ok(out);
+                    }
+                    if let Err(err) = active.audio(pcm) {
+                        if *is_captions {
+                            if connected_since
+                                .is_some_and(|t| t.elapsed() >= Duration::from_secs(RECONNECT_STABLE_RESET_SECS))
+                            {
+                                *reconnect_attempts = 0;
+                            }
+                            if *reconnect_attempts < MAX_RECONNECT_ATTEMPTS {
+                                *reconnect_attempts += 1;
+                                let delay_ms = (500u64 << (*reconnect_attempts - 1).min(4)).min(8000);
+                                *proc = None;
+                                *connected_since = None;
+                                std::thread::sleep(Duration::from_millis(delay_ms));
+                                if !self.cancel.load(Ordering::Acquire) {
+                                    let reconnected = Self::connect_live(req, &self.cancel, preroll)?;
+                                    reconnected.audio(pcm)?;
+                                    *proc = Some(reconnected);
+                                    *connected_since = Some(Instant::now());
+                                }
+                                return Ok(out);
+                            }
+                        }
+                        return Err(err);
+                    }
+                } else {
+                    if !pcm.is_empty() {
+                        preroll.push_back(pcm.to_vec());
+                        while preroll.len() > MAX_PREROLL_CHUNKS {
+                            preroll.pop_front();
+                        }
+                    }
+                    let voice = self
+                        .silence
+                        .as_mut()
+                        .is_none_or(|gate| gate.is_voice(pcm));
+                    if voice {
+                        let connected = Self::connect_live(req, &self.cancel, preroll)?;
+                        *proc = Some(connected);
+                        *connected_since = Some(Instant::now());
+                        if let Some(gate) = self.silence.as_mut() {
+                            gate.reset_silence();
+                        }
+                    }
                 }
             }
         }
@@ -1505,7 +1683,13 @@ impl Session {
                 writer.finalize().map_err(|e| e.to_string())?;
                 (Process::start(req)?, Some(file), 1810)
             }
-            Input::Live(proc) => {
+            Input::Live { proc: None, .. } => {
+                // 静音断流状态下最后一句已在断开前完成提交，正常结束无需重连。
+                return Ok(Output::default());
+            }
+            Input::Live {
+                proc: Some(proc), ..
+            } => {
                 proc.input
                     .as_ref()
                     .ok_or("云端识别连接已关闭")?
@@ -1977,16 +2161,13 @@ mod tests {
             threshold: 0.01,
             limit_ms: 1000,
             silent_ms: 0,
-            paused: false,
+            noise_floor: None,
         };
         let quiet = vec![0.001f32; 8_000]; // 500ms
         let loud = vec![0.1f32; 1_600]; // 100ms
-        assert!(gate.should_send(&quiet));
-        assert!(!gate.paused);
-        assert!(!gate.should_send(&quiet));
-        assert!(gate.paused);
-        assert!(gate.should_send(&loud));
-        assert!(!gate.paused);
+        assert!(!gate.record_chunk(&quiet));
+        assert!(gate.record_chunk(&quiet));
+        assert!(!gate.record_chunk(&loud));
         assert_eq!(gate.silent_ms, 0);
     }
 

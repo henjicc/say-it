@@ -76,6 +76,8 @@ pub fn attach(s: Studio) {
                 RecorderAction::Stop => {
                     if s.busy.get_untracked() == Some((Page::Transcript, Activity::Mic)) {
                         s.stop();
+                        let prefs = s.prefs.get_untracked();
+                        crate::indicator::show_notice(&prefs, "会议录音已停止，正在保存");
                     }
                 }
                 RecorderAction::Moved { x, y } => {

@@ -134,6 +134,15 @@ mod native_d2d {
                         crate::studio_window(s);
                     }
                     OrbMenuAction::DisableOrb => {
+                        if crate::orb::is_session_active() || s.busy.get_untracked().is_some() {
+                            if VISIBLE.load(Ordering::Acquire) {
+                                host::post_if_started::<OrbMenuWindow>(Command::Update(view_for(
+                                    s,
+                                    Some("当前听写进行中，请先结束当前任务再关闭悬浮球".into()),
+                                )));
+                            }
+                            continue;
+                        }
                         hide_menu(Some(s));
                         s.prefs.update(|p| p.orb.enabled = false);
                         crate::orb::shutdown();

@@ -21,6 +21,9 @@ use windows::Win32::{Foundation::POINT, UI::WindowsAndMessaging::GetCursorPos};
 
 const CLIPBOARD_FALLBACK_NOTICE_MS: u64 = 3200;
 static SESSION_EPOCH: AtomicU64 = AtomicU64::new(0);
+static INITIAL_STYLE: Mutex<(IndicatorPosition, bool)> =
+    Mutex::new((IndicatorPosition::Bottom, true));
+static WAVE_PEAKS: Mutex<[f32; 6]> = Mutex::new([0.0; 6]);
 
 struct Controls {
     stop: Weak<Stop>,
@@ -38,7 +41,10 @@ impl OverlaySpec for Capsule {
     type Action = IndicatorAction;
     type Model<T: TextEngine + 'static> = Indicator<T::Layout>;
     fn model<T: TextEngine + 'static>(_: u32, look: &Look) -> Indicator<T::Layout> {
-        Indicator::new(look).clickable()
+        let mut model = Indicator::new(look).clickable();
+        let (position, show_waveform) = *INITIAL_STYLE.lock().unwrap_or_else(|e| e.into_inner());
+        model.set_initial_style(position, show_waveform);
+        model
     }
     fn dispatch(action: IndicatorAction) {
         let controls = CONTROLS.lock().unwrap_or_else(|e| e.into_inner());
@@ -58,13 +64,16 @@ impl OverlaySpec for Capsule {
 }
 
 fn style(p: &Preferences) -> Command {
+    let position = if p.indicator_cursor {
+        IndicatorPosition::Cursor
+    } else {
+        IndicatorPosition::Bottom
+    };
+    let show_waveform = !p.indicator_hide_waveform;
+    *INITIAL_STYLE.lock().unwrap_or_else(|e| e.into_inner()) = (position, show_waveform);
     Command::SetStyle {
-        position: if p.indicator_cursor {
-            IndicatorPosition::Cursor
-        } else {
-            IndicatorPosition::Bottom
-        },
-        show_waveform: !p.indicator_hide_waveform,
+        position,
+        show_waveform,
     }
 }
 
@@ -94,6 +103,7 @@ fn prepare_anchor(p: &Preferences) -> Option<PlacementAnchor> {
 pub fn begin(job: &Job) {
     let p = &job.settings;
     SESSION_EPOCH.fetch_add(1, Ordering::AcqRel);
+    *WAVE_PEAKS.lock().unwrap_or_else(|e| e.into_inner()) = [0.0; 6];
     *CONTROLS.lock().unwrap_or_else(|e| e.into_inner()) = Some(Controls {
         stop: std::sync::Arc::downgrade(&job.stop),
         cancel: std::sync::Arc::downgrade(&job.cancel),
@@ -168,10 +178,18 @@ pub fn update(page: Page, event: &Event) {
                 IndicatorState::Processing
             })
         }
-        Event::Level(level, _) => Command::SetWaveform {
-            level: *level,
-            peaks: vec![*level],
-        },
+        Event::Level(level, _) => {
+            let peaks = {
+                let mut guard = WAVE_PEAKS.lock().unwrap_or_else(|e| e.into_inner());
+                guard.rotate_left(1);
+                guard[5] = (*level).clamp(0.0, 1.0);
+                guard.to_vec()
+            };
+            Command::SetWaveform {
+                level: *level,
+                peaks,
+            }
+        }
         _ => return,
     };
     host::post_if_started::<Capsule>(command);

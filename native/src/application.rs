@@ -40,7 +40,11 @@ impl TryFrom<Vec<Binding>> for Shortcuts {
 impl Default for Shortcuts {
     fn default() -> Self {
         Self(vec![Binding {
-            key: "mod+shift+d".into(),
+            key: if cfg!(target_os = "macos") {
+                "fn".into()
+            } else {
+                "capslock".into()
+            },
             hold: false,
         }])
     }
@@ -65,15 +69,30 @@ pub struct Preferences {
     #[serde(skip)]
     pub polish_consent: Option<Service>,
     #[cfg(any(windows, target_os = "macos"))]
-    #[serde(skip)]
+    #[serde(default)]
     pub read_context: crate::context::Permission,
-    #[cfg(windows)]
+    #[serde(default)]
     pub context_blocked_apps: Vec<String>,
     #[cfg(any(windows, target_os = "macos"))]
-    #[serde(skip)]
+    #[serde(default)]
     pub allow_unredacted: bool,
     #[cfg(any(windows, target_os = "macos"))]
+    #[serde(default)]
+    pub context_online_notice_dismissed: bool,
+    #[cfg(any(windows, target_os = "macos"))]
+    #[serde(default)]
+    pub vision_online_notice_dismissed: bool,
+    #[cfg(any(windows, target_os = "macos"))]
+    #[serde(default)]
+    pub developer_mode: bool,
+    #[cfg(any(windows, target_os = "macos"))]
     #[serde(skip)]
+    pub active_profile_context_note: Option<String>,
+    #[cfg(any(windows, target_os = "macos"))]
+    #[serde(skip)]
+    pub force_allow_blocked_context: bool,
+    #[cfg(any(windows, target_os = "macos"))]
+    #[serde(default)]
     pub session_vision_consent: Option<crate::templates::VisionConsentScope>,
     pub pro: bool,
     pub silent_start: bool,
@@ -458,7 +477,12 @@ pub struct OrbAppearance {
     pub glass_enabled: bool,
     pub glass_tint: i32,
     pub glass_border: i32,
+    #[serde(default = "default_glass_material")]
+    pub glass_material: String,
     pub position: Option<(i32, i32)>,
+}
+fn default_glass_material() -> String {
+    "sidebar".into()
 }
 impl Default for OrbAppearance {
     fn default() -> Self {
@@ -471,6 +495,7 @@ impl Default for OrbAppearance {
             glass_enabled: false,
             glass_tint: 8,
             glass_border: 0,
+            glass_material: default_glass_material(),
             position: None,
         }
     }
@@ -749,7 +774,7 @@ fn default_true() -> bool {
 }
 
 fn default_paste() -> bool {
-    cfg!(windows)
+    true
 }
 
 pub const MAX_HOTWORDS: usize = 500;
@@ -937,6 +962,8 @@ pub struct ImeSettings {
     pub screen_hotwords_enabled: bool,
     pub ranking_mode: String,
     pub ai_correction_enabled: bool,
+    pub ai_completion_enabled: bool,
+    pub grammar_model_enabled: bool,
 }
 
 impl Default for ImeSettings {
@@ -953,6 +980,8 @@ impl Default for ImeSettings {
             screen_hotwords_enabled: true,
             ranking_mode: "msime".into(),
             ai_correction_enabled: true,
+            ai_completion_enabled: false,
+            grammar_model_enabled: true,
         }
     }
 }
@@ -1003,10 +1032,10 @@ impl ImeSettings {
     }
 }
 
-pub const MAX_DICTATION_PROFILES: usize = 50;
-pub const MAX_DICTATION_SHORTCUT_PROFILES: usize = 6;
-pub const MAX_PROFILE_CONTEXT_NOTE_CHARS: usize = 400;
-pub const MAX_PROFILE_MATCHERS: usize = 30;
+pub const MAX_DICTATION_PROFILES: usize = 100;
+pub const MAX_DICTATION_SHORTCUT_PROFILES: usize = 8;
+pub const MAX_PROFILE_CONTEXT_NOTE_CHARS: usize = 500;
+pub const MAX_PROFILE_MATCHERS: usize = 1000;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1131,18 +1160,23 @@ impl Profile {
         self.has_shortcut() || self.has_matchers()
     }
     pub fn matches_app(&self, app_name: &str) -> bool {
-        let app = app_name.trim().to_ascii_lowercase();
-        if app.is_empty() {
-            return false;
-        }
-        let app_stem = app.strip_suffix(".exe").unwrap_or(&app);
-        self.matchers.iter().any(|raw| {
-            let m = raw.trim().to_ascii_lowercase();
-            if m.is_empty() {
+        self.matches_app_any(&[app_name])
+    }
+    pub fn matches_app_any(&self, candidates: &[&str]) -> bool {
+        candidates.iter().any(|raw_app| {
+            let app = raw_app.trim().to_ascii_lowercase();
+            if app.is_empty() {
                 return false;
             }
-            let m_stem = m.strip_suffix(".exe").unwrap_or(&m);
-            m == app || m_stem == app_stem
+            let app_stem = app.strip_suffix(".exe").unwrap_or(&app);
+            self.matchers.iter().any(|raw| {
+                let m = raw.trim().to_ascii_lowercase();
+                if m.is_empty() {
+                    return false;
+                }
+                let m_stem = m.strip_suffix(".exe").unwrap_or(&m);
+                m == app || m_stem == app_stem
+            })
         })
     }
     pub fn preset_raw() -> Self {
@@ -1571,11 +1605,10 @@ impl Preferences {
     pub fn apply_dictation_profile(&mut self, profile: &Profile) {
         if let Some(asr) = profile.asr_model.as_deref() {
             if let Some(local) = SpeechModel::from_key(asr) {
-                if self.execution == ExecutionMode::Cloud {
-                    self.execution = ExecutionMode::Custom;
+                if self.execution != ExecutionMode::Cloud {
+                    self.select_local_asr(Recognition::Dictation, local);
                 }
-                self.select_local_asr(Recognition::Dictation, local);
-            } else {
+            } else if self.execution != ExecutionMode::Local {
                 self.selection
                     .online_asr
                     .insert(Recognition::Dictation, asr.to_owned());
@@ -1583,14 +1616,15 @@ impl Preferences {
         }
         if let Some(route) = profile.llm_route.as_deref() {
             if let Some(local) = Polish::from_key(route) {
-                if self.execution == ExecutionMode::Cloud {
-                    self.execution = ExecutionMode::Custom;
+                if self.execution != ExecutionMode::Cloud {
+                    self.selection.local_polish = local;
+                    self.selection
+                        .routes
+                        .remove(crate::services::DICTATION_POLISH);
                 }
-                self.selection.local_polish = local;
-                self.selection
-                    .routes
-                    .remove(crate::services::DICTATION_POLISH);
-            } else if self.services.iter().any(|s| s.id == route) {
+            } else if self.execution != ExecutionMode::Local
+                && self.services.iter().any(|s| s.id == route)
+            {
                 self.selection
                     .routes
                     .insert(crate::services::DICTATION_POLISH.into(), route.to_owned());
@@ -1638,14 +1672,17 @@ impl Preferences {
             self.paste = paste;
         }
         match profile.screen_context {
-            Some(false) => self.clear_context_access(),
+            Some(false) => {
+                self.clear_context_access();
+                self.force_allow_blocked_context = false;
+            }
             Some(true) => {
-                // 方案只允许读取输入框，窗口识别和在线发送需要独立的会话授权。
-                if !self.context_enabled()
-                    && self.execution != ExecutionMode::Cloud
-                    && self.dictation_route().is_none()
+                self.force_allow_blocked_context = true;
+                if let Some(service) = self.dictation_service().cloned() {
+                    self.read_context = crate::context::Permission::Online(service);
+                } else if self.execution != ExecutionMode::Cloud && self.dictation_route().is_none()
                 {
-                    self.read_context = crate::context::Permission::Local;
+                    self.read_context = crate::context::Permission::WindowLocal;
                 }
             }
             None => {}
@@ -1653,20 +1690,19 @@ impl Preferences {
         match profile.redaction {
             Some(true) => self.allow_unredacted = false,
             Some(false) => {
-                // 仅本地润色可直接关闭脱敏；在线润色严禁绕过当前会话的显式不脱敏授权。
-                if self.execution != ExecutionMode::Cloud && self.dictation_route().is_none() {
-                    self.allow_unredacted = true;
-                }
+                self.allow_unredacted = true;
             }
             None => {}
         }
         if let Some(note) = profile.context_note.as_deref()
             && !note.trim().is_empty()
         {
+            let trimmed = note.trim();
+            self.active_profile_context_note = Some(trimmed.to_owned());
             if !self.context.trim().is_empty() {
                 self.context.push('\n');
             }
-            self.context.push_str(note.trim());
+            self.context.push_str(trimmed);
         }
     }
     pub fn hotword_terms(&self) -> Vec<String> {
@@ -1707,12 +1743,19 @@ impl Preferences {
         self.polish && !text.is_empty() && text.chars().count() >= self.polish_min_chars as usize
     }
     pub fn match_snippet<'a>(&'a self, raw: &str) -> Option<crate::snippets::MatchHit<'a>> {
+        self.match_snippet_with_itn(raw, true)
+    }
+    pub fn match_snippet_with_itn<'a>(
+        &'a self,
+        raw: &str,
+        allow_itn_fallback: bool,
+    ) -> Option<crate::snippets::MatchHit<'a>> {
         if !self.snippets_enabled {
             return None;
         }
         crate::snippets::match_voice(raw, &self.snippets, self.snippets_homophone_match).or_else(
             || {
-                if !self.digits {
+                if !allow_itn_fallback || !self.digits {
                     return None;
                 }
                 let converted = itn::apply_chinese_itn(raw);
@@ -1727,18 +1770,25 @@ impl Preferences {
         )
     }
     pub fn snippet(&self, raw: &str) -> Option<String> {
-        let hit = self.match_snippet(raw)?;
+        self.snippet_with_itn(raw, true)
+    }
+    pub fn snippet_with_itn(&self, raw: &str, allow_itn_fallback: bool) -> Option<String> {
+        let hit = self.match_snippet_with_itn(raw, allow_itn_fallback)?;
         Some(crate::snippets::render_content(&hit.snippet.content))
     }
-    pub fn process(&self, raw: &str) -> Result<String, String> {
-        let text = if self.digits {
+    /// 中文数字规范化（ITN）：与主分支一致，仅用于本地 ASR 识别完成后、进入智能润色和规则之前。
+    pub fn apply_local_itn(&self, raw: &str) -> String {
+        if self.digits {
             itn::apply_chinese_itn(raw)
         } else {
             raw.to_owned()
-        };
-        if !self.rules {
-            return Ok(text);
         }
+    }
+    pub fn process(&self, raw: &str) -> Result<String, String> {
+        if !self.rules {
+            return Ok(raw.to_owned());
+        }
+        let text = raw;
         self.apply_rules(&text)
     }
     pub fn apply_rules(&self, text: &str) -> Result<String, String> {
@@ -1862,7 +1912,7 @@ impl Layout {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Cue {
     pub start: u64,
     pub end: u64,

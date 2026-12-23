@@ -36,11 +36,6 @@ pub fn controls(s: Studio) -> View {
                 if !local(item){return view().child(line(LOCAL_NOTICE,12.,t.muted))}
             }else if !item.prompt.contains(TEXT_PLACEHOLDER){
                 return view().child(line(MISSING,12.,t.muted))
-            }else if item.prompt.contains(HOTWORDS_PLACEHOLDER)||item.prompt.contains(GLOBAL_CONTEXT_PLACEHOLDER){
-                return row("本次运行允许发送热词和全局上下文",switch("允许在线润色使用热词和全局上下文",
-                    move||s.prefs.with(|p|p.share_vocabulary()),
-                    move||s.prefs.update(|p|p.polish_consent=if p.share_vocabulary(){None}else{p.dictation_service().cloned()})).disabled(move||s.mode_locked()||!s.prefs.with(|p|p.polish)))
-                .tooltip(line("仅允许模板引用热词和全局上下文。软件上下文需要单独开启。听写期间沿用开始时的设置。关闭润色、更换服务或退出后失效。",12.,t.fg))
             }
             view()
         })))
@@ -547,9 +542,15 @@ impl Manager {
                             .child(secondary("取消", close))
                             .child(button(button_label, true, move || {
                                 close();
+                                let mut removed_id: Option<String> = None;
                                 self.edit(|c| match pending {
-                                    Confirm::Delete(i) => self.select(c.remove(i)),
+                                    Confirm::Delete(i) => {
+                                        removed_id = c.items.get(i).map(|t| t.id.clone());
+                                        self.select(c.remove(i));
+                                    }
                                     Confirm::Purge(i) => {
+                                        removed_id =
+                                            c.trash.get(i).map(|t| t.template.id.clone());
                                         c.trash.remove(i);
                                     }
                                     Confirm::Reset(i) => {
@@ -558,6 +559,16 @@ impl Manager {
                                         }
                                     }
                                 });
+                                if let Some(tid) = removed_id {
+                                    self.s.prefs.update(|p| {
+                                        for prof in &mut p.profiles {
+                                            if prof.smart_template_id.as_deref() == Some(tid.as_str())
+                                            {
+                                                prof.smart_template_id = None;
+                                            }
+                                        }
+                                    });
+                                }
                             })),
                     ),
             )
