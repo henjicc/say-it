@@ -91,6 +91,14 @@ jobs:
             -e "ssh -i $ssh_dir/deploy_key -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$ssh_dir/known_hosts -o ConnectTimeout=20 -o ServerAliveInterval=15" \
             site/dist/ "${ECS_USER}@${ECS_HOST}:${remote_dir}"
 
+      - name: 预热 ESA 边缘与静态资源缓存
+        continue-on-error: true
+        shell: bash
+        run: |
+          curl -fsS -m 10 -o /dev/null -H "Accept-Encoding: gzip, deflate, br, zstd" "https://henjicc.com/t/sayit/" || true
+          grep -oE '/t/sayit/assets/[^"'\'' ]+\.(js|css)' site/dist/index.html | sort -u | while read -r asset; do
+            curl -fsS -m 10 -o /dev/null -H "Accept-Encoding: gzip, deflate, br, zstd" "https://henjicc.com${asset}" || true
+          done
       - name: 通知 IndexNow 更新索引
         continue-on-error: true
         shell: bash
