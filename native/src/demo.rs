@@ -1010,11 +1010,11 @@ pub fn trigger_guide(s: Studio, pending_caps: Signal<bool>) -> View {
     let caret = timeline(s, 950., 0.);
     let wave = timeline(s, 680., 50.);
     let cap = move || shortcuts::guide_key(&binding.get().key);
-    let face = move || {
+    let face = move || -> AdaptiveColor {
         if pressed.get() {
-            t.control.bg
+            rgb(t.control.bg).into()
         } else {
-            t.surface
+            t.surface_bg().into()
         }
     };
     view()
@@ -1121,7 +1121,7 @@ pub fn trigger_guide(s: Studio, pending_caps: Signal<bool>) -> View {
                             .border_color(move || {
                                 rgb(if pressed.get() { t.control.bg } else { t.edge })
                             })
-                            .bg(move || rgb(face()))
+                            .bg(face)
                             .hover(move |v| v.border_color(rgb(t.accent)))
                             .translate_y(move || -> DefiniteLength {
                                 px(if pressed.get() { 2.5 } else { 0. }).into()
@@ -1419,7 +1419,11 @@ pub fn scene(s: Studio, section_id: impl Fn() -> usize + 'static) -> AnyElement 
                                 .flex_none()
                                 .scale(if scale < 1. { scale } else { 1. }),
                         )
-                        .bg(rgb(if pro { theme().bg } else { theme().stage }))
+                        .bg(if pro {
+                            theme().canvas_bg()
+                        } else {
+                            theme().stage_bg()
+                        })
             },
         ))
         .into_element()

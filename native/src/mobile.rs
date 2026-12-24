@@ -480,7 +480,7 @@ pub(crate) fn home_with(
                                 text(move || crate::i18n::t(&message.get()).into_owned())
                                     .font_family(FONT)
                                     .text_size(px(14.))
-                                    .text_color(rgb(RED))
+                                    .text_color(rgb(theme().err))
                             },
                         ))
                         .child(row(
@@ -559,7 +559,7 @@ fn mobile_rules_section(
                             text(move || crate::i18n::t(&bulk_error.get()).into_owned())
                                 .font_family(FONT)
                                 .text_size(px(12.5))
-                                .text_color(rgb(RED))
+                                .text_color(rgb(theme().err))
                         },
                     ))
             },
@@ -710,7 +710,7 @@ fn mobile_snippets_section(
                         text(move || crate::i18n::t(&draft_error.get()).into_owned())
                             .font_family(FONT)
                             .text_size(px(12.))
-                            .text_color(rgb(RED))
+                            .text_color(rgb(theme().err))
                     },
                 ))
                 .child(
@@ -866,10 +866,10 @@ fn mobile_snippets_section(
                                         })
                                         .h(px(32.))
                                         .px(px(10.))
-                                        .bg(rgb(blend(t.bg, RED, 16)))
+                                        .bg(rgb(blend(t.bg, t.err, 16)))
                                         .border_1()
-                                        .border_color(rgb(blend(t.bg, RED, 36)))
-                                        .child(line("确认删除", 12., RED)),
+                                        .border_color(rgb(blend(t.bg, t.err, 36)))
+                                        .child(line("确认删除", 12., t.err)),
                                     )
                             } else {
                                 view()

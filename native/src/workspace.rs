@@ -266,192 +266,237 @@ pub fn workspace(s: Studio) -> View {
                 .flex_col()
                 .relative()
                 .bg(root_bg)
-                .child(dynamic(move || {
-                    toolbar(
-                        s,
-                        s.page.get(),
-                        s.layout.get(),
-                        short.get(),
-                        settings_btn_ref,
-                    )
-                }))
-                .child(notice(s))
-                .child(
-                    view()
-                        .flex_1()
-                        .min_h(px(0.))
-                        .flex_row()
-                        .child(when(
-                            move || s.layout.get() == Layout::Pro,
-                            move || dynamic(move || rail(s, s.page.get())),
-                        ))
-                        .child(
-                            view()
-                                .flex_1()
-                                .min_w(px(0.))
-                                .min_h(px(0.))
-                                .flex_col()
-                                .overflow_hidden()
-                                .child(dynamic(move || {
-                                    if !mac_banner_visible.get() {
-                                        return view();
-                                    }
-                                    let mac_pro = cfg!(target_os = "macos")
-                                        && s.layout.get() == Layout::Pro;
-                                    let ax_missing = !mac_ax_ok.get();
-                                    let mic_blocked = mac_mic_denied.get();
-                                    let is_error = !ax_missing && mic_blocked;
-                                    let tone = if is_error { t.err } else { t.warn };
-                                    let busy = mac_perm_busy.get();
-                                    view()
-                                        .flex_col()
-                                        .flex_none()
-                                        .when(mac_pro, |v| {
-                                            v.child(
+                .child(when(
+                    move || cfg!(windows) || s.modal.get() != Some(crate::onboarding::DIALOG),
+                    move || {
+                        dynamic(move || {
+                            toolbar(
+                                s,
+                                s.page.get(),
+                                s.layout.get(),
+                                short.get(),
+                                settings_btn_ref,
+                            )
+                        })
+                    },
+                ))
+                .child(when(
+                    move || s.modal.get() != Some(crate::onboarding::DIALOG),
+                    move || {
+                        view()
+                            .flex_1()
+                            .min_h(px(0.))
+                            .flex_col()
+                            .child(notice(s))
+                            .child(
+                                view()
+                                    .flex_1()
+                                    .min_h(px(0.))
+                                    .flex_row()
+                                    .child(when(
+                                        move || s.layout.get() == Layout::Pro,
+                                        move || dynamic(move || rail(s, s.page.get())),
+                                    ))
+                                    .child(
+                                        view()
+                                            .flex_1()
+                                            .min_w(px(0.))
+                                            .min_h(px(0.))
+                                            .flex_col()
+                                            .overflow_hidden()
+                                            .child(dynamic(move || {
+                                                if !mac_banner_visible.get() {
+                                                    return view();
+                                                }
+                                                let mac_pro = cfg!(target_os = "macos")
+                                                    && s.layout.get() == Layout::Pro;
+                                                let ax_missing = !mac_ax_ok.get();
+                                                let mic_blocked = mac_mic_denied.get();
+                                                let is_error = !ax_missing && mic_blocked;
+                                                let tone = if is_error { t.err } else { t.warn };
+                                                let busy = mac_perm_busy.get();
                                                 view()
-                                                    .h(px(41.))
+                                                    .flex_col()
                                                     .flex_none()
-                                                    .self_stretch()
-                                                    .window_drag(true),
-                                            )
-                                        })
-                                        .child(
-                                            view()
-                                                .flex_none()
-                                                .flex_row()
-                                                .items_center()
-                                                .justify_between()
-                                                .gap(px(12.))
-                                                .px(px(20.))
-                                                .py(px(10.))
-                                                .role(AccessibilityRole::Alert)
-                                                .accessibility_live_region(|| LiveRegion::Assertive)
-                                                .when(mac_pro, |b| b.border_t_1())
-                                                .border_b_1()
-                                                .border_color(rgb(t.line))
-                                                .bg(rgb(blend(t.bg, tone, 10)))
-                                                .child(
-                                                    view()
-                                                        .flex_1()
-                                                        .min_w(px(0.))
-                                                        .flex_row()
-                                                        .items_center()
-                                                        .gap(px(10.))
-                                                        .child(glyph(
-                                                            "M12 2 4 5v6c0 5.5 3.4 9.7 8 11 4.6-1.3 8-5.5 8-11V5l-8-3m0 6v4m0 4h.01",
-                                                            tone,
-                                                            16.,
-                                                        ))
-                                                        .child(
+                                                    .when(mac_pro, |v| {
+                                                        v.child(
                                                             view()
-                                                                .flex_1()
-                                                                .min_w(px(0.))
-                                                                .gap(px(2.))
-                                                                .child(
-                                                                    line(
-                                                                        if ax_missing {
-                                                                            "缺少「辅助功能」权限，语音识别后将无法自动输入到输入框（仅复制到剪贴板）"
-                                                                        } else {
-                                                                            "麦克风权限已被拒绝，语音输入暂时无法收音"
-                                                                        },
-                                                                        12.,
-                                                                        t.fg,
-                                                                    )
-                                                                    .font_weight(FontWeight::MEDIUM)
+                                                                .h(px(41.))
+                                                                .flex_none()
+                                                                .self_stretch()
+                                                                .window_drag(true),
+                                                        )
+                                                    })
+                                                    .child(
+                                                        view()
+                                                            .flex_none()
+                                                            .flex_row()
+                                                            .items_center()
+                                                            .justify_between()
+                                                            .gap(px(12.))
+                                                            .px(px(20.))
+                                                            .py(px(10.))
+                                                            .role(AccessibilityRole::Alert)
+                                                            .accessibility_live_region(|| {
+                                                                LiveRegion::Assertive
+                                                            })
+                                                            .when(mac_pro, |b| b.border_t_1())
+                                                            .border_b_1()
+                                                            .border_color(rgb(t.line))
+                                                            .bg(rgba((tone << 8) | 0x1a))
+                                                            .child(
+                                                                view()
+                                                                    .flex_1()
                                                                     .min_w(px(0.))
-                                                                    .truncate(),
-                                                                )
-                                                                .child(dynamic(move || {
-                                                                    let err = mac_action_error.get();
-                                                                    view().when(!err.is_empty(), |v| {
-                                                                        v.child(line(err, 11.5, t.err))
-                                                                    })
-                                                                })),
-                                                        ),
-                                                )
-                                                .child(
-                                                    button(
-                                                        if ax_missing {
-                                                            if busy {
-                                                                "请求中…"
-                                                            } else {
-                                                                "授予权限"
-                                                            }
-                                                        } else {
-                                                            "打开系统设置"
-                                                        },
-                                                        true,
-                                                        move || {
-                                                            if mac_perm_busy.get_untracked() {
-                                                                return;
-                                                            }
-                                                            mac_action_error.set(String::new());
-                                                            if ax_missing {
-                                                                mac_perm_busy.set(true);
-                                                                spawn(async move {
-                                                                    let res = crate::onboarding::mac_perm::request_accessibility_result().await;
-                                                                    match res {
-                                                                        Ok(ok) => {
-                                                                            let _ = mac_ax_ok.try_set(ok);
+                                                                    .flex_row()
+                                                                    .items_center()
+                                                                    .gap(px(10.))
+                                                                    .child(glyph(
+                                                                        "M12 2 4 5v6c0 5.5 3.4 9.7 8 11 4.6-1.3 8-5.5 8-11V5l-8-3m0 6v4m0 4h.01",
+                                                                        tone,
+                                                                        16.,
+                                                                    ))
+                                                                    .child(
+                                                                        view()
+                                                                            .flex_1()
+                                                                            .min_w(px(0.))
+                                                                            .gap(px(2.))
+                                                                            .child(
+                                                                                line(
+                                                                                    if ax_missing {
+                                                                                        "缺少「辅助功能」权限，语音识别后将无法自动输入到输入框（仅复制到剪贴板）"
+                                                                                    } else {
+                                                                                        "麦克风权限已被拒绝，语音输入暂时无法收音"
+                                                                                    },
+                                                                                    12.,
+                                                                                    t.fg,
+                                                                                )
+                                                                                .font_weight(
+                                                                                    FontWeight::MEDIUM,
+                                                                                )
+                                                                                .min_w(px(0.))
+                                                                                .truncate(),
+                                                                            )
+                                                                            .child(dynamic(
+                                                                                move || {
+                                                                                    let err = mac_action_error.get();
+                                                                                    view().when(
+                                                                                        !err.is_empty(),
+                                                                                        |v| {
+                                                                                            v.child(
+                                                                                                line(
+                                                                                                    err,
+                                                                                                    11.5,
+                                                                                                    t.err,
+                                                                                                ),
+                                                                                            )
+                                                                                        },
+                                                                                    )
+                                                                                },
+                                                                            )),
+                                                                    ),
+                                                            )
+                                                            .child(
+                                                                button(
+                                                                    if ax_missing {
+                                                                        if busy {
+                                                                            "请求中…"
+                                                                        } else {
+                                                                            "授予权限"
                                                                         }
-                                                                        Err(err) => {
-                                                                            let _ = mac_action_error.try_set(err);
-                                                                        }
-                                                                    }
-                                                                    let _ = mac_perm_busy.try_set(false);
-                                                                });
-                                                            } else {
-                                                                mac_perm_busy.set(true);
-                                                                spawn(async move {
-                                                                    if let Err(err) = crate::onboarding::mac_perm::open_privacy_settings_async(
-                                                                        "Privacy_Microphone",
-                                                                    ).await {
-                                                                        let _ = mac_action_error.try_set(err);
                                                                     } else {
-                                                                        let _ = mac_mic_denied.try_set(
-                                                                            crate::onboarding::microphone_permission_denied(),
-                                                                        );
-                                                                        if let Some(n) = s.recheck.try_get() {
-                                                                            let _ = s.recheck.try_set(n.wrapping_add(1));
+                                                                        "打开系统设置"
+                                                                    },
+                                                                    true,
+                                                                    move || {
+                                                                        if mac_perm_busy
+                                                                            .get_untracked()
+                                                                        {
+                                                                            return;
                                                                         }
-                                                                    }
-                                                                    let _ = mac_perm_busy.try_set(false);
-                                                                });
-                                                            }
-                                                        },
+                                                                        mac_action_error
+                                                                            .set(String::new());
+                                                                        if ax_missing {
+                                                                            mac_perm_busy.set(true);
+                                                                            spawn(async move {
+                                                                                let res = crate::onboarding::mac_perm::request_accessibility_result().await;
+                                                                                match res {
+                                                                                    Ok(ok) => {
+                                                                                        let _ = mac_ax_ok.try_set(ok);
+                                                                                    }
+                                                                                    Err(err) => {
+                                                                                        let _ = mac_action_error.try_set(err);
+                                                                                    }
+                                                                                }
+                                                                                let _ = mac_perm_busy.try_set(false);
+                                                                            });
+                                                                        } else {
+                                                                            mac_perm_busy.set(true);
+                                                                            spawn(async move {
+                                                                                if let Err(err) = crate::onboarding::mac_perm::open_privacy_settings_async(
+                                                                                    "Privacy_Microphone",
+                                                                                ).await {
+                                                                                    let _ = mac_action_error.try_set(err);
+                                                                                } else {
+                                                                                    let _ = mac_mic_denied.try_set(
+                                                                                        crate::onboarding::microphone_permission_denied(),
+                                                                                    );
+                                                                                    if let Some(n) = s.recheck.try_get() {
+                                                                                        let _ = s.recheck.try_set(n.wrapping_add(1));
+                                                                                    }
+                                                                                }
+                                                                                let _ = mac_perm_busy.try_set(false);
+                                                                            });
+                                                                        }
+                                                                    },
+                                                                )
+                                                                .disabled(move || {
+                                                                    mac_perm_busy.get()
+                                                                })
+                                                                .h(px(26.)),
+                                                            ),
                                                     )
-                                                    .disabled(move || mac_perm_busy.get())
-                                                    .h(px(26.)),
-                                                ),
-                                        )
-                                }))
-                                .child(cross_slide(
-                                    true,
-                                    move || {
-                                        let mode = s.layout.get();
-                                        let page = s.page.get();
-                                        (
-                                            mode,
-                                            page,
-                                            page == Assistant && mode != Layout::Pro && s.more.get(),
-                                        )
-                                    },
-                                    navigation_motion,
-                                    move |(mode, page, detail)| {
-                                        let body = if page == Assistant && mode != Layout::Pro && !detail {
-                                            panels::more(s)
-                                        } else {
-                                            workspace_body(s, page, mode, split, mac_banner_visible)
-                                        };
-                                        if glass_on {
-                                            body.bg(rgba(0))
-                                        } else {
-                                            body.bg(rgb(t.bg))
-                                        }
-                                    },
-                                )),
-                        ),
-                )
+                                            }))
+                                            .child(cross_slide(
+                                                true,
+                                                move || {
+                                                    let mode = s.layout.get();
+                                                    let page = s.page.get();
+                                                    (
+                                                        mode,
+                                                        page,
+                                                        page == Assistant
+                                                            && mode != Layout::Pro
+                                                            && s.more.get(),
+                                                    )
+                                                },
+                                                navigation_motion,
+                                                move |(mode, page, detail)| {
+                                                    let body = if page == Assistant
+                                                        && mode != Layout::Pro
+                                                        && !detail
+                                                    {
+                                                        panels::more(s)
+                                                    } else {
+                                                        workspace_body(
+                                                            s,
+                                                            page,
+                                                            mode,
+                                                            split,
+                                                            mac_banner_visible,
+                                                        )
+                                                    };
+                                                    if glass_on {
+                                                        body.bg(rgba(0))
+                                                    } else {
+                                                        body.bg(rgb(t.bg))
+                                                    }
+                                                },
+                                            )),
+                                    ),
+                            )
+                    },
+                ))
         }))
         // 弹窗、轻提示、更新浮卡与拖放遮罩独立挂载在调色板重建边界之外，避免调色时销毁已打开弹窗与提示。
         .child(dialog(s))
@@ -464,6 +509,7 @@ pub fn workspace(s: Studio) -> View {
             move || {
                 crate::i18n::set_active(locale.get());
                 let t = Theme::resolve_with_glass(palette.get(), dark(), s.prefs.with(|p| p.orb.glass_enabled));
+                nsh_core::element::provide_context(t);
                 view()
                     .absolute()
                     .inset(px(0.))
@@ -708,8 +754,8 @@ fn workspace_body(
                 }
             },
             move |selected| {
+                target.section(page, selected, pro);
                 let content = if master_detail {
-                    target.section(page, selected);
                     view()
                         .child(
                             view()
@@ -1107,16 +1153,32 @@ fn workspace_body(
         })
         .when(compact && model_directory, |v| {
             v.child(when(move || show_directory.get(), move || {
+                let prev_focus = capture_focus_origin();
+                let drawer_ref = element_ref();
+                restore_focus_on_unmount(drawer_ref, prev_focus);
+                let scrim_bg = if dark() {
+                    rgba(0x000000ad)
+                } else {
+                    rgba(0x0f172a4d)
+                };
                 overlay()
+                    .element_ref(&drawer_ref)
                     .absolute()
                     .inset(px(0.))
+                    .role(AccessibilityRole::Dialog)
+                    .label(crate::i18n::t("模型目录").into_owned())
                     .on_cancel(move || show_directory.set(false))
-                    .child(view().absolute().inset(px(0.)).bg(rgba(0x0f172a4d))
-                        .on_press(move || show_directory.set(false)))
+                    .child(
+                        view()
+                            .absolute()
+                            .inset(px(0.))
+                            .bg(scrim_bg)
+                            .on_press(move || show_directory.set(false)),
+                    )
                     .child(
                         nodes(s, page, target, false, show_directory, mac_banner_visible)
                             .h_full()
-                            .bg(rgb(t.bg)),
+                            .bg(t.overlay_bg()),
                     )
             }))
         })
@@ -1343,6 +1405,7 @@ fn toast_host(s: Studio) -> AnyElement {
             let colors = s.prefs.with(|p| p.colors);
             let glass_on = s.prefs.with(|p| p.orb.glass_enabled);
             let t = Theme::resolve_with_glass(colors, dark(), glass_on);
+            nsh_core::element::provide_context(t);
             let err = match s.toast_tone.get() {
                 Some((ref m, crate::state::ToastTone::Err)) if m == &msg => true,
                 Some((ref m, crate::state::ToastTone::Info)) if m == &msg => false,
@@ -1432,6 +1495,7 @@ fn shortcut_conflict_overlay(s: Studio) -> AnyElement {
         crate::i18n::set_active(loc);
         let glass_on = s.prefs.with(|p| p.orb.glass_enabled);
         let t = Theme::resolve_with_glass(s.prefs.with(|p| p.colors), dark(), glass_on);
+        nsh_core::element::provide_context(t);
         let close = move || s.shortcut_conflict.set(None);
         const TRIANGLE_ALERT: &str =
             "m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3M12 9v4M12 17h.01";
@@ -1559,6 +1623,7 @@ fn pro_mode_tip(s: Studio, settings_anchor: ElementRef) -> AnyElement {
         crate::i18n::set_active(loc);
         let glass_on = s.prefs.with(|p| p.orb.glass_enabled);
         let t = Theme::resolve_with_glass(s.prefs.with(|p| p.colors), dark(), glass_on);
+        nsh_core::element::provide_context(t);
         let dismiss = move || {
             s.prefs.update(|p| {
                 p.pro_mode_tip_pending = false;
@@ -1891,6 +1956,7 @@ fn update_floating_card(s: Studio) -> AnyElement {
 
         let glass_on = s.prefs.with(|p| p.orb.glass_enabled);
         let t = Theme::resolve_with_glass(s.prefs.with(|p| p.colors), dark(), glass_on);
+        nsh_core::element::provide_context(t);
         let sig_close = signature.clone();
         let sig_later = signature.clone();
         let sig_view = signature;
@@ -3615,18 +3681,18 @@ pub fn dialog(s: Studio) -> AnyElement {
                                 .when(show_toggle,|v|v.child(view().flex_row().items_center().gap(px(8.)).flex_1()
                                     .child(switch("启用本地规则",move||s.prefs.with(|p|p.rules),move||s.prefs.update(|p|p.rules=!p.rules)))
                                     .child(text(move||crate::i18n::t(if s.prefs.with(|p|p.rules){"已开启"}else{"已关闭"}).into_owned()).font_family(FONT).text_size(px(12.)).text_color(rgb(t.muted)))))
-                                .child(button("完成",true,close)))
+                                .child(button("完成",true,close).h(px(26.))))
                         })
                         .when((page,tab)==(Lexicon,3),|v|{
                             v.child(view().flex_row().items_center().justify_end().gap(px(8.)).px(px(20.)).py(px(12.)).border_t_1().border_color(rgb(t.line))
                                 .child(view().flex_row().items_center().gap(px(8.)).flex_1()
                                     .child(switch("启用快捷短语",move||s.prefs.with(|p|p.snippets_enabled),move||s.prefs.update(|p|p.snippets_enabled=!p.snippets_enabled)))
                                     .child(text(move||crate::i18n::t(if s.prefs.with(|p|p.snippets_enabled){"已开启"}else{"已关闭"}).into_owned()).font_family(FONT).text_size(px(12.)).text_color(rgb(t.muted))))
-                                .child(button("完成",true,close)))
+                                .child(button("完成",true,close).h(px(26.))))
                         })
                         .when((page,tab)==(Captions,4) || persona,|v|{
                             v.child(view().flex_row().items_center().justify_end().gap(px(8.)).px(px(20.)).py(px(12.)).border_t_1().border_color(rgb(t.line))
-                                .child(button("完成",true,close)))
+                                .child(button("完成",true,close).h(px(26.))))
                         })
                         .when(adding_asr_modal, |v| {
                             v.child(
@@ -3640,7 +3706,7 @@ pub fn dialog(s: Studio) -> AnyElement {
                                     .border_t_1()
                                     .border_color(rgb(t.line))
                                     .child(line("开启后将立即出现在用途下拉框中", 12., t.subtle))
-                                    .child(button("完成", true, close)),
+                                    .child(button("完成", true, close).h(px(26.))),
                             )
                         })
                     .when(guide,|v|v.child(crate::interpret::footer(s,lang)))

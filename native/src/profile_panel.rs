@@ -1310,7 +1310,7 @@ pub(crate) fn popup_select(
                 .on_press_outside(move |_: &Point<Points>| close())
                 .child(slide(
                     view()
-                        .role(AccessibilityRole::Dialog)
+                        .role(AccessibilityRole::Listbox)
                         .label(crate::i18n::t(aria_label).into_owned())
                         .w(px(natural_w))
                         .max_h(px(280.))
@@ -1342,13 +1342,13 @@ pub(crate) fn popup_select(
                                         .rounded(px(4.))
                                         .justify_between()
                                         .gap(px(6.))
-                                        .bg(move || {
+                                        .bg(move || -> AdaptiveColor {
                                             if active {
-                                                rgb(accent())
+                                                rgb(accent()).into()
                                             } else if cursor.get() == Some(idx) {
-                                                t.hover_bg()
+                                                t.hover_bg().into()
                                             } else {
-                                                t.overlay_bg()
+                                                rgba(0).into()
                                             }
                                         })
                                         .when(!active, |v| v.hover(move |v| v.bg(t.hover_bg())))

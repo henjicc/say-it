@@ -2348,7 +2348,7 @@ fn trigger_mode_dropdown(
                 .px(px(8.))
                 .gap(px(6.))
                 .rounded(px(6.))
-                .hover(move |v| v.bg(rgb(t.well)))
+                .hover(move |v| v.bg(t.hover_bg()))
                 .child(dynamic(move || {
                     line(if read_cur() { "按住" } else { "按一下" }, 13., t.fg)
                 }))
@@ -2467,7 +2467,7 @@ fn trigger_mode_dropdown(
                                     if cursor.get() == Some(idx) {
                                         t.hover_bg()
                                     } else {
-                                        t.overlay_bg()
+                                        rgba(0)
                                     }
                                 })
                                 .hover(move |v| v.bg(t.hover_bg()))

@@ -126,7 +126,7 @@ pub fn panel(s: Studio, pro: bool) -> View {
             if error.get().is_empty() {
                 view()
             } else {
-                view().child(line(error.get(), 12., RED))
+                view().child(line(error.get(), 12., t.err))
             }
         }))
 }

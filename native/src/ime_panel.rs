@@ -1013,7 +1013,7 @@ pub fn panel(s: Studio) -> View {
                         })
                         .when(!err.is_empty(), |v| {
                             v.child(
-                                line(err.clone(), 12., RED)
+                                line(err.clone(), 12., t.err)
                                     .line_height(nsh_core::LineHeight::Multiple(1.5))
                                     .pt(px(2.)),
                             )

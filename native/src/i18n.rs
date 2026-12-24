@@ -645,14 +645,15 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
         ));
     }
     if let Some(host) = s.strip_prefix("访问域名：") {
+        let host_en = host.replace('、', ", ");
         return Some(pick(
             locale,
             format!("存取網域：{host}"),
-            format!("Allowed hosts: {host}"),
+            format!("Allowed hosts: {host_en}"),
         ));
     }
     if let Some(caps) = s.strip_prefix("功能：") {
-        let caps_t = sub(caps);
+        let caps_t = sub_name(caps);
         return Some(pick(
             locale,
             format!("功能：{caps_t}"),
@@ -660,7 +661,7 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
         ));
     }
     if let Some(perms) = s.strip_prefix("权限：") {
-        let perms_t = sub(perms);
+        let perms_t = sub_name(perms);
         return Some(pick(
             locale,
             format!("權限：{perms_t}"),
@@ -799,10 +800,11 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
         ));
     }
     if let Some(x) = s.strip_prefix("新增常用词：") {
+        let xt_en = x.replace('、', ", ");
         return Some(pick(
             locale,
             format!("新增常用詞：{x}"),
-            format!("Add hotwords: {x}"),
+            format!("Add hotwords: {xt_en}"),
         ));
     }
     if let Some(x) = s.strip_prefix("更新个人背景：") {
@@ -813,10 +815,11 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
         ));
     }
     if let Some(x) = s.strip_prefix("新增自动替换：") {
+        let xt_en = x.replace('；', "; ");
         return Some(pick(
             locale,
             format!("新增自動取代：{x}"),
-            format!("Add replacements: {x}"),
+            format!("Add replacements: {xt_en}"),
         ));
     }
     if let Some(x) = strip_surround(s, "使用 ", " 优化字幕") {
@@ -1073,7 +1076,7 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
             "，对应能力已暂停且不会回落在线。",
         )
     }) {
-        let mt = sub(m);
+        let mt = sub_name(m);
         return Some(pick(
             locale,
             format!("純本機已生效，但未安裝或未啟用{mt}，對應能力已暫停且不會回落線上。"),
@@ -2065,10 +2068,11 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
         ));
     }
     if let Some(name) = s.strip_prefix("当前生效：") {
+        let nt = sub_name(name);
         return Some(pick(
             locale,
-            format!("目前生效：{name}"),
-            format!("Active: {name}"),
+            format!("目前生效：{nt}"),
+            format!("Active: {nt}"),
         ));
     }
     if let Some((mem, rest)) = split_pattern(s, "这台电脑的", "不够，建议至少 ", "")
@@ -2091,7 +2095,7 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
         ));
     }
     if let Some(m) = strip_surround(s, "纯云端已生效，但尚未配置", "，对应能力暂不可用。") {
-        let mt = sub(m);
+        let mt = sub_name(m);
         return Some(pick(
             locale,
             format!("純雲端已生效，但尚未設定{mt}，對應能力暫不可用。"),
@@ -3072,6 +3076,14 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
             format!("This recognition model for {nt} is hidden or unavailable."),
         ));
     }
+    if let Some(name) = s.strip_suffix(" 的该模型已隐藏或不可用。") {
+        let nt = sub_name(name);
+        return Some(pick(
+            locale,
+            format!("{nt} 的該模型已隱藏或不可用。"),
+            format!("This model for {nt} is hidden or unavailable."),
+        ));
+    }
     if let Some(name) = s.strip_suffix(" 尚未就绪或未登录。") {
         let nt = sub_name(name);
         return Some(pick(
@@ -3666,6 +3678,40 @@ mod tests {
         assert_eq!(
             t_for(Locale::En, "硅基流动 的该识别模型已隐藏或不可用。"),
             "This recognition model for SiliconFlow is hidden or unavailable."
+        );
+        assert_eq!(
+            t_for(Locale::En, "阿里云百炼 的该模型已隐藏或不可用。"),
+            "This model for Alibaba DashScope is hidden or unavailable."
+        );
+        assert_eq!(
+            t_for(
+                Locale::En,
+                "纯本地已生效，但未安装或未启用本地语音识别、本地润色模型，对应能力已暂停且不会回落在线。"
+            ),
+            "Local-Only is active, but Local ASR, Local Polish is not installed or enabled. That feature is paused without cloud fallback."
+        );
+        assert_eq!(
+            t_for(
+                Locale::En,
+                "纯云端已生效，但尚未配置云端识别模型、默认大模型，对应能力暂不可用。"
+            ),
+            "Cloud-Only is active, but Cloud ASR Model, Default LLM is not configured. That feature is unavailable."
+        );
+        assert_eq!(
+            t_for(Locale::En, "功能：语音识别、大模型"),
+            "Capabilities: Speech Recognition, LLMs"
+        );
+        assert_eq!(
+            t_for(Locale::En, "访问域名：api.example.com、auth.example.com"),
+            "Allowed hosts: api.example.com, auth.example.com"
+        );
+        assert_eq!(
+            t_for(Locale::En, "新增常用词：Rust、Tauri"),
+            "Add hotwords: Rust, Tauri"
+        );
+        assert_eq!(
+            t_for(Locale::En, "新增自动替换：foo → bar；baz → qux"),
+            "Add replacements: foo → bar; baz → qux"
         );
         assert_eq!(
             t_for(Locale::En, "Claude Code 尚未就绪或未登录。"),

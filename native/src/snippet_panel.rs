@@ -486,7 +486,7 @@ pub fn panel(s: Studio, embedded: bool) -> View {
                         text(move || crate::i18n::t(&save_error.get()).into_owned())
                             .font_family(FONT)
                             .text_size(px(12.))
-                            .text_color(rgb(RED))
+                            .text_color(rgb(t.err))
                             .mb(px(8.))
                     },
                 ))

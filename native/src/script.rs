@@ -301,7 +301,7 @@ pub fn form(s: Studio, modal: bool) -> View {
                         .truncate(),
                 )
                 .when(modal, |v| {
-                    v.child(button("完成", true, move || s.modal.set(None)))
+                    v.child(button("完成", true, move || s.modal.set(None)).h(px(26.)))
                 }),
         )
 }

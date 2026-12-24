@@ -916,7 +916,7 @@ pub fn header_right(s: Studio) -> View {
                 return view();
             }
             let color = if phase == SyncPhase::Error {
-                RED
+                t.err
             } else {
                 t.subtle
             };

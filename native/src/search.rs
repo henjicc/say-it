@@ -549,6 +549,18 @@ fn matches(query: &str) -> Vec<Hit> {
     rows
 }
 
+fn effective_tab(item: Hit, pro: bool) -> usize {
+    if !pro && item.page == Settings {
+        match item.label {
+            "外部 AI 连接（MCP）" => 0,
+            "软件更新" => 2,
+            _ => item.tab,
+        }
+    } else {
+        item.tab
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct Target {
     hit: Signal<Option<Hit>>,
@@ -567,19 +579,16 @@ impl Target {
         if !s.try_go(item.page) {
             return;
         }
-        let tab = if item.label == "外部 AI 连接（MCP）" && s.layout.get_untracked() != Layout::Pro {
-            0
-        } else {
-            item.tab
-        };
-        s.tab.set(tab);
+        let pro = s.layout.get_untracked() == Layout::Pro;
+        s.tab.set(effective_tab(item, pro));
         self.hit.set(Some(item));
     }
-    pub fn section(self, page: Page, tab: usize) {
+    pub fn section(self, page: Page, tab: usize, pro: bool) {
         nsh_core::element::provide_context(Section {
             target: self,
             page,
             tab,
+            pro,
         });
     }
 }
@@ -588,15 +597,22 @@ struct Section {
     target: Target,
     page: Page,
     tab: usize,
+    pro: bool,
 }
 
 pub fn mark(v: View, label: &str) -> View {
-    let Some(Section { target, page, tab }) = nsh_core::element::use_context::<Section>() else {
+    let Some(Section {
+        target,
+        page,
+        tab,
+        pro,
+    }) = nsh_core::element::use_context::<Section>()
+    else {
         return v;
     };
     let Some(item) = ITEMS
         .iter()
-        .find(|it| it.page == page && it.tab == tab && it.target == label)
+        .find(|it| it.page == page && effective_tab(**it, pro) == tab && it.target == label)
         .copied()
     else {
         return v;

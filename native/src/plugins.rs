@@ -1409,7 +1409,7 @@ fn item(s: Studio, plugin: Connector, installed: bool, update: Option<Connector>
             ))
         })
         .when(installed && plugin.trust != "trusted", |v| {
-            v.child(line(trust(&plugin.trust), 12., RED))
+            v.child(line(trust(&plugin.trust), 12., t.err))
         });
     let install = move |candidate: Connector, label: &'static str| {
         action(label, move || {
@@ -2387,7 +2387,7 @@ pub fn panel(s: Studio) -> View {
                             .flex_row()
                             .items_center()
                             .justify_between()
-                            .child(line(error.clone(), 12., RED))
+                            .child(line(error.clone(), 12., t.err))
                             .child(secondary("重试", move || manager.refresh_catalog(s))),
                     )
                 })
@@ -2404,7 +2404,7 @@ pub fn panel(s: Studio) -> View {
                         )
                     },
                 )
-                .children(manager.errors.get().into_iter().map(|e| line(e, 12., RED)))
+                .children(manager.errors.get().into_iter().map(|e| line(e, 12., t.err)))
         }))
 }
 
@@ -2656,7 +2656,7 @@ pub fn dialog(s: Studio) -> View {
                 .child(line(
                     trust(&pack_trust),
                     12.,
-                    if consent { RED } else { t.success },
+                    if consent { t.err } else { t.success },
                 ));
             if let Some(s_info) = signer {
                 body = body.child(line(s_info, 12., t.muted));
@@ -2750,7 +2750,7 @@ pub fn dialog(s: Studio) -> View {
                 .child(line(
                     trust(&p.trust),
                     12.,
-                    if consent { RED } else { t.success },
+                    if consent { t.err } else { t.success },
                 ));
             if let Some(fname) = file.file_name().and_then(|n| n.to_str()) {
                 body = body.child(line(format!("文件：{fname}"), 12., t.subtle));

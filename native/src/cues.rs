@@ -370,7 +370,7 @@ fn message(error: Signal<String>) -> AnyElement {
         if error.get().is_empty() {
             view()
         } else {
-            view().child(line(error.get(), 12., RED))
+            view().child(line(error.get(), 12., theme().err))
         }
     })
 }

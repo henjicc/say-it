@@ -4014,7 +4014,7 @@ impl Guide {
                             next.assistant.auto_fold = true;
                             next.assistant.web_search_enabled = true;
                             next.assistant.screen_vision_enabled = true;
-                            next.vision_online_notice_dismissed = true;
+                            next.assistant.screen_vision_notice_dismissed = true;
                             next.session_vision_consent = None;
                             if let Some(ask_svc) = next.service(Task::Ask).cloned()
                                 && next.ask_capabilities_for(&ask_svc).vision
@@ -4078,7 +4078,7 @@ impl Guide {
                 p.assistant.auto_fold = true;
                 p.assistant.web_search_enabled = true;
                 p.assistant.screen_vision_enabled = true;
-                p.vision_online_notice_dismissed = true;
+                p.assistant.screen_vision_notice_dismissed = true;
                 p.session_vision_consent = None;
                 if let Some(ask_svc) = p.service(Task::Ask).cloned()
                     && p.ask_capabilities_for(&ask_svc).vision
@@ -4862,7 +4862,7 @@ pub fn show(s: Studio) -> AnyElement {
                         .when(!cfg!(target_os = "macos"), |hdr| {
                             hdr.min_h(px(36.)).pt(px(6.)).px(px(24.))
                         })
-                        .when(!required, |v| v.child(button("关闭", false, close))),
+                        .when(!required, |v| v.child(button("关闭", false, close).h(px(26.)))),
                 )
             })
             .child(

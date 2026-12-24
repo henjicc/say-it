@@ -107,7 +107,6 @@ pub fn blend(a: u32, b: u32, mix: u32) -> u32 {
     channel(0) | channel(8) | channel(16)
 }
 pub const REC: u32 = 0xef4444;
-pub const RED: u32 = 0xd03e48;
 pub const PAD: f32 = 22.;
 pub fn theme() -> Theme {
     nsh_core::element::use_context::<Theme>()

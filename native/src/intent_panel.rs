@@ -105,7 +105,7 @@ fn ignored(s: Studio) -> View {
         )
         .child(when(
             move || !error.with(String::is_empty),
-            move || dynamic(move || line(error.get(), 12., RED)),
+            move || dynamic(move || line(error.get(), 12., t.err)),
         ))
         .child(dynamic(move || {
             let names = ignored.get();

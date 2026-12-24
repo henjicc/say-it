@@ -1271,14 +1271,6 @@
     "未偵測到 Claude Code，安裝並登入後點重新偵測即可",
     "Claude Code not detected. Install, sign in, and click Re-detect."
   ],
-  "智谱 API Key": [
-    "智譜 API Key",
-    "Zhipu API Key"
-  ],
-  "填写智谱 API Key": [
-    "填寫智譜 API Key",
-    "Enter Zhipu API Key"
-  ],
   "内置 SayIt-Polish 免费离线，去口误、补标点": [
     "內建 SayIt-Polish 免費離線，去口誤、補標點",
     "Built-in SayIt-Polish: free, offline filler removal and punctuation"
@@ -1318,14 +1310,6 @@
   "获取 API Key": [
     "取得 API Key",
     "Get API Key"
-  ],
-  "已保存密钥（留空保持不变，输入新值可覆盖）": [
-    "已儲存金鑰（留空保持不變，輸入新值可覆蓋）",
-    "Key saved (leave blank to keep, enter a new value to replace)"
-  ],
-  "已保存密钥（留空保持不变）": [
-    "已儲存金鑰（留空保持不變）",
-    "Key saved (leave blank to keep)"
   ],
   "个人背景（选填）": [
     "個人背景（選填）",
@@ -3419,10 +3403,6 @@
     "僅使用已選雲端模型，辨識會傳送音訊，助手僅在手動提交後傳送文字，可能收費。",
     "Uses selected cloud models only. Audio is sent for ASR; Assistant sends text only on manual submit (fees may apply)."
   ],
-  "所选大模型不可用，请检查密钥和模型显示设置": [
-    "所選大模型無法使用，請檢查金鑰和模型顯示設定",
-    "Selected LLM is unavailable. Check API key and model visibility settings."
-  ],
   "已重新扫描并校验本地模型": [
     "已重新掃描並驗證本機模型",
     "Local models rescanned and verified"
@@ -3586,10 +3566,6 @@
   "支持单键（如 Caps Lock、右 Alt、F1-F12）与修饰键组合，可分别设置按一下或按住说话。": [
     "支援單鍵（如 Caps Lock、右 Alt、F1-F12）與修飾鍵組合，可分別設定按一下或按住說話。",
     "Supports single keys (Caps Lock, Right Alt, F1–F12) and chords with per-key click or hold mode."
-  ],
-  "已检查模型与插件更新（软件本体独立通道筹备中，防止覆盖正式版）": [
-    "已檢查模型與外掛更新（軟體本體獨立通道籌備中，防止覆蓋正式版）",
-    "Checked model & plugin updates (app update channel pending to protect production)"
   ],
   "开启后，主窗口与原生悬浮窗将应用系统级毛玻璃材质与边框强度参数。": [
     "開啟後，主視窗與原生懸浮窗將套用系統級毛玻璃材質與邊框強度參數。",
@@ -3786,10 +3762,6 @@
   "重连中…": [
     "重連中…",
     "Reconnecting…"
-  ],
-  "手动编辑": [
-    "手動編輯",
-    "Manual edit"
   ],
   "键盘": [
     "鍵盤",
@@ -5575,9 +5547,9 @@
     "首次使用引導",
     "Getting Started"
   ],
-  "可用更新提醒": [
-    "可用更新提醒",
-    "Available Updates"
+  "已选择的扩展本地整理模型未安装或不可用，请在本地模型页重新选择": [
+    "已選擇的擴充本機整理模型未安裝或不可用，請在本機模型頁重新選擇",
+    "The selected extra local polish model is not installed or unavailable. Choose another in Local Models."
   ],
   "已有纪要，可重新生成覆盖": [
     "已有紀要，可重新產生覆蓋",

@@ -3577,7 +3577,7 @@ pub fn form(s: Studio, height: Signal<f32>) -> View {
                 text(move || crate::i18n::t(&error.get()).into_owned())
                     .font_family(FONT)
                     .text_size(px(12.))
-                    .text_color(rgb(RED))
+                    .text_color(rgb(t.err))
             },
         ));
     view()

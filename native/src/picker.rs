@@ -2028,7 +2028,7 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
         .border_1()
         .bg(move || -> AdaptiveColor {
             if opened.get() {
-                rgb(t.well).into()
+                t.hover_bg().into()
             } else if standalone {
                 t.surface_bg().into()
             } else {
@@ -2042,7 +2042,7 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                 rgba(0).into()
             }
         })
-        .hover(move |v| v.bg(rgb(t.well)).border_color(rgb(t.line)))
+        .hover(move |v| v.bg(t.hover_bg()).border_color(rgb(t.line)))
         .when(screen_text, |v| {
             v.child(dynamic(move || {
                 let id = selected.with(|name| {

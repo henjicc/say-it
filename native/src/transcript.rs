@@ -1134,12 +1134,18 @@ fn dialogue_rows(s: Studio, query: Signal<String>, player: Option<Transport>) ->
                         .gap(px(6.))
                         .transition_colors()
                         .duration(duration(150.))
-                        .bg(move || if playing() { rgb(t.soft) } else { rgb(t.bg) })
-                        .border_color(move || {
+                        .bg(move || -> AdaptiveColor {
                             if playing() {
-                                rgb(t.soft_border)
+                                rgb(t.soft).into()
                             } else {
-                                rgb(t.bg)
+                                rgba(0).into()
+                            }
+                        })
+                        .border_color(move || -> AdaptiveColor {
+                            if playing() {
+                                rgb(t.soft_border).into()
+                            } else {
+                                rgba(0).into()
                             }
                         })
                         .hover(move |v| v.bg(t.hover_bg()))
@@ -1380,7 +1386,7 @@ pub fn dialogue(s: Studio, inline: bool) -> View {
         |_, next| SlideMotion::Horizontal(next),
         move |show_summary| {
             if show_summary {
-                return summary_panel(s, player).bg(rgb(t.bg));
+                return summary_panel(s, player).bg(t.canvas_bg());
             }
             if editing.get() {
                 return view().p(px(20.)).child(editor(
@@ -1394,7 +1400,7 @@ pub fn dialogue(s: Studio, inline: bool) -> View {
                     },
                 ));
             }
-            dialogue_rows(s, query, player).bg(rgb(t.bg))
+            dialogue_rows(s, query, player).bg(t.canvas_bg())
         },
     );
     view()

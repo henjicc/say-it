@@ -81,9 +81,6 @@ pub struct Preferences {
     pub context_online_notice_dismissed: bool,
     #[cfg(any(windows, target_os = "macos"))]
     #[serde(default)]
-    pub vision_online_notice_dismissed: bool,
-    #[cfg(any(windows, target_os = "macos"))]
-    #[serde(default)]
     pub developer_mode: bool,
     #[serde(default)]
     pub pro_mode_tip_dismissed: bool,

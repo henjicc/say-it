@@ -3238,7 +3238,7 @@ pub fn data_dir_dialog(
                         text(move || crate::i18n::t(&error.get()).into_owned())
                             .font_family(FONT)
                             .text_size(px(12.))
-                            .text_color(rgb(RED))
+                            .text_color(rgb(t.err))
                     },
                 )),
         )
@@ -3681,7 +3681,7 @@ pub fn data_root_section(s: Studio) -> View {
                             )
                         })
                         .when(!msg.is_empty(), |v| {
-                            v.child(line(msg, 12., if err { RED } else { t.subtle }))
+                            v.child(line(msg, 12., if err { t.err } else { t.subtle }))
                         })
                 })),
         )
@@ -4472,7 +4472,7 @@ pub fn update_dialog(s: Studio) -> View {
                 ));
             } else if !snap.error.is_empty() {
                 app_sec = app_sec.child(
-                    line(snap.error.clone(), 12., RED)
+                    line(snap.error.clone(), 12., t.err)
                         .line_height(nsh_core::LineHeight::Multiple(1.5)),
                 );
             }
@@ -5066,9 +5066,10 @@ pub fn update_dialog(s: Studio) -> View {
                         .gap(px(8.))
                         .child(
                             secondary("重新检查", move || check_updates_now(s, true))
+                                .h(px(26.))
                                 .disabled(snap.checking),
                         )
-                        .child(button("关闭", true, close)),
+                        .child(button("关闭", true, close).h(px(26.))),
                 ),
         )
     }))
@@ -5389,7 +5390,7 @@ pub fn diagnostics_panel(s: Studio) -> View {
                         )
                         .child(when(
                             move || include_content.get(),
-                            move || line("风险：导出包包含输入文本", 12., RED),
+                            move || line("风险：导出包包含输入文本", 12., t.err),
                         )),
                 ),
         )
@@ -6065,7 +6066,7 @@ pub fn reset_data_dialog(s: Studio) -> View {
                         text(move || crate::i18n::t(&err_msg.get()).into_owned())
                             .font_family(FONT)
                             .text_size(px(13.))
-                            .text_color(rgb(RED))
+                            .text_color(rgb(t.err))
                     },
                 )),
         )

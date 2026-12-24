@@ -107,6 +107,7 @@ pub(crate) fn llm_price(adapter: &str, model_id: &str) -> Option<&'static str> {
 /// 更新供应商密钥后的偏好联动：写入 `asr_keys`，百炼换 Key 时清理旧词表 ID 与空间绑定，并同步大模型路由。
 pub(crate) fn apply_secret_saved(next: &mut application::Preferences, owner: &str) {
     next.asr_keys.insert(owner.to_owned());
+    next.hidden_builtin_providers.retain(|id| id != owner);
     next.models_attempted_at.remove(owner);
     if owner == "bailian" {
         next.clear_bailian_vocab_binding();
@@ -834,13 +835,13 @@ pub(crate) fn thinking_picker(
                             .px(px(8.))
                             .rounded(px(4.))
                             .justify_start()
-                            .bg(move || {
+                            .bg(move || -> AdaptiveColor {
                                 if active {
-                                    rgb(t.soft)
+                                    rgb(t.soft).into()
                                 } else if cursor.get() == Some(idx) {
-                                    t.hover_bg()
+                                    t.hover_bg().into()
                                 } else {
-                                    t.overlay_bg()
+                                    rgba(0).into()
                                 }
                             })
                             .hover(move |v| v.bg(t.hover_bg()))
@@ -2340,7 +2341,7 @@ fn acp_connection_group(s: Studio, cp_id: String, simple: bool) -> View {
                     )
                 })
                 .when(!error.with(String::is_empty), |v| {
-                    v.child(line(error.get(), 12., RED).pt(px(6.)))
+                    v.child(line(error.get(), 12., t.err).pt(px(6.)))
                 })
         }))
 }
@@ -2410,7 +2411,7 @@ fn custom_name_row(s: Studio, id: String) -> View {
         ))
         .child(when(
             move || !error.with(String::is_empty),
-            move || view().child(line(error.get(), 12., RED)),
+            move || view().child(line(error.get(), 12., theme().err)),
         ))
 }
 
@@ -2921,10 +2922,13 @@ pub fn llm_picker_dialog(s: Studio) -> View {
                     } else {
                         line("", 12., t.subtle)
                     })
-                    .child(button("完成", true, move || {
-                        s.llm_picker_provider.set(None);
-                        s.modal.set(None);
-                    })),
+                    .child(
+                        button("完成", true, move || {
+                            s.llm_picker_provider.set(None);
+                            s.modal.set(None);
+                        })
+                        .h(px(26.)),
+                    ),
             )
     }))
 }

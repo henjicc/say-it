@@ -171,7 +171,7 @@ fn status_line(s: Studio, pack: Pack) -> View {
             residency::failure_reason(pack)
                 .map(|r| format!("常驻加载失败：{r}"))
                 .unwrap_or_else(|| "常驻加载失败，请检查模型文件和可用内存。".into()),
-            RED,
+            theme().err,
         ),
         (LocalModelMode::Pinned, None) => ("没有功能在用这个模型，暂不加载".into(), muted),
         (LocalModelMode::OnDemand, Some(Ready)) => (
@@ -381,7 +381,7 @@ fn item_with_modals(
                                 }
                             })
                             .child(if missing {
-                                view().child(line("缺少整理引擎", 12., RED))
+                                view().child(line("缺少整理引擎", 12., t.err))
                             } else {
                                 mode_control(s, pack, unpin_modal)
                             })
@@ -514,7 +514,7 @@ fn item_with_modals(
             },
         ))
         .child(dynamic(move || {
-            view().when_some(manager.error_for(pack), |v, e| v.child(line(e, 12., RED)))
+            view().when_some(manager.error_for(pack), |v, e| v.child(line(e, 12., t.err)))
         }))
 }
 
@@ -892,7 +892,7 @@ fn extra_item(
         .child(dynamic(move || {
             view().when_some(
                 manager.extra_errors.with(|m| m.get(&id_err).cloned()),
-                |v, e| v.child(line(e, 12., RED)),
+                |v, e| v.child(line(e, 12., t.err)),
             )
         }))
 }
