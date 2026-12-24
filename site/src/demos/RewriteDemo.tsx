@@ -1,43 +1,26 @@
-import { useEffect, useRef, useState } from "react";
-import { MicIcon } from "@site/components/Icons";
+import { useRef } from "react";
+import { Mic } from "lucide-react";
+import { Typed } from "@site/components/Typed";
 import type { SiteMessages } from "@site/i18n/messages";
-import { useInView, useTyped } from "@site/lib/motion";
+import { useInView, useLoop } from "@site/lib/motion";
+
+/** 与 AskDemo 周期相同、错开半个周期，左右并排时轮流播放。 */
+export const TURN_MS = [700, 1700, 5600] as const;
 
 export function RewriteDemo({ messages }: { messages: SiteMessages }) {
   const copy = messages.rewrite;
   const ref = useRef<HTMLDivElement>(null);
-  const inView = useInView(ref, 0.6);
-  const [picked, setPicked] = useState<number | null>(null);
-  const [run, setRun] = useState(0);
-  const result = picked === null ? "" : copy.commands[picked].result;
-  const typed = useTyped(result, run, 32);
-
-  const pick = (index: number) => {
-    setPicked(index);
-    setRun((prev) => prev + 1);
-  };
-
-  // 首次看到时演示第一条指令，之后由访客选择。
-  useEffect(() => {
-    if (!inView || run > 0) return;
-    const timer = window.setTimeout(() => pick(0), 1100);
-    return () => window.clearTimeout(timer);
-  }, [inView, run]);
+  const { step, round } = useLoop(TURN_MS, useInView(ref, 0.6), 2);
+  const command = copy.commands[round % copy.commands.length];
 
   return (
-    <div className="panel" ref={ref}>
+    <div className="panel" ref={ref} aria-hidden="true">
       <div className="doc">
         <i /><i />
-        <p className={picked === null ? "" : "is-done"}><mark>{picked === null ? copy.original : typed || "\u200b"}</mark></p>
+        <p><mark>{step === 2 ? <Typed key={round} text={command.result} /> : copy.original}</mark></p>
         <i /><i />
       </div>
-      <div className="says">
-        {copy.commands.map((command, index) => (
-          <button key={command.say} type="button" aria-pressed={picked === index} onClick={() => pick(index)}>
-            <MicIcon />{command.say}
-          </button>
-        ))}
-      </div>
+      <p className={`said ${step > 0 ? "is-on" : ""}`}><Mic size={17} strokeWidth={1.75} />{command.say}</p>
     </div>
   );
 }

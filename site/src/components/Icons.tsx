@@ -39,17 +39,6 @@ export function DownloadIcon({ className = "h-4 w-4" }: { className?: string }) 
   );
 }
 
-
-export function MicIcon({ className = "h-4 w-4" }: { className?: string }) {
-  return (
-    <svg className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-      <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z" />
-      <path d="M19 10v2a7 7 0 0 1-14 0v-2" />
-      <path d="M12 19v3" />
-    </svg>
-  );
-}
-
 export function SunIcon({ className = "h-4 w-4" }: { className?: string }) {
   return (
     <svg className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
@@ -103,18 +92,6 @@ export function StarIcon({ className = "h-3.5 w-3.5" }: { className?: string }) 
   return (
     <svg className={className} viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
       <path d="M12 2.5l2.92 5.92 6.53.95-4.72 4.6 1.11 6.5L12 17.4l-5.84 3.07 1.11-6.5-4.72-4.6 6.53-.95L12 2.5z" />
-    </svg>
-  );
-}
-
-/** 与软件内悬浮球同一图形。 */
-export function OrbIcon({ className = "h-6 w-6" }: { className?: string }) {
-  return (
-    <svg className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-      <circle cx="12" cy="12" r="10" />
-      <rect x="9.5" y="6.5" width="5" height="7.5" rx="2.5" />
-      <path d="M7.5 11.5a4.5 4.5 0 0 0 9 0" />
-      <path d="M12 16v2.2" />
     </svg>
   );
 }

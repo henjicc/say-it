@@ -16,24 +16,22 @@ export function useInView(ref: RefObject<HTMLElement | null>, threshold = 0.45):
   return inView;
 }
 
-/** 从 0 逐字数到 text 末尾；text 变化或 run 变化时重新开始。 */
-export function useTyped(text: string, run: number, speedMs = 45): string {
+/**
+ * 按 durations 逐步循环播放，playing 为 false 时停在当前步。
+ * delay 只推迟第一步；减少动态效果时直接停在 rest 这一步。
+ */
+export function useLoop(durations: readonly number[], playing: boolean, rest: number, delay = 0) {
   const [count, setCount] = useState(0);
-  const chars = Array.from(text);
+  const step = count % durations.length;
+  const wait = durations[step] + (count === 0 ? delay : 0);
   useEffect(() => {
-    if (run === 0) return;
+    if (!playing) return;
     if (prefersReducedMotion()) {
-      setCount(Infinity);
+      setCount((prev) => (prev === 0 ? rest : prev));
       return;
     }
-    setCount(0);
-    const timer = window.setInterval(() => {
-      setCount((prev) => {
-        if (prev >= chars.length) window.clearInterval(timer);
-        return prev + 1;
-      });
-    }, speedMs);
-    return () => window.clearInterval(timer);
-  }, [text, run, speedMs]);
-  return chars.slice(0, count).join("");
+    const timer = window.setTimeout(() => setCount(count + 1), wait);
+    return () => window.clearTimeout(timer);
+  }, [playing, count, wait, rest]);
+  return { step, round: Math.floor(count / durations.length), jump: setCount };
 }

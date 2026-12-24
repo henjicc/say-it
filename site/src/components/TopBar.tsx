@@ -7,6 +7,7 @@ export function TopBar({
   locale,
   tone,
   stars,
+  showDownload,
   onToggleLocale,
   onToggleTone,
 }: {
@@ -14,6 +15,8 @@ export function TopBar({
   locale: Locale;
   tone: "light" | "dark";
   stars: number | null;
+  /** 首屏下载按钮滚出视口后，把「下载」变成实心按钮。 */
+  showDownload: boolean;
   onToggleLocale: () => void;
   onToggleTone: () => void;
 }) {
@@ -27,7 +30,7 @@ export function TopBar({
       <a className="bar-link" href="#use">{nav.use}</a>
       <a className="bar-link" href="#subtitle">{nav.subtitle}</a>
       <a className="bar-link" href="#models">{nav.models}</a>
-      <a className="bar-link" href="#download">{nav.download}</a>
+      <a className={showDownload ? "bar-get is-on" : "bar-get"} href="#download">{nav.download}</a>
       <a className="bar-link bar-end" href={REPO_LINKS.authorHome}>{nav.home}</a>
       <a className="star" href={REPO_LINKS.github} target="_blank" rel="noreferrer">
         <GitHubIcon />

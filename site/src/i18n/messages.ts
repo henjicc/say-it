@@ -11,7 +11,19 @@ export interface SubtitleCue {
   before: string;
   wrong?: string;
   fixed?: string;
-  after?: string;
+}
+
+export interface HeroScene {
+  id: "type" | "edit" | "translate" | "ask" | "subtitle" | "meeting";
+  name: string;
+  /** 接在主标题后面的词。 */
+  word: string;
+  /** 用户说的话；字幕和会议的声音来自电脑，没有这一项。 */
+  said?: readonly SpokenPart[];
+  /** 处理前已有的内容。 */
+  text?: string;
+  result: string;
+  resultName?: string;
 }
 
 export interface SiteMessages {
@@ -24,12 +36,13 @@ export interface SiteMessages {
   downloadSuffix: string;
   hero: {
     title: readonly SpokenPart[];
+    /** 朗读主标题时连接各场景词的分隔。 */
+    join: string;
+    name: string;
     lead: string;
-    keyHint: string;
-    placeholder: string;
-    samples: readonly (readonly SpokenPart[])[];
+    scenes: readonly HeroScene[];
   };
-  orb: { title: string; say: string; hint: string; touchHint: string; placeholder: string; spoken: readonly string[] };
+  orb: { title: string; say: string; placeholder: string; chats: readonly { from: string; reply: string }[] };
   rewrite: {
     title: string;
     say: string;
@@ -41,8 +54,6 @@ export interface SiteMessages {
     title: string;
     say: string;
     fileLabel: string;
-    seekLabel: string;
-    fixHint: string;
     cues: readonly SubtitleCue[];
     points: readonly { name: string; text: string }[];
   };
@@ -50,8 +61,7 @@ export interface SiteMessages {
     title: string;
     say: string;
     polishTitle: string;
-    vramLabel: string;
-    tiers: readonly { vram: string; name: string; tag: string }[];
+    tiers: readonly { name: string; tag: string }[];
     asrTitle: string;
     asr: readonly { name: string; tag: string }[];
   };
@@ -95,30 +105,44 @@ const PROVIDERS = [
 export const MESSAGES: Record<Locale, SiteMessages> = {
   zh: {
     brand: "说吧!",
-    docTitle: "说吧! · 电脑上的 AI 语音输入工具",
-    nav: { use: "用法", subtitle: "字幕", models: "模型", download: "下载", home: "痕继痕迹" },
+    docTitle: "说吧! · 电脑上的全能语音工作台",
+    nav: { use: "功能", subtitle: "字幕", models: "模型", download: "下载", home: "痕继痕迹" },
     toggleToneLabel: "切换明暗",
     toggleLangLabel: "Switch to English",
     downloadPrefix: "下载 ",
     downloadSuffix: " 版",
     hero: {
-      title: [{ from: "嗯，" }, "说话", { from: "呃" }, "就能打字"],
-      lead: "在任意软件里按快捷键说话，去掉口误和语气词后输入到光标处。",
-      keyHint: "按住试试",
-      placeholder: "输入框",
-      samples: [
-        [{ from: "嗯那个，" }, "明天下午", { from: "呃" }, "三点", { from: "左右开个会", to: "开会" }, "，记得带周报"],
-        ["帮我把", { from: "上周的，不对，" }, "这周的报表发给财务"],
-        ["买牛奶、鸡蛋，", { from: "呃" }, "还有", { from: "那个那个" }, "咖啡豆"],
+      title: [{ from: "嗯，" }, "说话", { from: "呃" }, "就能"],
+      join: "、",
+      name: "全能语音工作台",
+      lead: "在任意软件里用语音输入和改写文字，还能翻译、看屏提问、做字幕、记会议。",
+      scenes: [
+        {
+          id: "type", name: "语音输入", word: "打字",
+          said: [{ from: "嗯那个，" }, "明天下午", { from: "呃" }, "三点", { from: "左右开个会", to: "开会" }, "，记得带周报"],
+          result: "明天下午三点开会，记得带周报",
+        },
+        { id: "edit", name: "选区改写", word: "改稿", text: "这个方案我觉得还行吧，你看看", said: ["改得正式一点"], result: "该方案整体可行，请您审阅" },
+        { id: "translate", name: "翻译输入", word: "翻译", said: ["我明天上午十点到，麻烦到门口接一下"], result: "I'll arrive at 10 tomorrow morning. Could you meet me at the entrance?" },
+        {
+          id: "ask", name: "智能助手", word: "提问", text: "Error: port 3000 is already in use", said: ["这个报错怎么解决？"],
+          resultName: "回答", result: "3000 端口被别的程序占用了。关掉那个程序，或者换一个端口。",
+        },
+        { id: "subtitle", name: "实时字幕", word: "出字幕", text: "The new version is available today.", result: "新版本今天就能用上。" },
+        {
+          id: "meeting", name: "会议记录", word: "记会议", text: "首页的设计稿今天定下来\n周三之前把页面做完\n上线时间放在周五",
+          resultName: "纪要", result: "今天：确认首页设计稿\n周三：完成页面\n周五：上线",
+        },
       ],
     },
     orb: {
       title: "晃动鼠标呼出悬浮球",
-      say: "不用键盘，点一下开始听写，再点一下结束。",
-      hint: "在这里晃动鼠标",
-      touchHint: "点一下这里",
-      placeholder: "输入框",
-      spoken: ["收到，我下午把文件发过去", "这个版本可以，先按这个来", "周五之前给你答复"],
+      say: "不用键盘，点一下开始说话，再点一下结束，还能直接点它发送。",
+      placeholder: "输入消息",
+      chats: [
+        { from: "文件今天能发我吗？", reply: "可以，我下午发给你" },
+        { from: "这个版本你看过了吗？", reply: "看过了，先按这个来" },
+      ],
     },
     rewrite: {
       title: "选中文字，说出修改要求",
@@ -143,8 +167,6 @@ export const MESSAGES: Record<Locale, SiteMessages> = {
       title: "音视频转字幕",
       say: "对照波形逐句校对，导出 SRT 或 VTT。",
       fileLabel: "demo.mp4",
-      seekLabel: "播放位置",
-      fixHint: "点击修正",
       cues: [
         { time: "00:01.20", start: 0.04, end: 0.34, before: "欢迎使用", wrong: "说八", fixed: "说吧" },
         { time: "00:05.40", start: 0.38, end: 0.66, before: "先导入一段视频" },
@@ -160,11 +182,10 @@ export const MESSAGES: Record<Locale, SiteMessages> = {
       title: "可以完全离线使用",
       say: "识别和整理都在本机运行，短句说完不到半秒出字。",
       polishTitle: "整理模型",
-      vramLabel: "显存",
       tiers: [
-        { vram: "4 GB", name: "SayIt-Polish 1.7B", tag: "轻量" },
-        { vram: "6 GB", name: "SayIt-Polish 4B", tag: "推荐" },
-        { vram: "8 GB", name: "SayIt-Polish 9B", tag: "效果最好" },
+        { name: "SayIt-Polish 1.7B", tag: "4 GB 显存 · 轻量" },
+        { name: "SayIt-Polish 4B", tag: "6 GB 显存 · 推荐" },
+        { name: "SayIt-Polish 9B", tag: "8 GB 显存 · 效果最好" },
       ],
       asrTitle: "语音识别模型",
       asr: [
@@ -207,30 +228,44 @@ export const MESSAGES: Record<Locale, SiteMessages> = {
   },
   en: {
     brand: "SayIt",
-    docTitle: "SayIt · AI voice typing for desktop",
+    docTitle: "SayIt · All-in-one voice workspace for desktop",
     nav: { use: "Features", subtitle: "Subtitles", models: "Models", download: "Download", home: "henjicc.com" },
     toggleToneLabel: "Toggle light or dark",
     toggleLangLabel: "切换到中文",
     downloadPrefix: "Download for ",
     downloadSuffix: "",
     hero: {
-      title: [{ from: "Um, talk ", to: "Talk " }, { from: "uh " }, "instead of typing"],
-      lead: "Press a shortcut in any app and speak. Filler words are removed before the text lands at your cursor.",
-      keyHint: "Press and hold",
-      placeholder: "Text field",
-      samples: [
-        [{ from: "Um so, " }, "let's meet at ", { from: "three-ish, uh, " }, "3 PM tomorrow"],
-        ["Send ", { from: "last week's, no, " }, "this week's report to finance"],
-        ["Buy milk, eggs, ", { from: "uh, " }, "and ", { from: "you know, " }, "coffee beans"],
+      title: [{ from: "Um, talk ", to: "Talk " }, { from: "uh " }, "to "],
+      join: ", ",
+      name: "An all-in-one voice workspace",
+      lead: "Type and edit by voice in any app. Translate, ask about your screen, make subtitles and record meetings too.",
+      scenes: [
+        {
+          id: "type", name: "Voice typing", word: "type",
+          said: [{ from: "Um so, " }, "let's meet at ", { from: "three-ish, uh, " }, "3 PM tomorrow"],
+          result: "let's meet at 3 PM tomorrow",
+        },
+        { id: "edit", name: "Edit selection", word: "edit", text: "this plan looks kinda ok, take a look", said: ["Make it formal"], result: "The proposal is sound. Please review it." },
+        { id: "translate", name: "Translate", word: "translate", said: ["I'll arrive at ten tomorrow morning"], result: "我明天上午十点到" },
+        {
+          id: "ask", name: "Assistant", word: "ask", text: "Error: port 3000 is already in use", said: ["How do I fix this error?"],
+          resultName: "Answer", result: "Another program is using port 3000. Close it, or pick a different port.",
+        },
+        { id: "subtitle", name: "Live captions", word: "caption", text: "新版本今天就能用上。", result: "The new version is available today." },
+        {
+          id: "meeting", name: "Meeting notes", word: "take notes", text: "Let's settle the homepage design today\nPages done by Wednesday\nWe launch on Friday",
+          resultName: "Summary", result: "Today: approve homepage design\nWednesday: finish pages\nFriday: launch",
+        },
       ],
     },
     orb: {
       title: "Shake the mouse for a floating button",
-      say: "No keyboard needed. Click to start, click again to stop.",
-      hint: "Shake your mouse here",
-      touchHint: "Tap here",
-      placeholder: "Text field",
-      spoken: ["Got it, I'll send the file this afternoon", "This version works, let's go with it", "I'll reply by Friday"],
+      say: "No keyboard needed. Click to talk, click again to stop, then click to send.",
+      placeholder: "Message",
+      chats: [
+        { from: "Can you send the file today?", reply: "Sure, I'll send it this afternoon" },
+        { from: "Have you seen this version?", reply: "Yes, let's go with it" },
+      ],
     },
     rewrite: {
       title: "Select text, say the change",
@@ -255,8 +290,6 @@ export const MESSAGES: Record<Locale, SiteMessages> = {
       title: "Subtitles from audio and video",
       say: "Proofread along the waveform, then export SRT or VTT.",
       fileLabel: "demo.mp4",
-      seekLabel: "Playback position",
-      fixHint: "Click to fix",
       cues: [
         { time: "00:01.20", start: 0.04, end: 0.34, before: "Welcome to ", wrong: "say it", fixed: "SayIt" },
         { time: "00:05.40", start: 0.38, end: 0.66, before: "Import a video first" },
@@ -272,11 +305,10 @@ export const MESSAGES: Record<Locale, SiteMessages> = {
       title: "Works fully offline",
       say: "Recognition and cleanup run on your computer. Short sentences appear in under half a second.",
       polishTitle: "Cleanup model",
-      vramLabel: "GPU memory",
       tiers: [
-        { vram: "4 GB", name: "SayIt-Polish 1.7B", tag: "Light" },
-        { vram: "6 GB", name: "SayIt-Polish 4B", tag: "Recommended" },
-        { vram: "8 GB", name: "SayIt-Polish 9B", tag: "Best quality" },
+        { name: "SayIt-Polish 1.7B", tag: "4 GB GPU · Light" },
+        { name: "SayIt-Polish 4B", tag: "6 GB GPU · Recommended" },
+        { name: "SayIt-Polish 9B", tag: "8 GB GPU · Best quality" },
       ],
       asrTitle: "Speech recognition",
       asr: [

@@ -1,11 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { AppleIcon, BilibiliIcon, StarIcon, WindowsIcon } from "./components/Icons";
-import { Headline } from "./components/Headline";
 import { PluginSkillModal } from "./components/PluginSkillModal";
 import { TopBar } from "./components/TopBar";
 import { VoiceWave } from "./components/VoiceWave";
 import { AskDemo } from "./demos/AskDemo";
-import { HeroStage } from "./demos/HeroStage";
+import { Hero } from "./demos/Hero";
 import { LocalModels } from "./demos/LocalModels";
 import { OnlineModels } from "./demos/OnlineModels";
 import { OrbDemo } from "./demos/OrbDemo";
@@ -41,6 +40,9 @@ export default function App() {
   const [stars, setStars] = useState<number | null>(null);
   const endRef = useRef<HTMLElement>(null);
   const endInView = useInView(endRef, 0.5);
+  const heroGetRef = useRef<HTMLDivElement>(null);
+  // 顶栏挡住按钮之前视为仍可见；首帧按可见处理，避免顶栏按钮闪一下
+  const [heroGetGone, setHeroGetGone] = useState(false);
 
   const messages = MESSAGES[locale];
 
@@ -63,6 +65,13 @@ export default function App() {
     });
     return () => controller.abort();
   }, []);
+
+  useEffect(() => {
+    const observer = new IntersectionObserver(([entry]) => setHeroGetGone(!entry.isIntersecting), { rootMargin: "-60px 0px 0px" });
+    observer.observe(heroGetRef.current!);
+    return () => observer.disconnect();
+    // 切换语言会重建首屏，需要重新观察新的按钮
+  }, [locale]);
 
   useEffect(() => {
     document.documentElement.classList.toggle("is-locked", skillModalOpen);
@@ -104,19 +113,13 @@ export default function App() {
         locale={locale}
         tone={tone}
         stars={stars}
+        showDownload={heroGetGone && !endInView}
         onToggleLocale={toggleLocale}
         onToggleTone={toggleTone}
       />
 
       <main id="top">
-        <header className="hero">
-          <Headline parts={messages.hero.title} />
-          <div className="hero-row">
-            <p className="lead">{messages.hero.lead}</p>
-            <div className="row">{downloads}</div>
-          </div>
-          <HeroStage messages={messages} />
-        </header>
+        <Hero key={locale} messages={messages} downloads={downloads} downloadsRef={heroGetRef} />
 
         <section id="use">
           <h2>{messages.orb.title}</h2>

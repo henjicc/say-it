@@ -1,7 +1,9 @@
 import { useEffect, useRef, useState } from "react";
-import { MicIcon } from "@site/components/Icons";
+import { Mic } from "lucide-react";
+import { Typed } from "@site/components/Typed";
 import type { SiteMessages } from "@site/i18n/messages";
-import { useInView, useTyped } from "@site/lib/motion";
+import { useInView, useLoop } from "@site/lib/motion";
+import { TURN_MS } from "./RewriteDemo";
 
 const CODE = [
   'for line in open("app.conf"):',
@@ -14,41 +16,26 @@ const CODE = [
 export function AskDemo({ messages }: { messages: SiteMessages }) {
   const copy = messages.ask;
   const ref = useRef<HTMLDivElement>(null);
-  const inView = useInView(ref, 0.6);
-  const [picked, setPicked] = useState<number | null>(null);
-  const [run, setRun] = useState(0);
-  const typed = useTyped(picked === null ? "" : copy.questions[picked].answer, run, 28);
+  const [delay, setDelay] = useState(0);
+  const { step, round } = useLoop(TURN_MS, useInView(ref, 0.6), 2, delay);
+  const index = round % copy.questions.length;
 
-  const pick = (index: number) => {
-    setPicked(index);
-    setRun((prev) => prev + 1);
-  };
-
-  // 比旁边的改写演示晚一步，两边不同时播放。
   useEffect(() => {
-    if (!inView || run > 0) return;
-    const timer = window.setTimeout(() => pick(0), 2600);
-    return () => window.clearTimeout(timer);
-  }, [inView, run]);
+    if (window.matchMedia("(min-width: 821px)").matches) setDelay(4000);
+  }, []);
 
   return (
-    <div className="panel" ref={ref}>
+    <div className="panel" ref={ref} aria-hidden="true">
       <div className="code">
-        <pre>{CODE.map((line, index) => (
-          <span key={line} className={picked === 1 && index === 3 ? "is-hit" : ""}>{line}</span>
+        <pre>{CODE.map((line, i) => (
+          <span key={line} className={step === 2 && index === 1 && i === 3 ? "is-hit" : ""}>{line}</span>
         ))}</pre>
-        <div className={`answer ${picked === null ? "" : "is-on"}`}>
+        <div className={`answer ${step === 2 ? "is-on" : ""}`}>
           <b>{copy.answerLabel}</b>
-          <p>{typed}</p>
+          <p>{step === 2 && <Typed key={round} text={copy.questions[index].answer} ms={28} />}</p>
         </div>
       </div>
-      <div className="says">
-        {copy.questions.map((question, index) => (
-          <button key={question.say} type="button" aria-pressed={picked === index} onClick={() => pick(index)}>
-            <MicIcon />{question.say}
-          </button>
-        ))}
-      </div>
+      <p className={`said ${step > 0 ? "is-on" : ""}`}><Mic size={17} strokeWidth={1.75} />{copy.questions[index].say}</p>
     </div>
   );
 }
