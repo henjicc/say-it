@@ -1162,7 +1162,7 @@ fn copy_assistant_preferences(target: &mut Value, current: &Value, fresh: &Value
             "high" => "high",
             "xhigh" => "xhigh",
             "max" => "max",
-            _ => "model",
+            _ => "low",
         };
         set_if_default(
             target,

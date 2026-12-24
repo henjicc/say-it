@@ -468,7 +468,7 @@ pub struct Studio {
     >,
     pub(crate) interpreting: crate::interpret::Session,
     pub(crate) responses: [Document; 6],
-    job_tab: Stored<usize>,
+    pub(crate) job_tab: Stored<usize>,
     pub trials: [crate::template_panel::Trial; 3],
     pub trial: Signal<Option<usize>>,
     pub pending_screen_notice: Signal<Option<crate::context_panel::PendingScreenNotice>>,

@@ -337,13 +337,7 @@ impl Picker {
             Self::UiLocale => s
                 .prefs
                 .with(|p| crate::settings_ext::locale_display_label(&p.ui_locale)),
-            Self::Reasoning => s.prefs.with(|p| {
-                let r = match p.assistant.reasoning {
-                    services::Thinking::Model => services::Thinking::Low,
-                    other => other,
-                };
-                r.label().into()
-            }),
+            Self::Reasoning => s.prefs.with(|p| p.assistant.reasoning.label().into()),
             Self::Template(tab) => s.prefs.with(|p| {
                 let c = &p.assistant.templates[tab];
                 c.label(c.active)
@@ -1071,12 +1065,35 @@ impl Picker {
                     } else {
                         self.title()
                     };
+                    if self == Self::Usage(engine::Task::Translate)
+                        && p.selection.shared_translation
+                    {
+                        // 修改助手「翻译输入」前先物化旧版共享字幕翻译路由（含云端/本地/ACP回退本地），防止连带篡改实时字幕翻译模型。
+                        if p.selection.caption_route.as_deref().is_none_or(str::is_empty)
+                            && p.selection.caption_model.is_none()
+                        {
+                            if let Some(r) = p.caption_route().map(str::to_owned) {
+                                p.selection.caption_route = Some(r);
+                            } else if p.selection.extra_local_polish_for("字幕翻译").is_none() {
+                                if let Some(extra) = p
+                                    .extra_local_polish_for(Some(engine::Task::Translate))
+                                    .map(str::to_owned)
+                                {
+                                    p.selection.extra_local_polish.insert("字幕翻译".into(), extra);
+                                } else {
+                                    p.selection.caption_model = Some(p.subtitle_model());
+                                }
+                            }
+                        }
+                        p.selection.shared_translation = false;
+                    }
                     if self == Self::Usage(engine::Task::Translate) {
                         let plugin = p
                             .plugin_choices(None)
                             .find(|m| entries.with_untracked(|v| m.label == v[index]));
                         if let Some(m) = plugin {
                             p.selection.routes.insert(key.into(), m.id);
+                            p.selection.extra_local_polish.remove(key);
                             return;
                         }
                         if let Some(m) = engine::cloud::translations().find(|m| {
@@ -1084,6 +1101,7 @@ impl Picker {
                                 && p.offers_translation(*m)
                         }) {
                             p.selection.routes.insert(key.into(), m.id.into());
+                            p.selection.extra_local_polish.remove(key);
                             return;
                         }
                     }
@@ -1095,10 +1113,12 @@ impl Picker {
                         p.selection
                             .routes
                             .insert(key.to_owned(), service.id.clone());
+                        p.selection.extra_local_polish.remove(key);
                     } else if entries.with_untracked(|list| list[index] == services::FOLLOW) {
                         p.selection
                             .routes
                             .insert(key.to_owned(), services::FOLLOW.to_owned());
+                        p.selection.extra_local_polish.remove(key);
                     } else if let Some(model) = Polish::ALL
                         .into_iter()
                         .find(|m| entries.with_untracked(|items| items[index] == m.label()))
@@ -2267,6 +2287,18 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
         })
         .when(kind == Picker::SubtitleModel, |v| {
             v.child(dynamic(move || {
+                if s.prefs.with(|p| {
+                    p.dedicated_translation_for(true).is_none() && p.caption_translation_is_acp()
+                }) {
+                    return view()
+                        .pb(px(4.))
+                        .role(AccessibilityRole::Alert)
+                        .child(line(
+                            "实时字幕翻译不支持 Agent（ACP），请改选云端或本地模型。",
+                            12.,
+                            t.warn,
+                        ));
+                }
                 if s.prefs.with(|p| p.cloud_captions()) || s.cloud_only() {
                     return view();
                 }

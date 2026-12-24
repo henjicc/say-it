@@ -573,9 +573,6 @@ impl Default for Assistant {
 impl Assistant {
     pub fn normalize(&mut self) {
         self.languages.normalize();
-        if self.reasoning == crate::services::Thinking::Model {
-            self.reasoning = crate::services::Thinking::Low;
-        }
         for (i, c) in self.templates.iter_mut().enumerate() {
             if c.items.is_empty() {
                 c.items = DEFAULTS[i].iter().map(Template::built_in).collect()

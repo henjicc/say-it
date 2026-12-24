@@ -1516,7 +1516,7 @@ pub fn dropzone(s: Studio, page: Page, edit: bool) -> View {
                                 .flex_1()
                                 .min_w(px(0.))
                                 .child(
-                                    line(
+                                    raw_line(
                                         file.file_name().unwrap_or_default().to_string_lossy(),
                                         13.,
                                         t.fg,
@@ -2041,29 +2041,7 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
                     .justify_between()
                     .pt(px(if pro { 30. } else { 0. }))
                     .pb(px(10.))
-                    .child(line("识别", 12., t.muted))
-                    .when(!pro, |v| {
-                        v.child(dynamic(move || {
-                            let raw = s.prefs.with(|p| p.caption_key.clone());
-                            if raw.trim().is_empty() {
-                                return view();
-                            }
-                            let label = crate::shortcuts::label(&raw);
-                            view()
-                                .rounded(px(4.))
-                                .border_1()
-                                .border_color(rgb(t.line))
-                                .bg(t.surface_bg())
-                                .px(px(6.))
-                                .py(px(1.))
-                                .child(
-                                    text(label)
-                                        .font_family(MONO_FONT)
-                                        .text_size(px(11.))
-                                        .text_color(rgb(t.muted)),
-                                )
-                        }))
-                    }),
+                    .child(line("识别", 12., t.muted)),
             )
             .child(dropdown(s, Picker::CaptionSource))
             .child(dropdown(s, Picker::Asr(Recognition::Captions)))
@@ -2096,10 +2074,10 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
                                 .flex_row()
                                 .items_center()
                                 .child(
-                                    line(name.clone(), 12., t.muted)
+                                    raw_line(name.clone(), 12., t.muted)
                                         .max_w(px(116.))
                                         .truncate()
-                                        .tooltip(line(name, 12., t.fg)),
+                                        .tooltip(raw_line(name, 12., t.fg)),
                                 )
                                 .child(
                                     button("移除", false, move || {
@@ -2758,10 +2736,17 @@ pub fn primary(s: Studio, page: Page, tab: usize) -> AnyElement {
                 _ => stop_button("停止录制并转写", height, move || s.stop_meeting()),
             };
         }
+        let simple_caption_key = (!pro && page == Page::Captions && tab == 1).then(|| {
+            let raw = s.prefs.with(|p| p.caption_key.clone());
+            (!raw.trim().is_empty()).then(|| crate::shortcuts::label(&raw))
+        }).flatten();
         if let Some((owner, activity)) = s.busy.get() {
             if owner != page {
                 return view();
             }
+            let align_running = owner == Page::Captions
+                && (s.job_tab.get() == 7
+                    || (!pro && s.job_tab.get() == 0 && s.script.with(|v| !v.trim().is_empty())));
             let label = match activity {
                 Activity::Preparing | Activity::Saving => {
                     return view()
@@ -2775,9 +2760,38 @@ pub fn primary(s: Studio, page: Page, tab: usize) -> AnyElement {
                 Activity::Mic if owner == Page::Dictation => "结束听写",
                 Activity::Processing => "取消处理",
                 Activity::Mic => "结束录音",
+                Activity::File if owner == Page::Captions => {
+                    if align_running {
+                        "取消对齐"
+                    } else {
+                        "取消生成"
+                    }
+                }
                 Activity::File => "取消转写",
             };
-            return stop_button(label, height, move || s.stop());
+            let btn = stop_button(label, height, move || s.stop());
+            return if activity == Activity::Mic && owner == Page::Captions {
+                if let Some(hotkey) = simple_caption_key {
+                    let color = if dark() { 0xf87171 } else { 0xb91c1c };
+                    btn.child(
+                        view()
+                            .rounded(px(4.))
+                            .bg(rgba((color << 8) | 0x22))
+                            .px(px(6.))
+                            .py(px(1.))
+                            .child(
+                                text(hotkey)
+                                    .font_family(MONO_FONT)
+                                    .text_size(px(11.))
+                                    .text_color(rgb(color)),
+                            ),
+                    )
+                } else {
+                    btn
+                }
+            } else {
+                btn
+            };
         }
         if page == Page::Assistant && tab < 3 && !s.composing.get() {
             return view();
@@ -2861,7 +2875,23 @@ pub fn primary(s: Studio, page: Page, tab: usize) -> AnyElement {
                     .font_family(FONT)
                     .text_size(px(13.5))
                     .font_weight(FontWeight::MEDIUM),
-            );
+            )
+            .when_some(simple_caption_key, |v, hotkey| {
+                let badge_fg = if disabled { t.faint } else { on_accent() };
+                v.child(
+                    view()
+                        .rounded(px(4.))
+                        .bg(rgba((badge_fg << 8) | 0x26))
+                        .px(px(6.))
+                        .py(px(1.))
+                        .child(
+                            text(hotkey)
+                                .font_family(MONO_FONT)
+                                .text_size(px(11.))
+                                .text_color(rgb(badge_fg)),
+                        ),
+                )
+            });
         if let Some(issue) = file_issue {
             view()
                 .flex_col()

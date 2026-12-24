@@ -985,9 +985,20 @@ fn workspace_body(
                                                         false,
                                                         move || s.floating.update(|v| *v = !*v),
                                                     )
+                                                    .accessibility_state(AccessibilityState {
+                                                        pressed: Some(
+                                                            if s.floating.get() && !captions_running
+                                                            {
+                                                                nsh_core::Checked::True
+                                                            } else {
+                                                                nsh_core::Checked::False
+                                                            },
+                                                        ),
+                                                        ..Default::default()
+                                                    })
                                                     .border_1()
                                                     .border_color(rgb(theme().edge))
-                                                    .bg(rgb(theme().surface))
+                                                    .bg(theme().surface_bg())
                                                     .disabled(move || {
                                                         s.busy.get()
                                                             == Some((Page::Captions, Activity::Mic))
@@ -2938,7 +2949,7 @@ fn stage(s: Studio, page: Page, inline: bool, tab: usize) -> View {
             && !s
                 .busy
                 .get()
-                .is_some_and(|(p, a)| p != Captions || a != Activity::Processing)
+                .is_some_and(|(p, a)| p == Captions && a != Activity::Processing)
         {
             let editor = crate::timeline::workbench(s, doc, tab, inline);
             return if s.layout.get() == Layout::Pro {
@@ -3011,7 +3022,7 @@ fn document_editor(s: Studio, page: Page, inline: bool) -> View {
                             .mr(px(6.))
                             .child(view().rounded_full().w(px(6.)).h(px(6.)).bg(rgb(
                                 if matches!(s.busy.get(), Some((_, Activity::Mic))) {
-                                    RED
+                                    REC
                                 } else {
                                     t.accent
                                 },
@@ -3392,8 +3403,14 @@ pub fn dialog(s: Studio) -> AnyElement {
                     })
                     .max_h(move || {
                         Length::from(px(if compact_fullbleed {
-                            640.
-                        } else if matches!((page,tab),(Lexicon,1)|(Lexicon,3)|(Captions,4)){680.}else if persona{560.}else if page==Assistant && tab>=7{crate::interpret::dialog_height(s,tab)}else if intent {if detailed{542.+s.prefs.with(|p|p.intent_scope.ignored.len().min(6)) as f32*34.}else{352.}}else if rename_speaker{248.}else if script {
+                            if rename_speaker {
+                                248.
+                            } else if trial_perm_modal {
+                                460.
+                            } else {
+                                640.
+                            }
+                        } else if matches!((page,tab),(Lexicon,1)|(Lexicon,3)|(Captions,4)){680.}else if persona{560.}else if page==Assistant && tab>=7{crate::interpret::dialog_height(s,tab)}else if intent {if detailed{542.+s.prefs.with(|p|p.intent_scope.ignored.len().min(6)) as f32*34.}else{352.}}else if script {
                             580.
                         } else if about {
                             if s.developer.get() { 504. } else { 462. }
@@ -3405,8 +3422,6 @@ pub fn dialog(s: Studio) -> AnyElement {
                                 1 if !s.prefs.with(|p| p.polish) => 382.,
                                 _ => 446.,
                             }
-                        } else if trial_perm_modal {
-                            320.
                         } else if page == Models {
                             if llm_picker_modal { 580. } else if custom_provider_modal { 600. } else if tab == 1 { 246. } else if tab>=crate::provider::FIRST {600.} else if adding_service { service_height.get() } else { 458. }
                         } else {
@@ -3536,6 +3551,8 @@ pub fn dialog(s: Studio) -> AnyElement {
                         .when(remove_provider_modal, |v| v.child(crate::provider::remove_provider_dialog(s)))
                         .when(acp_bypass, |v| v.child(crate::template_panel::acp_bypass_dialog(s)))
                         .when(ocr_confirm_modal, |v| v.child(crate::picker::ocr_confirm_dialog(s)))
+                        .when(rename_speaker, |v| v.child(crate::transcript::rename_speaker_dialog(s)))
+                        .when(trial_perm_modal, |v| v.child(crate::demo::trial_permission_dialog(s)))
                         .when(page == Models && tab == 3, |v| v.child(crate::plugins::dialog(s)))
                         .when(!script && !scenes && !templates && !intent && !persona && !llm_picker_modal && !adding_service && !compact_fullbleed, |v| {
                             v.child(scroll_fade(
@@ -3555,14 +3572,10 @@ pub fn dialog(s: Studio) -> AnyElement {
                                         crate::history::settings(s, false)
                                     } else if update_modal {
                                         crate::settings_ext::update_dialog(s)
-                                    } else if trial_perm_modal {
-                                        crate::demo::trial_permission_dialog(s)
                                     } else if page == Settings {
                                         about::environment(s)
                                     } else if guide {
                                         view().child(dynamic(move||crate::interpret::guide(lang.get()==1)))
-                                    } else if rename_speaker {
-                                        crate::transcript::rename_speaker_dialog(s)
                                     } else if page==Assistant && tab>=7{crate::interpret::dialog(s,tab)
                                     } else if page == Assistant {
                                         crate::template_panel::manage(s, tab, true)

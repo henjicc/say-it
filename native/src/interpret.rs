@@ -645,7 +645,7 @@ fn content(turn: &Turn, live: bool) -> View {
             v.bg(rgb(t.soft)).px(px(12.)).py(px(10.)).rounded(px(8.))
         })
         .when(!turn.source.is_empty(), |v| {
-            v.child(line(
+            v.child(raw_line(
                 turn.source.clone(),
                 size,
                 if live { t.muted } else { t.subtle },
@@ -653,7 +653,7 @@ fn content(turn: &Turn, live: bool) -> View {
         })
         .when(!turn.translation.is_empty(), |v| {
             v.child(
-                line(
+                raw_line(
                     turn.translation.clone(),
                     size,
                     if live { t.accent } else { t.fg },

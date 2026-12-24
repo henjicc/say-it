@@ -1466,7 +1466,7 @@ impl Job {
                             creds,
                             BASELINE_SYS,
                             BASELINE_USR,
-                            crate::services::Thinking::Model,
+                            None,
                             &variant_job.cancel,
                             |_| {},
                         ))?;
@@ -1534,7 +1534,7 @@ impl Job {
                             creds,
                             &system,
                             &prompt,
-                            crate::services::Thinking::Model,
+                            None,
                             &variant_job.cancel,
                             |_| {},
                         ))?;
@@ -3261,6 +3261,7 @@ impl Job {
         if effective_task == Task::Ask
             && images.is_empty()
             && !vision_safety_blocked
+            && (!p.screen_vision_authorized(service) || self.ask.capture_screen)
             && p.permits_ask_screen_text(service)
             && !self.cancel.load(Ordering::Acquire)
         {
@@ -3379,7 +3380,7 @@ impl Job {
                 images,
                 history_prefix,
                 model: service.model.clone(),
-                reasoning_effort: p.assistant.reasoning.sdk_effort(service.thinking.as_deref()),
+                reasoning_effort: p.assistant.reasoning.sdk_effort(),
                 permission_mode: effective_perm.clone(),
                 allow_web: web_search,
                 workspace_dir,
@@ -3453,7 +3454,7 @@ impl Job {
                 system,
                 text.to_owned(),
                 images,
-                p.assistant.reasoning.sdk_effort(service.thinking.as_deref()),
+                p.assistant.reasoning.sdk_effort(),
                 web_search,
                 &self.cancel,
             )?;
@@ -3486,7 +3487,7 @@ impl Job {
                 system,
                 user: text.to_owned(),
                 images,
-                reasoning: p.assistant.reasoning.sdk_effort(service.thinking.as_deref()),
+                reasoning: p.assistant.reasoning.sdk_effort(),
                 web_search,
                 non_stream: false,
             };
@@ -3516,7 +3517,7 @@ impl Job {
                     &system,
                     text,
                     &images,
-                    p.assistant.reasoning,
+                    Some(p.assistant.reasoning),
                     web_search,
                     crate::services::bailian_workspace(p),
                     |_, delta, notes| {
@@ -4393,7 +4394,7 @@ async fn stream_live_llm_translation(
         system,
         payload,
         &[],
-        crate::services::Thinking::Off,
+        Some(crate::services::Thinking::Off),
         false,
         crate::services::bailian_workspace(p),
         |_, delta, _| {

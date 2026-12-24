@@ -1511,18 +1511,33 @@ pub(crate) fn polish_prompt(p: &Preferences) -> String {
         ["标准", "轻度", "深度"][p.level]
     )
 }
-#[derive(Clone, Copy, Default, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Thinking {
-    #[default]
-    Model,
     Off,
+    #[default]
     Low,
     Medium,
     High,
     XHigh,
     Max,
 }
+
+impl<'de> serde::Deserialize<'de> for Thinking {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = Option::<String>::deserialize(deserializer)?;
+        Ok(match raw.as_deref().map(str::trim).unwrap_or("").to_ascii_lowercase().as_str() {
+            "off" | "none" | "zero" => Self::Off,
+            "medium" => Self::Medium,
+            "high" => Self::High,
+            "xhigh" => Self::XHigh,
+            "max" => Self::Max,
+            // 历史 "model" 或空/未知值统一落为默认档位 Low（与主分支 6 档规范对齐）。
+            _ => Self::Low,
+        })
+    }
+}
+
 impl Thinking {
     pub const LEVELS: [Self; 6] = [
         Self::Off,
@@ -1534,7 +1549,6 @@ impl Thinking {
     ];
     pub fn label(self) -> &'static str {
         match self {
-            Self::Model => "模型默认",
             Self::Off => "关",
             Self::Low => "低",
             Self::Medium => "中",
@@ -1543,18 +1557,17 @@ impl Thinking {
             Self::Max => "最大",
         }
     }
-    pub(crate) fn effort(self) -> Option<&'static str> {
+    pub(crate) fn effort(self) -> &'static str {
         match self {
-            Self::Model => None,
-            Self::Off => Some("none"),
-            Self::Low => Some("low"),
-            Self::Medium => Some("medium"),
-            Self::High => Some("high"),
-            Self::XHigh => Some("xhigh"),
-            Self::Max => Some("max"),
+            Self::Off => "none",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::XHigh => "xhigh",
+            Self::Max => "max",
         }
     }
-    pub(crate) fn sdk_effort(self, model_thinking: Option<&str>) -> String {
+    pub(crate) fn sdk_effort(self) -> String {
         match self {
             Self::Off => "zero".into(),
             Self::Low => "low".into(),
@@ -1562,7 +1575,12 @@ impl Thinking {
             Self::High => "high".into(),
             Self::XHigh => "xhigh".into(),
             Self::Max => "max".into(),
-            Self::Model => model_thinking
+        }
+    }
+    pub(crate) fn sdk_effort_opt(opt: Option<Self>, model_thinking: Option<&str>) -> String {
+        match opt {
+            Some(level) => level.sdk_effort(),
+            None => model_thinking
                 .map(str::trim)
                 .filter(|s| {
                     matches!(
@@ -1669,7 +1687,7 @@ pub async fn request_with_cancel(
     };
     let raw_out = if service.endpoint.starts_with("plugin:") {
         let reasoning_effort = if task == Task::Ask {
-            p.assistant.reasoning.sdk_effort(service.thinking.as_deref())
+            p.assistant.reasoning.sdk_effort()
         } else {
             service.thinking.clone().unwrap_or_default()
         };
@@ -1687,7 +1705,7 @@ pub async fn request_with_cancel(
     } else if service.endpoint.starts_with("acp:") {
         let profile = acp_wire_profile(p, service)?;
         let reasoning_effort = if task == Task::Ask {
-            p.assistant.reasoning.sdk_effort(service.thinking.as_deref())
+            p.assistant.reasoning.sdk_effort()
         } else {
             service.thinking.clone().unwrap_or_default()
         };
@@ -1723,7 +1741,7 @@ pub async fn request_with_cancel(
             .filter(|s| !s.trim().is_empty())
             .ok_or("请重新填写 API Key")?;
         let reasoning = if task == Task::Ask {
-            p.assistant.reasoning.sdk_effort(service.thinking.as_deref())
+            p.assistant.reasoning.sdk_effort()
         } else {
             service.thinking.clone().unwrap_or_default()
         };
@@ -1985,9 +2003,18 @@ async fn complete_with_options(
     web_search: bool,
     workspace_id: Option<&str>,
 ) -> Result<String, String> {
-    let mut response =
-        chat_with_full_options(service, dir, system, text, &[], None, web_search, workspace_id)
-            .await?;
+    let mut response = chat_with_full_options(
+        service,
+        dir,
+        system,
+        text,
+        &[],
+        false,
+        None,
+        web_search,
+        workspace_id,
+    )
+    .await?;
     let value = read_response(&mut response).await?;
     response_text(&value)
 }
@@ -2175,7 +2202,8 @@ pub(crate) async fn chat_with_full_options(
     system: &str,
     text: &str,
     images: &[String],
-    stream: Option<Thinking>,
+    stream: bool,
+    thinking: Option<Thinking>,
     web_search: bool,
     workspace_id: Option<&str>,
 ) -> Result<reqwest::Response, String> {
@@ -2194,9 +2222,9 @@ pub(crate) async fn chat_with_full_options(
         async move {
             let client = client.map_err(|e| (e, false))?;
             let model_effort = openai_model_effort(service.thinking.as_deref());
-            let active_effort = stream.and_then(|e| e.effort()).or(model_effort);
-            let explicitly_off = stream == Some(Thinking::Off)
-                || (matches!(stream, None | Some(Thinking::Model))
+            let active_effort = thinking.map(Thinking::effort).or(model_effort);
+            let explicitly_off = thinking == Some(Thinking::Off)
+                || (thinking.is_none()
                     && service
                         .thinking
                         .as_deref()
@@ -2231,7 +2259,7 @@ pub(crate) async fn chat_with_full_options(
                 } else {
                     request["temperature"] = DEFAULT_LLM_TEMPERATURE.into();
                 }
-                if stream.is_some() {
+                if stream {
                     request["stream"] = true.into();
                 }
                 if web_search {
@@ -2329,7 +2357,7 @@ pub(crate) async fn chat_with_full_options(
                 {
                     return Err(("模型名称格式无效".to_owned(), false));
                 }
-                let action = if stream.is_some() {
+                let action = if stream {
                     "streamGenerateContent?alt=sse"
                 } else {
                     "generateContent"
@@ -2534,7 +2562,7 @@ pub(crate) async fn chat_with_full_options(
                         _ => {}
                     }
                 }
-                if stream.is_some() {
+                if stream {
                     request["stream"] = true.into();
                     request["stream_options"] = serde_json::json!({"include_usage": true});
                 }
@@ -4297,10 +4325,18 @@ pub(crate) mod tests {
         assert!(!supports_sdk_llm(&official_ant));
         assert!(!supports_native_web_search(&official_ant));
 
-        assert_eq!(Thinking::Off.sdk_effort(Some("high")), "zero");
-        assert_eq!(Thinking::Model.sdk_effort(Some("high")), "high");
-        assert_eq!(Thinking::Model.sdk_effort(Some("minimal")), "minimal");
-        assert_eq!(Thinking::Model.sdk_effort(None), "");
+        assert_eq!(Thinking::Off.sdk_effort(), "zero");
+        assert_eq!(Thinking::sdk_effort_opt(None, Some("high")), "high");
+        assert_eq!(Thinking::sdk_effort_opt(None, Some("minimal")), "minimal");
+        assert_eq!(Thinking::sdk_effort_opt(None, None), "");
+        assert_eq!(
+            serde_json::from_str::<Thinking>("\"model\"").unwrap(),
+            Thinking::Low
+        );
+        assert_eq!(
+            serde_json::from_str::<Thinking>("\"zero\"").unwrap(),
+            Thinking::Off
+        );
     }
 
     #[test]

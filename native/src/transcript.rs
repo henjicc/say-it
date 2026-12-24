@@ -28,10 +28,14 @@ pub fn rename_speaker_dialog(s: Studio) -> View {
     let pending_focus = stored(!s.preview);
     effect(move || {
         if let Some(key) = s.renaming_speaker.get() {
-            let label = s
-                .transcript
-                .recording
-                .with_untracked(|r| application::speaker_label(&key, &r.speaker_names));
+            let label = s.transcript.recording.with_untracked(|r| {
+                let raw = application::speaker_label(&key, &r.speaker_names);
+                if r.speaker_names.contains_key(&key) {
+                    raw
+                } else {
+                    crate::i18n::t(&raw).into_owned()
+                }
+            });
             draft.set(label);
             if !s.preview {
                 pending_focus.replace(true);
@@ -45,8 +49,15 @@ pub fn rename_speaker_dialog(s: Studio) -> View {
     let commit = move || {
         if let Some(target) = s.renaming_speaker.get_untracked() {
             let trimmed = draft.get_untracked().trim().to_owned();
+            let default_zh = format!("说话人 {target}");
+            let default_tw = format!("說話人 {target}");
+            let default_en = format!("Speaker {target}");
             s.transcript.recording.update(|r| {
-                if trimmed.is_empty() || trimmed == format!("说话人 {target}") {
+                if trimmed.is_empty()
+                    || trimmed == default_zh
+                    || trimmed == default_tw
+                    || trimmed == default_en
+                {
                     r.speaker_names.remove(&target);
                 } else {
                     r.speaker_names.insert(target, trimmed);
@@ -399,7 +410,7 @@ impl Transport {
                                     .w(px(6.))
                                     .h(px(6.))
                                     .rounded_full()
-                                    .bg(rgb(0xd97706))
+                                    .bg(rgb(t.warn))
                                     .left(move || {
                                         Length::from(relative(
                                             (ms as f32 / self.duration.get().max(1) as f32).min(1.),
@@ -1005,10 +1016,14 @@ fn dialogue_rows(s: Studio, query: Signal<String>, player: Option<Transport>) ->
                                     .bg(rgb(color)),
                             )
                             .child(
-                                line(label, 11.5, t.fg)
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .min_w(px(0.))
-                                    .truncate(),
+                                if name_map.contains_key(&key) {
+                                    raw_line(label, 11.5, t.fg)
+                                } else {
+                                    line(label, 11.5, t.fg)
+                                }
+                                .font_weight(FontWeight::MEDIUM)
+                                .min_w(px(0.))
+                                .truncate(),
                             )
                     }
                 }));
@@ -1020,11 +1035,34 @@ fn dialogue_rows(s: Studio, query: Signal<String>, player: Option<Transport>) ->
                 .gap(px(8.))
                 .child(speaker_pills)
                 .when(count > 0, |v| {
+                    let active = only.get();
+                    let label = format!("只看重点 ({count})");
                     v.child(
-                        button(&format!("只看重点 ({count})"), false, move || {
-                            only.update(|v| *v = !*v)
-                        })
-                        .when(only.get(), |v| v.bg(rgb(t.soft))),
+                        action(&label, move || only.update(|v| *v = !*v))
+                            .h(px(26.))
+                            .px(px(10.))
+                            .gap(px(5.))
+                            .border_1()
+                            .border_color(rgb(if active { t.warn } else { t.edge }))
+                            .bg(if active {
+                                rgba((t.warn << 8) | 0x1e)
+                            } else {
+                                t.surface_bg()
+                            })
+                            .accessibility_state(AccessibilityState {
+                                pressed: Some(if active {
+                                    nsh_core::Checked::True
+                                } else {
+                                    nsh_core::Checked::False
+                                }),
+                                ..Default::default()
+                            })
+                            .child(glyph(
+                                "M12 2l3.1 6.4 6.9 1-5 4.9 1.2 6.9L12 18l-6.2 3.2L7 14.3 2 9.4l6.9-1z",
+                                if active { t.warn } else { t.subtle },
+                                13.,
+                            ))
+                            .child(line(label, 12., if active { t.warn } else { t.fg })),
                     )
                 })
         }))
@@ -1078,10 +1116,14 @@ fn dialogue_rows(s: Studio, query: Signal<String>, player: Option<Transport>) ->
                                     .bg(rgb(color)),
                             )
                             .child(
-                                line(label, 12., t.fg)
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .min_w(px(0.))
-                                    .truncate(),
+                                if name_map.contains_key(key) {
+                                    raw_line(label, 12., t.fg)
+                                } else {
+                                    line(label, 12., t.fg)
+                                }
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .min_w(px(0.))
+                                .truncate(),
                             )
                     });
                     view()
@@ -1153,7 +1195,7 @@ fn dialogue_rows(s: Studio, query: Signal<String>, player: Option<Transport>) ->
                                     .focus_visible(|v| v.opacity(1.))
                                     .child(glyph(
                                         "M12 2l3.1 6.4 6.9 1-5 4.9 1.2 6.9L12 18l-6.2 3.2L7 14.3 2 9.4l6.9-1z",
-                                        if marked { 0xd97706 } else { t.subtle },
+                                        if marked { t.warn } else { t.subtle },
                                         14.,
                                     ))
                                 })),

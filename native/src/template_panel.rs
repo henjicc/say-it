@@ -200,11 +200,13 @@ fn picker_row(s: Studio, tab: usize, confirm: Option<Signal<Option<Confirm>>>) -
                 _ => false,
             },
             move || {
+                let pro = s.layout.get() == Layout::Pro;
                 line(
-                    if tab == 1 {
-                        "本地整理模型不使用模板，换成大模型后生效。"
-                    } else {
-                        "专用翻译模型不使用模板，换成大模型后生效。"
+                    match (tab, pro) {
+                        (1, true) => "本地整理模型不使用模板；换成大模型后，当前模板会继续生效。",
+                        (1, false) => "本地整理模型不使用模板；换成大模型后生效。",
+                        (_, true) => "专用翻译模型不使用模板；翻译模型换成大模型后，当前模板会继续生效。",
+                        (_, false) => "专用翻译模型不使用模板；换成大模型后生效。",
                     },
                     12.,
                     theme().muted,
@@ -390,13 +392,27 @@ pub fn manage(s: Studio, tab: usize, modal: bool) -> View {
                     )
                 })
                 .children(deleted.into_iter().enumerate().map(move |(i, name)| {
-                    row(
-                        &name,
-                        button("恢复", false, move || {
-                            s.prefs.update(|p| p.assistant.templates[tab].restore(i))
-                        })
-                        .disabled(full),
-                    )
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .min_h(px(40.))
+                        .py(px(6.))
+                        .gap(px(16.))
+                        .border_t_1()
+                        .border_color(rgb(t.line))
+                        .child(
+                            raw_line(name, 13., t.fg)
+                                .flex_1()
+                                .min_w(px(0.))
+                                .truncate(),
+                        )
+                        .child(
+                            button("恢复", false, move || {
+                                s.prefs.update(|p| p.assistant.templates[tab].restore(i))
+                            })
+                            .disabled(full),
+                        )
                 }))
         }))
         .when(modal, |v| {
@@ -404,7 +420,7 @@ pub fn manage(s: Studio, tab: usize, modal: bool) -> View {
                 view()
                     .items_end()
                     .mt(px(18.))
-                    .child(button("完成", true, move || s.modal.set(None))),
+                    .child(button("完成", true, move || s.modal.set(None)).h(px(26.))),
             )
         })
 }

@@ -3787,10 +3787,6 @@
     "重連中…",
     "Reconnecting…"
   ],
-  "不用于学习": [
-    "不用於學習",
-    "Excluded"
-  ],
   "手动编辑": [
     "手動編輯",
     "Manual edit"
@@ -4399,30 +4395,6 @@
     "可在主介面重新開啟",
     "Can be re-enabled in the main window"
   ],
-  "字词纠错": [
-    "字詞糾錯",
-    "Word Correction"
-  ],
-  "标点修正": [
-    "標點修正",
-    "Punctuation Fix"
-  ],
-  "格式调整": [
-    "格式調整",
-    "Format Adjustment"
-  ],
-  "风格改写": [
-    "風格改寫",
-    "Style Rewrite"
-  ],
-  "整句改写": [
-    "整句改寫",
-    "Sentence Rewrite"
-  ],
-  "含敏感信息": [
-    "含敏感資訊",
-    "Contains Sensitive Info"
-  ],
   "该词已在热词库中": [
     "該詞已在熱詞庫中",
     "Already in hotwords"
@@ -4431,12 +4403,8 @@
     "熱詞數量已達上限",
     "Hotword limit reached"
   ],
-  "仅限此应用": [
-    "僅限此應用",
-    "This App Only"
-  ],
-  "该规则未关联具体应用，无法设为仅限此应用": [
-    "該規則未關聯具體應用，無法設為僅限此應用",
+  "该规则未关联具体应用，无法设为限制应用": [
+    "該規則未關聯具體應用，無法設為限制應用",
     "This rule is not linked to a specific app and cannot be scoped to one"
   ],
   "删除学习规则": [
@@ -4455,16 +4423,8 @@
     "將刪除本條紀錄及對應學習規則，無法復原。",
     "Deletes this entry and any linked learning rule. This cannot be undone."
   ],
-  "重新输入": [
-    "重新輸入",
-    "Re-insert"
-  ],
-  "复制报错": [
-    "複製報錯",
-    "Copy Error"
-  ],
-  "已复制报错": [
-    "已複製報錯",
+  "已复制错误": [
+    "已複製錯誤",
     "Error Copied"
   ],
   "上次任务因应用退出中断": [

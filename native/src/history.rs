@@ -2201,7 +2201,6 @@ pub fn settings(s: Studio, pro: bool) -> View {
                             "将清空全部本地历史和纠错样本。此操作不可撤销。",
                             "清空历史",
                             move || {
-                                s.cancel_draft_observer();
                                 if s.history.clear_all_history(s.message) {
                                     if s.can_save.get_untracked() {
                                         s.prefs.update(|p| p.expression.clear());
@@ -2280,7 +2279,7 @@ fn learning_meta_label(record: &Record) -> Option<String> {
                 "已捕获"
             }
         }
-        Learning::Rejected => "不用于学习",
+        Learning::Rejected => "不参与学习",
         _ => match record.final_text_confidence.as_str() {
             "confirmed" => "已确认",
             "high" => "已捕获",
@@ -2313,12 +2312,13 @@ fn learning_meta_label(record: &Record) -> Option<String> {
 
 fn correction_kind_label(kind: &str) -> Option<&'static str> {
     match kind {
-        "lexical" => Some("字词纠错"),
-        "punctuation" => Some("标点修正"),
-        "format" => Some("格式调整"),
-        "style" => Some("风格改写"),
-        "rewrite" => Some("整句改写"),
-        "sensitive" => Some("含敏感信息"),
+        "lexical" => Some("词语纠错"),
+        "punctuation" => Some("标点"),
+        "format" => Some("格式"),
+        "style" => Some("表达调整"),
+        "rewrite" => Some("大幅改写"),
+        "sensitive" => Some("敏感内容"),
+        "unknown" => Some("未分类"),
         _ => None,
     }
 }
@@ -2400,20 +2400,22 @@ fn learning(s: Studio) -> View {
                     }
                     let label = pair_text(&r.pairs);
                     let scope_label = if r.scope == "global" {
-                        "全局".to_owned()
+                        crate::i18n::t("全局").into_owned()
                     } else if !r.app_name.is_empty() {
                         r.app_name.clone()
                     } else {
-                        "当前应用".to_owned()
+                        crate::i18n::t("当前应用").into_owned()
                     };
-                    let status_label = if r.active {
+                    let status_label = crate::i18n::t(if r.active {
                         "生效中"
                     } else if r.candidate {
                         "候选"
                     } else {
                         "已停用"
-                    };
-                    let meta = format!("{scope_label} · {} 次 · {status_label}", r.evidence_count.max(1));
+                    });
+                    let ev_raw = format!("{} 次证据", r.evidence_count.max(1));
+                    let evidence = crate::i18n::t(&ev_raw);
+                    let meta = format!("{scope_label} · {evidence} · {status_label}");
                     let hotword = r.hotword_suggestion().map(str::to_owned);
                     rules_view.push((
                         r.id,
@@ -2466,7 +2468,7 @@ fn learning(s: Studio) -> View {
                             .border_t_1()
                             .border_color(rgb(t.line))
                             .child(raw_line(pairs, 13., t.fg).min_w(px(120.)).flex_1())
-                            .child(line(meta, 12., t.subtle))
+                            .child(raw_line(meta, 12., t.subtle))
                             .when_some(hotword, |v, word| {
                                 v.child(button("加入热词", false, move || {
                                     let exists = s.prefs.with_untracked(|p| {
@@ -2497,10 +2499,9 @@ fn learning(s: Studio) -> View {
                                 }))
                             })
                             .when(active, |v| {
-                                v.child(button(
-                                    if is_global { "仅限此应用" } else { "设为全局" },
-                                    false,
-                                    move || {
+                                let scope_btn_label = if is_global { "限制应用" } else { "设为全局" };
+                                v.child(
+                                    action(scope_btn_label, move || {
                                         let mut rules = s.history.learned.get_untracked();
                                         if let Some(r) = rules.iter_mut().find(|r| r.id == id) {
                                             if is_global {
@@ -2510,7 +2511,7 @@ fn learning(s: Studio) -> View {
                                                     r.app_name = first;
                                                 }
                                                 if r.app_name.trim().is_empty() {
-                                                    s.message.set("该规则未关联具体应用，无法设为仅限此应用".into());
+                                                    s.message.set("该规则未关联具体应用，无法设为限制应用".into());
                                                     return;
                                                 }
                                                 r.scope = "app".into();
@@ -2529,8 +2530,18 @@ fn learning(s: Studio) -> View {
                                                 s.history.learned.set(rules);
                                             }
                                         }
-                                    },
-                                ))
+                                    })
+                                    .h(px(26.))
+                                    .px(px(6.))
+                                    .gap(px(4.))
+                                    .hover(move |v| v.bg(t.hover_bg()))
+                                    .child(glyph(
+                                        "M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20ZM2 12h20M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10Z",
+                                        t.subtle,
+                                        13.,
+                                    ))
+                                    .child(line(scope_btn_label, 12.5, t.fg)),
+                                )
                             })
                             .when(!candidate, |v| {
                                 v.child(
@@ -2702,7 +2713,7 @@ fn article(s: Studio, record: Record, draft: Draft) -> View {
         crate::i18n::t(status_display_label(&status)).into_owned(),
     ];
     if record.smart_processing_applied {
-        meta_parts.push(crate::i18n::t("智能处理").into_owned());
+        meta_parts.push(crate::i18n::t("经过智能处理").into_owned());
     }
     if let Some(m) = learning_meta_label(&record) {
         meta_parts.push(m);
@@ -2855,7 +2866,7 @@ fn article(s: Studio, record: Record, draft: Draft) -> View {
                     );
             } else if is_pending_non_medium {
                 body = body.child(
-                    view().flex_row().gap(px(6.)).child(button("不用于学习", false, move || {
+                    view().flex_row().gap(px(6.)).child(button("不参与学习", false, move || {
                         let _ = s.history.reject_record_learning(id, s.message);
                     })),
                 );
@@ -2887,34 +2898,39 @@ fn article(s: Studio, record: Record, draft: Draft) -> View {
                             )
                         }))
                     })
-                    .when(!current.is_empty(), |v| {
-                        let retry_app = app_name.clone();
-                        v.child(copy_button(move || copy.clone(), s.message))
-                            .child(
-                                button("重新输入", false, move || {
-                                    s.retry_history_injection(
-                                        retry_text.clone(),
-                                        retry_app.clone(),
-                                    );
-                                })
-                                .disabled(locked_status),
-                            )
-                            .child(
-                                tool("编辑", crate::panels::EDIT, move || {
-                                    value.set(edit.clone());
-                                    editing.set(Some(id))
-                                })
-                                .disabled(move || locked_status || editing.get().is_some()),
-                            )
+                    .child({
+                        let no_text = current.is_empty();
+                        copy_button(move || copy.clone(), s.message).disabled(no_text)
                     })
                     .when(!err_copy.is_empty(), |v| {
-                        v.child(button("复制报错", false, move || {
+                        v.child(button("复制错误", false, move || {
                             let text = err_copy.clone();
                             spawn(async move {
                                 let _ = set_clipboard_text(text).await;
-                                s.message.set("已复制报错".into());
+                                s.message.set("已复制错误".into());
                             });
                         }))
+                    })
+                    .child({
+                        let retry_app = app_name.clone();
+                        let no_text = current.is_empty();
+                        button("重试注入", false, move || {
+                            s.retry_history_injection(
+                                retry_text.clone(),
+                                retry_app.clone(),
+                            );
+                        })
+                        .disabled(locked_status || no_text)
+                    })
+                    .child({
+                        let no_text = current.is_empty();
+                        button("修正", false, move || {
+                            value.set(edit.clone());
+                            editing.set(Some(id))
+                        })
+                        .disabled(move || {
+                            locked_status || no_text || editing.get().is_some()
+                        })
                     })
                     .child(deletion(s, id)),
             )

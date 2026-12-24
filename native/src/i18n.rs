@@ -1664,6 +1664,15 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
             ),
         ));
     }
+    if let Some(cnt) = s.strip_suffix(" 次证据")
+        && is_number_token(cnt)
+    {
+        return Some(pick(
+            locale,
+            format!("{cnt} 次證據"),
+            format!("{cnt} samples"),
+        ));
+    }
     if let Some((scope, rest)) = s.split_once(" · ")
         && let Some((cnt, status)) = rest.split_once(" 次 · ")
         && matches!(status, "生效中" | "候选" | "已停用")

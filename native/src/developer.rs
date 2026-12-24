@@ -1224,7 +1224,7 @@ pub(crate) fn ensure_dev_api_started() -> Option<(String, String)> {
                         creds.clone(),
                         BASELINE_SYSTEM_PROMPT,
                         BASELINE_USER_PROMPT,
-                        crate::services::Thinking::Model,
+                        None,
                         &cancel,
                     )
                     .await
@@ -1304,7 +1304,7 @@ pub(crate) fn ensure_dev_api_started() -> Option<(String, String)> {
                         creds.clone(),
                         &system_prompt,
                         &rendered_actual_prompt,
-                        crate::services::Thinking::Model,
+                        None,
                         &cancel,
                     )
                     .await
@@ -1380,7 +1380,7 @@ pub(crate) fn ensure_dev_api_started() -> Option<(String, String)> {
                         creds.clone(),
                         &system_prompt,
                         &rendered_actual_prompt,
-                        crate::services::Thinking::Model,
+                        None,
                         &cancel,
                         |_| {},
                     )
@@ -1898,13 +1898,13 @@ pub(crate) fn ensure_dev_api_started() -> Option<(String, String)> {
                 }
                 let reasoning_val = payload.get("reasoningEffort").filter(|v| !v.is_null());
                 let (reasoning_str, thinking) = match reasoning_val {
-                    None => ("", crate::services::Thinking::Model),
+                    None => ("", None),
                     Some(v) => {
                         let effort = v.as_str().map(str::trim).unwrap_or("");
                         match effort {
-                            "zero" => ("zero", crate::services::Thinking::Off),
-                            "low" => ("low", crate::services::Thinking::Low),
-                            "high" => ("high", crate::services::Thinking::High),
+                            "zero" => ("zero", Some(crate::services::Thinking::Off)),
+                            "low" => ("low", Some(crate::services::Thinking::Low)),
+                            "high" => ("high", Some(crate::services::Thinking::High)),
                             _ => {
                                 return Err(err_json(
                                     StatusCode::BAD_REQUEST,

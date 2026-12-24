@@ -48,7 +48,7 @@ impl Job {
                         &system,
                         &user,
                         &[],
-                        services::Thinking::Off,
+                        Some(services::Thinking::Off),
                         false,
                         services::bailian_workspace(p),
                         |_, _, _| {},

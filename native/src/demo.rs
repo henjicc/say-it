@@ -1929,7 +1929,7 @@ pub fn subtitles(s: Studio) -> View {
                             .w(px(6.))
                             .h(px(6.))
                             .rounded_full()
-                            .bg(rgb(RED))
+                            .bg(rgb(REC))
                             .bind_opacity(
                                 &timeline(s, 2000., 0.)
                                     .interpolate(&[0., 50., 100.], &[1., 0.5, 1.]),

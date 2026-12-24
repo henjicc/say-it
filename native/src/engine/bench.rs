@@ -18,7 +18,7 @@ pub struct Request {
     pub services: Vec<String>,
     pub text: String,
     pub rounds: usize,
-    pub thinking: services::Thinking,
+    pub thinking: Option<services::Thinking>,
     pub scene: Option<&'static str>,
     pub local: bool,
     pub trained: bool,
@@ -275,7 +275,7 @@ pub(crate) async fn cloud(
     dir: Option<PathBuf>,
     system: &str,
     text: &str,
-    thinking: services::Thinking,
+    thinking: Option<services::Thinking>,
     progress: impl FnMut(Measurement, &str, &str),
 ) -> Result<Measurement, String> {
     cloud_with_options(service, dir, system, text, &[], thinking, false, None, progress).await
@@ -287,7 +287,7 @@ pub(crate) async fn cloud_with_options(
     system: &str,
     text: &str,
     images: &[String],
-    thinking: services::Thinking,
+    thinking: Option<services::Thinking>,
     web_search: bool,
     workspace_id: Option<&str>,
     mut progress: impl FnMut(Measurement, &str, &str),
@@ -300,7 +300,8 @@ pub(crate) async fn cloud_with_options(
         system,
         text,
         images,
-        Some(thinking),
+        true,
+        thinking,
         web_search,
         workspace_id,
     )
@@ -578,7 +579,7 @@ pub(crate) async fn measure_service<F>(
     dir: Option<PathBuf>,
     system: &str,
     text: &str,
-    thinking: services::Thinking,
+    thinking: Option<services::Thinking>,
     cancel: &Arc<CancellationFlag>,
     on_progress: F,
 ) -> Result<Measurement, String>
@@ -605,7 +606,7 @@ pub(crate) async fn measure_service_non_stream(
     dir: Option<PathBuf>,
     system: &str,
     text: &str,
-    thinking: services::Thinking,
+    thinking: Option<services::Thinking>,
     cancel: &Arc<CancellationFlag>,
 ) -> Result<Measurement, String> {
     measure_service_with_mode(prefs, service, dir, system, text, thinking, true, cancel, |_| {})
@@ -618,7 +619,7 @@ async fn measure_service_with_mode<F>(
     dir: Option<PathBuf>,
     system: &str,
     text: &str,
-    thinking: services::Thinking,
+    thinking: Option<services::Thinking>,
     non_stream: bool,
     cancel: &Arc<CancellationFlag>,
     mut on_progress: F,
@@ -630,7 +631,7 @@ where
         return Err("已取消测试".into());
     }
     if service.endpoint.starts_with("plugin:") {
-        let effort = thinking.sdk_effort(service.thinking.as_deref());
+        let effort = services::Thinking::sdk_effort_opt(thinking, service.thinking.as_deref());
         let mut req = services::plugin_llm_wire_request(
             prefs,
             service,
@@ -686,7 +687,7 @@ where
         .map_err(|_| "模型测速线程异常退出".to_owned())?;
     }
     if service.endpoint.starts_with("acp:") {
-        let effort = thinking.sdk_effort(service.thinking.as_deref());
+        let effort = services::Thinking::sdk_effort_opt(thinking, service.thinking.as_deref());
         let profile = services::acp_wire_profile(prefs, service)?;
         let req = cloud::wire::AcpPromptRequest {
             request_id: uuid::Uuid::new_v4().to_string(),
@@ -752,7 +753,7 @@ where
     }
     let adapter = services::service_adapter(service);
     if services::supports_sdk_llm(service) || adapter == "custom" {
-        let effort = thinking.sdk_effort(service.thinking.as_deref());
+        let effort = services::Thinking::sdk_effort_opt(thinking, service.thinking.as_deref());
         let account = service.account();
         let key = services::credential(dir, &account)?
             .filter(|s| !s.trim().is_empty())
@@ -894,7 +895,7 @@ pub(crate) async fn measure_local_polish_model(
         services: Vec::new(),
         text: text.to_owned(),
         rounds: 1,
-        thinking: services::Thinking::Off,
+        thinking: Some(services::Thinking::Off),
         scene: None,
         local: true,
         trained: false,

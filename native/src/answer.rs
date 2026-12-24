@@ -1435,6 +1435,7 @@ impl Session {
                 buf
             }
         };
+        let vision_disabled_by_user = self.vision_authorized(p) && !self.view.has_screen;
         crate::engine::AskRuntime {
             session_key: (!self.view.session_id.is_empty()).then(|| self.view.session_id.clone()),
             capture_screen: !self.edit_mode
@@ -1446,11 +1447,13 @@ impl Session {
             precaptured_screen: (!self.edit_mode && !self.sensitive)
                 .then(|| self.precaptured_screen.clone())
                 .flatten(),
-            screen_text: (!self.edit_mode && !self.sensitive)
+            screen_text: (!self.edit_mode && !self.sensitive && !vision_disabled_by_user)
                 .then(|| self.precaptured_screen_text.clone())
                 .flatten(),
             allow_live_screen_text: !self.edit_mode
                 && !self.sensitive
+                && !vision_disabled_by_user
+                && self.previous.is_none()
                 && self.view.earlier.is_empty(),
             edit_mode: self.edit_mode,
             app_name: self.app_name.clone(),
@@ -2191,10 +2194,8 @@ impl Session {
                     return Ok(None);
                 }
                 self.park()?;
-                self.blank(s);
+                self.blank_with_targets(s, None, None, None, None, String::new(), Vec::new(), false);
                 self.history_id = Some(record.id);
-                self.precaptured_screen = None;
-                self.precaptured_screen_text = None;
                 self.view.is_blank = false;
                 self.view.label = summary_label(&record.source);
                 self.view.question = Some(record.source);
