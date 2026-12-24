@@ -2077,7 +2077,12 @@ impl Session {
             provider_config: m.provider_config(job),
             audio: None,
             weighted_terms: p.asr_hotwords_weighted(),
-            context: p.render_context_preview(),
+            // 文件转写/字幕生成不注入个人背景 context，防止静音/纯音乐段幻觉吐出个人资料（对齐主分支 transcription.rs:428）。
+            context: if matches!(job.source, crate::engine::Source::File(..)) {
+                String::new()
+            } else {
+                p.render_context_preview()
+            },
             bailian: p.bailian.clone(),
             bailian_vocab_ids: p.effective_bailian_vocab_ids(),
             language_hints: (job.page == Page::Transcript)
@@ -2337,6 +2342,20 @@ impl Session {
                     }
                     if let Some(err) = stream_err {
                         if *is_captions {
+                            // 开启静音自动断开时，空闲断流回到「等待语音」；连续无有效识别报错达上限则抛出错误避免死循环静默吞错。
+                            if let Some(gate) = self.silence.as_mut() {
+                                *reconnect_attempts += 1;
+                                if *reconnect_attempts > MAX_RECONNECT_ATTEMPTS {
+                                    return Err(err);
+                                }
+                                *proc = None;
+                                *connected_since = None;
+                                preroll.clear();
+                                gate.reset_silence();
+                                self.waiting_reported = true;
+                                out.waiting_for_voice = Some(true);
+                                return Ok(out);
+                            }
                             Self::reconnect_live(
                                 proc,
                                 req,
@@ -2381,6 +2400,19 @@ impl Session {
                         && let Err(err) = active.audio(pcm)
                     {
                         if *is_captions {
+                            if let Some(gate) = self.silence.as_mut() {
+                                *reconnect_attempts += 1;
+                                if *reconnect_attempts > MAX_RECONNECT_ATTEMPTS {
+                                    return Err(err);
+                                }
+                                *proc = None;
+                                *connected_since = None;
+                                preroll.clear();
+                                gate.reset_silence();
+                                self.waiting_reported = true;
+                                out.waiting_for_voice = Some(true);
+                                return Ok(out);
+                            }
                             Self::reconnect_live(
                                 proc,
                                 req,
@@ -2442,6 +2474,9 @@ impl Session {
             return Err("已取消识别".into());
         }
         if elapsed == 0 && !matches!(self.input, Input::DirectFile(_)) {
+            if matches!(self.input, Input::Live { is_captions: true, .. }) {
+                return Ok(Output::default());
+            }
             return Err("没有可识别的音频".into());
         }
         let (proc, _file, timeout) = match self.input {
@@ -2707,6 +2742,21 @@ struct FileRecognitionLimit {
 }
 
 pub(crate) const MAX_MEDIA_FILE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+pub(crate) const SUPPORTED_MEDIA_EXTENSIONS: [&str; 17] = [
+    "aac", "amr", "avi", "flac", "flv", "m4a", "mkv", "mov", "mp3", "mp4", "mpeg", "ogg", "opus",
+    "wav", "webm", "wma", "wmv",
+];
+
+pub(crate) fn is_supported_media_extension(path: &std::path::Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            SUPPORTED_MEDIA_EXTENSIONS
+                .iter()
+                .any(|allowed| allowed.eq_ignore_ascii_case(ext))
+        })
+}
 
 pub(crate) fn file_recognition_issue(
     path: &std::path::Path,

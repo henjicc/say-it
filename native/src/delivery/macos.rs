@@ -734,12 +734,71 @@ pub fn assistant(
     };
 
     if task == Task::Ask {
-        let is_sensitive = probe_target_mac(target).map_or(true, |c| c.is_sensitive);
+        // 零延迟立即开麦，后台线程并行抓取选区与敏感态；主流程提前退出时通过 Drop 守卫取消并回收线程。
+        let bg_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let job_cancel = job.cancel.clone();
+        let worker_stop = bg_stop.clone();
+        struct BgSelectionGuard {
+            stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+            handle: Option<std::thread::JoinHandle<(bool, String)>>,
+        }
+        impl BgSelectionGuard {
+            fn join(mut self) -> (bool, String) {
+                self.handle
+                    .take()
+                    .and_then(|h| h.join().ok())
+                    .unwrap_or((false, String::new()))
+            }
+        }
+        impl Drop for BgSelectionGuard {
+            fn drop(&mut self) {
+                self.stop.store(true, Ordering::Release);
+                if let Some(h) = self.handle.take() {
+                    let _ = h.join();
+                }
+            }
+        }
+        let bg_guard = BgSelectionGuard {
+            stop: bg_stop.clone(),
+            handle: std::thread::Builder::new()
+                .name("sayit-ask-selection".into())
+                .spawn(move || -> (bool, String) {
+                    if worker_stop.load(Ordering::Acquire) || job_cancel.load(Ordering::Acquire) {
+                        return (false, String::new());
+                    }
+                    if target_is_sensitive_app(target)
+                        || probe_target_mac(target).map_or(true, |c| c.is_sensitive)
+                    {
+                        return (true, String::new());
+                    }
+                    if let Ok(ax) =
+                        macos_native::accessibility_context(target.process, 12_000, false)
+                    {
+                        if ax.secure {
+                            return (true, String::new());
+                        }
+                        if let Some(sel) = ax.selected_text
+                            && !sel.trim().is_empty()
+                        {
+                            return (false, sel);
+                        }
+                    }
+                    if worker_stop.load(Ordering::Acquire) || job_cancel.load(Ordering::Acquire) {
+                        return (false, String::new());
+                    }
+                    let clip = macos_native::copy_selection_text(target.process)
+                        .ok()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_default();
+                    (false, clip)
+                })
+                .ok(),
+        };
+        let spoken = job.run()?;
+        let (is_sensitive, selected_text) = bg_guard.join();
         if is_sensitive {
             let _ = job.tx.send(Event::SensitiveSession);
         }
-        let selected_text = read_selection(target, is_sensitive);
-        let spoken = job.run()?;
         if spoken.trim().is_empty() {
             return Err("没有识别到语音".into());
         }
@@ -751,8 +810,23 @@ pub fn assistant(
             target.window as isize,
             quartz_cursor_pos(),
         );
+        let precaptured = screen.as_ref().and_then(|st| {
+            let allow = !is_sensitive
+                && !job.settings.context_blocked(&st.app_name)
+                && job
+                    .settings
+                    .service(Task::Ask)
+                    .is_some_and(|svc| job.settings.screen_vision_authorized(svc));
+            allow
+                .then(|| crate::context::capture_screen_data_url(st).ok().flatten())
+                .flatten()
+        });
         let insert = capture_verified_for_target(target);
-        let _ = job.tx.send(Event::AskTargets { screen, insert });
+        let _ = job.tx.send(Event::AskTargets {
+            screen,
+            insert,
+            precaptured,
+        });
         return Ok(Event::Assistant(crate::engine::intent::AssistantOutput::Ask(
             question,
         )));
@@ -827,13 +901,30 @@ pub fn assistant(
     }
     let _ = job.tx.send(Event::RawRecognized(selected.clone()));
     let (text, command) = Task::Edit.input(selected, spoken);
-    job.command = command;
+    if !check_editable {
+        let screen = crate::context::screen_target_from_hwnd(
+            target.window as isize,
+            quartz_cursor_pos(),
+        );
+        let _ = job.tx.send(Event::AskTargets {
+            screen,
+            insert: None,
+            precaptured: None,
+        });
+        return Ok(Event::Assistant(
+            crate::engine::intent::AssistantOutput::EditStream {
+                selection: text,
+                command,
+            },
+        ));
+    }
+    job.command = command.clone();
     let result = job.transform(Task::Edit, &text)?;
     let delivered = delivered_text(&result);
     if delivered.trim().is_empty() {
         return Err("模型没有返回文字".into());
     }
-    if check_editable && Target::foreground().is_some_and(|now| same_target_window(now, target)) {
+    if Target::foreground().is_some_and(|now| same_target_window(now, target)) {
         job.tx
             .send(Event::Processing(Stage::Output))
             .map_err(|e| e.to_string())?;
@@ -844,8 +935,22 @@ pub fn assistant(
             return Ok(Event::Complete(Ok(result)));
         }
     }
+    let insert = capture_verified_for_target(target);
+    let screen = crate::context::screen_target_from_hwnd(
+        target.window as isize,
+        quartz_cursor_pos(),
+    );
+    let _ = job.tx.send(Event::AskTargets {
+        screen,
+        insert,
+        precaptured: None,
+    });
     Ok(Event::Assistant(
-        crate::engine::intent::AssistantOutput::Definition(result),
+        crate::engine::intent::AssistantOutput::EditResult {
+            selection: text,
+            command,
+            text: result,
+        },
     ))
 }
 
@@ -1411,8 +1516,22 @@ pub fn run(
                 Some("edit" | "translate")
             );
             if is_edit_or_translate && selected_text.is_some() && !selection_unchanged() {
+                let screen = crate::context::screen_target_from_hwnd(
+                    target.window as isize,
+                    quartz_cursor_pos(),
+                );
+                let insert = capture_verified_for_target(target);
+                let _ = job.tx.send(Event::AskTargets {
+                    screen,
+                    insert,
+                    precaptured: None,
+                });
                 return Ok(Event::Assistant(
-                    crate::engine::intent::AssistantOutput::Definition(text),
+                    crate::engine::intent::AssistantOutput::EditResult {
+                        selection: selected_text.clone().unwrap_or_default(),
+                        command: raw_spoken.clone(),
+                        text,
+                    },
                 ));
             }
             (text, false)

@@ -421,7 +421,7 @@ fn desktop_app() -> AnyElement {
             return;
         }
         last_mic_scan.replace(Some(std::time::Instant::now()));
-        if s.busy.get_untracked().is_some() {
+        if s.busy.get_untracked().is_some() || s.meeting_state.get_untracked().is_some() {
             return;
         }
         spawn(async move {

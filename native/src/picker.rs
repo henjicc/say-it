@@ -553,20 +553,52 @@ impl Picker {
                 Ok(entries)
             }
             Self::Asr(usage) => Ok(s.prefs.with(|p| {
-                local_asr(s, usage)
+                // 字幕生成与文稿对齐（Page::Captions）仅列出支持逐字时间戳的模型；当前已选若不支持仍保留显示。
+                let require_word_timing =
+                    usage == Recognition::File && s.page.get() == Page::Captions;
+                let current_label = require_word_timing.then(|| p.asr_label(usage));
+                let local_enabled = !s.cloud_only();
+                let available = s.available();
+                let mut list: Vec<String> = SpeechModel::ALL
+                    .into_iter()
+                    .filter(|&m| {
+                        local_enabled
+                            && available.has(m)
+                            && (!require_word_timing
+                                || packs::Pack::Speech(m).manifest().word_timing())
+                    })
+                    .map(|m| m.title(usage).to_owned())
                     .chain(
                         p.offered_local_builtin_asr_models(usage)
                             .into_iter()
+                            .filter(|m| !require_word_timing || m.supports_alignment_timestamps)
                             .map(|m| m.label.clone()),
                     )
                     .chain(
                         p.offered_cloud_asr_models(usage)
                             .into_iter()
+                            .filter(|m| !require_word_timing || m.supports_alignment_timestamps)
                             .map(|m| m.label.clone()),
                     )
-                    .chain(p.custom_asr_choices(usage).into_iter().map(|c| c.label))
-                    .chain(p.plugin_choices(Some(usage)).map(|m| m.label))
-                    .collect()
+                    .chain(
+                        p.custom_asr_choices(usage)
+                            .into_iter()
+                            .filter(|c| !require_word_timing || c.supports_alignment_timestamps)
+                            .map(|c| c.label),
+                    )
+                    .chain(
+                        p.plugin_choices(Some(usage))
+                            .filter(|m| !require_word_timing || m.supports_alignment_timestamps)
+                            .map(|m| m.label),
+                    )
+                    .collect();
+                if let Some(cur) = current_label
+                    && !cur.is_empty()
+                    && !list.iter().any(|item| item == &cur)
+                {
+                    list.insert(0, cur);
+                }
+                list
             })),
             Self::SubtitleModel => {
                 // 实时字幕翻译不支持 Agent（ACP），仅在实时字幕翻译选择器中过滤 ACP 选项。

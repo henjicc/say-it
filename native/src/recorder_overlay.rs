@@ -1,7 +1,6 @@
 //! 跨平台原生会议录制条（复用 `sayit_overlay_core::recorder::Recorder`）。
 //! 显示实时录制时长、麦克风与系统声音双路电平、断开警告与停止按钮，支持拖动并记忆屏幕坐标。
 use crate::{
-    application::Page,
     overlay_host as host,
     state::{Activity, Studio},
 };
@@ -84,9 +83,9 @@ pub fn attach(s: Studio) {
                         host::post_if_started::<RecorderWindow>(Command::Hide);
                         continue;
                     }
-                    if s.busy.get_untracked() == Some((Page::Transcript, Activity::Mic)) {
+                    if s.meeting_state.get_untracked() == Some(Activity::Mic) {
                         STOPPED_FROM_OVERLAY.store(true, Ordering::Release);
-                        s.stop();
+                        s.stop_meeting();
                     }
                 }
                 RecorderAction::Moved { x, y } => {
@@ -98,7 +97,7 @@ pub fn attach(s: Studio) {
             }
         }
     });
-    let recording = computed(move || s.busy.get() == Some((Page::Transcript, Activity::Mic)));
+    let recording = computed(move || s.meeting_state.get() == Some(Activity::Mic));
     effect(move || {
         if s.exiting.get() {
             hide();

@@ -44,6 +44,7 @@ const ROUTES: [(Route, &str, &str); 4] = [
 #[derive(Clone, Copy)]
 pub struct Session {
     pub active: Signal<bool>,
+    pub starting: Signal<bool>,
     pub recording: Stored<bool>,
     pub sync: Signal<bool>,
     pub last_error: Signal<String>,
@@ -57,6 +58,7 @@ impl Session {
     pub fn new() -> Self {
         Self {
             active: signal(false),
+            starting: signal(false),
             recording: stored(false),
             sync: signal(false),
             last_error: signal(String::new()),
@@ -314,6 +316,9 @@ fn run_button(s: Studio) -> View {
     let t = theme();
     view().child(dynamic(move||{
         if s.interpreting.active.get(){
+            if s.interpreting.starting.get() {
+                return stop_button("正在启动…", 28., move || s.stop()).disabled(true);
+            }
             let stopping=s.status.with(|s|matches!(s.as_str(),"正在结束"|"正在收尾"));
             return stop_button(if stopping{"正在停止…"}else{"停止同传"},28.,move||s.stop()).disabled(stopping)
         }

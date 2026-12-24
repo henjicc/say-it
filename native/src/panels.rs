@@ -1580,7 +1580,8 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
                         move || s.prefs.with(|p| !p.disable_caption_format),
                         move || {
                             s.prefs
-                                .update(|p| p.disable_caption_format = !p.disable_caption_format)
+                                .update(|p| p.disable_caption_format = !p.disable_caption_format);
+                            s.reflow_file_documents();
                         },
                     ))
                     .when(pro, |v| {
@@ -1593,7 +1594,10 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
                                         (12, 32, 1),
                                         22,
                                         move || s.prefs.with(|p| p.line_width()),
-                                        move |n| s.prefs.update(|p| p.caption_width = Some(n)),
+                                        move |n| {
+                                            s.prefs.update(|p| p.caption_width = Some(n));
+                                            s.reflow_file_documents();
+                                        },
                                         1,
                                         |n| format!("{n} 字"),
                                     ))
@@ -1604,7 +1608,8 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
                                             s.prefs.update(|p| {
                                                 p.keep_caption_punctuation =
                                                     !p.keep_caption_punctuation
-                                            })
+                                            });
+                                            s.reflow_file_documents();
                                         },
                                     ))
                             },
@@ -1629,7 +1634,10 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
                             .child(switch(
                                 "本地规则",
                                 move || s.prefs.with(|p| p.media_rules),
-                                move || s.prefs.update(|p| p.media_rules = !p.media_rules),
+                                move || {
+                                    s.prefs.update(|p| p.media_rules = !p.media_rules);
+                                    s.reflow_file_documents();
+                                },
                             )),
                     )
                 },
@@ -1900,13 +1908,6 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
                         t.fg,
                     )),
                 )
-                .when(!pro, |v| {
-                    v.child(group("会议与纪要"))
-                        .child(dropdown(s, Picker::Asr(Recognition::File)))
-                        .child(dropdown(s, Picker::Microphone))
-                        .child(dropdown(s, Picker::Usage(Task::Summary)))
-                        .child(summary_style(s))
-                })
         }
         (Page::Transcript, _) => body
             .when(!pro, |v| {
@@ -1931,25 +1932,32 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
                 v.child(
                     row(
                         "录制会议",
-                        dynamic(move || match s.busy.get() {
-                            Some((Page::Transcript, Activity::Mic)) => view()
+                        dynamic(move || match s.meeting_state.get() {
+                            Some(Activity::Mic) => view()
                                 .flex_row()
                                 .gap(px(10.))
                                 .items_center()
                                 .child(
-                                    text(move || crate::application::short_clock(s.elapsed.get()))
-                                        .text_size(px(13.))
-                                        .text_color(rgb(t.muted)),
+                                    text(move || {
+                                        crate::application::short_clock(s.meeting_elapsed.get())
+                                    })
+                                    .text_size(px(13.))
+                                    .text_color(rgb(t.muted)),
                                 )
-                                .child(stop_button("停止录制", 28., move || s.stop())),
-                            Some((Page::Transcript, Activity::Preparing | Activity::Saving)) => {
-                                view().child(line(s.status.get(), 12., t.muted))
+                                .child(stop_button("停止录制", 28., move || s.stop_meeting())),
+                            Some(Activity::Preparing | Activity::Saving) => {
+                                view().child(line(s.meeting_status.get(), 12., t.muted))
                             }
-                            busy => button("开始录制", true, move || {
-                                s.start(Page::Transcript, Source::Live)
-                            })
-                            .h(px(28.))
-                            .disabled(busy.is_some()),
+                            _ => {
+                                let audio_busy = s.busy.get().is_some_and(|(_, act)| {
+                                    matches!(act, Activity::Mic | Activity::Preparing)
+                                });
+                                button("开始录制", true, move || {
+                                    s.start(Page::Transcript, Source::Live)
+                                })
+                                .h(px(28.))
+                                .disabled(audio_busy)
+                            }
                         }),
                     )
                     .tooltip(line(MEETING_HINT, 12., t.fg)),
@@ -2358,6 +2366,19 @@ pub fn primary(s: Studio, page: Page, tab: usize) -> AnyElement {
         } else {
             36.
         };
+        if page == Page::Transcript
+            && tab == 1
+            && let Some(act) = s.meeting_state.get()
+        {
+            return match act {
+                Activity::Preparing | Activity::Saving => view()
+                    .h(px(height))
+                    .items_center()
+                    .justify_center()
+                    .child(line(s.meeting_status.get(), 13., theme().muted)),
+                _ => stop_button("停止录制并转写", height, move || s.stop_meeting()),
+            };
+        }
         if let Some((owner, activity)) = s.busy.get() {
             if owner != page {
                 return view();
@@ -2374,7 +2395,6 @@ pub fn primary(s: Studio, page: Page, tab: usize) -> AnyElement {
                 Activity::Mic if owner == Page::Captions => "结束字幕",
                 Activity::Mic if owner == Page::Dictation => "结束听写",
                 Activity::Processing => "取消处理",
-                Activity::Mic if owner == Page::Transcript => "停止录制并转写",
                 Activity::Mic => "结束录音",
                 Activity::File => "取消转写",
             };

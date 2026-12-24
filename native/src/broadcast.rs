@@ -288,18 +288,15 @@ pub fn route(s: Studio) -> Memo<bool> {
         s.busy.get() == Some((Page::Captions, Activity::Mic)) || s.interpreting.sync.get()
     });
     effect(move || {
-        if (mode.get() == 1
-            || (s.page.get() == Page::Assistant
-                && s.tab.get() == 3
-                && s.prefs.with(|p| {
-                    p.interpret.route.obs()
-                        && (p.interpreters().next().is_some()
-                            || p.extensions.iter().any(|ext| {
-                                ext.models.iter().any(|m| m.category == "liveInterpret")
-                            }))
-                })))
-            && !o.requested.get_untracked()
-        {
+        // 只要启用了 OBS 字幕模式或同传 OBS 译音路由（含已装同传插件），即随应用启动本地 OBS 服务，无需先切进同传页。
+        let wants_obs_audio = s.prefs.with(|p| {
+            p.interpret.route.obs()
+                && (p.interpreters().next().is_some()
+                    || p.extensions.iter().any(|ext| {
+                        ext.models.iter().any(|m| m.category == "liveInterpret")
+                    }))
+        });
+        if (mode.get() == 1 || wants_obs_audio) && !o.requested.get_untracked() {
             o.requested.set(true)
         }
     });
@@ -498,13 +495,13 @@ fn endpoint(settings: &mut Settings, host: &str, port: &str) -> Result<(), Strin
         .ok()
         .filter(|v| *v != 0)
         .ok_or("端口必须在 1 到 65535 之间。")?;
-    if (settings.source.is_some() || settings.audio_source.is_some())
-        && (settings.host != host || settings.port != port)
-    {
-        return Err("请先在已连接的 OBS 上卸载测试版来源，再切换地址。".into());
-    }
+    let changed = settings.host != host || settings.port != port;
     settings.host = host.to_owned();
     settings.port = port;
+    if changed {
+        settings.source = None;
+        settings.audio_source = None;
+    }
     Ok(())
 }
 
@@ -1080,7 +1077,10 @@ mod tests {
             name: "example".into(),
             size: (800, 120),
         });
-        assert!(endpoint(&mut target, "127.0.0.1", "4455").is_err());
+        let before_key = target.account();
+        endpoint(&mut target, "127.0.0.1", "4455").unwrap();
+        assert_ne!(before_key, target.account());
+        assert!(target.source.is_none());
     }
     #[test]
     fn caption_style_preserves_order_and_translation_only_height() {

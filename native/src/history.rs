@@ -107,6 +107,8 @@ pub(crate) struct LearnedRule {
     pub scope_locked_app: bool,
     pub origin: String,
     pub active: bool,
+    #[serde(default)]
+    pub candidate: bool,
     pub evidence_count: u32,
     pub confirmed_count: u32,
     pub negative_count: u32,
@@ -126,6 +128,7 @@ impl Default for LearnedRule {
             scope_locked_app: false,
             origin: "observed".into(),
             active: true,
+            candidate: false,
             evidence_count: 1,
             confirmed_count: 1,
             negative_count: 0,
@@ -743,6 +746,7 @@ impl History {
                                         scope_locked_app: rule.scope_locked_app,
                                         origin: rule.origin.clone(),
                                         active: rule.active,
+                                        candidate: rule.candidate,
                                         evidence_count: rule.evidence_count,
                                         confirmed_count: rule.confirmed_count,
                                         negative_count: rule.negative_count,
@@ -1078,10 +1082,12 @@ impl History {
             merge_learned_rules_in_mem(
                 &mut rules,
                 record_id,
-                pairs,
+                pairs.clone(),
+                &pairs,
                 &app_name,
                 "manual",
                 true,
+                false,
                 created_at,
             );
             rules_opt = Some(rules);
@@ -1190,9 +1196,36 @@ impl History {
             merge_learned_rules_in_mem(
                 &mut rules,
                 record_id,
-                repeated_pairs,
+                repeated_pairs.clone(),
+                &candidate_pairs,
                 &app_name,
                 "observed",
+                true,
+                false,
+                created_at,
+            );
+            rules_dirty = true;
+        }
+        // 单次高置信观察同样落入 learned_rules 作为候选规则（candidate），展示在学习规则区供查看与管理。
+        let single_candidates: Vec<(String, String)> =
+            if allow_learning && eff_confidence == "high" && !candidate_pairs.is_empty() {
+                candidate_pairs
+                    .iter()
+                    .filter(|p| !repeated_pairs.contains(p))
+                    .cloned()
+                    .collect()
+            } else {
+                Vec::new()
+            };
+        if !single_candidates.is_empty() {
+            merge_learned_rules_in_mem(
+                &mut rules,
+                record_id,
+                single_candidates,
+                &candidate_pairs,
+                &app_name,
+                "observed",
+                false,
                 true,
                 created_at,
             );
@@ -1248,10 +1281,12 @@ impl History {
             merge_learned_rules_in_mem(
                 &mut rules,
                 id,
-                learned_pairs,
+                learned_pairs.clone(),
+                &learned_pairs,
                 &app_name,
                 "manual",
                 true,
+                false,
                 created_at,
             );
             rules_dirty = true;
@@ -1294,7 +1329,17 @@ impl History {
         let mut rules = self.learned.get_untracked();
         let mut rules_dirty = false;
         if !pairs.is_empty() {
-            merge_learned_rules_in_mem(&mut rules, id, pairs, &app_name, "manual", true, created_at);
+            merge_learned_rules_in_mem(
+                &mut rules,
+                id,
+                pairs.clone(),
+                &pairs,
+                &app_name,
+                "manual",
+                true,
+                false,
+                created_at,
+            );
             rules_dirty = true;
         }
         let upserts = vec![items[idx].clone()];
@@ -1389,21 +1434,28 @@ impl History {
         let cutoff = cutoff_ts(retention_days);
         self.learned.with_untracked(|learned| {
             self.items.with_untracked(|items| {
-                let mut seen = std::collections::HashSet::new();
-                // 凡已在 learned_rules 建档的记录（无论停用还是限应用），一律以 learned_rules 为唯一事实源，
-                // 防止停用或切换作用域后从 items 历史记录中僵尸复活。
+                // 凡已在 learned_rules 建档的记录（无论停用、候选还是限应用），一律以 learned_rules 为唯一事实源。
                 let seen_records: std::collections::HashSet<Uuid> =
                     learned.iter().filter_map(|r| r.record_id).collect();
-                let mut out = Vec::new();
+                // 优先级排序：confirmed_count DESC → 应用级优先于全局 → 长词优先 → 创建时间倒序。
+                let mut candidates: Vec<(u32, bool, usize, i64, Uuid, String, String)> = Vec::new();
                 for r in learned.iter().filter(|r| {
                     r.active
+                        && !r.candidate
                         && r.matches_app(app_name)
                         && (r.effective_ts() <= 0 || r.effective_ts() >= cutoff)
                 }) {
+                    let is_app_specific = r.scope != "global";
                     for pair in &r.pairs {
-                        if seen.insert(pair.0.clone()) {
-                            out.push((r.id, pair.0.clone(), pair.1.clone()));
-                        }
+                        candidates.push((
+                            r.confirmed_count,
+                            is_app_specific,
+                            pair.0.chars().count(),
+                            r.effective_ts(),
+                            r.id,
+                            pair.0.clone(),
+                            pair.1.clone(),
+                        ));
                     }
                 }
                 for e in items.iter().filter(|e| {
@@ -1414,10 +1466,31 @@ impl History {
                             || (!app_name.trim().is_empty()
                                 && e.app_name.eq_ignore_ascii_case(app_name.trim())))
                 }) {
+                    let is_app_specific = !e.app_name.trim().is_empty();
+                    let confirmed = u32::from(e.final_text_source == "manual");
                     for pair in &e.pairs {
-                        if seen.insert(pair.0.clone()) {
-                            out.push((e.id, pair.0.clone(), pair.1.clone()));
-                        }
+                        candidates.push((
+                            confirmed,
+                            is_app_specific,
+                            pair.0.chars().count(),
+                            e.created_at,
+                            e.id,
+                            pair.0.clone(),
+                            pair.1.clone(),
+                        ));
+                    }
+                }
+                candidates.sort_by(|a, b| {
+                    b.0.cmp(&a.0)
+                        .then_with(|| b.1.cmp(&a.1))
+                        .then_with(|| b.2.cmp(&a.2))
+                        .then_with(|| b.3.cmp(&a.3))
+                });
+                let mut seen = std::collections::HashSet::new();
+                let mut out = Vec::with_capacity(candidates.len());
+                for (_, _, _, _, id, before, after) in candidates {
+                    if seen.insert(before.clone()) {
+                        out.push((id, before, after));
                     }
                 }
                 out
@@ -1508,7 +1581,11 @@ impl History {
         }
         false
     }
-    fn remove_one(self, id: Uuid, message: Signal<String>) -> bool {
+    pub(crate) fn find_record(self, id: Uuid) -> Option<Record> {
+        self.items
+            .with_untracked(|items| items.iter().find(|r| r.id == id).cloned())
+    }
+    pub(crate) fn remove_one(self, id: Uuid, message: Signal<String>) -> bool {
         stop_history_playback();
         let mut items = self.items.get_untracked();
         let mut write = false;
@@ -1583,21 +1660,25 @@ fn merge_learned_rules_in_mem(
     rules: &mut Vec<LearnedRule>,
     record_id: Uuid,
     pairs: Vec<(String, String)>,
+    keep_pairs: &[(String, String)],
     app_name: &str,
     origin: &str,
     active: bool,
+    candidate: bool,
     created_at: i64,
 ) {
     if pairs.is_empty() {
         return;
     }
+    let norm_app = app_name.trim();
+    let target_scope = if norm_app.is_empty() { "global" } else { "app" };
     let mut stale_idx = 0;
     while stale_idx < rules.len() {
         let owned_by_record = rules[stale_idx].record_id == Some(record_id);
         let still_present = rules[stale_idx]
             .pairs
             .first()
-            .is_some_and(|p| pairs.contains(p));
+            .is_some_and(|p| keep_pairs.contains(p));
         if owned_by_record && !still_present {
             if rules[stale_idx].evidence_count <= 1 {
                 rules.remove(stale_idx);
@@ -1610,11 +1691,20 @@ fn merge_learned_rules_in_mem(
     }
     for (before, after) in pairs {
         let pair = (before, after);
-        if let Some(existing) = rules
-            .iter_mut()
-            .find(|r| r.pairs.len() == 1 && r.pairs[0] == pair)
-        {
-            existing.active = active;
+        // 按 (pair, scope, app_name) 独立匹配，避免全局与应用级互覆盖；且尊重用户已手动停用的规则，绝不静默复活。
+        if let Some(existing) = rules.iter_mut().find(|r| {
+            r.pairs.len() == 1
+                && r.pairs[0] == pair
+                && ((r.scope == "global" && target_scope == "global")
+                    || (r.scope == "app"
+                        && target_scope == "app"
+                        && r.app_name.trim().eq_ignore_ascii_case(norm_app)))
+        }) {
+            let manually_disabled = !existing.active && !existing.candidate;
+            if active && (!manually_disabled || origin == "manual") {
+                existing.active = true;
+                existing.candidate = false;
+            }
             existing.evidence_count = existing.evidence_count.saturating_add(1);
             if origin == "manual" {
                 existing.confirmed_count = existing.confirmed_count.saturating_add(1);
@@ -1625,16 +1715,13 @@ fn merge_learned_rules_in_mem(
                 id: Uuid::new_v4(),
                 record_id: Some(record_id),
                 pairs: vec![pair],
-                app_name: app_name.trim().to_owned(),
-                scope: if app_name.trim().is_empty() {
-                    "global".into()
-                } else {
-                    "app".into()
-                },
+                app_name: norm_app.to_owned(),
+                scope: target_scope.into(),
                 scope_locked_app: false,
                 origin: origin.into(),
                 active,
-                evidence_count: if origin == "observed" { 2 } else { 1 },
+                candidate,
+                evidence_count: if origin == "observed" && active { 2 } else { 1 },
                 confirmed_count: if origin == "manual" { 1 } else { 0 },
                 negative_count: 0,
                 created_at,
@@ -2289,7 +2376,13 @@ fn learning(s: Studio) -> View {
                     } else {
                         "当前应用".to_owned()
                     };
-                    let status_label = if r.active { "生效中" } else { "已停用" };
+                    let status_label = if r.active {
+                        "生效中"
+                    } else if r.candidate {
+                        "候选"
+                    } else {
+                        "已停用"
+                    };
                     let meta = format!("{scope_label} · {} 次 · {status_label}", r.evidence_count.max(1));
                     let hotword = r.hotword_suggestion().map(str::to_owned);
                     rules_view.push((
@@ -2414,7 +2507,9 @@ fn learning(s: Studio) -> View {
                                 if let Some(r) = rules.iter_mut().find(|r| r.id == id) {
                                     r.active = next_active;
                                     if next_active {
+                                        r.candidate = false;
                                         r.negative_count = 0;
+                                        r.confirmed_count = r.confirmed_count.saturating_add(1);
                                     }
                                     if s.history.save_learned(&rules, true, s.message) {
                                         s.history.learned.set(rules);
@@ -2793,6 +2888,7 @@ fn article(s: Studio, record: Record, draft: Draft) -> View {
 }
 
 pub fn page(s: Studio) -> View {
+    cleanup(stop_history_playback);
     let t = theme();
     let search = signal(String::new());
     let draft = Draft {

@@ -117,6 +117,15 @@ pub(crate) enum LocalResolution {
 pub enum AssistantOutput {
     Definition(String),
     Ask(String),
+    EditStream {
+        selection: String,
+        command: String,
+    },
+    EditResult {
+        selection: String,
+        command: String,
+        text: String,
+    },
     Review {
         tab: usize,
         text: String,

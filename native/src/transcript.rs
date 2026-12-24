@@ -586,7 +586,11 @@ fn export_menu(
                             )
                         })
                 })
-                .when(!summary.get() && !doc.track().is_empty(), |v| {
+                .when(
+                    !summary.get()
+                        && !doc.track().is_empty()
+                        && doc.recording.with(|r| r.has_alignment_timestamps),
+                    |v| {
                     v.child(view().h(px(1.)).my(px(6.)).bg(rgb(t.line)))
                         .child(line("字幕格式", 11., t.subtle).ml(px(8.)).my(px(4.)))
                         .child(
@@ -773,15 +777,22 @@ fn merge_same_speaker_cues(cues: Vec<application::Cue>) -> Vec<application::Cue>
     let mut merged: Vec<application::Cue> = Vec::with_capacity(cues.len());
     for cue in cues {
         let should_merge = merged.last().is_some_and(|prev| {
-            prev.speaker.is_some()
-                && prev.speaker == cue.speaker
+            prev.speaker == cue.speaker
                 && cue.start.saturating_sub(prev.end) < 3_000
                 && prev.text.chars().count() + cue.text.chars().count() < 180
         });
         if should_merge
             && let Some(prev) = merged.last_mut()
         {
-            if !prev.text.is_empty() && !cue.text.is_empty() {
+            let needs_space = prev.text.chars().last().is_some_and(|c| {
+                c.is_ascii_alphanumeric()
+                    || matches!(c, ',' | '.' | '!' | '?' | ';' | ':' | ')' | ']')
+            }) && cue
+                .text
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '(' | '[' | '"'));
+            if needs_space {
                 prev.text.push(' ');
             }
             prev.text.push_str(&cue.text);
@@ -1024,18 +1035,26 @@ fn dialogue_rows(s: Studio, query: Signal<String>, player: Option<Transport>) ->
             let cues = visible.get();
             let all_speakers = speakers.get();
             let name_map = names.get();
+            let starts: std::rc::Rc<Vec<u64>> =
+                std::rc::Rc::new(cues.iter().map(|c| c.start).collect());
+            let active_idx = computed(move || {
+                player.and_then(|p| {
+                    if !p.playing.get() {
+                        return None;
+                    }
+                    let pos = p.position.get();
+                    // 按 start - 120ms 匹配最后到达的段落，句间短静默不闪烁熄灭。
+                    starts.iter().rposition(|&s| pos.saturating_add(120) >= s)
+                })
+            });
             view()
                 .gap(px(10.))
                 .when(cues.is_empty(), |v| {
                     v.child(line("没有匹配的发言段落", 12., t.muted).text_center().mt(px(48.)))
                 })
-                .children(cues.into_iter().map(move |cue| {
+                .children(cues.into_iter().enumerate().map(move |(idx, cue)| {
                     let at = cue.start;
-                    let playing = move || {
-                        player.is_some_and(|p| {
-                            p.playing.get() && p.position.get() >= at && p.position.get() < cue.end
-                        })
-                    };
+                    let playing = move || active_idx.get() == Some(idx);
                     let play = move || {
                         if let Some(p) = player {
                             p.play_from(at)

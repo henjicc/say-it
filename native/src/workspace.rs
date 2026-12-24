@@ -476,11 +476,17 @@ pub(super) fn select_tab(s: Studio, tab: usize) {
         return;
     }
     if s.page.get_untracked() == Captions
-        && tab != 0
         && s.busy.get_untracked() != Some((Captions, Activity::Mic))
         && !s.interpreting.sync.get_untracked()
     {
-        s.floating.set(false);
+        let keep_preview = if s.layout.get_untracked() == Layout::Pro {
+            matches!(tab, 1 | 3 | 4 | 5 | 6)
+        } else {
+            tab == 1
+        };
+        if !keep_preview {
+            s.floating.set(false);
+        }
     }
     if s.busy.get_untracked().is_none() {
         s.trying.set(false);
@@ -2599,7 +2605,7 @@ pub fn recorder(s: Studio) -> View {
                 }),
         )
         .child(
-            text(move || application::short_clock(s.elapsed.get()))
+            text(move || application::short_clock(s.meeting_elapsed.get()))
                 .font_family(FONT)
                 .text_size(px(13.))
                 .font_weight(FontWeight::SEMIBOLD)
@@ -2613,8 +2619,8 @@ pub fn recorder(s: Studio) -> View {
         ))
         .child(
             action("停止录制", move || {
-                if s.busy.get_untracked() == Some((Transcript, Activity::Mic)) {
-                    s.stop()
+                if s.meeting_state.get_untracked() == Some(Activity::Mic) {
+                    s.stop_meeting()
                 }
             })
             .px(px(0.))
@@ -2650,7 +2656,7 @@ fn meeting_bar(s: Studio) -> View {
                 .bind_opacity(&pulse),
         )
         .child(
-            text(move || application::short_clock(s.elapsed.get()))
+            text(move || application::short_clock(s.meeting_elapsed.get()))
                 .font_family(MONO_FONT)
                 .text_size(px(13.))
                 .font_weight(FontWeight::SEMIBOLD)
@@ -2666,13 +2672,13 @@ fn meeting_bar(s: Studio) -> View {
             .min_w(px(0.))
             .truncate(),
         )
-        .child(stop_button("停止并转写", 28., move || s.stop()))
+        .child(stop_button("停止并转写", 28., move || s.stop_meeting()))
 }
 
 fn empty_media(s: Studio, page: Page, tab: usize) -> View {
     let t = theme();
     let edit = page == Captions && tab == 2;
-    let recording = page == Transcript && s.busy.get() == Some((page, Activity::Mic));
+    let recording = page == Transcript && s.meeting_state.get() == Some(Activity::Mic);
     let hint = match (page, tab) {
         (Captions, 2) => "导入已有 SRT / VTT 字幕直接精修",
         (Captions, _) => "选择音视频后即可生成带时间轴的 SRT / VTT 字幕",
@@ -2748,22 +2754,23 @@ fn stage(s: Studio, page: Page, inline: bool, tab: usize) -> View {
             && !doc.has_previous()
             && !doc.can_revert(false) && !doc.can_revert(true)
             && !s.busy.get().is_some_and(|v| v.0 == page)
+            && !(page == Transcript && s.meeting_state.get().is_some())
     });
     view().flex_1().child(dynamic(move || {
         let live = page == Captions && tab == 1 && !inline;
         if page == Transcript
             && matches!(
-                s.busy.get(),
-                Some((Transcript, Activity::Preparing | Activity::Saving))
+                s.meeting_state.get(),
+                Some(Activity::Preparing | Activity::Saving)
             )
         {
             return view().flex_1().items_center().justify_center().child(line(
-                s.status.get(),
+                s.meeting_status.get(),
                 13.,
                 theme().subtle,
             ));
         }
-        if page == Transcript && s.busy.get() == Some((page, Activity::Mic)) {
+        if page == Transcript && s.meeting_state.get() == Some(Activity::Mic) {
             return view()
                 .flex_1()
                 .flex_col()

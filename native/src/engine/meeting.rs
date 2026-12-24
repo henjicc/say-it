@@ -9,7 +9,8 @@ use std::{
 const RATE: usize = TARGET_SAMPLE_RATE as usize;
 const HOLD: usize = RATE / 5;
 const HEADER_SYNC_SAMPLES: usize = RATE * 5;
-const LIMIT: usize = 12 * 3600 * RATE;
+// 按 4 GB WAV RIFF 上限收口，预留 1 MiB 尾帧与重采样刷出余量（16kHz PCM16 约 37 小时）。
+const LIMIT: usize = ((u32::MAX as usize) - WAV_HEADER_BYTES - 1024 * 1024) / 2;
 const MIX_BLOCK: usize = 4096;
 const WAV_HEADER_BYTES: usize = 44;
 type Writer = WavWriter<BufWriter<File>>;
@@ -200,11 +201,11 @@ impl Job {
         let mut warnings = Vec::new();
         let labels = ["麦克风", "系统音频"];
         let loop_result = (|| -> Result<(), String> {
-            self.send(Event::Recording)?;
+            self.send(Event::MeetingRecording)?;
             while !stopped() {
                 let now = samples(start.elapsed());
                 if now >= LIMIT {
-                    warnings.push("会议已达到 12 小时录制上限，已自动结束".to_string());
+                    warnings.push("会议录音已达到 4 GB WAV 文件上限，已自动结束".to_string());
                     break;
                 }
                 let mut levels = [None; 2];
@@ -217,7 +218,7 @@ impl Job {
                         Err(e) => {
                             streams[track_idx].take();
                             let message = format!("{}停止录制：{e}", labels[track_idx]);
-                            self.send(Event::Notice(message.clone()))?;
+                            self.send(Event::MeetingNotice(message.clone()))?;
                             warnings.push(message);
                         }
                     }
@@ -229,7 +230,7 @@ impl Job {
                 std::thread::sleep(Duration::from_millis(50));
             }
             drop(streams);
-            self.send(Event::Saving)?;
+            self.send(Event::MeetingSaving)?;
             for (track_idx, mut input) in inputs.into_iter().enumerate() {
                 if let Err(e) = tracks[track_idx].read_capture(start, &mut input, true) {
                     let message = format!("{}停止录制：{e}", labels[track_idx]);

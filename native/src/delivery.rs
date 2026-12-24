@@ -1023,7 +1023,11 @@ impl Anchor {
 #[derive(Clone)]
 pub struct Previous {
     #[cfg(windows)]
-    start: Anchor,
+    target: Target,
+    #[cfg(windows)]
+    start: Option<Anchor>,
+    #[cfg(windows)]
+    text: String,
     #[cfg(windows)]
     length: i32,
     #[cfg(windows)]
@@ -1047,7 +1051,7 @@ impl Previous {
         })
     }
     #[cfg(windows)]
-    fn new(start: Anchor, text: &str, paste: bool) -> Option<Self> {
+    fn new(target: Target, start: Option<Anchor>, text: &str, paste: bool) -> Option<Self> {
         use sha2::{Digest, Sha256};
         let pasted;
         let text = if paste {
@@ -1061,7 +1065,9 @@ impl Previous {
             return None;
         }
         Some(Self {
+            target,
             start,
+            text: text.to_owned(),
             length: length as i32,
             digest: Sha256::digest(text.as_bytes()).into(),
         })
@@ -1069,9 +1075,12 @@ impl Previous {
     #[cfg(windows)]
     fn matches(&self, anchor: &Anchor, text: &str) -> bool {
         use sha2::{Digest, Sha256};
-        self.start.target.same_window(anchor.target)
-            && self.start.field == anchor.field
-            && self.start.offset == anchor.offset
+        let Some(start) = &self.start else {
+            return false;
+        };
+        start.target.same_window(anchor.target)
+            && start.field == anchor.field
+            && start.offset == anchor.offset
             && self.digest == <[u8; 32]>::from(Sha256::digest(text.as_bytes()))
     }
     #[cfg(windows)]
@@ -1081,9 +1090,12 @@ impl Previous {
         field: &IUIAutomationElement,
         caret: &Selection,
     ) -> Result<Selection, &'static str> {
+        let Some(start) = &self.start else {
+            return Err(NO_SELECTION);
+        };
         if !caret.text.is_empty()
-            || !target.same_window(self.start.target)
-            || runtime_id(field).as_ref() != Some(&self.start.field)
+            || !target.same_window(start.target)
+            || runtime_id(field).as_ref() != Some(&start.field)
         {
             return Err(NO_SELECTION);
         }
@@ -1113,9 +1125,8 @@ impl Previous {
     }
 }
 #[cfg(windows)]
-fn remember(job: &Job, anchor: Option<Anchor>, text: &str) -> Result<(), String> {
-    if let Some(previous) = anchor.and_then(|start| Previous::new(start, text, job.settings.paste))
-    {
+fn remember(job: &Job, target: Target, anchor: Option<Anchor>, text: &str) -> Result<(), String> {
+    if let Some(previous) = Previous::new(target, anchor, text, job.settings.paste) {
         job.tx
             .send(Event::Delivered(Some(previous)))
             .map_err(|e| e.to_string())?;
@@ -1267,6 +1278,69 @@ fn capture_selection_via_clipboard(target: Target, cancel: &crate::cancellation:
 }
 
 #[cfg(windows)]
+fn send_shift_left_steps(steps: usize) -> bool {
+    use windows_nsh::Win32::UI::Input::KeyboardAndMouse::{KEYEVENTF_EXTENDEDKEY, VK_LEFT};
+    if steps == 0 || steps > 1000 {
+        return false;
+    }
+    let make_key = |vk, flags| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: vk,
+                dwExtraInfo: crate::windows_native::INTERNAL_EXTRA_INFO,
+                dwFlags: flags,
+                ..Default::default()
+            },
+        },
+    };
+    let shift_down = [make_key(VK_SHIFT, Default::default())];
+    if unsafe { SendInput(&shift_down, size_of::<INPUT>() as i32) } != 1 {
+        return false;
+    }
+    let mut ok = true;
+    let mut remaining = steps;
+    while remaining > 0 {
+        let batch = remaining.min(32);
+        let mut events = Vec::with_capacity(batch * 2);
+        for _ in 0..batch {
+            events.push(make_key(VK_LEFT, KEYEVENTF_EXTENDEDKEY));
+            events.push(make_key(VK_LEFT, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP));
+        }
+        let sent = unsafe { SendInput(&events, size_of::<INPUT>() as i32) } as usize;
+        if sent != events.len() {
+            ok = false;
+            break;
+        }
+        remaining -= batch;
+    }
+    let shift_up = [make_key(VK_SHIFT, KEYEVENTF_KEYUP)];
+    let _ = unsafe { SendInput(&shift_up, size_of::<INPUT>() as i32) };
+    ok
+}
+
+#[cfg(windows)]
+fn send_right_collapse() {
+    use windows_nsh::Win32::UI::Input::KeyboardAndMouse::{KEYEVENTF_EXTENDEDKEY, VK_RIGHT};
+    let make_key = |flags| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: VK_RIGHT,
+                dwExtraInfo: crate::windows_native::INTERNAL_EXTRA_INFO,
+                dwFlags: flags,
+                ..Default::default()
+            },
+        },
+    };
+    let events = [
+        make_key(KEYEVENTF_EXTENDEDKEY),
+        make_key(KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP),
+    ];
+    let _ = unsafe { SendInput(&events, size_of::<INPUT>() as i32) };
+}
+
+#[cfg(windows)]
 pub fn assistant(
     mut job: Job,
     target: Target,
@@ -1282,28 +1356,71 @@ pub fn assistant(
     let cancelled = || job.cancel.load(Ordering::Acquire);
 
     if task == Task::Ask {
-        // 提问允许在只读网页/PDF/Electron 等非输入区域抓选区：优先 UIA，取不到则退回瞬态 Ctrl+C。
-        let uia_probe = probe_target_uia(target).ok();
-        let is_sensitive = uia_probe.as_ref().is_some_and(|(check, _)| check.is_sensitive);
+        // 零延迟立即开麦，后台线程并行抓取选区与敏感态；若主流程提前失败或取消，Drop 守卫立即终止并回收线程。
+        let bg_cancel = std::sync::Arc::new(crate::cancellation::CancellationFlag::new(false));
+        let job_cancel = job.cancel.clone();
+        let worker_cancel = bg_cancel.clone();
+        struct BgSelectionGuard {
+            cancel: std::sync::Arc<crate::cancellation::CancellationFlag>,
+            handle: Option<std::thread::JoinHandle<(bool, String)>>,
+        }
+        impl BgSelectionGuard {
+            fn join(mut self) -> (bool, String) {
+                self.handle
+                    .take()
+                    .and_then(|h| h.join().ok())
+                    .unwrap_or((false, String::new()))
+            }
+        }
+        impl Drop for BgSelectionGuard {
+            fn drop(&mut self) {
+                self.cancel.store(true, Ordering::Release);
+                if let Some(h) = self.handle.take() {
+                    let _ = h.join();
+                }
+            }
+        }
+        let bg_guard = BgSelectionGuard {
+            cancel: bg_cancel.clone(),
+            handle: std::thread::Builder::new()
+                .name("sayit-ask-selection".into())
+                .spawn(move || -> (bool, String) {
+                    if worker_cancel.load(Ordering::Acquire)
+                        || job_cancel.load(Ordering::Acquire)
+                    {
+                        return (false, String::new());
+                    }
+                    let uia_probe = probe_target_uia(target).ok();
+                    let is_sensitive =
+                        uia_probe.as_ref().is_some_and(|(check, _)| check.is_sensitive);
+                    if is_sensitive {
+                        return (true, String::new());
+                    }
+                    let uia_selected = uia_probe
+                        .as_ref()
+                        .and_then(|(_, session)| session.as_ref())
+                        .and_then(|(_, field, _)| Selection::read(field).ok())
+                        .map(|s| s.text)
+                        .unwrap_or_default();
+                    let selected = if !uia_selected.trim().is_empty() {
+                        uia_selected
+                    } else if worker_cancel.load(Ordering::Acquire)
+                        || job_cancel.load(Ordering::Acquire)
+                    {
+                        String::new()
+                    } else {
+                        capture_selection_via_clipboard(target, &worker_cancel)
+                            .unwrap_or_default()
+                    };
+                    (false, selected)
+                })
+                .ok(),
+        };
+        let spoken = job.run()?;
+        let (is_sensitive, selected_text) = bg_guard.join();
         if is_sensitive {
             let _ = job.tx.send(Event::SensitiveSession);
         }
-        let uia_selected = if is_sensitive {
-            String::new()
-        } else {
-            uia_probe
-                .as_ref()
-                .and_then(|(_, session)| session.as_ref())
-                .and_then(|(_, field, _)| Selection::read(field).ok())
-                .map(|s| s.text)
-                .unwrap_or_default()
-        };
-        let selected_text = if !uia_selected.trim().is_empty() || is_sensitive {
-            uia_selected
-        } else {
-            capture_selection_via_clipboard(target, &job.cancel).unwrap_or_default()
-        };
-        let spoken = job.run()?;
         if spoken.trim().is_empty() {
             return Err("没有识别到语音".into());
         }
@@ -1313,8 +1430,23 @@ pub fn assistant(
         let (question, _) = Task::Ask.input(selected_text, spoken);
         let screen =
             crate::context::screen_target_from_hwnd(target.window as isize, current_cursor_pos());
+        let precaptured = screen.as_ref().and_then(|st| {
+            let allow = !is_sensitive
+                && !job.settings.context_blocked(&st.app_name)
+                && job
+                    .settings
+                    .service(Task::Ask)
+                    .is_some_and(|svc| job.settings.screen_vision_authorized(svc));
+            allow
+                .then(|| crate::context::capture_screen_data_url(st).ok().flatten())
+                .flatten()
+        });
         let insert = capture_verified_for_target(target);
-        let _ = job.tx.send(Event::AskTargets { screen, insert });
+        let _ = job.tx.send(Event::AskTargets {
+            screen,
+            insert,
+            precaptured,
+        });
         return Ok(Event::Assistant(engine::intent::AssistantOutput::Ask(
             question,
         )));
@@ -1345,13 +1477,13 @@ pub fn assistant(
         job.tx
             .send(Event::Processing(engine::Stage::Output))
             .map_err(|e| e.to_string())?;
-        if deliver_or_fallback(&job, target, &result, false)? {
-            remember(&job, anchor, delivered_text(&result))?;
+        if deliver_or_fallback(&job, target, &result, false)? && track {
+            remember(&job, target, anchor, delivered_text(&result))?;
         }
         return Ok(Event::Complete(Ok(result)));
     }
 
-    // Task::Edit：优先读 UIA 选区/上次输入锚点；网页/Electron/PDF 或只读文档退回 Ctrl+C 抓选区并在无法回填时展示在回答窗。
+    // Task::Edit：优先读 UIA 选区/上次输入锚点；网页/Electron/PDF 或无 TextPattern 编辑器走 Ctrl+C 与 Shift+Left 回选，只读场景流式展示到回答窗。
     let uia_probe = probe_target_uia(target).ok();
     let check_editable = uia_probe
         .as_ref()
@@ -1381,8 +1513,13 @@ pub fn assistant(
         });
 
     if !has_uia_editable_selection && !has_prior_anchor {
-        let clip_selected = capture_selection_via_clipboard(target, &job.cancel)
-            .ok_or_else(|| NO_SELECTION.to_owned())?;
+        let initial_clip = capture_selection_via_clipboard(target, &job.cancel);
+        let reselect_prev = (initial_clip.is_none() && check_editable)
+            .then(|| previous.as_ref().filter(|p| p.target.same_window(target)))
+            .flatten();
+        if initial_clip.is_none() && reselect_prev.is_none() {
+            return Err(NO_SELECTION.into());
+        }
         let spoken = job.run()?;
         if spoken.trim().is_empty() {
             return Err("没有识别到语音".into());
@@ -1390,26 +1527,90 @@ pub fn assistant(
         if cancelled() {
             return Err("已取消处理".into());
         }
+        let clip_selected = if let Some(sel) = initial_clip {
+            sel
+        } else if let Some(prev) = reselect_prev {
+            // 说完松开修饰键后再回选上次输入，避免与按住说话热键冲突；失败或内容不符时仅在仍属原窗口时收拢选区。
+            if !Target::foreground().is_some_and(|now| now.same_window(target)) {
+                return Err(MOVED.into());
+            }
+            let expected = prev.text.replace("\r\n", "\n").replace('\r', "\n");
+            let steps = expected.chars().count();
+            if steps == 0 || steps > 1000 || target.wait_ready(&job.cancel).is_err() {
+                return Err(MOVED.into());
+            }
+            let sent_all = send_shift_left_steps(steps);
+            std::thread::sleep(Duration::from_millis(60 + (steps as u64 / 4).min(200)));
+            let readback = if sent_all {
+                capture_selection_via_clipboard(target, &job.cancel)
+                    .unwrap_or_default()
+                    .replace("\r\n", "\n")
+                    .replace('\r', "\n")
+            } else {
+                String::new()
+            };
+            if sent_all && readback == expected {
+                readback
+            } else {
+                if Target::foreground().is_some_and(|now| now.same_window(target)) {
+                    send_right_collapse();
+                }
+                return Err(MOVED.into());
+            }
+        } else {
+            return Err(NO_SELECTION.into());
+        };
         let _ = job.tx.send(Event::RawRecognized(clip_selected.clone()));
         let (text, command) = Task::Edit.input(clip_selected, spoken);
-        job.command = command;
+        if !check_editable {
+            let screen = crate::context::screen_target_from_hwnd(
+                target.window as isize,
+                current_cursor_pos(),
+            );
+            let _ = job.tx.send(Event::AskTargets {
+                screen,
+                insert: None,
+                precaptured: None,
+            });
+            return Ok(Event::Assistant(
+                engine::intent::AssistantOutput::EditStream {
+                    selection: text,
+                    command,
+                },
+            ));
+        }
+        job.command = command.clone();
         let result = job.transform(Task::Edit, &text)?;
         let delivered = delivered_text(&result);
         if delivered.trim().is_empty() {
             return Err("模型没有返回文字".into());
         }
-        if check_editable && Target::foreground().is_some_and(|now| now.same_window(target)) {
+        if Target::foreground().is_some_and(|now| now.same_window(target)) {
             job.tx
                 .send(Event::Processing(engine::Stage::Output))
                 .map_err(|e| e.to_string())?;
             if deliver_or_fallback(&job, target, delivered, false)? {
+                if track {
+                    remember(&job, target, None, delivered)?;
+                }
                 return Ok(Event::Complete(Ok(result)));
             }
         }
-        // 只读网页/PDF 或焦点已切换时，直接在回答窗展示编辑/翻译结果，对齐主分支。
-        return Ok(Event::Assistant(engine::intent::AssistantOutput::Definition(
-            result,
-        )));
+        let screen =
+            crate::context::screen_target_from_hwnd(target.window as isize, current_cursor_pos());
+        let insert = capture_verified_for_target(target);
+        let _ = job.tx.send(Event::AskTargets {
+            screen,
+            insert,
+            precaptured: None,
+        });
+        return Ok(Event::Assistant(
+            engine::intent::AssistantOutput::EditResult {
+                selection: text,
+                command,
+                text: result,
+            },
+        ));
     }
 
     let session = session.ok_or(NO_SELECTION)?;
@@ -1443,7 +1644,7 @@ pub fn assistant(
     }
     let _ = job.tx.send(Event::RawRecognized(source.text.clone()));
     let (text, command) = Task::Edit.input(source.text.clone(), spoken);
-    job.command = command;
+    job.command = command.clone();
     let result = job.transform(Task::Edit, &text)?;
     let delivered = delivered_text(&result);
     if delivered.trim().is_empty() {
@@ -1496,14 +1697,29 @@ pub fn assistant(
     };
     match write() {
         Ok(()) => {
-            remember(&job, anchor, delivered)?;
+            if track {
+                remember(&job, target, anchor, delivered)?;
+            }
             Ok(Event::Complete(Ok(result)))
         }
         Err(_) => {
-            // 编辑期间选区已变更或无法原位写回时，降级展示到回答窗，对齐主分支。
-            Ok(Event::Assistant(engine::intent::AssistantOutput::Definition(
-                result,
-            )))
+            let screen = crate::context::screen_target_from_hwnd(
+                target.window as isize,
+                current_cursor_pos(),
+            );
+            let insert = capture_verified_for_target(target);
+            let _ = job.tx.send(Event::AskTargets {
+                screen,
+                insert,
+                precaptured: None,
+            });
+            Ok(Event::Assistant(
+                engine::intent::AssistantOutput::EditResult {
+                    selection: text,
+                    command,
+                    text: result,
+                },
+            ))
         }
     }
 }
@@ -2183,9 +2399,23 @@ pub fn run(
                 Some("edit" | "translate")
             );
             if is_edit_or_translate && selected.is_some() && valid_field().is_none() {
-                return Ok(Event::Assistant(engine::intent::AssistantOutput::Definition(
-                    text,
-                )));
+                let screen = crate::context::screen_target_from_hwnd(
+                    target.window as isize,
+                    current_cursor_pos(),
+                );
+                let insert = capture_verified_for_target(target);
+                let _ = job.tx.send(Event::AskTargets {
+                    screen,
+                    insert,
+                    precaptured: None,
+                });
+                return Ok(Event::Assistant(
+                    engine::intent::AssistantOutput::EditResult {
+                        selection: selected.map(|s| s.text.clone()).unwrap_or_default(),
+                        command: raw_spoken.clone(),
+                        text,
+                    },
+                ));
             }
             (text, false)
         }
@@ -2212,7 +2442,22 @@ pub fn run(
                 let insert = matched()
                     .and_then(|field| capture_verified_from_field(target, &field, selection.as_ref()))
                     .or_else(|| capture_verified_for_target(target));
-                let _ = job.tx.send(Event::AskTargets { screen, insert });
+                let precaptured = screen.as_ref().and_then(|st| {
+                    let allow = !target_is_sensitive
+                        && !job.settings.context_blocked(&st.app_name)
+                        && job
+                            .settings
+                            .service(engine::Task::Ask)
+                            .is_some_and(|svc| job.settings.screen_vision_authorized(svc));
+                    allow
+                        .then(|| crate::context::capture_screen_data_url(st).ok().flatten())
+                        .flatten()
+                });
+                let _ = job.tx.send(Event::AskTargets {
+                    screen,
+                    insert,
+                    precaptured,
+                });
             }
             return Ok(Event::Assistant(result));
         }
@@ -2290,8 +2535,8 @@ pub fn run(
             // 仅校验窗口存活、前台仍为目标窗口且非敏感框，避免微信/Electron 无 UIA ValuePattern 导致必败。
             std::thread::sleep(Duration::from_millis(100));
             let submit = !target_is_sensitive && valid_window();
-            if !submit {
-                remember(job, anchor, delivered)?;
+            if !submit && track {
+                remember(job, target, anchor, delivered)?;
             }
             if !submit || target.deliver(job, &return_events()).is_err() {
                 let _ = job.tx.send(Event::AutoEnterFailed);
@@ -2300,7 +2545,9 @@ pub fn run(
                     .map_err(|e| e.to_string())?;
             }
         } else {
-            remember(job, anchor, delivered)?;
+            if track {
+                remember(job, target, anchor, delivered)?;
+            }
             if let Some((field_runtime_id, prefix, suffix)) = observe_snapshot
                 && !delivered.trim().is_empty()
             {
@@ -3532,8 +3779,8 @@ mod tests {
             field: vec![3, 1],
             offset: 4,
         };
-        let previous = Previous::new(start.clone(), "文字🎤\r\n", false).unwrap();
-        let pasted = Previous::new(start.clone(), "文字🎤\n", true).unwrap();
+        let previous = Previous::new(start.target, Some(start.clone()), "文字🎤\r\n", false).unwrap();
+        let pasted = Previous::new(start.target, Some(start.clone()), "文字🎤\n", true).unwrap();
         assert!(pasted.matches(&start, "文字🎤\r\n"));
         assert!(!pasted.matches(&start, "文字🎤"));
         assert!(previous.matches(&start, "文字🎤"));
@@ -3543,7 +3790,7 @@ mod tests {
         start.offset -= 1;
         start.field[1] += 1;
         assert!(!previous.matches(&start, "文字🎤"));
-        assert!(Previous::new(start, &"字".repeat(1001), false).is_none());
+        assert!(Previous::new(start.target, Some(start), &"字".repeat(1001), false).is_none());
     }
     #[test]
     fn assistant_keeps_voice_instructions_separate_from_selected_text() {

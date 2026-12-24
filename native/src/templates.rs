@@ -442,23 +442,41 @@ impl Assistant {
         self.system_with_web(task, command, false)
     }
     pub fn system_with_web(&self, task: Task, command: &str, web_search: bool) -> String {
+        self.system_for_ask(task, command, web_search, false)
+    }
+    pub fn system_for_ask(
+        &self,
+        task: Task,
+        command: &str,
+        web_search: bool,
+        is_acp: bool,
+    ) -> String {
         let (tab, instruction) = match task {
-            Task::Ask => (
-                2,
-                if web_search {
-                    "请回答用户的问题。如需最新信息或核实事实，可使用内置联网检索能力。".to_owned()
+            Task::Ask => {
+                let date = current_date_label();
+                let base = if web_search {
+                    format!(
+                        "当前日期：{date}。请回答用户的问题。如需最新信息或核实事实，可使用内置联网检索能力。"
+                    )
+                } else if is_acp {
+                    format!(
+                        "当前日期：{date}。请回答用户的问题。当前未开启联网搜索，严禁调用任何联网搜索、浏览网页或抓取外部 URL 的工具，请仅基于已有信息和本地内容回答。"
+                    )
                 } else {
-                    "请回答用户的问题。".to_owned()
-                },
-            ),
+                    format!("当前日期：{date}。请回答用户的问题。")
+                };
+                (2, base)
+            }
             Task::Edit => (
                 1,
-                format!("按以下指令编辑用户提供的文本，仅输出修改结果。指令：{command}"),
+                format!(
+                    "按以下指令编辑用户提供的文本。仅输出修改后的完整结果（不要附加解释；如返回 JSON，请使用 {{\"text\": \"...\"}}）。指令：{command}"
+                ),
             ),
             Task::Translate => (
                 0,
                 format!(
-                    "源语言：{}。翻译为{}，仅输出译文。",
+                    "源语言：{}。翻译为{}，仅输出目标语言译文（不要附加解释；如返回 JSON，请使用 {{\"text\": \"...\"}}）。",
                     self.languages.source_name(),
                     self.languages.target_name()
                 ),
@@ -467,6 +485,90 @@ impl Assistant {
         };
         format!("{instruction}\n{}", self.templates[tab].current().prompt)
     }
+}
+
+pub fn current_date_label() -> String {
+    chrono::Local::now().format("%Y年%m月%d日").to_string()
+}
+
+/// 提取文本中的 HTTP/HTTPS URL 并去重，剥离中英文尾随标点。
+pub fn extract_urls(text: &str) -> Vec<String> {
+    let mut urls = Vec::new();
+    for raw in text.split_whitespace() {
+        let mut cursor = raw;
+        while let Some(pos) = match (cursor.find("http://"), cursor.find("https://")) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        } {
+            let tail = &cursor[pos..];
+            let end = tail
+                .find(|c: char| {
+                    !c.is_ascii()
+                        || c.is_ascii_control()
+                        || c.is_whitespace()
+                        || matches!(c, '"' | '\'' | '<' | '>' | '`' | ')' | ']' | '}')
+                })
+                .unwrap_or(tail.len());
+            let mut candidate = &tail[..end];
+            candidate = candidate.trim_end_matches(|c: char| {
+                matches!(c, '.' | ',' | ';' | ':' | '!' | '?' | ')' | ']' | '}')
+            });
+            if (candidate.starts_with("http://") || candidate.starts_with("https://"))
+                && candidate.len() > 8
+                && !urls.iter().any(|u| u == candidate)
+            {
+                urls.push(candidate.to_owned());
+            }
+            cursor = &tail[end.max(1)..];
+        }
+    }
+    urls
+}
+
+/// 解包助手 JSON 协议输出（`{"text": ...}` / 代码围栏 JSON），对齐主分支 `parse_assistant_output` 与 `parse_assistant_answer_output`。
+pub fn unwrap_assistant_json(task: Task, raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    fn strip_fence(s: &str) -> Option<&str> {
+        let rest = s.strip_prefix("```")?;
+        let after_lang = rest.find('\n').map(|i| &rest[i + 1..])?;
+        let end = after_lang.rfind("```")?;
+        Some(after_lang[..end].trim())
+    }
+    let try_extract = |candidate: &str, require_envelope: bool| -> Option<String> {
+        let val: serde_json::Value = serde_json::from_str(candidate).ok()?;
+        let obj = val.as_object()?;
+        if require_envelope && !obj.contains_key("intent") {
+            return None;
+        }
+        let text = obj.get("text")?.as_str()?;
+        Some(text.to_owned())
+    };
+    if task == Task::Ask {
+        // 问答自由文本通道绝不丢弃普通代码围栏或 JSON 示例，仅在明确为协议包络 {"intent":...,"text":...} 时解包。
+        if let Some(unwrapped) = try_extract(trimmed, true) {
+            return unwrapped;
+        }
+        if let Some(fenced) = strip_fence(trimmed)
+            && let Some(unwrapped) = try_extract(fenced, true)
+        {
+            return unwrapped;
+        }
+        return trimmed.to_owned();
+    }
+    if matches!(task, Task::Translate | Task::Edit) {
+        if let Some(unwrapped) = try_extract(trimmed, false) {
+            return unwrapped;
+        }
+        if let Some(fenced) = strip_fence(trimmed)
+            && let Some(unwrapped) = try_extract(fenced, false)
+        {
+            return unwrapped;
+        }
+    }
+    trimmed.to_owned()
 }
 #[cfg(test)]
 mod tests {
@@ -561,6 +663,69 @@ mod tests {
         let (mm_m2, mm_m2_web) = check("https://api.minimax.cn/v1/chat/completions", "minimax-m2");
         assert!(!mm_m2.web_search && !mm_m2.vision && !mm_m2_web);
         let (acp, acp_web) = check("acp:codex", "gpt-5-codex");
-        assert!(acp.is_acp && acp.reasoning && acp.web_search && acp.vision && !acp.tts && acp_web);
+        assert!(acp.is_acp && !acp.reasoning && acp.web_search && acp.vision && !acp.tts && acp_web);
+        // ACP 仅在模型声明了 reasoning_options 时才暴露思考能力。
+        let mut p_acp = crate::application::Preferences {
+            execution: ExecutionMode::Cloud,
+            services: vec![Service {
+                id: "s-acp".into(),
+                provider_id: Some("acp-codex".into()),
+                endpoint: "acp:codex".into(),
+                model: "gpt-5-codex".into(),
+                ..Default::default()
+            }],
+            custom_providers: vec![crate::application::CustomProvider {
+                id: "acp-codex".into(),
+                kind: "acp:codex".into(),
+                acp: Some(crate::application::AcpSnapshot {
+                    models: vec![crate::engine::cloud::wire::AcpModelInfo {
+                        id: "gpt-5-codex".into(),
+                        label: "GPT-5 Codex".into(),
+                        default_reasoning: "low".into(),
+                        reasoning_options: vec![
+                            crate::engine::cloud::wire::AcpModelOption {
+                                value: "low".into(),
+                                label: "低".into(),
+                            },
+                            crate::engine::cloud::wire::AcpModelOption {
+                                value: "high".into(),
+                                label: "高".into(),
+                            },
+                        ],
+                    }],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        p_acp
+            .selection
+            .routes
+            .insert(Task::Ask.usage().into(), "s-acp".into());
+        assert!(p_acp.ask_capabilities().unwrap().reasoning);
+    }
+
+    #[test]
+    fn unwrap_assistant_json_and_extract_urls_match_main_protocol() {
+        assert_eq!(
+            unwrap_assistant_json(Task::Edit, r#"{"intent":"edit","text":"改写结果"}"#),
+            "改写结果"
+        );
+        assert_eq!(
+            unwrap_assistant_json(Task::Translate, "```json\n{\"text\":\"Hello\"}\n```"),
+            "Hello"
+        );
+        // 问答通道仅在存在 intent 包络时解包，保留普通 JSON 代码块。
+        let plain_json = "```json\n{\"text\":\"demo\"}\n```";
+        assert_eq!(unwrap_assistant_json(Task::Ask, plain_json), plain_json);
+        assert_eq!(
+            unwrap_assistant_json(Task::Ask, r#"{"intent":"ask","text":"直接回答"}"#),
+            "直接回答"
+        );
+        let prose_with_json = "示例配置：{\"text\":\"hello\"}，请保存";
+        assert_eq!(unwrap_assistant_json(Task::Edit, prose_with_json), prose_with_json);
+        let urls = extract_urls("参考https://example.com/a和http://docs.rs/foo）。重复 https://example.com/a");
+        assert_eq!(urls, vec!["https://example.com/a", "http://docs.rs/foo"]);
     }
 }

@@ -422,6 +422,7 @@ pub enum Event {
     SensitiveSession,
     AutoEnterFailed,
     RawRecognized(String),
+    DictationProcessed(String),
     PreserveSelection,
     EffectivePasteMode(bool),
     Delivered(Option<crate::delivery::Previous>),
@@ -433,6 +434,7 @@ pub enum Event {
     AskTargets {
         screen: Option<crate::context::ScreenCaptureTarget>,
         insert: Option<crate::delivery::VerifiedInputTarget>,
+        precaptured: Option<String>,
     },
     Interpret(interpreting::Turn, bool),
     Interpreted(Arc<interpreting::Record>),
@@ -467,6 +469,7 @@ pub enum Event {
         allow_web: bool,
     },
     Sentence(Cue, Vec<Cue>),
+    RawFileFinals(Vec<(Cue, Vec<Cue>)>),
     TranslationPartial(u64, String, CaptionTranslationKind),
     Translation(u64, String, CaptionTranslationKind),
     TranslationError(String),
@@ -491,6 +494,10 @@ pub enum Event {
     },
     Recording,
     Saving,
+    MeetingRecording,
+    MeetingSaving,
+    MeetingNotice(String),
+    MeetingFailed(String),
     MeetingLevel([Option<f32>; 2], u64),
     Recorded(PathBuf, String),
     Complete(Result<String, String>),
@@ -651,6 +658,9 @@ pub struct AskRuntime {
     pub session_key: Option<String>,
     pub capture_screen: bool,
     pub screen_target: Option<crate::context::ScreenCaptureTarget>,
+    pub precaptured_screen: Option<String>,
+    pub edit_mode: bool,
+    pub app_name: String,
     pub acp_resume: Option<AcpResumeInfo>,
     pub acp_user_prompt: Option<String>,
     pub acp_history_prefix: String,
@@ -1111,7 +1121,12 @@ fn file_transcription_cache_key(
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map_or(0u128, |d| d.as_nanos());
     let (model_id, impl_rev) = if let Some(m) = online {
-        (format!("{}:{}", m.provider, m.id), String::new())
+        let rev = if let Some((ext_id, digest)) = &m.extension {
+            format!("plugin:{ext_id}:{digest}")
+        } else {
+            String::new()
+        };
+        (format!("{}:{}", m.provider, m.id), rev)
     } else {
         let pack = Package::Speech(settings.speech_model(usage));
         let manifest = pack.manifest_for(settings);
@@ -1130,7 +1145,7 @@ fn file_transcription_cache_key(
         "diarization": is_transcript && settings.diarization_enabled,
         "speakerCount": if is_transcript && settings.diarization_enabled { settings.speaker_count } else { None },
         "hotwords": hotwords,
-        "context": settings.render_context_preview(),
+        "context": "",
     });
     let digest = Sha256::digest(material.to_string().as_bytes());
     Some(digest.iter().map(|b| format!("{b:02x}")).collect())
@@ -1556,7 +1571,8 @@ impl Job {
             None
         };
         let mut raw_finals_for_cache: Vec<(Cue, Vec<Cue>)> = Vec::new();
-        let collect_cache = cache_key.is_some();
+        let collect_raw_finals = matches!(self.source, Source::File(..))
+            && matches!(self.page, Page::Captions | Page::Transcript);
         let mut samples = 0u64;
         let mut lines = Vec::new();
         let file_mode_asr = online.as_ref().is_some_and(|m| m.category == "file");
@@ -1571,10 +1587,6 @@ impl Job {
         let raw_voice_flag = raw_voice_heard.clone();
         // 实时字幕词语过滤仅作用于直播/预览展示边界（state.rs/interpret.rs），文件生成字幕仅应用 media_rules。
         let filter = crate::application::local_rules_schema::SubtitleFilterConfig::default();
-        let format = (self.page == Page::Captions
-            && matches!(self.source, Source::File(..))
-            && !self.settings.disable_caption_format)
-            .then(|| self.settings.typography());
         let mut utterance_id = 0u64;
         let mut partial_clause_offset = 0usize;
         let mut partial_clause_seq = 0u64;
@@ -1586,35 +1598,31 @@ impl Job {
          -> Result<Option<(String, String)>, String> {
             let mut added = 0usize;
             let now = std::time::Instant::now();
-            if record_raw && collect_cache {
+            if record_raw && collect_raw_finals {
                 raw_finals_for_cache.extend(out.finals.iter().cloned());
             }
-            for (mut cue, mut words) in out.finals {
+            for (cue, words) in out.finals {
                 let this_utt = utterance_id;
                 utterance_id = utterance_id.wrapping_add(1);
                 let prev_prefix = std::mem::take(&mut partial_committed_prefix);
                 partial_clause_offset = 0;
                 partial_clause_seq = 0;
-                if self.settings.media_rules && matches!(self.source, Source::File(..)) {
-                    let value = self.settings.apply_rules(&cue.text)?;
-                    if value.trim().is_empty() && matches!(self.page, Page::Captions | Page::Transcript) {
-                        continue;
-                    }
-                    if value.trim().is_empty() || value.contains(['\n', '\r']) {
-                        return Err("本地规则处理后出现空行或多行，请调整规则以保留时间轴".into());
-                    }
-                    if value != cue.text {
-                        words.clear();
-                        cue.text = value;
-                    }
-                }
                 let raw_text = cue.text.clone();
-                let rendered = if self.page == Page::Captions {
+                let rendered = if matches!(self.source, Source::File(..))
+                    && matches!(self.page, Page::Captions | Page::Transcript)
+                {
+                    // 先完成词级时间戳智能分行，再在派生字幕上应用本地规则（不清空 words，安全折叠换行）。
+                    crate::application::format_file_cues(
+                        &[(cue, words)],
+                        self.page,
+                        &self.settings,
+                    )?
+                } else if self.page == Page::Captions {
                     crate::application::subtitle_lines::format(
                         cue,
                         words,
                         &filter,
-                        format.as_ref(),
+                        None,
                         self.settings.line_width(),
                     )?
                 } else {
@@ -1747,6 +1755,7 @@ impl Job {
             && let Some(cached) = load_file_transcription_cache(key)
         {
             self.send(Event::Status("已复用缓存的识别结果"))?;
+            let raw_copy = cached.finals.clone();
             let added = receive(
                 recognition::Output {
                     finals: cached.finals,
@@ -1759,6 +1768,9 @@ impl Job {
             )?;
             if added.is_some() {
                 drop(receive);
+                if collect_raw_finals && !raw_copy.is_empty() {
+                    let _ = self.send(Event::RawFileFinals(raw_copy));
+                }
                 return Ok(Output::Text(lines.join("\n")));
             }
         }
@@ -1986,12 +1998,19 @@ impl Job {
         finish_res?;
         self.check_file_cancelled()?;
         if lines.is_empty() {
+            // 实时字幕静音无语音停止时平稳回到待机，不弹出报错（对齐主分支 subtitles/mod.rs:1126-1188）。
+            if self.page == Page::Captions && matches!(self.source, Source::Live) {
+                return Ok(Output::Text(String::new()));
+            }
             return Err("没有识别到语音".into());
         }
         if let Some(key) = cache_key.as_deref()
             && !raw_finals_for_cache.is_empty()
         {
             store_file_transcription_cache(key, &raw_finals_for_cache);
+        }
+        if collect_raw_finals && !raw_finals_for_cache.is_empty() {
+            let _ = self.send(Event::RawFileFinals(raw_finals_for_cache));
         }
         if self.page != Page::Dictation {
             return Ok(Output::Text(lines.join("\n")));
@@ -2102,7 +2121,11 @@ impl Job {
         };
         self.send(Event::Processing(Stage::Rules))?;
         let ruled = self.settings.process(&annotated)?;
-        Ok(Output::Text(correct(&self.corrections, ruled)))
+        let final_text = correct(&self.corrections, ruled);
+        if !final_text.trim().is_empty() {
+            let _ = self.send(Event::DictationProcessed(final_text.clone()));
+        }
+        Ok(Output::Text(final_text))
     }
 
     fn fallback_dictation_text(&self, raw: &str) -> String {
@@ -2479,7 +2502,13 @@ impl Job {
             && task == Task::Polish
             && p.polish;
         let dev_polish = self.page == Page::Developer && task == Task::Polish;
-        let online = if matches!(self.page, Page::Assistant | Page::Transcript | Page::Captions)
+        let online = if self.page == Page::Assistant && task == Task::Ask && self.ask.edit_mode {
+            Some(
+                p.service(Task::Edit)
+                    .or_else(|| p.service(Task::Ask))
+                    .ok_or("请重新选择模型")?,
+            )
+        } else if matches!(self.page, Page::Assistant | Page::Transcript | Page::Captions)
             && p.uses_service(task)
         {
             Some(p.service(task).ok_or("请重新选择模型")?)
@@ -2813,7 +2842,11 @@ impl Job {
                 if editable {
                     Ok(Output::Text(edited))
                 } else {
-                    Ok(Output::Assistant(intent::AssistantOutput::Definition(edited)))
+                    Ok(Output::Assistant(intent::AssistantOutput::EditResult {
+                        selection,
+                        command: spoken,
+                        text: edited,
+                    }))
                 }
             }
             prompt::Intent::Translate => {
@@ -2882,9 +2915,11 @@ impl Job {
                 if editable {
                     Ok(Output::Text(translated))
                 } else {
-                    Ok(Output::Assistant(intent::AssistantOutput::Definition(
-                        translated,
-                    )))
+                    Ok(Output::Assistant(intent::AssistantOutput::EditResult {
+                        selection,
+                        command: spoken,
+                        text: translated,
+                    }))
                 }
             }
             prompt::Intent::Dictate => Ok(Output::Text(spoken)),
@@ -2898,9 +2933,35 @@ impl Job {
     ) -> Result<Output, String> {
         let p = &self.settings;
         let caps = p.ask_capabilities_for(service);
-        let web_search =
-            p.assistant.web_search_enabled && p.supports_web_search_for(service);
-        let mut system = p.assistant.system_with_web(Task::Ask, &self.command, web_search);
+        let effective_task = if self.ask.edit_mode {
+            Task::Edit
+        } else {
+            Task::Ask
+        };
+        let web_search = effective_task == Task::Ask
+            && p.assistant.web_search_enabled
+            && p.supports_web_search_for(service);
+        let mut system =
+            p.assistant
+                .system_for_ask(effective_task, &self.command, web_search, caps.is_acp);
+        let mut text_owned = text.to_owned();
+        if effective_task == Task::Ask && web_search {
+            let urls = crate::templates::extract_urls(text);
+            if !urls.is_empty() {
+                text_owned.push_str("\n\n附：用户输入中提到的链接（如需读取请直接使用这些完整 URL）：\n");
+                for u in urls {
+                    text_owned.push_str("- ");
+                    text_owned.push_str(&u);
+                    text_owned.push('\n');
+                }
+            }
+        }
+        let text = text_owned.as_str();
+        let rule_scope = if self.ask.app_name.trim().is_empty() {
+            "global"
+        } else {
+            "app"
+        };
         if p.history
             && p.history_prefs.correction_learning
             && (p.history_prefs.cloud_learning
@@ -2923,7 +2984,7 @@ impl Job {
                     serde_json::json!({
                         "before": before,
                         "after": after,
-                        "scope": "global",
+                        "scope": rule_scope,
                     })
                 })
                 .collect();
@@ -2946,6 +3007,16 @@ impl Job {
                 let _ = self.tx.send(Event::AnswerStep {
                     id: "screen".into(),
                     title: "当前模型未获看屏授权，已按纯文本回答".into(),
+                    active: false,
+                });
+            } else if let Some(url) = self.ask.precaptured_screen.clone() {
+                images.push(url);
+                system.push_str(
+                    "\n用户已附上当前窗口截图，图中黄色高亮圆圈标记为鼠标光标位置，请结合画面回答。",
+                );
+                let _ = self.tx.send(Event::AnswerStep {
+                    id: "screen".into(),
+                    title: "已读取当前窗口画面".into(),
                     active: false,
                 });
             } else if let Some(target) = self.ask.screen_target.as_ref() {
@@ -3077,13 +3148,18 @@ impl Job {
                             notes: reasoning,
                         });
                     }
-                    cloud::AskEvent::ToolStep { id, title, status } => {
+                    cloud::AskEvent::ToolStep { id, mut title, status } => {
+                        if matches!(status.as_str(), "failed" | "error")
+                            && !title.ends_with("（失败）")
+                        {
+                            title.push_str("（失败）");
+                        }
                         let _ = self.tx.send(Event::AnswerStep {
                             id,
                             title,
                             active: !matches!(
                                 status.as_str(),
-                                "completed" | "failed" | "done" | "cancelled" | "canceled"
+                                "completed" | "failed" | "error" | "done" | "cancelled" | "canceled"
                             ),
                         });
                     }
@@ -3111,7 +3187,10 @@ impl Job {
                     allow_web: web_search,
                 });
             }
-            return Ok(Output::Text(res.output.trim().to_owned()));
+            return Ok(Output::Text(crate::templates::unwrap_assistant_json(
+                effective_task,
+                &res.output,
+            )));
         }
 
         if service.endpoint.starts_with("plugin:") {
@@ -3133,7 +3212,10 @@ impl Job {
                     });
                 }
             })?;
-            return Ok(Output::Text(res.output.trim().to_owned()));
+            return Ok(Output::Text(crate::templates::unwrap_assistant_json(
+                effective_task,
+                &res.output,
+            )));
         }
 
         let bailian_has_workspace = crate::services::service_adapter(service) == "bailian"
@@ -3162,7 +3244,10 @@ impl Job {
                     });
                 }
             })?;
-            return Ok(Output::Text(res.output.trim().to_owned()));
+            return Ok(Output::Text(crate::templates::unwrap_assistant_json(
+                effective_task,
+                &res.output,
+            )));
         }
 
         let runtime = local_runtime()?;
@@ -3187,7 +3272,7 @@ impl Job {
                             });
                         }
                     },
-                ) => response.map(|reply| Output::Text(reply.output.trim().to_owned())),
+                ) => response.map(|reply| Output::Text(crate::templates::unwrap_assistant_json(effective_task, &reply.output))),
             }
         })
     }
@@ -3361,10 +3446,17 @@ impl Job {
                             editable,
                         } => {
                             local_intent_hit = Some(intent_label(action));
-                            if action == Intent::Define || !editable {
+                            if action == Intent::Define {
                                 return Ok(Output::Assistant(intent::AssistantOutput::Definition(
                                     out_text,
                                 )));
+                            }
+                            if !editable {
+                                return Ok(Output::Assistant(intent::AssistantOutput::EditResult {
+                                    selection: route.local_input().selection,
+                                    command: text.to_owned(),
+                                    text: out_text,
+                                }));
                             }
                             return Ok(Output::Text(out_text));
                         }
@@ -4073,25 +4165,31 @@ pub(crate) fn run_summary_background(
         return Err("转写稿为空，无法生成纪要".into());
     }
     if p.uses_service(Task::Summary) {
-        let Some(service) = p.service(Task::Summary) else {
+        if let Some(service) = p.service(Task::Summary) {
+            let rt = local_runtime()?;
+            return rt.block_on(async {
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => Err("已取消生成纪要".into()),
+                    res = crate::services::request_with_cancel(
+                        service,
+                        credentials,
+                        Task::Summary,
+                        trimmed,
+                        "",
+                        p,
+                        cancel,
+                    ) => res,
+                }
+            });
+        }
+        // 未配置在线 LLM 且非纯云端模式时自动回退已安装的本机 Polish v2.2 模型。
+        let can_fallback_local = p.execution != crate::application::ExecutionMode::Cloud
+            && llm_model(p, p.local_model(Some(Task::Summary)))
+                .is_ok_and(|(_, kind)| kind == Model::Current);
+        if !can_fallback_local {
             return Err("请先选择会议纪要模型".into());
-        };
-        let rt = local_runtime()?;
-        return rt.block_on(async {
-            tokio::select! {
-                biased;
-                _ = cancel.cancelled() => Err("已取消生成纪要".into()),
-                res = crate::services::request_with_cancel(
-                    service,
-                    credentials,
-                    Task::Summary,
-                    trimmed,
-                    "",
-                    p,
-                    cancel,
-                ) => res,
-            }
-        });
+        }
     }
     let selected = p.local_model(Some(Task::Summary));
     let (model, kind) = llm_model(p, selected)?;

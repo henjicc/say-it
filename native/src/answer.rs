@@ -212,7 +212,11 @@ struct Parked {
     service: Option<Service>,
     acp_session: Option<crate::engine::AcpResumeInfo>,
     screen_target: Option<crate::context::ScreenCaptureTarget>,
+    precaptured_screen: Option<String>,
     insert_target: Option<crate::delivery::VerifiedInputTarget>,
+    edit_mode: bool,
+    edit_command: String,
+    edit_selection: String,
     app_name: String,
     app_candidates: Vec<String>,
     sensitive: bool,
@@ -244,7 +248,11 @@ pub struct Session {
     service: Option<Service>,
     acp_session: Option<crate::engine::AcpResumeInfo>,
     screen_target: Option<crate::context::ScreenCaptureTarget>,
+    precaptured_screen: Option<String>,
     insert_target: Option<crate::delivery::VerifiedInputTarget>,
+    edit_mode: bool,
+    edit_command: String,
+    edit_selection: String,
     app_name: String,
     app_candidates: Vec<String>,
     sensitive: bool,
@@ -271,6 +279,103 @@ fn close_acp_session_key(session_id: &str) {
     if !trimmed.is_empty() {
         crate::engine::cloud::acp_close_session(&format!("ask:{trimmed}"));
     }
+}
+
+fn summary_label(question: &str) -> String {
+    let first = question
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("");
+    if first.is_empty() {
+        return "新对话".into();
+    }
+    let mut chars = first.chars();
+    let head: String = chars.by_ref().take(18).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
+}
+
+fn format_edit_display_question(selection: &str, command: &str) -> String {
+    let sel = selection.trim();
+    let cmd = command.trim();
+    if sel.is_empty() {
+        cmd.to_owned()
+    } else if cmd.is_empty() {
+        sel.to_owned()
+    } else {
+        format!("{cmd}\n\n{sel}")
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn persist_answer_history(
+    s: Studio,
+    history_id: &mut Option<uuid::Uuid>,
+    view: &AnswerView,
+    service: &Option<Service>,
+    acp_session: &Option<crate::engine::AcpResumeInfo>,
+    app_name: &str,
+    app_candidates: &[String],
+    sensitive: bool,
+    edit_mode: bool,
+    status: &'static str,
+    text: String,
+    error: Option<String>,
+) {
+    let should_save = s.prefs.with_untracked(|prefs| {
+        prefs.history
+            && prefs.save_history
+            && !sensitive
+            && !prefs.history_prefs.is_app_excluded(app_name)
+            && !app_candidates
+                .iter()
+                .any(|c| prefs.history_prefs.is_app_excluded(c))
+    });
+    if !should_save {
+        return;
+    }
+    let kind = if edit_mode {
+        Task::Edit.usage()
+    } else {
+        Task::Ask.usage()
+    };
+    let mut record = crate::history::Record::new(kind, status, text);
+    record.source = view.question.clone().unwrap_or_default();
+    record.app_name = app_name.to_owned();
+    record.question_service = service.clone();
+    if let Some(err) = error {
+        record.error = err;
+    }
+    let meta = crate::history::AssistantConversationMeta {
+        turns: view
+            .earlier
+            .iter()
+            .map(|turn| crate::history::AssistantConversationTurn {
+                question: turn.question.clone(),
+                user_payload: turn.question.clone(),
+                assistant: turn.answer.clone(),
+            })
+            .collect(),
+        service_id: service.as_ref().map(|svc| svc.id.clone()),
+        acp_session_id: acp_session.as_ref().map(|info| info.session_id.clone()),
+        acp_cwd: acp_session.as_ref().map(|info| info.cwd.clone()),
+        acp_permission_mode: acp_session
+            .as_ref()
+            .map(|info| info.permission_mode.clone()),
+        acp_allow_web: acp_session.as_ref().map(|info| info.allow_web),
+    };
+    if let Ok(json) = serde_json::to_string(&meta) {
+        record.assistant_meta = json;
+    }
+    if let Some(existing_id) = *history_id {
+        record.id = existing_id;
+    }
+    let saved_id = s.history.upsert_record(record, true, s.message);
+    *history_id = Some(saved_id);
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -689,7 +794,11 @@ impl Session {
             service: self.service.take(),
             acp_session: self.acp_session.take(),
             screen_target: self.screen_target.take(),
+            precaptured_screen: self.precaptured_screen.take(),
             insert_target: self.insert_target.take(),
+            edit_mode: std::mem::take(&mut self.edit_mode),
+            edit_command: std::mem::take(&mut self.edit_command),
+            edit_selection: std::mem::take(&mut self.edit_selection),
             app_name: std::mem::take(&mut self.app_name),
             app_candidates: std::mem::take(&mut self.app_candidates),
             sensitive: std::mem::take(&mut self.sensitive),
@@ -731,6 +840,9 @@ impl Session {
                 return;
             }
         };
+        if !self.active() && self.view.label != "查词" {
+            let _ = self.sync_service(s);
+        }
         let (tts, vision_supported, vision_authorized, web_supported, hotkey) =
             s.prefs.with_untracked(|p| {
                 let key = p
@@ -816,7 +928,7 @@ impl Session {
             self.sync_dock();
         }
         if self.view.session_id.is_empty() {
-            self.blank_with_targets(s, None, None, String::new(), Vec::new(), false);
+            self.blank_with_targets(s, None, None, None, String::new(), Vec::new(), false);
         }
         let Ok(m) = monitor() else {
             return;
@@ -1016,7 +1128,11 @@ impl Session {
         }
         self.acp_session = None;
         self.screen_target = None;
+        self.precaptured_screen = None;
         self.insert_target = None;
+        self.edit_mode = false;
+        self.edit_command.clear();
+        self.edit_selection.clear();
         self.app_name.clear();
         self.app_candidates.clear();
         self.sensitive = false;
@@ -1050,14 +1166,16 @@ impl Session {
             .then(|| vec![app.clone()])
             .unwrap_or_default();
         let sens = crate::context::sensitive(&app);
-        self.blank_with_targets(s, screen, None, app, cands, sens);
+        self.blank_with_targets(s, screen, None, None, app, cands, sens);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn blank_with_targets(
         &mut self,
         s: Studio,
         screen_target: Option<crate::context::ScreenCaptureTarget>,
         insert_target: Option<crate::delivery::VerifiedInputTarget>,
+        precaptured_screen: Option<String>,
         app_name: String,
         app_candidates: Vec<String>,
         sensitive: bool,
@@ -1105,7 +1223,10 @@ impl Session {
         self.app_candidates = cands;
         self.screen_target = screen_target;
         self.insert_target = insert_target;
-        self.view = fresh("智能助手");
+        self.edit_mode = false;
+        self.edit_command.clear();
+        self.edit_selection.clear();
+        self.view = fresh("新对话");
         self.view.is_blank = true;
         self.view.can_follow_up = self.service.is_some();
         s.prefs.with_untracked(|p| {
@@ -1124,21 +1245,129 @@ impl Session {
             self.view.web_supported = web;
             self.view.has_web = web && p.assistant.web_search_enabled;
         });
-        if let Some(service) = &self.service {
-            self.view.label = format!("{} · 发送可能收费", service.title())
-        } else {
+        self.precaptured_screen = (self.view.has_screen && !self.sensitive)
+            .then_some(precaptured_screen)
+            .flatten();
+        if self.service.is_none() {
             self.view.error = Some("请先在助手中选择问答模型。".into());
         }
     }
     pub fn definition(&mut self, s: Studio, text: String) -> bool {
-        if self.mode != Mode::Closed {
+        if self.park().is_err() {
             return false;
         }
+        self.acp_session = None;
+        self.screen_target = None;
+        self.precaptured_screen = None;
+        self.insert_target = None;
+        self.edit_mode = false;
+        self.edit_command.clear();
+        self.edit_selection.clear();
+        self.app_name.clear();
+        self.app_candidates.clear();
+        self.sensitive = false;
+        self.history_id = None;
+        self.previous = None;
         self.view = fresh("查词");
         self.service = None;
         self.view.text = text;
         self.show(s, false, None);
         true
+    }
+
+    pub fn open_readonly_edit(
+        &mut self,
+        s: Studio,
+        selection: String,
+        command: String,
+        history_id: Option<uuid::Uuid>,
+    ) -> Result<String, String> {
+        let targets = s.take_pending_ask_targets();
+        self.park()?;
+        if let Some((screen, insert, _precaptured, app, app_cands, sens)) = targets {
+            self.blank_with_targets(s, screen, insert, None, app, app_cands, sens);
+        } else {
+            self.blank(s);
+        }
+        let service = s.prefs.with_untracked(|p| {
+            p.service(Task::Edit)
+                .or_else(|| p.service(Task::Ask))
+                .cloned()
+        });
+        if service.is_none() {
+            return Err("请先配置可用的改写或问答模型。".into());
+        }
+        self.service = service;
+        self.history_id = history_id;
+        self.edit_mode = true;
+        self.edit_command = command.clone();
+        self.edit_selection = selection.clone();
+        self.precaptured_screen = None;
+        self.view.label = "改写".into();
+        self.view.is_blank = false;
+        self.view.can_follow_up = true;
+        self.view.error = None;
+        self.view.question = Some(format_edit_display_question(&selection, &command));
+        self.view.streaming = true;
+        self.pending = Pending::Question;
+        self.show(s, false, None);
+        Ok(selection)
+    }
+
+    pub fn open_edit_result(
+        &mut self,
+        s: Studio,
+        selection: String,
+        command: String,
+        text: String,
+        history_id: Option<uuid::Uuid>,
+    ) -> Result<(), String> {
+        let targets = s.take_pending_ask_targets();
+        self.park()?;
+        if let Some((screen, insert, _precaptured, app, app_cands, sens)) = targets {
+            self.blank_with_targets(s, screen, insert, None, app, app_cands, sens);
+        } else {
+            self.blank(s);
+        }
+        let service = s.prefs.with_untracked(|p| {
+            p.service(Task::Edit)
+                .or_else(|| p.service(Task::Ask))
+                .cloned()
+        });
+        self.service = service;
+        self.history_id = history_id;
+        self.edit_mode = true;
+        self.edit_command = command.clone();
+        self.edit_selection = selection.clone();
+        self.precaptured_screen = None;
+        self.view.label = "改写".into();
+        self.view.is_blank = false;
+        self.view.error = None;
+        self.view.question = Some(format_edit_display_question(&selection, &command));
+        self.view.text = text.clone();
+        self.view.citations = extract_citations(&self.view.text);
+        self.view.can_follow_up = self.service.is_some();
+        self.view.can_insert = self.compute_can_insert();
+        if !self.sensitive && !text.trim().is_empty() {
+            s.history
+                .record_usage(&text, s.elapsed.get_untracked(), s.can_save);
+        }
+        persist_answer_history(
+            s,
+            &mut self.history_id,
+            &self.view,
+            &self.service,
+            &self.acp_session,
+            &self.app_name,
+            &self.app_candidates,
+            self.sensitive,
+            true,
+            "已完成",
+            text,
+            None,
+        );
+        self.show(s, false, None);
+        Ok(())
     }
 
     pub fn active(&self) -> bool {
@@ -1185,10 +1414,14 @@ impl Session {
         };
         crate::engine::AskRuntime {
             session_key: (!self.view.session_id.is_empty()).then(|| self.view.session_id.clone()),
-            capture_screen: self.view.has_screen
+            capture_screen: !self.edit_mode
+                && self.view.has_screen
                 && self.vision_authorized(p)
                 && self.screen_target.is_some(),
             screen_target: self.screen_target.clone(),
+            precaptured_screen: (!self.edit_mode).then(|| self.precaptured_screen.clone()).flatten(),
+            edit_mode: self.edit_mode,
+            app_name: self.app_name.clone(),
             acp_resume: self.acp_session.clone(),
             acp_user_prompt: (!user_q.trim().is_empty()).then_some(user_q),
             acp_history_prefix: history_prefix,
@@ -1273,7 +1506,10 @@ impl Session {
     /// 准备通过全局听写快捷键在回答窗内语音追问；只更新会话态并投递 UI 命令，
     /// 调用方须在释放 `s.answer` 借用后再调用 `s.start(Page::Assistant, Source::Live)`。
     pub fn prepare_voice_from_hotkey(&mut self, s: Studio) -> Result<bool, String> {
-        if !self.hotkey_follows_up() || s.busy.get_untracked().is_some() {
+        if !self.hotkey_follows_up()
+            || s.busy.get_untracked().is_some()
+            || s.meeting_state.get_untracked().is_some()
+        {
             return Ok(false);
         }
         s.prefs
@@ -1329,8 +1565,8 @@ impl Session {
         if !was_capsule {
             self.park()?;
         }
-        if let Some((screen, insert, app, app_cands, sens)) = targets {
-            self.blank_with_targets(s, screen, insert, app, app_cands, sens);
+        if let Some((screen, insert, precaptured, app, app_cands, sens)) = targets {
+            self.blank_with_targets(s, screen, insert, precaptured, app, app_cands, sens);
         } else if !was_capsule || self.service.is_none() {
             let screen = crate::context::capture_screen_target();
             let app = screen
@@ -1341,9 +1577,10 @@ impl Session {
                 .then(|| vec![app.clone()])
                 .unwrap_or_default();
             let sens = crate::context::sensitive(&app);
-            self.blank_with_targets(s, screen, None, app, cands, sens);
+            self.blank_with_targets(s, screen, None, None, app, cands, sens);
         }
         self.view.is_blank = false;
+        self.view.label = summary_label(text);
         self.view.question = Some(text.into());
         self.view.streaming = true;
         self.pending = Pending::Question;
@@ -1360,27 +1597,46 @@ impl Session {
         Ok(())
     }
 
-    fn check_service(&self, s: Studio) -> Result<(), String> {
-        let Some(service) = &self.service else {
+    fn sync_service(&mut self, s: Studio) -> Result<(), String> {
+        let next = s.prefs.with_untracked(|p| {
+            if self.edit_mode {
+                p.service(Task::Edit)
+                    .or_else(|| p.service(Task::Ask))
+                    .cloned()
+            } else {
+                p.service(Task::Ask).cloned()
+            }
+        });
+        let Some(next) = next else {
             return Err("请在助手中确认要提交的内容和模型。".into());
         };
-        if !s
-            .prefs
-            .with_untracked(|p| p.service(Task::Ask) == Some(service))
-        {
-            return Err("问答模型已切换，请新建对话。".into());
+        if self.service.as_ref() != Some(&next) {
+            // 切换问答模型后允许已有与挂起会话沿新模型继续，但必须重置旧 ACP 会话。
+            self.acp_session = None;
+            close_acp_session_key(&self.view.session_id);
+            self.service = Some(next);
+            self.view.can_follow_up = true;
+            s.prefs.with_untracked(|p| {
+                self.view.tts_supported = self.supports_speech(p);
+                self.view.vision_supported = self.supports_vision(p);
+                if !self.vision_authorized(p) {
+                    self.view.has_screen = false;
+                }
+                self.view.web_supported = self.supports_web(p);
+                if !self.view.web_supported {
+                    self.view.has_web = false;
+                }
+            });
         }
         Ok(())
     }
     fn supports_speech(&self, p: &crate::application::Preferences) -> bool {
-        self.service.is_some()
-            && p.service(Task::Ask) == self.service.as_ref()
-            && p.voice().is_some()
+        self.service.is_some() && p.voice().is_some()
     }
     fn supports_vision(&self, p: &crate::application::Preferences) -> bool {
-        self.service.as_ref().is_some_and(|s| {
-            p.service(Task::Ask) == Some(s) && p.ask_capabilities_for(s).vision
-        })
+        self.service
+            .as_ref()
+            .is_some_and(|s| p.ask_capabilities_for(s).vision)
     }
     fn vision_authorized(&self, p: &crate::application::Preferences) -> bool {
         self.service
@@ -1390,7 +1646,7 @@ impl Session {
     fn supports_web(&self, p: &crate::application::Preferences) -> bool {
         self.service
             .as_ref()
-            .is_some_and(|s| p.service(Task::Ask) == Some(s) && p.supports_web_search_for(s))
+            .is_some_and(|s| p.supports_web_search_for(s))
     }
 
     pub(crate) fn stop_speech(&mut self) {
@@ -1405,7 +1661,7 @@ impl Session {
         self.speaker.clone()
     }
     fn speak(&mut self, s: Studio) -> Result<(), String> {
-        self.check_service(s)?;
+        self.sync_service(s)?;
         if s.preview || s.exiting.get() || self.view.streaming || self.view.text.trim().is_empty() {
             return Err("没有可朗读的回答".into());
         }
@@ -1471,8 +1727,8 @@ impl Session {
         });
         Ok(())
     }
-    pub fn resume(&self, s: Studio) -> Result<Source, String> {
-        self.check_service(s)?;
+    pub fn resume(&mut self, s: Studio) -> Result<Source, String> {
+        self.sync_service(s)?;
         Ok(Source::Text(Task::Ask, self.steered_prompt()?))
     }
     fn steered_prompt(&self) -> Result<String, String> {
@@ -1495,8 +1751,25 @@ impl Session {
         }
     }
     fn request(&mut self, s: Studio, question: Option<String>) -> Result<Source, String> {
-        self.check_service(s)?;
         let regenerate = question.is_none();
+        let next_edit_mode = regenerate && self.edit_mode;
+        let saved_edit_mode = self.edit_mode;
+        self.edit_mode = next_edit_mode;
+        if let Err(err) = self.sync_service(s) {
+            self.edit_mode = saved_edit_mode;
+            return Err(err);
+        }
+        if !next_edit_mode && saved_edit_mode {
+            // 改写会话后续追问转为普通多轮问答，携带原改写结果作为上下文。
+            self.edit_command.clear();
+            self.edit_selection.clear();
+        }
+        let is_first_blank_turn = self.view.is_blank
+            && self.view.earlier.is_empty()
+            && self.view.question.is_none();
+        if !is_first_blank_turn {
+            self.precaptured_screen = None;
+        }
         let mut view = self.view.clone();
         if let Some(question) = question {
             if let Some(q) = view.question.take()
@@ -1507,9 +1780,16 @@ impl Session {
                     answer: std::mem::take(&mut view.text),
                 });
             }
+            if view.label == "新对话" {
+                view.label = summary_label(&question);
+            }
             view.question = Some(question);
         }
-        let prompt = conversation(&view)?;
+        let prompt = if regenerate && self.edit_mode && !self.edit_selection.trim().is_empty() {
+            self.edit_selection.clone()
+        } else {
+            conversation(&view)?
+        };
         self.cancel_pending_insert();
         self.stop_speech();
         self.step_ids.clear();
@@ -1592,10 +1872,9 @@ impl Session {
             let steers = std::mem::take(&mut self.steers);
             (!steers.is_empty()).then(|| steers.join("\n"))
         } else {
+            // 保留已流出的正文与思考过程，仅在下方附加错误提示；仅当尚无正文流出时恢复草稿。
             self.merge_steers();
-            self.view.text.clear();
-            self.view.reasoning.clear();
-            self.view.question.clone()
+            self.view.text.trim().is_empty().then(|| self.view.question.clone()).flatten()
         };
         self.view.error = Some(error);
         restore
@@ -1639,6 +1918,9 @@ impl Session {
                                 let followup = trimmed.to_owned();
                                 if from_capsule {
                                     self.view.is_blank = false;
+                                    if self.view.label == "新对话" {
+                                        self.view.label = summary_label(&followup);
+                                    }
                                     self.view.question = Some(followup.clone());
                                     self.view.streaming = true;
                                     self.pending = Pending::Question;
@@ -1713,54 +1995,20 @@ impl Session {
                     if pending == Pending::Question {
                         s.responses[2].replace(text.clone());
                     }
-                    let should_save = s.prefs.with_untracked(|p| {
-                        p.history
-                            && p.save_history
-                            && !self.sensitive
-                            && !p.history_prefs.is_app_excluded(&self.app_name)
-                            && !self
-                                .app_candidates
-                                .iter()
-                                .any(|c| p.history_prefs.is_app_excluded(c))
-                    });
-                    if should_save {
-                        let mut record =
-                            crate::history::Record::new(Task::Ask.usage(), "已完成", text.clone());
-                        record.source = self.view.question.clone().unwrap_or_default();
-                        record.app_name = self.app_name.clone();
-                        record.question_service = self.service.clone();
-                        let meta = crate::history::AssistantConversationMeta {
-                            turns: self
-                                .view
-                                .earlier
-                                .iter()
-                                .map(|turn| crate::history::AssistantConversationTurn {
-                                    question: turn.question.clone(),
-                                    user_payload: String::new(),
-                                    assistant: turn.answer.clone(),
-                                })
-                                .collect(),
-                            service_id: self.service.as_ref().map(|svc| svc.id.clone()),
-                            acp_session_id: self
-                                .acp_session
-                                .as_ref()
-                                .map(|info| info.session_id.clone()),
-                            acp_cwd: self.acp_session.as_ref().map(|info| info.cwd.clone()),
-                            acp_permission_mode: self
-                                .acp_session
-                                .as_ref()
-                                .map(|info| info.permission_mode.clone()),
-                            acp_allow_web: self.acp_session.as_ref().map(|info| info.allow_web),
-                        };
-                        if let Ok(json) = serde_json::to_string(&meta) {
-                            record.assistant_meta = json;
-                        }
-                        if let Some(existing_id) = self.history_id {
-                            record.id = existing_id;
-                        }
-                        let saved_id = s.history.upsert_record(record, true, s.message);
-                        self.history_id = Some(saved_id);
-                    }
+                    persist_answer_history(
+                        s,
+                        &mut self.history_id,
+                        &self.view,
+                        &self.service,
+                        &self.acp_session,
+                        &self.app_name,
+                        &self.app_candidates,
+                        self.sensitive,
+                        self.edit_mode,
+                        "已完成",
+                        text.clone(),
+                        None,
+                    );
                     if self.view.tts_supported
                         && s.prefs.with_untracked(|p| p.auto_speak())
                         && let Err(e) = self.speak(s)
@@ -1772,11 +2020,31 @@ impl Session {
                         Err(e) if !cancelled => e.clone(),
                         _ => "已取消".into(),
                     };
-                    if let Some(draft) = self.failed(reason)
+                    let had_previous = self.previous.is_some();
+                    let failed_draft_text = self.view.text.clone();
+                    if let Some(draft) = self.failed(reason.clone())
                         && self.mode != Mode::Closed
                         && self.mode != Mode::Capsule
                     {
                         post(Command::RestoreDraft(draft))
+                    }
+                    // 重新生成失败或已有前序已完成轮次的追问失败不得覆盖历史库里原本的「已完成」回答。
+                    if !cancelled && result.is_err() && !had_previous && self.view.earlier.is_empty()
+                    {
+                        persist_answer_history(
+                            s,
+                            &mut self.history_id,
+                            &self.view,
+                            &self.service,
+                            &self.acp_session,
+                            &self.app_name,
+                            &self.app_candidates,
+                            self.sensitive,
+                            self.edit_mode,
+                            "失败",
+                            failed_draft_text,
+                            Some(reason),
+                        );
                     }
                 }
                 if self.mode == Mode::Capsule {
@@ -1815,7 +2083,7 @@ impl Session {
                         self.close(s);
                     } else if s.prefs.with_untracked(|p| p.assistant.auto_fold) {
                         self.fold();
-                    } else if !self.active() {
+                    } else {
                         self.close(s);
                     }
                 }
@@ -1866,7 +2134,11 @@ impl Session {
                     self.service = item.service;
                     self.acp_session = item.acp_session;
                     self.screen_target = item.screen_target;
+                    self.precaptured_screen = item.precaptured_screen;
                     self.insert_target = item.insert_target;
+                    self.edit_mode = item.edit_mode;
+                    self.edit_command = item.edit_command;
+                    self.edit_selection = item.edit_selection;
                     self.app_name = item.app_name;
                     self.app_candidates = item.app_candidates;
                     self.sensitive = item.sensitive;
@@ -1884,7 +2156,9 @@ impl Session {
                 self.park()?;
                 self.blank(s);
                 self.history_id = Some(record.id);
+                self.precaptured_screen = None;
                 self.view.is_blank = false;
+                self.view.label = summary_label(&record.source);
                 self.view.question = Some(record.source);
                 self.view.text = record.text;
                 self.view.citations = extract_citations(&self.view.text);
@@ -1936,7 +2210,16 @@ impl Session {
                 self.show(s, false, None);
             }
             Send(text) if matches!(self.pending, Pending::Question | Pending::FollowUp) => {
-                self.check_service(s)?;
+                let was_edit = self.edit_mode;
+                self.edit_mode = false;
+                if let Err(err) = self.sync_service(s) {
+                    self.edit_mode = was_edit;
+                    return Err(err);
+                }
+                if was_edit {
+                    self.edit_command.clear();
+                    self.edit_selection.clear();
+                }
                 if let Some(flag) = self.ask_cancel.take() {
                     flag.store(true, std::sync::atomic::Ordering::Release);
                     self.view.pending_permission = None;
@@ -1972,7 +2255,12 @@ impl Session {
                 }
                 return self.request(s, None).map(Some);
             }
-            StartVoice if !busy && s.busy.get_untracked().is_none() && self.view.can_follow_up => {
+            StartVoice
+                if !busy
+                    && s.busy.get_untracked().is_none()
+                    && s.meeting_state.get_untracked().is_none()
+                    && self.view.can_follow_up =>
+            {
                 s.prefs
                     .with_untracked(|p| p.online_asr(Recognition::Dictation))
                     .map_err(|e| e.to_string())?;
@@ -2150,7 +2438,7 @@ impl Session {
             ToggleTts if !busy => self.speak(s)?,
             ToggleTts => return Err("请先结束当前任务。".into()),
             ToggleWeb => {
-                self.check_service(s)?;
+                self.sync_service(s)?;
                 if !self.view.web_supported {
                     return Err("当前模型不支持联网检索。".into());
                 }
@@ -2158,7 +2446,7 @@ impl Session {
                 self.update();
             }
             ToggleScreen => {
-                self.check_service(s)?;
+                self.sync_service(s)?;
                 if !self.view.vision_supported {
                     return Err("当前模型不支持看屏视觉理解。".into());
                 }
@@ -2263,11 +2551,20 @@ impl Session {
     }
 
     pub fn cancel_voice_capsule(&mut self, s: Studio) {
-        if self.pending == Pending::Voice {
+        let was_voice = self.pending == Pending::Voice;
+        let was_capsule = self.mode == Mode::Capsule;
+        if was_voice {
             self.pending = Pending::None;
         }
         self.voice_hotkey = false;
         self.hide_capsule_if_active();
+        if was_voice && !was_capsule {
+            post(Command::Voice {
+                active: false,
+                text: String::new(),
+                hotkey: false,
+            });
+        }
         set_dock_add_hidden(false);
         if self.mode == Mode::Closed {
             self.sync_dock();
@@ -2315,7 +2612,11 @@ impl Session {
                 self.service = item.service;
                 self.acp_session = item.acp_session;
                 self.screen_target = item.screen_target;
+                self.precaptured_screen = item.precaptured_screen;
                 self.insert_target = item.insert_target;
+                self.edit_mode = item.edit_mode;
+                self.edit_command = item.edit_command;
+                self.edit_selection = item.edit_selection;
                 self.app_name = item.app_name;
                 self.app_candidates = item.app_candidates;
                 self.sensitive = item.sensitive;
@@ -2354,6 +2655,7 @@ impl Session {
                 anchored_left,
             } if self.pending != Pending::Voice && !self.inserting => {
                 let can_voice = s.busy.get_untracked().is_none()
+                    && s.meeting_state.get_untracked().is_none()
                     && s.recording_key.get_untracked().is_none()
                     && s.modal.get_untracked() != Some(crate::onboarding::DIALOG)
                     && !s.prefs.with_untracked(|p| p.needs_setup)
@@ -2370,7 +2672,7 @@ impl Session {
                             s.message.set(e);
                             return;
                         }
-                        self.blank_with_targets(s, None, None, String::new(), Vec::new(), false);
+                        self.blank_with_targets(s, None, None, None, String::new(), Vec::new(), false);
                         self.pending = Pending::Voice;
                         self.voice_hotkey = false;
                         self.show_capsule_from_dock_add(s, add_rect, !anchored_left);
@@ -2398,7 +2700,7 @@ impl Session {
                         s.message.set(e);
                         return;
                     }
-                    self.blank_with_targets(s, None, None, String::new(), Vec::new(), false);
+                    self.blank_with_targets(s, None, None, None, String::new(), Vec::new(), false);
                     self.pending = Pending::Voice;
                     self.voice_hotkey = false;
                     self.show_capsule_from_dock_add(s, add_rect, !anchored_left);
@@ -2461,9 +2763,11 @@ impl Session {
                     });
                     return;
                 }
-                // 停靠栏无焦点：切到后台 MTA 线程捕获外部前台控件身份与窗口目标，不阻塞主 UI 线程也避免 STA COM 冲突。
+                // 停靠栏无焦点：切到后台 MTA 线程捕获外部前台控件身份、窗口目标与预截屏，避免阻塞主 UI 线程与跨线程隐藏死锁。
+                let prefs_snap = s.prefs.get_untracked();
+                let preview = s.preview;
                 spawn(async move {
-                    let targets = nsh_core::element::blocking(|| {
+                    let targets = nsh_core::element::blocking(move || {
                         let screen = crate::context::capture_screen_target();
                         let insert = crate::delivery::capture_verified_input_target();
                         let fg = crate::delivery::Target::foreground();
@@ -2491,10 +2795,21 @@ impl Session {
                         }
                         let sens = crate::context::sensitive(&fg_app)
                             || cands.iter().any(|c| crate::context::sensitive(c));
-                        (screen, insert, fg_app, cands, sens)
+                        let precaptured = screen.as_ref().and_then(|st| {
+                            let allow = !preview
+                                && !sens
+                                && !prefs_snap.context_blocked(&st.app_name)
+                                && prefs_snap
+                                    .service(Task::Ask)
+                                    .is_some_and(|svc| prefs_snap.screen_vision_authorized(svc));
+                            allow
+                                .then(|| crate::context::capture_screen_data_url(st).ok().flatten())
+                                .flatten()
+                        });
+                        (screen, insert, precaptured, fg_app, cands, sens)
                     })
                     .await
-                    .unwrap_or((None, None, String::new(), Vec::new(), false));
+                    .unwrap_or((None, None, None, String::new(), Vec::new(), false));
                     if s.exiting.get() {
                         return;
                     }
@@ -2513,6 +2828,7 @@ impl Session {
                             targets.2,
                             targets.3,
                             targets.4,
+                            targets.5,
                         );
                         c.show(s, false, Some(add_rect));
                     });
@@ -2651,7 +2967,11 @@ impl Session {
                         self.service = item.service;
                         self.acp_session = item.acp_session;
                         self.screen_target = item.screen_target;
+                        self.precaptured_screen = item.precaptured_screen;
                         self.insert_target = item.insert_target;
+                        self.edit_mode = item.edit_mode;
+                        self.edit_command = item.edit_command;
+                        self.edit_selection = item.edit_selection;
                         self.pending = item.pending;
                         self.ask_cancel = item.ask_cancel;
                         self.active_request_id = item.request_id;
@@ -2707,67 +3027,48 @@ impl Session {
                         if pending == Pending::Question {
                             s.responses[2].replace(text.clone());
                         }
-                        let should_save = s.prefs.with_untracked(|prefs| {
-                            prefs.history
-                                && prefs.save_history
-                                && !p.sensitive
-                                && !prefs.history_prefs.is_app_excluded(&p.app_name)
-                                && !p
-                                    .app_candidates
-                                    .iter()
-                                    .any(|c| prefs.history_prefs.is_app_excluded(c))
-                        });
-                        if should_save {
-                            let mut record =
-                                crate::history::Record::new(Task::Ask.usage(), "已完成", text);
-                            record.source = p.view.question.clone().unwrap_or_default();
-                            record.app_name = p.app_name.clone();
-                            record.question_service = p.service.clone();
-                            let meta = crate::history::AssistantConversationMeta {
-                                turns: p
-                                    .view
-                                    .earlier
-                                    .iter()
-                                    .map(|turn| crate::history::AssistantConversationTurn {
-                                        question: turn.question.clone(),
-                                        user_payload: String::new(),
-                                        assistant: turn.answer.clone(),
-                                    })
-                                    .collect(),
-                                service_id: p.service.as_ref().map(|svc| svc.id.clone()),
-                                acp_session_id: p
-                                    .acp_session
-                                    .as_ref()
-                                    .map(|info| info.session_id.clone()),
-                                acp_cwd: p.acp_session.as_ref().map(|info| info.cwd.clone()),
-                                acp_permission_mode: p
-                                    .acp_session
-                                    .as_ref()
-                                    .map(|info| info.permission_mode.clone()),
-                                acp_allow_web: p
-                                    .acp_session
-                                    .as_ref()
-                                    .map(|info| info.allow_web),
-                            };
-                            if let Ok(json) = serde_json::to_string(&meta) {
-                                record.assistant_meta = json;
-                            }
-                            if let Some(existing_id) = p.history_id {
-                                record.id = existing_id;
-                            }
-                            let saved_id = s.history.upsert_record(record, true, s.message);
-                            p.history_id = Some(saved_id);
-                        }
+                        persist_answer_history(
+                            s,
+                            &mut p.history_id,
+                            &p.view,
+                            &p.service,
+                            &p.acp_session,
+                            &p.app_name,
+                            &p.app_candidates,
+                            p.sensitive,
+                            p.edit_mode,
+                            "已完成",
+                            text,
+                            None,
+                        );
                     }
                     Err(e) if !cancelled => {
                         p.steers.clear();
+                        let had_previous = p.previous.is_some();
+                        let partial_text = p.view.text.clone();
                         if let Some(prev) = p.previous.take() {
                             p.view.text = prev.text;
                             p.view.reasoning = prev.reasoning;
                             p.view.citations = prev.citations;
                             p.view.steps = prev.steps;
                         }
-                        p.view.error = Some(e);
+                        p.view.error = Some(e.clone());
+                        if !had_previous && p.view.earlier.is_empty() {
+                            persist_answer_history(
+                                s,
+                                &mut p.history_id,
+                                &p.view,
+                                &p.service,
+                                &p.acp_session,
+                                &p.app_name,
+                                &p.app_candidates,
+                                p.sensitive,
+                                p.edit_mode,
+                                "失败",
+                                partial_text,
+                                Some(e),
+                            );
+                        }
                     }
                     _ => {
                         p.steers.clear();
@@ -2798,7 +3099,7 @@ pub(crate) fn spawn_ask_for_active(
     prompt: String,
 ) {
     let cancel = std::sync::Arc::new(crate::cancellation::CancellationFlag::new(false));
-    let (session_id, req_id, ask_runtime, web_enabled) = s.answer.with(|c| {
+    let (session_id, req_id, ask_runtime, web_enabled, app_name, edit_command) = s.answer.with(|c| {
         if let Some(prev) = c.ask_cancel.replace(cancel.clone()) {
             prev.store(true, std::sync::atomic::Ordering::Release);
         }
@@ -2806,14 +3107,19 @@ pub(crate) fn spawn_ask_for_active(
         let req_id = c.next_request_id;
         c.active_request_id = req_id;
         let runtime = c.build_ask_runtime(&job_settings);
+        c.precaptured_screen = None;
         let sid = c.view.session_id.clone();
         let web = c.web_enabled();
-        (sid, req_id, runtime, web)
+        let app = c.app_name.clone();
+        let cmd = c.edit_mode.then(|| c.edit_command.clone());
+        (sid, req_id, runtime, web, app, cmd)
     });
     job_settings.assistant.web_search_enabled = web_enabled;
     let active_rules = if job_settings.history && job_settings.history_prefs.correction_learning {
-        s.history
-            .active_rules_for_app("", job_settings.history_prefs.learning_retention_days)
+        s.history.active_rules_for_app(
+            &app_name,
+            job_settings.history_prefs.learning_retention_days,
+        )
     } else {
         Vec::new()
     };
@@ -2824,7 +3130,7 @@ pub(crate) fn spawn_ask_for_active(
             .map(|(_, before, after)| (before, after))
             .collect(),
         page: Page::Assistant,
-        command: s.command.get_untracked(),
+        command: edit_command.unwrap_or_else(|| s.command.get_untracked()),
         dev_screen: String::new(),
         credentials: crate::services::directory(),
         cue_dir: crate::cues::directory(),
@@ -3407,8 +3713,15 @@ mod tests {
         let mut session = Session::default();
         session.view.question = Some("提问".into());
         session.view.text = "中途".into();
-        assert_eq!(session.failed("中断".into()).as_deref(), Some("提问"));
-        assert!(session.view.text.is_empty());
+        session.view.reasoning = "思考中".into();
+        // 已流出正文与思考过程在失败时保留，不清空也不强覆草稿。
+        assert!(session.failed("中断".into()).is_none());
+        assert_eq!(session.view.text, "中途");
+        assert_eq!(session.view.reasoning, "思考中");
+        assert_eq!(session.view.error.as_deref(), Some("中断"));
+        // 尚无正文流出时恢复未发送问题草稿。
+        session.view.text.clear();
+        assert_eq!(session.failed("超时".into()).as_deref(), Some("提问"));
         session.previous = Some(AnswerView {
             text: "已有答案".into(),
             ..Default::default()

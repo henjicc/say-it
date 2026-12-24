@@ -1427,6 +1427,7 @@ fn migration_blocker(s: Studio) -> Option<&'static str> {
         || s.migrating_data_root.get_untracked()
         || is_data_root_op_active()
         || s.lexicon.busy.get_untracked()
+        || s.meeting_state.get_untracked().is_some()
         || ime_busy
     {
         Some("请先结束当前录音、转写、模型下载、字幕输出、热词同步、输入法、插件、更新或数据目录任务后再试")
@@ -2491,6 +2492,7 @@ fn install_downloaded_update(s: Studio) {
     }
     #[cfg(windows)]
     if s.busy.get_untracked().is_some()
+        || s.meeting_state.get_untracked().is_some()
         || s.downloads.any_active_untracked()
         || s.plugins.busy.get_untracked()
         || s.broadcast.busy.get_untracked()

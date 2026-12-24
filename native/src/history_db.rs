@@ -87,9 +87,14 @@ fn quarantine_corrupt_db(path: &Path) -> String {
         .as_secs();
     let backup = path.with_file_name(format!("{HISTORY_DB_FILE}.corrupt-{ts}"));
     let _ = std::fs::rename(path, &backup);
+    // 将 -wal/-shm 随主库一并重命名备份，避免丢失尚未 checkpoint 的历史数据。
     for suffix in ["-wal", "-shm"] {
         let sidecar = path.with_file_name(format!("{HISTORY_DB_FILE}{suffix}"));
-        let _ = std::fs::remove_file(sidecar);
+        if sidecar.exists() {
+            let sidecar_backup =
+                path.with_file_name(format!("{HISTORY_DB_FILE}{suffix}.corrupt-{ts}"));
+            let _ = std::fs::rename(&sidecar, &sidecar_backup);
+        }
     }
     let notice = format!(
         "历史数据库异常，已自动重建空库并将原文件备份为 {}",

@@ -2639,12 +2639,67 @@ pub struct AlignMeta {
     pub asr_replaced: bool,
 }
 
+/// 对文件转写/字幕生成的原始句段应用智能排版（先按词级时间戳 DP 分行）与本地规则（后置不清空词级时间戳、安全折叠换行）。
+pub fn format_file_cues(
+    raw_finals: &[(Cue, Vec<Cue>)],
+    page: Page,
+    prefs: &Preferences,
+) -> Result<Vec<(Cue, Vec<Cue>)>, String> {
+    let filter = local_rules_schema::SubtitleFilterConfig::default();
+    let typography = (page == Page::Captions && !prefs.disable_caption_format)
+        .then(|| prefs.typography());
+    let mut out = Vec::with_capacity(raw_finals.len());
+    for (cue, words) in raw_finals {
+        let formatted = if page == Page::Captions {
+            subtitle_lines::format(
+                cue.clone(),
+                words.clone(),
+                &filter,
+                typography.as_ref(),
+                prefs.line_width(),
+            )?
+        } else {
+            vec![(cue.clone(), words.clone())]
+        };
+        for (mut c, w) in formatted {
+            if prefs.media_rules {
+                let applied = prefs.apply_rules(&c.text)?;
+                let normalized = if applied.contains(['\n', '\r']) {
+                    applied
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                } else {
+                    applied
+                };
+                if normalized.trim().is_empty() {
+                    continue;
+                }
+                c.text = normalized;
+            }
+            out.push((c, w));
+        }
+    }
+    Ok(out)
+}
+
 pub fn align(
     track: &[Cue],
     timing: &[Vec<Cue>],
     text: &str,
     script: &str,
     max_width: i32,
+) -> Result<[(Vec<Cue>, Vec<AlignMeta>); 2], String> {
+    align_with_typography(track, timing, text, script, max_width, None)
+}
+
+pub fn align_with_typography(
+    track: &[Cue],
+    timing: &[Vec<Cue>],
+    text: &str,
+    script: &str,
+    max_width: i32,
+    typography: Option<&Typography>,
 ) -> Result<[(Vec<Cue>, Vec<AlignMeta>); 2], String> {
     let edited = edited_track(track, text)?;
     let words = edited
@@ -2719,7 +2774,10 @@ pub fn align(
                     max_width as f64,
                     &mut split_cues,
                 );
-                for cue in split_cues {
+                for mut cue in split_cues {
+                    if let Some(typo) = typography {
+                        cue.text = typo.format(&cue.text);
+                    }
                     corrected_pairs.push((
                         cue,
                         AlignMeta {

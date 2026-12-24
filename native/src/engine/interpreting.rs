@@ -305,14 +305,6 @@ impl<'a> Outputs<'a> {
                 continue;
             }
             let player = StreamingAudioPlayer::open(Some(name))?;
-            if settings.system
-                && cpal::default_host()
-                    .default_output_device()
-                    .and_then(|d| d.name().ok())
-                    .is_none_or(|d| d == player.device_name())
-            {
-                return Err("系统回环与译音输出不能使用同一设备，请选择独立播放设备".into());
-            }
             if !players
                 .iter()
                 .any(|v: &StreamingAudioPlayer| v.device_name() == player.device_name())

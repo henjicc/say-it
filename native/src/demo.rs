@@ -1538,7 +1538,6 @@ pub fn subtitle_preview_frame_at(
             ms / original_ms + 1
         };
         let current: String = sentence.chars().take(count as usize).collect();
-        let partial = current != sentence;
         let combined = script[index.saturating_sub(lines - 1)..index]
             .iter()
             .copied()
@@ -1547,7 +1546,8 @@ pub fn subtitle_preview_frame_at(
             .filter(|s| !s.is_empty())
             .collect::<Vec<_>>()
             .join("\n");
-        application::caption_text(&combined, filter, !is_translation, partial).unwrap_or(combined)
+        // 样式预览显式传入 partial=false，避免敏感词 holdback 暂扣尾部字符导致闪烁。
+        application::caption_text(&combined, filter, !is_translation, false).unwrap_or(combined)
     };
     (build(false), build(true))
 }
@@ -1602,7 +1602,6 @@ pub fn subtitle_sample(s: Studio) -> [Signal<String>; 2] {
                 .chars()
                 .take(count as usize + 1)
                 .collect::<String>();
-            let partial = current != sentence;
             let current = script[index.saturating_sub(lines - 1)..index]
                 .iter()
                 .copied()
@@ -1610,7 +1609,8 @@ pub fn subtitle_sample(s: Studio) -> [Signal<String>; 2] {
                 .chain(std::iter::once(current.as_str()))
                 .collect::<Vec<_>>()
                 .join("\n");
-            match application::caption_text(&current, &filter, i == 0, partial) {
+            // 样式预览显式传入 partial=false，避免敏感词 holdback 暂扣尾部字符导致闪烁。
+            match application::caption_text(&current, &filter, i == 0, false) {
                 Ok(text) => signal.set(text),
                 Err(message) => s.message.set(message),
             }
@@ -1643,65 +1643,6 @@ pub fn subtitle_sample(s: Studio) -> [Signal<String>; 2] {
         );
     });
     [source, translation]
-}
-
-// 整句译文与逐字预览都按实际字体宽度分屏，避免长句只显示末尾。
-fn caption_pages(mut line: &str, fits: impl Fn(&str) -> bool) -> Vec<String> {
-    let mut pages = Vec::new();
-    while !line.is_empty() {
-        if fits(line) {
-            pages.push(line.into());
-            break;
-        }
-        let ends = line
-            .char_indices()
-            .map(|(i, c)| i + c.len_utf8())
-            .collect::<Vec<_>>();
-        let count = ends.partition_point(|&end| fits(&line[..end])).max(1);
-        let end = ends[count - 1];
-        let split = if line[end..].starts_with(char::is_whitespace) {
-            end
-        } else {
-            line[..end]
-                .rfind(char::is_whitespace)
-                .filter(|&i| i > 0 && i >= end / 2)
-                .unwrap_or(end)
-        };
-        pages.push(line[..split].to_owned());
-        line = line[split..].trim_start();
-    }
-    pages
-}
-
-fn translation_page(phrase: Signal<String>, font: String, width: f32) -> Signal<String> {
-    let page = signal(String::new());
-    let previous = stored(String::new());
-    let seq = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-    effect(move || {
-        let line = phrase.get();
-        let my_seq = seq.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
-        let old = previous.replace(line.clone());
-        let pages = caption_pages(&line, |v| measure_text(&font, v).0.ceil() + 2. <= width);
-        if !old.is_empty() && line.starts_with(&old) {
-            page.set(pages.last().cloned().unwrap_or_default());
-        } else {
-            page.set(pages.first().cloned().unwrap_or_default());
-            if pages.len() > 1 {
-                let seq_async = seq.clone();
-                spawn(async move {
-                    for text in pages.into_iter().skip(1) {
-                        timer(std::time::Duration::from_millis(1450)).await;
-                        if seq_async.load(std::sync::atomic::Ordering::Acquire) != my_seq
-                            || !page.try_set(text)
-                        {
-                            break;
-                        }
-                    }
-                });
-            }
-        }
-    });
-    page
 }
 
 fn curve(index: usize) -> Easing {
@@ -1783,12 +1724,7 @@ impl CaptionFrame {
         let size = self.font_size;
         let font = format!("600 {size}px {family}");
         let width = self.width;
-        let phrase = if self.lines == 1 && (translated || style.translate && style.translation_only)
-        {
-            translation_page(phrase, font.clone(), width - 46.)
-        } else {
-            phrase
-        };
+        // 单行原文与译文统一按实际宽度平滑左滚，不再对译文采用 1450ms 分页跳切（对齐 SubtitleLivePreview.tsx）。
         let measured = computed(move || measure_text(&font, &phrase.get()).0);
         let offset = animated_value(0.);
         let initialized = stored(false);
@@ -1803,9 +1739,36 @@ impl CaptionFrame {
                 }
             });
         }
+        // 新增字（<= 10 字）触发增量淡入动画，与正式版 SubtitleLivePreview.tsx 对齐。
+        let split_text = signal((String::new(), String::new()));
+        let delta_alpha = animated_value(1.);
+        let prev_text = stored(String::new());
+        let fade_enabled = style.fade && !reduce_motion();
+        let fade_ms = style.fade_ms;
+        let fade_curve = style.fade_curve;
+        effect(move || {
+            let next = phrase.get();
+            let old = prev_text.replace(next.clone());
+            if fade_enabled
+                && !old.is_empty()
+                && next.starts_with(&old)
+                && next.len() > old.len()
+            {
+                let added = &next[old.len()..];
+                if added.chars().count() <= 10 {
+                    split_text.set((old, added.to_owned()));
+                    delta_alpha.set(0.);
+                    let _ = delta_alpha.timing(1., fade_ms as f32, curve(fade_curve));
+                    return;
+                }
+            }
+            split_text.set((next, String::new()));
+            delta_alpha.set(1.);
+        });
         let ink = style.ink;
         let back = (style.back << 8) | ((style.opacity * 255 + 50) / 100) as u32;
         let count = self.lines as f32;
+        let family_tail = family.clone();
         view()
             .w(px(width))
             .h(px(
@@ -1835,21 +1798,47 @@ impl CaptionFrame {
                     .overflow_hidden()
                     .justify_end()
                     .when(count == 1., |v| v.items_start())
-                    .child(
+                    .child(if count == 1. {
+                        view()
+                            .flex_row()
+                            .items_baseline()
+                            .flex_none()
+                            .w(move || Length::from(px(measured.get().ceil() + 6.)))
+                            .bind_translate_x(&offset)
+                            .child(
+                                text(move || split_text.with(|(base, _)| base.clone()))
+                                    .flex_none()
+                                    .whitespace_nowrap()
+                                    .font_family(family)
+                                    .text_size(px(size))
+                                    .line_height(nsh_core::LineHeight::Multiple(1.38))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(ink)),
+                            )
+                            .child(
+                                text(move || split_text.with(|(_, tail)| tail.clone()))
+                                    .flex_none()
+                                    .whitespace_nowrap()
+                                    .font_family(family_tail)
+                                    .text_size(px(size))
+                                    .line_height(nsh_core::LineHeight::Multiple(1.38))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(ink))
+                                    .bind_opacity(&delta_alpha),
+                            )
+                            .into_element()
+                    } else {
                         text(move || phrase.get())
                             .flex_none()
-                            .when(count > 1., |v| v.w_full().text_center())
-                            .when(count == 1., |v| {
-                                v.whitespace_nowrap()
-                                    .w(move || Length::from(px(measured.get().ceil() + 6.)))
-                            })
+                            .w_full()
+                            .text_center()
                             .font_family(family)
                             .text_size(px(size))
                             .line_height(nsh_core::LineHeight::Multiple(1.38))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(ink))
-                            .bind_translate_x(&offset),
-                    ),
+                            .into_element()
+                    }),
             ))
     }
 }
@@ -2378,18 +2367,6 @@ pub fn weave(s: Studio, label: &'static str) -> View {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn caption_pages_preserve_the_start_and_end_of_long_translations() {
-        assert_eq!(
-            caption_pages("one two three", |v| v.len() <= 7),
-            ["one two", "three"]
-        );
-        assert_eq!(
-            caption_pages("这是测试字幕", |v| v.chars().count() <= 3),
-            ["这是测", "试字幕"]
-        );
-    }
 
     #[test]
     fn bilingual_preview_reserves_both_tracks_and_keeps_the_anchor() {

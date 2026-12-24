@@ -1258,7 +1258,7 @@ impl Timeline {
                                                 })
                                                 .child(
                                                     action("跳转到字幕", move || {
-                                                        self.select(i, start, false);
+                                                        self.select(i, start, true);
                                                         self.ruler.scroll_to(
                                                             point(
                                                                 px((start as f32 * self.scale()
