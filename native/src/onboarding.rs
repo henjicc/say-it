@@ -354,7 +354,14 @@ pub(crate) fn permission_callout(
         .child(button(action_label, is_error, on_action).h(px(28.)))
 }
 
-pub(crate) fn microphone_permission_denied() -> bool {
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum MicPermission {
+    Allowed,
+    Denied,
+    Restricted,
+}
+
+pub(crate) fn microphone_permission_status() -> MicPermission {
     #[cfg(windows)]
     {
         use winreg::RegKey;
@@ -366,8 +373,13 @@ pub(crate) fn microphone_permission_denied() -> bool {
                 .and_then(|key| key.get_value::<String, _>("Value"))
                 .is_ok_and(|value| value.eq_ignore_ascii_case("Deny"))
         };
-        denied(HKEY_LOCAL_MACHINE, STORE)
+        if denied(HKEY_LOCAL_MACHINE, STORE)
             || denied(HKEY_CURRENT_USER, &format!(r"{STORE}\NonPackaged"))
+        {
+            MicPermission::Denied
+        } else {
+            MicPermission::Allowed
+        }
     }
     #[cfg(target_os = "macos")]
     {
@@ -385,7 +397,7 @@ pub(crate) fn microphone_permission_denied() -> bool {
         unsafe {
             let cls = objc_getClass(c"AVCaptureDevice".as_ptr());
             if cls.is_null() || AVMediaTypeAudio.is_null() {
-                return false;
+                return MicPermission::Allowed;
             }
             let send: unsafe extern "C" fn(*mut c_void, *mut c_void, *const c_void) -> isize =
                 std::mem::transmute(objc_msgSend as *const ());
@@ -395,13 +407,21 @@ pub(crate) fn microphone_permission_denied() -> bool {
                 AVMediaTypeAudio,
             );
             // AVAuthorizationStatusRestricted = 1, AVAuthorizationStatusDenied = 2
-            matches!(status, 1 | 2)
+            match status {
+                1 => MicPermission::Restricted,
+                2 => MicPermission::Denied,
+                _ => MicPermission::Allowed,
+            }
         }
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     {
-        false
+        MicPermission::Allowed
     }
+}
+
+pub(crate) fn microphone_permission_denied() -> bool {
+    microphone_permission_status() != MicPermission::Allowed
 }
 
 fn open_mic_privacy_settings() {
@@ -2650,7 +2670,9 @@ impl Guide {
                 };
                 persisted.custom_providers.push(created.clone());
                 persisted.sync_provider_services();
-                let _ = crate::settings::save(&persisted);
+                if s.can_save.get_untracked() {
+                    let _ = crate::settings::save(&persisted);
+                }
                 s.prefs.set(persisted);
                 created
             };
@@ -3519,7 +3541,7 @@ impl Guide {
         }
         let mut p = s.prefs.get_untracked();
         if enable || p.needs_setup {
-            if !s.can_save && !s.preview {
+            if !s.can_save.get_untracked() && !s.preview {
                 s.message.set("无法保存偏好，请先检查本地配置".into());
                 return;
             }
@@ -3592,7 +3614,9 @@ impl Guide {
                         if !persisted.custom_providers.iter().any(|c| c.id == cid) {
                             persisted.custom_providers.push(cp.clone());
                             persisted.sync_provider_services();
-                            let _ = crate::settings::save(&persisted);
+                            if s.can_save.get_untracked() {
+                                let _ = crate::settings::save(&persisted);
+                            }
                             s.prefs.set(persisted);
                         }
                         let wire = engine::cloud::wire::AcpWireProfile {

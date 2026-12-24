@@ -164,7 +164,7 @@ fn local_options(s: Studio, task: engine::Task) -> Vec<String> {
         return vec![];
     }
     let available = s.available();
-    Polish::ALL
+    let mut out: Vec<String> = Polish::ALL
         .into_iter()
         .filter(|&model| {
             task != engine::Task::Ask
@@ -175,7 +175,23 @@ fn local_options(s: Studio, task: engine::Task) -> Vec<String> {
                 }
         })
         .map(|v| v.label().into())
-        .collect()
+        .collect();
+    if task != engine::Task::Ask && available.text_engine {
+        s.prefs.with(|p| {
+            for extra in packs::installed_extra_packs() {
+                if extra.kind() == packs::ExtraPackKind::Polish
+                    && extra.mode(p) != crate::application::LocalModelMode::Off
+                    && (!extra.is_legacy_polish() || task == engine::Task::Polish)
+                {
+                    let lbl = extra.display_name();
+                    if !out.contains(&lbl) {
+                        out.push(lbl);
+                    }
+                }
+            }
+        });
+    }
+    out
 }
 impl Picker {
     const TIMING: [&'static str; 2] = ["每次语音输入", "达到指定长度"];
@@ -359,10 +375,18 @@ impl Picker {
                     if s.prefs.with(|p| p.uses_service(task)) {
                         return String::new();
                     }
-                    let selected = s.prefs.with(|p| p.local_model(Some(task)).label());
+                    let selected = s.prefs.with(|p| {
+                        let t_opt = (task != engine::Task::Polish).then_some(task);
+                        if let Some(eid) = p.extra_local_polish_for(t_opt)
+                            && let Some(extra) = packs::find_installed_extra_pack(eid)
+                        {
+                            return extra.display_name();
+                        }
+                        p.local_model(Some(task)).label().to_owned()
+                    });
                     local_options(s, task)
                         .into_iter()
-                        .find(|name| name == selected)
+                        .find(|name| name == &selected)
                         .unwrap_or_else(|| {
                             if s.prefs.with(|p| p.execution != ExecutionMode::Local) {
                                 services::FOLLOW.to_string()
@@ -399,6 +423,15 @@ impl Picker {
                         .dictation_service()
                         .map(application::Service::title)
                         .unwrap_or_default();
+                }
+                if !s.cloud_only()
+                    && let Some(extra_id) =
+                        p.selection.extra_local_polish_for(services::DICTATION_POLISH)
+                    && let Some(extra) = crate::packs::find_installed_extra_pack(extra_id)
+                    && extra.kind() == crate::packs::ExtraPackKind::Polish
+                    && extra.mode(p) != application::LocalModelMode::Off
+                {
+                    return extra.display_name();
                 }
                 if s.local_status(None) != engine::Model::Missing {
                     p.selection.local_polish.label().into()
@@ -568,6 +601,18 @@ impl Picker {
                                 || packs::Pack::Speech(m).manifest().word_timing())
                     })
                     .map(|m| m.title(usage).to_owned())
+                    .chain(
+                        packs::installed_extra_packs()
+                            .into_iter()
+                            .filter(|extra| {
+                                local_enabled
+                                    && extra.kind() == packs::ExtraPackKind::Asr
+                                    && extra.mode(p) != crate::application::LocalModelMode::Off
+                                    && extra.supports_scene(usage)
+                                    && (!require_word_timing || extra.manifest.word_timing())
+                            })
+                            .map(|extra| extra.display_name()),
+                    )
                     .chain(
                         p.offered_local_builtin_asr_models(usage)
                             .into_iter()
@@ -930,6 +975,7 @@ impl Picker {
                         .find(|m| entries.with_untracked(|items| items[index] == m.label()))
                     {
                         p.selection.routes.remove(key);
+                        p.selection.extra_local_polish.remove(key);
                         if self == Self::Polish {
                             p.selection.local_polish = model;
                         } else if let Self::Usage(task) = self {
@@ -937,6 +983,14 @@ impl Picker {
                                 .assistant_models
                                 .insert(task.usage().into(), model);
                         }
+                    } else if let Some(extra) = packs::installed_extra_packs().into_iter().find(|e| {
+                        e.kind() == packs::ExtraPackKind::Polish
+                            && entries.with_untracked(|items| items[index] == e.display_name())
+                    }) {
+                        p.selection.routes.remove(key);
+                        p.selection
+                            .extra_local_polish
+                            .insert(key.to_owned(), extra.manifest.id);
                     }
                     if keep_vision_on_dismissed
                         && let Some(ask_svc) = p.service(engine::Task::Ask).cloned()
@@ -984,19 +1038,26 @@ impl Picker {
                     .find(|m| m.title(usage) == name)
                 {
                     p.select_local_asr(usage, model);
+                } else if let Some(extra) = packs::installed_extra_packs().into_iter().find(|e| {
+                    e.kind() == packs::ExtraPackKind::Asr && e.display_name() == name
+                }) {
+                    p.select_extra_local_asr(usage, extra.manifest.id);
                 } else if let Some(m) =
                     engine::cloud::by_label(&name).filter(|m| p.offers_asr(m, usage))
                 {
+                    p.selection.extra_local_asr.remove(&usage);
                     p.selection.online_asr.insert(usage, m.id.clone());
                 } else if let Some(c) = p
                     .custom_asr_choices(usage)
                     .into_iter()
                     .find(|c| c.label == name)
                 {
+                    p.selection.extra_local_asr.remove(&usage);
                     p.selection.online_asr.insert(usage, c.id);
                 } else {
                     let plugin = p.plugin_choices(Some(usage)).find(|m| m.label == name);
                     if let Some(m) = plugin {
+                        p.selection.extra_local_asr.remove(&usage);
                         p.selection.online_asr.insert(usage, m.id);
                     }
                 }
@@ -2030,7 +2091,7 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                     return view();
                 };
                 match s.prefs.with(|p| p.online_asr(usage)) {
-                    Ok(None) if !s.available().has(s.prefs.with(|p| p.speech_model(usage))) => {
+                    Ok(None) if !s.has_local_asr(usage) => {
                         view().pb(px(4.)).child(line(
                             "这个模型未安装或已停用，请检查本地模型。",
                             12.,

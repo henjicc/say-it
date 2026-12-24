@@ -415,6 +415,7 @@ impl Document {
 struct ActiveTask {
     stop: Arc<crate::engine::Stop>,
     cancel: Arc<crate::cancellation::CancellationFlag>,
+    preempted: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Drop for ActiveTask {
@@ -505,11 +506,13 @@ pub struct Studio {
     pub mic_status: Signal<Option<Result<(), String>>>,
     pub recheck: Signal<u32>,
     pub residency: Signal<Vec<(crate::packs::Pack, crate::engine::residency::Status)>>,
+    pub extra_residency: Signal<Vec<(String, crate::engine::residency::Status)>>,
+    dev_smart_gen: Stored<u64>,
     pub checking: Signal<bool>,
     pub preview: bool,
     pub foreground: Signal<bool>,
     pub input: Stored<crate::engine::mic::Input>,
-    pub can_save: bool,
+    pub can_save: Signal<bool>,
     pub live_caption: Signal<String>,
     pub translated: Signal<String>,
     pub translation_error: Signal<bool>,
@@ -1130,15 +1133,40 @@ impl Studio {
     pub fn mode_locked(self) -> bool {
         self.busy.get().is_some() || self.history.generating_profile()
     }
+    /// 运行模式切换锁：允许在实时字幕与同声传译运行期间切换模式（切纯本地时自动停止在线会话），对齐主分支 `execution_mode.rs`。
+    pub fn mode_switch_locked(self) -> bool {
+        if self.history.generating_profile() {
+            return true;
+        }
+        match self.busy.get() {
+            None => false,
+            Some((Page::Captions, Activity::Mic)) => false,
+            Some((Page::Assistant, Activity::Mic)) if self.interpreting.active.get() => false,
+            _ => true,
+        }
+    }
     pub fn switch_execution(self, mode: crate::application::ExecutionMode) {
-        if untracked(|| self.mode_locked()) {
+        if untracked(|| self.mode_switch_locked()) {
             self.message.set("请先结束当前任务".into());
             return;
         }
         let prev = self.prefs.with_untracked(|p| p.execution);
+        let prev_online_captions = self.busy.get_untracked() == Some((Page::Captions, Activity::Mic))
+            && self.prefs.with_untracked(|p| {
+                p.online_asr(Recognition::Captions)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|c| c.provider != "apple-speech")
+            });
+        let prev_interpreting = self.interpreting.active.get_untracked();
         let models = untracked(|| self.available());
         self.message.set(String::new());
         self.update_models(|p| p.switch_execution(mode, models));
+        if mode == crate::application::ExecutionMode::Local
+            && (prev_online_captions || prev_interpreting)
+        {
+            self.stop();
+        }
         if (prev == crate::application::ExecutionMode::Local)
             != (mode == crate::application::ExecutionMode::Local)
         {
@@ -1228,11 +1256,29 @@ impl Studio {
             _ => self.local_status(Some(task)) == crate::engine::Model::Current,
         }
     }
+    pub fn has_local_asr(self, usage: Recognition) -> bool {
+        let _extra_rev = self.downloads.extra_installed.with(|m| m.len());
+        self.prefs.with(|p| {
+            if let Some(extra_id) = p
+                .selection
+                .extra_local_asr
+                .get(&usage)
+                .map(String::as_str)
+                .filter(|s| !s.trim().is_empty())
+                && let Some(extra) = crate::packs::find_installed_extra_pack(extra_id)
+                && extra.kind() == crate::packs::ExtraPackKind::Asr
+                && extra.mode(p) != crate::application::LocalModelMode::Off
+            {
+                return true;
+            }
+            self.available().has(p.speech_model(usage))
+        })
+    }
     pub fn external_ready(self, index: usize) -> bool {
         self.prefs
             .with(|p| match p.online_asr(Recognition::Dictation) {
                 Ok(Some(_)) => true,
-                Ok(None) => self.available().has(p.speech_model(Recognition::Dictation)),
+                Ok(None) => self.has_local_asr(Recognition::Dictation),
                 Err(_) => false,
             })
             && Task::assistant(index).is_some_and(|task| self.assistant_ready(task))
@@ -1243,6 +1289,27 @@ impl Studio {
     pub fn local_status(self, task: Option<Task>) -> crate::engine::Model {
         if self.cloud_only() {
             return crate::engine::Model::Missing;
+        }
+        let _extra_rev = self.downloads.extra_installed.with(|m| m.len());
+        let usage = task.map_or(crate::services::DICTATION_POLISH, Task::usage);
+        if let Some(kind) = self.prefs.with(|p| {
+            let extra_id = p.selection.extra_local_polish_for(usage)?;
+            let extra = crate::packs::find_installed_extra_pack(extra_id)?;
+            if extra.kind() != crate::packs::ExtraPackKind::Polish
+                || extra.mode(p) == crate::application::LocalModelMode::Off
+            {
+                return None;
+            }
+            if !self.available().text_engine {
+                return None;
+            }
+            Some(if extra.is_legacy_polish() {
+                crate::engine::Model::Legacy
+            } else {
+                crate::engine::Model::Current
+            })
+        }) {
+            return kind;
         }
         self.available()
             .local(self.prefs.with(|p| p.local_model(task)))
@@ -1330,6 +1397,8 @@ impl Studio {
             mic_status: signal(None),
             recheck: signal(0),
             residency: signal(Vec::new()),
+            extra_residency: signal(Vec::new()),
+            dev_smart_gen: stored(0),
             checking: signal(false),
             preview: !persist,
             foreground: signal(false),
@@ -2082,6 +2151,7 @@ impl Studio {
             self.meeting_task.replace(ActiveTask {
                 stop: stop.clone(),
                 cancel: cancel.clone(),
+                preempted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             });
             let job = crate::engine::Job {
                 page,
@@ -2132,12 +2202,33 @@ impl Studio {
             self.message.set("正在录制会议，请先停止录制".into());
             return;
         }
-        if self.busy.get_untracked().is_some() {
-            if page == Page::Assistant && self.answer.with(|c| c.pending_voice()) {
-                self.answer.with(|c| c.cancel_voice_capsule(self));
+        if let Some((busy_page, _)) = self.busy.get_untracked() {
+            // 听写优先：语音输入开始时无条件抢占取消进行中的 UI 智能处理测试（对齐主分支 dev_trace::begin_dictation）。
+            if page == Page::Dictation
+                && matches!(source, Source::Live)
+                && busy_page == Page::Developer
+                && self.tools.active.get_untracked().is_none()
+            {
+                self.dev_smart_gen.with(|g| *g = g.wrapping_add(1));
+                self.task.with(|t| {
+                    t.preempted.store(true, Ordering::Release);
+                    t.cancel.store(true, Ordering::Release);
+                    t.stop.request();
+                });
+                self.busy.set(None);
+                self.status.set(String::new());
+                self.tools.complete(
+                    self,
+                    Err("测试期间开始了语音输入，本次测试已中止".into()),
+                    true,
+                );
+            } else {
+                if page == Page::Assistant && self.answer.with(|c| c.pending_voice()) {
+                    self.answer.with(|c| c.cancel_voice_capsule(self));
+                }
+                self.message.set("请先结束当前任务".into());
+                return;
             }
-            self.message.set("请先结束当前任务".into());
-            return;
         }
         let is_external = self.output.get_untracked().is_some();
         let shortcut_profile_id = if page == Page::Dictation {
@@ -2350,9 +2441,11 @@ impl Studio {
         stop_inner.live_translate_notify = self.live_translate_notify.with(|n| n.clone());
         let stop = Arc::new(stop_inner);
         let cancel = Arc::new(crate::cancellation::CancellationFlag::new(false));
+        let preempted = Arc::new(std::sync::atomic::AtomicBool::new(false));
         self.task.replace(ActiveTask {
             stop: stop.clone(),
             cancel: cancel.clone(),
+            preempted: preempted.clone(),
         });
         let ask_runtime = if page == Page::Assistant
             && matches!(source, Source::Text(Task::Ask, _))
@@ -2382,6 +2475,26 @@ impl Studio {
         };
         self.pending_applied_rules.replace(active_rules.clone());
         let is_live_dictation = page == Page::Dictation && matches!(source, Source::Live);
+        let job_tx = if page == Page::Developer && self.tools.active.get_untracked().is_none() {
+            let dev_gen = self.dev_smart_gen.with(|g| {
+                *g = g.wrapping_add(1);
+                *g
+            });
+            let (dev_tx, mut dev_rx) = tokio::sync::mpsc::unbounded_channel::<Update>();
+            let main_tx = self.tx.get();
+            let preempted_c = preempted.clone();
+            spawn(async move {
+                while let Some(ev) = dev_rx.recv().await {
+                    if preempted_c.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let _ = main_tx.send(Update::DevSmartEvent(dev_gen, Box::new(ev)));
+                }
+            });
+            dev_tx
+        } else {
+            self.tx.get()
+        };
         let job = Job {
             corrections: active_rules
                 .into_iter()
@@ -2413,7 +2526,7 @@ impl Studio {
             ask: ask_runtime,
             source,
             stop,
-            tx: self.tx.get(),
+            tx: job_tx,
         };
         self.session_sensitive.replace(false);
         self.session_raw_text.replace(String::new());
@@ -2494,8 +2607,74 @@ impl Studio {
         }
     }
 
+    /// 独立后台执行开发者页面「模型测速 / 本地模型对比」，不占用全局 `s.busy`，
+    /// 测速期间语音听写仍可正常触发并标记 `overlapped` 而不强行中断测速（对齐主分支 `dev_bench`）。
+    pub fn start_benchmark(self, request: crate::engine::bench::Request) {
+        if self.preview {
+            return;
+        }
+        let job_settings = self.prefs.get_untracked();
+        if let Err(reason) = job_settings.check_source(Page::Developer, &Source::Benchmark(crate::engine::bench::Request {
+            services: request.services.clone(),
+            text: request.text.clone(),
+            rounds: request.rounds,
+            thinking: request.thinking,
+            scene: request.scene,
+            local: request.local,
+            trained: request.trained,
+        })) {
+            crate::developer::release_ui_dev_op();
+            self.tools.active.set(None);
+            self.message.set(reason.into());
+            return;
+        }
+        let cancel = Arc::new(crate::cancellation::CancellationFlag::new(false));
+        let bench_gen = self.tools.next_bench_gen();
+        self.tools.set_bench_cancel(Some(cancel.clone()));
+        let main_tx = self.tx.get();
+        let (bench_tx, mut bench_rx) = tokio::sync::mpsc::unbounded_channel::<Update>();
+        let forward_tx = main_tx.clone();
+        let tools_check = self.tools;
+        spawn(async move {
+            while let Some(ev) = bench_rx.recv().await {
+                if !tools_check.is_current_bench(bench_gen) {
+                    break;
+                }
+                if matches!(ev, Update::Measured(..) | Update::LocalPreloaded(_)) {
+                    let _ = forward_tx.send(ev);
+                }
+            }
+        });
+        let job = Job {
+            corrections: Vec::new(),
+            page: Page::Developer,
+            command: String::new(),
+            dev_screen: String::new(),
+            credentials: crate::services::directory(),
+            cue_dir: crate::cues::directory(),
+            mic: self.input.get(),
+            cancel: cancel.clone(),
+            settings: job_settings,
+            ask: crate::engine::AskRuntime::default(),
+            source: Source::Benchmark(request),
+            stop: Arc::new(crate::engine::Stop::default()),
+            tx: bench_tx,
+        };
+        let spawned = std::thread::Builder::new()
+            .name("sayit-dev-bench".into())
+            .spawn(move || {
+                let res = job.run();
+                let was_cancelled = cancel.load(Ordering::Acquire);
+                let _ = main_tx.send(Update::BenchComplete(bench_gen, res, was_cancelled));
+            });
+        if let Err(e) = spawned {
+            self.receive(Update::BenchComplete(bench_gen, Err(e.to_string()), false));
+        }
+    }
+
     pub fn quit(self) {
         self.exiting.replace(true);
+        self.tools.cancel_bench();
         if self.meeting_state.get_untracked().is_some() {
             self.meeting_task.with(|task| {
                 task.cancel.store(true, Ordering::Release);
@@ -2748,8 +2927,7 @@ impl Studio {
                     && self.prefs.with_untracked(|p| {
                         match p.online_asr(Recognition::File) {
                             Ok(Some(_)) => true,
-                            Ok(None) => self.installed.get_untracked().speech
-                                [p.speech_model(Recognition::File) as usize],
+                            Ok(None) => self.has_local_asr(Recognition::File),
                             Err(_) => false,
                         }
                     });
@@ -2760,6 +2938,32 @@ impl Studio {
                     }
                 } else {
                     self.message.set(saved_notice);
+                }
+                return;
+            }
+            Update::LocalPreloaded(ms) => {
+                self.tools.set_local_preload_ms(ms);
+                return;
+            }
+            Update::Measured(row, round, sample) => {
+                self.tools.measure(row, round, sample);
+                return;
+            }
+            Update::BenchComplete(epoch, result, cancelled) => {
+                if self.tools.is_current_bench(epoch) {
+                    self.tools.complete_bench(self, result, cancelled);
+                }
+                return;
+            }
+            Update::DevSmartEvent(epoch, inner) => {
+                if epoch != self.dev_smart_gen.get() {
+                    return;
+                }
+                let Some((page, activity)) = self.busy.get_untracked() else {
+                    return;
+                };
+                if page == Page::Developer {
+                    self.receive_busy_event(page, activity, *inner);
                 }
                 return;
             }
@@ -2793,6 +2997,9 @@ impl Studio {
                 | Update::Processing(_)
                 | Update::LocalPreloaded(_)
                 | Update::Measured(..)
+                | Update::BenchComplete(..)
+                | Update::DevSmartEvent(..)
+                | Update::TracePhase(_)
                 | Update::NextReplay
                 | Update::ReplayMetrics(_) => return,
                 _ if activity == Activity::File => return,
@@ -3455,6 +3662,15 @@ impl Studio {
             Update::Compared(model, event) => self.comparison.receive(model, event),
             Update::LocalPreloaded(ms) => self.tools.set_local_preload_ms(ms),
             Update::Measured(row, round, sample) => self.tools.measure(row, round, sample),
+            Update::BenchComplete(epoch, result, cancelled) => {
+                if self.tools.is_current_bench(epoch) {
+                    self.tools.complete_bench(self, result, cancelled);
+                }
+            }
+            Update::DevSmartEvent(..) => {}
+            Update::TracePhase(label) => {
+                self.tools.phase(label);
+            }
             Update::ReplayMetrics(metrics) => {
                 if self.developer.get_untracked() {
                     self.tools.record_replay_metrics(metrics);
@@ -3763,7 +3979,18 @@ impl Studio {
                                     crate::services::polish_prompt(p),
                                 ),
                                 None => (
-                                    p.selection.local_polish.label().to_owned(),
+                                    if let Some(extra_id) = p
+                                        .selection
+                                        .extra_local_polish_for(crate::services::DICTATION_POLISH)
+                                        && let Some(extra) =
+                                            crate::packs::find_installed_extra_pack(extra_id)
+                                        && extra.kind() == crate::packs::ExtraPackKind::Polish
+                                        && extra.mode(p) != crate::application::LocalModelMode::Off
+                                    {
+                                        extra.display_name()
+                                    } else {
+                                        p.selection.local_polish.label().to_owned()
+                                    },
                                     "本地模型".to_owned(),
                                     String::new(),
                                     String::new(),
@@ -4197,8 +4424,11 @@ impl Studio {
             } else {
                 &session_raw
             };
-            self.history
-                .record_usage(counted, self.elapsed.get_untracked(), self.can_save);
+            self.history.record_usage(
+                counted,
+                self.elapsed.get_untracked(),
+                self.can_save.get_untracked(),
+            );
         }
         // 识别出本次确实命中的学习规则，刷新其 last_used_at 并绑定到记录以支持负反馈自动停用。
         let applied_rule_ids: Vec<uuid::Uuid> = if dictation && status == "已完成" {
@@ -4578,6 +4808,7 @@ impl Studio {
         self.task.replace(ActiveTask {
             cancel: cancel.clone(),
             stop: Arc::default(),
+            preempted: Arc::default(),
         });
         self.status.set("正在对齐文稿…".into());
         self.busy.set(Some((Page::Captions, Activity::Processing)));

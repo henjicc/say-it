@@ -440,10 +440,10 @@ fn desktop_app() -> AnyElement {
         });
     };
     refresh_tray_mics();
-    // NSH 托盘 API 不提供右键菜单弹出前/悬停回调，后台空闲时按低频同步麦克风热插拔，仅在列表变化时更新菜单。
+    // NSH 托盘 API 不提供右键菜单弹出前/悬停回调，后台空闲时按 5 秒（含 1.2s 节流）同步麦克风热插拔，仅在列表变化时更新菜单。
     spawn(async move {
         loop {
-            nsh_core::prelude::timer(std::time::Duration::from_secs(30)).await;
+            nsh_core::prelude::timer(std::time::Duration::from_secs(5)).await;
             if s.exiting.get() {
                 break;
             }
@@ -458,7 +458,7 @@ fn desktop_app() -> AnyElement {
     let tray_state = computed(move || {
         let loc = i18n::resolve(&s.prefs.with(|p| p.ui_locale.clone()));
         let captions_running = s.busy.get() == Some((Page::Captions, Activity::Mic));
-        let mode_locked = s.mode_locked();
+        let mode_locked = s.mode_switch_locked();
         let (orb_enabled, polish, execution, mic) = s.prefs.with(|p| {
             (p.orb.enabled, p.polish, p.execution, p.mic.clone())
         });
@@ -512,7 +512,7 @@ fn desktop_app() -> AnyElement {
                     .checked(execution == ExecutionMode::Custom)
                     .disabled(mode_locked)
                     .on_select(move || {
-                        if !s.mode_locked() {
+                        if !s.mode_switch_locked() {
                             s.switch_execution(ExecutionMode::Custom);
                         }
                     }),
@@ -520,7 +520,7 @@ fn desktop_app() -> AnyElement {
                     .checked(execution == ExecutionMode::Local)
                     .disabled(mode_locked)
                     .on_select(move || {
-                        if !s.mode_locked() {
+                        if !s.mode_switch_locked() {
                             s.switch_execution(ExecutionMode::Local);
                         }
                     }),
@@ -528,7 +528,7 @@ fn desktop_app() -> AnyElement {
                     .checked(execution == ExecutionMode::Cloud)
                     .disabled(mode_locked)
                     .on_select(move || {
-                        if !s.mode_locked() {
+                        if !s.mode_switch_locked() {
                             s.switch_execution(ExecutionMode::Cloud);
                         }
                     }),
@@ -609,12 +609,20 @@ fn desktop_app() -> AnyElement {
                 tr("开始实时字幕", "開始即時字幕", "Start Live Subtitles")
             })
             .on_select(move || {
+                refresh_tray_mics();
                 if s.busy.get_untracked() == Some((Page::Captions, Activity::Mic)) {
                     s.stop();
-                } else if s.busy.get_untracked().is_none()
-                    && !s.prefs.with_untracked(|p| p.needs_setup)
-                    && s.modal.get_untracked() != Some(crate::onboarding::DIALOG)
+                } else if s.prefs.with_untracked(|p| p.needs_setup)
+                    || s.modal.get_untracked() == Some(crate::onboarding::DIALOG)
                 {
+                    studio_window(s);
+                    s.message
+                        .set("请先完成首次设置引导后再开启实时字幕".into());
+                } else if s.busy.get_untracked().is_some() {
+                    studio_window(s);
+                    s.message
+                        .set("当前有其他任务正在进行，请先结束后再开启实时字幕".into());
+                } else {
                     s.start(Page::Captions, engine::Source::Live);
                 }
             }),

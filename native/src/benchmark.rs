@@ -1,6 +1,5 @@
 use super::*;
 use developer::ms;
-use engine::Source;
 use engine::bench::{Measurement, Request, SCENES, STANDARD};
 use services::Thinking;
 
@@ -112,7 +111,7 @@ impl Panel {
                                 "firstOutputMs": m.visible,
                                 "lastTokenMs": m.total,
                                 "outputChars": m.output.chars().count(),
-                                "reasoningChars": 0,
+                                "reasoningChars": m.reasoning_chars,
                                 "outputTokens": m.tokens,
                                 "tokensEstimated": m.estimated,
                                 "tokensPerSec": m.rate,
@@ -170,11 +169,7 @@ impl Panel {
         }
     }
     fn start(self, s: Studio) {
-        if s.preview || s.busy.get_untracked().is_some() {
-            return;
-        }
-        if crate::developer::is_dev_api_busy() {
-            s.message.set("开发接口正在运行测试，结束后再试".into());
+        if s.preview || s.busy.get_untracked().is_some() || s.tools.active.get_untracked().is_some() {
             return;
         }
         let text = match self.source.get_untracked() {
@@ -211,6 +206,10 @@ impl Panel {
             s.message.set(e.into());
             return;
         }
+        if let Err(err) = crate::developer::try_acquire_ui_dev_op("model-bench") {
+            s.message.set(err.into());
+            return;
+        }
         self.input.set(if self.compare {
             request.text.clone()
         } else {
@@ -224,8 +223,20 @@ impl Panel {
                         if engine::bench::ft_local_available() {
                             "本地微调 0.8B".to_owned()
                         } else {
-                            s.prefs
-                                .with_untracked(|p| p.selection.local_polish.label().to_owned())
+                            s.prefs.with_untracked(|p| {
+                                if let Some(extra_id) = p
+                                    .selection
+                                    .extra_local_polish_for(crate::services::DICTATION_POLISH)
+                                    && let Some(extra) =
+                                        crate::packs::find_installed_extra_pack(extra_id)
+                                    && extra.kind() == crate::packs::ExtraPackKind::Polish
+                                    && extra.mode(p) != crate::application::LocalModelMode::Off
+                                {
+                                    extra.display_name()
+                                } else {
+                                    p.selection.local_polish.label().to_owned()
+                                }
+                            })
                         },
                     )
                 })
@@ -245,7 +256,7 @@ impl Panel {
             crate::developer::sync_ui_bench_snapshot(self.snapshot_json(true));
         }
         s.tools.active.set(Some(self.compare));
-        s.start(Page::Developer, Source::Benchmark(request))
+        s.start_benchmark(request);
     }
     pub fn measure(self, row: usize, round: usize, mut sample: Measurement) {
         if !self.compare {
@@ -321,9 +332,21 @@ impl Panel {
             let ft_ready = engine::bench::ft_local_available();
             let available = self.local_available(s);
             let model = if ft_ready {
-                "本地微调 0.8B"
+                "本地微调 0.8B".to_owned()
             } else {
-                s.prefs.with(|p| p.selection.local_polish.label())
+                s.prefs.with(|p| {
+                    if let Some(extra_id) = p
+                        .selection
+                        .extra_local_polish_for(crate::services::DICTATION_POLISH)
+                        && let Some(extra) = crate::packs::find_installed_extra_pack(extra_id)
+                        && extra.kind() == crate::packs::ExtraPackKind::Polish
+                        && extra.mode(p) != crate::application::LocalModelMode::Off
+                    {
+                        extra.display_name()
+                    } else {
+                        p.selection.local_polish.label().to_owned()
+                    }
+                })
             };
             let load_note = if s.cloud_only() {
                 "纯云端模式已暂停本地处理。".to_owned()
@@ -341,9 +364,9 @@ impl Panel {
             };
             body = body
                 .child(row(
-                    model,
+                    &model,
                     checkbox(
-                        model,
+                        &model,
                         move || self.local_enabled(s),
                         move || self.local.update(|v| *v = !*v),
                     )
@@ -485,7 +508,7 @@ impl Panel {
             format!("{selected} 个模型同时测速，共 {requests} 次真实请求")
         };
         let button = if s.tools.active.get() == Some(self.compare) {
-            stop_button("取消测试", 28., move || s.stop())
+            stop_button("取消测试", 28., move || s.tools.cancel_bench())
         } else {
             button(
                 if self.compare {
@@ -499,6 +522,7 @@ impl Panel {
             .h(px(28.))
             .disabled(move || {
                 s.busy.get().is_some()
+                    || s.tools.active.get().is_some()
                     || selected == 0 && !self.local_enabled(s)
                     || self.source.get() == 1 && s.tools.latest.with(String::is_empty)
                     || self.source.get() == 2 && self.text.with(|v| v.trim().is_empty())
@@ -518,7 +542,7 @@ impl Panel {
             .child(line(message, 12., theme().muted))
     }
     pub fn view(self, s: Studio) -> View {
-        let busy = move || s.busy.get().is_some();
+        let busy = move || s.busy.get().is_some() || s.tools.active.get().is_some();
         let options = |label: &str, items: &[&str], width: f32, sig: Signal<usize>| {
             row(
                 label,

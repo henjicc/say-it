@@ -245,7 +245,7 @@ fn service_is_local_endpoint(svc: &Service) -> bool {
 }
 
 fn save_expression(s: Studio, value: String) -> bool {
-    if !s.can_save || s.preview {
+    if !s.can_save.get_untracked() || s.preview {
         s.message.set("本机偏好不可写，未更改表达偏好。".into());
         return false;
     }
@@ -331,7 +331,7 @@ pub(super) fn panel(s: Studio) -> View {
             .then(|| s.prefs.with(|p| p.default_service().cloned()))
             .flatten();
         let has_model = cloud_model.is_some() || local_llm_ready;
-        let enabled = s.prefs.with(|p| p.history) && (s.can_save || s.preview) && has_model;
+        let enabled = s.prefs.with(|p| p.history) && (s.can_save.get() || s.preview) && has_model;
         let preparing = confirm.get();
         let request = secondary(
             if running {
@@ -357,7 +357,7 @@ pub(super) fn panel(s: Studio) -> View {
             .child(row("表达偏好", request))
             .when(!enough || !enabled, |v| {
                 v.child(line(
-                    if !s.can_save && !s.preview {
+                    if !s.can_save.get() && !s.preview {
                         "本机偏好不可写"
                     } else if !s.prefs.with(|p| p.history) {
                         "请先开启保留历史"

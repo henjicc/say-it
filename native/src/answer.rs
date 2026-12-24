@@ -1349,8 +1349,11 @@ impl Session {
         self.view.can_follow_up = self.service.is_some();
         self.view.can_insert = self.compute_can_insert();
         if !self.sensitive && !text.trim().is_empty() {
-            s.history
-                .record_usage(&text, s.elapsed.get_untracked(), s.can_save);
+            s.history.record_usage(
+                &text,
+                s.elapsed.get_untracked(),
+                s.can_save.get_untracked(),
+            );
         }
         persist_answer_history(
             s,

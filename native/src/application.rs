@@ -101,6 +101,8 @@ pub struct Preferences {
     pub remote_missing_models: std::collections::BTreeMap<String, Vec<String>>,
     #[serde(default)]
     pub models_fetched_at: std::collections::BTreeMap<String, i64>,
+    #[serde(default)]
+    pub models_attempted_at: std::collections::BTreeMap<String, i64>,
     #[cfg(any(windows, target_os = "macos"))]
     #[serde(skip)]
     pub active_profile_context_note: Option<String>,
@@ -272,9 +274,18 @@ impl Polish {
     }
     pub fn from_key(key: &str) -> Option<Self> {
         match key.trim() {
-            "local:light" | "local-polish-1.7b" => Some(Self::Light),
-            "local:balanced" | "local-polish-4b" => Some(Self::Balanced),
-            "local:large" | "local-polish-9b" => Some(Self::Large),
+            "local:light"
+            | "local-polish-1.7b"
+            | "official.llama-polish-1.7b"
+            | "SayIt Polish 1.7B" => Some(Self::Light),
+            "local:balanced"
+            | "local-polish-4b"
+            | "official.llama-polish-4b"
+            | "SayIt Polish 4B" => Some(Self::Balanced),
+            "local:large"
+            | "local-polish-9b"
+            | "official.llama-polish-9b"
+            | "SayIt Polish 9B" => Some(Self::Large),
             _ => None,
         }
     }
@@ -304,13 +315,26 @@ pub enum ExecutionMode {
 pub struct ModelChoices {
     pub online_asr: std::collections::BTreeMap<Recognition, String>,
     pub recognition: std::collections::BTreeMap<Recognition, SpeechModel>,
+    #[serde(default)]
+    pub extra_local_asr: std::collections::BTreeMap<Recognition, String>,
     pub local_polish: Polish,
     pub assistant_models: std::collections::BTreeMap<String, Polish>,
+    #[serde(default)]
+    pub extra_local_polish: std::collections::BTreeMap<String, String>,
     pub caption_model: Option<Polish>,
     pub shared_translation: bool,
     pub routes: std::collections::BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ocr_choice: Option<String>,
+}
+
+impl ModelChoices {
+    pub fn extra_local_polish_for(&self, usage: &str) -> Option<&str> {
+        self.extra_local_polish
+            .get(usage)
+            .map(String::as_str)
+            .filter(|id| !id.trim().is_empty())
+    }
 }
 
 impl Polish {
@@ -1443,7 +1467,33 @@ impl SpeechModel {
 impl Preferences {
     pub fn select_local_asr(&mut self, usage: Recognition, model: SpeechModel) {
         self.selection.online_asr.remove(&usage);
+        self.selection.extra_local_asr.remove(&usage);
         self.selection.recognition.insert(usage, model);
+    }
+    pub fn select_extra_local_asr(&mut self, usage: Recognition, pack_id: String) {
+        self.selection.online_asr.remove(&usage);
+        self.selection.extra_local_asr.insert(usage, pack_id);
+    }
+    pub fn extra_local_polish_key(task: Option<crate::engine::Task>) -> &'static str {
+        match task {
+            None => crate::services::DICTATION_POLISH,
+            Some(t) => t.usage(),
+        }
+    }
+    pub fn extra_local_polish_for(&self, task: Option<crate::engine::Task>) -> Option<&str> {
+        let key = Self::extra_local_polish_key(task);
+        self.selection
+            .extra_local_polish
+            .get(key)
+            .or_else(|| {
+                task.and_then(|_| {
+                    self.selection
+                        .extra_local_polish
+                        .get(crate::services::DICTATION_POLISH)
+                })
+            })
+            .map(String::as_str)
+            .filter(|s| !s.trim().is_empty())
     }
     pub fn speech_model(&self, usage: Recognition) -> SpeechModel {
         self.selection

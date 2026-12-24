@@ -5,7 +5,7 @@ use crate::engine::cloud::{
 };
 use nsh_core::file_dialog::{FileFilter, OpenDialog};
 use std::{path::PathBuf, sync::Arc};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 
 #[path = "../../src-tauri/src/application/model_version.rs"]
@@ -16,8 +16,16 @@ pub const ICON: &str = "M4.8 3.2h3.8a1.6 1.6 0 0 1 1.6 1.6v3.8a1.6 1.6 0 0 1-1.6
 const DIALOG: (Page, usize) = (Page::Models, 3);
 
 fn request(
+    op: Packages,
+    cancel: Option<Arc<crate::cancellation::CancellationFlag>>,
+) -> Result<PackageResult, String> {
+    request_with_progress(op, cancel, |_| {})
+}
+
+fn request_with_progress(
     mut op: Packages,
     cancel: Option<Arc<crate::cancellation::CancellationFlag>>,
+    mut on_progress: impl FnMut(String),
 ) -> Result<PackageResult, String> {
     let input = zeroize::Zeroizing::new(serde_json::to_vec(&op).map_err(|e| e.to_string())?);
     if let Packages::RunAction {
@@ -33,7 +41,7 @@ fn request(
             zeroize::Zeroize::zeroize(session);
         }
     }
-    let response = crate::engine::local_runtime()?.block_on(async {
+    crate::engine::local_runtime()?.block_on(async {
         let mut child = tokio::process::Command::from(cloud::command()?)
             .kill_on_drop(true)
             .spawn()
@@ -43,24 +51,55 @@ fn request(
         stdin.write_all(b"\n").await.map_err(|e| e.to_string())?;
         drop(stdin);
         drop(input);
-        let output = if let Some(cancel) = cancel {
-            tokio::select! {
-                _ = cancel.cancelled()=>return Err("已取消目录刷新".to_owned()),
-                result=child.wait_with_output()=>result,
+        let stdout = child.stdout.take().ok_or("无法读取插件管理输出")?;
+        let mut lines = BufReader::new(stdout).lines();
+        let mut final_reply: Option<Result<PackageResult, String>> = None;
+        loop {
+            let next = if let Some(ref c) = cancel {
+                tokio::select! {
+                    _ = c.cancelled() => return Err("已取消目录刷新".to_owned()),
+                    line = lines.next_line() => line,
+                }
+            } else {
+                lines.next_line().await
+            };
+            match next.map_err(|e| e.to_string())? {
+                Some(line) => {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    match serde_json::from_str::<Reply>(trimmed) {
+                        Ok(Reply::PackageProgress { message, .. }) => {
+                            on_progress(message);
+                        }
+                        Ok(Reply::Packages(value)) => {
+                            final_reply = Some(Ok(value));
+                            break;
+                        }
+                        Ok(Reply::Error(e)) => {
+                            final_reply = Some(Err(e));
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+                None => break,
             }
-        } else {
-            child.wait_with_output().await
-        };
-        output.map_err(|e| e.to_string())
-    })?;
-    if !response.status.success() {
-        return Err("插件管理进程异常退出".into());
-    }
-    match serde_json::from_slice(&response.stdout) {
-        Ok(Reply::Packages(value)) => Ok(value),
-        Ok(Reply::Error(e)) => Err(e),
-        _ => Err("无法读取插件管理结果，请检查工作程序版本".into()),
-    }
+        }
+        let status = child.wait().await.map_err(|e| e.to_string())?;
+        if let Some(reply) = final_reply {
+            return reply;
+        }
+        if !status.success() {
+            return Err("插件管理进程异常退出".into());
+        }
+        Err("无法读取插件管理结果，请检查工作程序版本".into())
+    })
+}
+
+pub(crate) fn clear_all_browser_data_blocking() {
+    let _ = request(Packages::ClearAllBrowserData, None);
 }
 
 #[derive(Clone)]
@@ -108,31 +147,35 @@ fn ensure_online_plugin_action_allowed(s: Studio, action: &str) -> Result<(), St
     Ok(())
 }
 
-fn build_action_op(
-    s: Studio,
+fn build_action_op_from_prefs(
+    p: &crate::application::Preferences,
+    preview: bool,
     ext: &cloud::wire::Extension,
     action: String,
+    cancel: &crate::cancellation::CancellationFlag,
 ) -> Result<Packages, String> {
-    ensure_online_plugin_action_allowed(s, &action)?;
+    if p.execution == crate::application::ExecutionMode::Local
+        && !matches!(action.as_str(), "clearSession" | "clear-session")
+    {
+        return Err("当前为纯本地模式，已禁止插件联网操作。如需使用请先切换至自定义或纯云端模式。".into());
+    }
     let mut config = serde_json::Map::new();
-    s.prefs.with_untracked(|p| {
-        if let Some(base) = ext.credential_provider.as_deref()
-            && let Some(base_cfg) = p.provider_config.get(base)
-        {
-            for (k, v) in base_cfg {
-                config.insert(k.clone(), v.clone());
-            }
+    if let Some(base) = ext.credential_provider.as_deref()
+        && let Some(base_cfg) = p.provider_config.get(base)
+    {
+        for (k, v) in base_cfg {
+            config.insert(k.clone(), v.clone());
         }
-        let config_key = format!("plugin:{}", ext.id);
-        if let Some(plugin_cfg) = p.provider_config.get(&config_key) {
-            for (k, v) in plugin_cfg {
-                config.insert(k.clone(), v.clone());
-            }
+    }
+    let config_key = format!("plugin:{}", ext.id);
+    if let Some(plugin_cfg) = p.provider_config.get(&config_key) {
+        for (k, v) in plugin_cfg {
+            config.insert(k.clone(), v.clone());
         }
-    });
+    }
     let mut secrets = std::collections::BTreeMap::new();
     let mut browser_session = None;
-    if !s.preview {
+    if !preview {
         for field in ext.secret_field_keys() {
             let acc = ext.account_for(&field);
             if let Some(val) = crate::services::credential(crate::services::directory(), &acc)?
@@ -142,9 +185,27 @@ fn build_action_op(
             }
         }
         if ext.browser_session {
-            browser_session =
-                crate::services::credential(crate::services::directory(), &ext.session_account())?
-                    .filter(|v| !v.trim().is_empty());
+            if ext.browser_auto_sync
+                && !matches!(action.as_str(), "clearSession" | "clear-session")
+            {
+                let fresh = cloud::refresh_browser_session_silent(
+                    &ext.id,
+                    &ext.digest,
+                    &ext.provider,
+                    crate::services::directory(),
+                    &ext.session_account(),
+                    cancel,
+                )?;
+                if !fresh.trim().is_empty() {
+                    browser_session = Some(fresh.to_string());
+                }
+            } else {
+                browser_session = crate::services::credential(
+                    crate::services::directory(),
+                    &ext.session_account(),
+                )?
+                .filter(|v| !v.trim().is_empty());
+            }
         }
     }
     Ok(Packages::RunAction {
@@ -156,6 +217,16 @@ fn build_action_op(
         secrets,
         browser_session,
     })
+}
+
+fn build_action_op(
+    s: Studio,
+    ext: &cloud::wire::Extension,
+    action: String,
+) -> Result<Packages, String> {
+    let prefs = s.prefs.get_untracked();
+    let never = crate::cancellation::CancellationFlag::new(false);
+    build_action_op_from_prefs(&prefs, s.preview, ext, action, &never)
 }
 
 pub(crate) fn fetch_official_model_manifest(
@@ -194,6 +265,7 @@ pub struct Manager {
     last_install_error: Signal<Option<String>>,
     manual_scan: Stored<bool>,
     status: Signal<&'static str>,
+    progress_text: Signal<String>,
     pub(crate) active: Signal<String>,
     tx: Stored<mpsc::UnboundedSender<Packages>>,
     rx: Stored<Option<mpsc::UnboundedReceiver<Packages>>>,
@@ -227,6 +299,7 @@ impl Manager {
             last_install_error: signal(None),
             manual_scan: stored(false),
             status: signal(""),
+            progress_text: signal(String::new()),
             active: signal(String::new()),
             tx: stored(tx),
             rx: stored(Some(rx)),
@@ -510,14 +583,89 @@ impl Manager {
         });
     }
 
-    fn prune_removed_plugin_state(s: Studio, plugin_id: &str) {
-        let config_key = format!("plugin:{plugin_id}");
-        let vis_prefix = format!("llm:plugin:{plugin_id}:");
-        // 卸载插件时保留本地密钥库里的凭据（与主分支对齐），重装后无需重新填写密钥；仅清理运行态配置与权限批准。
+    fn dispatch_action(self, s: Studio, ext: cloud::wire::Extension, action: String) {
+        if s.preview {
+            return;
+        }
+        if let Err(err) = ensure_online_plugin_action_allowed(s, &action) {
+            s.message.set(err);
+            return;
+        }
+        if ext.browser_session
+            && ext.browser_auto_sync
+            && !matches!(action.as_str(), "clearSession" | "clear-session")
+        {
+            if self.busy.get_untracked() {
+                return;
+            }
+            let prefs = s.prefs.get_untracked();
+            let cancel = self.cancel.get();
+            self.busy.set(true);
+            self.progress_text.set("正在自动续期插件登录会话…".into());
+            spawn(async move {
+                let res = nsh_core::element::blocking(move || {
+                    build_action_op_from_prefs(&prefs, false, &ext, action, &cancel)
+                })
+                .await
+                .map_err(|e| e.to_string())
+                .and_then(|r| r);
+                let _ = self.busy.try_set(false);
+                let _ = self.progress_text.try_set(String::new());
+                match res {
+                    Ok(op) => self.dispatch(op),
+                    Err(err) => {
+                        let _ = s.message.try_set(err);
+                    }
+                }
+            });
+            return;
+        }
+        match build_action_op(s, &ext, action) {
+            Ok(op) => self.dispatch(op),
+            Err(err) => s.message.set(err),
+        }
+    }
+
+    fn prune_removed_plugin_state(self, s: Studio, plugin_id: &str) {
+        // 对齐主分支与卸载确认弹窗承诺：保留非敏感配置（provider_config/asr_visibility/llm_thinking）与 API 密钥，
+        // 仅清理浏览器登录会话凭据（含停用或未受信任插件）及实例权限批准，避免重装丢失配置或残留失效会话状态。
+        let mut session_entries: std::collections::BTreeMap<String, String> =
+            std::collections::BTreeMap::new();
+        let prefix = format!("plugin-session:{plugin_id}:");
+        s.prefs.with_untracked(|p| {
+            for ext in p
+                .extensions
+                .iter()
+                .filter(|ext| ext.id == plugin_id && ext.browser_session)
+            {
+                session_entries.insert(ext.session_credential_id(), ext.session_account());
+            }
+            for key in &p.asr_keys {
+                if key.starts_with(&prefix) {
+                    session_entries.insert(
+                        key.clone(),
+                        format!("credential:v1:{key}:browserSession"),
+                    );
+                }
+            }
+        });
+        self.installed.with_untracked(|list| {
+            for conn in list.iter().filter(|c| c.id == plugin_id) {
+                if let Some(ext) = conn.extension.as_ref().filter(|e| e.browser_session) {
+                    session_entries.insert(ext.session_credential_id(), ext.session_account());
+                }
+            }
+        });
+        if !s.preview && !session_entries.is_empty() {
+            let dir = crate::services::directory();
+            for account in session_entries.values() {
+                let _ = crate::services::delete_credential_only(dir.clone(), account);
+            }
+        }
         s.update_models(|p| {
-            p.provider_config.remove(&config_key);
-            p.asr_visibility.retain(|k, _| !k.starts_with(&vis_prefix));
-            p.llm_thinking.retain(|k, _| !k.starts_with(&vis_prefix));
+            for cred_id in session_entries.keys() {
+                p.asr_keys.remove(cred_id);
+            }
             p.revoke_plugin_instance_approvals(plugin_id, None);
             p.sync_provider_services();
         });
@@ -673,6 +821,7 @@ impl Manager {
                 self.busy.set(false);
                 self.active.set(String::new());
                 self.status.set("");
+                self.progress_text.set(String::new());
                 self.pump_official();
                 self.pump_inspect(s);
                 s.finish_exit();
@@ -763,25 +912,38 @@ impl Manager {
                 id = key.clone();
                 "正在执行插件操作…"
             }
+            Packages::ClearAllBrowserData => "正在清理浏览器数据…",
         };
         self.active.set(id);
         self.status.set(label);
+        self.progress_text.set(String::new());
         let file = if let Packages::Inspect(file) = &op {
             Some(file.clone())
         } else {
             None
         };
-        let result = nsh_core::element::blocking(move || request(op, None))
-            .await
-            .map_err(|e| e.to_string())
-            .and_then(|r| r);
+        let (prog_tx, mut prog_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let work = nsh_core::element::blocking(move || {
+            request_with_progress(op, None, |msg| {
+                let _ = prog_tx.send(msg);
+            })
+        });
+        tokio::pin!(work);
+        let result = loop {
+            tokio::select! {
+                Some(msg) = prog_rx.recv() => {
+                    let _ = self.progress_text.try_set(msg);
+                }
+                done = &mut work => break done.map_err(|e| e.to_string()).and_then(|r| r),
+            }
+        };
         match result {
             Ok(PackageResult::Catalog(_) | PackageResult::OfficialModelManifestJson(_)) => {
                 self.errors.set(vec!["插件管理响应格式不正确".into()])
             }
             Ok(PackageResult::Installed(list, errors)) => {
                 if let Some(pid) = removed_id.as_deref() {
-                    Self::prune_removed_plugin_state(s, pid);
+                    self.prune_removed_plugin_state(s, pid);
                 }
                 let extensions: Vec<_> = list
                     .iter()
@@ -1444,10 +1606,7 @@ fn item(s: Studio, plugin: Connector, installed: bool, update: Option<Connector>
                                     );
                                 }
                                 _ if !s.preview => {
-                                    match build_action_op(s, &e_clone, code.clone()) {
-                                        Ok(op) => manager.dispatch(op),
-                                        Err(err) => s.message.set(err),
-                                    }
+                                    manager.dispatch_action(s, e_clone.clone(), code.clone());
                                 }
                                 _ => {}
                             })
@@ -1837,19 +1996,22 @@ fn standalone_plugin_view(s: Studio, plugin_id: String) -> View {
                                     },
                                 );
                             }
-                            _ if !s.preview => match build_action_op(s, &e_clone, code.clone()) {
-                                Ok(op) => manager.dispatch(op),
-                                Err(err) => s.message.set(err),
-                            },
+                            _ if !s.preview => {
+                                manager.dispatch_action(s, e_clone.clone(), code.clone());
+                            }
                             _ => {}
                         })
                         .disabled(disabled)
                     })),
             );
         }
-        if !ext.models.is_empty() || !ext.llm_models.is_empty() {
+        if !ext.models.is_empty()
+            || !ext.llm_models.is_empty()
+            || s.prefs
+                .with(|p| !p.resolved_plugin_llm_models(&ext).is_empty())
+        {
             let ext_models = ext.models.clone();
-            let ext_llm = ext.llm_models.clone();
+            let ext_for_llm = ext.clone();
             let ext_id_outer = ext.id.clone();
             let ext_digest_outer = ext.digest.clone();
             body = body
@@ -1932,7 +2094,9 @@ fn standalone_plugin_view(s: Studio, plugin_id: String) -> View {
                             }),
                         );
                     }
-                    let filtered_llm: Vec<_> = ext_llm
+                    let resolved_llm =
+                        s.prefs.with(|p| p.resolved_plugin_llm_models(&ext_for_llm));
+                    let filtered_llm: Vec<_> = resolved_llm
                         .iter()
                         .filter(|m| matches_q(&m.id, &m.label))
                         .cloned()
@@ -1941,7 +2105,105 @@ fn standalone_plugin_view(s: Studio, plugin_id: String) -> View {
                         let pid_str = format!("plugin:{ext_id_outer}");
                         let ext_id = ext_id_outer.clone();
                         let ext_digest = ext_digest_outer.clone();
-                        list = list.child(group("大模型")).children(filtered_llm.into_iter().map(
+                        let discovery_model = ext_for_llm
+                            .llm_models
+                            .iter()
+                            .find(|m| m.model_discovery)
+                            .map(|m| m.id.clone());
+                        let refreshing_plugin_llm = signal(false);
+                        let ext_id_disc = ext_id_outer.clone();
+                        let ext_digest_disc = ext_digest_outer.clone();
+                        let pid_disc = pid_str.clone();
+                        let header_row = view()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.))
+                            .child(group("大模型"))
+                            .when_some(discovery_model, |v, disc_model| {
+                                v.child(
+                                    secondary("刷新模型", move || {
+                                        if s.preview || refreshing_plugin_llm.get_untracked() {
+                                            return;
+                                        }
+                                        let prefs_snap = s.prefs.get_untracked();
+                                        let Some(ext_snap) = prefs_snap
+                                            .extensions
+                                            .iter()
+                                            .find(|e| e.id == ext_id_disc && e.digest == ext_digest_disc)
+                                            .cloned()
+                                        else {
+                                            return;
+                                        };
+                                        let pid_save = pid_disc.clone();
+                                        let ext_id_check = ext_id_disc.clone();
+                                        let ext_digest_check = ext_digest_disc.clone();
+                                        let model_req = disc_model.clone();
+                                        let dir = crate::services::directory();
+                                        s.prefs.update(|p| {
+                                            p.models_attempted_at
+                                                .insert(pid_save.clone(), chrono::Utc::now().timestamp());
+                                        });
+                                        refreshing_plugin_llm.set(true);
+                                        spawn(async move {
+                                            let res = nsh_core::element::blocking(move || {
+                                                engine::cloud::sdk_discover_plugin_llm(
+                                                    &prefs_snap,
+                                                    &ext_snap,
+                                                    &model_req,
+                                                    dir,
+                                                )
+                                            })
+                                            .await
+                                            .map_err(|e| e.to_string())
+                                            .and_then(|r| r);
+                                            refreshing_plugin_llm.try_set(false);
+                                            match res {
+                                                Ok(names) => {
+                                                    if names.iter().all(|n| n.trim().is_empty()) {
+                                                        s.message.try_set(
+                                                            "供应商没有返回可用模型，已保留原模型列表"
+                                                                .into(),
+                                                        );
+                                                        return;
+                                                    }
+                                                    let same_ext = s.prefs.with_untracked(|p| {
+                                                        p.extensions.iter().any(|e| {
+                                                            e.id == ext_id_check
+                                                                && e.digest == ext_digest_check
+                                                        })
+                                                    });
+                                                    if !same_ext {
+                                                        s.message.try_set(
+                                                            "供应商配置在获取模型期间发生变化，请重新刷新"
+                                                                .into(),
+                                                        );
+                                                        return;
+                                                    }
+                                                    let count = names.len();
+                                                    s.update_models(|p| {
+                                                        p.remote_llm_models
+                                                            .insert(pid_save.clone(), names);
+                                                        p.models_fetched_at.insert(
+                                                            pid_save.clone(),
+                                                            chrono::Utc::now().timestamp(),
+                                                        );
+                                                        p.sync_provider_services();
+                                                    });
+                                                    let _ = s.message.try_set(format!(
+                                                        "已同步 {count} 个远端模型"
+                                                    ));
+                                                }
+                                                Err(e) => {
+                                                    let _ = s.message.try_set(e);
+                                                }
+                                            }
+                                        });
+                                    })
+                                    .disabled(move || refreshing_plugin_llm.get() || row_disabled()),
+                                )
+                            });
+                        list = list.child(header_row).children(filtered_llm.into_iter().map(
                             move |m| {
                                 let pid_row = pid_str.clone();
                                 let svc_id = format!("plugin:{ext_id}:{ext_digest}:{}", m.id);
@@ -2497,7 +2759,8 @@ pub fn dialog(s: Studio) -> View {
                 .extension
                 .as_ref()
                 .map(|ext| {
-                    ext.models
+                    let mut names: Vec<String> = ext
+                        .models
                         .iter()
                         .map(|m| {
                             if !m.label.trim().is_empty() {
@@ -2506,7 +2769,18 @@ pub fn dialog(s: Studio) -> View {
                                 m.id.clone()
                             }
                         })
-                        .collect()
+                        .collect();
+                    for lm in &ext.llm_models {
+                        let lbl = if !lm.label.trim().is_empty() {
+                            lm.label.clone()
+                        } else {
+                            lm.id.clone()
+                        };
+                        if !names.contains(&lbl) {
+                            names.push(lbl);
+                        }
+                    }
+                    names
                 })
                 .unwrap_or_default();
             for text in [
@@ -2686,10 +2960,7 @@ pub fn dialog(s: Studio) -> View {
                     }
                     SubmitAction::DeferredAction(ext, act) => {
                         close();
-                        match build_action_op(s, &ext, act) {
-                            Ok(pkg) => manager.dispatch(pkg),
-                            Err(err) => s.message.set(err),
-                        }
+                        manager.dispatch_action(s, ext, act);
                     }
                 }
             } else {
@@ -2719,11 +2990,14 @@ pub fn dialog(s: Studio) -> View {
         if !installing.get() {
             return view().into_element();
         }
+        let prog = manager.progress_text.get();
         let st = manager.status.get();
-        let msg = if st.is_empty() {
-            "正在解包并校验安装包…"
+        let msg = if !prog.is_empty() {
+            prog
+        } else if st.is_empty() {
+            "正在解包并校验安装包…".to_owned()
         } else {
-            st
+            st.to_owned()
         };
         view()
             .flex_row()

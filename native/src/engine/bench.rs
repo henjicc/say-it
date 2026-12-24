@@ -45,8 +45,15 @@ impl Request {
 pub struct Measurement {
     pub first: Option<u64>,
     pub visible: Option<u64>,
+    pub first_reasoning: Option<u64>,
     pub total: Option<u64>,
     pub tokens: Option<f64>,
+    pub prompt_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub reasoning_tokens: Option<u64>,
+    pub reasoning_chars: usize,
+    pub runtime_start_ms: Option<u64>,
+    pub http_ms: Option<u64>,
     pub estimated: bool,
     pub rate: Option<f64>,
     pub output: String,
@@ -83,6 +90,7 @@ impl Measurement {
             return;
         }
         notes.push_str(reasoning);
+        self.reasoning_chars += reasoning.chars().count();
         self.output.push_str(text);
         self.estimated = true;
         let added: f64 = reasoning
@@ -96,6 +104,9 @@ impl Measurement {
         *self.tokens.get_or_insert(0.) += added;
         if let Some(at) = ms {
             self.first.get_or_insert(at);
+            if !reasoning.is_empty() {
+                self.first_reasoning.get_or_insert(at);
+            }
             if !text.is_empty() {
                 self.visible.get_or_insert(at);
             }
@@ -135,6 +146,11 @@ impl Stream {
             }
             if let Some(kind) = event["type"].as_str() {
                 match kind {
+                    "message_start" => {
+                        if let Some(pt) = event["message"]["usage"]["input_tokens"].as_u64() {
+                            self.sample.prompt_tokens = Some(pt);
+                        }
+                    }
                     "content_block_delta" => {
                         let delta = &event["delta"];
                         if let Some(text) = delta["text"].as_str()
@@ -151,12 +167,22 @@ impl Stream {
                     }
                     "message_delta" => {
                         if let Some(reason) = event["delta"]["stop_reason"].as_str()
-                            && !matches!(reason, "end_turn" | "stop_sequence")
+                            && !matches!(reason, "end_turn" | "stop_sequence" | "max_tokens")
                         {
                             return Err("模型未完整输出".into());
                         }
                         if let Some(tokens) = event["usage"]["output_tokens"].as_f64() {
                             self.usage = Some(tokens);
+                            self.sample.output_tokens = Some(tokens as u64);
+                        }
+                        if let Some(rt) = event["usage"]["output_tokens_details"]["thinking_tokens"]
+                            .as_u64()
+                            .or_else(|| {
+                                event["usage"]["output_tokens_details"]["reasoning_tokens"].as_u64()
+                            })
+                            .or_else(|| event["usage"]["reasoning_tokens"].as_u64())
+                        {
+                            self.sample.reasoning_tokens = Some(rt);
                         }
                     }
                     "message_stop" => {
@@ -189,8 +215,15 @@ impl Stream {
                         self.finished = true;
                     }
                 }
+                if let Some(pt) = event["usageMetadata"]["promptTokenCount"].as_u64() {
+                    self.sample.prompt_tokens = Some(pt);
+                }
                 if let Some(tokens) = event["usageMetadata"]["candidatesTokenCount"].as_f64() {
                     self.usage = Some(tokens);
+                    self.sample.output_tokens = Some(tokens as u64);
+                }
+                if let Some(rt) = event["usageMetadata"]["thoughtsTokenCount"].as_u64() {
+                    self.sample.reasoning_tokens = Some(rt);
                 }
                 continue;
             }
@@ -198,13 +231,24 @@ impl Stream {
             self.sample
                 .content(&choice["delta"], Some(ms), &mut self.notes);
             if let Some(reason) = choice["finish_reason"].as_str() {
-                if reason != "stop" {
+                if !matches!(reason, "stop" | "length") {
                     return Err("模型未完整输出".into());
                 }
                 self.finished = true;
             }
+            if let Some(pt) = event["usage"]["prompt_tokens"].as_u64() {
+                self.sample.prompt_tokens = Some(pt);
+            }
             if let Some(tokens) = event["usage"]["completion_tokens"].as_f64() {
                 self.usage = Some(tokens);
+                self.sample.output_tokens = Some(tokens as u64);
+            }
+            if let Some(rt) = event["usage"]["completion_tokens_details"]["reasoning_tokens"]
+                .as_u64()
+                .or_else(|| event["usage"]["reasoning_tokens"].as_u64())
+                .or_else(|| event["usage"]["reasoningTokens"].as_u64())
+            {
+                self.sample.reasoning_tokens = Some(rt);
             }
         }
         Ok(())
@@ -536,6 +580,47 @@ pub(crate) async fn measure_service<F>(
     text: &str,
     thinking: services::Thinking,
     cancel: &Arc<CancellationFlag>,
+    on_progress: F,
+) -> Result<Measurement, String>
+where
+    F: FnMut(Measurement) + Send + 'static,
+{
+    measure_service_with_mode(
+        prefs,
+        service,
+        dir,
+        system,
+        text,
+        thinking,
+        false,
+        cancel,
+        on_progress,
+    )
+    .await
+}
+
+pub(crate) async fn measure_service_non_stream(
+    prefs: &Preferences,
+    service: &Service,
+    dir: Option<PathBuf>,
+    system: &str,
+    text: &str,
+    thinking: services::Thinking,
+    cancel: &Arc<CancellationFlag>,
+) -> Result<Measurement, String> {
+    measure_service_with_mode(prefs, service, dir, system, text, thinking, true, cancel, |_| {})
+        .await
+}
+
+async fn measure_service_with_mode<F>(
+    prefs: &Preferences,
+    service: &Service,
+    dir: Option<PathBuf>,
+    system: &str,
+    text: &str,
+    thinking: services::Thinking,
+    non_stream: bool,
+    cancel: &Arc<CancellationFlag>,
     mut on_progress: F,
 ) -> Result<Measurement, String>
 where
@@ -546,7 +631,7 @@ where
     }
     if service.endpoint.starts_with("plugin:") {
         let effort = thinking.sdk_effort(service.thinking.as_deref());
-        let req = services::plugin_llm_wire_request(
+        let mut req = services::plugin_llm_wire_request(
             prefs,
             service,
             dir,
@@ -555,7 +640,9 @@ where
             Vec::new(),
             effort,
             false,
+            cancel,
         )?;
+        req.non_stream = non_stream;
         let cancel_run = cancel.clone();
         return tokio::task::spawn_blocking(move || {
             let start = Instant::now();
@@ -577,9 +664,17 @@ where
                 let delta = serde_json::json!({ "content": res.output });
                 sample.content(&delta, Some(total_ms), &mut notes);
             }
+            if sample.reasoning_chars == 0 && !res.reasoning.is_empty() {
+                sample.reasoning_chars = res.reasoning.chars().count();
+            }
             if sample.output.trim().is_empty() {
                 return Err("模型未返回文本".into());
             }
+            sample.prompt_tokens = res.prompt_tokens;
+            sample.output_tokens = res.output_tokens;
+            sample.reasoning_tokens = res.reasoning_tokens;
+            sample.runtime_start_ms = res.runtime_start_ms;
+            sample.http_ms = res.http_ms;
             sample.count(
                 res.output_tokens.map(|n| n as f64),
                 sample.total.unwrap_or(total_ms),
@@ -642,6 +737,9 @@ where
             if sample.output.trim().is_empty() {
                 return Err("模型未返回文本".into());
             }
+            sample.prompt_tokens = res.prompt_tokens;
+            sample.output_tokens = res.output_tokens;
+            sample.reasoning_tokens = res.reasoning_tokens;
             sample.count(
                 res.output_tokens.map(|n| n as f64),
                 sample.total.unwrap_or(total_ms),
@@ -652,10 +750,8 @@ where
         .await
         .map_err(|_| "模型测速线程异常退出".to_owned())?;
     }
-    if services::supports_sdk_llm(service)
-        && !(services::service_adapter(service) == "bailian"
-            && services::bailian_workspace(prefs).is_some())
-    {
+    let adapter = services::service_adapter(service);
+    if services::supports_sdk_llm(service) || adapter == "custom" {
         let effort = thinking.sdk_effort(service.thinking.as_deref());
         let account = service.account();
         let key = services::credential(dir, &account)?
@@ -663,15 +759,17 @@ where
             .ok_or_else(|| "请先在模型与服务中填写 API Key".to_owned())?;
         let req = cloud::wire::SdkLlmRequest {
             sdk_llm: true,
-            adapter: services::service_adapter(service).to_owned(),
+            adapter: adapter.to_owned(),
             model: service.model.clone(),
             key,
-            workspace_id: None,
+            endpoint: (adapter == "custom").then(|| service.endpoint.clone()),
+            workspace_id: services::bailian_workspace(prefs).map(str::to_owned),
             system: system.to_owned(),
             user: text.to_owned(),
             images: Vec::new(),
             reasoning: effort,
             web_search: false,
+            non_stream,
         };
         let cancel_run = cancel.clone();
         return tokio::task::spawn_blocking(move || {
@@ -697,9 +795,17 @@ where
                 let delta = serde_json::json!({ "content": res.output });
                 sample.content(&delta, Some(total_ms), &mut notes);
             }
+            if sample.reasoning_chars == 0 && !res.reasoning.is_empty() {
+                sample.reasoning_chars = res.reasoning.chars().count();
+            }
             if sample.output.trim().is_empty() {
                 return Err("模型未返回文本".into());
             }
+            sample.prompt_tokens = res.prompt_tokens;
+            sample.output_tokens = res.output_tokens;
+            sample.reasoning_tokens = res.reasoning_tokens;
+            sample.runtime_start_ms = res.runtime_start_ms;
+            sample.http_ms = res.http_ms;
             sample.count(
                 res.output_tokens.map(|n| n as f64),
                 sample.total.unwrap_or(total_ms),
@@ -711,6 +817,24 @@ where
         .map_err(|_| "模型测速线程异常退出".to_owned())?;
     }
     let ws = services::bailian_workspace(prefs).map(str::to_owned);
+    if non_stream {
+        let start = Instant::now();
+        return tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err("已取消测试".into()),
+            result = services::complete_with_workspace(service, dir, system, text, ws.as_deref()) => {
+                let out = result?;
+                let total_ms = start.elapsed().as_millis() as u64;
+                let mut m = Measurement::default();
+                m.output = out;
+                m.total = Some(total_ms);
+                m.runtime_start_ms = Some(0);
+                m.http_ms = Some(total_ms);
+                m.finished = true;
+                Ok(m)
+            }
+        };
+    }
     tokio::select! {
         biased;
         _ = cancel.cancelled() => Err("已取消测试".into()),
@@ -724,7 +848,13 @@ where
             false,
             ws.as_deref(),
             |v, _, _| on_progress(v),
-        ) => result,
+        ) => result.map(|mut m| {
+            m.runtime_start_ms = Some(0);
+            if m.http_ms.is_none() {
+                m.http_ms = m.total;
+            }
+            m
+        }),
     }
 }
 
@@ -734,7 +864,31 @@ pub(crate) async fn measure_local_polish(
     text: &str,
     cancel: &Arc<CancellationFlag>,
 ) -> Result<Measurement, String> {
-    let (file, _) = llm_model(prefs, prefs.selection.local_polish)?;
+    measure_local_polish_model(prefs, None, system, text, cancel).await
+}
+
+pub(crate) async fn measure_local_polish_model(
+    prefs: &Preferences,
+    model_id: Option<&str>,
+    system: &str,
+    text: &str,
+    cancel: &Arc<CancellationFlag>,
+) -> Result<Measurement, String> {
+    let file = if let Some(id) = model_id.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(polish) = crate::application::Polish::from_key(id) {
+            llm_model(prefs, polish)?.0
+        } else if let Some(extra) = crate::packs::find_installed_extra_pack(id) {
+            if extra.kind() != crate::packs::ExtraPackKind::Polish {
+                return Err(format!("本地模型 {id} 不是润色模型"));
+            }
+            extra.ensure_enabled(prefs)?;
+            extra.model_file()?
+        } else {
+            return Err(format!("未找到已安装的本地润色模型：{id}"));
+        }
+    } else {
+        llm_model_for_task(prefs, None)?.0
+    };
     let mut client = LocalModel::open(file, cancel).await?;
     let req = Request {
         services: Vec::new(),
@@ -798,7 +952,7 @@ impl Job {
             let client = if request.local && ft_paths.is_none() {
                 self.send(Event::Status("载入本地模型"))?;
                 let load_started = Instant::now();
-                let loaded = match llm_model(&self.settings, self.settings.selection.local_polish) {
+                let loaded = match llm_model_for_task(&self.settings, None) {
                     Ok((file, _)) => LocalModel::open(file, &self.cancel).await,
                     Err(e) => Err(e),
                 };

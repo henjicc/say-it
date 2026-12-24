@@ -62,7 +62,7 @@ fn change_service(
     next: Preferences,
     update: impl FnOnce(&LocalCredentialVault) -> Result<(), String>,
 ) -> Result<(), String> {
-    if !s.can_save {
+    if !s.can_save.get_untracked() {
         return Err("偏好不可保存，未更改凭据".into());
     }
     let vault = LocalCredentialVault::open(directory().ok_or("无法定位测试版凭据目录")?)?;
@@ -74,6 +74,11 @@ fn change_service(
     }
     s.prefs.set(next);
     Ok(())
+}
+
+pub(crate) fn delete_credential_only(dir: Option<PathBuf>, account: &str) -> Result<(), String> {
+    let vault = LocalCredentialVault::open(dir.ok_or("无法定位测试版凭据目录")?)?;
+    vault.delete(account)
 }
 
 pub(crate) fn custom_provider_name(
@@ -433,12 +438,51 @@ impl Preferences {
                 })
             })
     }
+    pub(crate) fn resolved_plugin_llm_models(
+        &self,
+        ext: &engine::cloud::wire::Extension,
+    ) -> Vec<engine::cloud::wire::ExtensionLlmModel> {
+        let pid = format!("plugin:{}", ext.id);
+        let Some(remote) = self.remote_llm_models.get(&pid) else {
+            return ext.llm_models.clone();
+        };
+        let template = ext
+            .llm_models
+            .iter()
+            .find(|m| m.model_discovery)
+            .or_else(|| ext.llm_models.first());
+        let mut seen = std::collections::HashSet::new();
+        let mut resolved = Vec::new();
+        for raw_id in remote {
+            let id = raw_id.trim();
+            if id.is_empty() || !seen.insert(id.to_owned()) {
+                continue;
+            }
+            if let Some(declared) = ext.llm_models.iter().find(|m| m.id == id) {
+                resolved.push(declared.clone());
+            } else {
+                resolved.push(engine::cloud::wire::ExtensionLlmModel {
+                    id: id.to_owned(),
+                    label: id.to_owned(),
+                    reasoning: template.is_some_and(|t| t.reasoning),
+                    web_search: template.is_some_and(|t| t.web_search),
+                    vision: template.is_some_and(|t| t.vision),
+                    model_discovery: false,
+                });
+            }
+        }
+        if resolved.is_empty() {
+            ext.llm_models.clone()
+        } else {
+            resolved
+        }
+    }
     pub(crate) fn find_plugin_llm(
         &self,
         service: &Service,
     ) -> Option<(
         &engine::cloud::wire::Extension,
-        &engine::cloud::wire::ExtensionLlmModel,
+        engine::cloud::wire::ExtensionLlmModel,
     )> {
         let rest = service.endpoint.strip_prefix("plugin:")?;
         let (id, digest) = rest.split_once(':')?;
@@ -446,7 +490,10 @@ impl Preferences {
             .extensions
             .iter()
             .find(|e| e.id == id && e.digest == digest)?;
-        let model = ext.llm_models.iter().find(|m| m.id == service.model)?;
+        let model = self
+            .resolved_plugin_llm_models(ext)
+            .into_iter()
+            .find(|m| m.id == service.model)?;
         Some((ext, model))
     }
     pub(crate) fn supports_web_search_for(&self, service: &Service) -> bool {
@@ -899,6 +946,14 @@ impl Preferences {
                 }
             }
             ExecutionMode::Local => {
+                #[cfg(target_os = "macos")]
+                if !matches!(
+                    self.ocr_model.trim(),
+                    "system-ocr" | "system" | "builtin-apple-vision"
+                ) {
+                    self.ocr_model.clear();
+                }
+                #[cfg(not(target_os = "macos"))]
                 self.ocr_model.clear();
                 self.selection.routes.clear();
                 let apple_ok = self.apple_speech_enabled();
@@ -917,7 +972,18 @@ impl Preferences {
                         Recognition::Recording,
                         Recognition::File,
                     ] {
-                        if !models.has(self.speech_model(usage)) {
+                        let has_active_extra = self
+                            .selection
+                            .extra_local_asr
+                            .get(&usage)
+                            .map(String::as_str)
+                            .filter(|s| !s.trim().is_empty())
+                            .and_then(crate::packs::find_installed_extra_pack)
+                            .is_some_and(|extra| {
+                                extra.kind() == crate::packs::ExtraPackKind::Asr
+                                    && extra.mode(self) != crate::application::LocalModelMode::Off
+                            });
+                        if !has_active_extra && !models.has(self.speech_model(usage)) {
                             self.select_local_asr(usage, speech);
                         }
                     }
@@ -1257,7 +1323,8 @@ impl Preferences {
 
         let ext_snapshot = self.extensions.clone();
         for ext in &ext_snapshot {
-            if ext.llm_models.is_empty() || !ext.all_keys_saved(&self.asr_keys) {
+            let resolved_models = self.resolved_plugin_llm_models(ext);
+            if resolved_models.is_empty() || !ext.all_keys_saved(&self.asr_keys) {
                 continue;
             }
             let pid = format!("plugin:{}", ext.id);
@@ -1268,7 +1335,7 @@ impl Preferences {
                 ext.display_name.trim()
             };
             let mut seen = std::collections::HashSet::new();
-            for m in &ext.llm_models {
+            for m in &resolved_models {
                 if !seen.insert(m.id.clone()) {
                     continue;
                 }
@@ -1537,9 +1604,46 @@ pub async fn request_with_cancel(
         .await
         .map_err(|_| "ACP 对话线程异常退出".to_owned())?
         .map(|res| res.output.trim().to_owned())?
+    } else if !cfg!(test) && (supports_sdk_llm(service) || service_adapter(service) == "custom") {
+        let adapter = service_adapter(service).to_owned();
+        let account = service.account();
+        let key = credential(dir.clone(), &account)?
+            .filter(|s| !s.trim().is_empty())
+            .ok_or("请重新填写 API Key")?;
+        let reasoning = if task == Task::Ask {
+            p.assistant.reasoning.sdk_effort(service.thinking.as_deref())
+        } else {
+            service.thinking.clone().unwrap_or_default()
+        };
+        let req = engine::cloud::wire::SdkLlmRequest {
+            sdk_llm: true,
+            adapter: adapter.clone(),
+            model: service.model.clone(),
+            key,
+            endpoint: (adapter == "custom").then(|| service.endpoint.clone()),
+            workspace_id: bailian_workspace(p).map(str::to_owned),
+            system,
+            user: payload.to_owned(),
+            images: Vec::new(),
+            reasoning,
+            web_search,
+            non_stream: false,
+        };
+        let cancel = cancel.clone();
+        let res = tokio::task::spawn_blocking(move || {
+            engine::cloud::sdk_llm_stream(req, &cancel, |_| {})
+        })
+        .await
+        .map_err(|_| "大模型线程异常退出".to_owned())??;
+        final_text_from_output(&res.output)?
     } else {
         complete_with_options(service, dir, &system, payload, web_search, bailian_workspace(p))
             .await?
+    };
+    let raw_out = if service.endpoint.starts_with("plugin:") || service.endpoint.starts_with("acp:") {
+        final_text_from_output(&raw_out)?
+    } else {
+        raw_out
     };
     if matches!(task, Task::Translate | Task::Edit | Task::Ask) {
         let unwrapped = crate::templates::unwrap_assistant_json(task, &raw_out);
@@ -1561,7 +1665,7 @@ pub(crate) async fn complete_for_dictation(
 ) -> Result<String, String> {
     if service.endpoint.starts_with("plugin:") {
         let reasoning_effort = service.thinking.clone().unwrap_or_default();
-        return run_plugin_llm_text(
+        let raw = run_plugin_llm_text(
             p,
             service,
             dir,
@@ -1571,7 +1675,8 @@ pub(crate) async fn complete_for_dictation(
             false,
             cancel,
         )
-        .await;
+        .await?;
+        return final_text_from_output(&raw);
     }
     if service.endpoint.starts_with("acp:") {
         let profile = acp_wire_profile(p, service)?;
@@ -1599,33 +1704,27 @@ pub(crate) async fn complete_for_dictation(
         })
         .await
         .map_err(|_| "ACP 对话线程异常退出".to_owned())?
-        .and_then(|res| {
-            let text = res.output.trim().to_owned();
-            if text.is_empty() {
-                Err("模型未返回文本".to_owned())
-            } else {
-                Ok(text)
-            }
-        });
+        .and_then(|res| final_text_from_output(&res.output));
     }
-    let bailian_has_workspace =
-        service_adapter(service) == "bailian" && bailian_workspace(p).is_some();
-    if supports_sdk_llm(service) && !bailian_has_workspace {
+    let adapter = service_adapter(service);
+    if !cfg!(test) && (supports_sdk_llm(service) || adapter == "custom") {
         let account = service.account();
         if let Some(key) = credential(dir.clone(), &account)?
             && !key.trim().is_empty()
         {
             let req = engine::cloud::wire::SdkLlmRequest {
                 sdk_llm: true,
-                adapter: service_adapter(service).to_owned(),
+                adapter: adapter.to_owned(),
                 model: service.model.clone(),
                 key,
-                workspace_id: None,
+                endpoint: (adapter == "custom").then(|| service.endpoint.clone()),
+                workspace_id: bailian_workspace(p).map(str::to_owned),
                 system: system.to_owned(),
                 user: text.to_owned(),
                 images: Vec::new(),
                 reasoning: service.thinking.clone().unwrap_or_default(),
                 web_search: false,
+                non_stream: false,
             };
             let cancel = cancel.clone();
             return tokio::task::spawn_blocking(move || {
@@ -1633,14 +1732,7 @@ pub(crate) async fn complete_for_dictation(
             })
             .await
             .map_err(|_| "大模型线程异常退出".to_owned())?
-            .and_then(|res| {
-                let text = res.output.trim().to_owned();
-                if text.is_empty() {
-                    Err("模型未返回文本".to_owned())
-                } else {
-                    Ok(text)
-                }
-            });
+            .and_then(|res| final_text_from_output(&res.output));
         }
     }
     complete_with_workspace(service, dir, system, text, bailian_workspace(p)).await
@@ -1655,6 +1747,7 @@ pub(crate) fn plugin_llm_wire_request(
     images: Vec<String>,
     reasoning: String,
     web_search: bool,
+    cancel: &crate::cancellation::CancellationFlag,
 ) -> Result<engine::cloud::wire::PluginLlmRequest, String> {
     let (ext, model_meta) = p
         .find_plugin_llm(service)
@@ -1675,10 +1768,22 @@ pub(crate) fn plugin_llm_wire_request(
         extra_secrets.insert(field, engine::cloud::wire::SecretString::new(value));
     }
     let browser_session = if ext.browser_session {
-        let value = credential(dir, &ext.session_account())?
-            .filter(|s| !s.trim().is_empty())
-            .ok_or("插件登录会话未配置或已清除，请在插件页重新获取登录会话")?;
-        Some(engine::cloud::wire::SecretString::new(value))
+        if ext.browser_auto_sync {
+            let fresh = engine::cloud::refresh_browser_session_silent(
+                &ext.id,
+                &ext.digest,
+                &ext.provider,
+                dir,
+                &ext.session_account(),
+                cancel,
+            )?;
+            Some(engine::cloud::wire::SecretString(fresh))
+        } else {
+            let value = credential(dir, &ext.session_account())?
+                .filter(|s| !s.trim().is_empty())
+                .ok_or("插件登录会话未配置或已清除，请在插件页重新获取登录会话")?;
+            Some(engine::cloud::wire::SecretString::new(value))
+        }
     } else {
         None
     };
@@ -1709,6 +1814,7 @@ pub(crate) fn plugin_llm_wire_request(
             String::new()
         },
         web_search: web_search && model_meta.web_search,
+        non_stream: false,
     })
 }
 
@@ -1731,6 +1837,7 @@ pub(crate) async fn run_plugin_llm_text(
         Vec::new(),
         reasoning,
         web_search,
+        cancel,
     )?;
     let cancel = cancel.clone();
     tokio::task::spawn_blocking(move || engine::cloud::plugin_llm_stream(req, &cancel, |_| {}))
@@ -1853,10 +1960,32 @@ pub(crate) fn is_hidden_llm_model(adapter: &str, model_name: &str) -> bool {
     }
 }
 
+/// 严格剥离模型正文内联的 `<think>...</think>`，未闭合或剥离后为空均判错（对齐主分支 `smart_text::final_text_from_output`）。
+pub(crate) fn final_text_from_output(output: &str) -> Result<String, String> {
+    let mut remaining = output.trim();
+    let mut final_text = String::new();
+    while let Some(start) = remaining.find("<think>") {
+        final_text.push_str(&remaining[..start]);
+        let reasoning = &remaining[start + "<think>".len()..];
+        let Some(end) = reasoning.find("</think>") else {
+            return Err(
+                "大语言模型只返回了未完成的思考过程，请关闭该模型的推理或提高最大输出 Token"
+                    .to_owned(),
+            );
+        };
+        remaining = &reasoning[end + "</think>".len()..];
+    }
+    final_text.push_str(remaining);
+    let final_text = final_text.trim();
+    if final_text.is_empty() || final_text.contains("</think>") {
+        return Err("大语言模型没有返回可用的最终文本".to_owned());
+    }
+    Ok(final_text.to_owned())
+}
+
 fn is_gemini_native(url: &reqwest::Url) -> bool {
     url.host_str()
         .is_some_and(|h| h.eq_ignore_ascii_case("generativelanguage.googleapis.com"))
-        && !url.path().contains("/openai/")
 }
 
 fn build_http_client(no_proxy: bool, timeout_secs: u64) -> Result<reqwest::Client, String> {
@@ -1869,6 +1998,26 @@ fn build_http_client(no_proxy: bool, timeout_secs: u64) -> Result<reqwest::Clien
     builder.build().map_err(|_| "无法初始化模型服务".into())
 }
 
+pub(crate) fn save_credential_only(dir: PathBuf, account: &str, value: &str) -> Result<(), String> {
+    let vault = LocalCredentialVault::open(dir)?;
+    vault.write_verified(account, value)?;
+    Ok(())
+}
+
+pub(crate) fn credential_fingerprint(
+    dir: Option<PathBuf>,
+    account: &str,
+) -> Result<Option<String>, String> {
+    use sha2::Digest;
+    let vault = LocalCredentialVault::open(dir.ok_or("无法定位测试版凭据目录")?)?;
+    Ok(vault.get(account)?.map(|k| {
+        let secret = zeroize::Zeroizing::new(k);
+        let mut h = sha2::Sha256::new();
+        h.update(secret.as_bytes());
+        h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+    }))
+}
+
 pub(crate) async fn fetch_remote_llm_models(
     base_endpoint: &str,
     dir: Option<PathBuf>,
@@ -1876,85 +2025,34 @@ pub(crate) async fn fetch_remote_llm_models(
     adapter: &str,
     workspace_id: Option<&str>,
 ) -> Result<Vec<String>, String> {
-    let url = endpoint(base_endpoint)?;
     let vault = LocalCredentialVault::open(dir.ok_or("无法定位测试版凭据目录")?)?;
-    let key = Zeroizing::new(vault.get(account)?.ok_or("请先填写 API Key")?);
-    let models_url = if is_gemini_native(&url) {
-        "https://generativelanguage.googleapis.com/v1beta/models".to_owned()
-    } else {
-        let mut s = url.as_str().trim_end_matches('/').to_owned();
-        for suffix in ["/chat/completions", "/messages", "/completions"] {
-            if let Some(stripped) = s.strip_suffix(suffix) {
-                s = stripped.to_owned();
-                break;
-            }
-        }
-        format!("{s}/models")
-    };
-    let send = |no_proxy: bool| {
-        let models_url = models_url.clone();
-        let key_str = key.as_str().to_owned();
-        let ws = workspace_id.map(str::to_owned);
-        let is_anth = is_anthropic_messages(&url);
-        let is_gem = is_gemini_native(&url);
-        let is_bailian = adapter == "bailian";
-        async move {
-            let client = build_http_client(no_proxy, 20)?;
-            let mut req = client.get(&models_url);
-            if is_anth {
-                req = req
-                    .header("x-api-key", &key_str)
-                    .header("anthropic-version", "2023-06-01");
-            } else if is_gem {
-                req = req.header("x-goog-api-key", &key_str);
-            } else {
-                req = req.bearer_auth(&key_str);
-            }
-            if is_bailian
-                && let Some(ws) = ws
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty() && !s.bytes().any(|b| b < 0x20 || b == 0x7f))
-            {
-                req = req.header("X-DashScope-WorkSpace", ws);
-            }
-            req.send().await.map_err(|e| e.to_string())
-        }
-    };
-    let resp = match send(false).await {
-        Ok(r) => r,
-        Err(_) => send(true)
-            .await
-            .map_err(|_| "拉取远端模型列表失败，请检查网络与密钥".to_owned())?,
-    };
-    if !resp.status().is_success() {
-        return Err(format!("拉取远端模型列表失败（HTTP {}）", resp.status().as_u16()));
+    let key = vault
+        .get(account)?
+        .filter(|s| !s.trim().is_empty())
+        .ok_or("请先填写 API Key")?;
+    let adapter_owned = adapter.to_owned();
+    let endpoint_opt = (adapter == "custom").then(|| base_endpoint.to_owned());
+    let ws_opt = workspace_id.map(str::to_owned);
+    let raw_names = tokio::task::spawn_blocking(move || {
+        engine::cloud::sdk_discover_builtin_llm(&adapter_owned, key, endpoint_opt, ws_opt)
+    })
+    .await
+    .map_err(|_| "模型发现线程异常退出".to_owned())??;
+    if raw_names.iter().all(|name| name.trim().is_empty()) {
+        return Err("供应商没有返回可用模型，已保留原模型列表".to_owned());
     }
-    let body: serde_json::Value = resp
-        .json()
-        .await
-        .map_err(|_| "解析远端模型列表失败".to_owned())?;
     let mut ids = Vec::new();
-    let arr = body
-        .get("data")
-        .and_then(|v| v.as_array())
-        .or_else(|| body.get("models").and_then(|v| v.as_array()));
-    if let Some(items) = arr {
-        for item in items {
-            let raw = item
-                .get("id")
-                .or_else(|| item.get("name"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .trim();
-            let clean = raw.strip_prefix("models/").unwrap_or(raw);
-            if !clean.is_empty()
-                && !is_hidden_llm_model(adapter, clean)
-                && !ids.iter().any(|x: &String| x == clean)
-            {
-                ids.push(clean.to_owned());
-            }
+    for raw in raw_names {
+        let clean = raw.trim().strip_prefix("models/").unwrap_or(raw.trim());
+        if !clean.is_empty()
+            && !is_hidden_llm_model(adapter, clean)
+            && !ids.iter().any(|x: &String| x == clean)
+        {
+            ids.push(clean.to_owned());
         }
+    }
+    if ids.is_empty() {
+        return Err("供应商没有返回可用模型，已保留原模型列表".to_owned());
     }
     Ok(ids)
 }
@@ -1986,7 +2084,14 @@ pub(crate) async fn chat_with_full_options(
             let model_effort = openai_model_effort(service.thinking.as_deref());
             let active_effort = stream.and_then(|e| e.effort()).or(model_effort);
             let explicitly_off = stream == Some(Thinking::Off)
-                || service.thinking.as_deref().map(str::trim) == Some("zero");
+                || (matches!(stream, None | Some(Thinking::Model))
+                    && service
+                        .thinking
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("zero")
+                        == "zero");
             let thinking_budget = |eff: &str| -> u32 {
                 match eff {
                     "low" => 2048,
@@ -2302,6 +2407,15 @@ pub(crate) async fn chat_with_full_options(
                         "volcengine" | "openai" => {
                             request["web_search_options"] = serde_json::json!({});
                         }
+                        "kimi" => {
+                            request["tools"] = serde_json::json!([{
+                                "type": "builtin_function",
+                                "function": { "name": "$web_search" }
+                            }]);
+                        }
+                        "minimax" => {
+                            request["tools"] = serde_json::json!([{ "type": "web_search" }]);
+                        }
                         "open_router" => {
                             request["plugins"] = serde_json::json!([{ "id": "web" }]);
                         }
@@ -2381,11 +2495,7 @@ pub(crate) fn response_text(value: &serde_json::Value) -> Result<String, String>
                 out.push_str(chunk);
             }
         }
-        let trimmed = out.trim();
-        if trimmed.is_empty() {
-            return Err("模型未返回文本".into());
-        }
-        return Ok(trimmed.to_owned());
+        return final_text_from_output(&out);
     }
     if let Some(candidates) = value.get("candidates").and_then(|c| c.as_array()) {
         let Some(cand) = candidates.first() else {
@@ -2393,7 +2503,7 @@ pub(crate) fn response_text(value: &serde_json::Value) -> Result<String, String>
         };
         if cand["finishReason"]
             .as_str()
-            .is_some_and(|reason| !matches!(reason, "STOP" | "MAX_TOKENS"))
+            .is_some_and(|reason| reason != "STOP")
         {
             return Err("模型未完整输出".into());
         }
@@ -2408,11 +2518,7 @@ pub(crate) fn response_text(value: &serde_json::Value) -> Result<String, String>
                 }
             }
         }
-        let trimmed = out.trim();
-        if trimmed.is_empty() {
-            return Err("模型未返回文本".into());
-        }
-        return Ok(trimmed.to_owned());
+        return final_text_from_output(&out);
     }
     if value["choices"][0]["finish_reason"]
         .as_str()
@@ -2420,12 +2526,12 @@ pub(crate) fn response_text(value: &serde_json::Value) -> Result<String, String>
     {
         return Err("模型未完整输出".into());
     }
-    value["choices"][0]["message"]["content"]
+    let raw = value["choices"][0]["message"]["content"]
         .as_str()
         .map(str::trim)
         .filter(|v| !v.is_empty())
-        .map(str::to_owned)
-        .ok_or("模型未返回文本".into())
+        .ok_or_else(|| "模型未返回文本".to_owned())?;
+    final_text_from_output(raw)
 }
 
 struct CloudPreset {
@@ -4147,6 +4253,7 @@ pub(crate) mod tests {
                     reasoning: true,
                     web_search: true,
                     vision: true,
+                    model_discovery: false,
                 },
                 engine::cloud::wire::ExtensionLlmModel {
                     id: "demo-basic".into(),
@@ -4154,6 +4261,7 @@ pub(crate) mod tests {
                     reasoning: false,
                     web_search: false,
                     vision: false,
+                    model_discovery: false,
                 },
             ],
             ..Default::default()

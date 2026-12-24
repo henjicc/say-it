@@ -1,7 +1,17 @@
 use crate::application::Preferences;
 use nsh_core::{prelude::*, storage::Storage};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static STORAGE_CORRUPT_READONLY: AtomicBool = AtomicBool::new(false);
+
+pub fn set_storage_corrupt_readonly(readonly: bool) {
+    STORAGE_CORRUPT_READONLY.store(readonly, Ordering::Release);
+}
 
 pub fn save(p: &Preferences) -> Result<(), String> {
+    if STORAGE_CORRUPT_READONLY.load(Ordering::Acquire) {
+        return Err("本地设置文件（storage.json）已损坏，已暂停保存，请先修复或重置数据".into());
+    }
     let encoded = serde_json::to_string(p).map_err(|e| format!("偏好编码失败：{e}"))?;
     Storage::set_item("preferences", encoded).map_err(|e| format!("偏好保存失败：{e}"))
 }
@@ -588,7 +598,7 @@ pub(crate) fn inspect_storage_preferences(
 pub fn preferences(
     persist: bool,
     message: Signal<String>,
-) -> (Signal<Preferences>, bool, Option<String>) {
+) -> (Signal<Preferences>, Signal<bool>, Option<String>) {
     let loaded: Result<Option<Preferences>, String> = if persist {
         match storage_file_path() {
             Some(path) => match inspect_storage_preferences(&path) {
@@ -605,6 +615,7 @@ pub fn preferences(
     } else {
         Ok(None)
     };
+    set_storage_corrupt_readonly(persist && loaded.is_err());
     let mut prefs = loaded
         .as_ref()
         .ok()
@@ -631,21 +642,23 @@ pub fn preferences(
     }
     normalize_preferences(&mut prefs);
     let signal = signal(prefs);
-    let writable = persist && loaded.is_ok();
-    let init_error = match loaded {
-        Err(error) => Some(error.to_string()),
-        Ok(_) => {
-            if persist {
-                effect(move || {
-                    if let Err(error) = signal.with(save) {
-                        message.set(error)
-                    }
-                });
+    let can_save = signal_bool(persist && loaded.is_ok());
+    let init_error = loaded.err();
+    if persist {
+        effect(move || {
+            if !can_save.get() {
+                return;
             }
-            None
-        }
-    };
-    (signal, writable, init_error)
+            if let Err(error) = signal.with(save) {
+                message.set(error)
+            }
+        });
+    }
+    (signal, can_save, init_error)
+}
+
+fn signal_bool(initial: bool) -> Signal<bool> {
+    nsh_core::prelude::signal(initial)
 }
 
 #[cfg(any(windows, target_os = "macos"))]

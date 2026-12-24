@@ -677,7 +677,7 @@ pub fn picker(s: Studio) -> View {
                     let active = computed(move || s.prefs.with(|p| p.cues.tones[slot] == id));
                     let label = format!("{}提示音：{}", ["开始", "结束"][slot], name);
                     let select = move || {
-                        if !s.can_save {
+                        if !s.can_save.get_untracked() {
                             error.set("偏好不可保存，未更改提示音".into());
                             return;
                         }

@@ -1241,7 +1241,10 @@ pub(crate) fn debug_capture_window(
     };
     out.model_init_ms = model_init_ms;
     out.ocr_ms = ocr_ms;
-    out.ocr_model = if effective_ocr.is_empty() {
+    out.ocr_model = if effective_ocr.is_empty()
+        || (cfg!(target_os = "macos")
+            && matches!(effective_ocr, "system-ocr" | "system" | "builtin-apple-vision"))
+    {
         crate::ocr::LABEL.to_owned()
     } else {
         plugin_label.clone()
@@ -1727,7 +1730,10 @@ pub(crate) fn debug_capture_window(
     };
     out.model_init_ms = model_init_ms;
     out.ocr_ms = ocr_ms;
-    out.ocr_model = if effective_ocr.is_empty() {
+    out.ocr_model = if effective_ocr.is_empty()
+        || (cfg!(target_os = "macos")
+            && matches!(effective_ocr, "system-ocr" | "system" | "builtin-apple-vision"))
+    {
         crate::ocr::LABEL.to_owned()
     } else {
         plugin_label.clone()

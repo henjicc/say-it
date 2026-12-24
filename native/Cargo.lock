@@ -3711,6 +3711,7 @@ dependencies = [
  "cpal",
  "ebur128",
  "fancy-regex",
+ "flate2",
  "fontdb",
  "fs2",
  "hound",

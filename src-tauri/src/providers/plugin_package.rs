@@ -789,12 +789,23 @@ fn extract_archive(
     app: Option<&tauri::AppHandle>,
     skip_large_files: bool,
 ) -> Result<ExtractedArchive, String> {
-    extract_archive_capped(
+    extract_archive_with_progress(archive_path, destination, app, skip_large_files, None)
+}
+
+fn extract_archive_with_progress(
+    archive_path: &Path,
+    destination: &Path,
+    app: Option<&tauri::AppHandle>,
+    skip_large_files: bool,
+    on_progress: Option<&mut dyn FnMut(u64, u64)>,
+) -> Result<ExtractedArchive, String> {
+    extract_archive_capped_with_progress(
         archive_path,
         destination,
         app,
         MAX_ARCHIVE_UNCOMPRESSED_BYTES,
         skip_large_files,
+        on_progress,
     )
 }
 
@@ -806,6 +817,24 @@ fn extract_archive_capped(
     app: Option<&tauri::AppHandle>,
     max_uncompressed_bytes: u64,
     skip_large_files: bool,
+) -> Result<ExtractedArchive, String> {
+    extract_archive_capped_with_progress(
+        archive_path,
+        destination,
+        app,
+        max_uncompressed_bytes,
+        skip_large_files,
+        None,
+    )
+}
+
+fn extract_archive_capped_with_progress(
+    archive_path: &Path,
+    destination: &Path,
+    app: Option<&tauri::AppHandle>,
+    max_uncompressed_bytes: u64,
+    skip_large_files: bool,
+    mut on_progress: Option<&mut dyn FnMut(u64, u64)>,
 ) -> Result<ExtractedArchive, String> {
     let file = std::fs::File::open(archive_path).map_err(|error| error.to_string())?;
     let mut archive =
@@ -908,6 +937,9 @@ fn extract_archive_capped(
                         "totalBytes": declared_size
                     }),
                 );
+            }
+            if let Some(cb) = on_progress.as_deref_mut() {
+                cb(extracted_bytes, declared_size);
             }
         }
         output.flush().map_err(|error| error.to_string())?;

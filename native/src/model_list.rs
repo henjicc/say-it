@@ -755,6 +755,7 @@ fn extra_item(
                 })),
         )
         .child(dynamic(move || {
+            let _tick = s.extra_residency.get();
             let installed_now = manager.extra_installed.with(|m| m.contains_key(&id_status));
             let mode_now = s.prefs.with(|p| {
                 p.local_model_modes
@@ -762,10 +763,36 @@ fn extra_item(
                     .copied()
                     .unwrap_or_default()
             });
-            if installed_now && mode_now == LocalModelMode::Pinned {
-                view().child(line("没有功能在用这个模型，暂不加载", 12., t.muted))
-            } else {
-                view()
+            if !installed_now || mode_now == LocalModelMode::Off {
+                return view();
+            }
+            match residency::extra_status(&id_status) {
+                Some(residency::Status::Ready) => {
+                    let msg = if mode_now == LocalModelMode::Pinned {
+                        "已常驻内存，随时响应"
+                    } else {
+                        "已自动待命，随时响应"
+                    };
+                    view().child(line(msg, 12., t.success))
+                }
+                Some(residency::Status::Loading) => {
+                    view().child(line("正在预热加载模型…", 12., t.accent))
+                }
+                Some(residency::Status::Yielded) => {
+                    view().child(line("显存紧张，已暂让显存", 12., t.muted))
+                }
+                Some(residency::Status::Failed) => {
+                    let reason = residency::failure_reason_id(&id_status)
+                        .unwrap_or_else(|| "模型加载失败".into());
+                    view().child(line(format!("常驻加载失败：{reason}"), 12., t.err))
+                }
+                Some(residency::Status::Waiting) => {
+                    view().child(line("等待加载…", 12., t.muted))
+                }
+                None if mode_now == LocalModelMode::Pinned => {
+                    view().child(line("没有功能在用这个模型，暂不加载", 12., t.muted))
+                }
+                None => view(),
             }
         }))
         .child(dynamic(move || {

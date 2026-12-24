@@ -107,6 +107,7 @@ pub(crate) fn llm_price(adapter: &str, model_id: &str) -> Option<&'static str> {
 /// 更新供应商密钥后的偏好联动：写入 `asr_keys`，百炼换 Key 时清理旧词表 ID 与空间绑定，并同步大模型路由。
 pub(crate) fn apply_secret_saved(next: &mut application::Preferences, owner: &str) {
     next.asr_keys.insert(owner.to_owned());
+    next.models_attempted_at.remove(owner);
     if owner == "bailian" {
         next.clear_bailian_vocab_binding();
     }
@@ -934,8 +935,8 @@ fn llm_group(
         }
         let id_now = pid.get();
         let adapter_now = adp.get();
-        let (ep, acc, ws) = s.prefs.with_untracked(|p| {
-            let cp = p.custom_providers.iter().find(|c| c.id == id_now);
+        let conn_snapshot = |p: &application::Preferences, id: &str, adp: &str| {
+            let cp = p.custom_providers.iter().find(|c| c.id == id);
             let ep = cp
                 .map(|c| {
                     if !c.endpoint.trim().is_empty() {
@@ -946,7 +947,7 @@ fn llm_group(
                             .to_owned()
                     }
                 })
-                .or_else(|| services::official_llm_endpoint(&adapter_now).map(str::to_owned))
+                .or_else(|| services::official_llm_endpoint(adp).map(str::to_owned))
                 .unwrap_or_default();
             let acc = if let Some(c) = cp {
                 if c.kind == "llm:custom" {
@@ -954,39 +955,96 @@ fn llm_group(
                 } else {
                     cloud::account(&c.id)
                 }
-            } else if id_now == "volcengine" {
+            } else if id == "volcengine" {
                 cloud::account_field("volcengine", "arkApiKey")
             } else {
-                cloud::account(&id_now)
+                cloud::account(id)
             };
-            let ws = p.bailian_workspace_id().map(str::to_owned);
-            (ep, acc, ws)
-        });
-        if ep.is_empty() {
+            let ws = if adp == "bailian" {
+                p.bailian_workspace_id().map(str::to_owned)
+            } else {
+                None
+            };
+            let exists = if id.starts_with("llm-") {
+                cp.is_some()
+            } else {
+                cp.is_some()
+                    || services::official_llm_endpoint(adp).is_some()
+                    || matches!(id, "bailian" | "volcengine" | "siliconflow")
+            };
+            (exists, ep, acc, ws)
+        };
+        let (exists, ep, acc, ws) =
+            s.prefs.with_untracked(|p| conn_snapshot(p, &id_now, &adapter_now));
+        if !exists || ep.is_empty() {
             if !silent {
                 s.message
                     .set("当前供应商暂不支持自动刷新远端模型列表".into());
             }
             return;
         }
+        // 请求前先记录尝试时间，避免鉴权失败或不支持模型列表的供应商在每次访问时重复自动拉取。
+        let attempted_at = chrono::Utc::now().timestamp();
+        s.prefs.update(|p| {
+            p.models_attempted_at.insert(id_now.clone(), attempted_at);
+        });
         refreshing_remote.set(true);
         let dir = services::directory();
+        let dir_after = dir.clone();
+        let ep_check = ep.clone();
+        let acc_check = acc.clone();
+        let ws_check = ws.clone();
+        let adapter_check = adapter_now.clone();
         spawn(async move {
             let res = nsh_core::element::blocking(move || {
-                crate::engine::local_runtime()?.block_on(services::fetch_remote_llm_models(
-                    &ep,
-                    dir,
-                    &acc,
-                    &adapter_now,
-                    ws.as_deref(),
-                ))
+                let fp_before = services::credential_fingerprint(dir.clone(), &acc)?;
+                let fetched = crate::engine::local_runtime()?.block_on(
+                    services::fetch_remote_llm_models(
+                        &ep,
+                        dir,
+                        &acc,
+                        &adapter_now,
+                        ws.as_deref(),
+                    ),
+                )?;
+                Ok::<_, String>((fetched, fp_before))
             })
             .await
             .map_err(|e| e.to_string())
             .and_then(|r| r);
             refreshing_remote.try_set(false);
             match res {
-                Ok(models) => {
+                Ok((models, fp_before)) => {
+                    if models.iter().all(|m| m.trim().is_empty()) {
+                        if !silent {
+                            s.message
+                                .try_set("供应商没有返回可用模型，已保留原模型列表".into());
+                        }
+                        return;
+                    }
+                    let (still_exists, cur_ep, cur_acc, cur_ws) = s
+                        .prefs
+                        .with_untracked(|p| conn_snapshot(p, &id_now, &adapter_check));
+                    let cur_acc_bg = cur_acc.clone();
+                    let fp_after = nsh_core::element::blocking(move || {
+                        services::credential_fingerprint(dir_after, &cur_acc_bg)
+                    })
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .flatten();
+                    if !still_exists
+                        || cur_ep != ep_check
+                        || cur_acc != acc_check
+                        || cur_ws != ws_check
+                        || fp_after != fp_before
+                    {
+                        if !silent {
+                            s.message
+                                .try_set("供应商配置在获取模型期间发生变化，请重新刷新".into());
+                        }
+                        return;
+                    }
                     let count = models.len();
                     s.update_models(|p| {
                         merge_remote_models_in_prefs(p, &id_now, models);
@@ -1007,10 +1065,11 @@ fn llm_group(
     if !is_acp && !s.preview {
         effect(move || {
             let is_ready = ready();
-            let never_fetched = s
-                .prefs
-                .with(|p| !p.models_fetched_at.contains_key(&pid.get()));
-            if is_ready && never_fetched && !auto_fetched.get() {
+            let never_tried = s.prefs.with(|p| {
+                let id = pid.get();
+                !p.models_fetched_at.contains_key(&id) && !p.models_attempted_at.contains_key(&id)
+            });
+            if is_ready && never_tried && !auto_fetched.get() {
                 auto_fetched.replace(true);
                 trigger_remote_fetch(true);
             }
@@ -2402,6 +2461,7 @@ pub fn custom_panel(s: Studio, simple: bool) -> View {
                                 p.remote_llm_models.remove(&target_id);
                                 p.remote_missing_models.remove(&target_id);
                                 p.models_fetched_at.remove(&target_id);
+                                p.models_attempted_at.remove(&target_id);
                                 p.revoke_vision_consent_for_provider(&target_id);
                             }
                             p.sync_provider_services();
@@ -2922,6 +2982,7 @@ pub fn remove_provider_dialog(s: Studio) -> View {
                                     p.remote_llm_models.remove(&cid_confirm);
                                     p.remote_missing_models.remove(&cid_confirm);
                                     p.models_fetched_at.remove(&cid_confirm);
+                                    p.models_attempted_at.remove(&cid_confirm);
                                     p.provider_config.remove(&cid_confirm);
                                     p.asr_keys.remove(&cid_confirm);
                                     p.revoke_vision_consent_for_provider(&cid_confirm);

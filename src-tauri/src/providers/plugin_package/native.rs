@@ -6,6 +6,13 @@ use crate::providers::{model_download, plugin};
 use std::fs;
 
 pub(crate) fn run(op: Packages) -> Result<PackageResult, String> {
+    run_with_progress(op, None)
+}
+
+pub(crate) fn run_with_progress(
+    op: Packages,
+    on_progress: Option<&mut dyn FnMut(u8, String)>,
+) -> Result<PackageResult, String> {
     if matches!(op, Packages::Catalog) {
         let catalog = tauri::async_runtime::block_on(async {
             official_models::fetch_plugin_catalog(&model_download::https_client()?).await
@@ -90,7 +97,7 @@ pub(crate) fn run(op: Packages) -> Result<PackageResult, String> {
         fs2::FileExt::try_lock_exclusive(&lock)
     }
     .map_err(|_| "插件正在使用或更新，请稍后重试")?;
-    execute(&root, op)
+    execute(&root, op, on_progress)
 }
 
 #[cfg(windows)]
@@ -256,6 +263,10 @@ fn extension(registry: &plugin::PluginRegistry, id: &str) -> Result<Option<Exten
         .is_some_and(|p| p.capabilities.iter().any(|c| c == "customization"))
         || actions.iter().any(|a| a == "manageHotwords");
     let browser_session = spec.browser_session.is_some();
+    let browser_auto_sync = spec
+        .browser_session
+        .as_ref()
+        .is_some_and(crate::providers::browser_session_capture::requires_capture);
     let secret_fields = spec.secret_fields.clone();
     let models = registry
         .models()
@@ -290,6 +301,7 @@ fn extension(registry: &plugin::PluginRegistry, id: &str) -> Result<Option<Exten
                     reasoning: c.features.iter().any(|f| f == "reasoning"),
                     web_search: c.features.iter().any(|f| f == "web-search"),
                     vision: c.accepted_input_kinds.iter().any(|k| k == "image"),
+                    model_discovery: c.model_discovery,
                 }
             })
             .collect()
@@ -307,6 +319,7 @@ fn extension(registry: &plugin::PluginRegistry, id: &str) -> Result<Option<Exten
         config_fields,
         actions,
         browser_session,
+        browser_auto_sync,
         supports_customization,
         models,
         llm_models,
@@ -337,6 +350,7 @@ pub(crate) struct ActiveLlm {
     pub profile: crate::providers::ProviderProfile,
     pub spec: plugin::PluginRuntimeSpec,
     pub capability: crate::providers::plugin_capability::PluginCapabilityManifest,
+    pub declared: Vec<String>,
     _lock: fs::File,
 }
 
@@ -393,10 +407,12 @@ pub(crate) fn open_llm(
         .llm_capability(provider, model)
         .cloned()
         .ok_or("插件未注册该大模型能力")?;
+    let declared = registry.llm_model_ids(provider);
     Ok(ActiveLlm {
         profile,
         spec,
         capability,
+        declared,
         _lock: lock,
     })
 }
@@ -464,7 +480,11 @@ fn resolve(
     })
 }
 
-fn execute(root: &Path, op: Packages) -> Result<PackageResult, String> {
+fn execute(
+    root: &Path,
+    op: Packages,
+    on_progress: Option<&mut dyn FnMut(u8, String)>,
+) -> Result<PackageResult, String> {
     let plugins = root.join("plugins");
     let staging = root.join("plugin-staging");
     for dir in [&plugins, &staging] {
@@ -476,7 +496,7 @@ fn execute(root: &Path, op: Packages) -> Result<PackageResult, String> {
         }
         Packages::Inspect(file) => {
             validate_sayit_path(&file)?;
-            return prepare_from_path(root, &file, Approval::Preview)
+            return prepare_from_path(root, &file, Approval::Preview, None)
                 .and_then(|v| v.ok_or("无法预览插件".into()));
         }
         Packages::Install {
@@ -490,6 +510,7 @@ fn execute(root: &Path, op: Packages) -> Result<PackageResult, String> {
                 root,
                 &file,
                 Approval::Local(&trust, &digest, expected_id.as_deref()),
+                on_progress,
             )? {
                 return Ok(res);
             }
@@ -500,7 +521,12 @@ fn execute(root: &Path, op: Packages) -> Result<PackageResult, String> {
             if plugin.version != version {
                 return Err("官方目录已更新，请重新扫描".into());
             }
-            prepare_bytes(root, &bytes, Approval::Official(&id, &version))?;
+            prepare_bytes(
+                root,
+                &bytes,
+                Approval::Official(&id, &version),
+                on_progress,
+            )?;
         }
         Packages::Enable {
             id,
@@ -565,6 +591,35 @@ fn execute(root: &Path, op: Packages) -> Result<PackageResult, String> {
                 browser_session,
             )
             .map(PackageResult::Action);
+        }
+        Packages::ClearAllBrowserData => {
+            #[cfg(target_os = "macos")]
+            {
+                let mut all_hosts: Vec<String> = Vec::new();
+                if let Ok(entries) = fs::read_dir(&plugins) {
+                    for entry in entries.flatten() {
+                        let path = entry.path();
+                        if !path.is_dir() {
+                            continue;
+                        }
+                        if let Ok(manifest) = plugin::read_manifest(&path) {
+                            if let Some(browser) = manifest.provider.browser_session.as_ref() {
+                                for h in browser_session_hosts(browser) {
+                                    if !all_hosts.contains(&h) {
+                                        all_hosts.push(h);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if !all_hosts.is_empty() {
+                    let _ = crate::macos_native::clear_webkit_browsing_data_for_hosts(&all_hosts);
+                }
+            }
+            return Ok(PackageResult::Action(
+                serde_json::json!({ "status": "cleared" }),
+            ));
         }
         Packages::Scan => {}
     }
@@ -986,13 +1041,14 @@ fn prepare_bytes(
     root: &Path,
     bytes: &[u8],
     approval: Approval<'_>,
+    on_progress: Option<&mut dyn FnMut(u8, String)>,
 ) -> Result<Option<PackageResult>, String> {
     let stage = root.join("plugin-staging").join(Uuid::new_v4().to_string());
     fs::create_dir(&stage).map_err(|e| e.to_string())?;
     let archive = stage.join("official.sayit");
     let res = fs::write(&archive, bytes)
         .map_err(|e| e.to_string())
-        .and_then(|()| prepare_from_path(root, &archive, approval));
+        .and_then(|()| prepare_from_path(root, &archive, approval, on_progress));
     let _ = fs::remove_dir_all(&stage);
     res
 }
@@ -1001,6 +1057,7 @@ fn prepare_from_path(
     root: &Path,
     source_path: &Path,
     approval: Approval<'_>,
+    mut on_progress: Option<&mut dyn FnMut(u8, String)>,
 ) -> Result<Option<PackageResult>, String> {
     let stage = root.join("plugin-staging").join(Uuid::new_v4().to_string());
     fs::create_dir(&stage).map_err(|e| e.to_string())?;
@@ -1016,7 +1073,21 @@ fn prepare_from_path(
                 true,
             )?
         } else {
-            extract_archive(source_path, &dir, None, false)?
+            let mut last_pct: Option<u8> = None;
+            let mut cb = |done: u64, total: u64| {
+                if let Some(report) = on_progress.as_deref_mut() {
+                    let pct = if total > 0 {
+                        ((done.saturating_mul(100)) / total).min(100) as u8
+                    } else {
+                        0
+                    };
+                    if last_pct != Some(pct) {
+                        last_pct = Some(pct);
+                        report(pct, format!("正在解包并校验安装包… {pct}%"));
+                    }
+                }
+            };
+            extract_archive_with_progress(source_path, &dir, None, false, Some(&mut cb))?
         };
         let declaration = read_package_declaration(&dir)?;
         let mut keys = read_trusted_keys(&root.join(TRUST_FILE))?;
@@ -1123,6 +1194,49 @@ fn prepare_from_path(
                 let signer = manifest.signature.as_ref().map(|s| {
                     format!("{} · {}", s.key_id, public_key_fingerprint(&s.public_key))
                 });
+                let preview_models: Vec<ExtensionModel> = manifest
+                    .models
+                    .iter()
+                    .map(|m| ExtensionModel {
+                        id: m.id().to_owned(),
+                        label: m.label().to_owned(),
+                        category: String::new(),
+                        supports_alignment_timestamps: false,
+                        scenes: Vec::new(),
+                    })
+                    .collect();
+                let preview_llm_models: Vec<ExtensionLlmModel> = manifest
+                    .capabilities
+                    .iter()
+                    .filter(|c| c.kind == "llm")
+                    .map(|c| {
+                        let label = manifest
+                            .models
+                            .iter()
+                            .find(|m| m.id() == c.model_id && !m.label().trim().is_empty())
+                            .map(|m| m.label().to_owned())
+                            .unwrap_or_else(|| c.model_id.clone());
+                        ExtensionLlmModel {
+                            id: c.model_id.clone(),
+                            label,
+                            reasoning: c.features.iter().any(|f| f == "reasoning"),
+                            web_search: c.features.iter().any(|f| f == "web-search"),
+                            vision: c.accepted_input_kinds.iter().any(|k| k == "image"),
+                            model_discovery: c.model_discovery,
+                        }
+                    })
+                    .collect();
+                let preview_ext = (!preview_models.is_empty() || !preview_llm_models.is_empty())
+                    .then(|| Extension {
+                        id: manifest.id.clone(),
+                        digest: file_digest.clone(),
+                        provider: manifest.provider.id.clone(),
+                        display_name: manifest.provider.display_name.clone(),
+                        credential_provider: manifest.provider.credential_provider_id.clone(),
+                        models: preview_models,
+                        llm_models: preview_llm_models,
+                        ..Default::default()
+                    });
                 return Ok(Some(PackageResult::Preview(Inspection {
                     previous,
                     signer,
@@ -1141,7 +1255,7 @@ fn prepare_from_path(
                         trust,
                         bytes: file_meta.len(),
                         enabled: false,
-                        extension: None,
+                        extension: preview_ext,
                     },
                 })));
             }
@@ -1234,7 +1348,8 @@ mod tests {
                 .unwrap();
         }
         drop(zip.finish().unwrap());
-        let PackageResult::Preview(p) = execute(&root, Packages::Inspect(file.clone())).unwrap()
+        let PackageResult::Preview(p) =
+            execute(&root, Packages::Inspect(file.clone()), None).unwrap()
         else {
             panic!()
         };
@@ -1247,9 +1362,10 @@ mod tests {
         };
         let bytes = fs::read(&file).unwrap();
         fs::write(&file, b"changed").unwrap();
-        assert!(execute(&root, install()).is_err());
+        assert!(execute(&root, install(), None).is_err());
         fs::write(&file, bytes).unwrap();
-        let PackageResult::Installed(list, errors) = execute(&root, install()).unwrap() else {
+        let PackageResult::Installed(list, errors) = execute(&root, install(), None).unwrap()
+        else {
             panic!()
         };
         assert!(errors.is_empty(), "{errors:?}");
@@ -1276,6 +1392,7 @@ mod tests {
                 version: version.into(),
                 enabled: false,
             },
+            None,
         )
         .unwrap() else {
             panic!()
@@ -1287,7 +1404,8 @@ mod tests {
             Packages::Remove {
                 id: id.into(),
                 version: "0".into()
-            }
+            },
+            None,
         )
         .is_err());
         let PackageResult::Installed(list, _) = execute(
@@ -1296,6 +1414,7 @@ mod tests {
                 id: id.into(),
                 version: version.into(),
             },
+            None,
         )
         .unwrap() else {
             panic!()
@@ -1372,7 +1491,7 @@ mod tests {
             has_embedded_weights,
             missing_weight_bytes,
             ..
-        } = execute(&connectors_root, Packages::Inspect(archive.clone())).unwrap()
+        } = execute(&connectors_root, Packages::Inspect(archive.clone()), None).unwrap()
         else {
             panic!("expected ModelPack preview");
         };
@@ -1395,6 +1514,7 @@ mod tests {
                 trust,
                 expected_id: None,
             },
+            None,
         )
         .unwrap()
         else {

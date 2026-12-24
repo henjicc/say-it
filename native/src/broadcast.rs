@@ -680,7 +680,7 @@ impl Output {
         if s.preview || self.busy.get_untracked() {
             return;
         }
-        if !s.can_save {
+        if !s.can_save.get_untracked() {
             self.error.set("偏好不可保存，无法更改 OBS 配置。".into());
             return;
         }

@@ -141,6 +141,103 @@ fn run_api_id(r: &Run) -> String {
     }
 }
 
+const STATS_PHASES: [(&str, bool); 8] = [
+    ("准备录音", false),
+    ("录音", false),
+    ("等识别结果", true),
+    ("保存原文", true),
+    ("等软件上下文", true),
+    ("智能处理", true),
+    ("本地规则与学习", true),
+    ("输出到目标软件", true),
+];
+
+fn canonical_phase_name(name: &str) -> &str {
+    match name {
+        "正在识别" => "等识别结果",
+        "正在处理" => "智能处理",
+        "正在应用规则" => "本地规则与学习",
+        "正在输出" => "输出到目标软件",
+        other => other,
+    }
+}
+
+fn phase_is_waiting(name: &str) -> bool {
+    !matches!(canonical_phase_name(name), "准备录音" | "录音" | "准备模型")
+}
+
+fn prompt_breakdown_json(pb: &engine::PromptBreakdown, global_ctx_chars: usize) -> serde_json::Value {
+    serde_json::json!({
+        "templateChars": pb.template_chars,
+        "textChars": pb.input_chars,
+        "activeAppContextChars": pb.context_chars,
+        "globalContextChars": global_ctx_chars,
+        "hotwordsChars": pb.hotwords_chars,
+        "learningChars": pb.learned_chars,
+    })
+}
+
+/// 对齐主分支 `dev_trace::analyze_test`：`local` / `connection` / `model` / `prompt`。
+fn classify_smart_test_bottleneck(
+    baseline_ms: u64,
+    actual_ms: u64,
+    baseline_http_ms: Option<u64>,
+    actual_http_ms: Option<u64>,
+    connection_ms: Option<u64>,
+    reused_ms: Option<u64>,
+) -> (&'static str, String) {
+    let sec = |v: u64| format!("{:.1} 秒", v as f64 / 1000.0);
+    let local_ms = actual_http_ms.map(|h| actual_ms.saturating_sub(h));
+    if let Some(local) = local_ms
+        && actual_ms > 0
+        && local * 2 >= actual_ms
+    {
+        return (
+            "local",
+            format!(
+                "主要慢在本机：这次请求 {}，真正花在网络和模型上的只有 {}，其余 {} 在本机",
+                sec(actual_ms),
+                sec(actual_ms - local),
+                sec(local)
+            ),
+        );
+    }
+    let base = baseline_http_ms.unwrap_or(baseline_ms);
+    let real = actual_http_ms.unwrap_or(actual_ms);
+    let conn = connection_ms.unwrap_or(0);
+    if conn >= 200 && conn * 100 >= real * 30 {
+        let reused = reused_ms.unwrap_or(0);
+        return (
+            "connection",
+            format!(
+                "主要慢在每次重新建立连接（估算）：握手约 {}，占这次网络耗时 {} 的 {}%；复用连接后约 {}",
+                sec(conn),
+                sec(real),
+                (conn * 100 / real.max(1)).min(100),
+                sec(real.saturating_sub(conn).max(reused))
+            ),
+        );
+    }
+    if base * 100 >= real * 60 {
+        return (
+            "model",
+            format!(
+                "主要慢在模型或网络本身：极短提示词也要 {}，真实提示词 {}",
+                sec(base),
+                sec(real)
+            ),
+        );
+    }
+    (
+        "prompt",
+        format!(
+            "主要慢在这次的输入输出：极短提示词只要 {}，真实提示词要 {}，多出来的时间来自提示词长度、输出长度或思考",
+            sec(base),
+            sec(real)
+        ),
+    )
+}
+
 fn build_run_llm_calls(r: &Run) -> Vec<serde_json::Value> {
     if !r.llm_calls.is_empty() {
         return r.llm_calls.clone();
@@ -151,7 +248,10 @@ fn build_run_llm_calls(r: &Run) -> Vec<serde_json::Value> {
     let duration_ms = r
         .phases
         .iter()
-        .find(|(name, _)| name == Stage::Process.status() || name == "actual")
+        .find(|(name, _)| {
+            let c = canonical_phase_name(name);
+            c == "智能处理" || name == "actual"
+        })
         .map(|(_, d)| *d);
     vec![serde_json::json!({
         "scope": if api_kind(&r.kind) == "dictation" { "smart-text" } else { api_kind(&r.kind) },
@@ -161,17 +261,22 @@ fn build_run_llm_calls(r: &Run) -> Vec<serde_json::Value> {
         "reasoning": (!r.reasoning.is_empty()).then_some(r.reasoning.as_str()),
         "temperature": r.temperature,
         "durationMs": duration_ms,
+        "runtimeStartMs": r.runtime_start_ms,
+        "httpMs": r.http_ms,
         "firstTokenMs": r.first_token_ms,
-        "firstVisibleMs": r.first_visible_ms,
+        "firstReasoningMs": r.first_reasoning_ms,
+        "firstOutputMs": r.first_visible_ms,
         "usage": {
-            "promptTokens": r.prompt_tokens,
-            "completionTokens": r.completion_tokens,
+            "inputTokens": r.prompt_tokens,
+            "outputTokens": r.completion_tokens,
+            "reasoningTokens": r.reasoning_tokens,
         },
-        "inputChars": r.input_chars,
+        "userPromptChars": r.input_chars,
         "outputChars": r.output_chars,
+        "reasoningChars": r.reasoning_chars,
         "systemPrompt": r.system_prompt,
         "userPrompt": r.user_prompt,
-        "outputText": r.output_text,
+        "output": r.output_text,
     })]
 }
 
@@ -183,9 +288,9 @@ fn run_to_api_record(r: &Run) -> serde_json::Value {
     let bottleneck = r
         .phases
         .iter()
-        .filter(|(name, _)| !matches!(name.as_str(), "准备录音" | "录音" | "准备模型"))
+        .filter(|(name, _)| phase_is_waiting(name))
         .max_by_key(|(_, d)| *d)
-        .map(|(name, _)| name.as_str());
+        .map(|(name, _)| canonical_phase_name(name));
     let summary = r
         .hints
         .first()
@@ -202,7 +307,12 @@ fn run_to_api_record(r: &Run) -> serde_json::Value {
         "overlapped": r.overlapped,
         "totalMs": r.total,
         "waitMs": r.wait,
-        "phases": r.phases.iter().map(|(n, d)| serde_json::json!({ "name": n, "durationMs": d })).collect::<Vec<_>>(),
+        "phases": r.phases.iter().map(|(n, d)| serde_json::json!({
+            "name": canonical_phase_name(n),
+            "ms": d,
+            "waiting": phase_is_waiting(n),
+        })).collect::<Vec<_>>(),
+        "promptBreakdown": r.prompt_breakdown.as_ref().map(|pb| prompt_breakdown_json(pb, 0)),
         "timeline": r.timeline,
         "llm": build_run_llm_calls(r),
         "connection": (r.fresh_ms.is_some() || r.reused_ms.is_some()).then(|| serde_json::json!({
@@ -305,16 +415,25 @@ struct DevApiHandle {
     token: String,
 }
 
+#[derive(Default)]
+struct ActiveDevOpState {
+    api_op: Option<(&'static str, Arc<crate::cancellation::CancellationFlag>)>,
+    ui_op: Option<&'static str>,
+    bench_overlapped: bool,
+}
+
 static DEV_API_STATE: OnceLock<Arc<Mutex<DevApiSnapshot>>> = OnceLock::new();
 static DEV_API_HANDLE: OnceLock<DevApiHandle> = OnceLock::new();
 static DEV_API_ENABLED: AtomicBool = AtomicBool::new(false);
 static DICTATION_TRACKING: AtomicBool = AtomicBool::new(false);
-static DEV_API_OP: Mutex<Option<&'static str>> = Mutex::new(None);
-static UI_DEV_OP: Mutex<Option<&'static str>> = Mutex::new(None);
-static DEV_API_CANCEL: Mutex<Option<Arc<crate::cancellation::CancellationFlag>>> = Mutex::new(None);
+static ACTIVE_DEV_OP: OnceLock<Mutex<ActiveDevOpState>> = OnceLock::new();
 static SMART_EVAL_ACTIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static RUNS_FILE_LOCK: Mutex<()> = Mutex::new(());
 static API_RUN_TX: Mutex<Option<tokio::sync::mpsc::UnboundedSender<Run>>> = Mutex::new(None);
+
+fn active_dev_op() -> &'static Mutex<ActiveDevOpState> {
+    ACTIVE_DEV_OP.get_or_init(|| Mutex::new(ActiveDevOpState::default()))
+}
 
 const DEV_API_PORT: u16 = 5156;
 const RUN_RETENTION_DAYS: i64 = 14;
@@ -330,57 +449,113 @@ struct DevApiOpGuard {
 impl Drop for DevApiOpGuard {
     fn drop(&mut self) {
         self.cancel.store(true, Ordering::Release);
-        if let Ok(mut slot) = DEV_API_CANCEL.lock()
-            && slot.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &self.cancel))
+        if let Ok(mut st) = active_dev_op().lock()
+            && st
+                .api_op
+                .as_ref()
+                .is_some_and(|(_, cur)| Arc::ptr_eq(cur, &self.cancel))
         {
-            *slot = None;
+            st.api_op = None;
         }
-        if let Ok(mut guard) = DEV_API_OP.lock() {
-            *guard = None;
-        }
+    }
+}
+
+fn busy_op_message(kind: &str) -> &'static str {
+    if kind == "model-bench" {
+        "模型测速正在进行，结束后再试"
+    } else {
+        "对比测试正在进行，结束后再试"
     }
 }
 
 fn acquire_dev_api_op(kind: &'static str) -> Result<DevApiOpGuard, &'static str> {
-    let mut guard = DEV_API_OP.lock().map_err(|_| "状态锁失败")?;
+    let mut st = active_dev_op().lock().map_err(|_| "状态锁失败")?;
     if DICTATION_TRACKING.load(Ordering::Acquire) {
         return Err("正在语音输入，结束后再试");
     }
-    if let Ok(ui) = UI_DEV_OP.lock()
-        && let Some(current) = *ui
-    {
-        return Err(if current == "model-bench" {
-            "模型测速正在进行，结束后再试"
-        } else {
-            "对比测试正在进行，结束后再试"
-        });
+    if SMART_EVAL_ACTIVE.load(Ordering::Acquire) > 0 {
+        return Err("开发接口正在运行测试，结束后再试");
     }
-    if let Some(current) = *guard {
-        return Err(if current == "model-bench" {
-            "模型测速正在进行，结束后再试"
-        } else {
-            "对比测试正在进行，结束后再试"
-        });
+    if let Some(current) = st.ui_op {
+        return Err(busy_op_message(current));
+    }
+    if let Some((current, _)) = st.api_op {
+        return Err(busy_op_message(current));
     }
     let cancel = Arc::new(crate::cancellation::CancellationFlag::new(false));
-    if let Ok(mut slot) = DEV_API_CANCEL.lock() {
-        *slot = Some(cancel.clone());
+    st.api_op = Some((kind, cancel.clone()));
+    if kind == "model-bench" {
+        st.bench_overlapped = false;
     }
-    *guard = Some(kind);
     Ok(DevApiOpGuard { cancel })
 }
 
-fn cancel_active_dev_api_op() {
-    if let Ok(slot) = DEV_API_CANCEL.lock()
-        && let Some(flag) = slot.as_ref()
-    {
-        flag.store(true, Ordering::Release);
+pub(crate) fn try_acquire_ui_dev_op(kind: &'static str) -> Result<(), &'static str> {
+    let mut st = active_dev_op().lock().map_err(|_| "状态锁失败")?;
+    if DICTATION_TRACKING.load(Ordering::Acquire) {
+        return Err("正在语音输入，结束后再试");
+    }
+    if let Some((current, _)) = st.api_op {
+        return Err(busy_op_message(current));
+    }
+    if let Some(current) = st.ui_op {
+        return Err(busy_op_message(current));
+    }
+    if SMART_EVAL_ACTIVE.load(Ordering::Acquire) > 0 {
+        return Err("开发接口正在运行测试，结束后再试");
+    }
+    st.ui_op = Some(kind);
+    if kind == "model-bench" {
+        st.bench_overlapped = false;
+    }
+    Ok(())
+}
+
+pub(crate) fn release_ui_dev_op() {
+    if let Ok(mut st) = active_dev_op().lock() {
+        st.ui_op = None;
     }
 }
 
-fn set_ui_dev_op(kind: Option<&'static str>) {
-    if let Ok(mut ui) = UI_DEV_OP.lock() {
-        *ui = kind;
+/// 听写开始时协调进行中的开发者操作：
+/// - 仅抢占取消 `smart-test`；
+/// - 若 `model-bench`（UI 或 API）正在运行，不中断测速，仅标记 `overlapped = true`（对齐主分支 `dev_trace::begin_dictation`）。
+fn on_dictation_started() -> bool {
+    let Ok(mut st) = active_dev_op().lock() else {
+        return false;
+    };
+    let mut overlapped = SMART_EVAL_ACTIVE.load(Ordering::Acquire) > 0;
+    if let Some((kind, ref flag)) = st.api_op {
+        overlapped = true;
+        if kind == "smart-test" {
+            flag.store(true, Ordering::Release);
+        } else if kind == "model-bench" {
+            st.bench_overlapped = true;
+        }
+    }
+    if let Some(kind) = st.ui_op {
+        overlapped = true;
+        if kind == "model-bench" {
+            st.bench_overlapped = true;
+        }
+    }
+    overlapped
+}
+
+fn take_bench_overlapped() -> bool {
+    active_dev_op()
+        .lock()
+        .map(|mut st| std::mem::replace(&mut st.bench_overlapped, false))
+        .unwrap_or(false)
+}
+
+fn cancel_active_dev_api_op() {
+    if let Ok(mut st) = active_dev_op().lock() {
+        if let Some((_, ref flag)) = st.api_op {
+            flag.store(true, Ordering::Release);
+        }
+        st.ui_op = None;
+        st.bench_overlapped = false;
     }
 }
 
@@ -389,7 +564,10 @@ pub(crate) fn is_dev_api_busy() -> bool {
 }
 
 fn dev_api_busy() -> bool {
-    DEV_API_OP.lock().ok().is_some_and(|g| g.is_some())
+    active_dev_op()
+        .lock()
+        .ok()
+        .is_some_and(|st| st.api_op.is_some())
         || SMART_EVAL_ACTIVE.load(Ordering::Acquire) > 0
 }
 
@@ -421,26 +599,68 @@ fn strip_screen_context_block(text: &str) -> (String, Option<String>) {
 }
 
 fn build_models_list(p: &crate::application::Preferences) -> serde_json::Value {
-    let current_id = p
-        .dictation_service()
+    let current_svc = p.dictation_service();
+    let current_id = current_svc
         .or_else(|| p.default_service())
         .map(|s| s.id.as_str());
-    let items: Vec<serde_json::Value> = engine::bench::benchmarkable_services(p)
-        .into_iter()
-        .map(|svc| {
-            let pid = svc
-                .provider_id
-                .clone()
-                .unwrap_or_else(|| crate::services::service_adapter(&svc).to_owned());
-            let pname = crate::benchmark::service_provider_name(p, &svc);
-            serde_json::json!({
-                "providerId": pid,
-                "providerName": pname,
-                "model": svc.model,
-                "current": current_id == Some(svc.id.as_str()),
-            })
+    let mut items: Vec<serde_json::Value> = Vec::new();
+    // 对齐主分支 dev_bench::list_models：非纯云端模式下包含已启用且已安装的本地润色模型（内置与扩展包）。
+    if p.execution != crate::application::ExecutionMode::Cloud {
+        let installed = engine::Models::detect(p);
+        let current_extra_local = p
+            .selection
+            .extra_local_polish_for(crate::services::DICTATION_POLISH);
+        for polish in [
+            crate::application::Polish::Light,
+            crate::application::Polish::Balanced,
+            crate::application::Polish::Large,
+        ] {
+            let pack = crate::packs::Pack::Text(polish);
+            if pack.mode(p) == crate::application::LocalModelMode::Off
+                || installed.polish[polish as usize] == engine::Model::Missing
+            {
+                continue;
+            }
+            let manifest = pack.manifest();
+            let is_current = current_svc.is_none()
+                && current_extra_local.is_none()
+                && p.selection.local_polish == polish;
+            items.push(serde_json::json!({
+                "providerId": "local",
+                "providerName": "本地模型",
+                "model": manifest.id,
+                "current": is_current,
+            }));
+        }
+        for extra in crate::packs::installed_extra_packs() {
+            if extra.kind() != crate::packs::ExtraPackKind::Polish
+                || extra.mode(p) == crate::application::LocalModelMode::Off
+            {
+                continue;
+            }
+            let is_current =
+                current_svc.is_none() && current_extra_local == Some(extra.manifest.id.as_str());
+            items.push(serde_json::json!({
+                "providerId": "local",
+                "providerName": "本地模型",
+                "model": extra.manifest.id,
+                "current": is_current,
+            }));
+        }
+    }
+    items.extend(engine::bench::benchmarkable_services(p).into_iter().map(|svc| {
+        let pid = svc
+            .provider_id
+            .clone()
+            .unwrap_or_else(|| crate::services::service_adapter(&svc).to_owned());
+        let pname = crate::benchmark::service_provider_name(p, &svc);
+        serde_json::json!({
+            "providerId": pid,
+            "providerName": pname,
+            "model": svc.model,
+            "current": current_id == Some(svc.id.as_str()),
         })
-        .collect();
+    }));
     serde_json::Value::Array(items)
 }
 
@@ -579,9 +799,9 @@ pub(crate) fn ensure_dev_api_started() -> Option<(String, String)> {
             let bottleneck = r
                 .phases
                 .iter()
-                .filter(|(name, _)| !matches!(name.as_str(), "准备录音" | "录音" | "准备模型"))
+                .filter(|(name, _)| phase_is_waiting(name))
                 .max_by_key(|(_, d)| *d)
-                .map(|(name, _)| name.as_str());
+                .map(|(name, _)| canonical_phase_name(name));
             let conn_ms = match (r.fresh_ms, r.reused_ms) {
                 (Some(f), Some(re)) if re < f => Some(f - re),
                 _ => None,
@@ -589,7 +809,7 @@ pub(crate) fn ensure_dev_api_started() -> Option<(String, String)> {
             let llm_ms = r
                 .phases
                 .iter()
-                .find(|(name, _)| name == Stage::Process.status() || name == "actual")
+                .find(|(name, _)| canonical_phase_name(name) == "智能处理" || name == "actual")
                 .map(|(_, d)| *d);
             serde_json::json!({
                 "id": run_api_id(r),
@@ -704,21 +924,17 @@ pub(crate) fn ensure_dev_api_started() -> Option<(String, String)> {
                 .filter(|r| api_kind(&r.kind) == "dictation" && api_outcome(&r.outcome) == "succeeded" && !r.overlapped)
                 .collect();
             let wait_vals: Vec<u64> = ok.iter().filter_map(|r| r.wait).collect();
-            let phase_specs = [
-                ("准备录音", false),
-                ("录音", false),
-                ("收尾", true),
-                (Stage::Recognize.status(), true),
-                (Stage::Process.status(), true),
-                (Stage::Rules.status(), true),
-                (Stage::Output.status(), true),
-            ];
-            let phases: Vec<serde_json::Value> = phase_specs
+            let phases: Vec<serde_json::Value> = STATS_PHASES
                 .into_iter()
                 .filter_map(|(name, waiting)| {
                     let vals: Vec<u64> = ok
                         .iter()
-                        .filter_map(|r| r.phases.iter().find(|(n, _)| n == name).map(|v| v.1))
+                        .filter_map(|r| {
+                            r.phases
+                                .iter()
+                                .find(|(n, _)| canonical_phase_name(n) == name)
+                                .map(|v| v.1)
+                        })
                         .collect();
                     if vals.is_empty() {
                         return None;
@@ -741,7 +957,7 @@ pub(crate) fn ensure_dev_api_started() -> Option<(String, String)> {
                     let dur = r
                         .phases
                         .iter()
-                        .find(|(n, _)| n == Stage::Process.status())
+                        .find(|(n, _)| canonical_phase_name(n) == "智能处理")
                         .map(|(_, d)| *d)
                         .unwrap_or_else(|| r.wait.unwrap_or(r.total));
                     entry.0.push(dur);
@@ -957,7 +1173,6 @@ pub(crate) fn ensure_dev_api_started() -> Option<(String, String)> {
                 };
                 let (run_id, started_at_ms) = new_run_id();
                 let started = Instant::now();
-                let has_replay_sys = replay_system_prompt.is_some();
                 let system_prompt = replay_system_prompt
                     .unwrap_or_else(|| crate::services::polish_prompt(&prefs));
                 let creds = crate::services::directory();
@@ -978,14 +1193,38 @@ pub(crate) fn ensure_dev_api_started() -> Option<(String, String)> {
                 if preempted() {
                     return Err(err_json(StatusCode::CONFLICT, "正在语音输入，已中止对比测试"));
                 }
+                let raw_for_breakdown = if replay_raw_text.trim().is_empty() {
+                    strip_screen_context_block(&text).0
+                } else {
+                    replay_raw_text.clone()
+                };
+                let template_chars = prefs.polish_templates.current().prompt.chars().count();
+                let global_ctx_chars = prefs.context.trim().chars().count();
+                let active_ctx_chars = dev_ctx.trim().chars().count();
+                let hotwords_chars: usize = prefs
+                    .hotword_terms()
+                    .iter()
+                    .map(|w| w.chars().count())
+                    .sum();
+                let smart_breakdown = engine::PromptBreakdown {
+                    template_chars,
+                    input_chars: raw_for_breakdown.chars().count(),
+                    context_chars: active_ctx_chars,
+                    hotwords_chars,
+                    learned_chars: 0,
+                };
+                let smart_breakdown_json =
+                    prompt_breakdown_json(&smart_breakdown, global_ctx_chars);
+
                 let baseline_started = Instant::now();
-                let baseline_res = if let Some(ref svc) = svc_opt {
-                    crate::services::complete_for_dictation(
+                let baseline_measure = if let Some(ref svc) = svc_opt {
+                    engine::bench::measure_service_non_stream(
+                        &prefs,
                         svc,
                         creds.clone(),
                         BASELINE_SYSTEM_PROMPT,
                         BASELINE_USER_PROMPT,
-                        &prefs,
+                        crate::services::Thinking::Model,
                         &cancel,
                     )
                     .await
@@ -997,201 +1236,291 @@ pub(crate) fn ensure_dev_api_started() -> Option<(String, String)> {
                         &cancel,
                     )
                     .await
-                    .map(|m| m.output)
                 };
                 let baseline_ms = baseline_started.elapsed().as_millis() as u64;
-                llm_calls.push(serde_json::json!({
-                    "variant": "baseline",
-                    "providerId": &provider_label,
-                    "modelId": &model_label,
-                    "durationMs": baseline_ms,
-                    "ok": baseline_res.is_ok(),
-                }));
+                let baseline_http_ms = baseline_measure
+                    .as_ref()
+                    .ok()
+                    .and_then(|m| m.http_ms);
+                llm_calls.push(match &baseline_measure {
+                    Ok(m) => serde_json::json!({
+                        "scope": "dev-baseline",
+                        "variant": "baseline",
+                        "providerId": &provider_label,
+                        "modelId": &model_label,
+                        "durationMs": baseline_ms,
+                        "runtimeStartMs": m.runtime_start_ms,
+                        "httpMs": m.http_ms,
+                        "firstTokenMs": m.first,
+                        "firstReasoningMs": m.first_reasoning,
+                        "firstOutputMs": m.visible,
+                        "userPromptChars": BASELINE_USER_PROMPT.chars().count(),
+                        "outputChars": m.output.chars().count(),
+                        "reasoningChars": m.reasoning_chars,
+                        "usage": {
+                            "inputTokens": m.prompt_tokens,
+                            "outputTokens": m.output_tokens.or_else(|| m.tokens.map(|t| t.round() as u64)),
+                            "reasoningTokens": m.reasoning_tokens,
+                        },
+                        "output": &m.output,
+                        "error": serde_json::Value::Null,
+                        "ok": true,
+                    }),
+                    Err(e) => serde_json::json!({
+                        "scope": "dev-baseline",
+                        "variant": "baseline",
+                        "providerId": &provider_label,
+                        "modelId": &model_label,
+                        "durationMs": baseline_ms,
+                        "userPromptChars": BASELINE_USER_PROMPT.chars().count(),
+                        "error": e,
+                        "ok": false,
+                    }),
+                });
+                let baseline_ok = baseline_measure.is_ok();
 
                 let mut cancelled_by_preempt = preempted();
+                let rendered_actual_prompt = if let Some(ref rp) = replayed_user_prompt {
+                    rp.clone()
+                } else if let Some(ref svc) = svc_opt {
+                    prefs
+                        .render_dictation_with_learning(
+                            &raw_for_breakdown,
+                            svc,
+                            &dev_ctx,
+                            &[],
+                        )
+                        .unwrap_or_else(|_| text.clone())
+                } else {
+                    raw_for_breakdown.clone()
+                };
                 let actual_started = Instant::now();
-                let actual_res = if cancelled_by_preempt {
+                let actual_measure = if cancelled_by_preempt {
                     Err("语音输入开始，已中止对比测试".into())
-                } else if let Some(ref svc) = svc_opt
-                    && (has_replay_sys || replayed_user_prompt.is_some())
-                {
-                    let prompt_to_send = replayed_user_prompt.as_deref().unwrap_or(&text);
-                    crate::services::complete_for_dictation(
+                } else if let Some(ref svc) = svc_opt {
+                    engine::bench::measure_service_non_stream(
+                        &prefs,
                         svc,
                         creds.clone(),
                         &system_prompt,
-                        prompt_to_send,
-                        &prefs,
+                        &rendered_actual_prompt,
+                        crate::services::Thinking::Model,
                         &cancel,
                     )
                     .await
                 } else {
-                    let actual_prefs = prefs.clone();
-                    let actual_text = if replay_raw_text.trim().is_empty() {
-                        strip_screen_context_block(&text).0
-                    } else {
-                        replay_raw_text.clone()
-                    };
-                    let actual_ctx = dev_ctx.clone();
-                    let actual_cancel = cancel.clone();
-                    tokio::task::spawn_blocking(move || {
-                        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-                        engine::Job {
-                            corrections: Vec::new(),
-                            page: Page::Developer,
-                            command: String::new(),
-                            dev_screen: actual_ctx,
-                            cue_dir: None,
-                            mic: Default::default(),
-                            credentials: crate::services::directory(),
-                            source: Source::Text(Task::Polish, actual_text),
-                            settings: actual_prefs,
-                            ask: engine::AskRuntime::default(),
-                            stop: Arc::new(engine::Stop::default()),
-                            cancel: actual_cancel,
-                            tx,
-                        }
-                        .run()
-                    })
+                    engine::bench::measure_local_polish(
+                        &prefs,
+                        &system_prompt,
+                        &rendered_actual_prompt,
+                        &cancel,
+                    )
                     .await
-                    .map_err(|_| err_json(StatusCode::INTERNAL_SERVER_ERROR, "智能测试线程异常退出"))?
                 };
                 let actual_ms = actual_started.elapsed().as_millis() as u64;
-                llm_calls.push(serde_json::json!({
-                    "variant": "actual",
-                    "providerId": &provider_label,
-                    "modelId": &model_label,
-                    "durationMs": actual_ms,
-                    "ok": actual_res.is_ok(),
-                }));
+                let actual_http_ms = actual_measure.as_ref().ok().and_then(|m| m.http_ms);
+                let actual_runtime_start_ms =
+                    actual_measure.as_ref().ok().and_then(|m| m.runtime_start_ms);
+                llm_calls.push(match &actual_measure {
+                    Ok(m) => serde_json::json!({
+                        "scope": "dev-actual",
+                        "variant": "actual",
+                        "providerId": &provider_label,
+                        "modelId": &model_label,
+                        "durationMs": actual_ms,
+                        "runtimeStartMs": m.runtime_start_ms,
+                        "httpMs": m.http_ms,
+                        "firstTokenMs": m.first,
+                        "firstReasoningMs": m.first_reasoning,
+                        "firstOutputMs": m.visible,
+                        "userPromptChars": rendered_actual_prompt.chars().count(),
+                        "outputChars": m.output.chars().count(),
+                        "reasoningChars": m.reasoning_chars,
+                        "usage": {
+                            "inputTokens": m.prompt_tokens,
+                            "outputTokens": m.output_tokens.or_else(|| m.tokens.map(|t| t.round() as u64)),
+                            "reasoningTokens": m.reasoning_tokens,
+                        },
+                        "output": &m.output,
+                        "error": serde_json::Value::Null,
+                        "ok": true,
+                    }),
+                    Err(e) => serde_json::json!({
+                        "scope": "dev-actual",
+                        "variant": "actual",
+                        "providerId": &provider_label,
+                        "modelId": &model_label,
+                        "durationMs": actual_ms,
+                        "userPromptChars": rendered_actual_prompt.chars().count(),
+                        "error": e,
+                        "ok": false,
+                    }),
+                });
+                let actual_res = actual_measure.as_ref().map(|m| m.output.clone()).map_err(Clone::clone);
 
                 cancelled_by_preempt |= preempted();
-                let (stream_json, connection_json, first_tok, first_vis, fresh_ms, reused_ms) =
-                    if cancelled_by_preempt {
-                        (None, None, None, None, None, None)
-                    } else if let Some(ref svc) = svc_opt {
-                        let rendered_for_stream = if let Some(ref rp) = replayed_user_prompt {
-                            rp.clone()
-                        } else {
-                            let raw_for_stream = if replay_raw_text.trim().is_empty() {
-                                strip_screen_context_block(&text).0
-                            } else {
-                                replay_raw_text.clone()
-                            };
-                            prefs
-                                .render_dictation_with_learning(
-                                    &raw_for_stream,
-                                    svc,
-                                    &dev_ctx,
-                                    &[],
-                                )
-                                .unwrap_or_else(|_| text.clone())
-                        };
-                        let stream_res = engine::bench::measure_service(
-                            &prefs,
-                            svc,
-                            creds.clone(),
-                            &system_prompt,
-                            &rendered_for_stream,
-                            crate::services::Thinking::Model,
-                            &cancel,
-                            |_| {},
-                        )
-                        .await;
-                        let (sj, ft, fv) = match stream_res {
-                            Ok(m) => {
-                                llm_calls.push(serde_json::json!({
-                                    "variant": "stream",
-                                    "providerId": &provider_label,
-                                    "modelId": &model_label,
-                                    "durationMs": m.total,
-                                    "firstTokenMs": m.first,
-                                    "firstVisibleMs": m.visible,
-                                    "usage": { "outputTokens": m.tokens },
-                                    "ok": true,
-                                }));
-                                (
-                                    serde_json::json!({
-                                        "ok": true,
-                                        "firstTokenMs": m.first,
-                                        "firstVisibleMs": m.visible,
-                                        "totalMs": m.total,
-                                        "tokens": m.tokens,
-                                        "rate": m.rate,
-                                    }),
-                                    m.first,
-                                    m.visible,
-                                )
-                            }
-                            Err(e) => {
-                                llm_calls.push(serde_json::json!({
-                                    "variant": "stream",
-                                    "providerId": &provider_label,
-                                    "modelId": &model_label,
-                                    "ok": false,
-                                    "error": &e,
-                                }));
-                                (serde_json::json!({ "ok": false, "error": e }), None, None)
-                            }
-                        };
-                        let (conn_json, fm, rm) = if !preempted()
-                            && let Ok(url) = reqwest::Url::parse(&svc.endpoint)
-                            && let Some(host) = url.host_str()
-                        {
-                            let origin = match url.port() {
-                                Some(port) => format!("{}://{host}:{port}", url.scheme()),
-                                None => format!("{}://{host}", url.scheme()),
-                            };
-                            let build_cli = || {
-                                reqwest::Client::builder()
-                                    .redirect(reqwest::redirect::Policy::none())
-                                    .timeout(std::time::Duration::from_secs(10))
-                                    .build()
-                                    .ok()
-                            };
-                            let timed_get = |cli: reqwest::Client, u: String| async move {
-                                let t = Instant::now();
-                                let resp = cli.get(&u).send().await.ok()?;
-                                let _ = resp.bytes().await.ok()?;
-                                Some(t.elapsed().as_millis() as u64)
-                            };
-                            let first = match build_cli() {
-                                Some(c) => timed_get(c, origin.clone()).await,
-                                None => None,
-                            };
-                            let (second, reused) = match build_cli() {
-                                Some(c) => {
-                                    let s1 = timed_get(c.clone(), origin.clone()).await;
-                                    let s2 = timed_get(c, origin.clone()).await;
-                                    (s1, s2)
-                                }
-                                None => (None, None),
-                            };
-                            let fresh = match (first, second) {
-                                (Some(a), Some(b)) => Some(a.min(b)),
-                                (a, b) => a.or(b),
-                            };
-                            let conn_ms = match (fresh, reused) {
-                                (Some(f), Some(r)) if r < f => Some(f - r),
-                                _ => None,
-                            };
+                let (
+                    stream_json,
+                    connection_json,
+                    first_tok,
+                    first_vis,
+                    first_reas,
+                    stream_reas_chars,
+                    stream_prompt_toks,
+                    stream_output_toks,
+                    stream_reas_toks,
+                    fresh_ms,
+                    reused_ms,
+                ) = if cancelled_by_preempt {
+                    (None, None, None, None, None, 0, None, None, None, None, None)
+                } else if let Some(ref svc) = svc_opt {
+                    let stream_res = engine::bench::measure_service(
+                        &prefs,
+                        svc,
+                        creds.clone(),
+                        &system_prompt,
+                        &rendered_actual_prompt,
+                        crate::services::Thinking::Model,
+                        &cancel,
+                        |_| {},
+                    )
+                    .await;
+                    let (sj, ft, fv, fr, rc, pt, ot, rt) = match stream_res {
+                        Ok(m) => {
+                            let out_toks = m
+                                .output_tokens
+                                .or_else(|| m.tokens.map(|t| t.round() as u64));
+                            llm_calls.push(serde_json::json!({
+                                "scope": "dev-stream",
+                                "variant": "stream",
+                                "stream": true,
+                                "providerId": &provider_label,
+                                "modelId": &model_label,
+                                "durationMs": m.total,
+                                "runtimeStartMs": m.runtime_start_ms,
+                                "httpMs": m.http_ms,
+                                "firstTokenMs": m.first,
+                                "firstReasoningMs": m.first_reasoning,
+                                "firstOutputMs": m.visible,
+                                "userPromptChars": rendered_actual_prompt.chars().count(),
+                                "outputChars": m.output.chars().count(),
+                                "reasoningChars": m.reasoning_chars,
+                                "usage": {
+                                    "inputTokens": m.prompt_tokens,
+                                    "outputTokens": out_toks,
+                                    "reasoningTokens": m.reasoning_tokens,
+                                },
+                                "output": &m.output,
+                                "error": serde_json::Value::Null,
+                                "ok": true,
+                            }));
                             (
-                                Some(serde_json::json!({
-                                    "origin": origin,
-                                    "freshMs": fresh,
-                                    "reusedMs": reused,
-                                    "connectionMs": conn_ms,
-                                })),
-                                fresh,
-                                reused,
+                                serde_json::json!({
+                                    "ok": true,
+                                    "firstTokenMs": m.first,
+                                    "firstReasoningMs": m.first_reasoning,
+                                    "firstOutputMs": m.visible,
+                                    "totalMs": m.total,
+                                    "runtimeStartMs": m.runtime_start_ms,
+                                    "httpMs": m.http_ms,
+                                    "reasoningChars": m.reasoning_chars,
+                                    "usage": {
+                                        "inputTokens": m.prompt_tokens,
+                                        "outputTokens": out_toks,
+                                        "reasoningTokens": m.reasoning_tokens,
+                                    },
+                                    "tokens": m.tokens,
+                                    "rate": m.rate,
+                                }),
+                                m.first,
+                                m.visible,
+                                m.first_reasoning,
+                                m.reasoning_chars,
+                                m.prompt_tokens,
+                                out_toks,
+                                m.reasoning_tokens,
                             )
-                        } else {
-                            (None, None, None)
-                        };
-                        (Some(sj), conn_json, ft, fv, fm, rm)
-                    } else {
-                        (None, None, None, None, None, None)
+                        }
+                        Err(e) => {
+                            llm_calls.push(serde_json::json!({
+                                "scope": "dev-stream",
+                                "variant": "stream",
+                                "stream": true,
+                                "providerId": &provider_label,
+                                "modelId": &model_label,
+                                "ok": false,
+                                "error": &e,
+                            }));
+                            (
+                                serde_json::json!({ "ok": false, "error": e }),
+                                None,
+                                None,
+                                None,
+                                0,
+                                None,
+                                None,
+                                None,
+                            )
+                        }
                     };
+                    let (conn_json, fm, rm) = if !preempted()
+                        && let Ok(url) = reqwest::Url::parse(&svc.endpoint)
+                        && let Some(host) = url.host_str()
+                    {
+                        let origin = match url.port() {
+                            Some(port) => format!("{}://{host}:{port}", url.scheme()),
+                            None => format!("{}://{host}", url.scheme()),
+                        };
+                        let build_cli = || {
+                            reqwest::Client::builder()
+                                .redirect(reqwest::redirect::Policy::none())
+                                .timeout(std::time::Duration::from_secs(10))
+                                .build()
+                                .ok()
+                        };
+                        let timed_get = |cli: reqwest::Client, u: String| async move {
+                            let t = Instant::now();
+                            let resp = cli.get(&u).send().await.ok()?;
+                            let _ = resp.bytes().await.ok()?;
+                            Some(t.elapsed().as_millis() as u64)
+                        };
+                        let first = match build_cli() {
+                            Some(c) => timed_get(c, origin.clone()).await,
+                            None => None,
+                        };
+                        let (second, reused) = match build_cli() {
+                            Some(c) => {
+                                let s1 = timed_get(c.clone(), origin.clone()).await;
+                                let s2 = timed_get(c, origin.clone()).await;
+                                (s1, s2)
+                            }
+                            None => (None, None),
+                        };
+                        let fresh = match (first, second) {
+                            (Some(a), Some(b)) => Some(a.min(b)),
+                            (a, b) => a.or(b),
+                        };
+                        let conn_ms = match (fresh, reused) {
+                            (Some(f), Some(r)) if r < f => Some(f - r),
+                            _ => None,
+                        };
+                        (
+                            Some(serde_json::json!({
+                                "origin": origin,
+                                "freshMs": fresh,
+                                "reusedMs": reused,
+                                "connectionMs": conn_ms,
+                            })),
+                            fresh,
+                            reused,
+                        )
+                    } else {
+                        (None, None, None)
+                    };
+                    (Some(sj), conn_json, ft, fv, fr, rc, pt, ot, rt, fm, rm)
+                } else {
+                    (None, None, None, None, None, 0, None, None, None, None, None)
+                };
 
                 let elapsed_ms = started.elapsed().as_millis() as u64;
                 let outcome_zh = if cancelled_by_preempt {
@@ -1203,37 +1532,25 @@ pub(crate) fn ensure_dev_api_started() -> Option<(String, String)> {
                 };
                 let outcome_en = api_outcome(outcome_zh);
                 let output_text = actual_res.as_ref().cloned().unwrap_or_default();
-                let mut hints = Vec::new();
-                let bottleneck = if cancelled_by_preempt {
-                    hints.push("语音输入开始，已中止对比测试".into());
-                    "cancelled"
-                } else if let Some(conn) = fresh_ms
+                let conn_ms = fresh_ms
                     .zip(reused_ms)
-                    .and_then(|(f, r)| f.checked_sub(r))
-                    .filter(|&c| c >= 200)
-                {
-                    hints.push(format!(
-                        "建立连接占了 {}（新建 {}，复用 {}）",
-                        ms(conn),
-                        ms(fresh_ms.unwrap_or(0)),
-                        ms(reused_ms.unwrap_or(0))
-                    ));
-                    "connection"
-                } else if baseline_ms * 100 >= actual_ms.max(1) * 55 {
-                    hints.push(format!(
-                        "主要慢在模型或网络本身：极短提示词也要 {}，真实提示词 {}",
-                        ms(baseline_ms),
-                        ms(actual_ms)
-                    ));
-                    "network_or_model"
+                    .and_then(|(f, r)| f.checked_sub(r));
+                let (bottleneck, summary_line) = if cancelled_by_preempt {
+                    (
+                        "cancelled",
+                        "语音输入开始，已中止对比测试".to_owned(),
+                    )
                 } else {
-                    hints.push(format!(
-                        "主要慢在这次的输入输出：极短提示词只要 {}，真实提示词要 {}",
-                        ms(baseline_ms),
-                        ms(actual_ms)
-                    ));
-                    "prompt"
+                    classify_smart_test_bottleneck(
+                        baseline_ms,
+                        actual_ms,
+                        baseline_http_ms,
+                        actual_http_ms,
+                        conn_ms,
+                        reused_ms,
+                    )
                 };
+                let hints = vec![summary_line.clone()];
                 let saved_run = {
                     let mut guard = state
                         .lock()
@@ -1254,10 +1571,10 @@ pub(crate) fn ensure_dev_api_started() -> Option<(String, String)> {
                         ],
                         model: model_label,
                         provider: provider_label,
-                        input_chars: text.chars().count(),
+                        input_chars: rendered_actual_prompt.chars().count(),
                         output_chars: output_text.chars().count(),
                         system_prompt,
-                        user_prompt: replayed_user_prompt.unwrap_or_else(|| text.clone()),
+                        user_prompt: rendered_actual_prompt,
                         raw_text: replay_raw_text,
                         app_name: replay_app_name,
                         active_app_context: dev_ctx,
@@ -1268,6 +1585,27 @@ pub(crate) fn ensure_dev_api_started() -> Option<(String, String)> {
                         variant: "smart-test".into(),
                         first_token_ms: first_tok,
                         first_visible_ms: first_vis,
+                        first_reasoning_ms: first_reas
+                            .or_else(|| actual_measure.as_ref().ok().and_then(|m| m.first_reasoning)),
+                        prompt_tokens: stream_prompt_toks
+                            .or_else(|| actual_measure.as_ref().ok().and_then(|m| m.prompt_tokens)),
+                        completion_tokens: stream_output_toks.or_else(|| {
+                            actual_measure.as_ref().ok().and_then(|m| {
+                                m.output_tokens
+                                    .or_else(|| m.tokens.map(|t| t.round() as u64))
+                            })
+                        }),
+                        reasoning_tokens: stream_reas_toks.or_else(|| {
+                            actual_measure.as_ref().ok().and_then(|m| m.reasoning_tokens)
+                        }),
+                        reasoning_chars: stream_reas_chars.max(
+                            actual_measure
+                                .as_ref()
+                                .map_or(0, |m| m.reasoning_chars),
+                        ),
+                        runtime_start_ms: actual_runtime_start_ms,
+                        http_ms: actual_http_ms,
+                        prompt_breakdown: Some(smart_breakdown),
                         llm_calls: llm_calls.clone(),
                         ..Default::default()
                     };
@@ -1291,9 +1629,22 @@ pub(crate) fn ensure_dev_api_started() -> Option<(String, String)> {
                     obj.insert("outcome".into(), serde_json::json!(outcome_en));
                     obj.insert("totalMs".into(), serde_json::json!(elapsed_ms));
                     obj.insert("elapsedMs".into(), serde_json::json!(elapsed_ms));
-                    obj.insert("baselineOk".into(), serde_json::json!(baseline_res.is_ok()));
+                    obj.insert("baselineOk".into(), serde_json::json!(baseline_ok));
                     obj.insert("baselineMs".into(), serde_json::json!(baseline_ms));
                     obj.insert("actualMs".into(), serde_json::json!(actual_ms));
+                    obj.insert("runtimeStartMs".into(), serde_json::json!(actual_runtime_start_ms));
+                    obj.insert("httpMs".into(), serde_json::json!(actual_http_ms));
+                    obj.insert("firstReasoningMs".into(), serde_json::json!(saved_run.first_reasoning_ms));
+                    obj.insert("reasoningChars".into(), serde_json::json!(saved_run.reasoning_chars));
+                    obj.insert(
+                        "usage".into(),
+                        serde_json::json!({
+                            "inputTokens": saved_run.prompt_tokens,
+                            "outputTokens": saved_run.completion_tokens,
+                            "reasoningTokens": saved_run.reasoning_tokens,
+                        }),
+                    );
+                    obj.insert("promptBreakdown".into(), smart_breakdown_json);
                     obj.insert("stream".into(), serde_json::json!(stream_json));
                     obj.insert("connection".into(), serde_json::json!(connection_json));
                     obj.insert("llm".into(), serde_json::json!(llm_calls));
@@ -1301,7 +1652,7 @@ pub(crate) fn ensure_dev_api_started() -> Option<(String, String)> {
                         "analysis".into(),
                         serde_json::json!({
                             "bottleneck": bottleneck,
-                            "summary": hints.first().cloned().unwrap_or_default(),
+                            "summary": summary_line,
                             "hints": hints,
                         }),
                     );
@@ -1372,14 +1723,17 @@ pub(crate) fn ensure_dev_api_started() -> Option<(String, String)> {
                     .unwrap_or("")
                     .to_owned();
                 let mut p_clone = prefs.clone();
+                // 对齐主分支 dev_trace::smart_eval：评测不受全局润色开关限制，先应用软件场景再应用显式 template 覆盖。
+                p_clone.polish = true;
+                p_clone.polish_min_chars = 0;
+                if !app_name.trim().is_empty() {
+                    p_clone.apply_scene(&app_name);
+                }
                 if let Some(ref tpl) = template_override {
                     let active_idx = p_clone.polish_templates.active;
                     if let Some(item) = p_clone.polish_templates.items.get_mut(active_idx) {
                         item.prompt = tpl.clone();
                     }
-                }
-                if !app_name.trim().is_empty() && p_clone.polish {
-                    p_clone.apply_scene(&app_name);
                 }
                 let sem_c = sem.clone();
                 join_set.spawn(async move {
@@ -1502,6 +1856,9 @@ pub(crate) fn ensure_dev_api_started() -> Option<(String, String)> {
                     "standard"
                 };
                 let mut replay_origin_provider = String::new();
+                let mut replay_raw_text = String::new();
+                let mut replay_app_name = String::new();
+                let mut replay_active_ctx = String::new();
                 if let Some(target_run) = from_run {
                     let found = if target_run == "latest" {
                         read_runs_from_disk_and_mem(&runs_copy, Some(100))
@@ -1517,13 +1874,20 @@ pub(crate) fn ensure_dev_api_started() -> Option<(String, String)> {
                     if let Some(run) = found {
                         prompt_source = "replay";
                         replay_origin_provider = run.provider.clone();
+                        replay_raw_text = if !run.raw_text.trim().is_empty() {
+                            run.raw_text.clone()
+                        } else {
+                            strip_screen_context_block(&run.user_prompt).0
+                        };
+                        replay_app_name = run.app_name.clone();
+                        replay_active_ctx = run.active_app_context.clone();
                         if !run.system_prompt.trim().is_empty() {
                             system = run.system_prompt.clone();
                         }
                         if !run.user_prompt.trim().is_empty() {
                             prompt_text = run.user_prompt.clone();
-                        } else if !run.raw_text.trim().is_empty() {
-                            prompt_text = run.raw_text.clone();
+                        } else if !replay_raw_text.trim().is_empty() {
+                            prompt_text = replay_raw_text.clone();
                         }
                     } else {
                         return Err(err_json(
@@ -1532,25 +1896,89 @@ pub(crate) fn ensure_dev_api_started() -> Option<(String, String)> {
                         ));
                     }
                 }
-                let reasoning_str = payload
-                    .get("reasoningEffort")
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::trim)
-                    .unwrap_or("");
-                let thinking = match reasoning_str {
-                    "zero" | "none" => crate::services::Thinking::Off,
-                    "low" => crate::services::Thinking::Low,
-                    "medium" => crate::services::Thinking::Medium,
-                    "high" => crate::services::Thinking::High,
-                    "xhigh" => crate::services::Thinking::XHigh,
-                    "max" => crate::services::Thinking::Max,
-                    _ => crate::services::Thinking::Model,
+                let reasoning_val = payload.get("reasoningEffort").filter(|v| !v.is_null());
+                let (reasoning_str, thinking) = match reasoning_val {
+                    None => ("", crate::services::Thinking::Model),
+                    Some(v) => {
+                        let effort = v.as_str().map(str::trim).unwrap_or("");
+                        match effort {
+                            "zero" => ("zero", crate::services::Thinking::Off),
+                            "low" => ("low", crate::services::Thinking::Low),
+                            "high" => ("high", crate::services::Thinking::High),
+                            _ => {
+                                return Err(err_json(
+                                    StatusCode::BAD_REQUEST,
+                                    format!("思考程度无效：{effort}"),
+                                ));
+                            }
+                        }
+                    }
                 };
                 let matches_provider = |svc: &crate::application::Service, p: &str| {
                     svc.id == p
                         || svc.id.starts_with(&format!("{p}:"))
                         || svc.provider_id.as_deref() == Some(p)
                         || crate::services::service_adapter(svc).eq_ignore_ascii_case(p)
+                };
+                let resolve_local_bench_id = |requested: &str| -> Result<String, ApiErr> {
+                    if prefs.execution == crate::application::ExecutionMode::Cloud {
+                        return Err(err_json(
+                            StatusCode::BAD_REQUEST,
+                            "当前处于纯云端模式，无法测速本地模型",
+                        ));
+                    }
+                    let req = requested.trim();
+                    let effective = if req.is_empty() {
+                        if let Some(extra_id) = prefs
+                            .selection
+                            .extra_local_polish_for(crate::services::DICTATION_POLISH)
+                        {
+                            extra_id.to_owned()
+                        } else {
+                            crate::packs::Pack::Text(prefs.selection.local_polish)
+                                .manifest()
+                                .id
+                                .clone()
+                        }
+                    } else {
+                        req.to_owned()
+                    };
+                    if let Some(polish) = crate::application::Polish::from_key(&effective) {
+                        let pack = crate::packs::Pack::Text(polish);
+                        if pack.mode(&prefs) == crate::application::LocalModelMode::Off {
+                            return Err(err_json(
+                                StatusCode::BAD_REQUEST,
+                                format!("本地模型 {} 已停用", pack.manifest().id),
+                            ));
+                        }
+                        let installed = engine::Models::detect(&prefs);
+                        if installed.polish[polish as usize] == engine::Model::Missing {
+                            return Err(err_json(
+                                StatusCode::BAD_REQUEST,
+                                format!("本地模型 {} 尚未安装", pack.manifest().id),
+                            ));
+                        }
+                        return Ok(pack.manifest().id.clone());
+                    }
+                    if let Some(extra) = crate::packs::find_installed_extra_pack(&effective) {
+                        if extra.kind() != crate::packs::ExtraPackKind::Polish {
+                            return Err(err_json(
+                                StatusCode::BAD_REQUEST,
+                                format!("本地模型 {effective} 不是润色模型"),
+                            ));
+                        }
+                        if extra.mode(&prefs) == crate::application::LocalModelMode::Off {
+                            return Err(err_json(
+                                StatusCode::BAD_REQUEST,
+                                format!("本地模型 {effective} 已停用"),
+                            ));
+                        }
+                        return Ok(extra.manifest.id);
+                    }
+                    Err(err_json(
+                        StatusCode::BAD_REQUEST,
+                        format!("未找到已安装的本地润色模型：{effective}"),
+                    ))
                 };
                 enum BenchTarget {
                     Service(String, crate::application::Service),
@@ -1572,12 +2000,8 @@ pub(crate) fn ensure_dev_api_started() -> Option<(String, String)> {
                             .map(str::trim)
                             .unwrap_or("");
                         if pid.eq_ignore_ascii_case("local") {
-                            let name = if model.is_empty() {
-                                prefs.selection.local_polish.label().to_owned()
-                            } else {
-                                model.to_owned()
-                            };
-                            targets.push(BenchTarget::Local(name));
+                            let canonical_id = resolve_local_bench_id(model)?;
+                            targets.push(BenchTarget::Local(canonical_id));
                             continue;
                         }
                         let matched = prefs
@@ -1612,9 +2036,7 @@ pub(crate) fn ensure_dev_api_started() -> Option<(String, String)> {
                 {
                     for id in services_arr.iter().filter_map(serde_json::Value::as_str) {
                         if id.eq_ignore_ascii_case("local") {
-                            targets.push(BenchTarget::Local(
-                                prefs.selection.local_polish.label().to_owned(),
-                            ));
+                            targets.push(BenchTarget::Local(resolve_local_bench_id("")?));
                         } else if let Some(svc) = prefs
                             .services
                             .iter()
@@ -1642,21 +2064,24 @@ pub(crate) fn ensure_dev_api_started() -> Option<(String, String)> {
                 if targets.is_empty() {
                     return Err(err_json(StatusCode::BAD_REQUEST, "请先选择要测速的模型"));
                 }
-                if prompt_source == "replay" {
-                    let any_different_provider = targets.iter().any(|t| match t {
-                        BenchTarget::Local(_) => replay_origin_provider != "本地模型",
-                        BenchTarget::Service(pid, _) => {
-                            !replay_origin_provider.is_empty()
-                                && !replay_origin_provider.eq_ignore_ascii_case(pid)
-                        }
-                    });
-                    if any_different_provider {
-                        let (stripped, _) = strip_screen_context_block(&prompt_text);
-                        prompt_text = stripped;
-                    }
-                }
                 let bench_started = Instant::now();
                 let (bench_id, started_at_ms) = new_run_id();
+                let empty_sample = || {
+                    serde_json::json!({
+                        "firstTokenMs": serde_json::Value::Null,
+                        "firstOutputMs": serde_json::Value::Null,
+                        "lastTokenMs": 0,
+                        "outputChars": 0,
+                        "reasoningChars": 0,
+                        "outputTokens": serde_json::Value::Null,
+                        "tokensEstimated": false,
+                        "tokensPerSec": serde_json::Value::Null,
+                        "finished": false,
+                        "error": serde_json::Value::Null,
+                    })
+                };
+                let init_samples: Vec<serde_json::Value> =
+                    (0..rounds).map(|_| empty_sample()).collect();
                 let init_models: Vec<serde_json::Value> = targets
                     .iter()
                     .map(|target| match target {
@@ -1669,7 +2094,7 @@ pub(crate) fn ensure_dev_api_started() -> Option<(String, String)> {
                             } else {
                                 reasoning_str
                             },
-                            "samples": [],
+                            "samples": init_samples.clone(),
                             "summary": {
                                 "firstTokenMs": serde_json::Value::Null,
                                 "firstOutputMs": serde_json::Value::Null,
@@ -1685,7 +2110,7 @@ pub(crate) fn ensure_dev_api_started() -> Option<(String, String)> {
                             "providerName": "本地模型",
                             "modelId": name,
                             "reasoningEffective": "off",
-                            "samples": [],
+                            "samples": init_samples.clone(),
                             "summary": {
                                 "firstTokenMs": serde_json::Value::Null,
                                 "firstOutputMs": serde_json::Value::Null,
@@ -1712,11 +2137,49 @@ pub(crate) fn ensure_dev_api_started() -> Option<(String, String)> {
                 }
                 let mut join_set = tokio::task::JoinSet::new();
                 for (row_idx, target) in targets.into_iter().enumerate() {
-                    let sys = system.clone();
-                    let txt = prompt_text.clone();
+                    // 跨供应商重放按目标模型类型重建提示词（对齐主分支 dev_trace::replay_for）。
+                    let mut prefs_row = prefs.clone();
+                    let (sys, txt) = if prompt_source == "replay" {
+                        let same_provider = match &target {
+                            BenchTarget::Local(_) => {
+                                replay_origin_provider == "本地模型"
+                                    || replay_origin_provider.eq_ignore_ascii_case("local")
+                            }
+                            BenchTarget::Service(pid, _) => {
+                                !replay_origin_provider.is_empty()
+                                    && replay_origin_provider.eq_ignore_ascii_case(pid)
+                            }
+                        };
+                        if same_provider {
+                            (system.clone(), prompt_text.clone())
+                        } else {
+                            prefs_row.polish = true;
+                            if !replay_app_name.trim().is_empty() {
+                                prefs_row.apply_scene(&replay_app_name);
+                            }
+                            match &target {
+                                BenchTarget::Local(_) => (
+                                    crate::services::polish_prompt(&prefs_row),
+                                    replay_raw_text.clone(),
+                                ),
+                                BenchTarget::Service(_, svc) => {
+                                    let rendered = prefs_row
+                                        .render_dictation_with_learning(
+                                            &replay_raw_text,
+                                            svc,
+                                            &replay_active_ctx,
+                                            &[],
+                                        )
+                                        .unwrap_or_else(|_| replay_raw_text.clone());
+                                    (crate::services::polish_prompt(&prefs_row), rendered)
+                                }
+                            }
+                        }
+                    } else {
+                        (system.clone(), prompt_text.clone())
+                    };
                     let state_shared = live_state.clone();
                     let ctx_state = state.clone();
-                    let prefs_row = prefs.clone();
                     let cancel = shared_cancel.clone();
                     join_set.spawn(async move {
                         let mut first_ms_list: Vec<u64> = Vec::new();
@@ -1726,16 +2189,17 @@ pub(crate) fn ensure_dev_api_started() -> Option<(String, String)> {
                         let mut toks: Vec<f64> = Vec::new();
                         let mut any_estimated = false;
                         let mut failures = 0usize;
-                        let mut samples_json: Vec<serde_json::Value> = Vec::new();
-                        for _ in 0..rounds {
-                            if cancel.load(Ordering::Acquire)
-                                || DICTATION_TRACKING.load(Ordering::Acquire)
-                            {
+                        let mut samples_json: Vec<serde_json::Value> =
+                            (0..rounds).map(|_| empty_sample()).collect();
+                        for round_idx in 0..rounds {
+                            if cancel.load(Ordering::Acquire) {
                                 break;
                             }
                             let res = match &target {
                                 BenchTarget::Service(_, svc) => {
                                     let creds = crate::services::directory();
+                                    let prog_state = state_shared.clone();
+                                    let prog_ctx = ctx_state.clone();
                                     engine::bench::measure_service(
                                         &prefs_row,
                                         svc,
@@ -1744,13 +2208,45 @@ pub(crate) fn ensure_dev_api_started() -> Option<(String, String)> {
                                         &txt,
                                         thinking,
                                         &cancel,
-                                        |_| {},
+                                        move |live_m| {
+                                            let live_sample = serde_json::json!({
+                                                "firstTokenMs": live_m.first,
+                                                "firstOutputMs": live_m.visible,
+                                                "lastTokenMs": live_m.total.unwrap_or(0),
+                                                "outputChars": live_m.output.chars().count(),
+                                                "reasoningChars": live_m.reasoning_chars,
+                                                "outputTokens": live_m.tokens,
+                                                "tokensEstimated": live_m.estimated,
+                                                "tokensPerSec": live_m.rate,
+                                                "finished": false,
+                                                "error": serde_json::Value::Null,
+                                            });
+                                            if let Ok(mut snap) = prog_state.lock() {
+                                                if let Some(slot) = snap
+                                                    .get_mut("models")
+                                                    .and_then(serde_json::Value::as_array_mut)
+                                                    .and_then(|arr| arr.get_mut(row_idx))
+                                                    .and_then(|r| r.get_mut("samples"))
+                                                    .and_then(serde_json::Value::as_array_mut)
+                                                    .and_then(|s| s.get_mut(round_idx))
+                                                {
+                                                    *slot = live_sample;
+                                                }
+                                                if let Ok(mut guard) = prog_ctx.lock() {
+                                                    guard.bench_snapshot = snap.clone();
+                                                }
+                                            }
+                                        },
                                     )
                                     .await
                                 }
-                                BenchTarget::Local(_) => {
-                                    engine::bench::measure_local_polish(
-                                        &prefs_row, &sys, &txt, &cancel,
+                                BenchTarget::Local(model_name) => {
+                                    engine::bench::measure_local_polish_model(
+                                        &prefs_row,
+                                        Some(model_name.as_str()),
+                                        &sys,
+                                        &txt,
+                                        &cancel,
                                     )
                                     .await
                                 }
@@ -1773,22 +2269,22 @@ pub(crate) fn ensure_dev_api_started() -> Option<(String, String)> {
                                         toks.push(tk);
                                     }
                                     any_estimated |= m.estimated;
-                                    samples_json.push(serde_json::json!({
+                                    samples_json[round_idx] = serde_json::json!({
                                         "firstTokenMs": m.first,
                                         "firstOutputMs": m.visible,
-                                        "lastTokenMs": m.total,
+                                        "lastTokenMs": m.total.unwrap_or(0),
                                         "outputChars": m.output.chars().count(),
-                                        "reasoningChars": 0,
+                                        "reasoningChars": m.reasoning_chars,
                                         "outputTokens": m.tokens,
                                         "tokensEstimated": m.estimated,
                                         "tokensPerSec": m.rate,
                                         "finished": true,
                                         "error": serde_json::Value::Null,
-                                    }));
+                                    });
                                 }
                                 Err(err) => {
                                     failures += 1;
-                                    samples_json.push(serde_json::json!({
+                                    samples_json[round_idx] = serde_json::json!({
                                         "firstTokenMs": serde_json::Value::Null,
                                         "firstOutputMs": serde_json::Value::Null,
                                         "lastTokenMs": 0,
@@ -1799,7 +2295,7 @@ pub(crate) fn ensure_dev_api_started() -> Option<(String, String)> {
                                         "tokensPerSec": serde_json::Value::Null,
                                         "finished": true,
                                         "error": err,
-                                    }));
+                                    });
                                 }
                             }
                             let median_u64 = |vals: &[u64]| -> Option<u64> {
@@ -1845,8 +2341,8 @@ pub(crate) fn ensure_dev_api_started() -> Option<(String, String)> {
                     });
                 }
                 while join_set.join_next().await.is_some() {}
-                let was_cancelled = shared_cancel.load(Ordering::Acquire)
-                    || DICTATION_TRACKING.load(Ordering::Acquire);
+                let was_cancelled = shared_cancel.load(Ordering::Acquire);
+                let bench_overlapped = take_bench_overlapped();
                 let total_ms = bench_started.elapsed().as_millis() as u64;
                 let (final_snap, bench_rows, analysis_hints, all_failed) = {
                     let mut snap = live_state
@@ -1931,6 +2427,7 @@ pub(crate) fn ensure_dev_api_started() -> Option<(String, String)> {
                         })
                         .collect();
                     snap["kind"] = serde_json::json!("model-bench");
+                    snap["overlapped"] = serde_json::json!(bench_overlapped);
                     snap["outcome"] = serde_json::json!(if was_cancelled {
                         "cancelled"
                     } else if all_failed {
@@ -1969,6 +2466,7 @@ pub(crate) fn ensure_dev_api_started() -> Option<(String, String)> {
                         }
                         .into(),
                         total: total_ms,
+                        overlapped: bench_overlapped,
                         system_prompt: system,
                         user_prompt: prompt_text,
                         hints: analysis_hints,
@@ -2004,9 +2502,7 @@ pub(crate) fn ensure_dev_api_started() -> Option<(String, String)> {
             #[cfg(not(windows))]
             {
                 Ok(Json(serde_json::json!({
-                    "running": false,
-                    "status": "unsupported",
-                    "error": "指向测试仅支持 Windows",
+                    "status": "idle",
                 })))
             }
         }
@@ -2034,7 +2530,7 @@ pub(crate) fn ensure_dev_api_started() -> Option<(String, String)> {
                 let _ = seconds;
                 Ok((
                     StatusCode::BAD_REQUEST,
-                    Json(serde_json::json!({ "error": "指向测试仅支持 Windows" })),
+                    Json(serde_json::json!({ "error": "指向测试目前只支持 Windows" })),
                 ))
             }
         }
@@ -2391,8 +2887,13 @@ pub struct Run {
     pub variant: String,
     pub first_token_ms: Option<u64>,
     pub first_visible_ms: Option<u64>,
+    pub first_reasoning_ms: Option<u64>,
     pub prompt_tokens: Option<u64>,
     pub completion_tokens: Option<u64>,
+    pub reasoning_tokens: Option<u64>,
+    pub reasoning_chars: usize,
+    pub runtime_start_ms: Option<u64>,
+    pub http_ms: Option<u64>,
     pub prompt_breakdown: Option<engine::PromptBreakdown>,
     pub bench_rows: Vec<(String, Option<u64>, Option<f64>, Option<u64>)>,
     pub llm_calls: Vec<serde_json::Value>,
@@ -2431,6 +2932,8 @@ pub struct Tools {
     pub(crate) audio: Signal<bool>,
     permit: Stored<Arc<AtomicBool>>,
     pub active: Signal<Option<bool>>,
+    bench_cancel: Stored<Option<Arc<crate::cancellation::CancellationFlag>>>,
+    bench_gen: Stored<u64>,
     pub latest: Signal<String>,
     pub latest_app: Signal<String>,
     pub latest_scene: Signal<String>,
@@ -2463,6 +2966,8 @@ impl Tools {
             audio: signal(initial_audio),
             permit: stored(Arc::new(AtomicBool::new(true))),
             active: signal(None),
+            bench_cancel: stored(None),
+            bench_gen: stored(0),
             latest: signal(String::new()),
             latest_app: signal(String::new()),
             latest_scene: signal(String::new()),
@@ -2554,6 +3059,86 @@ impl Tools {
         let _ = ensure_dev_api_started();
         sync_dev_api_runs(&self.runs.get_untracked(), samples, audio);
     }
+    pub fn next_bench_gen(self) -> u64 {
+        self.bench_gen.with(|g| {
+            *g = g.wrapping_add(1);
+            *g
+        })
+    }
+    pub fn is_current_bench(self, epoch: u64) -> bool {
+        self.bench_gen.get() == epoch
+    }
+    pub fn set_bench_cancel(self, cancel: Option<Arc<crate::cancellation::CancellationFlag>>) {
+        self.bench_cancel.replace(cancel);
+    }
+    pub fn cancel_bench(self) {
+        self.bench_cancel.with(|slot| {
+            if let Some(flag) = slot.as_ref() {
+                flag.store(true, Ordering::Release);
+            }
+        });
+    }
+    pub fn complete_bench(self, s: Studio, result: Result<String, String>, cancelled: bool) {
+        self.bench_cancel.replace(None);
+        release_ui_dev_op();
+        let overlapped = take_bench_overlapped();
+        let Some(compare) = self.active.get_untracked() else {
+            return;
+        };
+        self.active.set(None);
+        self.bench[compare as usize].finish(cancelled);
+        if s.developer.get_untracked() {
+            let outcome = if cancelled {
+                "已取消"
+            } else if result.is_ok() {
+                "成功"
+            } else {
+                "失败"
+            };
+            let bench_rows = self.bench[compare as usize].summary_rows();
+            let (run_id, started_at_ms) = new_run_id();
+            let id = self
+                .runs
+                .with_untracked(|v| v.first().map_or(1, |r| r.id + 1));
+            let mut hints = Vec::new();
+            if overlapped {
+                hints.push("测速期间有语音输入在跑，耗时可能偏高".to_owned());
+            }
+            let run = Run {
+                id,
+                run_id,
+                started_at_ms,
+                time: chrono::Local::now().format("%H:%M:%S").to_string(),
+                kind: if compare {
+                    "本地模型对比"
+                } else {
+                    "模型测速"
+                }
+                .into(),
+                outcome: outcome.into(),
+                overlapped,
+                hints,
+                bench_rows,
+                ..Default::default()
+            };
+            self.runs.update(|v| {
+                v.insert(0, run.clone());
+                v.truncate(200);
+            });
+            let snapshot = self.runs.get_untracked();
+            sync_dev_api_runs(
+                &snapshot,
+                self.samples.get_untracked(),
+                self.audio.get_untracked(),
+            );
+            append_persisted_run(run);
+        }
+        if let Err(e) = result {
+            if !cancelled {
+                s.message.set(e);
+            }
+        }
+    }
     pub fn deactivate_dev_mode(self) {
         self.samples.set(false);
         self.audio.set(false);
@@ -2562,7 +3147,8 @@ impl Tools {
             .store(false, Ordering::Release);
         self.pending.replace(None);
         DICTATION_TRACKING.store(false, Ordering::Release);
-        set_ui_dev_op(None);
+        self.cancel_bench();
+        self.bench_gen.with(|g| *g = g.wrapping_add(1));
         cancel_active_dev_api_op();
         self.active.set(None);
         set_api_enabled(false);
@@ -2595,7 +3181,8 @@ impl Tools {
             .store(false, Ordering::Release);
         self.pending.replace(None);
         DICTATION_TRACKING.store(false, Ordering::Release);
-        set_ui_dev_op(None);
+        self.cancel_bench();
+        self.bench_gen.with(|g| *g = g.wrapping_add(1));
         cancel_active_dev_api_op();
         self.active.set(None);
         self.latest.set(String::new());
@@ -2618,28 +3205,19 @@ impl Tools {
         self.pending.with(|v| v.is_some())
     }
     pub fn begin(self, page: Page, live: bool) {
-        let overlapped = page == Page::Dictation
-            && (dev_api_busy() || self.active.get_untracked().is_some());
-        if page == Page::Dictation {
+        let overlapped = if page == Page::Dictation {
             DICTATION_TRACKING.store(true, Ordering::Release);
-            cancel_active_dev_api_op();
-        }
+            on_dictation_started() || self.active.get_untracked().is_some()
+        } else {
+            false
+        };
         let kind = match page {
             Page::Dictation => "听写",
             Page::Assistant => "助手",
             Page::Developer => match self.active.get_untracked() {
-                Some(true) => {
-                    set_ui_dev_op(Some("model-bench"));
-                    "本地模型对比"
-                }
-                Some(false) => {
-                    set_ui_dev_op(Some("model-bench"));
-                    "模型测速"
-                }
-                None => {
-                    set_ui_dev_op(Some("smart-test"));
-                    "智能处理测试"
-                }
+                Some(true) => "本地模型对比",
+                Some(false) => "模型测速",
+                None => "智能处理测试",
             },
             _ => return,
         };
@@ -2671,8 +3249,13 @@ impl Tools {
                 p.run.reused_ms = metrics.reused_ms;
                 p.run.first_token_ms = metrics.first_token_ms;
                 p.run.first_visible_ms = metrics.first_visible_ms;
+                p.run.first_reasoning_ms = metrics.first_reasoning_ms;
                 p.run.prompt_tokens = metrics.prompt_tokens;
                 p.run.completion_tokens = metrics.completion_tokens;
+                p.run.reasoning_tokens = metrics.reasoning_tokens;
+                p.run.reasoning_chars = metrics.reasoning_chars;
+                p.run.runtime_start_ms = metrics.runtime_start_ms;
+                p.run.http_ms = metrics.http_ms;
                 p.run.prompt_breakdown = Some(metrics.breakdown);
             }
         });
@@ -2730,10 +3313,23 @@ impl Tools {
             }
         })
     }
-    pub fn stage(self, stage: Stage) {
+    pub fn phase(self, label: &'static str) {
         self.pending.with(|p| {
             if let Some(p) = p {
-                p.mark(stage.status())
+                p.mark(label);
+            }
+        })
+    }
+    pub fn stage(self, stage: Stage) {
+        let label = match stage {
+            Stage::Recognize => "等识别结果",
+            Stage::Process | Stage::Smart => "智能处理",
+            Stage::Rules => "本地规则与学习",
+            Stage::Output => "输出到目标软件",
+        };
+        self.pending.with(|p| {
+            if let Some(p) = p {
+                p.mark(label)
             }
         })
     }
@@ -2748,7 +3344,9 @@ impl Tools {
     }
     pub fn finish(self, outcome: &'static str) {
         DICTATION_TRACKING.store(false, Ordering::Release);
-        set_ui_dev_op(None);
+        if self.active.get_untracked().is_none() {
+            release_ui_dev_op();
+        }
         let Some(mut pending) = self.pending.replace(None) else {
             return;
         };
@@ -2787,7 +3385,7 @@ impl Tools {
         if let Some((_, proc_ms)) = run
             .phases
             .iter()
-            .find(|(k, _)| k == Stage::Process.status())
+            .find(|(k, _)| canonical_phase_name(k) == "智能处理")
             && *proc_ms >= 1200
         {
             hints.push(format!(
@@ -2847,10 +3445,6 @@ impl Tools {
         self.context.get_untracked()
     }
     fn start(self, s: Studio, replay: bool) {
-        if is_dev_api_busy() {
-            s.message.set("开发接口正在运行测试，结束后再试".into());
-            return;
-        }
         let text = if !replay {
             self.input.get_untracked()
         } else if self.custom.get_untracked() {
@@ -2862,6 +3456,10 @@ impl Tools {
             s.message.set("请先输入测试文本或完成一次语音输入。".into());
             return;
         }
+        if let Err(err) = try_acquire_ui_dev_op("smart-test") {
+            s.message.set(err.into());
+            return;
+        }
         self.output.set(String::new());
         s.start(
             Page::Developer,
@@ -2870,7 +3468,10 @@ impl Tools {
             } else {
                 Source::Text(Task::Polish, text)
             },
-        )
+        );
+        if s.busy.get_untracked().is_none() {
+            release_ui_dev_op();
+        }
     }
     pub fn measure(self, row: usize, round: usize, sample: engine::bench::Measurement) {
         if let Some(compare) = self.active.get_untracked() {
@@ -2945,21 +3546,13 @@ fn stats(s: Studio) -> View {
             "松开到出字：中位 / 较慢",
             successful.iter().filter_map(|r| r.wait).collect(),
         ));
-    for label in [
-        "准备录音",
-        "录音",
-        "收尾",
-        Stage::Recognize.status(),
-        Stage::Process.status(),
-        Stage::Rules.status(),
-        Stage::Output.status(),
-    ] {
+    for (label, _) in STATS_PHASES {
         let values = successful
             .iter()
             .filter_map(|r| {
                 r.phases
                     .iter()
-                    .find(|(name, _)| name == label)
+                    .find(|(name, _)| canonical_phase_name(name) == label)
                     .map(|v| v.1)
             })
             .collect::<Vec<_>>();
@@ -3869,4 +4462,77 @@ fn dev_api_host_and_token_guards_reject_rebinding_and_mismatch() {
     assert!(constant_time_eq(b"secret123", b"secret123"));
     assert!(!constant_time_eq(b"secret123", b"secret124"));
     assert!(!constant_time_eq(b"secret123", b"secret12"));
+}
+
+#[cfg(test)]
+#[test]
+fn dev_api_contract_bottleneck_and_overlap_alignment() {
+    // 1. 瓶颈分类对齐主分支：local / connection / model / prompt
+    let (b, _) = classify_smart_test_bottleneck(300, 1000, Some(250), Some(400), None, None);
+    assert_eq!(b, "local");
+    let (b, _) = classify_smart_test_bottleneck(400, 1000, Some(300), Some(900), Some(300), Some(100));
+    assert_eq!(b, "connection");
+    let (b, _) = classify_smart_test_bottleneck(650, 1000, Some(600), Some(950), Some(100), Some(50));
+    assert_eq!(b, "model");
+    let (b, _) = classify_smart_test_bottleneck(200, 1000, Some(200), Some(950), Some(50), Some(50));
+    assert_eq!(b, "prompt");
+
+    // 2. GET /runs/{id} 契约：phases 含 ms/waiting，llm 含 usage.{inputTokens,outputTokens,reasoningTokens} 与 output
+    let r = Run {
+        id: 7,
+        run_id: "r7".into(),
+        kind: "听写".into(),
+        outcome: "成功".into(),
+        total: 1200,
+        wait: Some(400),
+        phases: vec![
+            ("准备录音".into(), 100),
+            ("保存原文".into(), 10),
+            ("等软件上下文".into(), 50),
+            ("正在处理".into(), 300),
+        ],
+        model: "gpt-4o".into(),
+        provider: "openai".into(),
+        prompt_tokens: Some(120),
+        completion_tokens: Some(40),
+        reasoning_tokens: Some(15),
+        reasoning_chars: 32,
+        output_text: "测试结果".into(),
+        ..Default::default()
+    };
+    let rec = run_to_api_record(&r);
+    let phases = rec["phases"].as_array().unwrap();
+    assert_eq!(phases[0]["name"], "准备录音");
+    assert_eq!(phases[0]["ms"], 100);
+    assert_eq!(phases[0]["waiting"], false);
+    assert_eq!(phases[1]["name"], "保存原文");
+    assert_eq!(phases[1]["waiting"], true);
+    assert_eq!(phases[2]["name"], "等软件上下文");
+    assert_eq!(phases[3]["name"], "智能处理");
+    let llm0 = &rec["llm"][0];
+    assert_eq!(llm0["usage"]["inputTokens"], 120);
+    assert_eq!(llm0["usage"]["outputTokens"], 40);
+    assert_eq!(llm0["usage"]["reasoningTokens"], 15);
+    assert_eq!(llm0["output"], "测试结果");
+    assert_eq!(llm0["reasoningChars"], 32);
+
+    // 3. 听写开始时仅取消 smart-test，不取消 model-bench 而改为标记 overlapped；smart-eval 也纳入互斥与重叠标记
+    static TEST_DEV_OP_LOCK: Mutex<()> = Mutex::new(());
+    let _serial = TEST_DEV_OP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let bench_guard = acquire_dev_api_op("model-bench").unwrap();
+    assert!(try_acquire_ui_dev_op("smart-test").is_err());
+    assert!(on_dictation_started());
+    assert!(!bench_guard.cancel.load(Ordering::Acquire));
+    assert!(take_bench_overlapped());
+    drop(bench_guard);
+
+    let smart_guard = acquire_dev_api_op("smart-test").unwrap();
+    assert!(on_dictation_started());
+    assert!(smart_guard.cancel.load(Ordering::Acquire));
+    drop(smart_guard);
+
+    SMART_EVAL_ACTIVE.fetch_add(1, Ordering::AcqRel);
+    assert!(acquire_dev_api_op("smart-test").is_err());
+    assert!(on_dictation_started());
+    SMART_EVAL_ACTIVE.fetch_sub(1, Ordering::AcqRel);
 }

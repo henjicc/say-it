@@ -832,6 +832,31 @@ async fn refresh_and_save_browser_session(
     Ok(result)
 }
 
+/// 供原生端独立登录子进程在后台静默续期 `captured_url_cookie` / `auto-sync` 插件会话。
+pub(crate) async fn refresh_browser_session_silent_in(
+    window: &WebviewWindow,
+    browser: &PluginBrowserSessionManifest,
+) -> Result<(usize, Value), String> {
+    let sync_started_ms = now_epoch_ms();
+    let capture_status = |cookies: &[Value]| -> Result<(), String> {
+        validate_capture_for_sync(browser, cookies, sync_started_ms, now_epoch_ms())
+    };
+    let existing = read_browser_cookies(window, browser)?;
+    let cookies = if !existing.is_empty()
+        && missing_required_cookies(&existing, browser).is_empty()
+        && capture_status(&existing).is_ok()
+    {
+        existing
+    } else {
+        capture_browser_session_cookie_list(window, browser, |_| {}).await?
+    };
+    let cookie_count = cookies.len();
+    Ok((
+        cookie_count,
+        json!({ "cookies": cookies, "capturedAtMs": now_epoch_ms() }),
+    ))
+}
+
 fn read_browser_cookies(
     window: &WebviewWindow,
     browser: &PluginBrowserSessionManifest,

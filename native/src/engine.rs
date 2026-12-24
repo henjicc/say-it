@@ -391,8 +391,13 @@ pub struct ReplayMetrics {
     pub reused_ms: Option<u64>,
     pub first_token_ms: Option<u64>,
     pub first_visible_ms: Option<u64>,
+    pub first_reasoning_ms: Option<u64>,
     pub prompt_tokens: Option<u64>,
     pub completion_tokens: Option<u64>,
+    pub reasoning_tokens: Option<u64>,
+    pub reasoning_chars: usize,
+    pub runtime_start_ms: Option<u64>,
+    pub http_ms: Option<u64>,
     pub breakdown: PromptBreakdown,
 }
 
@@ -442,6 +447,9 @@ pub enum Event {
     ReplayMetrics(ReplayMetrics),
     LocalPreloaded(u64),
     Measured(usize, usize, bench::Measurement),
+    BenchComplete(u64, Result<String, String>, bool),
+    DevSmartEvent(u64, Box<Event>),
+    TracePhase(&'static str),
     CompareDuration(u64),
     Compared(String, Compared),
     Status(&'static str),
@@ -750,6 +758,30 @@ impl Preferences {
 fn llm_model(p: &Preferences, model: Polish) -> Result<(PathBuf, Model), String> {
     Package::Text(model).ensure_enabled(p)?;
     installed_llm(p, model)
+}
+
+fn llm_model_for_task(p: &Preferences, task: Option<Task>) -> Result<(PathBuf, Model), String> {
+    if let Some(extra_id) = p.extra_local_polish_for(task)
+        && let Some(extra) = crate::packs::find_installed_extra_pack(extra_id)
+        && extra.kind() == crate::packs::ExtraPackKind::Polish
+    {
+        extra.ensure_enabled(p)?;
+        let file = extra.model_file()?;
+        let kind = if extra.is_legacy_polish() {
+            Model::Legacy
+        } else {
+            Model::Current
+        };
+        return Ok((file, kind));
+    }
+    llm_model(p, p.local_model(task))
+}
+
+fn llm_model_for_subtitle(p: &Preferences) -> Result<(PathBuf, Model), String> {
+    if p.selection.shared_translation {
+        return llm_model_for_task(p, Some(Task::Translate));
+    }
+    llm_model(p, p.subtitle_model())
 }
 
 fn installed_llm(p: &Preferences, model: Polish) -> Result<(PathBuf, Model), String> {
@@ -1127,6 +1159,17 @@ fn file_transcription_cache_key(
             String::new()
         };
         (format!("{}:{}", m.provider, m.id), rev)
+    } else if let Some(extra_id) = settings
+        .selection
+        .extra_local_asr
+        .get(&usage)
+        .map(String::as_str)
+        .filter(|s| !s.trim().is_empty())
+        && let Some(extra) = crate::packs::find_installed_extra_pack(extra_id)
+        && extra.kind() == crate::packs::ExtraPackKind::Asr
+        && extra.mode(settings) != crate::application::LocalModelMode::Off
+    {
+        (extra.manifest.id, extra.manifest.version)
     } else {
         let pack = Package::Speech(settings.speech_model(usage));
         let manifest = pack.manifest_for(settings);
@@ -1386,20 +1429,47 @@ impl Job {
                     + cur_breakdown.hotwords_chars
                     + cur_breakdown.learned_chars;
                 let est_prompt_toks = ((prompt_chars as f64) / 2.2).ceil() as u64;
-                let (out, first_token_ms, first_visible_ms, comp_toks) = if variant == "baseline" {
+                let (
+                    out,
+                    first_token_ms,
+                    first_visible_ms,
+                    first_reasoning_ms,
+                    actual_prompt_toks,
+                    comp_toks,
+                    reasoning_toks,
+                    reasoning_chars,
+                    runtime_start_ms,
+                    http_ms,
+                ) = if variant == "baseline" {
                     let rt = local_runtime()?;
                     if let Some(svc) = variant_job.settings.dictation_service().cloned() {
                         let creds = variant_job.credentials.clone();
-                        let out = rt.block_on(crate::services::complete_for_dictation(
+                        let m = rt.block_on(bench::measure_service(
+                            &variant_job.settings,
                             &svc,
                             creds,
                             BASELINE_SYS,
                             BASELINE_USR,
-                            &variant_job.settings,
+                            crate::services::Thinking::Model,
                             &variant_job.cancel,
+                            |_| {},
                         ))?;
-                        let toks = ((out.chars().count() as f64) / 2.2).ceil() as u64;
-                        (out, None, None, toks)
+                        let toks = m
+                            .output_tokens
+                            .or_else(|| m.tokens.map(|t| t.round() as u64))
+                            .unwrap_or_else(|| ((m.output.chars().count() as f64) / 2.2).ceil() as u64);
+                        (
+                            m.output,
+                            m.first,
+                            m.visible,
+                            m.first_reasoning,
+                            m.prompt_tokens,
+                            toks,
+                            m.reasoning_tokens,
+                            m.reasoning_chars,
+                            m.runtime_start_ms,
+                            m.http_ms,
+                        )
                     } else {
                         let m = rt.block_on(bench::measure_local_polish(
                             &variant_job.settings,
@@ -1411,7 +1481,18 @@ impl Job {
                             .tokens
                             .map(|t| t.round() as u64)
                             .unwrap_or_else(|| ((m.output.chars().count() as f64) / 2.2).ceil() as u64);
-                        (m.output, m.first, m.visible, toks)
+                        (
+                            m.output,
+                            m.first,
+                            m.visible,
+                            m.first_reasoning,
+                            m.prompt_tokens,
+                            toks,
+                            m.reasoning_tokens,
+                            m.reasoning_chars,
+                            Some(0),
+                            m.total,
+                        )
                     }
                 } else if variant == "stream" {
                     let rt = local_runtime()?;
@@ -1442,10 +1523,21 @@ impl Job {
                             |_| {},
                         ))?;
                         let toks = m
-                            .tokens
-                            .map(|t| t.round() as u64)
+                            .output_tokens
+                            .or_else(|| m.tokens.map(|t| t.round() as u64))
                             .unwrap_or_else(|| ((m.output.chars().count() as f64) / 2.2).ceil() as u64);
-                        (m.output, m.first, m.visible, toks)
+                        (
+                            m.output,
+                            m.first,
+                            m.visible,
+                            m.first_reasoning,
+                            m.prompt_tokens,
+                            toks,
+                            m.reasoning_tokens,
+                            m.reasoning_chars,
+                            m.runtime_start_ms,
+                            m.http_ms,
+                        )
                     } else {
                         let system = crate::services::polish_prompt(&variant_job.settings);
                         let m = rt.block_on(bench::measure_local_polish(
@@ -1458,12 +1550,23 @@ impl Job {
                             .tokens
                             .map(|t| t.round() as u64)
                             .unwrap_or_else(|| ((m.output.chars().count() as f64) / 2.2).ceil() as u64);
-                        (m.output, m.first, m.visible, toks)
+                        (
+                            m.output,
+                            m.first,
+                            m.visible,
+                            m.first_reasoning,
+                            m.prompt_tokens,
+                            toks,
+                            m.reasoning_tokens,
+                            m.reasoning_chars,
+                            Some(0),
+                            m.total,
+                        )
                     }
                 } else {
                     let out = variant_job.transform(Task::Polish, text)?;
                     let toks = ((out.chars().count() as f64) / 2.2).ceil() as u64;
-                    (out, None, None, toks)
+                    (out, None, None, None, None, toks, None, 0, None, None)
                 };
                 let _ = self.send(Event::ReplayMetrics(ReplayMetrics {
                     variant: variant.to_owned(),
@@ -1471,8 +1574,13 @@ impl Job {
                     reused_ms,
                     first_token_ms,
                     first_visible_ms,
-                    prompt_tokens: Some(est_prompt_toks),
+                    first_reasoning_ms,
+                    prompt_tokens: Some(actual_prompt_toks.unwrap_or(est_prompt_toks)),
                     completion_tokens: Some(comp_toks),
+                    reasoning_tokens: reasoning_toks,
+                    reasoning_chars,
+                    runtime_start_ms,
+                    http_ms,
                     breakdown: cur_breakdown,
                 }));
                 last_out = out;
@@ -1493,7 +1601,7 @@ impl Job {
                 if let Err(err) = self.settings.check_translation(true) {
                     return Err(err.into());
                 } else if !self.settings.cloud_captions() {
-                    if llm_model(&self.settings, self.settings.subtitle_model()).map(|v| v.1)
+                    if llm_model_for_subtitle(&self.settings).map(|v| v.1)
                         != Ok(Model::Current)
                     {
                         return Err(
@@ -1892,8 +2000,7 @@ impl Job {
                                 let _ = std::thread::Builder::new()
                                     .name("sayit-spec-polish".into())
                                     .spawn(move || {
-                                        let selected = prefs_clone.local_model(None);
-                                        let Ok((model_path, kind)) = llm_model(&prefs_clone, selected) else {
+                                        let Ok((model_path, kind)) = llm_model_for_task(&prefs_clone, None) else {
                                             return;
                                         };
                                         let hotwords = prefs_clone
@@ -2026,6 +2133,7 @@ impl Job {
             raw_spoken.clone()
         };
         if !raw.trim().is_empty() {
+            let _ = self.send(Event::TracePhase("保存原文"));
             let fallback = self.fallback_dictation_text(&raw);
             let _ = self.send(Event::RawRecognized(fallback));
         }
@@ -2036,6 +2144,7 @@ impl Job {
         let automatic = self.settings.auto_intent && self.settings.polish && !raw.trim().is_empty();
         let skipped = self.stop.skip.load(Ordering::Acquire);
         let focus = if !skipped && (normal || automatic) && !self.cancel.load(Ordering::Acquire) {
+            let _ = self.send(Event::TracePhase("等软件上下文"));
             context.as_ref().map(|ctx| (ctx.collect)(normal)).transpose()?
         } else {
             None
@@ -2128,6 +2237,25 @@ impl Job {
         Ok(Output::Text(final_text))
     }
 
+    fn dictation_has_builtin_punctuation(&self) -> bool {
+        if let Some(extra_id) = self
+            .settings
+            .selection
+            .extra_local_asr
+            .get(&Recognition::Dictation)
+            .map(String::as_str)
+            .filter(|s| !s.trim().is_empty())
+            && let Some(extra) = crate::packs::find_installed_extra_pack(extra_id)
+            && extra.kind() == crate::packs::ExtraPackKind::Asr
+            && extra.mode(&self.settings) != crate::application::LocalModelMode::Off
+        {
+            return extra.manifest.data.engine == "transcribe-cpp";
+        }
+        self.settings
+            .speech_model(Recognition::Dictation)
+            .built_in_punctuation()
+    }
+
     fn fallback_dictation_text(&self, raw: &str) -> String {
         let punctuated = if !self.settings.disable_punctuation
             && self
@@ -2136,10 +2264,7 @@ impl Job {
                 .ok()
                 .flatten()
                 .is_none()
-            && !self
-                .settings
-                .speech_model(Recognition::Dictation)
-                .built_in_punctuation()
+            && !self.dictation_has_builtin_punctuation()
         {
             recognition::punctuate(&self.settings, raw).unwrap_or_else(|_| raw.to_owned())
         } else {
@@ -2155,10 +2280,7 @@ impl Job {
     fn with_punctuation(&self, raw: &str) -> Result<String, String> {
         if !self.settings.disable_punctuation
             && self.settings.online_asr(Recognition::Dictation)?.is_none()
-            && !self
-                .settings
-                .speech_model(Recognition::Dictation)
-                .built_in_punctuation()
+            && !self.dictation_has_builtin_punctuation()
         {
             match recognition::punctuate(&self.settings, raw) {
                 Ok(value) => return Ok(value),
@@ -2813,7 +2935,7 @@ impl Job {
                         &self.cancel,
                     )
                     .await?
-                } else if let Ok((model, Model::Current)) = llm_model(p, p.local_model(Some(Task::Edit))) {
+                } else if let Ok((model, Model::Current)) = llm_model_for_task(p, Some(Task::Edit)) {
                     if selection.chars().count() > intent::SELECTION_CHARS {
                         return Err("选中文本过长，为避免只处理部分内容，已停止选区编辑".into());
                     }
@@ -2863,7 +2985,7 @@ impl Job {
                             &self.cancel,
                         )
                         .await?
-                    } else if let Ok((model, Model::Current)) = llm_model(p, p.local_model(Some(Task::Edit))) {
+                    } else if let Ok((model, Model::Current)) = llm_model_for_task(p, Some(Task::Edit)) {
                         if selection.chars().count() > intent::SELECTION_CHARS {
                             return Err("选中文本过长，为避免只处理部分内容，已停止选区编辑".into());
                         }
@@ -2904,7 +3026,7 @@ impl Job {
                         &self.cancel,
                     )
                     .await?
-                } else if let Ok((model, Model::Current)) = llm_model(p, p.local_model(Some(Task::Translate))) {
+                } else if let Ok((model, Model::Current)) = llm_model_for_task(p, Some(Task::Translate)) {
                     let (source, target) = p.languages(false).local_languages()?;
                     let (head, body, tail) = prompt::subtitle_translate_prompt(&spoken, source, target);
                     let mut client = LocalModel::open(model, &self.cancel).await?;
@@ -3203,6 +3325,7 @@ impl Job {
                 images,
                 p.assistant.reasoning.sdk_effort(service.thinking.as_deref()),
                 web_search,
+                &self.cancel,
             )?;
             let res = cloud::plugin_llm_stream(req, &self.cancel, |ev| {
                 if let cloud::AskEvent::Delta { text, reasoning } = ev {
@@ -3218,23 +3341,24 @@ impl Job {
             )));
         }
 
-        let bailian_has_workspace = crate::services::service_adapter(service) == "bailian"
-            && crate::services::bailian_workspace(p).is_some();
-        if crate::services::supports_sdk_llm(service) && !bailian_has_workspace {
+        let adapter = crate::services::service_adapter(service);
+        if crate::services::supports_sdk_llm(service) || adapter == "custom" {
             let key = crate::services::credential(self.credentials.clone(), &service.account())?
                 .filter(|s| !s.trim().is_empty())
                 .ok_or("请重新填写 API Key")?;
             let req = cloud::wire::SdkLlmRequest {
                 sdk_llm: true,
-                adapter: crate::services::service_adapter(service).to_owned(),
+                adapter: adapter.to_owned(),
                 model: service.model.clone(),
                 key,
+                endpoint: (adapter == "custom").then(|| service.endpoint.clone()),
                 workspace_id: crate::services::bailian_workspace(p).map(str::to_owned),
                 system,
                 user: text.to_owned(),
                 images,
                 reasoning: p.assistant.reasoning.sdk_effort(service.thinking.as_deref()),
                 web_search,
+                non_stream: false,
             };
             let res = cloud::sdk_llm_stream(req, &self.cancel, |ev| {
                 if let cloud::AskEvent::Delta { text, reasoning } = ev {
@@ -3244,9 +3368,10 @@ impl Job {
                     });
                 }
             })?;
+            let cleaned = crate::services::final_text_from_output(&res.output)?;
             return Ok(Output::Text(crate::templates::unwrap_assistant_json(
                 effective_task,
-                &res.output,
+                &cleaned,
             )));
         }
 
@@ -3287,12 +3412,11 @@ impl Job {
     ) -> Result<Output, String> {
         use prompt::*;
         let p = &self.settings;
-        let selected = if self.page == Page::Captions && task == Task::Translate {
-            p.subtitle_model()
+        let (model, kind) = if self.page == Page::Captions && task == Task::Translate {
+            llm_model_for_subtitle(p)?
         } else {
-            p.local_model((self.page == Page::Assistant || task == Task::Summary).then_some(task))
+            llm_model_for_task(p, (self.page == Page::Assistant || task == Task::Summary).then_some(task))?
         };
-        let (model, kind) = llm_model(p, selected)?;
         if kind == Model::Current
             && let Some(intent::OnlineResolution::Dispatch {
                 action,
@@ -3932,7 +4056,7 @@ impl Job {
                             continue;
                         }
                     };
-                    let (model_path, model_kind) = match llm_model(prefs, prefs.subtitle_model()) {
+                    let (model_path, model_kind) = match llm_model_for_subtitle(prefs) {
                         Ok(pair) => pair,
                         Err(err) => {
                             let _ = tx_ev.send(Event::TranslationError(err));
@@ -3952,7 +4076,7 @@ impl Job {
                             && !cur.prefs.cloud_captions()
                             && cur.source == st.source
                             && cur.target == st.target
-                            && llm_model(&cur.prefs, cur.prefs.subtitle_model())
+                            && llm_model_for_subtitle(&cur.prefs)
                                 .ok()
                                 .map(|(p, _)| p)
                                 == Some(model_path.clone())
@@ -4077,6 +4201,7 @@ async fn stream_live_llm_translation(
             Vec::new(),
             "zero".into(),
             false,
+            cancel,
         )?;
         let cancel = cancel.clone();
         return tokio::task::spawn_blocking(move || {
@@ -4092,26 +4217,27 @@ async fn stream_live_llm_translation(
         })
         .await
         .map_err(|_| "插件大模型线程异常退出".to_owned())?
-        .map(|res| res.output.trim().to_owned());
+        .and_then(|res| crate::services::final_text_from_output(&res.output));
     }
-    let bailian_has_workspace = crate::services::service_adapter(service) == "bailian"
-        && crate::services::bailian_workspace(p).is_some();
-    if crate::services::supports_sdk_llm(service) && !bailian_has_workspace {
+    let adapter = crate::services::service_adapter(service);
+    if crate::services::supports_sdk_llm(service) || adapter == "custom" {
         let account = service.account();
         if let Some(key) = crate::services::credential(dir.clone(), &account)?
             && !key.trim().is_empty()
         {
             let req = cloud::wire::SdkLlmRequest {
                 sdk_llm: true,
-                adapter: crate::services::service_adapter(service).to_owned(),
+                adapter: adapter.to_owned(),
                 model: service.model.clone(),
                 key,
-                workspace_id: None,
+                endpoint: (adapter == "custom").then(|| service.endpoint.clone()),
+                workspace_id: crate::services::bailian_workspace(p).map(str::to_owned),
                 system: system.to_owned(),
                 user: payload.to_owned(),
                 images: Vec::new(),
                 reasoning: "zero".into(),
                 web_search: false,
+                non_stream: false,
             };
             let cancel = cancel.clone();
             return tokio::task::spawn_blocking(move || {
@@ -4127,7 +4253,7 @@ async fn stream_live_llm_translation(
             })
             .await
             .map_err(|_| "大模型线程异常退出".to_owned())?
-            .map(|res| res.output.trim().to_owned());
+            .and_then(|res| crate::services::final_text_from_output(&res.output));
         }
     }
     let mut acc = String::new();
@@ -4185,14 +4311,13 @@ pub(crate) fn run_summary_background(
         }
         // 未配置在线 LLM 且非纯云端模式时自动回退已安装的本机 Polish v2.2 模型。
         let can_fallback_local = p.execution != crate::application::ExecutionMode::Cloud
-            && llm_model(p, p.local_model(Some(Task::Summary)))
+            && llm_model_for_task(p, Some(Task::Summary))
                 .is_ok_and(|(_, kind)| kind == Model::Current);
         if !can_fallback_local {
             return Err("请先选择会议纪要模型".into());
         }
     }
-    let selected = p.local_model(Some(Task::Summary));
-    let (model, kind) = llm_model(p, selected)?;
+    let (model, kind) = llm_model_for_task(p, Some(Task::Summary))?;
     if kind != Model::Current {
         return Err("本地会议纪要需要 SayIt Polish v2.2 模型".into());
     }
@@ -4545,7 +4670,7 @@ pub(crate) fn complete_local_prompt(
     user: &str,
     cancel: &Arc<crate::cancellation::CancellationFlag>,
 ) -> Result<String, String> {
-    let (model, _) = llm_model(p, p.local_model(None))?;
+    let (model, _) = llm_model_for_task(p, None)?;
     let runtime = local_runtime()?;
     let head = format!("<|im_start|>system\n{system}<|im_end|>\n<|im_start|>user\n");
     let tail = "<|im_end|>\n<|im_start|>assistant\n".to_owned();

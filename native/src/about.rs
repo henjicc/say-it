@@ -378,9 +378,11 @@ fn checks(s: Studio, orb_trigger: bool) -> Vec<Check> {
         .get()
         .unwrap_or_else(|| Err("正在检查环境…".into()));
     let key = shortcuts::key_label(s);
-    let mic_denied = crate::onboarding::microphone_permission_denied();
-    let mic_ok = mic.is_ok() && !mic_denied;
-    let mic_url = if !mic_ok {
+    let mic_perm = crate::onboarding::microphone_permission_status();
+    let mic_restricted = mic_perm == crate::onboarding::MicPermission::Restricted;
+    let mic_denied = mic_perm == crate::onboarding::MicPermission::Denied;
+    let mic_ok = mic.is_ok() && !mic_denied && !mic_restricted;
+    let mic_url = if !mic_ok && !mic_restricted {
         Some(if cfg!(windows) {
             "ms-settings:privacy-microphone"
         } else {
@@ -394,7 +396,9 @@ fn checks(s: Studio, orb_trigger: bool) -> Vec<Check> {
         Check {
             title: "麦克风",
             ok: mic_ok,
-            detail: if mic_denied {
+            detail: if mic_restricted {
+                "麦克风被这台电脑的管理策略禁用".into()
+            } else if mic_denied {
                 "系统麦克风权限未开启，请在系统隐私设置中允许桌面应用访问麦克风。".into()
             } else {
                 match mic {
@@ -440,8 +444,8 @@ fn checks(s: Studio, orb_trigger: bool) -> Vec<Check> {
         },
         Check {
             title: "偏好设置",
-            ok: s.preview || s.can_save,
-            detail: if s.preview || s.can_save {
+            ok: s.preview || s.can_save.get(),
+            detail: if s.preview || s.can_save.get() {
                 "使用测试版独立数据目录"
             } else {
                 "偏好读取失败，已暂停自动保存"

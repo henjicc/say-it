@@ -377,7 +377,7 @@ fn ai(s: Studio, pro: bool) -> View {
 pub(crate) fn execution_segments(s: Studio) -> View {
     use ExecutionMode::*;
     let mode = computed(move || s.prefs.with(|p| p.execution));
-    let blocked = move || s.mode_locked();
+    let blocked = move || s.mode_switch_locked();
     segments(
         &["自定义", "纯本地", "纯云端"],
         move || mode.get() as usize,
@@ -395,7 +395,7 @@ fn execution_mode(s: Studio) -> View {
     use ExecutionMode::*;
     let mode = computed(move || s.prefs.with(|p| p.execution));
     let t = theme();
-    let blocked = move || s.mode_locked();
+    let blocked = move || s.mode_switch_locked();
     let options = execution_segments(s);
     view()
         .child(

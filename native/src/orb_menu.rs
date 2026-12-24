@@ -149,7 +149,7 @@ mod native_d2d {
                     }
                     OrbMenuAction::SetExecutionMode(mode) => {
                         let next = crate::orb::execution_mode_from_orb(mode);
-                        if s.mode_locked() {
+                        if s.mode_switch_locked() {
                             if VISIBLE.load(Ordering::Acquire) {
                                 host::post_if_started::<OrbMenuWindow>(Command::Update(view_for(
                                     s,
@@ -317,7 +317,7 @@ pub(super) fn body(
                     application::ExecutionMode::Cloud => 2,
                 },
                 move |idx| {
-                    if !s.mode_locked() {
+                    if !s.mode_switch_locked() {
                         s.switch_execution(match idx {
                             1 => application::ExecutionMode::Local,
                             2 => application::ExecutionMode::Cloud,

@@ -550,6 +550,7 @@ const RESERVED_LOCAL_PORTS: &[u16] = &[5155, 5156];
 
 struct HostState {
     spec: PluginRuntimeSpec,
+    bailian_workspace: Option<String>,
     inputs: HashMap<String, PathBuf>,
     events: Arc<Mutex<Vec<Value>>>,
     ws_connections: HashMap<String, mpsc::Sender<WsCommand>>,
@@ -590,9 +591,50 @@ fn sdk_media_chunk_reader<'js>(
     }
 }
 
+fn sanitize_bailian_workspace(profile: &ProviderProfile) -> Option<String> {
+    if profile.id != super::BAILIAN_PROVIDER_ID {
+        return None;
+    }
+    let raw = profile
+        .config
+        .get("workspaceId")
+        .and_then(Value::as_str)?
+        .trim();
+    if raw.is_empty() || raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return None;
+    }
+    Some(raw.to_owned())
+}
+
+fn is_aliyuncs_host(url: &Url) -> bool {
+    url.host_str().is_some_and(|host| {
+        let lower = host.to_ascii_lowercase();
+        lower == "aliyuncs.com" || lower.ends_with(".aliyuncs.com")
+    })
+}
+
+fn should_inject_bailian_workspace(
+    headers: &serde_json::Map<String, Value>,
+    url: &Url,
+    workspace: Option<&str>,
+) -> Option<String> {
+    let ws = workspace?;
+    if !is_aliyuncs_host(url) {
+        return None;
+    }
+    if headers
+        .keys()
+        .any(|name| name.eq_ignore_ascii_case("x-dashscope-workspace"))
+    {
+        return None;
+    }
+    Some(ws.to_owned())
+}
+
 impl HostState {
     fn new(
         spec: PluginRuntimeSpec,
+        bailian_workspace: Option<String>,
         inputs: HashMap<String, PathBuf>,
         events: Arc<Mutex<Vec<Value>>>,
         cancelled: Arc<CancellationFlag>,
@@ -604,6 +646,7 @@ impl HostState {
         let (ws_events_tx, ws_events_rx) = std::sync::mpsc::sync_channel(MAX_HOST_EVENT_QUEUE);
         Self {
             spec,
+            bailian_workspace,
             inputs,
             events,
             ws_connections: HashMap::new(),
@@ -1064,6 +1107,7 @@ impl HostState {
             .unwrap_or_default();
         let mut body = request_body(&payload, &self.inputs, &mut self.pending_request_bodies)?;
         let spec = self.spec.clone();
+        let bailian_workspace = self.bailian_workspace.clone();
         let cancelled = self.cancelled.clone();
         let deadline = self.deadline.clone();
         wait_for_host_io(async move {
@@ -1077,6 +1121,11 @@ impl HostState {
                     if let Some(value) = value.as_str() {
                         request = request.header(name, value);
                     }
+                }
+                if let Some(ws) =
+                    should_inject_bailian_workspace(&headers, &url, bailian_workspace.as_deref())
+                {
+                    request = request.header("X-DashScope-WorkSpace", ws);
                 }
                 match &body {
                     Some(RequestBody::Bytes(body)) => request = request.body(body.clone()),
@@ -1386,11 +1435,18 @@ impl HostState {
                 .ok_or("WebSocket 缺少 url")?,
             &["wss"],
         )?;
-        let headers = payload
+        let mut headers = payload
             .get("headers")
             .and_then(Value::as_object)
             .cloned()
             .unwrap_or_default();
+        if let Some(ws) = should_inject_bailian_workspace(
+            &headers,
+            &url,
+            self.bailian_workspace.as_deref(),
+        ) {
+            headers.insert("X-DashScope-WorkSpace".into(), Value::String(ws));
+        }
         let protocols = match payload.get("protocols") {
             None | Some(Value::Null) => Vec::new(),
             Some(Value::String(value)) => vec![value.clone()],
@@ -1806,6 +1862,7 @@ impl JsProviderRuntime {
         let host_wake = Arc::new(tokio::sync::Notify::new());
         let host = Arc::new(Mutex::new(HostState::new(
             spec.clone(),
+            sanitize_bailian_workspace(profile),
             inputs,
             events.clone(),
             cancelled.clone(),
@@ -4459,5 +4516,44 @@ export default function createProvider(host) {
 
         drop(runtime);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn bailian_workspace_header_sanitized_and_scoped_to_aliyuncs() {
+        let (root, _, mut bailian) = fixture("export default function() { return {}; }", None);
+        bailian.id = crate::providers::BAILIAN_PROVIDER_ID.into();
+        bailian.config = json!({ "workspaceId": "  ws-prod-01  " });
+        assert_eq!(
+            sanitize_bailian_workspace(&bailian).as_deref(),
+            Some("ws-prod-01")
+        );
+
+        bailian.config = json!({ "workspaceId": "ws-bad\r\nX-Injected: 1" });
+        assert_eq!(sanitize_bailian_workspace(&bailian), None);
+
+        let mut other = bailian.clone();
+        other.id = "openai".into();
+        other.config = json!({ "workspaceId": "ws-prod-01" });
+        assert_eq!(sanitize_bailian_workspace(&other), None);
+        let _ = std::fs::remove_dir_all(root);
+
+        let dashscope = Url::parse("https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions").unwrap();
+        let third_party = Url::parse("https://api.openai.com/v1/chat/completions").unwrap();
+        let empty = serde_json::Map::new();
+        assert_eq!(
+            should_inject_bailian_workspace(&empty, &dashscope, Some("ws-prod-01")).as_deref(),
+            Some("ws-prod-01")
+        );
+        assert_eq!(
+            should_inject_bailian_workspace(&empty, &third_party, Some("ws-prod-01")),
+            None
+        );
+
+        let mut existing = serde_json::Map::new();
+        existing.insert("x-dashscope-workspace".into(), json!("ws-explicit"));
+        assert_eq!(
+            should_inject_bailian_workspace(&existing, &dashscope, Some("ws-prod-01")),
+            None
+        );
     }
 }

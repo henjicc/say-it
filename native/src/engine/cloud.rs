@@ -188,6 +188,7 @@ pub(crate) struct Choice {
     account: Option<String>,
     extra_accounts: Vec<(String, String)>,
     browser_session_account: Option<String>,
+    browser_auto_sync: bool,
 }
 impl Choice {
     pub(super) fn builtin(
@@ -210,6 +211,7 @@ impl Choice {
             account: (provider != "apple-speech").then(|| account(provider)),
             extra_accounts: Vec::new(),
             browser_session_account: None,
+            browser_auto_sync: false,
         }
     }
     pub(crate) fn ocr_approval_key(&self) -> String {
@@ -252,17 +254,31 @@ impl Choice {
     fn browser_session_in(
         &self,
         credentials_dir: Option<&std::path::Path>,
+        cancel: &crate::cancellation::CancellationFlag,
     ) -> Result<Option<wire::SecretString>, String> {
         let Some(acc) = &self.browser_session_account else {
             return Ok(None);
         };
+        if self.browser_auto_sync
+            && let Some((id, digest)) = &self.extension
+        {
+            let fresh = refresh_browser_session_silent(
+                id,
+                digest,
+                &self.provider,
+                credentials_dir.map(PathBuf::from),
+                acc,
+                cancel,
+            )?;
+            return Ok(Some(wire::SecretString(fresh)));
+        }
         let value = crate::services::credential(credentials_dir.map(PathBuf::from), acc)?
             .filter(|s| !s.trim().is_empty())
             .ok_or_else(|| "插件登录会话未配置或已清除，请在插件页重新获取登录会话".to_owned())?;
         Ok(Some(wire::SecretString::new(value)))
     }
     fn browser_session(&self, job: &Job) -> Result<Option<wire::SecretString>, String> {
-        self.browser_session_in(job.credentials.as_deref())
+        self.browser_session_in(job.credentials.as_deref(), &job.cancel)
     }
     fn provider_config_in(&self, prefs: &Preferences) -> serde_json::Map<String, serde_json::Value> {
         let mut merged = serde_json::Map::new();
@@ -358,6 +374,7 @@ impl Preferences {
                         browser_session_account: ext
                             .browser_session
                             .then(|| ext.session_account()),
+                        browser_auto_sync: ext.browser_auto_sync,
                     })
             })
     }
@@ -482,6 +499,7 @@ impl Preferences {
                     account: Some(account(&cp.id)),
                     extra_accounts: Vec::new(),
                     browser_session_account: None,
+                    browser_auto_sync: false,
                 });
             }
         }
@@ -492,7 +510,14 @@ impl Preferences {
     pub(crate) fn asr_label(&self, usage: Recognition) -> String {
         match self.online_asr(usage) {
             Ok(Some(choice)) => choice.label,
-            Ok(None) => self.speech_model(usage).title(usage).into(),
+            Ok(None) => {
+                if let Some(extra_id) = self.selection.extra_local_asr.get(&usage)
+                    && let Some(extra) = crate::packs::find_installed_extra_pack(extra_id)
+                {
+                    return extra.display_name();
+                }
+                self.speech_model(usage).title(usage).into()
+            }
             Err(_) => {
                 let Some(id) = self.selection.online_asr.get(&usage) else {
                     return String::new();
@@ -879,9 +904,21 @@ pub(crate) fn customization_sync_plugin(
         }
     }
     let browser_session = if ext.browser_session {
-        crate::services::credential(dir, &ext.session_account())?
-            .filter(|v| !v.trim().is_empty())
-            .map(wire::SecretString::new)
+        if ext.browser_auto_sync {
+            let fresh = refresh_browser_session_silent(
+                &ext.id,
+                &ext.digest,
+                &ext.provider,
+                dir,
+                &ext.session_account(),
+                cancel,
+            )?;
+            Some(wire::SecretString(fresh))
+        } else {
+            crate::services::credential(dir, &ext.session_account())?
+                .filter(|v| !v.trim().is_empty())
+                .map(wire::SecretString::new)
+        }
     } else {
         None
     };
@@ -942,10 +979,14 @@ pub(crate) fn acp_request(op: wire::AcpRequest) -> Result<wire::AcpReply, String
 #[derive(Clone, Debug, Default)]
 pub(crate) struct AskStreamResult {
     pub output: String,
+    pub reasoning: String,
     pub acp_session_id: Option<String>,
     pub acp_cwd: Option<String>,
     pub prompt_tokens: Option<u64>,
     pub output_tokens: Option<u64>,
+    pub reasoning_tokens: Option<u64>,
+    pub runtime_start_ms: Option<u64>,
+    pub http_ms: Option<u64>,
 }
 
 pub(crate) enum AskEvent {
@@ -989,18 +1030,25 @@ pub(crate) fn sdk_llm_stream(
             }
             Reply::LlmDone {
                 output,
+                reasoning,
                 session_id,
                 cwd,
                 prompt_tokens,
                 output_tokens,
-                ..
+                reasoning_tokens,
+                runtime_start_ms,
+                http_ms,
             } => {
                 return Ok(AskStreamResult {
                     output,
+                    reasoning,
                     acp_session_id: session_id,
                     acp_cwd: cwd,
                     prompt_tokens,
                     output_tokens,
+                    reasoning_tokens,
+                    runtime_start_ms,
+                    http_ms,
                 });
             }
             _ => return Err("无效的大模型流式响应".into()),
@@ -1039,23 +1087,123 @@ pub(crate) fn plugin_llm_stream(
                 cwd,
                 prompt_tokens,
                 output_tokens,
+                reasoning_tokens,
+                runtime_start_ms,
+                http_ms,
             } => {
                 if !saw_reasoning_delta && !reasoning.is_empty() {
                     on_event(AskEvent::Delta {
                         text: String::new(),
-                        reasoning,
+                        reasoning: reasoning.clone(),
                     });
                 }
                 return Ok(AskStreamResult {
                     output,
+                    reasoning,
                     acp_session_id: session_id,
                     acp_cwd: cwd,
                     prompt_tokens,
                     output_tokens,
+                    reasoning_tokens,
+                    runtime_start_ms,
+                    http_ms,
                 });
             }
             _ => return Err("无效的插件大模型响应".into()),
         }
+    }
+}
+
+pub(crate) fn sdk_discover_builtin_llm(
+    adapter: &str,
+    key: String,
+    endpoint: Option<String>,
+    workspace_id: Option<String>,
+) -> Result<Vec<String>, String> {
+    let req = wire::DiscoverLlmRequest::DiscoverBuiltinLlm {
+        adapter: adapter.to_owned(),
+        key: wire::SecretString::new(key),
+        endpoint,
+        workspace_id,
+    };
+    let header = Process::encode(&req);
+    drop(req);
+    let process = Process::launch_with_grace("模型列表", header?, true)?;
+    let never = crate::cancellation::CancellationFlag::new(false);
+    match process.next(&never, Instant::now() + Duration::from_secs(30))? {
+        Reply::DiscoveredModels(models) => Ok(models),
+        _ => Err("无效的模型发现响应".into()),
+    }
+}
+
+pub(crate) fn sdk_discover_plugin_llm(
+    p: &Preferences,
+    ext: &wire::Extension,
+    model_id: &str,
+    dir: Option<PathBuf>,
+) -> Result<Vec<String>, String> {
+    let key = match ext.account() {
+        Some(acc) => crate::services::credential(dir.clone(), &acc)?
+            .filter(|s| !s.trim().is_empty())
+            .map(wire::SecretString::new)
+            .ok_or("请先配置插件密钥")?,
+        None => wire::SecretString::default(),
+    };
+    let mut extra_secrets = std::collections::BTreeMap::new();
+    for field in ext.secret_field_keys().into_iter().skip(1) {
+        let acc = ext.account_for(&field);
+        let value = crate::services::credential(dir.clone(), &acc)?
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| format!("请先配置插件密钥字段：{field}"))?;
+        extra_secrets.insert(field, wire::SecretString::new(value));
+    }
+    let browser_session = if ext.browser_session {
+        if ext.browser_auto_sync {
+            let never = crate::cancellation::CancellationFlag::new(false);
+            let fresh = refresh_browser_session_silent(
+                &ext.id,
+                &ext.digest,
+                &ext.provider,
+                dir,
+                &ext.session_account(),
+                &never,
+            )?;
+            Some(wire::SecretString(fresh))
+        } else {
+            let value = crate::services::credential(dir, &ext.session_account())?
+                .filter(|s| !s.trim().is_empty())
+                .ok_or("插件登录会话未配置或已清除，请在插件页重新获取登录会话")?;
+            Some(wire::SecretString::new(value))
+        }
+    } else {
+        None
+    };
+    let mut provider_config = serde_json::Map::new();
+    if let Some(base) = &ext.credential_provider
+        && let Some(map) = p.provider_config.get(base)
+    {
+        provider_config.extend(map.clone());
+    }
+    if let Some(map) = p.provider_config.get(&format!("plugin:{}", ext.id)) {
+        provider_config.extend(map.clone());
+    }
+    let req = wire::DiscoverLlmRequest::DiscoverPluginLlm {
+        plugin_id: ext.id.clone(),
+        digest: ext.digest.clone(),
+        provider: ext.provider.clone(),
+        model: model_id.to_owned(),
+        key,
+        extra_secrets,
+        browser_session,
+        provider_config,
+    };
+    let header = Process::encode(&req);
+    drop(req);
+    let process = Process::launch_with_grace("插件模型列表", header?, true)?;
+    let never = crate::cancellation::CancellationFlag::new(false);
+    match process.next(&never, Instant::now() + Duration::from_secs(30))? {
+        Reply::DiscoveredModels(models) => Ok(models),
+        _ => Err("无效的插件模型发现响应".into()),
     }
 }
 
@@ -1374,18 +1522,25 @@ pub(crate) fn acp_prompt_stream(
             }
             Ok(Reply::LlmDone {
                 output,
+                reasoning,
                 session_id,
                 cwd,
                 prompt_tokens,
                 output_tokens,
-                ..
+                reasoning_tokens,
+                runtime_start_ms,
+                http_ms,
             }) => {
                 return Ok(AskStreamResult {
                     output,
+                    reasoning,
                     acp_session_id: session_id,
                     acp_cwd: cwd,
                     prompt_tokens,
                     output_tokens,
+                    reasoning_tokens,
+                    runtime_start_ms,
+                    http_ms,
                 });
             }
             Ok(Reply::Error(msg)) => return Err(msg),
@@ -1433,7 +1588,12 @@ impl Preferences {
         &self,
         credentials_dir: Option<&std::path::Path>,
     ) -> Result<Option<PluginOcrSpec>, String> {
-        if self.execution == ExecutionMode::Local || self.ocr_model.trim().is_empty() {
+        let trimmed = self.ocr_model.trim();
+        if self.execution == ExecutionMode::Local
+            || trimmed.is_empty()
+            || (cfg!(target_os = "macos")
+                && matches!(trimmed, "system-ocr" | "system" | "builtin-apple-vision"))
+        {
             return Ok(None);
         }
         let Some(choice) = self.ocr_plugins().find(|c| c.id == self.ocr_model) else {
@@ -1456,8 +1616,9 @@ impl Preferences {
             .into_iter()
             .map(|(k, v)| (k, v.into_zeroizing()))
             .collect();
+        let never_ocr = crate::cancellation::CancellationFlag::new(false);
         let browser_session = choice
-            .browser_session_in(credentials_dir)?
+            .browser_session_in(credentials_dir, &never_ocr)?
             .map(wire::SecretString::into_zeroizing);
         let provider_config = choice.provider_config_in(self);
         Ok(Some(PluginOcrSpec {
@@ -1782,6 +1943,80 @@ pub(crate) struct BrowserLoginHandle {
     process: Arc<Mutex<Option<Process>>>,
 }
 
+static OPEN_LOGIN_PLUGINS: std::sync::LazyLock<Mutex<std::collections::HashSet<String>>> =
+    std::sync::LazyLock::new(Default::default);
+static SILENT_REFRESH_LOCKS: std::sync::LazyLock<
+    Mutex<std::collections::HashMap<String, Arc<Mutex<()>>>>,
+> = std::sync::LazyLock::new(Default::default);
+
+pub(crate) fn refresh_browser_session_silent(
+    id: &str,
+    digest: &str,
+    provider: &str,
+    dir: Option<PathBuf>,
+    account: &str,
+    cancel: &crate::cancellation::CancellationFlag,
+) -> Result<Zeroizing<String>, String> {
+    if cancel.load(Ordering::Acquire) {
+        return Err("已取消插件会话续期".into());
+    }
+    let plugin_lock = {
+        let mut map = SILENT_REFRESH_LOCKS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        map.entry(id.to_owned())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    };
+    let _guard = plugin_lock.lock().unwrap_or_else(|e| e.into_inner());
+    if cancel.load(Ordering::Acquire) {
+        return Err("已取消插件会话续期".into());
+    }
+    let login_window_open = OPEN_LOGIN_PLUGINS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(id);
+    if login_window_open {
+        let cached = crate::services::credential(dir, account)?
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| "插件登录窗口已打开，请先点击「同步登录状态」后再试".to_owned())?;
+        return Ok(Zeroizing::new(cached));
+    }
+    let header = Process::encode(&wire::BrowserLoginRequest {
+        browser_login: true,
+        id: id.to_owned(),
+        digest: digest.to_owned(),
+        provider: provider.to_owned(),
+        silent_refresh: true,
+    })?;
+    let process = Process::launch_with_grace("插件会话续期", header, true)?;
+    let session = match process.next(cancel, Instant::now() + Duration::from_secs(45)) {
+        Ok(Reply::BrowserSession { session_json, .. }) => session_json.into_zeroizing(),
+        Ok(_) => {
+            return Err(
+                "浏览器临时会话自动续期失败：无效响应。请打开登录窗口确认登录状态后重试".into(),
+            );
+        }
+        Err(err) => {
+            return Err(format!(
+                "浏览器临时会话自动续期失败：{err}。请打开登录窗口确认登录状态后重试"
+            ));
+        }
+    };
+    if let Some(cred_dir) = dir {
+        let _ = crate::services::save_credential_only(cred_dir, account, session.as_str());
+    }
+    Ok(session)
+}
+
+impl Drop for BrowserLoginHandle {
+    fn drop(&mut self) {
+        if let Ok(mut set) = OPEN_LOGIN_PLUGINS.lock() {
+            set.remove(&self.plugin_id);
+        }
+    }
+}
+
 impl BrowserLoginHandle {
     pub(crate) fn open(
         id: String,
@@ -1794,6 +2029,7 @@ impl BrowserLoginHandle {
             id: id.clone(),
             digest: digest.clone(),
             provider,
+            silent_refresh: false,
         })?;
         let mut process = Process::launch_with_grace("插件登录", header, true)?;
         let never = crate::cancellation::CancellationFlag::new(false);
@@ -1801,6 +2037,9 @@ impl BrowserLoginHandle {
             Reply::Ready => {}
             Reply::Done => return Err("插件登录窗口已提前关闭".into()),
             _ => return Err("插件登录窗口初始化失败".into()),
+        }
+        if let Ok(mut set) = OPEN_LOGIN_PLUGINS.lock() {
+            set.insert(id.clone());
         }
         let input = process
             .input
@@ -1811,6 +2050,7 @@ impl BrowserLoginHandle {
         let (sync_tx, sync_rx) = mpsc::sync_channel(8);
         let alive = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let alive_watch = alive.clone();
+        let closed_id = id.clone();
         std::thread::Builder::new()
             .name("plugin-login-watch".into())
             .spawn(move || {
@@ -1828,6 +2068,9 @@ impl BrowserLoginHandle {
                         Reply::Done => break,
                         _ => {}
                     }
+                }
+                if let Ok(mut set) = OPEN_LOGIN_PLUGINS.lock() {
+                    set.remove(&closed_id);
                 }
                 alive_watch.store(false, Ordering::Release);
                 drop(sync_tx);
@@ -2925,7 +3168,7 @@ impl<'a> Translator<'a> {
         };
         let key = model.key_in(credentials)?;
         let extra_secrets = model.extra_secrets_in(credentials)?;
-        let browser_session = model.browser_session_in(credentials)?;
+        let browser_session = model.browser_session_in(credentials, cancel)?;
         let provider_config = model.provider_config_in(p);
         let worker = Process::start(Request {
             extension: model.extension,

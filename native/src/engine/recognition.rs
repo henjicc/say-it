@@ -135,13 +135,58 @@ enum Weights {
 
 static SPEECH: [residency::Slot<Weights>; SpeechModel::ALL.len()] =
     [const { residency::Slot::new() }; SpeechModel::ALL.len()];
+static EXTRA_SPEECH: std::sync::LazyLock<
+    Mutex<std::collections::HashMap<String, Arc<residency::Slot<Weights>>>>,
+> = std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
 static PUNCT: residency::Slot<Arc<Mutex<OfflinePunctuation>>> = residency::Slot::new();
+
+fn extra_slot(id: &str) -> Arc<residency::Slot<Weights>> {
+    let mut map = EXTRA_SPEECH.lock().unwrap_or_else(|e| e.into_inner());
+    map.entry(id.to_owned())
+        .or_insert_with(|| Arc::new(residency::Slot::new()))
+        .clone()
+}
 
 pub(super) fn select(path: impl Fn(Package) -> Option<PathBuf>) {
     for model in SpeechModel::ALL {
         SPEECH[model as usize].select(path(Package::Speech(model)).as_deref());
     }
     PUNCT.select(path(Package::Punctuation).as_deref());
+}
+
+pub(super) fn select_extra(active: &[(String, PathBuf)]) {
+    let slots: Vec<(String, Arc<residency::Slot<Weights>>)> = EXTRA_SPEECH
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    for (id, slot) in slots {
+        let path = active.iter().find(|(k, _)| k == &id).map(|(_, p)| p.as_path());
+        slot.select(path);
+    }
+    for (id, path) in active {
+        extra_slot(id).select(Some(path.as_path()));
+    }
+}
+
+pub(super) fn release_extra(id: &str) {
+    if let Some(slot) = EXTRA_SPEECH
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(id)
+        .cloned()
+    {
+        slot.select(None);
+    }
+}
+
+pub(super) fn loaded_extra(id: &str, path: &Path) -> bool {
+    EXTRA_SPEECH
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(id)
+        .is_some_and(|slot| slot.loaded(path).is_some())
 }
 
 pub(super) fn release_one(pack: Package) {
@@ -169,11 +214,34 @@ pub(super) fn warm(package: Package, p: &Preferences) -> Result<(), String> {
     }
 }
 
+fn is_streaming_paraformer(engine: &str) -> bool {
+    engine == "sherpa-onnx-online" || engine.contains("paraformer")
+}
+
+pub(super) fn warm_extra(extra: &crate::packs::ExtraPack, p: &Preferences) -> Result<(), String> {
+    extra.ensure_enabled(p)?;
+    let pack = Pack {
+        dir: extra.dir.clone(),
+        params: extra.manifest.data.params.clone(),
+        manifest: extra.manifest.clone(),
+    };
+    let slot = extra_slot(&extra.manifest.id);
+    weights_in(&slot, &pack, is_streaming_paraformer(&extra.manifest.data.engine)).map(drop)
+}
+
 fn weights(pack: &Pack, model: SpeechModel) -> Result<Weights, String> {
-    SPEECH[model as usize].get(&pack.dir, || {
+    weights_in(&SPEECH[model as usize], pack, model == SpeechModel::Paraformer)
+}
+
+fn weights_in(
+    slot: &residency::Slot<Weights>,
+    pack: &Pack,
+    streaming_paraformer: bool,
+) -> Result<Weights, String> {
+    slot.get(&pack.dir, || {
         let params = &pack.params;
         let manifest = &pack.manifest;
-        if model == SpeechModel::Paraformer {
+        if streaming_paraformer {
             let config = online::paraformer_config(
                 pack.path("encoder")?,
                 pack.path("decoder")?,
@@ -300,21 +368,54 @@ impl Session {
         usage: Recognition,
         cancel: Arc<crate::cancellation::CancellationFlag>,
     ) -> Result<impl FnOnce() -> Result<Self, String> + '_, String> {
-        let model = p.speech_model(usage);
-        let pack = Pack::speech(p, model)?;
-        Ok(move || match weights(&pack, model)? {
-            Weights::Streaming(recognizer) => Ok(Self::Streaming(
-                online::OnlineSession::from_recognizer(recognizer, None)?,
-                0,
-            )),
-            weights => Ok(Self::Sentence(Sentence::new(
-                p,
-                model,
-                pack,
-                weights,
-                cancel,
-                !usage.uses_file_audio(),
-            )?)),
+        enum Prepared {
+            Builtin(SpeechModel, Pack),
+            Extra(String, Pack),
+        }
+        let prepared = if let Some(extra_id) = p.selection.extra_local_asr.get(&usage)
+            && !extra_id.trim().is_empty()
+        {
+            let extra = crate::packs::find_installed_extra_pack(extra_id)
+                .ok_or_else(|| format!("扩展本地识别模型 {extra_id} 未安装，请在本地模型页安装"))?;
+            extra.ensure_enabled(p)?;
+            Prepared::Extra(
+                extra.manifest.id.clone(),
+                Pack {
+                    dir: extra.dir,
+                    params: extra.manifest.data.params.clone(),
+                    manifest: extra.manifest,
+                },
+            )
+        } else {
+            let model = p.speech_model(usage);
+            Prepared::Builtin(model, Pack::speech(p, model)?)
+        };
+        Ok(move || {
+            let (pack, loaded_weights) = match prepared {
+                Prepared::Builtin(model, pack) => {
+                    let w = weights(&pack, model)?;
+                    (pack, w)
+                }
+                Prepared::Extra(id, pack) => {
+                    let slot = extra_slot(&id);
+                    let w = weights_in(&slot, &pack, is_streaming_paraformer(&pack.manifest.data.engine))?;
+                    (pack, w)
+                }
+            };
+            match loaded_weights {
+                Weights::Streaming(recognizer) => Ok(Self::Streaming(
+                    online::OnlineSession::from_recognizer(recognizer, None)?,
+                    0,
+                )),
+                weights => Ok(Self::Sentence(Sentence::new(
+                    p,
+                    p.speech_model(usage),
+                    pack,
+                    weights,
+                    cancel,
+                    !usage.uses_file_audio(),
+                )?)),
+            }
         })
     }
     pub fn set_dynamic_vocabulary(&mut self, terms: Vec<String>) {

@@ -325,37 +325,213 @@ fn report_view(data: &pointer_probe::ProbeReport) -> View {
     body
 }
 
-static PROBE_LAST_REPORT: std::sync::Mutex<Option<pointer_probe::ProbeReport>> =
-    std::sync::Mutex::new(None);
-static PROBE_SAVED_PATH: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
-static PROBE_RUNNING: AtomicBool = AtomicBool::new(false);
-static PROBE_CANCEL: std::sync::Mutex<Option<Arc<AtomicBool>>> = std::sync::Mutex::new(None);
-static PROBE_STATUS: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+const PROBE_COUNTDOWN_MS: u64 = 3000;
 
-fn save_probe_report(data: &pointer_probe::ProbeReport) -> Option<String> {
-    let dir = crate::settings_ext::effective_data_dir()?.join("dev-traces");
-    let _ = std::fs::create_dir_all(&dir);
-    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProbePhase {
+    Idle,
+    Waiting,
+    Running,
+    Done,
+    Failed,
+}
+
+impl ProbePhase {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Waiting => "waiting",
+            Self::Running => "running",
+            Self::Done => "done",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+struct ProbeState {
+    phase: ProbePhase,
+    seconds: u64,
+    display_status: String,
+    file: Option<String>,
+    write_error: Option<String>,
+    error: Option<String>,
+    report: Option<pointer_probe::ProbeReport>,
+    cancel: Option<Arc<AtomicBool>>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Default for ProbeState {
+    fn default() -> Self {
+        Self {
+            phase: ProbePhase::Idle,
+            seconds: 15,
+            display_status: String::new(),
+            file: None,
+            write_error: None,
+            error: None,
+            report: None,
+            cancel: None,
+            worker: None,
+        }
+    }
+}
+
+fn probe_state() -> &'static std::sync::Mutex<ProbeState> {
+    static STATE: std::sync::OnceLock<std::sync::Mutex<ProbeState>> = std::sync::OnceLock::new();
+    STATE.get_or_init(|| std::sync::Mutex::new(ProbeState::default()))
+}
+
+fn is_probe_active() -> bool {
+    probe_state()
+        .lock()
+        .ok()
+        .is_some_and(|st| matches!(st.phase, ProbePhase::Waiting | ProbePhase::Running))
+}
+
+fn save_probe_report(data: &pointer_probe::ProbeReport) -> (Option<String>, Option<String>) {
+    let Some(dir) = crate::settings_ext::effective_data_dir().map(|d| d.join("dev-traces")) else {
+        return (None, Some("无法定位测试版数据目录".into()));
+    };
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
     let path = dir.join(format!("pointer-probe-{stamp}.json"));
-    let json = serde_json::to_string_pretty(data).ok()?;
-    std::fs::write(&path, json).ok()?;
-    Some(path.display().to_string())
+    let path_str = path.display().to_string();
+    let res = std::fs::create_dir_all(&dir).and_then(|_| {
+        let bytes = serde_json::to_vec_pretty(data).map_err(std::io::Error::other)?;
+        std::fs::write(&path, bytes)
+    });
+    match res {
+        Ok(()) => (Some(path_str), None),
+        Err(e) => (Some(path_str), Some(e.to_string())),
+    }
+}
+
+fn start_probe_shared(seconds: u64, thread_name: &'static str) -> Result<serde_json::Value, String> {
+    let seconds = seconds.clamp(3, 60);
+    let token = Arc::new(AtomicBool::new(false));
+    let prev_worker = {
+        let mut st = probe_state()
+            .lock()
+            .map_err(|_| "指向测试状态锁失败".to_owned())?;
+        if matches!(st.phase, ProbePhase::Waiting | ProbePhase::Running) {
+            return Err("指向测试正在进行".into());
+        }
+        st.phase = ProbePhase::Waiting;
+        st.seconds = seconds;
+        st.display_status = "3 秒后开始，请切到要测试的软件".into();
+        st.file = None;
+        st.write_error = None;
+        st.error = None;
+        st.report = None;
+        st.cancel = Some(token.clone());
+        st.worker.take()
+    };
+    let worker_res = std::thread::Builder::new()
+        .name(thread_name.into())
+        .spawn(move || {
+            // 在后台线程中等待已取消的上一轮探针退出，既杜绝双线程并发探测又不阻塞 UI / Axum 线程。
+            if let Some(handle) = prev_worker {
+                let _ = handle.join();
+            }
+            for _ in 0..30 {
+                if token.load(Ordering::Acquire) {
+                    if let Ok(mut st) = probe_state().lock()
+                        && st.cancel.as_ref().is_some_and(|c| Arc::ptr_eq(c, &token))
+                    {
+                        st.phase = ProbePhase::Idle;
+                        st.display_status.clear();
+                        st.cancel = None;
+                    }
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            if let Ok(mut st) = probe_state().lock()
+                && st.cancel.as_ref().is_some_and(|c| Arc::ptr_eq(c, &token))
+            {
+                st.phase = ProbePhase::Running;
+                st.display_status = "正在记录，晃动或停住鼠标指着要测的地方".into();
+            }
+            let result = pointer_probe::run(Duration::from_secs(seconds), &token);
+            if token.load(Ordering::Acquire) {
+                if let Ok(mut st) = probe_state().lock()
+                    && st.cancel.as_ref().is_some_and(|c| Arc::ptr_eq(c, &token))
+                {
+                    st.phase = ProbePhase::Idle;
+                    st.display_status.clear();
+                    st.cancel = None;
+                }
+                return;
+            }
+            match result {
+                Ok(data) => {
+                    let (file, write_error) = save_probe_report(&data);
+                    if let Ok(mut st) = probe_state().lock()
+                        && st.cancel.as_ref().is_some_and(|c| Arc::ptr_eq(c, &token))
+                    {
+                        st.phase = ProbePhase::Done;
+                        st.file = file;
+                        st.write_error = write_error;
+                        st.error = None;
+                        st.report = Some(data);
+                        st.display_status.clear();
+                        st.cancel = None;
+                    }
+                }
+                Err(e) => {
+                    if let Ok(mut st) = probe_state().lock()
+                        && st.cancel.as_ref().is_some_and(|c| Arc::ptr_eq(c, &token))
+                    {
+                        st.phase = ProbePhase::Failed;
+                        st.error = Some(e.clone());
+                        st.display_status = format!("失败：{e}");
+                        st.cancel = None;
+                    }
+                }
+            }
+        });
+    match worker_res {
+        Ok(handle) => {
+            if let Ok(mut st) = probe_state().lock() {
+                st.worker = Some(handle);
+            }
+            Ok(api_current())
+        }
+        Err(err) => {
+            if let Ok(mut st) = probe_state().lock() {
+                st.phase = ProbePhase::Idle;
+                st.display_status.clear();
+                st.cancel = None;
+            }
+            Err(format!("无法启动指向测试：{err}"))
+        }
+    }
+}
+
+fn stop_probe_shared() {
+    if let Ok(st) = probe_state().lock()
+        && let Some(tok) = st.cancel.as_ref()
+    {
+        tok.store(true, Ordering::Release);
+    }
 }
 
 pub fn page(s: Studio) -> View {
     let duration = signal(1usize);
-    let active = signal(PROBE_RUNNING.load(Ordering::Acquire));
+    let active = signal(is_probe_active());
     let status = signal(
-        PROBE_STATUS
+        probe_state()
             .lock()
-            .map(|g| g.clone())
+            .map(|g| g.display_status.clone())
             .unwrap_or_default(),
     );
     let saved_path = signal(
-        PROBE_SAVED_PATH
+        probe_state()
             .lock()
             .ok()
-            .and_then(|g| g.clone())
+            .and_then(|g| g.file.clone())
             .unwrap_or_default(),
     );
     let rev = signal(0u64);
@@ -401,31 +577,36 @@ pub fn page(s: Studio) -> View {
                 }],
             })
         } else {
-            PROBE_LAST_REPORT.lock().ok().and_then(|g| g.clone())
+            probe_state().lock().ok().and_then(|g| g.report.clone())
         },
     );
     if !s.preview {
         effect(move || {
             let _ = rev.get();
-            if !PROBE_RUNNING.load(Ordering::Acquire) {
+            if !is_probe_active() {
                 return;
             }
             spawn(async move {
                 timer(Duration::from_millis(300)).await;
-                let running = PROBE_RUNNING.load(Ordering::Acquire);
+                let (running, display, last_report, last_file) = probe_state()
+                    .lock()
+                    .map(|g| {
+                        let running = matches!(g.phase, ProbePhase::Waiting | ProbePhase::Running);
+                        (
+                            running,
+                            g.display_status.clone(),
+                            if !running { g.report.clone() } else { None },
+                            if !running { g.file.clone() } else { None },
+                        )
+                    })
+                    .unwrap_or((false, String::new(), None, None));
                 let _ = active.try_set(running);
-                if let Ok(st) = PROBE_STATUS.lock() {
-                    let _ = status.try_set(st.clone());
-                }
+                let _ = status.try_set(display);
                 if !running {
-                    if let Ok(guard) = PROBE_LAST_REPORT.lock()
-                        && guard.is_some()
-                    {
-                        report.replace(guard.clone());
+                    if last_report.is_some() {
+                        report.replace(last_report);
                     }
-                    if let Ok(path) = PROBE_SAVED_PATH.lock() {
-                        let _ = saved_path.try_set(path.clone().unwrap_or_default());
-                    }
+                    let _ = saved_path.try_set(last_file.unwrap_or_default());
                 }
                 if let Some(n) = rev.try_get() {
                     let _ = rev.try_set(n.wrapping_add(1));
@@ -438,81 +619,22 @@ pub fn page(s: Studio) -> View {
             return;
         }
         let seconds = SECONDS[duration.get_untracked()];
-        let token = Arc::new(AtomicBool::new(false));
-        if let Ok(mut g) = PROBE_CANCEL.lock() {
-            *g = Some(token.clone());
+        match start_probe_shared(seconds, "pointer-probe") {
+            Ok(_) => {
+                report.replace(None);
+                saved_path.set(String::new());
+                active.set(true);
+                status.set("3 秒后开始，请切到要测试的软件".into());
+                rev.update(|n| *n = n.wrapping_add(1));
+            }
+            Err(err) => {
+                status.set(err);
+            }
         }
-        PROBE_RUNNING.store(true, Ordering::Release);
-        if let Ok(mut g) = PROBE_LAST_REPORT.lock() {
-            *g = None;
-        }
-        if let Ok(mut g) = PROBE_SAVED_PATH.lock() {
-            *g = None;
-        }
-        report.replace(None);
-        saved_path.set(String::new());
-        active.set(true);
-        let init_msg = "3 秒后开始，请切到要测试的软件".to_owned();
-        if let Ok(mut g) = PROBE_STATUS.lock() {
-            *g = init_msg.clone();
-        }
-        status.set(init_msg);
-        rev.update(|n| *n = n.wrapping_add(1));
-        std::thread::Builder::new()
-            .name("pointer-probe".into())
-            .spawn(move || {
-                for _ in 0..30 {
-                    if token.load(Ordering::Acquire) {
-                        PROBE_RUNNING.store(false, Ordering::Release);
-                        return;
-                    }
-                    std::thread::sleep(Duration::from_millis(100));
-                }
-                if let Ok(mut g) = PROBE_STATUS.lock() {
-                    *g = "正在记录，晃动或停住鼠标指着要测的地方".into();
-                }
-                let result = pointer_probe::run(Duration::from_secs(seconds), &token);
-                PROBE_RUNNING.store(false, Ordering::Release);
-                if token.load(Ordering::Acquire) {
-                    if let Ok(mut g) = PROBE_STATUS.lock() {
-                        g.clear();
-                    }
-                    return;
-                }
-                match result {
-                    Ok(data) => {
-                        let path = save_probe_report(&data);
-                        if let Ok(mut g) = PROBE_SAVED_PATH.lock() {
-                            *g = path;
-                        }
-                        if let Ok(mut g) = PROBE_LAST_REPORT.lock() {
-                            *g = Some(data);
-                        }
-                        if let Ok(mut g) = PROBE_STATUS.lock() {
-                            g.clear();
-                        }
-                    }
-                    Err(e) => {
-                        if let Ok(mut g) = PROBE_STATUS.lock() {
-                            *g = format!("失败：{e}");
-                        }
-                    }
-                }
-            })
-            .ok();
     };
     let stop = move || {
-        if let Ok(g) = PROBE_CANCEL.lock()
-            && let Some(tok) = g.as_ref()
-        {
-            tok.store(true, Ordering::Release);
-        }
-        PROBE_RUNNING.store(false, Ordering::Release);
-        if let Ok(mut g) = PROBE_STATUS.lock() {
-            g.clear();
-        }
-        active.set(false);
-        status.set(String::new());
+        stop_probe_shared();
+        rev.update(|n| *n = n.wrapping_add(1));
     };
     let t = theme();
     view()
@@ -571,95 +693,45 @@ pub fn page(s: Studio) -> View {
 }
 
 pub(crate) fn api_current() -> serde_json::Value {
-    let running = PROBE_RUNNING.load(Ordering::Acquire);
-    let status = PROBE_STATUS
-        .lock()
-        .map(|g| g.clone())
-        .unwrap_or_default();
-    let saved_path = PROBE_SAVED_PATH
-        .lock()
-        .ok()
-        .and_then(|g| g.clone());
-    let report = PROBE_LAST_REPORT
-        .lock()
-        .ok()
-        .and_then(|g| g.clone())
-        .and_then(|r| serde_json::to_value(r).ok());
-    serde_json::json!({
-        "running": running,
-        "status": status,
-        "savedPath": saved_path,
-        "report": report,
-    })
+    let Ok(st) = probe_state().lock() else {
+        return serde_json::json!({ "status": "idle" });
+    };
+    match st.phase {
+        ProbePhase::Idle => serde_json::json!({
+            "status": ProbePhase::Idle.as_str(),
+        }),
+        ProbePhase::Waiting => serde_json::json!({
+            "status": ProbePhase::Waiting.as_str(),
+            "seconds": st.seconds,
+            "countdownMs": PROBE_COUNTDOWN_MS,
+        }),
+        ProbePhase::Running => serde_json::json!({
+            "status": ProbePhase::Running.as_str(),
+            "seconds": st.seconds,
+        }),
+        ProbePhase::Failed => serde_json::json!({
+            "status": ProbePhase::Failed.as_str(),
+            "error": st.error,
+        }),
+        ProbePhase::Done => {
+            let report = st
+                .report
+                .as_ref()
+                .and_then(|r| serde_json::to_value(r).ok())
+                .unwrap_or(serde_json::Value::Null);
+            serde_json::json!({
+                "status": ProbePhase::Done.as_str(),
+                "seconds": st.seconds,
+                "file": st.file,
+                "writeError": st.write_error,
+                "report": report,
+            })
+        }
+    }
 }
 
 pub(crate) fn api_start(seconds: u64) -> Result<serde_json::Value, String> {
-    let seconds = seconds.clamp(1, 60);
-    if PROBE_RUNNING.swap(true, Ordering::AcqRel) {
-        return Err("指向测试正在运行".into());
-    }
-    let token = Arc::new(AtomicBool::new(false));
-    if let Ok(mut g) = PROBE_CANCEL.lock() {
-        *g = Some(token.clone());
-    }
-    if let Ok(mut g) = PROBE_LAST_REPORT.lock() {
-        *g = None;
-    }
-    if let Ok(mut g) = PROBE_SAVED_PATH.lock() {
-        *g = None;
-    }
-    if let Ok(mut g) = PROBE_STATUS.lock() {
-        *g = "3 秒后开始，请切到要测试的软件".into();
-    }
-    if let Err(err) = std::thread::Builder::new()
-        .name("pointer-probe-api".into())
-        .spawn(move || {
-            for _ in 0..30 {
-                if token.load(Ordering::Acquire) {
-                    PROBE_RUNNING.store(false, Ordering::Release);
-                    return;
-                }
-                std::thread::sleep(Duration::from_millis(100));
-            }
-            if let Ok(mut g) = PROBE_STATUS.lock() {
-                *g = "正在记录，晃动或停住鼠标指着要测的地方".into();
-            }
-            let result = pointer_probe::run(Duration::from_secs(seconds), &token);
-            PROBE_RUNNING.store(false, Ordering::Release);
-            if token.load(Ordering::Acquire) {
-                if let Ok(mut g) = PROBE_STATUS.lock() {
-                    g.clear();
-                }
-                return;
-            }
-            match result {
-                Ok(data) => {
-                    let path = save_probe_report(&data);
-                    if let Ok(mut g) = PROBE_SAVED_PATH.lock() {
-                        *g = path;
-                    }
-                    if let Ok(mut g) = PROBE_LAST_REPORT.lock() {
-                        *g = Some(data);
-                    }
-                    if let Ok(mut g) = PROBE_STATUS.lock() {
-                        g.clear();
-                    }
-                }
-                Err(e) => {
-                    if let Ok(mut g) = PROBE_STATUS.lock() {
-                        *g = format!("失败：{e}");
-                    }
-                }
-            }
-        })
-    {
-        PROBE_RUNNING.store(false, Ordering::Release);
-        return Err(format!("无法启动指向测试线程：{err}"));
-    }
-    Ok(serde_json::json!({
-        "status": "started",
-        "seconds": seconds,
-    }))
+    start_probe_shared(seconds, "dev-pointer-probe")
 }
 
 pub(crate) fn probe_cursor_text_for_foreground(fg_hwnd: isize) -> Option<(String, bool)> {

@@ -24,10 +24,11 @@ const FORBIDDEN_PROD_NAMES: &[&str] = &["SayItData", "com.henjicc.sayit"];
 const PRODUCTION_ARTIFACT_FILES: &[&str] = &["say-it-state.json"];
 const POINTER_FILE: &str = "data-root.json";
 const MIGRATED_BACKUPS_DIR: &str = "migrated-backups";
-const DISK_SPACE_SAFETY_MARGIN: u64 = 16 * 1024 * 1024;
+const DISK_SPACE_SAFETY_MARGIN: u64 = 64 * 1024 * 1024;
 const COPY_CHUNK_BYTES: usize = 256 * 1024;
 const LOGS_DIR: &str = "logs";
-const RUNTIME_LOG_FILE: &str = "runtime.log";
+const RUNTIME_LOG_PREFIX: &str = "say-it";
+const CONTENT_LOG_PREFIX: &str = "say-it-content";
 const CONTENT_LOG_FILE: &str = "say-it-content.log";
 const CONTENT_DIAG_DURATION: Duration = Duration::from_secs(30 * 60);
 const MAX_DIAG_LOG_LINES: usize = 200;
@@ -65,6 +66,8 @@ const MIGRATABLE_DIRS: &[&str] = &[
 ];
 const RUNTIME_LOG_MAX_BYTES: u64 = 5 * 1024 * 1024;
 const CONTENT_LOG_MAX_BYTES: u64 = 2 * 1024 * 1024;
+const RUNTIME_LOG_TOTAL_MAX_BYTES: u64 = 50 * 1024 * 1024;
+const CONTENT_LOG_TOTAL_MAX_BYTES: u64 = 10 * 1024 * 1024;
 const RUNTIME_LOG_RETENTION: Duration = Duration::from_secs(7 * 24 * 3600);
 const CONTENT_LOG_RETENTION: Duration = Duration::from_secs(24 * 3600);
 /// 仅在执行测试版完整重置时额外清理的默认私有目录子项。
@@ -480,6 +483,32 @@ fn canonical_or_lexical(path: &Path) -> PathBuf {
         .unwrap_or_else(|_| normalize_lexical(path))
 }
 
+fn resolve_canonical_prefix(candidate: &Path) -> PathBuf {
+    let lexical = normalize_lexical(candidate);
+    let mut suffix = Vec::new();
+    let mut cursor = lexical.as_path();
+    loop {
+        if cursor.exists() {
+            if let Ok(resolved) = std::fs::canonicalize(cursor) {
+                let mut resolved = strip_verbatim(resolved);
+                for part in suffix.into_iter().rev() {
+                    resolved.push(part);
+                }
+                return resolved;
+            }
+            return lexical;
+        }
+        let Some(name) = cursor.file_name() else {
+            return lexical;
+        };
+        suffix.push(name.to_os_string());
+        let Some(parent) = cursor.parent() else {
+            return lexical;
+        };
+        cursor = parent;
+    }
+}
+
 fn path_eq(a: &Path, b: &Path) -> bool {
     let a = normalize_lexical(a);
     let b = normalize_lexical(b);
@@ -685,29 +714,32 @@ pub(crate) fn resolve_target_root(
     Ok(canon_target)
 }
 
-fn count_dir_stats(dir: &Path) -> (usize, u64) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return (0, 0);
-    };
+fn count_dir_stats(dir: &Path) -> Result<(usize, u64), String> {
+    let entries = std::fs::read_dir(dir)
+        .map_err(|e| format!("读取目录 {} 失败：{e}", dir.display()))?;
     let mut files = 0usize;
     let mut bytes = 0u64;
-    for entry in entries.flatten() {
-        let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
-            continue;
-        };
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("遍历目录 {} 失败：{e}", dir.display()))?;
+        let path = entry.path();
+        let meta = std::fs::symlink_metadata(&path)
+            .map_err(|e| format!("读取文件属性 {} 失败：{e}", path.display()))?;
         if meta.file_type().is_symlink() {
-            continue;
+            return Err(format!(
+                "数据目录包含不允许迁移的符号链接：{}",
+                path.display()
+            ));
         }
         if meta.is_file() {
             files += 1;
             bytes = bytes.saturating_add(meta.len());
         } else if meta.is_dir() {
-            let (f, b) = count_dir_stats(&entry.path());
+            let (f, b) = count_dir_stats(&path)?;
             files += f;
             bytes = bytes.saturating_add(b);
         }
     }
-    (files, bytes)
+    Ok((files, bytes))
 }
 
 fn available_disk_bytes(target: &Path) -> Result<u64, String> {
@@ -921,7 +953,7 @@ fn copy_file_cancellable(
     src: &Path,
     dst: &Path,
     cancel: &crate::cancellation::CancellationFlag,
-) -> Result<(), String> {
+) -> Result<u64, String> {
     if cancel.load(Ordering::Acquire) {
         return Err("已取消数据目录迁移".into());
     }
@@ -932,6 +964,7 @@ fn copy_file_cancellable(
         .open(dst)
         .map_err(|e| format!("创建目标文件失败：{e}"))?;
     let mut buf = vec![0u8; COPY_CHUNK_BYTES];
+    let mut written_bytes = 0u64;
     loop {
         if cancel.load(Ordering::Acquire) {
             drop(writer);
@@ -954,11 +987,47 @@ fn copy_file_cancellable(
             let _ = std::fs::remove_file(dst);
             return Err(format!("写入目标文件失败：{e}"));
         }
+        written_bytes = written_bytes.saturating_add(n as u64);
     }
     if let Err(e) = writer.sync_all() {
         drop(writer);
         let _ = std::fs::remove_file(dst);
         return Err(format!("落盘目标文件失败：{e}"));
+    }
+    Ok(written_bytes)
+}
+
+fn verify_copied_files(
+    records: &[(PathBuf, u64)],
+    expected_files: usize,
+    expected_bytes: u64,
+) -> Result<(), String> {
+    if records.len() != expected_files {
+        return Err(format!(
+            "校验失败：已复制文件数 {} 与源端 {expected_files} 不一致",
+            records.len()
+        ));
+    }
+    let mut verified_total = 0u64;
+    for (dst, expected_file_bytes) in records {
+        let meta = std::fs::symlink_metadata(dst)
+            .map_err(|e| format!("校验失败：无法读取目标文件 {}（{e}）", dst.display()))?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(format!("校验失败：目标缺少文件 {}", dst.display()));
+        }
+        let actual = meta.len();
+        if actual != *expected_file_bytes {
+            return Err(format!(
+                "校验失败：文件 {} 字节数 {actual} 与源端 {expected_file_bytes} 不一致",
+                dst.display()
+            ));
+        }
+        verified_total = verified_total.saturating_add(actual);
+    }
+    if verified_total != expected_bytes {
+        return Err(format!(
+            "校验失败：目标字节数 {verified_total} 与源端 {expected_bytes} 不一致"
+        ));
     }
     Ok(())
 }
@@ -978,6 +1047,7 @@ fn copy_dir_recursive_txn(
     cancel: &crate::cancellation::CancellationFlag,
     copied: &mut usize,
     total: usize,
+    copied_records: &mut Vec<(PathBuf, u64)>,
     #[cfg(test)] faults: MigrationFaults,
     on_progress: &mut impl FnMut(usize, usize),
 ) -> Result<(), String> {
@@ -995,7 +1065,10 @@ fn copy_dir_recursive_txn(
         let meta =
             std::fs::symlink_metadata(&from).map_err(|e| format!("读取文件属性失败：{e}"))?;
         if meta.file_type().is_symlink() {
-            continue;
+            return Err(format!(
+                "数据目录包含不允许迁移的符号链接：{}",
+                from.display()
+            ));
         }
         let name = entry.file_name();
         let to = dst.join(&name);
@@ -1009,6 +1082,7 @@ fn copy_dir_recursive_txn(
                 cancel,
                 copied,
                 total,
+                copied_records,
                 #[cfg(test)]
                 faults,
                 on_progress,
@@ -1019,7 +1093,8 @@ fn copy_dir_recursive_txn(
                 return Err("注入目标磁盘写入失败".into());
             }
             txn.backup_existing_if_needed(&to, &rel)?;
-            copy_file_cancellable(&from, &to, cancel)?;
+            let bytes = copy_file_cancellable(&from, &to, cancel)?;
+            copied_records.push((to.clone(), bytes));
             txn.created_files.push(to);
             *copied += 1;
             on_progress(*copied, total);
@@ -1073,23 +1148,35 @@ fn migrate_test_data_root_impl(
     let mut total_bytes = 0u64;
     for name in MIGRATABLE_FILES {
         let p = canon_active.join(name);
-        if let Ok(meta) = std::fs::symlink_metadata(&p)
-            && !meta.file_type().is_symlink()
-            && meta.is_file()
-        {
-            total_files += 1;
-            total_bytes = total_bytes.saturating_add(meta.len());
+        match std::fs::symlink_metadata(&p) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(format!(
+                    "数据目录包含不允许迁移的符号链接：{}",
+                    p.display()
+                ));
+            }
+            Ok(meta) if meta.is_file() => {
+                total_files += 1;
+                total_bytes = total_bytes.saturating_add(meta.len());
+            }
+            Ok(_) | Err(_) => {}
         }
     }
     for name in MIGRATABLE_DIRS {
         let p = canon_active.join(name);
-        if let Ok(meta) = std::fs::symlink_metadata(&p)
-            && !meta.file_type().is_symlink()
-            && meta.is_dir()
-        {
-            let (f, b) = count_dir_stats(&p);
-            total_files += f;
-            total_bytes = total_bytes.saturating_add(b);
+        match std::fs::symlink_metadata(&p) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(format!(
+                    "数据目录包含不允许迁移的符号链接：{}",
+                    p.display()
+                ));
+            }
+            Ok(meta) if meta.is_dir() => {
+                let (f, b) = count_dir_stats(&p)?;
+                total_files += f;
+                total_bytes = total_bytes.saturating_add(b);
+            }
+            Ok(_) | Err(_) => {}
         }
     }
 
@@ -1133,6 +1220,7 @@ fn migrate_test_data_root_impl(
     on_progress(0, total_files);
 
     let mut suspended = None;
+    let mut copied_records: Vec<(PathBuf, u64)> = Vec::new();
     let copy_and_commit: Result<(), String> = (|| {
         // 恢复默认位置时，旧授权、提案与过滤规则不得覆盖当前目录中的关闭或删除状态。
         for name in MIGRATABLE_FILES.iter().copied().chain([
@@ -1146,23 +1234,30 @@ fn migrate_test_data_root_impl(
                 return Err("已取消数据目录迁移".into());
             }
             let from = canon_active.join(name);
-            if let Ok(meta) = std::fs::symlink_metadata(&from)
-                && !meta.file_type().is_symlink()
-                && meta.is_dir()
-            {
-                let dst = canon_target.join(name);
-                copy_dir_recursive_txn(
-                    &from,
-                    &dst,
-                    Path::new(name),
-                    &mut txn,
-                    cancel,
-                    &mut copied,
-                    total_files,
-                    #[cfg(test)]
-                    faults,
-                    &mut on_progress,
-                )?;
+            match std::fs::symlink_metadata(&from) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    return Err(format!(
+                        "数据目录包含不允许迁移的符号链接：{}",
+                        from.display()
+                    ));
+                }
+                Ok(meta) if meta.is_dir() => {
+                    let dst = canon_target.join(name);
+                    copy_dir_recursive_txn(
+                        &from,
+                        &dst,
+                        Path::new(name),
+                        &mut txn,
+                        cancel,
+                        &mut copied,
+                        total_files,
+                        &mut copied_records,
+                        #[cfg(test)]
+                        faults,
+                        &mut on_progress,
+                    )?;
+                }
+                Ok(_) | Err(_) => {}
             }
         }
         if cancel.load(Ordering::Acquire) {
@@ -1205,32 +1300,40 @@ fn migrate_test_data_root_impl(
                 return Err("注入目标磁盘写入失败".into());
             }
             let dst = canon_target.join(name);
-            copy_file_cancellable(&from, &dst, cancel)?;
+            let bytes = copy_file_cancellable(&from, &dst, cancel)?;
+            copied_records.push((dst.clone(), bytes));
             txn.created_files.push(dst);
             copied += 1;
             on_progress(copied, total_files);
         }
+        let mut expected_files = total_files;
+        let mut expected_bytes = total_bytes;
         if enabled {
             for name in [
                 crate::mcp::NSH_MCP_HISTORY_FILE,
                 crate::mcp::NSH_MCP_PERSONA_FILE,
             ] {
                 let from = canon_active.join(name);
-                if !std::fs::symlink_metadata(&from)
-                    .is_ok_and(|m| m.is_file() && !crate::mcp::is_link_or_junction(&m))
-                {
+                let src_meta = std::fs::symlink_metadata(&from).map_err(|_| {
+                    format!("MCP 快照 {name} 不可用，请重新开启 MCP 或先关闭再迁移")
+                })?;
+                if !src_meta.is_file() || crate::mcp::is_link_or_junction(&src_meta) {
                     return Err(format!(
                         "MCP 快照 {name} 不可用，请重新开启 MCP 或先关闭再迁移"
                     ));
                 }
                 let dst = canon_target.join(name);
-                copy_file_cancellable(&from, &dst, cancel)?;
+                let bytes = copy_file_cancellable(&from, &dst, cancel)?;
+                copied_records.push((dst.clone(), bytes));
+                expected_files += 1;
+                expected_bytes = expected_bytes.saturating_add(src_meta.len());
                 txn.created_files.push(dst);
             }
         }
         if let Some((_, tmp)) = &suspended {
             let dst = canon_target.join(crate::mcp::MCP_CONFIG_FILE);
-            copy_file_cancellable(tmp, &dst, cancel)?;
+            let bytes = copy_file_cancellable(tmp, &dst, cancel)?;
+            copied_records.push((dst.clone(), bytes));
             txn.created_files.push(dst);
             copied += 1;
             on_progress(copied, total_files);
@@ -1238,6 +1341,8 @@ fn migrate_test_data_root_impl(
         if cancel.load(Ordering::Acquire) {
             return Err("已取消数据目录迁移".into());
         }
+        // 切换指针与清理旧目录前，逐文件核对目标存在性与源端文件数、总字节数。
+        verify_copied_files(&copied_records, expected_files, expected_bytes)?;
         let pointer = canon_default.join(POINTER_FILE);
         let is_custom = !path_eq(&canon_target, &canon_default);
         if is_custom {
@@ -1503,53 +1608,167 @@ fn redact_diag_line(line: &str) -> String {
     masked
 }
 
-fn rotate_and_prune_logs(dir: &Path, file_name: &str, max_bytes: u64, retention: Duration) {
-    let path = dir.join(file_name);
-    if let Ok(meta) = std::fs::metadata(&path)
-        && meta.len() >= max_bytes
-    {
-        let stem = file_name.strip_suffix(".log").unwrap_or(file_name);
-        let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
-        let rotated = dir.join(format!("{stem}-{stamp}.log"));
-        let _ = std::fs::rename(&path, rotated);
+pub(crate) fn sanitize_diag_value(value: serde_json::Value) -> serde_json::Value {
+    match value {
+        serde_json::Value::Object(values) => serde_json::Value::Object(
+            values
+                .into_iter()
+                .map(|(key, value)| {
+                    let normalized = key.to_ascii_lowercase();
+                    let allowed_summary = normalized.ends_with("chars")
+                        || normalized.ends_with("bytes")
+                        || normalized.contains("fingerprint")
+                        || (!value.is_string()
+                            && (normalized.ends_with("tokens")
+                                || normalized.ends_with("ms")
+                                || normalized.ends_with("evaluated")));
+                    let sensitive = !allowed_summary
+                        && (matches!(normalized.as_str(), "message" | "detail" | "error")
+                            || [
+                                "text",
+                                "prompt",
+                                "secret",
+                                "token",
+                                "apikey",
+                                "api_key",
+                                "clipboard",
+                                "windowtitle",
+                                "window_title",
+                            ]
+                            .iter()
+                            .any(|needle| normalized.contains(needle)));
+                    (
+                        key,
+                        if sensitive {
+                            serde_json::Value::String("[redacted]".into())
+                        } else {
+                            sanitize_diag_value(value)
+                        },
+                    )
+                })
+                .collect(),
+        ),
+        serde_json::Value::Array(values) => {
+            serde_json::Value::Array(values.into_iter().map(sanitize_diag_value).collect())
+        }
+        serde_json::Value::String(s) => serde_json::Value::String(redact_diag_line(&s)),
+        other => other,
     }
-    let now = std::time::SystemTime::now();
-    let is_content = is_content_log_name(file_name);
-    if let Ok(entries) = std::fs::read_dir(dir) {
-        for entry in entries.flatten() {
+}
+
+fn latest_log_segment(dir: &Path, prefix: &str, day: &str) -> u32 {
+    let stem = format!("{prefix}-{day}-");
+    std::fs::read_dir(dir)
+        .ok()
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
             let name = entry.file_name().to_string_lossy().into_owned();
-            if name == file_name || is_content_log_name(&name) != is_content {
-                continue;
-            }
-            if let Ok(meta) = entry.metadata()
-                && meta.is_file()
-                && let Ok(modified) = meta.modified()
-                && now.duration_since(modified).is_ok_and(|age| age > retention)
-            {
-                let _ = std::fs::remove_file(entry.path());
-            }
+            name.strip_prefix(&stem)
+                .and_then(|s| s.strip_suffix(".jsonl"))
+                .and_then(|seg| seg.parse::<u32>().ok())
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+fn prune_log_category(
+    dir: &Path,
+    is_content: bool,
+    retention: Duration,
+    max_total_bytes: u64,
+    active_name: &str,
+) {
+    let now = std::time::SystemTime::now();
+    let mut kept: Vec<(PathBuf, std::time::SystemTime, u64)> = Vec::new();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let lower = name.to_ascii_lowercase();
+        let matches_cat = if is_content {
+            is_content_log_name(&name)
+        } else {
+            !is_content_log_name(&name)
+                && (lower.starts_with("say-it-") || lower.starts_with("runtime"))
+                && (lower.ends_with(".jsonl") || lower.ends_with(".log"))
+        };
+        if !matches_cat {
+            continue;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            continue;
+        }
+        let modified = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+        if name != active_name && now.duration_since(modified).is_ok_and(|age| age > retention) {
+            let _ = std::fs::remove_file(entry.path());
+        } else {
+            kept.push((entry.path(), modified, meta.len()));
+        }
+    }
+    kept.sort_by_key(|(_, modified, _)| *modified);
+    let mut total: u64 = kept.iter().map(|(_, _, len)| *len).sum();
+    for (path, _, len) in kept {
+        if total <= max_total_bytes {
+            break;
+        }
+        if path.file_name().and_then(|n| n.to_str()) == Some(active_name) {
+            continue;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            total = total.saturating_sub(len);
         }
     }
 }
 
-fn append_log_line(root: &Path, file_name: &str, line: &str) {
+fn append_jsonl_line(root: &Path, is_content: bool, record: &serde_json::Value) {
     let dir = root.join(LOGS_DIR);
     if std::fs::create_dir_all(&dir).is_err() {
         return;
     }
-    let is_content = is_content_log_name(file_name);
-    let (max_bytes, retention) = if is_content {
-        (CONTENT_LOG_MAX_BYTES, CONTENT_LOG_RETENTION)
-    } else {
-        (RUNTIME_LOG_MAX_BYTES, RUNTIME_LOG_RETENTION)
+    let Ok(line) = serde_json::to_string(record) else {
+        return;
     };
-    rotate_and_prune_logs(&dir, file_name, max_bytes, retention);
-    let sanitized = if is_content {
-        line.to_owned()
+    let (prefix, segment_max, total_max, retention) = if is_content {
+        (
+            CONTENT_LOG_PREFIX,
+            CONTENT_LOG_MAX_BYTES,
+            CONTENT_LOG_TOTAL_MAX_BYTES,
+            CONTENT_LOG_RETENTION,
+        )
     } else {
-        redact_diag_line(line)
+        (
+            RUNTIME_LOG_PREFIX,
+            RUNTIME_LOG_MAX_BYTES,
+            RUNTIME_LOG_TOTAL_MAX_BYTES,
+            RUNTIME_LOG_RETENTION,
+        )
     };
-    let path = dir.join(file_name);
+    let day = chrono::Local::now().format("%Y-%m-%d").to_string();
+    let mut segment = latest_log_segment(&dir, prefix, &day);
+    let mut file_name = format!("{prefix}-{day}-{segment:03}.jsonl");
+    let mut path = dir.join(&file_name);
+    let incoming = line.len().saturating_add(1) as u64;
+    if let Ok(meta) = std::fs::metadata(&path)
+        && meta.len() > 0
+        && meta.len().saturating_add(incoming) > segment_max
+    {
+        segment = segment.saturating_add(1);
+        file_name = format!("{prefix}-{day}-{segment:03}.jsonl");
+        path = dir.join(&file_name);
+    }
+    prune_log_category(
+        &dir,
+        is_content,
+        retention,
+        total_max.saturating_sub(segment_max),
+        &file_name,
+    );
     let mut opts = std::fs::OpenOptions::new();
     opts.create(true).append(true);
     #[cfg(unix)]
@@ -1564,11 +1783,18 @@ fn append_log_line(root: &Path, file_name: &str, line: &str) {
             use std::os::unix::fs::PermissionsExt;
             let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
         }
-        let _ = writeln!(f, "{sanitized}");
+        let _ = writeln!(f, "{line}");
     }
 }
 
-/// 后台非 UI 线程记录单条脱敏运行诊断日志。
+fn now_millis_u64() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis().min(u64::MAX as u128) as u64)
+        .unwrap_or(0)
+}
+
+/// 后台非 UI 线程记录单条脱敏结构化运行诊断日志。
 pub(crate) fn record_bg_diag(tag: &str, meta: &str) {
     let Some(root) = cached_effective_data_dir() else {
         return;
@@ -1576,9 +1802,15 @@ pub(crate) fn record_bg_diag(tag: &str, meta: &str) {
     let Ok(_write_guard) = try_enter_data_write() else {
         return;
     };
-    let stamp = chrono::Local::now().format("%H:%M:%S");
-    let entry = redact_diag_line(&format!("[{stamp}] [{tag}] {meta}"));
-    append_log_line(&root, RUNTIME_LOG_FILE, &entry);
+    let record = serde_json::json!({
+        "timestampMs": now_millis_u64(),
+        "level": "info",
+        "event": tag,
+        "version": app_version(),
+        "platform": std::env::consts::OS,
+        "metadata": sanitize_diag_value(serde_json::json!({ "summary": meta })),
+    });
+    append_jsonl_line(&root, false, &record);
 }
 
 /// 记录运行元数据日志；正文仅在用户显式开启且未过期的 30 分钟临时正文日志窗口内写入独立文件。
@@ -1602,14 +1834,16 @@ pub(crate) fn record_diag(s: Studio, tag: &str, meta: &str, content: Option<&str
         .content_diag_until
         .get_untracked()
         .is_some_and(|deadline| Instant::now() < deadline);
-    let content_line = if content_allowed {
+    let content_body = if content_allowed {
         content
             .map(str::trim)
             .filter(|t| !t.is_empty())
-            .map(|t| format!("[{stamp}] [{tag}] {t}"))
+            .map(ToOwned::to_owned)
     } else {
         None
     };
+    let tag_owned = tag.to_owned();
+    let meta_owned = meta.to_owned();
     if effective_data_dir().is_some() {
         spawn(async move {
             let _ = nsh_core::element::blocking(move || {
@@ -1619,9 +1853,26 @@ pub(crate) fn record_diag(s: Studio, tag: &str, meta: &str, content: Option<&str
                 let Some(root) = cached_effective_data_dir() else {
                     return;
                 };
-                append_log_line(&root, RUNTIME_LOG_FILE, &entry);
-                if let Some(body) = content_line {
-                    append_log_line(&root, CONTENT_LOG_FILE, &body);
+                let ts = now_millis_u64();
+                let record = serde_json::json!({
+                    "timestampMs": ts,
+                    "level": "info",
+                    "event": tag_owned,
+                    "version": app_version(),
+                    "platform": std::env::consts::OS,
+                    "metadata": sanitize_diag_value(serde_json::json!({ "summary": meta_owned })),
+                });
+                append_jsonl_line(&root, false, &record);
+                if let Some(body) = content_body {
+                    let content_record = serde_json::json!({
+                        "timestampMs": ts,
+                        "level": "content",
+                        "event": tag_owned,
+                        "platform": std::env::consts::OS,
+                        "warning": "containsUserText",
+                        "content": { "text": body },
+                    });
+                    append_jsonl_line(&root, true, &content_record);
                 }
             })
             .await;
@@ -1641,48 +1892,59 @@ fn crc32_ieee(data: &[u8]) -> u32 {
     !crc
 }
 
-/// 零外部依赖的标准 PKZIP（STORE 模式）写入器，用于打包诊断包。
-pub(crate) fn write_zip_store(entries: &[(&str, &[u8])]) -> Result<Vec<u8>, String> {
+/// 标准 PKZIP（Deflated 模式）写入器，用于打包诊断包。
+pub(crate) fn write_zip_deflated(entries: &[(&str, &[u8])]) -> Result<Vec<u8>, String> {
+    use flate2::{Compression, write::DeflateEncoder};
     let entry_count = u16::try_from(entries.len()).map_err(|_| "诊断包文件数超过 ZIP 限制")?;
     let mut out = Vec::new();
     let mut central = Vec::new();
     // 有效 DOS 日期：1980-01-01（0x0021），时间 00:00:00（0x0000）。
     let dos_time: u16 = 0x0000;
     let dos_date: u16 = 0x0021;
+    let method: u16 = 8; // Deflated
 
     for &(name, data) in entries {
         let name_bytes = name.as_bytes();
         let name_len = u16::try_from(name_bytes.len()).map_err(|_| "日志文件名过长")?;
         let crc = crc32_ieee(data);
-        let size = u32::try_from(data.len()).map_err(|_| "单个日志文件超出 ZIP 上限")?;
+        let mut encoder = DeflateEncoder::new(Vec::new(), Compression::default());
+        encoder
+            .write_all(data)
+            .map_err(|e| format!("压缩诊断条目失败：{e}"))?;
+        let compressed = encoder
+            .finish()
+            .map_err(|e| format!("完成诊断条目压缩失败：{e}"))?;
+        let comp_size =
+            u32::try_from(compressed.len()).map_err(|_| "单个诊断条目压缩后超出 ZIP 上限")?;
+        let uncomp_size = u32::try_from(data.len()).map_err(|_| "单个日志文件超出 ZIP 上限")?;
         let offset = u32::try_from(out.len()).map_err(|_| "诊断包体积超出 ZIP 上限")?;
 
-        // Local file header (30 bytes + name + data)
+        // Local file header (30 bytes + name + compressed data)
         out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
         out.extend_from_slice(&20u16.to_le_bytes());
         out.extend_from_slice(&0x0800u16.to_le_bytes()); // UTF-8 filename flag
-        out.extend_from_slice(&0u16.to_le_bytes()); // STORE
+        out.extend_from_slice(&method.to_le_bytes());
         out.extend_from_slice(&dos_time.to_le_bytes());
         out.extend_from_slice(&dos_date.to_le_bytes());
         out.extend_from_slice(&crc.to_le_bytes());
-        out.extend_from_slice(&size.to_le_bytes());
-        out.extend_from_slice(&size.to_le_bytes());
+        out.extend_from_slice(&comp_size.to_le_bytes());
+        out.extend_from_slice(&uncomp_size.to_le_bytes());
         out.extend_from_slice(&name_len.to_le_bytes());
         out.extend_from_slice(&0u16.to_le_bytes());
         out.extend_from_slice(name_bytes);
-        out.extend_from_slice(data);
+        out.extend_from_slice(&compressed);
 
         // Central directory header (46 bytes + name)
         central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
         central.extend_from_slice(&20u16.to_le_bytes());
         central.extend_from_slice(&20u16.to_le_bytes());
         central.extend_from_slice(&0x0800u16.to_le_bytes());
-        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&method.to_le_bytes());
         central.extend_from_slice(&dos_time.to_le_bytes());
         central.extend_from_slice(&dos_date.to_le_bytes());
         central.extend_from_slice(&crc.to_le_bytes());
-        central.extend_from_slice(&size.to_le_bytes());
-        central.extend_from_slice(&size.to_le_bytes());
+        central.extend_from_slice(&comp_size.to_le_bytes());
+        central.extend_from_slice(&uncomp_size.to_le_bytes());
         central.extend_from_slice(&name_len.to_le_bytes());
         central.extend_from_slice(&0u16.to_le_bytes());
         central.extend_from_slice(&0u16.to_le_bytes());
@@ -1809,7 +2071,7 @@ pub(crate) fn build_diagnostic_bundle_full(
         .iter()
         .map(|(k, v)| (k.as_str(), v.as_slice()))
         .collect();
-    write_zip_store(&refs)
+    write_zip_deflated(&refs)
 }
 
 pub(crate) fn format_diagnostic_summary(
@@ -1818,12 +2080,23 @@ pub(crate) fn format_diagnostic_summary(
 ) -> String {
     let asr_route = match prefs.online_asr(application::Recognition::Dictation) {
         Ok(Some(m)) => format!("{} (cloud)", m.id),
-        Ok(None) => format!(
-            "{} (local)",
-            prefs
-                .speech_model(application::Recognition::Dictation)
-                .title(application::Recognition::Dictation)
-        ),
+        Ok(None) => {
+            if let Some(extra_id) = prefs
+                .selection
+                .extra_local_asr
+                .get(&application::Recognition::Dictation)
+                .filter(|id| !id.trim().is_empty())
+            {
+                format!("{extra_id} (local)")
+            } else {
+                format!(
+                    "{} (local)",
+                    prefs
+                        .speech_model(application::Recognition::Dictation)
+                        .title(application::Recognition::Dictation)
+                )
+            }
+        }
         Err(err) => format!("unready ({})", crate::engine::redact_paths(err)),
     };
     let polish_route = if !prefs.polish {
@@ -1834,6 +2107,11 @@ pub(crate) fn format_diagnostic_summary(
             crate::services::service_adapter(svc),
             svc.model
         )
+    } else if let Some(extra_id) = prefs
+        .selection
+        .extra_local_polish_for(crate::services::DICTATION_POLISH)
+    {
+        format!("{extra_id} (local)")
     } else {
         format!("{} (local)", prefs.selection.local_polish.label())
     };
@@ -1928,6 +2206,38 @@ pub(crate) fn format_diagnostic_summary(
             m.id
         ));
     }
+    let extra_statuses = crate::engine::residency::extra_status_snapshot();
+    for extra in crate::packs::installed_extra_packs() {
+        let mode = extra.mode(prefs);
+        if mode == crate::application::LocalModelMode::Off {
+            continue;
+        }
+        let mode_label = match mode {
+            crate::application::LocalModelMode::Pinned => "常驻",
+            crate::application::LocalModelMode::OnDemand => "按需",
+            crate::application::LocalModelMode::Off => "停用",
+        };
+        let state_label = extra_statuses
+            .get(&extra.manifest.id)
+            .map(|st| match st {
+                crate::engine::residency::Status::Ready => {
+                    if mode == crate::application::LocalModelMode::OnDemand {
+                        "自动待命/loaded"
+                    } else {
+                        "loaded"
+                    }
+                }
+                crate::engine::residency::Status::Loading => "loading",
+                crate::engine::residency::Status::Failed => "failed",
+                crate::engine::residency::Status::Yielded => "已暂让显存/yielded",
+                crate::engine::residency::Status::Waiting => "waiting",
+            })
+            .unwrap_or("unloaded");
+        active_models.push(format!(
+            "  - `{}`：{mode_label}（{state_label}，文件：installed）",
+            extra.manifest.id
+        ));
+    }
     if !active_models.is_empty() {
         lines.push("- **本地模型状态**：".to_owned());
         lines.extend(active_models);
@@ -2015,6 +2325,40 @@ pub fn copy_diagnostic_summary(s: Studio, feedback: Option<Signal<String>>) {
     });
 }
 
+fn validate_diag_export_path(
+    dest: &Path,
+    root: Option<&Path>,
+    default_dir: Option<&Path>,
+) -> Result<(), String> {
+    if !dest.is_absolute() {
+        return Err("诊断包保存路径必须是绝对路径".into());
+    }
+    if !dest
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
+    {
+        return Err("诊断包仅支持保存为 .zip 文件".into());
+    }
+    let dest_canon = resolve_canonical_prefix(dest);
+    let restricted_dirs: Vec<PathBuf> = [
+        root.map(Path::to_path_buf),
+        default_dir.map(Path::to_path_buf),
+        root.map(|d| d.join(LOGS_DIR)),
+        default_dir.map(|d| d.join(LOGS_DIR)),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if restricted_dirs.iter().any(|dir| {
+        let canon = resolve_canonical_prefix(dir);
+        path_eq(&dest_canon, &canon) || path_is_inside(&dest_canon, &canon)
+    }) {
+        return Err("诊断包不能导出到应用内部数据或日志目录。".into());
+    }
+    Ok(())
+}
+
 pub fn export_diagnostic_bundle_dialog(
     s: Studio,
     include_content: bool,
@@ -2054,8 +2398,9 @@ pub fn export_diagnostic_bundle_dialog(
             })
             .collect();
         let statuses = crate::engine::residency::status_snapshot();
+        let extra_statuses = crate::engine::residency::extra_status_snapshot();
         let installed = crate::engine::Models::detect(p);
-        let local_models: Vec<serde_json::Value> = crate::packs::Pack::ALL
+        let mut local_models: Vec<serde_json::Value> = crate::packs::Pack::ALL
             .into_iter()
             .map(|pack| {
                 let m = pack.manifest();
@@ -2064,10 +2409,9 @@ pub fn export_diagnostic_bundle_dialog(
                     crate::application::LocalModelMode::OnDemand => "on_demand",
                     crate::application::LocalModelMode::Off => "off",
                 };
-                let state = statuses
-                    .iter()
-                    .find(|(pk, _)| *pk == pack)
-                    .map(|(_, st)| match st {
+                let status = statuses.iter().find(|(pk, _)| *pk == pack).map(|(_, st)| *st);
+                let state = status
+                    .map(|st| match st {
                         crate::engine::residency::Status::Ready => "loaded",
                         crate::engine::residency::Status::Loading => "loading",
                         crate::engine::residency::Status::Failed => "failed",
@@ -2079,6 +2423,8 @@ pub fn export_diagnostic_bundle_dialog(
                     "pluginId": m.id,
                     "mode": mode,
                     "residencyState": state,
+                    "autoActive": pack.mode(p) == crate::application::LocalModelMode::OnDemand
+                        && status == Some(crate::engine::residency::Status::Ready),
                     "packState": if match pack {
                         crate::packs::Pack::Speech(m) => installed.has(m),
                         crate::packs::Pack::Punctuation => installed.punctuation,
@@ -2089,6 +2435,57 @@ pub fn export_diagnostic_bundle_dialog(
                 })
             })
             .collect();
+        for extra in crate::packs::installed_extra_packs() {
+            let mode_enum = extra.mode(p);
+            let mode = match mode_enum {
+                crate::application::LocalModelMode::Pinned => "pinned",
+                crate::application::LocalModelMode::OnDemand => "on_demand",
+                crate::application::LocalModelMode::Off => "off",
+            };
+            let status = extra_statuses.get(&extra.manifest.id).copied();
+            let state = status
+                .map(|st| match st {
+                    crate::engine::residency::Status::Ready => "loaded",
+                    crate::engine::residency::Status::Loading => "loading",
+                    crate::engine::residency::Status::Failed => "failed",
+                    crate::engine::residency::Status::Yielded => "yielded",
+                    crate::engine::residency::Status::Waiting => "waiting",
+                })
+                .unwrap_or("unloaded");
+            local_models.push(serde_json::json!({
+                "pluginId": extra.manifest.id,
+                "mode": mode,
+                "residencyState": state,
+                "autoActive": mode_enum == crate::application::LocalModelMode::OnDemand
+                    && status == Some(crate::engine::residency::Status::Ready),
+                "packState": "installed",
+            }));
+        }
+        let auto_residency = crate::engine::residency::auto_residency_summary(p);
+        let dictation_asr_model = match p.online_asr(application::Recognition::Dictation) {
+            Ok(Some(m)) => m.id.to_owned(),
+            Ok(None) => p
+                .selection
+                .extra_local_asr
+                .get(&application::Recognition::Dictation)
+                .filter(|id| !id.trim().is_empty())
+                .cloned()
+                .unwrap_or_else(|| {
+                    p.speech_model(application::Recognition::Dictation)
+                        .title(application::Recognition::Dictation)
+                        .to_owned()
+                }),
+            Err(_) => String::new(),
+        };
+        let smart_llm_provider_id = p
+            .dictation_service()
+            .map(|svc| crate::services::service_adapter(svc).to_owned())
+            .unwrap_or_else(|| {
+                p.selection
+                    .extra_local_polish_for(crate::services::DICTATION_POLISH)
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| p.selection.local_polish.key().to_owned())
+            });
         let summary_json = serde_json::json!({
             "app": "sayit-nsh",
             "version": app_version(),
@@ -2103,6 +2500,7 @@ pub fn export_diagnostic_bundle_dialog(
             "unifiedMemory": unified_memory,
             "residentModels": crate::engine::residency::ready_models(),
             "localModels": local_models,
+            "autoResidency": auto_residency,
             "localLlm": {
                 "lastLoad": llm_load,
                 "recentRuns": llm_runs,
@@ -2113,11 +2511,24 @@ pub fn export_diagnostic_bundle_dialog(
             "pro": p.pro,
             "execution": format!("{:?}", p.execution),
             "uiLocale": p.ui_locale,
+            "historyEnabled": p.save_history,
+            "finalDraftObservationEnabled": p.history_prefs.observe_edits,
+            "correctionLearningEnabled": p.history_prefs.correction_learning,
+            "cloudLearningContextEnabled": p.history_prefs.cloud_learning,
+            "learningMemoryRetentionDays": p.history_prefs.learning_retention_days,
+            "historyRetentionDays": p.history_prefs.retention_days,
+            "smartInputRecordingEnabled": p.history_prefs.save_smart_input,
+            "verboseLogging": p.diagnostics_verbose,
+            "dictationAsrModel": dictation_asr_model,
+            "smartProcessingEnabled": p.polish,
+            "smartLlmProviderId": smart_llm_provider_id,
             "polish": p.polish,
             "polishMinChars": p.polish_min_chars,
             "rules": p.rules,
             "paste": p.paste,
             "diagnosticsVerbose": p.diagnostics_verbose,
+            "localModels": local_models,
+            "autoResidency": auto_residency,
             "customProvidersCount": p.custom_providers.len(),
             "extensionsCount": p.extensions.len(),
             "hotwordsCount": p.hotwords.len(),
@@ -2151,21 +2562,7 @@ pub fn export_diagnostic_bundle_dialog(
         };
         let root = effective_data_dir();
         let default_dir = nsh_core::element::data_dir();
-        let dest_canon = canonical_or_lexical(&dest);
-        let restricted_dirs: Vec<PathBuf> = [
-            root.clone(),
-            default_dir.clone(),
-            root.as_ref().map(|d| d.join(LOGS_DIR)),
-            default_dir.as_ref().map(|d| d.join(LOGS_DIR)),
-        ]
-        .into_iter()
-        .flatten()
-        .collect();
-        if restricted_dirs.iter().any(|dir| {
-            let canon = canonical_or_lexical(dir);
-            path_eq(&dest_canon, &canon) || path_is_inside(&dest_canon, &canon)
-        }) {
-            let err = "诊断包不能导出到应用内部数据或日志目录。".to_owned();
+        if let Err(err) = validate_diag_export_path(&dest, root.as_deref(), default_dir.as_deref()) {
             if let Some(sig) = feedback {
                 sig.try_set(err);
             } else {
@@ -5575,6 +5972,8 @@ pub fn reset_data_dialog(s: Studio) -> View {
                                 #[cfg(windows)]
                                 s.ime.stop_and_wait().await;
                                 let res = nsh_core::element::blocking(move || {
+                                    #[cfg(target_os = "macos")]
+                                    crate::plugins::clear_all_browser_data_blocking();
                                     reset_isolated_test_data(&default_root, &active_root)
                                 })
                                 .await
@@ -5585,10 +5984,13 @@ pub fn reset_data_dialog(s: Studio) -> View {
                                         let fresh = crate::settings::fresh_install_preferences(true);
                                         nsh_core::storage::Storage::remove_item("preferences");
                                         s.history.reset_all();
+                                        // 先清空内存中的初始化错误与旧偏好再解除只读保护，避免解冻瞬间触发的 effect 将旧配置回写磁盘。
+                                        s.init_error.replace(None);
+                                        s.prefs.set(fresh.clone());
+                                        crate::settings::set_storage_corrupt_readonly(false);
+                                        s.can_save.set(true);
                                         let save_res = crate::settings::save(&fresh);
                                         let models = engine::Models::detect(&fresh);
-                                        // 无论偏好落盘是否成功，都必须先刷新内存态再恢复 MCP，避免旧内存偏好/过滤规则回写已清空目录。
-                                        s.prefs.set(fresh);
                                         crate::lexicon_panel::invalidate_binding(s, true);
                                         s.plugins.rescan();
                                         s.plugins.refresh_catalog(s);
@@ -5664,6 +6066,7 @@ mod tests {
     }
 
     fn parse_zip_entries(zip: &[u8]) -> Vec<(String, Vec<u8>)> {
+        use flate2::read::DeflateDecoder;
         assert!(zip.len() >= 22);
         let eocd = zip.len() - 22;
         assert_eq!(read_u32(zip, eocd), 0x0605_4b50);
@@ -5676,21 +6079,27 @@ mod tests {
         let mut entries = Vec::with_capacity(count);
         for _ in 0..count {
             assert_eq!(read_u32(zip, pos), 0x0201_4b50);
+            let method = read_u16(zip, pos + 10);
+            assert_eq!(method, 8, "ZIP entry must use Deflated compression");
             assert_eq!(read_u16(zip, pos + 14), 0x0021); // valid DOS date 1980-01-01
             let crc = read_u32(zip, pos + 16);
             let comp = read_u32(zip, pos + 20) as usize;
             let uncomp = read_u32(zip, pos + 24) as usize;
-            assert_eq!(comp, uncomp);
             let nlen = read_u16(zip, pos + 28) as usize;
             let local_off = read_u32(zip, pos + 42) as usize;
             let name = String::from_utf8(zip[pos + 46..pos + 46 + nlen].to_vec()).unwrap();
             pos += 46 + nlen;
 
             assert_eq!(read_u32(zip, local_off), 0x0403_4b50);
+            assert_eq!(read_u16(zip, local_off + 8), 8);
             let lnlen = read_u16(zip, local_off + 26) as usize;
             assert_eq!(lnlen, nlen);
             let data_start = local_off + 30 + lnlen;
-            let payload = zip[data_start..data_start + comp].to_vec();
+            let compressed = &zip[data_start..data_start + comp];
+            let mut decoder = DeflateDecoder::new(compressed);
+            let mut payload = Vec::new();
+            decoder.read_to_end(&mut payload).unwrap();
+            assert_eq!(payload.len(), uncomp);
             assert_eq!(crc32_ieee(&payload), crc);
             entries.push((name, payload));
         }
@@ -5730,6 +6139,46 @@ mod tests {
 
         assert_eq!(clear_diagnostic_logs(&root).unwrap(), 4);
         assert!(root.join("credentials/vault.enc").is_file());
+
+        // 结构化脱敏保留摘要指标并脱敏敏感键名与路径
+        let sanitized = sanitize_diag_value(serde_json::json!({
+            "rawText": "secret sentence",
+            "apiKey": "sk-secret12345678",
+            "message": "private message",
+            "textChars": 15,
+            "promptTokens": 128,
+            "status": "ok"
+        }));
+        assert_eq!(sanitized["rawText"], "[redacted]");
+        assert_eq!(sanitized["apiKey"], "[redacted]");
+        assert_eq!(sanitized["message"], "[redacted]");
+        assert_eq!(sanitized["textChars"], 15);
+        assert_eq!(sanitized["promptTokens"], 128);
+        assert_eq!(sanitized["status"], "ok");
+
+        // 诊断包路径校验：拒绝非 .zip 与内部目录
+        assert!(validate_diag_export_path(&root.join("out.txt"), Some(&root), None).is_err());
+        assert!(validate_diag_export_path(&root.join("out.zip"), Some(&root), None).is_err());
+        let outside = temp_dir("diagzip-out");
+        assert!(validate_diag_export_path(&outside.join("diag.zip"), Some(&root), None).is_ok());
+        let _ = std::fs::remove_dir_all(&outside);
+
+        // 总字节上限裁剪：旧常规日志超限时删除最旧文件且不碰正文日志
+        let logs_dir = root.join("logs");
+        std::fs::write(logs_dir.join("say-it-2026-01-01-000.jsonl"), vec![b'a'; 120]).unwrap();
+        std::fs::write(logs_dir.join("say-it-2026-01-02-000.jsonl"), vec![b'b'; 120]).unwrap();
+        std::fs::write(logs_dir.join("say-it-content-2026-01-01-000.jsonl"), vec![b'c'; 120]).unwrap();
+        prune_log_category(
+            &logs_dir,
+            false,
+            Duration::from_secs(u64::MAX),
+            150,
+            "say-it-2026-01-02-000.jsonl",
+        );
+        assert!(!logs_dir.join("say-it-2026-01-01-000.jsonl").exists());
+        assert!(logs_dir.join("say-it-2026-01-02-000.jsonl").exists());
+        assert!(logs_dir.join("say-it-content-2026-01-01-000.jsonl").exists());
+
         let _ = std::fs::remove_dir_all(&root);
     }
 

@@ -1110,6 +1110,9 @@ fn acp_daemon_op() -> Result<(), String> {
                                 cwd: (!done.cwd.trim().is_empty()).then_some(done.cwd),
                                 prompt_tokens: None,
                                 output_tokens: None,
+                                reasoning_tokens: None,
+                                runtime_start_ms: None,
+                                http_ms: None,
                             },
                             Err(e) => Reply::Error(e),
                         };
@@ -1125,6 +1128,53 @@ fn acp_daemon_op() -> Result<(), String> {
     });
     runtime.shutdown_all_blocking();
     Ok(())
+}
+
+fn normalize_custom_sdk_base_url(raw: &str) -> String {
+    let mut base = raw.trim().trim_end_matches('/');
+    for suffix in ["/chat/completions", "/completions"] {
+        if let Some(stripped) = base.strip_suffix(suffix) {
+            base = stripped.trim_end_matches('/');
+            break;
+        }
+    }
+    base.to_owned()
+}
+
+fn sdk_llm_profile_for(adapter: &str, endpoint: Option<&str>) -> Result<ProviderProfile, String> {
+    if adapter == "custom" {
+        let ep = endpoint
+            .map(normalize_custom_sdk_base_url)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "自定义大模型缺少接口地址".to_owned())?;
+        return Ok(ProviderProfile {
+            id: "llm-custom".into(),
+            kind: "llm:custom".into(),
+            display_name: "custom".into(),
+            auth_kind: "api-key".into(),
+            capabilities: vec!["llm".into()],
+            enabled: true,
+            keep_loaded: false,
+            config: serde_json::json!({ "endpoint": ep }),
+            config_fields: Vec::new(),
+            actions: Vec::new(),
+        });
+    }
+    if adapter == "anthropic" {
+        return Ok(ProviderProfile {
+            id: "llm-anthropic".into(),
+            kind: "llm:anthropic".into(),
+            display_name: "Anthropic".into(),
+            auth_kind: "api-key".into(),
+            capabilities: vec!["llm".into()],
+            enabled: true,
+            keep_loaded: false,
+            config: serde_json::json!({}),
+            config_fields: Vec::new(),
+            actions: Vec::new(),
+        });
+    }
+    sdk_llm_profile(adapter)
 }
 
 fn sdk_llm_profile(adapter: &str) -> Result<ProviderProfile, String> {
@@ -1153,7 +1203,8 @@ fn sdk_llm_profile(adapter: &str) -> Result<ProviderProfile, String> {
 
 fn parse_sdk_reasoning(raw: &str) -> Option<serde_json::Value> {
     match raw.trim() {
-        "zero" | "off" | "none" => Some(serde_json::json!({ "enabled": false })),
+        // 默认（空串）与显式关闭一致下发 enabled: false，避免省略字段时供应商/SDK 默认开启思考。
+        "" | "zero" | "off" | "none" => Some(serde_json::json!({ "enabled": false })),
         "minimal" | "low" => Some(serde_json::json!({ "enabled": true, "effort": "low" })),
         "med" | "medium" => Some(serde_json::json!({ "enabled": true, "effort": "medium" })),
         "high" => Some(serde_json::json!({ "enabled": true, "effort": "high" })),
@@ -1204,6 +1255,7 @@ fn build_sdk_llm_payload(
         "providerId": provider_id,
         "modelId": model,
         "messages": messages,
+        "temperature": providers::DEFAULT_LLM_TEMPERATURE,
     });
     if let Some(url) = &base_url {
         request["baseUrl"] = serde_json::json!(url);
@@ -1274,6 +1326,7 @@ fn build_plugin_llm_payload(
         "providerId": provider_id,
         "modelId": model,
         "messages": messages,
+        "temperature": providers::DEFAULT_LLM_TEMPERATURE,
         "policy": { "maxTokens": 4096 },
     });
     if supports_reasoning {
@@ -1332,12 +1385,41 @@ fn consume_sdk_llm_event(ev: &serde_json::Value, output: &mut String, reasoning:
     }
 }
 
+fn extract_usage_tokens(value: &serde_json::Value) -> (Option<u64>, Option<u64>, Option<u64>) {
+    let usage = value.get("usage");
+    let prompt_tokens = usage.and_then(|u| {
+        u.get("inputTokens")
+            .or_else(|| u.get("promptTokens"))
+            .or_else(|| u.get("prompt_tokens"))
+            .and_then(serde_json::Value::as_u64)
+    });
+    let output_tokens = usage.and_then(|u| {
+        u.get("outputTokens")
+            .or_else(|| u.get("completionTokens"))
+            .or_else(|| u.get("completion_tokens"))
+            .and_then(serde_json::Value::as_u64)
+    });
+    let reasoning_tokens = usage.and_then(|u| {
+        u.get("reasoningTokens")
+            .or_else(|| u.get("reasoning_tokens"))
+            .or_else(|| u.pointer("/completion_tokens_details/reasoning_tokens"))
+            .or_else(|| u.pointer("/output_tokens_details/reasoning_tokens"))
+            .or_else(|| u.pointer("/output_tokens_details/thinking_tokens"))
+            .and_then(serde_json::Value::as_u64)
+    });
+    (prompt_tokens, output_tokens, reasoning_tokens)
+}
+
 fn sdk_llm_op(mut task: crate::nsh_wire::SdkLlmRequest) -> Result<(), String> {
     let key = Zeroizing::new(std::mem::take(&mut task.key));
     if key.trim().is_empty() {
         return Err("请重新填写 API Key".into());
     }
-    let mut profile = sdk_llm_profile(task.adapter.trim())?;
+    let adapter = task.adapter.trim();
+    if adapter == "anthropic" {
+        return Err("Anthropic 聊天不支持 SDK 轻量通道".into());
+    }
+    let mut profile = sdk_llm_profile_for(adapter, task.endpoint.as_deref())?;
     if profile.id == providers::BAILIAN_PROVIDER_ID {
         if let Some(ws) = task
             .workspace_id
@@ -1376,10 +1458,12 @@ fn sdk_llm_op(mut task: crate::nsh_wire::SdkLlmRequest) -> Result<(), String> {
         .map_err(|_| "无法监听大模型会话")?;
 
     let request_id = format!("nsh-llm-{}", uuid::Uuid::new_v4());
+    let streaming = !task.non_stream;
     let (event_tx, mut event_rx) = tokio::sync::mpsc::channel(128);
     let worker_cancelled = cancelled.clone();
     let worker_req_id = request_id.clone();
     let mut task_rx = providers::plugin_runtime::spawn_js_worker("nsh-sdk-llm", move || {
+        let rt_started = std::time::Instant::now();
         let runtime = BuiltinSdkRuntime::create_with_event_sender(
             &profile,
             keys,
@@ -1387,15 +1471,27 @@ fn sdk_llm_op(mut task: crate::nsh_wire::SdkLlmRequest) -> Result<(), String> {
             worker_req_id.clone(),
             worker_cancelled,
             std::collections::HashMap::new(),
-            Some(event_tx),
+            streaming.then_some(event_tx),
         )?;
-        runtime.run_llm(payload, &worker_req_id, true, Duration::from_secs(180))
+        let runtime_start_ms = rt_started.elapsed().as_millis() as u64;
+        let http_started = std::time::Instant::now();
+        let value = runtime.run_llm(payload, &worker_req_id, streaming, Duration::from_secs(180))?;
+        let http_ms = http_started.elapsed().as_millis() as u64;
+        Ok::<_, String>((value, runtime_start_ms, http_ms))
     })?;
 
-    let (output, reasoning, prompt_tokens, output_tokens) = tauri::async_runtime::block_on(async {
+    let (
+        output,
+        reasoning,
+        prompt_tokens,
+        output_tokens,
+        reasoning_tokens,
+        runtime_start_ms,
+        http_ms,
+    ) = tauri::async_runtime::block_on(async {
         let mut output = String::new();
         let mut reasoning = String::new();
-        let mut event_rx_open = true;
+        let mut event_rx_open = streaming;
         loop {
             tokio::select! {
                 maybe_ev = event_rx.recv(), if event_rx_open => {
@@ -1408,7 +1504,7 @@ fn sdk_llm_op(mut task: crate::nsh_wire::SdkLlmRequest) -> Result<(), String> {
                     while let Ok(ev) = event_rx.try_recv() {
                         consume_sdk_llm_event(&ev, &mut output, &mut reasoning);
                     }
-                    let value = res
+                    let (value, runtime_start_ms, http_ms) = res
                         .map_err(|_| "大语言模型工作线程退出".to_owned())??;
                     if output.is_empty() {
                         if let Some(text) = value.get("output").and_then(serde_json::Value::as_str) {
@@ -1420,20 +1516,16 @@ fn sdk_llm_op(mut task: crate::nsh_wire::SdkLlmRequest) -> Result<(), String> {
                             reasoning.push_str(r);
                         }
                     }
-                    let usage = value.get("usage");
-                    let prompt_tokens = usage.and_then(|u| {
-                        u.get("inputTokens")
-                            .or_else(|| u.get("promptTokens"))
-                            .or_else(|| u.get("prompt_tokens"))
-                            .and_then(serde_json::Value::as_u64)
-                    });
-                    let output_tokens = usage.and_then(|u| {
-                        u.get("outputTokens")
-                            .or_else(|| u.get("completionTokens"))
-                            .or_else(|| u.get("completion_tokens"))
-                            .and_then(serde_json::Value::as_u64)
-                    });
-                    return Ok::<_, String>((output, reasoning, prompt_tokens, output_tokens));
+                    let (prompt_tokens, output_tokens, reasoning_tokens) = extract_usage_tokens(&value);
+                    return Ok::<_, String>((
+                        output,
+                        reasoning,
+                        prompt_tokens,
+                        output_tokens,
+                        reasoning_tokens,
+                        runtime_start_ms,
+                        http_ms,
+                    ));
                 }
             }
         }
@@ -1451,7 +1543,141 @@ fn sdk_llm_op(mut task: crate::nsh_wire::SdkLlmRequest) -> Result<(), String> {
         cwd: None,
         prompt_tokens,
         output_tokens,
+        reasoning_tokens,
+        runtime_start_ms: Some(runtime_start_ms),
+        http_ms: Some(http_ms),
     })
+}
+
+fn discover_llm_op(req: crate::nsh_wire::DiscoverLlmRequest) -> Result<(), String> {
+    const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(20);
+    match req {
+        crate::nsh_wire::DiscoverLlmRequest::DiscoverBuiltinLlm {
+            adapter,
+            key,
+            endpoint,
+            workspace_id,
+        } => {
+            let key = key.into_zeroizing();
+            if key.trim().is_empty() {
+                return Err("请先填写 API Key".into());
+            }
+            let mut profile = sdk_llm_profile_for(adapter.trim(), endpoint.as_deref())?;
+            if profile.id == providers::BAILIAN_PROVIDER_ID {
+                if let Some(ws) = workspace_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    if let Some(obj) = profile.config.as_object_mut() {
+                        obj.insert("workspaceId".into(), serde_json::json!(ws));
+                    }
+                }
+            }
+            let (provider_id, base_url) = providers::sdk_llm_endpoint(&profile)?;
+            let scope = BuiltinSdkScope::llm(&profile, &provider_id, base_url.as_deref())?;
+            let key_field = providers::llm_api_key_field(&profile);
+            let keys = CredentialStoreHandle::from_store(Arc::new(ScopedKeys(vec![(
+                CredentialKey::provider(&profile.id, &key_field)?,
+                key,
+            )])));
+            let cancelled = Arc::new(crate::cancellation::CancellationFlag::new(false));
+            let request_id = format!("nsh-llm-discovery-{}", uuid::Uuid::new_v4());
+            let task_rx = providers::plugin_runtime::spawn_js_worker(
+                "nsh-builtin-llm-discovery",
+                move || {
+                    let runtime = BuiltinSdkRuntime::create(
+                        &profile,
+                        keys,
+                        scope,
+                        request_id,
+                        cancelled,
+                        std::collections::HashMap::new(),
+                    )?;
+                    runtime.discover_llm(&provider_id, base_url.as_deref(), DISCOVERY_TIMEOUT)
+                },
+            )?;
+            let value = tauri::async_runtime::block_on(task_rx)
+                .map_err(|e| format!("模型发现工作线程失败：{e}"))?
+                .map_err(|e| format!("获取模型列表失败：{e}"))?;
+            let names: Vec<String> = value
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|item| item.get("modelId").and_then(serde_json::Value::as_str))
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .collect();
+            send(Reply::DiscoveredModels(names))
+        }
+        crate::nsh_wire::DiscoverLlmRequest::DiscoverPluginLlm {
+            plugin_id,
+            digest,
+            provider,
+            model,
+            key,
+            extra_secrets,
+            browser_session,
+            provider_config,
+        } => {
+            let key = key.into_zeroizing();
+            let extra_secrets: std::collections::BTreeMap<String, Zeroizing<String>> = extra_secrets
+                .into_iter()
+                .map(|(k, v)| (k, v.into_zeroizing()))
+                .collect();
+            let browser_session =
+                browser_session.map(crate::nsh_wire::SecretString::into_zeroizing);
+            let active =
+                providers::plugin_package::native::open_llm(&plugin_id, &digest, &provider, &model)?;
+            if !active.capability.model_discovery {
+                return send(Reply::DiscoveredModels(active.declared));
+            }
+            let mut profile = active.profile;
+            let (_keys, bound_spec) = bind_plugin_credentials(
+                active.spec,
+                &provider,
+                key,
+                extra_secrets,
+                browser_session,
+            )?;
+            merge_non_sensitive_config(&mut profile.config, provider_config);
+            if let Some(obj) = profile.config.as_object_mut() {
+                obj.insert("model".into(), serde_json::Value::String(model));
+            }
+            let request_id = format!("nsh-plugin-llm-discovery-{}", uuid::Uuid::new_v4());
+            let module_id = active.capability.module_id;
+            let declared = active.declared;
+            let task_rx = providers::plugin_runtime::spawn_js_worker(
+                "nsh-plugin-llm-discovery",
+                move || {
+                    let runtime = providers::plugin_runtime::create_plugin_llm_runtime(
+                        bound_spec,
+                        &profile,
+                        &request_id,
+                        DISCOVERY_TIMEOUT,
+                        Arc::new(crate::cancellation::CancellationFlag::new(false)),
+                        None,
+                    )?;
+                    runtime.discover_llm(&module_id, &request_id, DISCOVERY_TIMEOUT)
+                },
+            )?;
+            let value = tauri::async_runtime::block_on(task_rx)
+                .map_err(|e| format!("插件 LLM 模型发现工作线程失败：{e}"))??;
+            let names: Vec<String> = value
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|item| item.get("modelId").and_then(serde_json::Value::as_str))
+                .map(str::to_string)
+                .collect();
+            if let Some(undeclared) = names.iter().find(|name| !declared.contains(name)) {
+                return Err(format!(
+                    "插件模型发现返回未静态注册的模型 {undeclared}；Plugin API v5 要求先声明对应 module"
+                ));
+            }
+            send(Reply::DiscoveredModels(names))
+        }
+    }
 }
 
 fn merge_non_sensitive_config(
@@ -1955,6 +2181,7 @@ fn browser_login_op(req: crate::nsh_wire::BrowserLoginRequest) -> Result<(), Str
     let (_spec, browser, webview_dir) =
         providers::plugin_package::native::open_browser_login(&req.id, &req.digest, &req.provider)?;
     let browser_for_setup = browser.clone();
+    let silent_refresh = req.silent_refresh;
     let app = tauri::Builder::default()
         .setup(move |app| {
             let window = crate::application::plugin_management::build_login_window_in(
@@ -1962,9 +2189,57 @@ fn browser_login_op(req: crate::nsh_wire::BrowserLoginRequest) -> Result<(), Str
                 "plugin-login",
                 webview_dir,
                 &browser_for_setup,
-                true,
+                !silent_refresh,
             )
             .map_err(std::io::Error::other)?;
+            if silent_refresh {
+                let app_handle = app.handle().clone();
+                let browser_sync = browser_for_setup.clone();
+                // 挂到主事件循环启动后再触发后台同步与退出，避免 app.run() 尚未进入事件循环前调用 exit(0) 丢失退出信号。
+                app.handle()
+                    .run_on_main_thread(move || {
+                        let app_handle_worker = app_handle.clone();
+                        if let Err(err) = std::thread::Builder::new()
+                            .name("nsh-plugin-silent-sync".into())
+                            .spawn(move || {
+                                let res = if let Some(win) =
+                                    app_handle_worker.get_webview_window("plugin-login")
+                                {
+                                    tauri::async_runtime::block_on(
+                                        crate::application::plugin_management::refresh_browser_session_silent_in(
+                                            &win,
+                                            &browser_sync,
+                                        ),
+                                    )
+                                } else {
+                                    Err("后台登录窗口初始化失败".into())
+                                };
+                                match res {
+                                    Ok((cookie_count, mut session_val)) => {
+                                        let session_json =
+                                            crate::nsh_wire::SecretString::new(session_val.to_string());
+                                        zeroize_json_strings(&mut session_val);
+                                        let _ = send(Reply::BrowserSession {
+                                            cookie_count,
+                                            session_json,
+                                        });
+                                    }
+                                    Err(err) => {
+                                        let _ = send(Reply::Error(err));
+                                    }
+                                }
+                                let exit_handle = app_handle_worker.clone();
+                                let _ = app_handle_worker
+                                    .run_on_main_thread(move || exit_handle.exit(0));
+                            })
+                        {
+                            let _ = send(Reply::Error(err.to_string()));
+                            app_handle.exit(0);
+                        }
+                    })
+                    .map_err(std::io::Error::other)?;
+                return Ok(());
+            }
             let _ = send(Reply::Ready);
             let app_handle = app.handle().clone();
             let browser_sync = browser_for_setup.clone();
@@ -2204,7 +2479,7 @@ fn plugin_llm_op(wire: crate::nsh_wire::PluginLlmWire) -> Result<(), String> {
         &task.provider,
         &task.model,
     )?;
-    let (streaming, payload) = build_plugin_llm_payload(
+    let (mut streaming, payload) = build_plugin_llm_payload(
         &active.profile.id,
         &active.capability,
         &task.system_prompt,
@@ -2213,6 +2488,9 @@ fn plugin_llm_op(wire: crate::nsh_wire::PluginLlmWire) -> Result<(), String> {
         &task.reasoning,
         task.web_search,
     )?;
+    if task.non_stream {
+        streaming = false;
+    }
     let mut profile = active.profile;
     let (_keys, bound_spec) = bind_plugin_credentials(
         active.spec,
@@ -2243,6 +2521,7 @@ fn plugin_llm_op(wire: crate::nsh_wire::PluginLlmWire) -> Result<(), String> {
     let module_id = active.capability.module_id;
     let sender = streaming.then_some(event_tx);
     let mut task_rx = providers::plugin_runtime::spawn_js_worker("nsh-plugin-llm", move || {
+        let rt_started = std::time::Instant::now();
         let runtime = providers::plugin_runtime::create_plugin_llm_runtime(
             bound_spec,
             &profile,
@@ -2251,16 +2530,28 @@ fn plugin_llm_op(wire: crate::nsh_wire::PluginLlmWire) -> Result<(), String> {
             worker_cancelled,
             sender,
         )?;
-        runtime.execute_llm(
+        let runtime_start_ms = rt_started.elapsed().as_millis() as u64;
+        let http_started = std::time::Instant::now();
+        let value = runtime.execute_llm(
             &module_id,
             &payload,
             &worker_req_id,
             streaming,
             Duration::from_secs(180),
-        )
+        )?;
+        let http_ms = http_started.elapsed().as_millis() as u64;
+        Ok::<_, String>((value, runtime_start_ms, http_ms))
     })?;
 
-    let (output, reasoning, prompt_tokens, output_tokens) = tauri::async_runtime::block_on(async {
+    let (
+        output,
+        reasoning,
+        prompt_tokens,
+        output_tokens,
+        reasoning_tokens,
+        runtime_start_ms,
+        http_ms,
+    ) = tauri::async_runtime::block_on(async {
         let mut output = String::new();
         let mut reasoning = String::new();
         let mut event_rx_open = streaming;
@@ -2276,7 +2567,7 @@ fn plugin_llm_op(wire: crate::nsh_wire::PluginLlmWire) -> Result<(), String> {
                     while let Ok(ev) = event_rx.try_recv() {
                         consume_sdk_llm_event(&ev, &mut output, &mut reasoning);
                     }
-                    let value = res
+                    let (value, runtime_start_ms, http_ms) = res
                         .map_err(|_| "插件大语言模型工作线程退出".to_owned())??;
                     if output.is_empty() {
                         if let Some(text) = value.get("output").and_then(serde_json::Value::as_str) {
@@ -2288,20 +2579,16 @@ fn plugin_llm_op(wire: crate::nsh_wire::PluginLlmWire) -> Result<(), String> {
                             reasoning.push_str(r);
                         }
                     }
-                    let usage = value.get("usage");
-                    let prompt_tokens = usage.and_then(|u| {
-                        u.get("inputTokens")
-                            .or_else(|| u.get("promptTokens"))
-                            .or_else(|| u.get("prompt_tokens"))
-                            .and_then(serde_json::Value::as_u64)
-                    });
-                    let output_tokens = usage.and_then(|u| {
-                        u.get("outputTokens")
-                            .or_else(|| u.get("completionTokens"))
-                            .or_else(|| u.get("completion_tokens"))
-                            .and_then(serde_json::Value::as_u64)
-                    });
-                    return Ok::<_, String>((output, reasoning, prompt_tokens, output_tokens));
+                    let (prompt_tokens, output_tokens, reasoning_tokens) = extract_usage_tokens(&value);
+                    return Ok::<_, String>((
+                        output,
+                        reasoning,
+                        prompt_tokens,
+                        output_tokens,
+                        reasoning_tokens,
+                        runtime_start_ms,
+                        http_ms,
+                    ));
                 }
             }
         }
@@ -2319,6 +2606,9 @@ fn plugin_llm_op(wire: crate::nsh_wire::PluginLlmWire) -> Result<(), String> {
         cwd: None,
         prompt_tokens,
         output_tokens,
+        reasoning_tokens,
+        runtime_start_ms: Some(runtime_start_ms),
+        http_ms: Some(http_ms),
     })
 }
 
@@ -2334,6 +2624,7 @@ fn dispatch() -> Result<(), String> {
     enum Command {
         BrowserLogin(crate::nsh_wire::BrowserLoginRequest),
         Ocr(crate::nsh_wire::OcrRequest),
+        DiscoverLlm(crate::nsh_wire::DiscoverLlmRequest),
         PluginLlm(crate::nsh_wire::PluginLlmWire),
         SdkLlm(crate::nsh_wire::SdkLlmRequest),
         Ime(crate::nsh_wire::ImeRequest),
@@ -2352,6 +2643,10 @@ fn dispatch() -> Result<(), String> {
         Command::Ocr(req) => {
             drop(header);
             return ocr_op(req);
+        }
+        Command::DiscoverLlm(req) => {
+            drop(header);
+            return discover_llm_op(req);
         }
         Command::PluginLlm(req) => {
             drop(header);
@@ -2384,7 +2679,12 @@ fn dispatch() -> Result<(), String> {
         }
         Command::Packages(op) => {
             drop(header);
-            return send(Reply::Packages(providers::plugin_package::native::run(op)?));
+            let mut report = |percent: u8, message: String| {
+                let _ = send(Reply::PackageProgress { percent, message });
+            };
+            return send(Reply::Packages(
+                providers::plugin_package::native::run_with_progress(op, Some(&mut report))?,
+            ));
         }
     };
     drop(header);
@@ -3308,9 +3608,24 @@ mod tests {
         assert_eq!(providers::llm_api_key_field(&volc), "arkApiKey");
 
         let gemini = sdk_llm_profile("gemini").unwrap();
-        let (gpid, _, _) =
+        let (gpid, _, gpayload) =
             build_sdk_llm_payload(&gemini, "gemini-3.5-flash", "", "hi", &[], "", true).unwrap();
         assert_eq!(gpid, "google-ai-studio");
+        assert_eq!(gpayload["temperature"], providers::DEFAULT_LLM_TEMPERATURE);
+        assert_eq!(gpayload["reasoning"], serde_json::json!({ "enabled": false }));
+
+        let custom = sdk_llm_profile_for("custom", Some("https://llm.example.com/v1/chat/completions")).unwrap();
+        assert_eq!(custom.config["endpoint"], "https://llm.example.com/v1");
+        let (cpid, cbase, cpayload) =
+            build_sdk_llm_payload(&custom, "my-model", "", "hi", &[], "", false).unwrap();
+        assert_eq!(cpid, "custom");
+        assert_eq!(cbase.as_deref(), Some("https://llm.example.com/v1"));
+        assert_eq!(cpayload["temperature"], providers::DEFAULT_LLM_TEMPERATURE);
+
+        let (pt, ot, rt) = extract_usage_tokens(&serde_json::json!({
+            "usage": { "inputTokens": 12, "outputTokens": 34, "reasoningTokens": 9 }
+        }));
+        assert_eq!((pt, ot, rt), (Some(12), Some(34), Some(9)));
 
         assert!(sdk_llm_profile("anthropic").is_err());
         assert!(sdk_llm_profile("custom").is_err());

@@ -63,7 +63,7 @@ impl Job {
                 append(&mut lines, &out)?;
             }
         } else {
-            let (model, kind) = llm_model(p, p.local_model(Some(Task::Optimize)))?;
+            let (model, kind) = llm_model_for_task(p, Some(Task::Optimize))?;
             if kind != Model::Current {
                 return Err("字幕优化需要 SayIt Polish v2.2 模型".into());
             }

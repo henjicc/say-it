@@ -1,7 +1,7 @@
 //! 驻留计划只保留选中的模型权重。音频流、热词、取消信号和上下文由各次任务独立持有。
 use super::*;
 use crate::{application::LocalModelMode, state::Studio};
-use nsh_core::prelude::{spawn, timer, untracked};
+use nsh_core::prelude::{spawn, timer};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::sync::{LazyLock, OnceLock};
@@ -165,13 +165,18 @@ static STOP: LazyLock<crate::cancellation::CancellationFlag> =
     LazyLock::new(|| crate::cancellation::CancellationFlag::new(false));
 
 static STUDIO_OPEN: AtomicBool = AtomicBool::new(false);
-static READY: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+static FAST_RECHECK: AtomicBool = AtomicBool::new(false);
+static READY: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static LAST_STATUSES: LazyLock<Mutex<Vec<(Package, Status)>>> = LazyLock::new(Default::default);
+static EXTRA_STATUSES: LazyLock<Mutex<HashMap<String, Status>>> = LazyLock::new(Default::default);
 static LOADING: Mutex<Option<String>> = Mutex::new(None);
 static FAIL_REASONS: LazyLock<Mutex<HashMap<String, String>>> = LazyLock::new(Default::default);
 static LIVE_RECOMMENDATION: LazyLock<Mutex<(Option<Instant>, Recommendation)>> =
     LazyLock::new(|| Mutex::new((None, Recommendation::default())));
 static RELEASE: Mutex<Vec<Package>> = Mutex::new(Vec::new());
+static EXTRA_RELEASE: LazyLock<Mutex<Vec<String>>> = LazyLock::new(Default::default);
+static RELEASE_ACKS: LazyLock<Mutex<Vec<std::sync::mpsc::SyncSender<()>>>> =
+    LazyLock::new(Default::default);
 static WAKE: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
 pub(crate) fn failure_reason(pack: Package) -> Option<String> {
@@ -181,13 +186,42 @@ pub(crate) fn failure_reason(pack: Package) -> Option<String> {
         .and_then(|map| map.get(&pack.manifest().id).cloned())
 }
 
+pub(crate) fn failure_reason_id(id: &str) -> Option<String> {
+    FAIL_REASONS
+        .lock()
+        .ok()
+        .and_then(|map| map.get(id).cloned())
+}
+
+pub(crate) fn extra_status(id: &str) -> Option<Status> {
+    EXTRA_STATUSES
+        .lock()
+        .ok()
+        .and_then(|map| map.get(id).copied())
+}
+
 pub(crate) fn mode_changed(pack: Package, next: LocalModelMode, release: bool) {
-    // 仅停用由下一轮常规清理回收；立即释放即使有下载也应唤醒调度器。
+    // 仅停用由下一轮常规清理回收；立即释放同步卸下句柄并等待调度器确认释放完成。
     if next == LocalModelMode::Off && !release {
         return;
     }
     if release {
+        match pack {
+            Package::Text(_) => TEXT.select(None),
+            _ => recognition::release_one(pack),
+        }
+        let id = pack.manifest().id.as_str();
+        if let Ok(mut ready) = READY.lock() {
+            ready.retain(|entry| entry != id);
+        }
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
         RELEASE.lock().expect("释放队列锁").push(pack);
+        if let Ok(mut acks) = RELEASE_ACKS.lock() {
+            acks.push(tx);
+        }
+        WAKE.notify_one();
+        let _ = rx.recv_timeout(Duration::from_secs(2));
+        return;
     }
     WAKE.notify_one();
 }
@@ -200,7 +234,7 @@ pub(crate) fn release_pack_blocking(pack: Package) {
     }
     let id = pack.manifest().id.as_str();
     if let Ok(mut ready) = READY.lock() {
-        ready.retain(|entry| *entry != id);
+        ready.retain(|entry| entry != id);
     }
     if let Ok(mut queue) = RELEASE.lock() {
         queue.push(pack);
@@ -222,6 +256,50 @@ pub(crate) fn status_snapshot() -> Vec<(Package, Status)> {
         .lock()
         .map(|g| g.clone())
         .unwrap_or_default()
+}
+
+pub(crate) fn extra_status_snapshot() -> HashMap<String, Status> {
+    EXTRA_STATUSES
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default()
+}
+
+pub(crate) fn auto_residency_summary(p: &Preferences) -> serde_json::Value {
+    let builtin = status_snapshot();
+    let extra = extra_status_snapshot();
+    let mut active = Vec::new();
+    let mut yielded = Vec::new();
+    let mut deferred = Vec::new();
+    for pack in Package::ALL {
+        if pack.mode(p) != LocalModelMode::OnDemand {
+            continue;
+        }
+        let id = pack.manifest().id.clone();
+        match builtin.iter().find(|(pk, _)| *pk == pack).map(|(_, st)| *st) {
+            Some(Status::Ready) => active.push(id),
+            Some(Status::Yielded) => yielded.push(id),
+            Some(Status::Waiting) => deferred.push(id),
+            _ => {}
+        }
+    }
+    for pack in crate::packs::installed_extra_packs() {
+        if pack.mode(p) != LocalModelMode::OnDemand {
+            continue;
+        }
+        let id = pack.manifest.id;
+        match extra.get(&id).copied() {
+            Some(Status::Ready) => active.push(id),
+            Some(Status::Yielded) => yielded.push(id),
+            Some(Status::Waiting) => deferred.push(id),
+            _ => {}
+        }
+    }
+    serde_json::json!({
+        "active": active,
+        "yielded": yielded,
+        "deferred": deferred,
+    })
 }
 
 /// 返回用于脱敏诊断摘要与 JSON 的设备显存/统一内存容量（GB）及是否统一内存。
@@ -262,7 +340,7 @@ impl Plan {
                 let id = &pack.manifest().id;
                 let status = if loading.as_deref() == Some(id.as_str()) {
                     Status::Loading
-                } else if ready.contains(&id.as_str()) {
+                } else if ready.iter().any(|entry| entry == id) {
                     Status::Ready
                 } else if self.failed.contains(id) {
                     Status::Failed
@@ -367,6 +445,26 @@ pub(crate) fn recommend() -> Recommendation {
     Recommendation::for_device(&snapshot())
 }
 
+fn active_extra_asr_for(p: &Preferences, usage: Recognition) -> Option<crate::packs::ExtraPack> {
+    if !matches!(p.online_asr(usage), Ok(None)) {
+        return None;
+    }
+    let id = p.selection.extra_local_asr.get(&usage)?.trim();
+    if id.is_empty() {
+        return None;
+    }
+    let extra = crate::packs::find_installed_extra_pack(id)?;
+    (extra.kind() == crate::packs::ExtraPackKind::Asr && extra.mode(p) != LocalModelMode::Off)
+        .then_some(extra)
+}
+
+fn active_extra_polish_for(p: &Preferences, usage: &str) -> Option<crate::packs::ExtraPack> {
+    let id = p.selection.extra_local_polish_for(usage)?;
+    let extra = crate::packs::find_installed_extra_pack(id)?;
+    (extra.kind() == crate::packs::ExtraPackKind::Polish && extra.mode(p) != LocalModelMode::Off)
+        .then_some(extra)
+}
+
 fn targets(p: &Preferences, installed: Models, auto: bool) -> Vec<Package> {
     let mut list = vec![];
     if p.needs_setup || p.execution == crate::application::ExecutionMode::Cloud {
@@ -379,15 +477,30 @@ fn targets(p: &Preferences, installed: Models, auto: bool) -> Vec<Package> {
         }
     };
     let mut include = |prefs: &Preferences, usage| {
-        let model = prefs.speech_model(usage);
-        if matches!(prefs.online_asr(usage), Ok(None)) && available.has(model) {
-            push(Package::Speech(model));
-            if !model.built_in_punctuation() && !prefs.disable_punctuation && available.punctuation
+        if let Some(extra_asr) = active_extra_asr_for(prefs, usage) {
+            if extra_asr.manifest.data.engine != "transcribe-cpp"
+                && !prefs.disable_punctuation
+                && available.punctuation
             {
                 push(Package::Punctuation);
             }
+        } else {
+            let model = prefs.speech_model(usage);
+            if matches!(prefs.online_asr(usage), Ok(None)) && available.has(model) {
+                push(Package::Speech(model));
+                if !model.built_in_punctuation()
+                    && !prefs.disable_punctuation
+                    && available.punctuation
+                {
+                    push(Package::Punctuation);
+                }
+            }
         }
-        if usage == Recognition::Dictation && prefs.polish && prefs.dictation_route().is_none() {
+        if usage == Recognition::Dictation
+            && prefs.polish
+            && prefs.dictation_route().is_none()
+            && active_extra_polish_for(prefs, crate::services::DICTATION_POLISH).is_none()
+        {
             let model = prefs.local_model(None);
             if available.local(model) == Model::Current {
                 push(Package::Text(model));
@@ -433,18 +546,30 @@ fn loaded(pack: Package, path: &Path) -> bool {
     }
 }
 
-fn select(active: &[(Package, PathBuf)]) {
+fn select(active: &[(Package, PathBuf)], has_extra_polish: bool) {
     recognition::select(|kind| {
         active
             .iter()
             .find(|(pack, _)| *pack == kind)
             .map(|(_, path)| path.clone())
     });
-    TEXT.select(
-        active
-            .iter()
-            .find_map(|(pack, path)| matches!(pack, Package::Text(_)).then_some(path.as_path())),
-    );
+    if !has_extra_polish {
+        TEXT.select(
+            active
+                .iter()
+                .find_map(|(pack, path)| matches!(pack, Package::Text(_)).then_some(path.as_path())),
+        );
+    }
+}
+
+fn release_builtin(has_extra_polish: bool) {
+    select(&[], has_extra_polish);
+    if let Ok(mut ready) = READY.lock() {
+        ready.retain(|id| !Package::ALL.iter().any(|p| p.manifest().id == *id));
+    }
+    if let Ok(mut guard) = LAST_STATUSES.lock() {
+        guard.clear();
+    }
 }
 
 impl Plan {
@@ -454,6 +579,7 @@ impl Plan {
         wanted: Vec<Package>,
         prewarm: bool,
         busy: bool,
+        has_extra_polish: bool,
         on_status: &impl Fn(Vec<(Package, Status)>),
     ) {
         let selected = wanted
@@ -468,7 +594,7 @@ impl Plan {
             .collect::<Vec<_>>();
         let releases = std::mem::take(&mut self.releases);
         if selected.is_empty() {
-            release();
+            release_builtin(has_extra_polish);
             *self = Self::default();
             return;
         }
@@ -540,7 +666,7 @@ impl Plan {
             .filter(|(pack, _)| resident_ids.contains(&pack.manifest().id))
             .cloned()
             .collect();
-        select(&active);
+        select(&active, has_extra_polish);
         if STOP.load(Ordering::Acquire) {
             release();
             return;
@@ -593,12 +719,19 @@ impl Plan {
                 }
             }
         }
-        let ready = active
+        let builtin_ready: Vec<String> = active
             .iter()
             .filter(|(pack, path)| loaded(*pack, path))
-            .map(|(pack, _)| pack.manifest().id.as_str())
+            .map(|(pack, _)| pack.manifest().id.clone())
             .collect();
-        *READY.lock().expect("驻留诊断锁") = ready;
+        if let Ok(mut ready) = READY.lock() {
+            ready.retain(|id| !Package::ALL.iter().any(|p| p.manifest().id == *id));
+            for id in builtin_ready {
+                if !ready.contains(&id) {
+                    ready.push(id);
+                }
+            }
+        }
         let snap = self.statuses();
         if let Ok(mut guard) = LAST_STATUSES.lock() {
             *guard = snap;
@@ -606,45 +739,306 @@ impl Plan {
     }
 }
 
+fn active_extra_packs(p: &Preferences) -> Vec<crate::packs::ExtraPack> {
+    if p.needs_setup || p.execution == crate::application::ExecutionMode::Cloud {
+        return Vec::new();
+    }
+    let installed = crate::packs::installed_extra_packs();
+    let find_enabled = |id: &str, kind: crate::packs::ExtraPackKind| {
+        installed
+            .iter()
+            .find(|pack| {
+                pack.manifest.id == id
+                    && pack.kind() == kind
+                    && pack.mode(p) != LocalModelMode::Off
+            })
+            .cloned()
+    };
+    let mut asr_ids = HashSet::<String>::new();
+    let mut out = Vec::<crate::packs::ExtraPack>::new();
+    for usage in [
+        Recognition::Dictation,
+        Recognition::Captions,
+        Recognition::File,
+        Recognition::Recording,
+    ] {
+        if matches!(p.online_asr(usage), Ok(None))
+            && let Some(id) = p.selection.extra_local_asr.get(&usage)
+            && !id.trim().is_empty()
+            && asr_ids.insert(id.clone())
+            && let Some(pack) = find_enabled(id, crate::packs::ExtraPackKind::Asr)
+        {
+            out.push(pack);
+        }
+    }
+    // TEXT 仅有一个单槽位进程：最多驻留一个扩展润色模型（听写润色优先，其次其他非云端助手任务），避免多包每轮互相覆盖重启。
+    let mut chosen_polish: Option<crate::packs::ExtraPack> = None;
+    if p.polish
+        && p.dictation_route().is_none()
+        && let Some(id) = p
+            .selection
+            .extra_local_polish_for(crate::services::DICTATION_POLISH)
+    {
+        chosen_polish = find_enabled(id, crate::packs::ExtraPackKind::Polish);
+    }
+    if chosen_polish.is_none() {
+        for (task_key, id) in &p.selection.extra_local_polish {
+            if task_key == crate::services::DICTATION_POLISH {
+                continue;
+            }
+            if !id.trim().is_empty()
+                && !p.selection.routes.contains_key(task_key)
+                && let Some(pack) = find_enabled(id.trim(), crate::packs::ExtraPackKind::Polish)
+            {
+                chosen_polish = Some(pack);
+                break;
+            }
+        }
+    }
+    if let Some(polish) = chosen_polish {
+        out.push(polish);
+    }
+    out
+}
+
+fn tick_extra_packs(
+    p: &Preferences,
+    busy: bool,
+    extra_releases: &[String],
+    extras: &[crate::packs::ExtraPack],
+) {
+    let mut active_asr: Vec<(String, PathBuf)> = Vec::new();
+    let mut statuses: HashMap<String, Status> = HashMap::new();
+    for id in extra_releases {
+        recognition::release_extra(id);
+    }
+    for extra in extras {
+        if extra.kind() == crate::packs::ExtraPackKind::Asr {
+            active_asr.push((extra.manifest.id.clone(), extra.dir.clone()));
+        }
+    }
+    recognition::select_extra(&active_asr);
+    let active_extra_ids: HashSet<&str> = extras.iter().map(|e| e.manifest.id.as_str()).collect();
+    if let Ok(mut ready) = READY.lock() {
+        ready.retain(|id| {
+            Package::ALL.iter().any(|p| p.manifest().id == *id)
+                || active_extra_ids.contains(id.as_str())
+        });
+    }
+    let snap = snapshot();
+    for extra in extras {
+        let id = &extra.manifest.id;
+        let pinned = extra.mode(p) == LocalModelMode::Pinned;
+        let is_loaded = match extra.kind() {
+            crate::packs::ExtraPackKind::Asr => recognition::loaded_extra(id, &extra.dir),
+            crate::packs::ExtraPackKind::Polish => extra
+                .model_file()
+                .ok()
+                .is_some_and(|f| TEXT.loaded(&f).is_some()),
+            _ => false,
+        };
+        if is_loaded {
+            statuses.insert(id.clone(), Status::Ready);
+            if let Ok(mut ready) = READY.lock()
+                && !ready.iter().any(|r| r == id)
+            {
+                ready.push(id.clone());
+            }
+            continue;
+        }
+        if !busy {
+            let fp = model_footprint(id, &extra.manifest.data.engine);
+            if !pinned && !snap.can_fit(fp, 0, 0, false) {
+                statuses.insert(id.clone(), Status::Yielded);
+                continue;
+            }
+            if let Ok(mut slot) = LOADING.lock() {
+                *slot = Some(id.clone());
+            }
+            let res = match extra.kind() {
+                crate::packs::ExtraPackKind::Asr => recognition::warm_extra(extra, p),
+                crate::packs::ExtraPackKind::Polish => extra.model_file().and_then(|file| {
+                    TEXT.select(Some(file.as_path()));
+                    model_runtime()
+                        .and_then(|rt| rt.block_on(LocalModel::open(file, &STOP)).map(drop))
+                }),
+                _ => Ok(()),
+            };
+            if let Ok(mut slot) = LOADING.lock() {
+                *slot = None;
+            }
+            match res {
+                Ok(()) => {
+                    statuses.insert(id.clone(), Status::Ready);
+                    if let Ok(mut ready) = READY.lock()
+                        && !ready.iter().any(|r| r == id)
+                    {
+                        ready.push(id.clone());
+                    }
+                    if let Ok(mut reasons) = FAIL_REASONS.lock() {
+                        reasons.remove(id);
+                    }
+                }
+                Err(err) => {
+                    let redacted = super::redact_paths(&err);
+                    statuses.insert(
+                        id.clone(),
+                        if pinned { Status::Failed } else { Status::Yielded },
+                    );
+                    if pinned
+                        && let Ok(mut reasons) = FAIL_REASONS.lock()
+                    {
+                        reasons.insert(id.clone(), redacted.clone());
+                    }
+                    crate::dlog!("[resident] extra {} 预热失败：{}", id, redacted);
+                }
+            }
+        } else {
+            statuses.insert(id.clone(), Status::Waiting);
+        }
+    }
+    if let Ok(mut guard) = EXTRA_STATUSES.lock() {
+        *guard = statuses;
+    }
+}
+
+#[cfg(windows)]
+fn start_windows_dxgi_watcher() {
+    use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
+    use windows::Win32::Graphics::Dxgi::{
+        CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIAdapter3, IDXGIFactory1,
+    };
+    use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+    use windows::core::Interface;
+
+    let _ = std::thread::Builder::new()
+        .name("residency-dxgi".into())
+        .spawn(|| {
+            let mut subscription: Option<(IDXGIAdapter3, u32, HANDLE)> = (|| {
+                let factory = unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }.ok()?;
+                let mut best: Option<(u64, IDXGIAdapter3)> = None;
+                for index in 0.. {
+                    let Ok(adapter) = (unsafe { factory.EnumAdapters1(index) }) else {
+                        break;
+                    };
+                    let Ok(desc) = (unsafe { adapter.GetDesc1() }) else {
+                        continue;
+                    };
+                    let software = desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0;
+                    let dedicated = desc.DedicatedVideoMemory as u64;
+                    if software || dedicated == 0 {
+                        continue;
+                    }
+                    if best.as_ref().is_none_or(|(prev, _)| dedicated > *prev)
+                        && let Ok(adapter3) = adapter.cast::<IDXGIAdapter3>()
+                    {
+                        best = Some((dedicated, adapter3));
+                    }
+                }
+                let (_, adapter3) = best?;
+                let event = unsafe { CreateEventW(None, false, false, None) }.ok()?;
+                let Ok(cookie) =
+                    (unsafe { adapter3.RegisterVideoMemoryBudgetChangeNotificationEvent(event) })
+                else {
+                    unsafe {
+                        let _ = CloseHandle(event);
+                    }
+                    return None;
+                };
+                Some((adapter3, cookie, event))
+            })();
+            let Some((adapter3, cookie, event)) = subscription.take() else {
+                return;
+            };
+            let mut last_notify: Option<Instant> = None;
+            while !STOP.load(Ordering::Acquire) {
+                let waited = unsafe { WaitForSingleObject(event, 1000) };
+                if STOP.load(Ordering::Acquire) {
+                    break;
+                }
+                if waited == WAIT_OBJECT_0 {
+                    if let Some(prev) = last_notify {
+                        let elapsed = prev.elapsed();
+                        if elapsed < Duration::from_secs(1) {
+                            std::thread::sleep(Duration::from_secs(1) - elapsed);
+                        }
+                    }
+                    last_notify = Some(Instant::now());
+                    FAST_RECHECK.store(true, Ordering::Release);
+                    WAKE.notify_one();
+                }
+            }
+            unsafe {
+                adapter3.UnregisterVideoMemoryBudgetChangeNotification(cookie);
+                let _ = CloseHandle(event);
+            }
+        });
+}
+
 pub(crate) fn watch(s: Studio) {
+    #[cfg(windows)]
+    start_windows_dxgi_watcher();
     spawn(async move {
         let mut plan = Plan::default();
         loop {
+            let interval = if FAST_RECHECK.swap(false, Ordering::AcqRel) {
+                Duration::from_millis(1_500)
+            } else {
+                Duration::from_secs(5)
+            };
             tokio::select! {
-                _ = timer(Duration::from_secs(3)) => {},
+                _ = timer(interval) => {},
                 _ = WAKE.notified() => {},
             }
             if STOP.load(Ordering::Acquire) {
                 break;
             }
+            let pending_release = !plan.releases.is_empty()
+                || !RELEASE.lock().expect("释放队列锁").is_empty()
+                || !EXTRA_RELEASE.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
             let busy = s.busy.try_get().flatten().is_some()
                 || s.downloads.try_any_active();
-            if busy && plan.releases.is_empty() && RELEASE.lock().expect("释放队列锁").is_empty()
-            {
+            if busy && !pending_release {
                 continue;
             }
             let Some(installed) = s.installed.try_get() else {
                 break;
             };
-            let background = untracked(|| s.background_input());
-            let auto = STUDIO_OPEN.load(Ordering::Acquire) || background;
+            // 主窗口隐藏到托盘不驱逐 auto 驻留模型（对齐主分支 model_residency.rs）。
+            let auto = true;
             let (prefs, wanted) = s
                 .prefs
                 .with_untracked(|p| (p.clone(), targets(p, installed, auto)));
-            if wanted.is_empty() && plan.selected.is_empty() {
+            let extra_releases = std::mem::take(
+                &mut *EXTRA_RELEASE.lock().unwrap_or_else(|e| e.into_inner()),
+            );
+            let extras = active_extra_packs(&prefs);
+            let has_extra_polish = extras
+                .iter()
+                .any(|e| e.kind() == crate::packs::ExtraPackKind::Polish);
+            let has_extra = !extras.is_empty()
+                || !extra_releases.is_empty()
+                || !extra_status_snapshot().is_empty();
+            if wanted.is_empty() && plan.selected.is_empty() && !has_extra {
                 RELEASE.lock().expect("释放队列锁").clear();
+                for tx in std::mem::take(
+                    &mut *RELEASE_ACKS.lock().unwrap_or_else(|e| e.into_inner()),
+                ) {
+                    let _ = tx.try_send(());
+                }
                 continue;
             }
-            let prewarm = s.foreground.get_untracked() || background;
+            let prewarm = true;
             plan.releases
                 .append(&mut RELEASE.lock().expect("释放队列锁"));
             let (status_tx, mut status_rx) =
                 tokio::sync::mpsc::unbounded_channel::<Vec<(Package, Status)>>();
             let work = nsh_core::element::blocking(move || {
                 if let Ok(_guard) = crate::settings_ext::try_enter_data_write() {
-                    plan.tick(&prefs, wanted, prewarm, busy, &|statuses| {
+                    plan.tick(&prefs, wanted, prewarm, busy, has_extra_polish, &|statuses| {
                         let _ = status_tx.send(statuses);
                     });
+                    tick_extra_packs(&prefs, busy, &extra_releases, &extras);
                 }
                 plan
             });
@@ -657,13 +1051,27 @@ pub(crate) fn watch(s: Studio) {
                     done = &mut work => break done,
                 }
             };
+            for tx in std::mem::take(
+                &mut *RELEASE_ACKS.lock().unwrap_or_else(|e| e.into_inner()),
+            ) {
+                let _ = tx.try_send(());
+            }
             match result {
                 Ok(next) => {
                     plan = next;
+                    let mut extra_vec: Vec<(String, Status)> =
+                        extra_status_snapshot().into_iter().collect();
+                    extra_vec.sort_by(|a, b| a.0.cmp(&b.0));
+                    if plan.statuses().iter().any(|(_, st)| *st == Status::Yielded)
+                        || extra_vec.iter().any(|(_, st)| *st == Status::Yielded)
+                    {
+                        FAST_RECHECK.store(true, Ordering::Release);
+                    }
                     if s.residency.try_get().is_none() {
                         break;
                     }
                     s.residency.set(plan.statuses());
+                    let _ = s.extra_residency.try_set(extra_vec);
                 }
                 Err(e) => {
                     crate::dlog!("[resident] 调度退出：{e}");
@@ -675,19 +1083,52 @@ pub(crate) fn watch(s: Studio) {
 }
 
 pub(crate) fn release() {
-    select(&[]);
+    select(&[], false);
+    recognition::select_extra(&[]);
     READY.lock().expect("驻留诊断锁").clear();
+    if let Ok(mut guard) = EXTRA_STATUSES.lock() {
+        guard.clear();
+    }
 }
-/// 仅针对扩展模型包变更模式或释放驻留，绝不误卸载其他已常驻的内置模型。
+/// 仅针对扩展模型包变更模式或释放驻留，绝不误卸载其他已常驻的内置模型；立即释放时同步等待释放完成。
 pub(crate) fn mode_changed_extra(plugin_id: &str, mode: LocalModelMode, release_now: bool) {
     if let Some(pack) = crate::packs::Pack::ALL
         .into_iter()
         .find(|p| p.manifest().id == plugin_id)
     {
         mode_changed(pack, mode, release_now);
-    } else {
-        WAKE.notify_one();
+        return;
     }
+    if mode == LocalModelMode::Off && !release_now {
+        return;
+    }
+    if release_now {
+        recognition::release_extra(plugin_id);
+        if let Some(extra) = crate::packs::find_installed_extra_pack(plugin_id)
+            && extra.kind() == crate::packs::ExtraPackKind::Polish
+            && let Ok(file) = extra.model_file()
+            && TEXT.loaded(&file).is_some()
+        {
+            TEXT.select(None);
+        }
+        if let Ok(mut ready) = READY.lock() {
+            ready.retain(|entry| entry != plugin_id);
+        }
+        if let Ok(mut guard) = EXTRA_STATUSES.lock() {
+            guard.remove(plugin_id);
+        }
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        if let Ok(mut queue) = EXTRA_RELEASE.lock() {
+            queue.push(plugin_id.to_owned());
+        }
+        if let Ok(mut acks) = RELEASE_ACKS.lock() {
+            acks.push(tx);
+        }
+        WAKE.notify_one();
+        let _ = rx.recv_timeout(Duration::from_secs(2));
+        return;
+    }
+    WAKE.notify_one();
 }
 pub(crate) fn shutdown() {
     STOP.store(true, Ordering::Release);

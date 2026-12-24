@@ -30,6 +30,14 @@ pub enum Pack {
 struct Document {
     manifest: Manifest,
 }
+#[derive(Deserialize, Default, Clone)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ProviderMeta {
+    pub id: String,
+    pub display_name: String,
+    pub capabilities: Vec<String>,
+}
+
 #[derive(Deserialize, Clone)]
 pub struct Manifest {
     pub id: String,
@@ -38,16 +46,22 @@ pub struct Manifest {
     pub description: String,
     pub version: String,
     #[serde(default)]
-    models: Vec<Capability>,
+    pub provider: Option<ProviderMeta>,
+    #[serde(default)]
+    pub models: Vec<Capability>,
     #[serde(rename = "modelPack")]
     pub data: Data,
 }
 #[derive(Deserialize, Default, Clone)]
 #[serde(default, rename_all = "camelCase")]
-struct Capability {
-    supports_alignment_timestamps: bool,
-    supports_vocabulary: bool,
-    supports_context: bool,
+pub struct Capability {
+    pub id: String,
+    pub label: String,
+    pub category: String,
+    pub scenes: Vec<String>,
+    pub supports_alignment_timestamps: bool,
+    pub supports_vocabulary: bool,
+    pub supports_context: bool,
 }
 impl Manifest {
     pub fn word_timing(&self) -> bool {
@@ -297,8 +311,113 @@ pub(crate) fn partial_path(target: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
-fn scan_extra_manifests() -> BTreeMap<String, OnlineModelUpdate> {
-    let mut out = BTreeMap::new();
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ExtraPackKind {
+    Asr,
+    Polish,
+    Punctuation,
+    Other,
+}
+
+#[derive(Clone)]
+pub struct ExtraPack {
+    pub manifest: Manifest,
+    pub dir: PathBuf,
+}
+
+impl ExtraPack {
+    pub fn kind(&self) -> ExtraPackKind {
+        let eng = self.manifest.data.engine.trim().to_ascii_lowercase();
+        let caps = self
+            .manifest
+            .provider
+            .as_ref()
+            .map(|p| p.capabilities.as_slice())
+            .unwrap_or(&[]);
+        if eng == "llama-cpp" || caps.iter().any(|c| c == "polish" || c == "llm") {
+            ExtraPackKind::Polish
+        } else if eng.contains("punct") || caps.iter().any(|c| c == "punctuation") {
+            ExtraPackKind::Punctuation
+        } else if eng == "transcribe-cpp"
+            || eng.contains("sherpa")
+            || eng.contains("paraformer")
+            || eng.contains("sensevoice")
+            || eng.contains("whisper")
+            || caps.iter().any(|c| c == "asr")
+            || !self.manifest.models.is_empty()
+        {
+            ExtraPackKind::Asr
+        } else {
+            ExtraPackKind::Other
+        }
+    }
+
+    pub fn display_name(&self) -> String {
+        let name = self.manifest.name.trim();
+        if !name.is_empty() {
+            name.to_owned()
+        } else {
+            self.manifest.id.clone()
+        }
+    }
+
+    pub fn mode(&self, p: &Preferences) -> LocalModelMode {
+        p.local_model_modes
+            .get(&self.manifest.id)
+            .copied()
+            .unwrap_or_default()
+    }
+
+    pub fn ensure_enabled(&self, p: &Preferences) -> Result<(), String> {
+        if self.mode(p) == LocalModelMode::Off {
+            return Err(format!(
+                "{} 已停用，请在本地模型页启用",
+                self.display_name()
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn supports_scene(&self, usage: crate::application::Recognition) -> bool {
+        if self.manifest.models.is_empty() {
+            return true;
+        }
+        self.manifest.models.iter().any(|m| {
+            m.scenes.is_empty() || crate::engine::cloud::scene_matches(&m.scenes, usage)
+        })
+    }
+
+    pub fn model_file(&self) -> Result<PathBuf, String> {
+        let rel = self.manifest.data.params["model"]
+            .as_str()
+            .ok_or("缺少整理模型参数")?;
+        let safe = safe_model_file_path(rel).ok_or("整理模型参数不是包内相对路径")?;
+        let file = self.dir.join(safe);
+        let expected = self
+            .manifest
+            .data
+            .files
+            .iter()
+            .find(|e| e.path == rel)
+            .map(|e| e.size_bytes);
+        let size = fs::metadata(&file)
+            .map_err(|_| format!("未找到 {}，请在本地模型页下载", self.display_name()))?
+            .len();
+        if expected.is_some_and(|exp| size != exp) {
+            return Err("整理模型大小与清单不一致".into());
+        }
+        Ok(file)
+    }
+
+    pub fn is_legacy_polish(&self) -> bool {
+        !self.manifest.data.params["multiTask"]
+            .as_bool()
+            .unwrap_or(true)
+    }
+}
+
+pub fn installed_extra_packs() -> Vec<ExtraPack> {
+    let mut out = Vec::new();
     let Some(root) = model_packs_root() else {
         return out;
     };
@@ -327,36 +446,51 @@ fn scan_extra_manifests() -> BTreeMap<String, OnlineModelUpdate> {
         }
         let dir = root.join(format!("{}-{}", manifest.id, manifest.version));
         let complete = manifest.data.files.iter().all(|f| {
-            dir.join(&f.path)
-                .metadata()
-                .is_ok_and(|m| m.is_file() && m.len() == f.size_bytes)
+            safe_model_file_path(&f.path).is_some_and(|rel| {
+                dir.join(rel)
+                    .metadata()
+                    .is_ok_and(|m| m.is_file() && m.len() == f.size_bytes)
+            })
         });
         if complete {
-            let size_bytes = manifest.data.files.iter().map(|f| f.size_bytes).sum();
-            let display_name = if manifest.name.trim().is_empty() {
-                manifest.id.clone()
+            out.push(ExtraPack { manifest, dir });
+        }
+    }
+    out.sort_by(|a, b| a.manifest.id.cmp(&b.manifest.id));
+    out
+}
+
+pub fn find_installed_extra_pack(id: &str) -> Option<ExtraPack> {
+    installed_extra_packs()
+        .into_iter()
+        .find(|p| p.manifest.id == id)
+}
+
+fn scan_extra_manifests() -> BTreeMap<String, OnlineModelUpdate> {
+    installed_extra_packs()
+        .into_iter()
+        .map(|pack| {
+            let size_bytes = pack.manifest.data.files.iter().map(|f| f.size_bytes).sum();
+            let display_name = pack.display_name();
+            let description = if pack.manifest.description.trim().is_empty() {
+                format!("本地模型包（{}）", pack.manifest.data.engine)
             } else {
-                manifest.name.clone()
+                pack.manifest.description.clone()
             };
-            let description = if manifest.description.trim().is_empty() {
-                format!("本地模型包（{}）", manifest.data.engine)
-            } else {
-                manifest.description.clone()
-            };
-            out.insert(
-                manifest.id.clone(),
+            let id = pack.manifest.id;
+            (
+                id.clone(),
                 OnlineModelUpdate {
-                    id: manifest.id,
+                    id,
                     name: display_name,
                     description,
-                    version: manifest.version,
+                    version: pack.manifest.version,
                     size_bytes,
                     notes: String::new(),
                 },
-            );
-        }
-    }
-    out
+            )
+        })
+        .collect()
 }
 
 fn scan_extra_installed() -> BTreeMap<String, String> {

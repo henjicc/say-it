@@ -1861,7 +1861,7 @@ fn notice(s: Studio) -> AnyElement {
         view()
             .flex_none()
             .flex_col()
-            .when(!s.preview && !s.can_save, |v| {
+            .when(!s.preview && !s.can_save.get(), |v| {
                 let err_detail = s.init_error.get();
                 v.child(
                     view()

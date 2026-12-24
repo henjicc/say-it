@@ -2173,7 +2173,7 @@ pub fn settings(s: Studio, pro: bool) -> View {
                             move || {
                                 s.cancel_draft_observer();
                                 if s.history.clear_all_history(s.message) {
-                                    if s.can_save {
+                                    if s.can_save.get_untracked() {
                                         s.prefs.update(|p| p.expression.clear());
                                     }
                                     s.message.set("历史已清空".into());
@@ -2215,7 +2215,7 @@ pub fn settings(s: Studio, pro: bool) -> View {
                     "将清空全部个性化学习记忆，历史正文会保留。此操作不可撤销。",
                     "清空记忆",
                     move || {
-                        if !s.can_save && !s.preview {
+                        if !s.can_save.get_untracked() && !s.preview {
                             s.message.set("本机偏好不可写，未清空学习记忆".into());
                             return;
                         }

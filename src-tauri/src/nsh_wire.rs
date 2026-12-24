@@ -88,6 +88,8 @@ pub(crate) struct Extension {
     #[serde(default)]
     pub browser_session: bool,
     #[serde(default)]
+    pub browser_auto_sync: bool,
+    #[serde(default)]
     pub supports_customization: bool,
     pub models: Vec<ExtensionModel>,
     #[serde(default)]
@@ -104,6 +106,8 @@ pub(crate) struct ExtensionLlmModel {
     pub web_search: bool,
     #[serde(default)]
     pub vision: bool,
+    #[serde(default)]
+    pub model_discovery: bool,
 }
 
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
@@ -156,6 +160,7 @@ pub(crate) enum Packages {
         #[serde(default)]
         browser_session: Option<String>,
     },
+    ClearAllBrowserData,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -349,6 +354,8 @@ pub(crate) struct SdkLlmRequest {
     pub model: String,
     pub key: String,
     #[serde(default)]
+    pub endpoint: Option<String>,
+    #[serde(default)]
     pub workspace_id: Option<String>,
     pub system: String,
     pub user: String,
@@ -358,6 +365,33 @@ pub(crate) struct SdkLlmRequest {
     pub reasoning: String,
     #[serde(default)]
     pub web_search: bool,
+    #[serde(default)]
+    pub non_stream: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) enum DiscoverLlmRequest {
+    DiscoverBuiltinLlm {
+        adapter: String,
+        key: SecretString,
+        #[serde(default)]
+        endpoint: Option<String>,
+        #[serde(default)]
+        workspace_id: Option<String>,
+    },
+    DiscoverPluginLlm {
+        plugin_id: String,
+        digest: String,
+        provider: String,
+        model: String,
+        key: SecretString,
+        #[serde(default)]
+        extra_secrets: std::collections::BTreeMap<String, SecretString>,
+        #[serde(default)]
+        browser_session: Option<SecretString>,
+        #[serde(default)]
+        provider_config: serde_json::Map<String, serde_json::Value>,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -381,6 +415,8 @@ pub(crate) struct PluginLlmRequest {
     pub reasoning: String,
     #[serde(default)]
     pub web_search: bool,
+    #[serde(default)]
+    pub non_stream: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -612,6 +648,8 @@ pub(crate) struct BrowserLoginRequest {
     pub id: String,
     pub digest: String,
     pub provider: String,
+    #[serde(default)]
+    pub silent_refresh: bool,
 }
 
 #[derive(Clone, Default)]
@@ -709,6 +747,11 @@ pub(crate) enum OcrRequest {
 #[derive(Serialize, Deserialize)]
 pub(crate) enum Reply {
     Packages(PackageResult),
+    PackageProgress {
+        percent: u8,
+        message: String,
+    },
+    DiscoveredModels(Vec<String>),
     Customization(CustomizationResult),
     Acp(AcpReply),
     Ime(ImeEvent),
@@ -736,6 +779,12 @@ pub(crate) enum Reply {
         prompt_tokens: Option<u64>,
         #[serde(default)]
         output_tokens: Option<u64>,
+        #[serde(default)]
+        reasoning_tokens: Option<u64>,
+        #[serde(default)]
+        runtime_start_ms: Option<u64>,
+        #[serde(default)]
+        http_ms: Option<u64>,
     },
     AcpToolStep {
         id: String,
