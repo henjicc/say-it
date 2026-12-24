@@ -19,7 +19,7 @@ const ICONS = {
 const CHAR_MS = 62;
 const CUT_MS = 430;
 /** 等标题里的语气词划完，再开始第一个场景。 */
-const HEADLINE_MS = 1600;
+const HEADLINE_MS = 900;
 /** 每个场景依次经过：准备、说话、整理、结果。 */
 const PHASES = ["ready", "talk", "work", "done"] as const;
 type Phase = (typeof PHASES)[number];
@@ -31,7 +31,7 @@ function spoken(scene: HeroScene): string {
 function sceneDurations(scene: HeroScene): number[] {
   const cuts = (scene.said ?? []).filter((part) => typeof part !== "string").length;
   return [
-    700,
+    450,
     scene.said ? spoken(scene).length * CHAR_MS + 350 : 3000,
     scene.said ? 500 + cuts * CUT_MS : 300,
     2900,
@@ -45,7 +45,7 @@ export function Hero({ messages, downloads, downloadsRef }: {
 }) {
   const { title, name, lead, scenes } = messages.hero;
   const ref = useRef<HTMLElement>(null);
-  const inView = useInView(ref, 0.35);
+  const inView = useInView(ref);
   const durations = useMemo(() => scenes.flatMap(sceneDurations), [scenes]);
   const { step, round, jump } = useLoop(durations, inView, PHASES.length - 1, HEADLINE_MS);
   const active = Math.floor(step / PHASES.length);

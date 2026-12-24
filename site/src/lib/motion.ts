@@ -4,8 +4,8 @@ export function prefersReducedMotion(): boolean {
   return window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 }
 
-/** 演示只在自己处于视口中部时播放，避免同一页面多个动画同时运行。 */
-export function useInView(ref: RefObject<HTMLElement | null>, threshold = 0.45, rootMargin = "0px"): boolean {
+/** 默认露出四分之一就算看到：演示要在访客停下之前开始，等到居中才播会像卡住。 */
+export function useInView(ref: RefObject<HTMLElement | null>, threshold = 0.25, rootMargin = "0px"): boolean {
   const [inView, setInView] = useState(false);
   useEffect(() => {
     if (!ref.current) return;

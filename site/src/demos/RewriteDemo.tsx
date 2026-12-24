@@ -4,13 +4,13 @@ import { Typed } from "@site/components/Typed";
 import type { SiteMessages } from "@site/i18n/messages";
 import { useInView, useLoop } from "@site/lib/motion";
 
-/** 与 AskDemo 周期相同、错开半个周期，左右并排时轮流播放。 */
-export const TURN_MS = [700, 1700, 5600] as const;
+/** 与 AskDemo 周期相同，左右并排时它先开始。 */
+export const TURN_MS = [250, 1500, 5000] as const;
 
 export function RewriteDemo({ messages }: { messages: SiteMessages }) {
   const copy = messages.rewrite;
   const ref = useRef<HTMLDivElement>(null);
-  const { step, round } = useLoop(TURN_MS, useInView(ref, 0.6), 2);
+  const { step, round } = useLoop(TURN_MS, useInView(ref), 2);
   const command = copy.commands[round % copy.commands.length];
 
   return (

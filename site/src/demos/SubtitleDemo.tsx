@@ -20,7 +20,7 @@ const FIX_AT = 0.2;
 export function SubtitleDemo({ messages }: { messages: SiteMessages }) {
   const copy = messages.subtitleDemo;
   const ref = useRef<HTMLDivElement>(null);
-  const inView = useInView(ref, 0.5);
+  const inView = useInView(ref);
   const [position, setPosition] = useState(0.06);
 
   useEffect(() => {

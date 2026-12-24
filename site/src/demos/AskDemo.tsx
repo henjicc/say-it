@@ -17,11 +17,11 @@ export function AskDemo({ messages }: { messages: SiteMessages }) {
   const copy = messages.ask;
   const ref = useRef<HTMLDivElement>(null);
   const [delay, setDelay] = useState(0);
-  const { step, round } = useLoop(TURN_MS, useInView(ref, 0.6), 2, delay);
+  const { step, round } = useLoop(TURN_MS, useInView(ref), 2, delay);
   const index = round % copy.questions.length;
 
   useEffect(() => {
-    if (window.matchMedia("(min-width: 821px)").matches) setDelay(4000);
+    if (window.matchMedia("(min-width: 821px)").matches) setDelay(1500);
   }, []);
 
   return (

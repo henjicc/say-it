@@ -11,7 +11,7 @@ export function Headline({ parts, word, label }: { parts: readonly SpokenPart[];
     if (prefersReducedMotion()) return;
     setStep(-1);
     const cuts = parts.filter((part) => typeof part !== "string").length;
-    const timers = Array.from({ length: cuts + 1 }, (_, i) => window.setTimeout(() => setStep(i), 900 + i * 560));
+    const timers = Array.from({ length: cuts + 1 }, (_, i) => window.setTimeout(() => setStep(i), 450 + i * 430));
     return () => timers.forEach((timer) => window.clearTimeout(timer));
   }, [parts]);
 

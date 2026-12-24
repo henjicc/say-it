@@ -282,7 +282,7 @@ html[data-tone="dark"] { --orb-bg: #181b22; --orb-fg: #f1f5f9; --orb-ring: rgba(
 @keyframes orb-turn { to { transform: rotate(360deg); } }
 /* 真实悬浮球出现在光标正中，这里让光标略偏右下，露出图标 */
 .cursor-move { position: absolute; transform: translate(13px, 12px); transition: transform 300ms var(--ease-out); }
-.is-enter .cursor-move { animation: cursor-in 900ms var(--ease-out); }
+.is-enter .cursor-move { animation: cursor-in 450ms var(--ease-out); }
 .is-enter .cursor-move, .is-shake .cursor-move { transform: none; }
 .is-submitted .cursor-move { transform: translate(150px, 70px); transition: transform 800ms var(--ease-out) 700ms; }
 @keyframes cursor-in { from { transform: translate(150px, 70px); } }

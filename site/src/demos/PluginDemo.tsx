@@ -6,7 +6,7 @@ import { useInView, useLoop } from "@site/lib/motion";
 import { TeleAiIcon, XfyunIcon } from "../../../ui/src/components/ui/icons";
 
 /** 开头停顿；之后每个插件依次是拖入、装好两步；最后全部展示一会儿。 */
-const DURATIONS = [500, 900, 700, 900, 700, 900, 700, 900, 700, 4200];
+const DURATIONS = [200, 900, 700, 900, 700, 900, 700, 900, 700, 4200];
 
 function PluginIcon({ id, tone }: { id: string; tone: BrandIconTheme }) {
   if (id === "xfyun") return <XfyunIcon theme={tone} />;
@@ -20,7 +20,7 @@ function PluginIcon({ id, tone }: { id: string; tone: BrandIconTheme }) {
 export function PluginDemo({ messages, tone }: { messages: SiteMessages; tone: BrandIconTheme }) {
   const { listTitle, examples } = messages.plugins;
   const ref = useRef<HTMLDivElement>(null);
-  const { step } = useLoop(DURATIONS, useInView(ref, 0.5), DURATIONS.length - 1);
+  const { step } = useLoop(DURATIONS, useInView(ref), DURATIONS.length - 1);
   const installed = Math.floor(step / 2);
   const dragging = step % 2 === 1 && installed < examples.length ? examples[installed] : null;
 
