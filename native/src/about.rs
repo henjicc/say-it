@@ -363,14 +363,41 @@ pub fn observe_environment(s: Studio) {
     });
 }
 fn checks(s: Studio, orb_trigger: bool) -> Vec<Check> {
-    let (model, device) =
-        s.prefs
-            .with(|p| (p.speech_model(Recognition::Dictation), p.mic.clone()));
+    let _ = s.downloads.extra_installed.get();
+    let (model, device, extra_asr_state) = s.prefs.with(|p| {
+        let extra = p
+            .selection
+            .extra_local_asr
+            .get(&Recognition::Dictation)
+            .map(String::as_str)
+            .filter(|id| !id.trim().is_empty())
+            .map(|id| {
+                if let Some(pack) = crate::packs::find_installed_extra_pack(id)
+                    && pack.kind() == crate::packs::ExtraPackKind::Asr
+                {
+                    (
+                        pack.display_name(),
+                        true,
+                        pack.mode(p) != crate::application::LocalModelMode::Off,
+                    )
+                } else {
+                    (id.to_owned(), false, false)
+                }
+            });
+        (
+            p.speech_model(Recognition::Dictation),
+            p.mic.clone(),
+            extra,
+        )
+    });
     let models = s.available();
     let route = s.prefs.with(|p| p.online_asr(Recognition::Dictation));
     let ready = match route {
         Ok(Some(_)) => true,
-        Ok(None) => models.has(model),
+        Ok(None) => match &extra_asr_state {
+            Some((_, installed, enabled)) => *installed && *enabled,
+            None => models.has(model),
+        },
         Err(_) => false,
     };
     let mic = s
@@ -418,9 +445,24 @@ fn checks(s: Studio, orb_trigger: bool) -> Vec<Check> {
             title: "语音识别",
             ok: ready,
             detail: if let Ok(Some(m)) = route {
-                format!("{} · 云端", m.label)
+                if crate::engine::cloud::is_apple_speech_id(&m.id) {
+                    format!("{} · 本机", m.label)
+                } else {
+                    format!("{} · 云端", m.label)
+                }
             } else if let Err(e) = route {
                 e.into()
+            } else if let Some((name, installed, enabled)) = extra_asr_state {
+                format!(
+                    "{name} · {}",
+                    if installed && enabled {
+                        "模型文件已就绪"
+                    } else if installed {
+                        "已停用，请在本地模型中启用"
+                    } else {
+                        "请在本地模型中检查模型目录"
+                    }
+                )
             } else {
                 format!(
                     "{} · {}",

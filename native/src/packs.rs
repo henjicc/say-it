@@ -1825,6 +1825,7 @@ impl Manager {
         if !is_safe_pack_segment(id) {
             return Err("模型包标识无效".into());
         }
+        let _suspend = crate::engine::residency::suspend_pack_blocking(id);
         let _write_guard = crate::settings_ext::try_enter_data_write()?;
         let root = model_packs_root().ok_or("无法定位模型目录")?;
         let canon_root = fs::canonicalize(&root).map_err(|e| e.to_string())?;
@@ -1841,7 +1842,8 @@ impl Manager {
                     && fs::canonicalize(&path)
                         .is_ok_and(|c| c.starts_with(&canon_root) && c != canon_root)
                 {
-                    let _ = fs::remove_dir_all(path);
+                    fs::remove_dir_all(&path)
+                        .map_err(|e| format!("卸载模型目录失败（可能仍被占用）：{e}"))?;
                 }
             }
         }
@@ -1849,7 +1851,7 @@ impl Manager {
         if mpath.is_file()
             && fs::canonicalize(&mpath).is_ok_and(|c| c.starts_with(&canon_root))
         {
-            let _ = fs::remove_file(mpath);
+            fs::remove_file(&mpath).map_err(|e| format!("移除模型清单失败：{e}"))?;
         }
         Ok(())
     }
@@ -2220,6 +2222,7 @@ fn install_extra_manifest(
         .and_then(|rt| rt.block_on(transfer(&manifest, &stage, control, report)))
         .and_then(|outcome| {
             if outcome == TransferOutcome::Completed {
+                let _suspend = crate::engine::residency::suspend_pack_blocking(&manifest.id);
                 if dest.try_exists().map_err(|e| e.to_string())? {
                     let backup = root.join(format!(".incomplete-{}", uuid::Uuid::new_v4()));
                     fs::rename(&dest, &backup).map_err(|e| e.to_string())?;

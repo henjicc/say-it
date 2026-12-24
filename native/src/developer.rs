@@ -3944,7 +3944,15 @@ fn smart(s: Studio) -> View {
                 let tpl = p.polish_templates.current().label();
                 match p.dictation_service() {
                     Some(svc) => (tpl, svc.title(), true),
-                    None => (tpl, p.selection.local_polish.label().to_owned(), false),
+                    None => {
+                        let local_name = p
+                            .extra_local_polish_for(None)
+                            .and_then(crate::packs::find_installed_extra_pack)
+                            .filter(|e| e.kind() == crate::packs::ExtraPackKind::Polish)
+                            .map(|e| e.display_name())
+                            .unwrap_or_else(|| p.selection.local_polish.label().to_owned());
+                        (tpl, local_name, false)
+                    }
                 }
             });
             let message = if !model_ready() {

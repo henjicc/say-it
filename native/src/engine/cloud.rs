@@ -394,6 +394,10 @@ impl Preferences {
                 && scene_matches(&m.scenes, usage);
         }
         self.execution != ExecutionMode::Local
+            && !self
+                .hidden_builtin_providers
+                .iter()
+                .any(|h| h == &m.provider_id)
             && self.asr_keys.contains(&m.provider_id)
             && self.visible_asr(m)
             && scene_matches(&m.scenes, usage)
@@ -1408,6 +1412,14 @@ pub(crate) fn acp_shutdown_daemon() {
         let _ = std::thread::Builder::new()
             .name("acp-shutdown".into())
             .spawn(move || mux.shutdown());
+    }
+}
+
+/// 同步等待 ACP 常驻守护进程优雅退出或强杀回收，供重置数据与迁移数据目录前解除 `acp-sandbox` 句柄占用。
+pub(crate) fn acp_shutdown_daemon_blocking() {
+    let removed = ACP_DAEMON.lock().ok().and_then(|mut g| g.take());
+    if let Some(mux) = removed {
+        mux.shutdown();
     }
 }
 
@@ -2863,6 +2875,10 @@ pub(crate) fn translations() -> impl Iterator<Item = TranslationModel> {
 impl Preferences {
     pub(crate) fn offers_translation(&self, model: TranslationModel) -> bool {
         self.execution != ExecutionMode::Local
+            && !self
+                .hidden_builtin_providers
+                .iter()
+                .any(|h| h == model.provider)
             && self.asr_keys.contains(model.provider)
             && self.asr_visibility.get(model.id).copied().unwrap_or(true)
     }

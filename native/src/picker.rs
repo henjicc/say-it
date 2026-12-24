@@ -348,27 +348,35 @@ impl Picker {
                 let c = &p.assistant.templates[tab];
                 c.label(c.active)
             }),
-            Self::Compare(i) => s.prefs.with(|p| {
-                let usage = p.comparison.usage();
-                let Some(key) = p.comparison.slots.get(i).and_then(|s| s.as_deref()) else {
-                    return "不选择模型".into();
-                };
-                if let Some(m) = SpeechModel::from_key(key) {
-                    return m.title(usage).into();
-                }
-                if let Some(m) = engine::cloud::models().find(|m| m.id == key) {
-                    return m.label.clone();
-                }
-                for u in [Recognition::Dictation, Recognition::File] {
-                    if let Some(c) = p.custom_asr_choices(u).into_iter().find(|c| c.id == key) {
-                        return c.label;
+            Self::Compare(i) => {
+                let _ = s.downloads.extra_installed.get();
+                s.prefs.with(|p| {
+                    let usage = p.comparison.usage();
+                    let Some(key) = p.comparison.slots.get(i).and_then(|s| s.as_deref()) else {
+                        return "不选择模型".into();
+                    };
+                    if let Some(m) = SpeechModel::from_key(key) {
+                        return m.title(usage).into();
                     }
-                    if let Some(c) = p.plugin_choices(Some(u)).find(|c| c.id == key) {
-                        return c.label;
+                    if let Some(extra) = packs::find_installed_extra_pack(key)
+                        .filter(|e| e.kind() == packs::ExtraPackKind::Asr)
+                    {
+                        return extra.display_name();
                     }
-                }
-                key.to_owned()
-            }),
+                    if let Some(m) = engine::cloud::models().find(|m| m.id == key) {
+                        return m.label.clone();
+                    }
+                    for u in [Recognition::Dictation, Recognition::File] {
+                        if let Some(c) = p.custom_asr_choices(u).into_iter().find(|c| c.id == key) {
+                            return c.label;
+                        }
+                        if let Some(c) = p.plugin_choices(Some(u)).find(|c| c.id == key) {
+                            return c.label;
+                        }
+                    }
+                    key.to_owned()
+                })
+            }
             Self::Asr(usage) => s.prefs.with(|p| p.asr_label(usage)),
             Self::DefaultModel => s.prefs.with(|p| {
                 p.default_service()
@@ -599,6 +607,17 @@ impl Picker {
                 s.prefs.with(|p| {
                     for label in local_asr(s, usage) {
                         push_unique(label);
+                    }
+                    if !s.cloud_only() {
+                        for extra in packs::installed_extra_packs() {
+                            if extra.kind() == packs::ExtraPackKind::Asr
+                                && extra.mode(p) != crate::application::LocalModelMode::Off
+                                && (extra.supports_scene(Recognition::Dictation)
+                                    || extra.supports_scene(Recognition::File))
+                            {
+                                push_unique(extra.display_name());
+                            }
+                        }
                     }
                     // 合并提供实时与文件两类 ASR 模型，允许录音与上传文件对比跨模式混测（对齐主分支）。
                     for u in [Recognition::Dictation, Recognition::File] {
@@ -1117,6 +1136,10 @@ impl Picker {
                     .find(|m| m.title(usage) == name)
                 {
                     Some(m.key().to_owned())
+                } else if let Some(extra) = packs::installed_extra_packs().into_iter().find(|e| {
+                    e.kind() == packs::ExtraPackKind::Asr && e.display_name() == name
+                }) {
+                    Some(extra.manifest.id)
                 } else if let Some(m) = engine::cloud::by_label(&name).filter(|m| {
                     p.offers_asr(m, Recognition::Dictation) || p.offers_asr(m, Recognition::File)
                 }) {

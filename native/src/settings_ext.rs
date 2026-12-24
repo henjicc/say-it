@@ -2672,29 +2672,91 @@ pub fn check_updates_now(s: Studio, manual: bool) {
     if s.preview {
         return;
     }
+    let busy = s
+        .update_check
+        .with_untracked(|u| u.checking || u.downloading || u.installing);
+    if busy {
+        return;
+    }
     // 统一刷新本地模型与官方插件在线目录，保持三合一更新检查体验一致。
     s.downloads.refresh_online_catalog();
     s.plugins.refresh_catalog(s);
     if !NSH_UPDATER_INSTALL_SUPPORTED {
+        let my_gen = s.update_gen.with(|g| {
+            *g = g.wrapping_add(1);
+            *g
+        });
         s.update_check.update(|u| {
-            u.checking = false;
-            u.checked = true;
+            u.checking = true;
             u.available = None;
             u.wire_available = None;
             u.ready_path = None;
             u.downloaded_bytes = 0;
             u.total_bytes = 0;
-            u.error.clear();
+            if manual {
+                u.error.clear();
+            }
         });
-        if manual {
-            s.message.set("已检查模型与插件更新（软件本体独立通道筹备中，防止覆盖正式版）".into());
-        }
-        return;
-    }
-    let busy = s
-        .update_check
-        .with_untracked(|u| u.checking || u.downloading || u.installing);
-    if busy {
+        spawn(async move {
+            let mut waited = 0u32;
+            let mut timed_out = false;
+            while !s.exiting.get() && s.update_gen.get() == my_gen {
+                let loading_models = s.downloads.online_loading.try_get().unwrap_or(false);
+                let loading_plugins = s.plugins.refreshing();
+                if !loading_models && !loading_plugins {
+                    break;
+                }
+                if waited >= 375 {
+                    timed_out = true;
+                    break;
+                }
+                timer(Duration::from_millis(80)).await;
+                waited += 1;
+            }
+            if s.exiting.get() || s.update_gen.get() != my_gen {
+                return;
+            }
+            let model_err = s
+                .downloads
+                .online_error
+                .try_get()
+                .flatten()
+                .unwrap_or_default();
+            let plugin_err = s.plugins.catalog_error.try_get().unwrap_or_default();
+            let combined_err = if timed_out {
+                "检查更新超时，请稍后重试".to_owned()
+            } else {
+                match (model_err.trim().is_empty(), plugin_err.trim().is_empty()) {
+                    (true, true) => String::new(),
+                    (false, true) => model_err,
+                    (true, false) => plugin_err,
+                    (false, false) => format!("{model_err}；{plugin_err}"),
+                }
+            };
+            s.update_check.update(|u| {
+                u.checking = false;
+                if combined_err.is_empty() {
+                    u.checked = true;
+                    if manual {
+                        u.error.clear();
+                    }
+                } else if manual {
+                    u.checked = false;
+                    u.error = combined_err.clone();
+                }
+            });
+            let installed = s.installed.get_untracked();
+            let count = s.prefs.with_untracked(|p| {
+                s.downloads.visible_update_count_untracked(p, installed)
+                    + s.plugins.update_count_untracked(p)
+            });
+            if manual
+                && count > 0
+                && matches!(s.modal.get_untracked(), None | Some((Page::Settings, 0)))
+            {
+                s.modal.set(Some(UPDATE_DIALOG));
+            }
+        });
         return;
     }
     let Ok(dir) = updates_dir() else {
@@ -2982,13 +3044,17 @@ pub fn watch_updates(s: Studio) {
     }
     spawn(async move {
         timer(Duration::from_secs(4)).await;
-        if !s.prefs.with_untracked(|p| p.updater.auto_check) {
-            return;
+        loop {
+            if s.exiting.get() {
+                break;
+            }
+            if s.prefs.with_untracked(|p| p.updater.auto_check)
+                && !s.update_check.with_untracked(|u| u.checking)
+            {
+                check_updates_now(s, false);
+            }
+            timer(Duration::from_secs(24 * 60 * 60)).await;
         }
-        if s.update_check.with_untracked(|u| u.checking || u.checked) {
-            return;
-        }
-        check_updates_now(s, false);
     });
 }
 
@@ -3249,6 +3315,7 @@ pub fn data_dir_dialog(
                             s.ime.stop_and_wait().await;
                             let cancel_run = cancel.clone();
                             let res = nsh_core::element::blocking(move || {
+                                crate::engine::cloud::acp_shutdown_daemon_blocking();
                                 migrate_test_data_root(
                                     &default_root,
                                     &active_root,
@@ -3388,6 +3455,7 @@ pub fn data_root_section(s: Studio) -> View {
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
             let cancel_run = cancel.clone();
             let work = nsh_core::element::blocking(move || {
+                crate::engine::cloud::acp_shutdown_daemon_blocking();
                 migrate_test_data_root(
                     &default_root,
                     &active_root,
@@ -6011,6 +6079,7 @@ pub fn reset_data_dialog(s: Studio) -> View {
                                 #[cfg(windows)]
                                 s.ime.stop_and_wait().await;
                                 let res = nsh_core::element::blocking(move || {
+                                    crate::engine::cloud::acp_shutdown_daemon_blocking();
                                     #[cfg(target_os = "macos")]
                                     crate::plugins::clear_all_browser_data_blocking();
                                     reset_isolated_test_data(&default_root, &active_root)
@@ -6045,6 +6114,7 @@ pub fn reset_data_dialog(s: Studio) -> View {
                                         s.diag_log.set(Vec::new());
                                         s.diag_include_content.set(false);
                                         s.content_diag_until.set(None);
+                                        s.update_gen.with(|g| *g = g.wrapping_add(1));
                                         s.update_check.set(UpdateSnapshot::default());
                                         s.lexicon.proposal.set(None);
                                         s.resetting.set(false);
@@ -6058,7 +6128,7 @@ pub fn reset_data_dialog(s: Studio) -> View {
                                                 "磁盘数据已清理，但重置偏好写入失败：{storage_err}"
                                             ));
                                         } else {
-                                            s.modal.set(None);
+                                            s.modal.set(Some(crate::onboarding::DIALOG));
                                             s.message.set("测试版本地数据已重置".into());
                                         }
                                     }

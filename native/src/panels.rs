@@ -418,13 +418,26 @@ fn execution_mode(s: Studio) -> View {
                 Custom => view(),
                 Local => {
                     let models = s.available();
+                    let _ = s.downloads.extra_installed.get();
+                    let extra_packs = crate::packs::installed_extra_packs();
+                    let (has_extra_asr, has_extra_polish, apple_ok) = s.prefs.with(|p| {
+                        let has_asr = extra_packs.iter().any(|e| {
+                            e.kind() == crate::packs::ExtraPackKind::Asr
+                                && e.mode(p) != LocalModelMode::Off
+                        });
+                        let has_pol = extra_packs.iter().any(|e| {
+                            e.kind() == crate::packs::ExtraPackKind::Polish
+                                && e.mode(p) != LocalModelMode::Off
+                        });
+                        (has_asr, has_pol, p.apple_speech_enabled())
+                    });
                     let mut missing = Vec::new();
-                    if !models.speech.contains(&true)
-                        && !s.prefs.with(|p| p.apple_speech_enabled())
-                    {
+                    if !models.speech.contains(&true) && !apple_ok && !has_extra_asr {
                         missing.push("本地语音识别");
                     }
-                    if !models.text_engine || models.polish.iter().all(|m| *m == Model::Missing) {
+                    if !models.text_engine
+                        || (models.polish.iter().all(|m| *m == Model::Missing) && !has_extra_polish)
+                    {
                         missing.push("本地润色模型");
                     }
                     let has_missing = !missing.is_empty();
@@ -551,7 +564,42 @@ pub(crate) fn asr_usage_issue(
     installed: engine::Models,
     usage: Recognition,
 ) -> Option<UsageIssue> {
+    let extra_asr_issue = |local_only: bool| -> Option<Option<UsageIssue>> {
+        let extra_id = p
+            .selection
+            .extra_local_asr
+            .get(&usage)
+            .map(String::as_str)
+            .filter(|s| !s.trim().is_empty())?;
+        if let Some(extra) = crate::packs::find_installed_extra_pack(extra_id)
+            && extra.kind() == crate::packs::ExtraPackKind::Asr
+        {
+            if extra.mode(p) == LocalModelMode::Off {
+                return Some(Some(UsageIssue {
+                    text: format!("{}已关闭，请重新选择或", extra.display_name()),
+                    is_err: false,
+                    action: Some(("前往启用", 1, None)),
+                }));
+            }
+            return Some(None);
+        }
+        Some(Some(UsageIssue {
+            text: if local_only {
+                "当前为纯本地模式，尚未安装对应本地模型（已暂停，不会回落在线）。".into()
+            } else {
+                "所选本地模型已卸载或未启用，请重新选择或".into()
+            },
+            is_err: false,
+            action: Some((if local_only { "前往安装" } else { "管理本地模型" }, 1, None)),
+        }))
+    };
     if p.execution == ExecutionMode::Local {
+        if p.online_asr(usage).ok().flatten().is_some() {
+            return None;
+        }
+        if let Some(res) = extra_asr_issue(true) {
+            return res;
+        }
         let model = p.speech_model(usage);
         let pack = crate::packs::Pack::Speech(model);
         if pack.mode(p) == LocalModelMode::Off || !installed.has(model) {
@@ -566,6 +614,9 @@ pub(crate) fn asr_usage_issue(
     match p.online_asr(usage) {
         Ok(Some(_)) => None,
         Ok(None) => {
+            if let Some(res) = extra_asr_issue(false) {
+                return res;
+            }
             let model = p.speech_model(usage);
             let pack = crate::packs::Pack::Speech(model);
             if pack.mode(p) == LocalModelMode::Off || !installed.has(model) {
@@ -604,18 +655,33 @@ pub(crate) fn asr_usage_issue(
                 });
             }
             if let Some(m) = engine::cloud::models().find(|m| m.id == sel_id) {
+                if p.hidden_builtin_providers.iter().any(|h| h == &m.provider_id) {
+                    return Some(UsageIssue {
+                        text: "这个模型已下线，请重新选择。".into(),
+                        is_err: true,
+                        action: None,
+                    });
+                }
                 let (tab, custom) = provider_tab_for_key(p, &m.provider_id);
                 let name = provider_display_name(p, &m.provider_id);
+                if !p.asr_keys.contains(&m.provider_id) {
+                    return Some(UsageIssue {
+                        text: format!("{name} 还没有填写密钥。"),
+                        is_err: true,
+                        action: Some(("去填写", tab, custom)),
+                    });
+                }
                 return Some(UsageIssue {
-                    text: format!("{name} 还没有填写密钥。"),
-                    is_err: true,
-                    action: Some(("去填写", tab, custom)),
+                    text: format!("{name} 的该识别模型已隐藏或不可用。"),
+                    is_err: false,
+                    action: Some(("前往启用", tab, custom)),
                 });
             }
-            if let Some(ext) = p.extensions.iter().find(|ext| {
+            if let Some((ext, m)) = p.extensions.iter().find_map(|ext| {
                 ext.models
                     .iter()
-                    .any(|m| format!("plugin:{}:{}", ext.id, m.id) == sel_id || m.id == sel_id)
+                    .find(|m| format!("plugin:{}:{}", ext.id, m.id) == sel_id || m.id == sel_id)
+                    .map(|m| (ext, m))
             }) {
                 let key = ext
                     .credential_provider
@@ -623,10 +689,24 @@ pub(crate) fn asr_usage_issue(
                     .unwrap_or(ext.id.as_str());
                 let (tab, custom) = provider_tab_for_key(p, key);
                 let name = provider_display_name(p, key);
+                if !ext.all_keys_saved(&p.asr_keys) {
+                    return Some(UsageIssue {
+                        text: format!("{name} 还没有填写密钥。"),
+                        is_err: true,
+                        action: Some(("去填写", tab, custom)),
+                    });
+                }
+                if !p.asr_visibility.get(&m.id).copied().unwrap_or(true) {
+                    return Some(UsageIssue {
+                        text: format!("{name} 的该识别模型已隐藏或不可用。"),
+                        is_err: false,
+                        action: Some(("前往启用", tab, custom)),
+                    });
+                }
                 return Some(UsageIssue {
-                    text: format!("{name} 还没有填写密钥。"),
+                    text: "这个模型已下线，请重新选择。".into(),
                     is_err: true,
-                    action: Some(("去填写", tab, custom)),
+                    action: None,
                 });
             }
             Some(UsageIssue {
@@ -672,8 +752,21 @@ fn service_usage_issue(p: &Preferences, svc: &application::Service) -> Option<Us
 }
 
 fn polish_usage_issue(p: &Preferences, installed: engine::Models) -> Option<UsageIssue> {
-    let using_local = p.dictation_service().is_none();
-    if using_local {
+    let route = p.dictation_route();
+    if p.execution != ExecutionMode::Local {
+        if let Some(svc) = p.dictation_service() {
+            return service_usage_issue(p, svc);
+        }
+        if let Some(id) = route
+            && !id.is_empty()
+            && id != crate::services::FOLLOW
+        {
+            return Some(UsageIssue {
+                text: "这个模型已下线，请重新选择。".into(),
+                is_err: true,
+                action: None,
+            });
+        }
         if p.execution == ExecutionMode::Cloud {
             return Some(UsageIssue {
                 text: "当前为纯云端模式，请先配置云端大模型。".into(),
@@ -681,51 +774,84 @@ fn polish_usage_issue(p: &Preferences, installed: engine::Models) -> Option<Usag
                 action: None,
             });
         }
-        let pack = crate::packs::Pack::Text(p.selection.local_polish);
-        if installed.local(p.selection.local_polish) == Model::Missing {
-            return Some(UsageIssue {
-                text: if p.execution == ExecutionMode::Local {
-                    "当前为纯本地模式，尚未安装对应本地模型（已暂停，不会回落在线）。".into()
-                } else {
-                    "所选本地模型已卸载或未启用，请重新选择或".into()
-                },
-                is_err: false,
-                action: Some((
-                    if p.execution == ExecutionMode::Local {
-                        "前往安装"
-                    } else {
-                        "管理本地模型"
-                    },
-                    1,
-                    None,
-                )),
-            });
+        if route == Some(crate::services::FOLLOW) {
+            return None;
         }
-        if pack.mode(p) == LocalModelMode::Off {
-            return Some(UsageIssue {
-                text: format!("{}已关闭，请重新选择或", p.selection.local_polish.label()),
-                is_err: false,
-                action: Some(("前往启用", 1, None)),
-            });
-        }
-        if !p.supports_polish_template() {
-            return Some(UsageIssue {
-                text: "本地整理模型只支持「场景感知润色」和「通用润色」模板，当前模板请换用大模型。".into(),
-                is_err: true,
-                action: None,
-            });
-        }
-        return None;
     }
-    if p.execution == ExecutionMode::Local {
+    if let Some(extra_id) = p.extra_local_polish_for(None) {
+        if installed.text_engine
+            && let Some(extra) = crate::packs::find_installed_extra_pack(extra_id)
+            && extra.kind() == crate::packs::ExtraPackKind::Polish
+        {
+            if extra.mode(p) == LocalModelMode::Off {
+                return Some(UsageIssue {
+                    text: format!("{}已关闭，请重新选择或", extra.display_name()),
+                    is_err: false,
+                    action: Some(("前往启用", 1, None)),
+                });
+            }
+            if !p.supports_polish_template() {
+                return Some(UsageIssue {
+                    text: "本地整理模型只支持「场景感知润色」和「通用润色」模板，当前模板请换用大模型。".into(),
+                    is_err: true,
+                    action: None,
+                });
+            }
+            return None;
+        }
         return Some(UsageIssue {
-            text: "当前为纯本地模式，尚未安装对应本地模型（已暂停，不会回落在线）。".into(),
+            text: if p.execution == ExecutionMode::Local {
+                "当前为纯本地模式，尚未安装对应本地模型（已暂停，不会回落在线）。".into()
+            } else {
+                "所选本地模型已卸载或未启用，请重新选择或".into()
+            },
             is_err: false,
-            action: Some(("前往安装", 1, None)),
+            action: Some((
+                if p.execution == ExecutionMode::Local {
+                    "前往安装"
+                } else {
+                    "管理本地模型"
+                },
+                1,
+                None,
+            )),
         });
     }
-    p.dictation_service()
-        .and_then(|svc| service_usage_issue(p, svc))
+    let pack = crate::packs::Pack::Text(p.selection.local_polish);
+    if installed.local(p.selection.local_polish) == Model::Missing {
+        return Some(UsageIssue {
+            text: if p.execution == ExecutionMode::Local {
+                "当前为纯本地模式，尚未安装对应本地模型（已暂停，不会回落在线）。".into()
+            } else {
+                "所选本地模型已卸载或未启用，请重新选择或".into()
+            },
+            is_err: false,
+            action: Some((
+                if p.execution == ExecutionMode::Local {
+                    "前往安装"
+                } else {
+                    "管理本地模型"
+                },
+                1,
+                None,
+            )),
+        });
+    }
+    if pack.mode(p) == LocalModelMode::Off {
+        return Some(UsageIssue {
+            text: format!("{}已关闭，请重新选择或", p.selection.local_polish.label()),
+            is_err: false,
+            action: Some(("前往启用", 1, None)),
+        });
+    }
+    if !p.supports_polish_template() {
+        return Some(UsageIssue {
+            text: "本地整理模型只支持「场景感知润色」和「通用润色」模板，当前模板请换用大模型。".into(),
+            is_err: true,
+            action: None,
+        });
+    }
+    None
 }
 
 fn local_polish_issue(
@@ -733,18 +859,38 @@ fn local_polish_issue(
     installed: engine::Models,
     task: Option<Task>,
 ) -> Option<UsageIssue> {
-    if let Some(extra_id) = p.extra_local_polish_for(task)
-        && let Some(extra) = crate::packs::find_installed_extra_pack(extra_id)
-        && extra.kind() == crate::packs::ExtraPackKind::Polish
-    {
-        if extra.mode(p) == LocalModelMode::Off {
-            return Some(UsageIssue {
-                text: format!("{}已关闭，请重新选择或", extra.display_name()),
-                is_err: false,
-                action: Some(("前往启用", 1, None)),
-            });
+    if let Some(extra_id) = p.extra_local_polish_for(task) {
+        if installed.text_engine
+            && let Some(extra) = crate::packs::find_installed_extra_pack(extra_id)
+            && extra.kind() == crate::packs::ExtraPackKind::Polish
+            && (matches!(task, None | Some(Task::Polish)) || !extra.is_legacy_polish())
+        {
+            if extra.mode(p) == LocalModelMode::Off {
+                return Some(UsageIssue {
+                    text: format!("{}已关闭，请重新选择或", extra.display_name()),
+                    is_err: false,
+                    action: Some(("前往启用", 1, None)),
+                });
+            }
+            return None;
         }
-        return None;
+        return Some(UsageIssue {
+            text: if p.execution == ExecutionMode::Local {
+                "当前为纯本地模式，尚未安装对应本地模型（已暂停，不会回落在线）。".into()
+            } else {
+                "所选本地模型已卸载或未启用，请重新选择或".into()
+            },
+            is_err: false,
+            action: Some((
+                if p.execution == ExecutionMode::Local {
+                    "前往安装"
+                } else {
+                    "管理本地模型"
+                },
+                1,
+                None,
+            )),
+        });
     }
     let local_m = p.local_model(task);
     let pack = crate::packs::Pack::Text(local_m);
@@ -779,6 +925,13 @@ fn local_polish_issue(
 
 fn task_usage_issue(p: &Preferences, installed: engine::Models, task: Task) -> Option<UsageIssue> {
     if p.execution == ExecutionMode::Local {
+        if task == Task::Ask {
+            return Some(UsageIssue {
+                text: "纯本地模式下暂停使用（智能助手需要在线大模型）。".into(),
+                is_err: false,
+                action: None,
+            });
+        }
         return local_polish_issue(p, installed, Some(task));
     }
     let route = p.route(task);
@@ -788,6 +941,13 @@ fn task_usage_issue(p: &Preferences, installed: engine::Models, task: Task) -> O
         && route_id != crate::services::FOLLOW
     {
         if let Some(m) = engine::cloud::translations().find(|m| m.id == route_id) {
+            if p.hidden_builtin_providers.iter().any(|h| h == m.provider) {
+                return Some(UsageIssue {
+                    text: "这个模型已下线，请重新选择。".into(),
+                    is_err: true,
+                    action: None,
+                });
+            }
             let (tab, custom) = provider_tab_for_key(p, m.provider);
             let name = provider_display_name(p, m.provider);
             if !p.asr_keys.contains(m.provider) {
@@ -799,7 +959,7 @@ fn task_usage_issue(p: &Preferences, installed: engine::Models, task: Task) -> O
             }
             if !p.asr_visibility.get(m.id).copied().unwrap_or(true) {
                 return Some(UsageIssue {
-                    text: format!("{name} 的该识别模型已隐藏或不可用。"),
+                    text: format!("{name} 的该模型已隐藏或不可用。"),
                     is_err: false,
                     action: Some(("前往启用", tab, custom)),
                 });
@@ -978,6 +1138,7 @@ fn uses(s: Studio, pro: bool) -> View {
                     )
                     .child(dynamic(move || {
                         let installed = s.installed.get();
+                        let _ = s.downloads.extra_installed.get();
                         let issue = s.prefs.with(|p| asr_usage_issue(p, installed, usage));
                         render_usage_issue(s, issue)
                     }))
@@ -1027,12 +1188,14 @@ fn uses(s: Studio, pro: bool) -> View {
         .child(dropdown(s, Picker::Polish))
         .child(dynamic(move || {
             let installed = s.installed.get();
+            let _ = s.downloads.extra_installed.get();
             let issue = s.prefs.with(|p| polish_usage_issue(p, installed));
             render_usage_issue(s, issue)
         }))
         .child(dropdown(s, Picker::Usage(Task::Optimize)))
         .child(dynamic(move || {
             let installed = s.installed.get();
+            let _ = s.downloads.extra_installed.get();
             let issue = s.prefs.with(|p| task_usage_issue(p, installed, Task::Optimize));
             render_usage_issue(s, issue)
         }))
@@ -1042,6 +1205,7 @@ fn uses(s: Studio, pro: bool) -> View {
                     .child(dropdown(s, Picker::Usage(task)))
                     .child(dynamic(move || {
                         let installed = s.installed.get();
+                        let _ = s.downloads.extra_installed.get();
                         let issue = s.prefs.with(|p| task_usage_issue(p, installed, task));
                         render_usage_issue(s, issue)
                     }))
@@ -1054,6 +1218,7 @@ fn uses(s: Studio, pro: bool) -> View {
         )))
         .child(dynamic(move || {
             let installed = s.installed.get();
+            let _ = s.downloads.extra_installed.get();
             let issue = s.prefs.with(|p| task_usage_issue(p, installed, Task::Translate));
             render_usage_issue(s, issue)
         }))

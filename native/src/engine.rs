@@ -4586,6 +4586,19 @@ struct ModelProcess {
     id: u64,
 }
 
+impl Drop for ModelProcess {
+    fn drop(&mut self) {
+        let _ = self.process.start_kill();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while std::time::Instant::now() < deadline {
+            match self.process.try_wait() {
+                Ok(Some(_)) | Err(_) => break,
+                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(15)),
+            }
+        }
+    }
+}
+
 struct LocalModel<'a> {
     lease: tokio::sync::OwnedMutexGuard<Option<ModelProcess>>,
     cancel: &'a crate::cancellation::CancellationFlag,

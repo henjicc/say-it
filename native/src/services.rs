@@ -975,34 +975,59 @@ impl Preferences {
                         && matches!(usage, Recognition::Dictation | Recognition::Captions)
                         && crate::engine::cloud::is_apple_speech_id(id)
                 });
-                if let Some(speech) = SpeechModel::ALL
+                let extra_packs = crate::packs::installed_extra_packs();
+                let builtin_speech = SpeechModel::ALL
                     .into_iter()
-                    .find(|&model| models.has(model))
-                {
-                    for usage in [
-                        Recognition::Dictation,
-                        Recognition::Captions,
-                        Recognition::Recording,
-                        Recognition::File,
-                    ] {
-                        let has_active_extra = self
+                    .find(|&model| models.has(model));
+                for usage in [
+                    Recognition::Dictation,
+                    Recognition::Captions,
+                    Recognition::Recording,
+                    Recognition::File,
+                ] {
+                    if apple_ok
+                        && matches!(usage, Recognition::Dictation | Recognition::Captions)
+                        && self
                             .selection
-                            .extra_local_asr
+                            .online_asr
                             .get(&usage)
-                            .map(String::as_str)
-                            .filter(|s| !s.trim().is_empty())
-                            .and_then(crate::packs::find_installed_extra_pack)
-                            .is_some_and(|extra| {
-                                extra.kind() == crate::packs::ExtraPackKind::Asr
-                                    && extra.mode(self) != crate::application::LocalModelMode::Off
-                            });
-                        if !has_active_extra && !models.has(self.speech_model(usage)) {
-                            self.select_local_asr(usage, speech);
-                        }
+                            .is_some_and(|id| crate::engine::cloud::is_apple_speech_id(id))
+                    {
+                        self.selection.extra_local_asr.remove(&usage);
+                        continue;
                     }
-                } else if apple_ok {
-                    // macOS 下未安装本地模型包时仅对实时槽位回落系统内置 Apple Speech（不支持录音与文件转写）。
-                    for usage in [Recognition::Dictation, Recognition::Captions] {
+                    let has_active_extra = self
+                        .selection
+                        .extra_local_asr
+                        .get(&usage)
+                        .map(String::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                        .and_then(crate::packs::find_installed_extra_pack)
+                        .is_some_and(|extra| {
+                            extra.kind() == crate::packs::ExtraPackKind::Asr
+                                && extra.mode(self) != crate::application::LocalModelMode::Off
+                                && extra.supports_scene(usage)
+                        });
+                    if has_active_extra {
+                        self.selection.online_asr.remove(&usage);
+                        continue;
+                    }
+                    if models.has(self.speech_model(usage)) {
+                        self.selection.extra_local_asr.remove(&usage);
+                        continue;
+                    }
+                    if let Some(speech) = builtin_speech {
+                        self.select_local_asr(usage, speech);
+                    } else if let Some(extra) = extra_packs.iter().find(|e| {
+                        e.kind() == crate::packs::ExtraPackKind::Asr
+                            && e.mode(self) != crate::application::LocalModelMode::Off
+                            && e.supports_scene(usage)
+                    }) {
+                        self.select_extra_local_asr(usage, extra.manifest.id.clone());
+                    } else if apple_ok
+                        && matches!(usage, Recognition::Dictation | Recognition::Captions)
+                    {
+                        self.selection.extra_local_asr.remove(&usage);
                         self.selection.online_asr.insert(
                             usage,
                             crate::engine::cloud::APPLE_SPEECH_MODEL_ID.to_owned(),
@@ -1017,17 +1042,69 @@ impl Preferences {
                         .into_iter()
                         .find(|&m| models.local(m) == engine::Model::Legacy)
                 });
-                if models.local(self.selection.local_polish) == engine::Model::Missing
-                    && let Some(model) = polish
-                {
-                    self.selection.local_polish = model;
+                let extra_current_polish = models
+                    .text_engine
+                    .then(|| {
+                        extra_packs
+                            .iter()
+                            .find(|e| {
+                                e.kind() == crate::packs::ExtraPackKind::Polish
+                                    && !e.is_legacy_polish()
+                                    && e.mode(self) != crate::application::LocalModelMode::Off
+                            })
+                            .map(|e| e.manifest.id.clone())
+                    })
+                    .flatten();
+                let extra_any_polish = extra_current_polish.clone().or_else(|| {
+                    models
+                        .text_engine
+                        .then(|| {
+                            extra_packs
+                                .iter()
+                                .find(|e| {
+                                    e.kind() == crate::packs::ExtraPackKind::Polish
+                                        && e.mode(self) != crate::application::LocalModelMode::Off
+                                })
+                                .map(|e| e.manifest.id.clone())
+                        })
+                        .flatten()
+                });
+                let has_active_extra_polish = |p: &Self, key: &str, require_current: bool| {
+                    models.text_engine
+                        && p.selection
+                            .extra_local_polish_for(key)
+                            .and_then(crate::packs::find_installed_extra_pack)
+                            .is_some_and(|e| {
+                                e.kind() == crate::packs::ExtraPackKind::Polish
+                                    && e.mode(p) != crate::application::LocalModelMode::Off
+                                    && (!require_current || !e.is_legacy_polish())
+                            })
+                };
+                if !has_active_extra_polish(self, DICTATION_POLISH, false) {
+                    if models.local(self.selection.local_polish) != engine::Model::Missing {
+                        self.selection.extra_local_polish.remove(DICTATION_POLISH);
+                    } else if let Some(model) = polish {
+                        self.selection.extra_local_polish.remove(DICTATION_POLISH);
+                        self.selection.local_polish = model;
+                    } else if let Some(extra_id) = extra_any_polish.clone() {
+                        self.selection
+                            .extra_local_polish
+                            .insert(DICTATION_POLISH.into(), extra_id);
+                    }
                 }
                 self.selection.caption_route = None;
                 self.selection.shared_translation = false;
-                if models.local(self.subtitle_model()) != engine::Model::Current
-                    && current.is_some()
-                {
-                    self.selection.caption_model = current;
+                if !has_active_extra_polish(self, "字幕翻译", true) {
+                    if models.local(self.subtitle_model()) == engine::Model::Current {
+                        self.selection.extra_local_polish.remove("字幕翻译");
+                    } else if current.is_some() {
+                        self.selection.extra_local_polish.remove("字幕翻译");
+                        self.selection.caption_model = current;
+                    } else if let Some(extra_id) = extra_current_polish.clone() {
+                        self.selection
+                            .extra_local_polish
+                            .insert("字幕翻译".into(), extra_id);
+                    }
                 }
                 for task in [
                     Task::Edit,
@@ -1036,20 +1113,34 @@ impl Preferences {
                     Task::Polish,
                     Task::Optimize,
                 ] {
+                    let require_current = task != Task::Polish;
+                    if has_active_extra_polish(self, task.usage(), require_current) {
+                        continue;
+                    }
                     let available = models.local(self.local_model(Some(task)));
                     let fallback = if task == Task::Polish {
                         polish
                     } else {
                         current
                     };
-                    if !matches!(
+                    if matches!(
                         (available, task),
                         (engine::Model::Current, _) | (engine::Model::Legacy, Task::Polish)
-                    ) && let Some(model) = fallback
-                    {
+                    ) {
+                        self.selection.extra_local_polish.remove(task.usage());
+                    } else if let Some(model) = fallback {
+                        self.selection.extra_local_polish.remove(task.usage());
                         self.selection
                             .assistant_models
                             .insert(task.usage().into(), model);
+                    } else if let Some(extra_id) = if task == Task::Polish {
+                        extra_any_polish.clone()
+                    } else {
+                        extra_current_polish.clone()
+                    } {
+                        self.selection
+                            .extra_local_polish
+                            .insert(task.usage().into(), extra_id);
                     }
                 }
             }

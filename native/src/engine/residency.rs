@@ -175,9 +175,84 @@ static LIVE_RECOMMENDATION: LazyLock<Mutex<(Option<Instant>, Recommendation)>> =
     LazyLock::new(|| Mutex::new((None, Recommendation::default())));
 static RELEASE: Mutex<Vec<Package>> = Mutex::new(Vec::new());
 static EXTRA_RELEASE: LazyLock<Mutex<Vec<String>>> = LazyLock::new(Default::default);
+static SUSPENDED_PACKS: LazyLock<Mutex<HashMap<String, usize>>> = LazyLock::new(Default::default);
 static RELEASE_ACKS: LazyLock<Mutex<Vec<std::sync::mpsc::SyncSender<()>>>> =
     LazyLock::new(Default::default);
 static WAKE: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+fn is_pack_suspended(id: &str) -> bool {
+    SUSPENDED_PACKS
+        .lock()
+        .ok()
+        .is_some_and(|m| m.get(id).copied().unwrap_or(0) > 0)
+}
+
+pub(crate) struct SuspendPackGuard {
+    id: String,
+}
+
+impl Drop for SuspendPackGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = SUSPENDED_PACKS.lock() {
+            if let Some(cnt) = map.get_mut(&self.id) {
+                if *cnt <= 1 {
+                    map.remove(&self.id);
+                } else {
+                    *cnt -= 1;
+                }
+            }
+        }
+        WAKE.notify_one();
+    }
+}
+
+/// 在卸载或覆盖重装本地模型包期间挂起该模型包的常驻预热并同步释放其权重句柄与子进程，
+/// 防止后台 `residency::watch` 在删除/重命名前重新打开权重文件导致 Windows 文件锁失败。
+pub(crate) fn suspend_pack_blocking(plugin_id: &str) -> SuspendPackGuard {
+    if let Ok(mut map) = SUSPENDED_PACKS.lock() {
+        *map.entry(plugin_id.to_owned()).or_insert(0) += 1;
+    }
+    let builtin = Package::ALL
+        .into_iter()
+        .find(|p| p.manifest().id == plugin_id);
+    if let Some(pack) = builtin {
+        match pack {
+            Package::Text(_) => TEXT.select(None),
+            _ => recognition::release_one(pack),
+        }
+    } else {
+        recognition::release_extra(plugin_id);
+        if let Some(extra) = crate::packs::find_installed_extra_pack(plugin_id)
+            && extra.kind() == crate::packs::ExtraPackKind::Polish
+            && let Ok(file) = extra.model_file()
+            && TEXT.loaded(&file).is_some()
+        {
+            TEXT.select(None);
+        }
+    }
+    if let Ok(mut ready) = READY.lock() {
+        ready.retain(|entry| entry != plugin_id);
+    }
+    if let Ok(mut guard) = EXTRA_STATUSES.lock() {
+        guard.remove(plugin_id);
+    }
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    if let Some(pack) = builtin {
+        if let Ok(mut queue) = RELEASE.lock() {
+            queue.push(pack);
+        }
+    } else if let Ok(mut queue) = EXTRA_RELEASE.lock() {
+        queue.push(plugin_id.to_owned());
+    }
+    if let Ok(mut acks) = RELEASE_ACKS.lock() {
+        acks.push(tx);
+    }
+    WAKE.notify_one();
+    let _ = rx.recv_timeout(Duration::from_secs(2));
+    SuspendPackGuard {
+        id: plugin_id.to_owned(),
+    }
+}
 
 pub(crate) fn failure_reason(pack: Package) -> Option<String> {
     FAIL_REASONS
@@ -997,7 +1072,8 @@ pub(crate) fn watch(s: Studio) {
                 || !RELEASE.lock().expect("释放队列锁").is_empty()
                 || !EXTRA_RELEASE.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
             let busy = s.busy.try_get().flatten().is_some()
-                || s.downloads.try_any_active();
+                || s.downloads.try_any_active()
+                || s.plugins.busy.try_get() == Some(true);
             if busy && !pending_release {
                 continue;
             }
@@ -1006,13 +1082,18 @@ pub(crate) fn watch(s: Studio) {
             };
             // 主窗口隐藏到托盘不驱逐 auto 驻留模型（对齐主分支 model_residency.rs）。
             let auto = true;
-            let (prefs, wanted) = s
+            let (prefs, mut wanted) = s
                 .prefs
                 .with_untracked(|p| (p.clone(), targets(p, installed, auto)));
+            wanted.retain(|w| !is_pack_suspended(&w.manifest().id));
+            let ack_batch = std::mem::take(
+                &mut *RELEASE_ACKS.lock().unwrap_or_else(|e| e.into_inner()),
+            );
             let extra_releases = std::mem::take(
                 &mut *EXTRA_RELEASE.lock().unwrap_or_else(|e| e.into_inner()),
             );
-            let extras = active_extra_packs(&prefs);
+            let mut extras = active_extra_packs(&prefs);
+            extras.retain(|e| !is_pack_suspended(&e.manifest.id));
             let has_extra_polish = extras
                 .iter()
                 .any(|e| e.kind() == crate::packs::ExtraPackKind::Polish);
@@ -1021,9 +1102,7 @@ pub(crate) fn watch(s: Studio) {
                 || !extra_status_snapshot().is_empty();
             if wanted.is_empty() && plan.selected.is_empty() && !has_extra {
                 RELEASE.lock().expect("释放队列锁").clear();
-                for tx in std::mem::take(
-                    &mut *RELEASE_ACKS.lock().unwrap_or_else(|e| e.into_inner()),
-                ) {
+                for tx in ack_batch {
                     let _ = tx.try_send(());
                 }
                 continue;
@@ -1051,9 +1130,7 @@ pub(crate) fn watch(s: Studio) {
                     done = &mut work => break done,
                 }
             };
-            for tx in std::mem::take(
-                &mut *RELEASE_ACKS.lock().unwrap_or_else(|e| e.into_inner()),
-            ) {
+            for tx in ack_batch {
                 let _ = tx.try_send(());
             }
             match result {

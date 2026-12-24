@@ -251,7 +251,7 @@ pub struct Manager {
     installed: Signal<Vec<Connector>>,
     catalog: Signal<Vec<Connector>>,
     pub(crate) errors: Signal<Vec<String>>,
-    catalog_error: Signal<String>,
+    pub(crate) catalog_error: Signal<String>,
     refreshing: Signal<bool>,
     cancel: Stored<Arc<crate::cancellation::CancellationFlag>>,
     pending: Stored<Option<Pending>>,
@@ -2917,34 +2917,39 @@ pub fn dialog(s: Studio) -> View {
                     }
                     SubmitAction::LocalModelInstall { id, pkg } => {
                         installing.set(true);
-                        if let Some(pack) = crate::packs::Pack::ALL
-                            .into_iter()
-                            .find(|p| p.manifest().id == id)
-                        {
-                            // 在后台释放可能占用的本机常驻权重句柄后再解包覆盖，避免 Windows rename 因句柄占用失败。
-                            let mgr = manager;
-                            spawn(async move {
-                                let _ = nsh_core::element::blocking(move || {
-                                    crate::engine::residency::release_pack_blocking(pack);
-                                })
-                                .await;
-                                let mut waited = 0u32;
-                                while mgr.busy.get_untracked() && !s.exiting.get() && waited < 200 {
-                                    timer(std::time::Duration::from_millis(50)).await;
-                                    waited += 1;
+                        // 在整个解包覆盖周期内挂起该模型包驻留并同步释放句柄，避免后台调度重加载导致 Windows 文件锁失败。
+                        let mgr = manager;
+                        spawn(async move {
+                            let suspend_guard = nsh_core::element::blocking(move || {
+                                crate::engine::residency::suspend_pack_blocking(&id)
+                            })
+                            .await
+                            .ok();
+                            let mut waited = 0u32;
+                            while mgr.busy.get_untracked() && !s.exiting.get() && waited < 200 {
+                                timer(std::time::Duration::from_millis(50)).await;
+                                waited += 1;
+                            }
+                            if s.exiting.get() || !mgr.try_dispatch(pkg) {
+                                drop(suspend_guard);
+                                installing.try_set(false);
+                                if !s.exiting.get() {
+                                    let _ = failed_error
+                                        .try_set(Some("插件管理正忙，请稍后重试安装。".into()));
                                 }
-                                if s.exiting.get() || !mgr.try_dispatch(pkg) {
-                                    installing.try_set(false);
-                                    if !s.exiting.get() {
-                                        let _ = failed_error
-                                            .try_set(Some("插件管理正忙，请稍后重试安装。".into()));
-                                    }
-                                }
-                            });
-                        } else if !manager.try_dispatch(pkg) {
-                            installing.set(false);
-                            failed_error.set(Some("插件管理正忙，请稍后重试安装。".into()));
-                        }
+                                return;
+                            }
+                            // 保持挂起守卫直至本次插件解包流程结束再恢复驻留调度。
+                            let mut install_waited = 0u32;
+                            while mgr.busy.try_get() == Some(true)
+                                && !s.exiting.get()
+                                && install_waited < 6000
+                            {
+                                timer(std::time::Duration::from_millis(50)).await;
+                                install_waited += 1;
+                            }
+                            drop(suspend_guard);
+                        });
                     }
                     SubmitAction::DeferredAction(ext, act) if act == "openLogin" => {
                         close();

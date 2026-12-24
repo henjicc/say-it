@@ -979,13 +979,12 @@ fn llm_group(
             } else {
                 None
             };
-            let exists = if id.starts_with("llm-") {
-                cp.is_some()
-            } else {
-                cp.is_some()
-                    || services::official_llm_endpoint(adp).is_some()
-                    || matches!(id, "bailian" | "volcengine" | "siliconflow")
-            };
+            let is_builtin = cloud::PROVIDERS.iter().any(|(pid, _)| *pid == id);
+            let exists = cp.is_some()
+                || (is_builtin
+                    && !p.hidden_builtin_providers.iter().any(|h| h == id)
+                    && (services::official_llm_endpoint(adp).is_some()
+                        || matches!(id, "bailian" | "volcengine" | "siliconflow")));
             (exists, ep, acc, ws)
         };
         let (exists, ep, acc, ws) =

@@ -1178,17 +1178,29 @@ impl Studio {
         if self.message.with_untracked(String::is_empty) {
             match mode {
                 crate::application::ExecutionMode::Local => {
+                    let extra_packs = crate::packs::installed_extra_packs();
+                    let (has_extra_asr, has_extra_polish, apple_ok) =
+                        self.prefs.with_untracked(|p| {
+                            let has_asr = extra_packs.iter().any(|e| {
+                                e.kind() == crate::packs::ExtraPackKind::Asr
+                                    && e.mode(p) != crate::application::LocalModelMode::Off
+                            });
+                            let has_pol = extra_packs.iter().any(|e| {
+                                e.kind() == crate::packs::ExtraPackKind::Polish
+                                    && e.mode(p) != crate::application::LocalModelMode::Off
+                            });
+                            (has_asr, has_pol, p.apple_speech_enabled())
+                        });
                     let mut missing = Vec::new();
-                    if !models.speech.contains(&true)
-                        && !self.prefs.with_untracked(|p| p.apple_speech_enabled())
-                    {
+                    if !models.speech.contains(&true) && !apple_ok && !has_extra_asr {
                         missing.push("本地语音识别");
                     }
                     if !models.text_engine
-                        || models
+                        || (models
                             .polish
                             .iter()
                             .all(|m| *m == crate::engine::Model::Missing)
+                            && !has_extra_polish)
                     {
                         missing.push("本地润色模型");
                     }

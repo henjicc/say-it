@@ -539,9 +539,10 @@ fn extra_mode_control(
             if next == LocalModelMode::OnDemand {
                 p.local_model_modes.remove(&key);
             } else {
-                p.local_model_modes.insert(key, next);
+                p.local_model_modes.insert(key.clone(), next);
             }
         });
+        crate::engine::residency::mode_changed_extra(&key, next, false);
     };
     let hints = [
         "停用该模型，不出现在可用模型列表中",

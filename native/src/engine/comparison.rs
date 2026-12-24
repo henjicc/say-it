@@ -152,7 +152,36 @@ impl Job {
                         ))?;
                         continue;
                     }
+                    prefs.selection.extra_local_asr.remove(&usage);
                     prefs.selection.recognition.insert(usage, local_model);
+                    match recognition::Session::prepare(&prefs, usage, self.cancel.clone())
+                        .and_then(|open| open())
+                    {
+                        Ok(session) => {
+                            let active_status = if matches!(self.source, Source::File(..)) {
+                                CompareStatus::Recognizing
+                            } else {
+                                CompareStatus::Streaming
+                            };
+                            self.send(Event::Compared(
+                                key.clone(),
+                                Compared::Status(active_status),
+                            ))?;
+                            sessions.push((key.clone(), CompareSession::Local(session)));
+                        }
+                        Err(e) => self.send(Event::Compared(key.clone(), Compared::Error(e)))?,
+                    }
+                } else if let Some(extra) = crate::packs::find_installed_extra_pack(key)
+                    .filter(|e| e.kind() == crate::packs::ExtraPackKind::Asr)
+                {
+                    if self.settings.execution == crate::application::ExecutionMode::Cloud {
+                        self.send(Event::Compared(
+                            key.clone(),
+                            Compared::Error("纯云端模式下已暂停本地模型".into()),
+                        ))?;
+                        continue;
+                    }
+                    prefs.select_extra_local_asr(usage, extra.manifest.id);
                     match recognition::Session::prepare(&prefs, usage, self.cancel.clone())
                         .and_then(|open| open())
                     {
