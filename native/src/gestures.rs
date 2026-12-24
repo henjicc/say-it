@@ -414,7 +414,7 @@ async fn handle(s: Studio, event: Trigger) {
             return;
         }
     }
-    if s.audio_busy_untracked() {
+    if s.audio_busy_untracked() && !s.is_dev_smart_test_untracked() {
         // 其他音频任务（实时字幕/会议录音/同传/助手语音/音频调校等）占用期间，无论常驻球是否开启，都在光标旁弹出临时忙碌球提示。
         crate::orb::show_busy_at(s, orb_pos);
         return;

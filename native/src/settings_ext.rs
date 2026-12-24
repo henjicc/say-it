@@ -1537,6 +1537,7 @@ fn migration_blocker(s: Studio) -> Option<&'static str> {
         }
     };
     if s.busy.get_untracked().is_some()
+        || s.file_busy.get_untracked().is_some()
         || s.downloads.any_active_untracked()
         || s.plugins.busy.get_untracked()
         || s.broadcast.busy.get_untracked()
@@ -2969,6 +2970,7 @@ fn install_downloaded_update(s: Studio) {
     }
     #[cfg(windows)]
     if s.audio_busy_untracked()
+        || s.file_busy.get_untracked().is_some()
         || s.downloads.any_active_untracked()
         || s.plugins.busy.get_untracked()
         || s.broadcast.busy.get_untracked()

@@ -1404,13 +1404,8 @@ pub fn assistant(
                         .unwrap_or_default();
                     let selected = if !uia_selected.trim().is_empty() {
                         uia_selected
-                    } else if worker_cancel.load(Ordering::Acquire)
-                        || job_cancel.load(Ordering::Acquire)
-                    {
-                        String::new()
                     } else {
-                        capture_selection_via_clipboard(target, &worker_cancel)
-                            .unwrap_or_default()
+                        String::new()
                     };
                     (false, selected)
                 })
@@ -1542,7 +1537,19 @@ pub fn assistant(
     if !has_uia_editable_selection && !has_prior_anchor {
         let initial_clip = capture_selection_via_clipboard(target, &job.cancel);
         let reselect_prev = (initial_clip.is_none() && check_editable)
-            .then(|| previous.as_ref().filter(|p| p.target.same_window(target)))
+            .then(|| {
+                previous.as_ref().filter(|p| {
+                    p.target.same_window(target) && {
+                        let steps = p
+                            .text
+                            .replace("\r\n", "\n")
+                            .replace('\r', "\n")
+                            .chars()
+                            .count();
+                        steps > 0 && steps <= 1000
+                    }
+                })
+            })
             .flatten();
         if initial_clip.is_none() && reselect_prev.is_none() {
             return Err(NO_SELECTION.into());
@@ -1564,6 +1571,11 @@ pub fn assistant(
         } else if let Some(prev) = reselect_prev {
             // 说完松开修饰键后再回选上次输入，避免与按住说话热键冲突；失败或内容不符时仅在仍属原窗口时收拢选区。
             if !Target::foreground().is_some_and(|now| now.same_window(target)) {
+                return Err(MOVED.into());
+            }
+            if let Ok((recheck, _)) = probe_target_uia(target)
+                && (recheck.is_sensitive || recheck.editable == Some(false))
+            {
                 return Err(MOVED.into());
             }
             let expected = prev.text.replace("\r\n", "\n").replace('\r', "\n");
@@ -1622,12 +1634,10 @@ pub fn assistant(
             job.tx
                 .send(Event::Processing(engine::Stage::Output))
                 .map_err(|e| e.to_string())?;
-            if deliver_or_fallback(&job, target, delivered, false)? {
-                if track {
-                    remember(&job, target, None, delivered)?;
-                }
-                return Ok(Event::Complete(Ok(result)));
+            if deliver_or_fallback(&job, target, delivered, false)? && track {
+                remember(&job, target, None, delivered)?;
             }
+            return Ok(Event::Complete(Ok(result)));
         }
         let screen =
             crate::context::screen_target_from_hwnd(target.window as isize, current_cursor_pos());
@@ -3570,9 +3580,12 @@ impl Origin {
 }
 
 pub fn start_external(s: Studio, target: Target, origin: Origin) {
+    let can_start = s.busy.get_untracked().is_none()
+        || (!matches!(origin, Origin::Assistant(_) | Origin::DockAsk)
+            && s.is_dev_smart_test_untracked());
     if !s.preview
         && !s.exiting.get()
-        && s.busy.get_untracked().is_none()
+        && can_start
         && s.recording_key.get_untracked().is_none()
         && s.modal.get_untracked() != Some(crate::onboarding::DIALOG)
         && !s.prefs.with_untracked(|p| p.needs_setup)
@@ -3748,7 +3761,9 @@ fn trigger_with_profile(s: Studio, target: Option<Target>, profile_id: Option<St
     if s.preview || s.exiting.get() {
         return;
     }
-    if let Some((page, activity)) = s.busy.get_untracked() {
+    if let Some((page, activity)) = s.busy.get_untracked()
+        && !s.is_dev_smart_test_untracked()
+    {
         if activity == Activity::Mic
             && (page == Page::Dictation
                 || (page == Page::Assistant && !s.interpreting.active.get_untracked()))
@@ -3772,7 +3787,10 @@ fn trigger_with_profile(s: Studio, target: Option<Target>, profile_id: Option<St
         && s.modal.get_untracked().is_none();
     if use_inline_trial {
         toggle_dictation(s);
-        if s.busy.get_untracked().is_none() {
+        if !matches!(
+            s.busy.get_untracked(),
+            Some((Page::Dictation, Activity::Mic | Activity::Preparing))
+        ) {
             s.active_profile_id.replace(None);
         }
     } else if s.modal.get_untracked() != Some(crate::onboarding::DIALOG) {
@@ -3782,7 +3800,10 @@ fn trigger_with_profile(s: Studio, target: Option<Target>, profile_id: Option<St
             focus: 0,
         });
         start_external(s, resolved, Origin::Shortcut);
-        if s.busy.get_untracked().is_none() {
+        if !matches!(
+            s.busy.get_untracked(),
+            Some((Page::Dictation, Activity::Mic | Activity::Preparing))
+        ) {
             s.active_profile_id.replace(None);
         }
     } else {

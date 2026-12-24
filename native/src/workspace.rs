@@ -135,7 +135,7 @@ pub fn workspace(s: Studio) -> View {
             if sayit_paths.is_empty() {
                 return;
             }
-            if s.busy.get_untracked().is_some() {
+            if s.busy.get_untracked().is_some() || s.file_busy.get_untracked().is_some() {
                 s.message.set("请先结束当前任务后再安装 .sayit 包".into());
                 return;
             }
@@ -994,6 +994,7 @@ fn workspace_body(
                                                         Activity::File | Activity::Processing
                                                     ))
                                                 )
+                                                && s.file_busy.get() != Some(Transcript)
                                             || page == Dictation && idle
                                             || page == Transcript
                                                 && selected == 0
@@ -2062,6 +2063,7 @@ fn notice(s: Studio) -> AnyElement {
             .busy
             .get()
             .filter(|(p, _)| *p != s.page.get() || s.layout.get() == Layout::Single);
+        let active_file = s.file_busy.get().filter(|p| *p != s.page.get());
         view()
             .flex_none()
             .flex_col()
@@ -2144,6 +2146,32 @@ fn notice(s: Studio) -> AnyElement {
                             )
                             .disabled(matches!(kind, Activity::Preparing | Activity::Saving)),
                         ),
+                )
+            })
+            .when_some(active_file, |v, page| {
+                v.child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(12.))
+                        .px(px(12.))
+                        .bg(rgb(t.soft))
+                        .child(
+                            action(page.name(), move || s.go(page))
+                                .px(px(4.))
+                                .tooltip(line(page.name(), 12., t.fg))
+                                .child(icon(page, t.accent, 16.)),
+                        )
+                        .child(
+                            text(move || crate::i18n::t(&s.file_status.get()).into_owned())
+                                .font_family(FONT)
+                                .min_w(px(0.))
+                                .flex_1()
+                                .truncate()
+                                .text_size(px(13.))
+                                .text_color(rgb(t.fg)),
+                        )
+                        .child(button("取消", false, move || s.stop_file())),
                 )
             })
     })
@@ -2987,7 +3015,7 @@ fn stage(s: Studio, page: Page, inline: bool, tab: usize) -> View {
                 .child(empty_media(s, page, tab))
                 .child(meeting_bar(s));
         }
-        if s.busy.get() == Some((page, Activity::File))
+        if (s.busy.get() == Some((page, Activity::File)) || s.file_busy.get() == Some(page))
             && (matches!(tab, 0 | 7) || page == Transcript)
         {
             return demo::weave(
@@ -3005,6 +3033,7 @@ fn stage(s: Studio, page: Page, inline: bool, tab: usize) -> View {
                 .busy
                 .get()
                 .is_some_and(|(p, a)| p == page && a != Activity::Processing)
+            && s.file_busy.get() != Some(Transcript)
             && !doc.track().is_empty()
         {
             return transcript::dialogue(s, inline);
@@ -3016,6 +3045,7 @@ fn stage(s: Studio, page: Page, inline: bool, tab: usize) -> View {
                 .busy
                 .get()
                 .is_some_and(|(p, a)| p == Captions && a != Activity::Processing)
+            && s.file_busy.get() != Some(Captions)
         {
             let editor = crate::timeline::workbench(s, doc, tab, inline);
             return if s.layout.get() == Layout::Pro {

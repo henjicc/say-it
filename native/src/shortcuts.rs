@@ -1745,7 +1745,9 @@ fn start_win_hotkey_task(s: Studio) {
                     if s.answer.with(|c| c.stop_voice_from_hotkey(s, false)) {
                         continue;
                     }
-                    if let Some((owner, activity)) = s.busy.get_untracked() {
+                    if let Some((owner, activity)) = s.busy.get_untracked()
+                        && !s.is_dev_smart_test_untracked()
+                    {
                         if activity == Activity::Mic
                             && (owner == Page::Dictation
                                 || (owner == Page::Assistant
@@ -1755,7 +1757,9 @@ fn start_win_hotkey_task(s: Studio) {
                         }
                         continue;
                     }
-                    if s.answer.with(|c| c.hotkey_follows_up()) {
+                    if !s.is_dev_smart_test_untracked()
+                        && s.answer.with(|c| c.hotkey_follows_up())
+                    {
                         match s.answer.with(|c| c.prepare_voice_from_hotkey(s)) {
                             Ok(true) => s.start(Page::Assistant, engine::Source::Live),
                             Ok(false) => {}
@@ -2014,7 +2018,9 @@ pub fn bind(s: Studio, global: bool) {
                                 if s.answer.with(|c| c.stop_voice_from_hotkey(s, false)) {
                                     continue;
                                 }
-                                if let Some((owner, activity)) = s.busy.get_untracked() {
+                                if let Some((owner, activity)) = s.busy.get_untracked()
+                                    && !s.is_dev_smart_test_untracked()
+                                {
                                     if activity == Activity::Mic
                                         && (owner == Page::Dictation
                                             || (owner == Page::Assistant
@@ -2024,7 +2030,9 @@ pub fn bind(s: Studio, global: bool) {
                                     }
                                     continue;
                                 }
-                                if s.answer.with(|c| c.hotkey_follows_up()) {
+                                if !s.is_dev_smart_test_untracked()
+                                    && s.answer.with(|c| c.hotkey_follows_up())
+                                {
                                     match s.answer.with(|c| c.prepare_voice_from_hotkey(s)) {
                                         Ok(true) => s.start(Page::Assistant, engine::Source::Live),
                                         Ok(false) => {}

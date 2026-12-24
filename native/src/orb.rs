@@ -822,7 +822,7 @@ fn handle_action(s: Studio, action: OrbAction) {
         OrbAction::Click(OrbClickAction::Activate) => {
             mark_orb_interaction();
             crate::orb_menu::hide();
-            if s.audio_busy_untracked() {
+            if s.audio_busy_untracked() && !s.is_dev_smart_test_untracked() {
                 show_busy_feedback(s);
                 return;
             }
@@ -855,7 +855,9 @@ fn handle_action(s: Studio, action: OrbAction) {
                 } else {
                     None
                 };
-                if s.exiting.get() || s.audio_busy_untracked() {
+                if s.exiting.get()
+                    || (s.audio_busy_untracked() && !s.is_dev_smart_test_untracked())
+                {
                     if !s.exiting.get() {
                         show_busy_feedback(s);
                     }
@@ -881,7 +883,9 @@ fn handle_action(s: Studio, action: OrbAction) {
                 } else {
                     initial_target
                 };
-                if s.exiting.get() || s.audio_busy_untracked() {
+                if s.exiting.get()
+                    || (s.audio_busy_untracked() && !s.is_dev_smart_test_untracked())
+                {
                     if !s.exiting.get() {
                         show_busy_feedback(s);
                     }

@@ -352,8 +352,8 @@ fn studio_window(s: Studio) {
 fn toggle_dictation(s: Studio) {
     match s.busy.get_untracked() {
         Some((Page::Dictation, Activity::Mic)) => s.stop(),
-        Some(_) => studio_window(s),
-        None => {
+        Some(_) if !s.is_dev_smart_test_untracked() => studio_window(s),
+        _ => {
             if !s.try_go(Page::Dictation) {
                 return;
             }

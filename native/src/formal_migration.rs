@@ -2,7 +2,8 @@ use crate::application::{Preferences, Recognition};
 use serde_json::{Map, Value};
 use std::path::PathBuf;
 
-const MARKER: &str = "formal_preferences_import_v17";
+const MARKER: &str = "formal_preferences_import_v18";
+const PRIVACY_POLISH_V18_IMPORTED: &str = "formal_preferences_import_privacy_polish_v18";
 const PROFILES_RULES_V17_IMPORTED: &str = "formal_preferences_import_profiles_rules_v17";
 const CONTEXT_BLOCKED_V16_IMPORTED: &str = "formal_preferences_import_context_blocked_v16";
 const INJECT_METHOD_V15_IMPORTED: &str = "formal_preferences_import_inject_method_v15";
@@ -27,6 +28,8 @@ pub(crate) fn import_once(
         nsh_core::storage::Storage::get_item(CONTEXT_BLOCKED_V16_IMPORTED).is_none();
     let import_v17 =
         nsh_core::storage::Storage::get_item(PROFILES_RULES_V17_IMPORTED).is_none();
+    let import_v18 =
+        nsh_core::storage::Storage::get_item(PRIVACY_POLISH_V18_IMPORTED).is_none();
     let Some(state) = read_formal_state()? else {
         // 从未安装正式版的早期测试版 Windows 老用户：若本地配置曾落盘为 paste=false，一次性恢复默认粘贴模式。
         if import_inject_method_v15
@@ -70,6 +73,9 @@ pub(crate) fn import_once(
     if import_v17 {
         copy_v17_backfill(&mut target, &current_value, &fresh_value, &state);
     }
+    if import_v18 {
+        copy_v18_privacy_polish_and_assistant(&mut target, &current_value, &fresh_value, &state);
+    }
     let mut imported: Preferences =
         serde_json::from_value(target).map_err(|e| format!("正式版偏好迁移失败：{e}"))?;
     if import_llm {
@@ -110,6 +116,7 @@ fn mark_all_markers(marker_value: &str) -> Result<(), String> {
         (INJECT_METHOD_V15_IMPORTED, "v15"),
         (CONTEXT_BLOCKED_V16_IMPORTED, "v16"),
         (PROFILES_RULES_V17_IMPORTED, "v17"),
+        (PRIVACY_POLISH_V18_IMPORTED, "v18"),
     ] {
         let _ = nsh_core::storage::Storage::set_item(key, val);
     }
@@ -118,7 +125,7 @@ fn mark_all_markers(marker_value: &str) -> Result<(), String> {
 }
 
 pub(crate) fn mark_imported() -> Result<(), String> {
-    mark_all_markers("v17")
+    mark_all_markers("v18")
 }
 
 /// 独立于 v8..v11 的 v15 增量迁移：补迁悬浮球位置、会议录制条位置、字幕鼠标穿透与字幕偏移换算。
@@ -671,6 +678,211 @@ fn apply_mapping(target: &mut Value, current: &Value, fresh: &Value, state: &Val
     copy_shortcuts(target, current, fresh, state);
     copy_local_model_modes(target, current, fresh, state);
     copy_assistant_preferences(target, current, fresh, app);
+    copy_v18_privacy_polish_and_assistant(target, current, fresh, state);
+}
+
+fn polish_level_index(raw: &str) -> Option<usize> {
+    match raw.trim() {
+        "medium" => Some(0),
+        "light" => Some(1),
+        "high" => Some(2),
+        _ => None,
+    }
+}
+
+fn copy_v18_privacy_polish_and_assistant(
+    target: &mut Value,
+    current: &Value,
+    fresh: &Value,
+    state: &Value,
+) {
+    if let Some(dict) = state.pointer("/app_settings/dictationPrefs") {
+        // 正式版显式关闭读取软件上下文时，同步关闭测试版默认开启的 read_context，避免隐私设置被静默回开。
+        if dict.get("activeAppContextEnabled").and_then(Value::as_bool) == Some(false) {
+            set_if_default(
+                target,
+                current,
+                fresh,
+                &["read_context"],
+                Value::String("Off".into()),
+            );
+        }
+        if let Some(levels) = dict.get("smartPolishLevels").and_then(Value::as_object) {
+            let pick_level = |keys: &[&str]| {
+                keys.iter()
+                    .find_map(|k| levels.get(*k).and_then(Value::as_str).and_then(polish_level_index))
+            };
+            if let Some(gen_idx) = pick_level(&["通用", "写作", "浏览器", "general"]) {
+                set_if_default(target, current, fresh, &["level"], Value::from(gen_idx));
+            }
+            let dev_idx = pick_level(&["代码编辑器", "终端", "AI 对话", "dev"]);
+            let chat_idx = pick_level(&["聊天", "chat"]);
+            if dev_idx.is_some() || chat_idx.is_some() {
+                set_if_default(
+                    target,
+                    current,
+                    fresh,
+                    &["app_levels"],
+                    serde_json::json!([dev_idx.unwrap_or(0), chat_idx.unwrap_or(1)]),
+                );
+            }
+        }
+        if let Some(raw_templates) = dict.get("smartTemplates").and_then(Value::as_array) {
+            let mut items: Vec<Value> = raw_templates
+                .iter()
+                .filter_map(|item| {
+                    let id = item.get("id").and_then(Value::as_str)?.trim();
+                    let prompt = item.get("prompt").and_then(Value::as_str)?;
+                    if id.is_empty() || prompt.trim().is_empty() {
+                        return None;
+                    }
+                    let name = item
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim();
+                    Some(serde_json::json!({
+                        "id": id,
+                        "name": name,
+                        "prompt": prompt,
+                    }))
+                })
+                .collect();
+            items.truncate(crate::polish::LIMIT);
+            if !items.is_empty() {
+                let active_id = dict
+                    .get("smartTemplateId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let active = items
+                    .iter()
+                    .position(|it| it.get("id").and_then(Value::as_str) == Some(active_id))
+                    .unwrap_or(0);
+                let mut trash: Vec<Value> = dict
+                    .get("smartTemplateTrash")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|entry| {
+                                let tpl = entry.get("template")?;
+                                let id = tpl.get("id").and_then(Value::as_str)?.trim();
+                                let prompt = tpl.get("prompt").and_then(Value::as_str)?;
+                                if id.is_empty() || prompt.trim().is_empty() {
+                                    return None;
+                                }
+                                let name = tpl
+                                    .get("name")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .trim();
+                                let time = entry
+                                    .get("deletedAt")
+                                    .or_else(|| entry.get("time"))
+                                    .and_then(Value::as_i64)
+                                    .unwrap_or(0);
+                                Some(serde_json::json!({
+                                    "template": {
+                                        "id": id,
+                                        "name": name,
+                                        "prompt": prompt,
+                                    },
+                                    "time": time,
+                                }))
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                trash.truncate(crate::polish::LIMIT);
+                let catalog_version = dict
+                    .get("smartTemplateCatalogVersion")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                set_if_default(
+                    target,
+                    current,
+                    fresh,
+                    &["polish_templates"],
+                    serde_json::json!({
+                        "active": active,
+                        "items": items,
+                        "trash": trash,
+                        "catalog_version": catalog_version,
+                    }),
+                );
+            }
+        } else if let Some(active_id) = dict
+            .get("smartTemplateId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && let Some(items) = fresh
+                .pointer("/polish_templates/items")
+                .and_then(Value::as_array)
+            && let Some(idx) = items
+                .iter()
+                .position(|it| it.get("id").and_then(Value::as_str) == Some(active_id))
+        {
+            set_if_default(
+                target,
+                current,
+                fresh,
+                &["polish_templates", "active"],
+                Value::from(idx),
+            );
+        }
+    }
+    if let Some(source) = value_at(state, &["app_settings", "assistantPrefs"])
+        .or_else(|| value_at(state, &["assistant"]))
+    {
+        if let Some(vision) = source.get("screenVisionEnabled").and_then(Value::as_bool) {
+            set_if_default(
+                target,
+                current,
+                fresh,
+                &["assistant", "screen_vision_enabled"],
+                Value::Bool(vision),
+            );
+        }
+        if let Some(speak) = source.get("autoSpeakAnswer").and_then(Value::as_bool) {
+            set_if_default(
+                target,
+                current,
+                fresh,
+                &["assistant", "auto_speak_enabled"],
+                Value::Bool(speak),
+            );
+        }
+        if let Some(mode) = source.get("acpPermissionMode").and_then(Value::as_str) {
+            let normalized = match mode.trim() {
+                "noTools" => Some("noTools"),
+                "conservative" => Some("conservative"),
+                "auto" => Some("auto"),
+                "bypass" => Some("bypass"),
+                _ => None,
+            };
+            if let Some(m) = normalized {
+                set_if_default(
+                    target,
+                    current,
+                    fresh,
+                    &["assistant", "acp_permission_mode"],
+                    Value::String(m.into()),
+                );
+            }
+        }
+        if let Some(dir) = source.get("acpWorkspaceDir").and_then(Value::as_str) {
+            let trimmed = dir.trim();
+            if !trimmed.is_empty() {
+                set_if_default(
+                    target,
+                    current,
+                    fresh,
+                    &["assistant", "acp_workspace_dir"],
+                    Value::String(trimmed.to_owned()),
+                );
+            }
+        }
+    }
 }
 
 fn copy_v17_backfill(target: &mut Value, current: &Value, fresh: &Value, state: &Value) {
@@ -2973,5 +3185,61 @@ mod tests {
         assert_eq!(prof.polish_min_chars, Some(5));
         assert_eq!(prof.auto_intent, Some(false));
         assert_eq!(prof.inject_paste, Some(false));
+    }
+
+    #[test]
+    fn v18_migrates_privacy_toggles_polish_templates_levels_and_assistant_prefs() {
+        let fresh = crate::settings::fresh_install_preferences(true);
+        let fresh_val = serde_json::to_value(&fresh).unwrap();
+        let mut target = fresh_val.clone();
+        let state = serde_json::json!({
+            "app_settings": {
+                "dictationPrefs": {
+                    "activeAppContextEnabled": false,
+                    "smartPolishLevels": {
+                        "通用": "high",
+                        "代码编辑器": "light",
+                        "聊天": "high"
+                    },
+                    "smartTemplateId": "custom-1",
+                    "smartTemplateCatalogVersion": 6,
+                    "smartTemplates": [
+                        { "id": "context-aware-polish", "name": "场景感知润色", "prompt": "builtin {{text}}" },
+                        { "id": "custom-1", "name": "我的模板", "prompt": "按我的风格改写 {{text}}" }
+                    ],
+                    "smartTemplateTrash": [
+                        {
+                            "template": { "id": "del-1", "name": "旧模板", "prompt": "old {{text}}" },
+                            "deletedAt": 1700000000000i64
+                        }
+                    ]
+                },
+                "assistantPrefs": {
+                    "screenVisionEnabled": false,
+                    "autoSpeakAnswer": true,
+                    "acpPermissionMode": "conservative",
+                    "acpWorkspaceDir": "D:/work/demo"
+                }
+            }
+        });
+        apply_mapping(&mut target, &fresh_val, &fresh_val, &state);
+        let imported: Preferences = serde_json::from_value(target).unwrap();
+
+        assert_eq!(imported.read_context, crate::context::Permission::Off);
+        assert!(!imported.assistant.screen_vision_enabled);
+        assert!(imported.assistant.auto_speak_enabled);
+        assert_eq!(
+            imported.assistant.acp_permission_mode,
+            crate::templates::AcpPermissionMode::Conservative
+        );
+        assert_eq!(imported.assistant.acp_workspace_dir, "D:/work/demo");
+        assert_eq!(imported.level, 2);
+        assert_eq!(imported.app_levels, Some([1, 2]));
+        assert_eq!(imported.polish_templates.active, 1);
+        assert_eq!(imported.polish_templates.items.len(), 2);
+        assert_eq!(imported.polish_templates.items[1].id, "custom-1");
+        assert_eq!(imported.polish_templates.trash.len(), 1);
+        assert_eq!(imported.polish_templates.trash[0].template.id, "del-1");
+        assert_eq!(imported.polish_templates.trash[0].time, 1700000000000i64);
     }
 }

@@ -450,6 +450,7 @@ pub enum Event {
     Measured(usize, usize, bench::Measurement),
     BenchComplete(u64, Result<String, String>, bool),
     DevSmartEvent(u64, Box<Event>),
+    FileEvent(u64, Page, Box<Event>),
     TracePhase(&'static str),
     CompareDuration(u64),
     Compared(String, Compared),

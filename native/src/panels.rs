@@ -2740,6 +2740,25 @@ pub fn primary(s: Studio, page: Page, tab: usize) -> AnyElement {
             let raw = s.prefs.with(|p| p.caption_key.clone());
             (!raw.trim().is_empty()).then(|| crate::shortcuts::label(&raw))
         }).flatten();
+        if let Some(owner) = s.file_busy.get()
+            && owner == page
+        {
+            let align_running = owner == Page::Captions
+                && (s.file_job_tab.get() == 7
+                    || (!pro
+                        && s.file_job_tab.get() == 0
+                        && s.script.with(|v| !v.trim().is_empty())));
+            let label = if owner == Page::Captions {
+                if align_running {
+                    "取消对齐"
+                } else {
+                    "取消生成"
+                }
+            } else {
+                "取消转写"
+            };
+            return stop_button(label, height, move || s.stop_file());
+        }
         if let Some((owner, activity)) = s.busy.get() {
             if owner != page {
                 return view();

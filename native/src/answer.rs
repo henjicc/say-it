@@ -988,6 +988,7 @@ impl Session {
         self.mode = Mode::Capsule;
         self.capsule_from_dock_add = true;
         self.focused = false;
+        self.sync_dock();
         set_capsule_session_id(&self.view.session_id);
         post(Command::ShowCapsule {
             phase: CapsulePhase::Listening,
@@ -1014,6 +1015,7 @@ impl Session {
             self.capsule_from_dock_add = false;
             clear_capsule_session_id();
             set_dock_add_hidden(false);
+            self.sync_dock();
             post(Command::Hide(MotionKind::Appear));
         }
     }

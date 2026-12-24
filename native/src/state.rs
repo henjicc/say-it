@@ -547,6 +547,16 @@ pub struct Studio {
     pub meeting_status: Signal<String>,
     pub meeting_elapsed: Signal<u64>,
     meeting_task: Stored<ActiveTask>,
+    pub file_busy: Signal<Option<Page>>,
+    pub file_job_tab: Stored<usize>,
+    pub file_status: Signal<String>,
+    pub file_elapsed: Signal<u64>,
+    file_task: Stored<ActiveTask>,
+    file_cues: Stored<Vec<Cue>>,
+    file_waveform: Stored<Vec<f32>>,
+    file_source: Stored<Option<std::path::PathBuf>>,
+    file_align: Stored<Option<(String, bool)>>,
+    file_gen: Stored<u64>,
     pub busy: Signal<Option<(Page, Activity)>>,
     pub elapsed: Signal<u64>,
     pub peaks: Signal<[f32; 32]>,
@@ -1134,11 +1144,13 @@ impl Studio {
             .with(|p| p.execution == crate::application::ExecutionMode::Cloud)
     }
     pub fn mode_locked(self) -> bool {
-        self.busy.get().is_some() || self.history.generating_profile()
+        self.busy.get().is_some()
+            || self.file_busy.get().is_some()
+            || self.history.generating_profile()
     }
     /// 运行模式切换锁：允许在实时字幕与同声传译运行期间切换模式（切纯本地时自动停止在线会话），对齐主分支 `execution_mode.rs`。
     pub fn mode_switch_locked(self) -> bool {
-        if self.history.generating_profile() {
+        if self.history.generating_profile() || self.file_busy.get().is_some() {
             return true;
         }
         match self.busy.get() {
@@ -1466,6 +1478,16 @@ impl Studio {
             meeting_status: signal(String::new()),
             meeting_elapsed: signal(0),
             meeting_task: stored(ActiveTask::default()),
+            file_busy: signal(None),
+            file_job_tab: stored(0),
+            file_status: signal(String::new()),
+            file_elapsed: signal(0),
+            file_task: stored(ActiveTask::default()),
+            file_cues: stored(Vec::new()),
+            file_waveform: stored(Vec::new()),
+            file_source: stored(None),
+            file_align: stored(None),
+            file_gen: stored(0),
             busy: signal(None),
             elapsed: signal(0),
             peaks: signal([0.; 32]),
@@ -2071,6 +2093,11 @@ impl Studio {
         dir
     }
 
+    pub(crate) fn is_dev_smart_test_untracked(self) -> bool {
+        self.busy.get_untracked() == Some((Page::Developer, Activity::Processing))
+            && self.tools.active.get_untracked().is_none()
+    }
+
     pub(crate) fn audio_busy(self) -> bool {
         self.busy.get().is_some()
             || self.meeting_state.get().is_some()
@@ -2210,6 +2237,99 @@ impl Studio {
             if let Err(e) = result {
                 self.receive(Update::MeetingFailed(e.to_string()));
             }
+            return;
+        }
+        // 后台音视频文件转写（录音转写/字幕生成与对齐）使用独立任务槽，不占用音频租约，期间听写、助手与实时字幕可并行使用。
+        let is_bg_file =
+            matches!(source, Source::File(..)) && matches!(page, Page::Transcript | Page::Captions);
+        if is_bg_file {
+            if self.file_busy.get_untracked().is_some()
+                || (page == Page::Captions
+                    && matches!(
+                        self.busy.get_untracked(),
+                        Some((Page::Captions, Activity::Mic | Activity::Processing))
+                    ))
+            {
+                self.message.set("请先结束当前任务".into());
+                return;
+            }
+            let job_settings = self.prefs.get_untracked();
+            if let Err(reason) = job_settings.check_source(page, &source) {
+                self.message.set(reason.into());
+                return;
+            }
+            let cur_tab = self.tab.get_untracked();
+            let is_pro_align_job = page == Page::Captions
+                && self.layout.get_untracked() == Layout::Pro
+                && cur_tab == 7;
+            self.file_job_tab.replace(cur_tab);
+            self.file_align.replace(
+                (page == Page::Captions
+                    && (cur_tab == 7 || self.layout.get_untracked() != Layout::Pro)
+                    && self.script.with_untracked(|v| !v.trim().is_empty()))
+                .then(|| (self.script.get_untracked(), is_pro_align_job)),
+            );
+            self.file_source.replace(if let Source::File(path, _) = &source {
+                Some(path.clone())
+            } else {
+                None
+            });
+            self.file_cues.with(Vec::clear);
+            self.file_waveform.replace(Vec::new());
+            self.file_elapsed.set(0);
+            self.file_status.set("正在转写".into());
+            self.file_busy.set(Some(page));
+            let stop = Arc::new(crate::engine::Stop::default());
+            let cancel = Arc::new(crate::cancellation::CancellationFlag::new(false));
+            self.file_task.replace(ActiveTask {
+                stop: stop.clone(),
+                cancel: cancel.clone(),
+                preempted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            });
+            let file_gen = self.file_gen.with(|g| {
+                *g = g.wrapping_add(1);
+                *g
+            });
+            let (file_tx, mut file_rx) = tokio::sync::mpsc::unbounded_channel::<Update>();
+            let main_tx = self.tx.get();
+            spawn(async move {
+                while let Some(ev) = file_rx.recv().await {
+                    let _ = main_tx.send(Update::FileEvent(file_gen, page, Box::new(ev)));
+                }
+            });
+            let job = crate::engine::Job {
+                page,
+                source,
+                settings: job_settings,
+                ask: crate::engine::AskRuntime::default(),
+                corrections: Vec::new(),
+                command: String::new(),
+                dev_screen: String::new(),
+                credentials: crate::services::directory(),
+                cue_dir: crate::cues::directory(),
+                mic: self.input.get(),
+                stop,
+                cancel,
+                tx: file_tx,
+            };
+            let result = std::thread::Builder::new()
+                .name("sayit-file".into())
+                .spawn(move || {
+                    let tx = job.tx.clone();
+                    let event = job.run_event();
+                    let _ = tx.send(event);
+                });
+            if let Err(e) = result {
+                self.receive(Update::FileEvent(
+                    file_gen,
+                    page,
+                    Box::new(Update::Complete(Err(e.to_string()))),
+                ));
+            }
+            return;
+        }
+        if page == Page::Captions && self.file_busy.get_untracked() == Some(Page::Captions) {
+            self.message.set("请先结束当前任务".into());
             return;
         }
         if matches!(source, Source::Live | Source::Interpret(_))
@@ -2714,6 +2834,9 @@ impl Studio {
                 task.stop.request();
             });
         }
+        if self.file_busy.get_untracked().is_some() {
+            self.stop_file();
+        }
         if self.busy.get_untracked().is_some() {
             self.task
                 .with(|task| task.cancel.store(true, Ordering::Release));
@@ -2747,6 +2870,7 @@ impl Studio {
             && !self.resetting.get_untracked()
             && !self.migrating_data_root.get_untracked()
             && self.busy.get_untracked().is_none()
+            && self.file_busy.get_untracked().is_none()
             && self.meeting_state.get_untracked().is_none()
             && !self.downloads.any_active_untracked()
         {
@@ -2790,6 +2914,17 @@ impl Studio {
         } else {
             self.meeting_status.set("正在结束".into());
         }
+    }
+
+    pub fn stop_file(self) {
+        if self.file_busy.get_untracked().is_none() {
+            return;
+        }
+        self.file_task.with(|task| {
+            task.cancel.store(true, Ordering::Release);
+            task.stop.request();
+        });
+        self.file_status.set("正在结束".into());
     }
 
     pub fn stop(self) {
@@ -2956,7 +3091,7 @@ impl Studio {
                 {
                     self.tab.set(0);
                 }
-                let can_transcribe = self.busy.get_untracked().is_none()
+                let can_transcribe = self.file_busy.get_untracked().is_none()
                     && self.prefs.with_untracked(|p| {
                         match p.online_asr(Recognition::File) {
                             Ok(Some(_)) => true,
@@ -3000,6 +3135,13 @@ impl Studio {
                 }
                 return;
             }
+            Update::FileEvent(epoch, page, inner) => {
+                if epoch != self.file_gen.get() || self.file_busy.get_untracked() != Some(page) {
+                    return;
+                }
+                self.receive_file_event(page, *inner);
+                return;
+            }
             other => {
                 let Some((page, activity)) = self.busy.get_untracked() else {
                     return;
@@ -3032,6 +3174,7 @@ impl Studio {
                 | Update::Measured(..)
                 | Update::BenchComplete(..)
                 | Update::DevSmartEvent(..)
+                | Update::FileEvent(..)
                 | Update::TracePhase(_)
                 | Update::NextReplay
                 | Update::ReplayMetrics(_) => return,
@@ -3706,7 +3849,7 @@ impl Studio {
                     self.tools.complete_bench(self, result, cancelled);
                 }
             }
-            Update::DevSmartEvent(..) => {}
+            Update::DevSmartEvent(..) | Update::FileEvent(..) => {}
             Update::TracePhase(label) => {
                 self.tools.phase(label);
             }
@@ -4311,6 +4454,118 @@ impl Studio {
         }
     }
 
+    fn receive_file_event(self, page: Page, event: Update) {
+        let cancelled = self.file_task.with(|t| t.cancel.load(Ordering::Acquire));
+        let event = if cancelled {
+            match event {
+                Update::Complete(_) => Update::Complete(Err("已取消转写".into())),
+                _ => return,
+            }
+        } else {
+            event
+        };
+        let doc = if page == Page::Captions {
+            self.caption_document(self.file_job_tab.get())
+        } else {
+            self.transcript
+        };
+        match event {
+            Update::Notice(msg) => self.message.set(msg),
+            Update::RawFileFinals(finals) => {
+                doc.recording.update(|r| {
+                    r.raw_file_finals = finals;
+                    r.export_suffix = None;
+                });
+            }
+            Update::Status(label) => self.file_status.set(label.into()),
+            Update::Processing(stage) => self.file_status.set(stage.status().into()),
+            Update::Level(peak, time) => {
+                self.file_waveform.with(|v| v.push(peak));
+                self.file_elapsed.set(time);
+            }
+            Update::Sentence(cue, words) => {
+                if self.file_cues.with(|v| v.is_empty()) {
+                    doc.replace(String::new());
+                    let file_has_word_timing = page == Page::Transcript
+                        && (!words.is_empty()
+                            || self.prefs.with_untracked(|p| {
+                                match p.online_asr(Recognition::File) {
+                                    Ok(Some(m)) => m.supports_alignment_timestamps,
+                                    Err(_) => false,
+                                    Ok(None) => crate::packs::Pack::Speech(
+                                        p.speech_model(Recognition::File),
+                                    )
+                                    .manifest()
+                                    .word_timing(),
+                                }
+                            }));
+                    doc.recording.update(|r| {
+                        r.file = self.file_source.get();
+                        r.has_alignment_timestamps = file_has_word_timing;
+                    });
+                }
+                doc.text.update(|text| {
+                    if !text.is_empty() {
+                        text.push('\n');
+                    }
+                    text.push_str(&cue.text);
+                });
+                if page == Page::Captions {
+                    doc.recording.update(|r| r.words.push(words));
+                }
+                self.file_cues.with(|v| v.push(cue));
+            }
+            Update::Complete(result) => {
+                let align = self
+                    .file_align
+                    .replace(None)
+                    .filter(|_| result.is_ok() && self.file_cues.with(|v| !v.is_empty()));
+                if self.exiting.get() {
+                    self.file_busy.set(None);
+                    self.file_status.set(String::new());
+                    self.file_cues.with(Vec::clear);
+                    self.file_waveform.with(Vec::clear);
+                    self.finish_exit();
+                    return;
+                }
+                let ok = result.is_ok();
+                match result {
+                    Ok(text) => {
+                        if !text.is_empty() && self.file_cues.with(|v| v.is_empty()) {
+                            doc.text.set(text);
+                        }
+                    }
+                    Err(e) => {
+                        if !cancelled {
+                            self.message.set(e);
+                        }
+                    }
+                }
+                if self.file_cues.with(|v| !v.is_empty()) {
+                    let cues = self.file_cues.replace(Vec::new());
+                    doc.recording.update(|r| {
+                        r.duration = self
+                            .file_elapsed
+                            .get_untracked()
+                            .max(cues.last().map_or(0, |c| c.end));
+                        r.peaks = self.file_waveform.replace(Vec::new());
+                    });
+                    doc.track.set(cues);
+                    doc.revision.update(|n| *n = n.wrapping_add(1));
+                } else {
+                    self.file_waveform.with(Vec::clear);
+                }
+                if ok && let Some((script, use_align_doc)) = align {
+                    self.run_alignment(script, Alignment::File, use_align_doc);
+                } else {
+                    self.file_busy.set(None);
+                    self.file_status.set(String::new());
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn remember(self, status: &'static str, text: String) {
         let _ = self.remember_with_app(status, text, String::new(), Vec::new(), false, None);
     }
@@ -4660,7 +4915,9 @@ impl Studio {
                 .set("正在迁移或重置数据目录，请等待完成后再试".into());
             return;
         }
-        if self.busy.get_untracked().is_some() {
+        if self.busy.get_untracked().is_some()
+            || self.file_busy.get_untracked() == Some(Page::Captions)
+        {
             self.message.set("请先结束当前任务".into());
             return;
         }
@@ -4859,7 +5116,10 @@ impl Studio {
         }
     }
     pub fn align(self) {
-        if self.busy.get_untracked().is_none() && self.finish_caption() {
+        if self.busy.get_untracked().is_none()
+            && self.file_busy.get_untracked() != Some(Page::Captions)
+            && self.finish_caption()
+        {
             let use_align_doc =
                 self.layout.get_untracked() == Layout::Pro && self.tab.get_untracked() == 7;
             self.run_alignment(self.script.get_untracked(), Alignment::Manual, use_align_doc)
@@ -4875,13 +5135,24 @@ impl Studio {
         let input = if from_import { self.imported } else { doc };
         let before = input.snapshot();
         let cancel = Arc::new(crate::cancellation::CancellationFlag::new(false));
-        self.task.replace(ActiveTask {
-            cancel: cancel.clone(),
-            stop: Arc::default(),
-            preempted: Arc::default(),
-        });
-        self.status.set("正在对齐文稿…".into());
-        self.busy.set(Some((Page::Captions, Activity::Processing)));
+        let in_file_lane = origin == Alignment::File;
+        if in_file_lane {
+            self.file_task.replace(ActiveTask {
+                cancel: cancel.clone(),
+                stop: Arc::default(),
+                preempted: Arc::default(),
+            });
+            self.file_status.set("正在对齐文稿…".into());
+            self.file_busy.set(Some(Page::Captions));
+        } else {
+            self.task.replace(ActiveTask {
+                cancel: cancel.clone(),
+                stop: Arc::default(),
+                preempted: Arc::default(),
+            });
+            self.status.set("正在对齐文稿…".into());
+            self.busy.set(Some((Page::Captions, Activity::Processing)));
+        }
         spawn(async move {
             let source = before.clone();
             let (width, typography) = self.prefs.with_untracked(|p| {
@@ -4932,8 +5203,13 @@ impl Studio {
             .await
             .map_err(|e| e.to_string())
             .and_then(|v| v);
-            self.busy.set(None);
-            self.status.set(String::new());
+            if in_file_lane {
+                self.file_busy.set(None);
+                self.file_status.set(String::new());
+            } else {
+                self.busy.set(None);
+                self.status.set(String::new());
+            }
             if self.exiting.get() {
                 self.finish_exit();
                 return;
@@ -5027,7 +5303,10 @@ impl Studio {
             .await
             .map_err(|e| e.to_string())
             .and_then(|v| v);
-            if self.busy.get_untracked().is_some() || doc.snapshot() != before {
+            if self.busy.get_untracked().is_some()
+                || self.file_busy.get_untracked() == Some(Page::Captions)
+                || doc.snapshot() != before
+            {
                 self.message.set("字幕正在处理或已更改，请重新关联".into());
                 return;
             }
@@ -5071,7 +5350,9 @@ impl Studio {
                 .set("正在迁移或重置数据目录，请等待完成后再试".into());
             return;
         }
-        if self.busy.get_untracked().is_some() {
+        if self.busy.get_untracked().is_some()
+            || self.file_busy.get_untracked() == Some(Page::Captions)
+        {
             self.message.set("请先结束当前任务".into());
             return;
         }
@@ -5094,7 +5375,10 @@ impl Studio {
             .await
             .map_err(|e| e.to_string())
             .and_then(|v| v);
-            if self.busy.get_untracked().is_some() || self.imported.snapshot() != before {
+            if self.busy.get_untracked().is_some()
+                || self.file_busy.get_untracked() == Some(Page::Captions)
+                || self.imported.snapshot() != before
+            {
                 self.message.set("字幕正在处理或已更改，请重新导入".into());
                 return;
             }
@@ -5179,7 +5463,9 @@ impl Studio {
         if !self.finish_caption() {
             return;
         }
-        if self.busy.get_untracked().is_some_and(|v| v.0 == Page::Captions) {
+        if self.busy.get_untracked().is_some_and(|v| v.0 == Page::Captions)
+            || self.file_busy.get_untracked() == Some(Page::Captions)
+        {
             self.message.set("请在任务结束后保存".into());
             return;
         }
@@ -5338,7 +5624,9 @@ impl Studio {
         if page == Page::Captions && !self.finish_caption() {
             return;
         }
-        if self.busy.get_untracked().is_some_and(|v| v.0 == page) {
+        if self.busy.get_untracked().is_some_and(|v| v.0 == page)
+            || self.file_busy.get_untracked() == Some(page)
+        {
             self.message.set("请在任务结束后导出".into());
             return;
         }

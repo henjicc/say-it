@@ -783,14 +783,7 @@ pub fn assistant(
                             return (false, sel);
                         }
                     }
-                    if worker_stop.load(Ordering::Acquire) || job_cancel.load(Ordering::Acquire) {
-                        return (false, String::new());
-                    }
-                    let clip = macos_native::copy_selection_text(target.process)
-                        .ok()
-                        .filter(|s| !s.trim().is_empty())
-                        .unwrap_or_default();
-                    (false, clip)
+                    (false, String::new())
                 })
                 .ok(),
         };
@@ -892,32 +885,24 @@ pub fn assistant(
     }
     let is_sensitive = probe.is_err();
     let check_editable = probe.is_ok_and(|c| !c.is_sensitive && c.editable != Some(false));
-    let mut selected = read_selection(target, is_sensitive);
-    if selected.trim().is_empty() {
-        // 无选区时自动尝试回选本窗口上一次输入的文字（对齐主分支 assistant.rs::select_last_delivery）。
-        if let Some(prev) = previous.filter(|p| same_target_window(p.target, target))
-            && check_editable
-        {
-            let expected = prev.text.replace("\r\n", "\n").replace('\r', "\n");
-            let steps = expected.chars().count();
-            if steps > 0 && steps <= 1000 && macos_native::move_caret(steps, true).is_ok() {
-                std::thread::sleep(Duration::from_millis(60 + steps as u64 / 4));
-                let readback = read_selection(target, is_sensitive)
-                    .replace("\r\n", "\n")
-                    .replace('\r', "\n");
-                if readback == expected {
-                    selected = readback;
-                } else {
-                    if !readback.is_empty() {
-                        let _ = macos_native::move_caret(0, false);
-                    }
-                    return Err("上次输入后光标已移动，请先选中需要修改的文本".into());
+    let initial_selected = read_selection(target, is_sensitive);
+    let reselect_prev = (initial_selected.trim().is_empty() && check_editable)
+        .then(|| {
+            previous.as_ref().filter(|p| {
+                same_target_window(p.target, target) && {
+                    let steps = p
+                        .text
+                        .replace("\r\n", "\n")
+                        .replace('\r', "\n")
+                        .chars()
+                        .count();
+                    steps > 0 && steps <= 1000
                 }
-            }
-        }
-        if selected.trim().is_empty() {
-            return Err(NO_SELECTION.into());
-        }
+            })
+        })
+        .flatten();
+    if initial_selected.trim().is_empty() && reselect_prev.is_none() {
+        return Err(NO_SELECTION.into());
     }
     let spoken = match job.run_voice()? {
         crate::engine::intent::Output::IdleStopped(text) => {
@@ -931,6 +916,44 @@ pub fn assistant(
     if cancelled() {
         return Err("已取消处理".into());
     }
+    let selected = if !initial_selected.trim().is_empty() {
+        initial_selected
+    } else if let Some(prev) = reselect_prev {
+        // 说完松开修饰键后再回选上次输入，避免与修饰键组合或按住说话热键冲突。
+        if !Target::foreground().is_some_and(|now| same_target_window(now, target)) {
+            return Err("上次输入后光标已移动，请先选中需要修改的文本".into());
+        }
+        let recheck = probe_target_mac(target);
+        if recheck
+            .as_ref()
+            .is_ok_and(|c| c.is_sensitive || c.editable == Some(false))
+            || target_is_sensitive_app(target)
+        {
+            return Err("上次输入后光标已移动，请先选中需要修改的文本".into());
+        }
+        let recheck_sensitive = recheck.is_err();
+        let expected = prev.text.replace("\r\n", "\n").replace('\r', "\n");
+        let steps = expected.chars().count();
+        if steps == 0 || steps > 1000 || macos_native::move_caret(steps, true).is_err() {
+            return Err("上次输入后光标已移动，请先选中需要修改的文本".into());
+        }
+        std::thread::sleep(Duration::from_millis(60 + (steps as u64 / 4).min(200)));
+        let readback = read_selection(target, recheck_sensitive)
+            .replace("\r\n", "\n")
+            .replace('\r', "\n");
+        if readback == expected {
+            readback
+        } else {
+            if Target::foreground().is_some_and(|now| same_target_window(now, target))
+                && !readback.is_empty()
+            {
+                let _ = macos_native::move_caret(0, false);
+            }
+            return Err("上次输入后光标已移动，请先选中需要修改的文本".into());
+        }
+    } else {
+        return Err(NO_SELECTION.into());
+    };
     let _ = job.tx.send(Event::RawRecognized(selected.clone()));
     let (text, command) = Task::Edit.input(selected, spoken);
     if !check_editable {
@@ -961,12 +984,10 @@ pub fn assistant(
         job.tx
             .send(Event::Processing(Stage::Output))
             .map_err(|e| e.to_string())?;
-        if deliver_or_fallback(&job, target, delivered, false)? {
-            if track {
-                let _ = job.tx.send(Event::Delivered(Previous::macos(target, delivered)));
-            }
-            return Ok(Event::Complete(Ok(result)));
+        if deliver_or_fallback(&job, target, delivered, false)? && track {
+            let _ = job.tx.send(Event::Delivered(Previous::macos(target, delivered)));
         }
+        return Ok(Event::Complete(Ok(result)));
     }
     let insert = capture_verified_for_target(target);
     let screen = crate::context::screen_target_from_hwnd(
