@@ -318,11 +318,7 @@ html[data-tone="dark"] { --orb-bg: #181b22; --orb-fg: #f1f5f9; --orb-ring: rgba(
 .answer p { margin: 4px 0 0; font-size: 14.5px; line-height: 1.55; }
 
 /* ---------- 字幕 ---------- */
-/* 标题和播放器固定在屏幕上，滚动带着播放头往前走 */
-#subtitle { padding-top: clamp(40px, 6vh, 80px); }
-.sub-track { height: 230vh; }
-.sub-pin { position: sticky; top: 60px; display: flex; flex-direction: column; justify-content: center; height: calc(100vh - 60px); height: calc(100svh - 60px); }
-.sub { margin-top: 30px; border: 1px solid var(--si-line); border-radius: 10px; background: var(--si-surface); overflow: hidden; }
+.sub { margin-top: 38px; border: 1px solid var(--si-line); border-radius: 10px; background: var(--si-surface); overflow: hidden; }
 .sub-screen { position: relative; display: grid; place-items: end center; height: clamp(190px, 30vh, 300px); padding: 0 20px 44px; background: #111214; color: #fff; }
 .sub-file { position: absolute; left: 20px; top: 16px; font-size: 13px; color: #a5a7ad; }
 .sub-screen p { margin: 0; font-size: clamp(21px, 3.2vw, 44px); font-weight: 600; line-height: 1.35; text-align: center; }
@@ -339,7 +335,7 @@ html[data-tone="dark"] { --orb-bg: #181b22; --orb-fg: #f1f5f9; --orb-ring: rgba(
 .cues small, .cues span { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .cues small { font-size: 12px; color: var(--si-fg-subtle); font-variant-numeric: tabular-nums; }
 .cues span { font-size: 14.5px; }
-.points { display: grid; grid-template-columns: repeat(3, 1fr); gap: 28px; }
+.points { display: grid; grid-template-columns: repeat(3, 1fr); gap: 28px; margin-top: 34px; }
 .points b, .points span { display: block; }
 .points b { font-size: 17px; }
 .points span { margin-top: 6px; font-size: 15px; line-height: 1.6; color: var(--si-fg-muted); }
@@ -413,7 +409,7 @@ footer a:hover { color: #fff; }
     .hero-get { --lag: 9vh; }
     @keyframes leave { to { transform: translate3d(0, var(--lag), 0); opacity: 0; } }
     .page section > h2, .page section > .say, .pair h2, .pair .say { animation: rise linear both; animation-timeline: view(); animation-range: entry 0% cover 26%; --from: 46px; }
-    .orb-area, .panel, .plug { animation: rise linear both; animation-timeline: view(); animation-range: entry 0% cover 34%; --from: 110px; --scale: 0.94; }
+    .orb-area, .panel, .sub, .plug { animation: rise linear both; animation-timeline: view(); animation-range: entry 0% cover 34%; --from: 110px; --scale: 0.94; }
     .pair > div:nth-child(2) .panel { --from: 190px; }
     .points > div, .local > div, .brands li, .plug-side > * { animation: rise linear both; animation-timeline: view(); animation-range: entry 0% cover 24%; --from: 60px; }
     .points > div:nth-child(2), .local > div:nth-child(2), .brands li:nth-child(5n + 2), .brands li:nth-child(5n + 4) { --from: 100px; }
@@ -495,7 +491,7 @@ footer a:hover { color: #fff; }
   .code pre span { padding: 0 14px; }
   .answer { right: 10px; bottom: 10px; width: calc(100% - 20px); min-height: 88px; }
   .said { height: 62px; padding: 0 16px; }
-  .sub { margin-top: 20px; }
+  .sub { margin-top: 26px; }
   .sub-screen { height: 170px; padding-bottom: 28px; }
   .track { height: 76px; margin: 12px 12px 0; }
   .track-wave i:nth-child(2n) { display: none; }

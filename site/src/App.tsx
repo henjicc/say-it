@@ -146,6 +146,8 @@ export default function App() {
           </section>
 
           <section id="subtitle">
+            <h2>{messages.subtitleDemo.title}</h2>
+            <p className="say">{messages.subtitleDemo.say}</p>
             <SubtitleDemo messages={messages} />
             <div className="points">
               {messages.subtitleDemo.points.map((point) => (
