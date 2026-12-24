@@ -383,9 +383,11 @@ fn apply_decision(
 }
 
 /// Windows 后台监控：订阅 DXGI 显存预算变更内核事件，无事时 5 秒轻醒检查物理内存；
-/// 显存预算变化时立即唤醒并做 1 秒最小节流。
+/// 同时监测 `IDXGIFactory1::IsCurrent()`，在显示器变更时重建订阅，在显卡驱动更新/WDDM 重置时
+/// 熔断进程内旧 Vulkan 上下文、驱逐旧 GPU 语音模型并回收润色子进程以便恢复新驱动 GPU。
 #[cfg(windows)]
 fn run_windows_watcher(app: AppHandle) {
+    use crate::providers::local_asr::transcribe;
     use windows::core::Interface;
     use windows::Win32::Foundation::{CloseHandle, HANDLE};
     use windows::Win32::Graphics::Dxgi::{
@@ -393,8 +395,31 @@ fn run_windows_watcher(app: AppHandle) {
     };
     use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 
-    let mut dxgi_subscription: Option<(IDXGIAdapter3, u32, HANDLE)> = (|| {
-        let factory = unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }.ok()?;
+    struct DxgiWatcherSub {
+        factory: IDXGIFactory1,
+        adapter3: IDXGIAdapter3,
+        cookie: u32,
+        event: HANDLE,
+    }
+
+    impl Drop for DxgiWatcherSub {
+        fn drop(&mut self) {
+            unsafe {
+                self.adapter3
+                    .UnregisterVideoMemoryBudgetChangeNotification(self.cookie);
+                let _ = CloseHandle(self.event);
+            }
+        }
+    }
+
+    fn subscribe_dxgi() -> (
+        Option<DxgiWatcherSub>,
+        Option<transcribe::GpuAdapterIdentity>,
+    ) {
+        let Ok(factory) = (unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }) else {
+            return (None, None);
+        };
+        let identity = transcribe::query_primary_gpu_identity_from(&factory);
         let mut best: Option<(u64, IDXGIAdapter3)> = None;
         for index in 0.. {
             let Ok(adapter) = (unsafe { factory.EnumAdapters1(index) }) else {
@@ -414,11 +439,32 @@ fn run_windows_watcher(app: AppHandle) {
                 }
             }
         }
-        let (_, adapter3) = best?;
-        let event = unsafe { CreateEventW(None, false, false, None) }.ok()?;
-        let cookie = unsafe { adapter3.RegisterVideoMemoryBudgetChangeNotificationEvent(event) }.ok()?;
-        Some((adapter3, cookie, event))
-    })();
+        let Some((_, adapter3)) = best else {
+            return (None, identity);
+        };
+        let Ok(event) = (unsafe { CreateEventW(None, false, false, None) }) else {
+            return (None, identity);
+        };
+        let Ok(cookie) =
+            (unsafe { adapter3.RegisterVideoMemoryBudgetChangeNotificationEvent(event) })
+        else {
+            unsafe {
+                let _ = CloseHandle(event);
+            }
+            return (None, identity);
+        };
+        (
+            Some(DxgiWatcherSub {
+                factory,
+                adapter3,
+                cookie,
+                event,
+            }),
+            identity,
+        )
+    }
+
+    let (mut dxgi_subscription, mut last_gpu) = subscribe_dxgi();
 
     let mut fast_recheck = false;
     let mut last_eval = Instant::now() - WATCHER_MIN_EVAL_INTERVAL;
@@ -431,12 +477,34 @@ fn run_windows_watcher(app: AppHandle) {
             break;
         }
         let wait_ms = if fast_recheck { 1_500 } else { 5_000 };
-        if let Some((_, _, event)) = &dxgi_subscription {
+        if let Some(sub) = &dxgi_subscription {
             unsafe {
-                WaitForSingleObject(*event, wait_ms);
+                WaitForSingleObject(sub.event, wait_ms);
             }
         } else {
             std::thread::sleep(Duration::from_millis(u64::from(wait_ms)));
+        }
+        let needs_rebind = dxgi_subscription
+            .as_ref()
+            .is_none_or(|sub| !unsafe { sub.factory.IsCurrent().as_bool() });
+        if needs_rebind {
+            dxgi_subscription = None;
+            let (next_sub, next_gpu) = subscribe_dxgi();
+            dxgi_subscription = next_sub;
+            match transcribe::classify_gpu_change(last_gpu, next_gpu) {
+                transcribe::GpuChange::DriverReset => {
+                    transcribe::notify_gpu_driver_reset();
+                    crate::providers::local_asr::cache::evict_gpu_transcribe();
+                    crate::providers::local_llm::release(None);
+                    let _ = app.emit("plugin-registry-changed", ());
+                }
+                transcribe::GpuChange::Appeared => {
+                    crate::providers::local_llm::release(None);
+                    let _ = app.emit("plugin-registry-changed", ());
+                }
+                transcribe::GpuChange::Unchanged => {}
+            }
+            last_gpu = next_gpu;
         }
         let elapsed = last_eval.elapsed();
         if elapsed < WATCHER_MIN_EVAL_INTERVAL {
@@ -444,13 +512,6 @@ fn run_windows_watcher(app: AppHandle) {
         }
         last_eval = Instant::now();
         fast_recheck = run_evaluation_tick(&app);
-    }
-
-    if let Some((adapter3, cookie, event)) = dxgi_subscription.take() {
-        unsafe {
-            adapter3.UnregisterVideoMemoryBudgetChangeNotification(cookie);
-            let _ = CloseHandle(event);
-        }
     }
 }
 

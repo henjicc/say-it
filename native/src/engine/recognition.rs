@@ -200,6 +200,24 @@ pub(super) fn release_one(pack: Package) {
     }
 }
 
+/// 显卡驱动重置后立即驱逐已常驻的 GPU `transcribe-cpp` 模型槽位（保留 CPU 模型不受影响）。
+#[cfg(windows)]
+pub(super) fn release_gpu_gguf() {
+    let is_gpu_gguf = |w: &Weights| matches!(w, Weights::Gguf(rec) if rec.on_gpu());
+    for model in SpeechModel::ALL {
+        SPEECH[model as usize].clear_if(is_gpu_gguf);
+    }
+    let slots: Vec<Arc<residency::Slot<Weights>>> = EXTRA_SPEECH
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .values()
+        .cloned()
+        .collect();
+    for slot in slots {
+        slot.clear_if(is_gpu_gguf);
+    }
+}
+
 pub(super) fn loaded(pack: Package, path: &Path) -> bool {
     match pack {
         Package::Punctuation => PUNCT.loaded(path).is_some(),

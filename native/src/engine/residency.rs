@@ -157,6 +157,23 @@ impl<T: Clone> Slot<T> {
             .ok()
             .cloned()
     }
+    #[cfg(windows)]
+    pub(super) fn clear_if(&self, pred: impl FnOnce(&T) -> bool) {
+        let evicted = {
+            let mut cell = self.0.lock().expect("模型目录锁");
+            let should_clear = cell
+                .as_ref()
+                .and_then(|e| e.value.get())
+                .and_then(|r| r.as_ref().ok())
+                .is_some_and(pred);
+            if should_clear {
+                cell.take()
+            } else {
+                None
+            }
+        };
+        drop(evicted);
+    }
 }
 
 type ProcessCell = Arc<tokio::sync::Mutex<Option<ModelProcess>>>;
@@ -1134,52 +1151,121 @@ fn start_windows_dxgi_watcher() {
     use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
     use windows::core::Interface;
 
+    struct DxgiWatcherSub {
+        factory: IDXGIFactory1,
+        adapter3: IDXGIAdapter3,
+        cookie: u32,
+        event: HANDLE,
+    }
+
+    impl Drop for DxgiWatcherSub {
+        fn drop(&mut self) {
+            unsafe {
+                self.adapter3
+                    .UnregisterVideoMemoryBudgetChangeNotification(self.cookie);
+                let _ = CloseHandle(self.event);
+            }
+        }
+    }
+
+    fn subscribe_dxgi() -> (
+        Option<DxgiWatcherSub>,
+        Option<transcribe::GpuAdapterIdentity>,
+    ) {
+        let Ok(factory) = (unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }) else {
+            return (None, None);
+        };
+        let identity = transcribe::query_primary_gpu_identity_from(&factory);
+        let mut best: Option<(u64, IDXGIAdapter3)> = None;
+        for index in 0.. {
+            let Ok(adapter) = (unsafe { factory.EnumAdapters1(index) }) else {
+                break;
+            };
+            let Ok(desc) = (unsafe { adapter.GetDesc1() }) else {
+                continue;
+            };
+            let software = desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0;
+            let dedicated = desc.DedicatedVideoMemory as u64;
+            if software || dedicated == 0 {
+                continue;
+            }
+            if best.as_ref().is_none_or(|(prev, _)| dedicated > *prev)
+                && let Ok(adapter3) = adapter.cast::<IDXGIAdapter3>()
+            {
+                best = Some((dedicated, adapter3));
+            }
+        }
+        let Some((_, adapter3)) = best else {
+            return (None, identity);
+        };
+        let Ok(event) = (unsafe { CreateEventW(None, false, false, None) }) else {
+            return (None, identity);
+        };
+        let Ok(cookie) =
+            (unsafe { adapter3.RegisterVideoMemoryBudgetChangeNotificationEvent(event) })
+        else {
+            unsafe {
+                let _ = CloseHandle(event);
+            }
+            return (None, identity);
+        };
+        (
+            Some(DxgiWatcherSub {
+                factory,
+                adapter3,
+                cookie,
+                event,
+            }),
+            identity,
+        )
+    }
+
     let _ = std::thread::Builder::new()
         .name("residency-dxgi".into())
         .spawn(|| {
-            let mut subscription: Option<(IDXGIAdapter3, u32, HANDLE)> = (|| {
-                let factory = unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }.ok()?;
-                let mut best: Option<(u64, IDXGIAdapter3)> = None;
-                for index in 0.. {
-                    let Ok(adapter) = (unsafe { factory.EnumAdapters1(index) }) else {
-                        break;
-                    };
-                    let Ok(desc) = (unsafe { adapter.GetDesc1() }) else {
-                        continue;
-                    };
-                    let software = desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0;
-                    let dedicated = desc.DedicatedVideoMemory as u64;
-                    if software || dedicated == 0 {
-                        continue;
-                    }
-                    if best.as_ref().is_none_or(|(prev, _)| dedicated > *prev)
-                        && let Ok(adapter3) = adapter.cast::<IDXGIAdapter3>()
-                    {
-                        best = Some((dedicated, adapter3));
-                    }
-                }
-                let (_, adapter3) = best?;
-                let event = unsafe { CreateEventW(None, false, false, None) }.ok()?;
-                let Ok(cookie) =
-                    (unsafe { adapter3.RegisterVideoMemoryBudgetChangeNotificationEvent(event) })
-                else {
-                    unsafe {
-                        let _ = CloseHandle(event);
-                    }
-                    return None;
-                };
-                Some((adapter3, cookie, event))
-            })();
-            let Some((adapter3, cookie, event)) = subscription.take() else {
-                return;
-            };
+            let (mut subscription, mut last_gpu) = subscribe_dxgi();
             let mut last_notify: Option<Instant> = None;
             while !STOP.load(Ordering::Acquire) {
-                let waited = unsafe { WaitForSingleObject(event, 1000) };
+                let waited_budget = if let Some(sub) = &subscription {
+                    unsafe { WaitForSingleObject(sub.event, 1000) == WAIT_OBJECT_0 }
+                } else {
+                    std::thread::sleep(Duration::from_secs(1));
+                    false
+                };
                 if STOP.load(Ordering::Acquire) {
                     break;
                 }
-                if waited == WAIT_OBJECT_0 {
+                let needs_rebind = subscription
+                    .as_ref()
+                    .is_none_or(|sub| !unsafe { sub.factory.IsCurrent().as_bool() });
+                if needs_rebind {
+                    subscription = None;
+                    let (next_sub, next_gpu) = subscribe_dxgi();
+                    subscription = next_sub;
+                    match transcribe::classify_gpu_change(last_gpu, next_gpu) {
+                        transcribe::GpuChange::DriverReset => {
+                            // 显卡驱动更新/WDDM 重置：先熔断旧进程内 Vulkan，再安全驱逐旧 GPU 语音模型，
+                            // 并回收独立子进程 llm-engine 以便新驱动到位后重新启用 GPU 润色。
+                            transcribe::notify_gpu_driver_reset();
+                            recognition::release_gpu_gguf();
+                            TEXT.select(None);
+                            crate::dlog!(
+                                "[resident] 检测到显卡驱动重置，已熔断旧 Vulkan 上下文并回收常驻 GPU 模型"
+                            );
+                            FAST_RECHECK.store(true, Ordering::Release);
+                            WAKE.notify_one();
+                        }
+                        transcribe::GpuChange::Appeared => {
+                            // 驱动重装完成后独显重新上线：回收中途降级到 CPU 的 llm-engine 以便恢复 GPU。
+                            TEXT.select(None);
+                            FAST_RECHECK.store(true, Ordering::Release);
+                            WAKE.notify_one();
+                        }
+                        transcribe::GpuChange::Unchanged => {}
+                    }
+                    last_gpu = next_gpu;
+                }
+                if waited_budget {
                     if let Some(prev) = last_notify {
                         let elapsed = prev.elapsed();
                         if elapsed < Duration::from_secs(1) {
@@ -1190,10 +1276,6 @@ fn start_windows_dxgi_watcher() {
                     FAST_RECHECK.store(true, Ordering::Release);
                     WAKE.notify_one();
                 }
-            }
-            unsafe {
-                adapter3.UnregisterVideoMemoryBudgetChangeNotification(cookie);
-                let _ = CloseHandle(event);
             }
         });
 }
@@ -1215,6 +1297,12 @@ pub(crate) fn watch(s: Studio) {
             }
             if STOP.load(Ordering::Acquire) {
                 break;
+            }
+            if transcribe::take_gpu_reset_notice() {
+                let _ = s.message.try_set(
+                    "检测到显卡驱动已更新，本地语音模型已临时切换至 CPU；重启「说吧！」后可恢复 GPU 加速"
+                        .into(),
+                );
             }
             let pending_release = !plan.releases.is_empty()
                 || !plan.extra_releases.is_empty()

@@ -26,7 +26,7 @@ pub(crate) mod itn;
 pub(crate) mod opening;
 mod punctuation;
 pub(crate) mod screen_vocab;
-mod transcribe;
+pub(crate) mod transcribe;
 use transcribe::{append_rolling_context, MAX_ROLLING_CONTEXT_CHARS};
 mod words;
 pub(crate) use file::recognize_audio_file;
@@ -187,7 +187,7 @@ impl OfflineEngine {
                     .as_ref()
                     .and_then(|slot| slot.lock().ok().map(|guard| guard.clone()))
                     .unwrap_or_default();
-                let _gpu_turn = recognizer.on_gpu.then(crate::providers::local_llm::asr_gpu_turn);
+                let _gpu_turn = recognizer.on_gpu().then(crate::providers::local_llm::asr_gpu_turn);
                 let output = recognizer.recognize(
                     samples,
                     mode,

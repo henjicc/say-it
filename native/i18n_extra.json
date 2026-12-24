@@ -5794,5 +5794,9 @@
   "尚未产出文字，已保留录音（可回放或重新识别）": [
     "尚未產出文字，已保留錄音（可回放或重新辨識）",
     "No text yet — audio saved (playable or re-transcribable)"
+  ],
+  "检测到显卡驱动已更新，本地语音模型已临时切换至 CPU；重启「说吧！」后可恢复 GPU 加速": [
+    "偵測到顯示卡驅動程式已更新，本機語音模型已暫時切換至 CPU；重新啟動「說吧！」後可恢復 GPU 加速",
+    "GPU driver update detected. Local speech model switched to CPU temporarily; restart SayIt to restore GPU acceleration."
   ]
 }

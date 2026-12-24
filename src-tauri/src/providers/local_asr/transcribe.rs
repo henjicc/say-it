@@ -1,5 +1,6 @@
 //! transcribe.cpp（ggml）整句识别：GGUF 权重，有可用 GPU 时走 Vulkan/Metal，否则用 CPU。
 use std::collections::HashSet;
+use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
@@ -29,12 +30,247 @@ pub(super) struct TranscribeOutput {
     pub words: Vec<(String, i64, i64)>,
 }
 
+/// Windows 显卡适配器的运行时身份：用于在 DXGI 工厂失效时区分
+/// 「普通插拔显示器/改分辨率（LUID 与驱动版本不变）」与「真正的显卡驱动更新/WDDM 重置」。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct GpuAdapterIdentity {
+    pub luid_low: u32,
+    pub luid_high: i32,
+    pub umd_version: i64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GpuChange {
+    Unchanged,
+    DriverReset,
+    Appeared,
+}
+
+pub(crate) fn classify_gpu_change(
+    baseline: Option<GpuAdapterIdentity>,
+    current: Option<GpuAdapterIdentity>,
+) -> GpuChange {
+    match (baseline, current) {
+        (None, None) => GpuChange::Unchanged,
+        (None, Some(_)) => GpuChange::Appeared,
+        (Some(_), None) => GpuChange::DriverReset,
+        (Some(prev), Some(next)) => {
+            let luid_changed = prev.luid_low != next.luid_low || prev.luid_high != next.luid_high;
+            let version_changed =
+                prev.umd_version != 0 && next.umd_version != 0 && prev.umd_version != next.umd_version;
+            if luid_changed || version_changed {
+                GpuChange::DriverReset
+            } else {
+                GpuChange::Unchanged
+            }
+        }
+    }
+}
+
+fn looks_like_gpu_driver_error(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    lower.contains("device lost")
+        || lower.contains("devicelost")
+        || lower.contains("out of device memory")
+        || lower.contains("out of memory")
+        || lower.contains("vk_error")
+        || lower.contains("vulkan")
+}
+
+/// 标记进程内是否已加载并初始化过 `transcribe-cpp` 后端（Windows 下会固定绑定旧 Vulkan ICD DLL）。
+static VULKAN_BACKEND_INITIALIZED: AtomicBool = AtomicBool::new(false);
+/// 标记进程内是否曾实际在 GPU 上打开过 `transcribe-cpp` 模型（决定是否需要向用户展示降级提示）。
+static VULKAN_GPU_USED: AtomicBool = AtomicBool::new(false);
+/// 标记显卡驱动更新后进程内旧 Vulkan 上下文已永久失效：后续强制走 CPU，且跳过旧 GPU 会话的 Vulkan 析构调用。
+static VULKAN_GPU_INVALIDATED: AtomicBool = AtomicBool::new(false);
+/// 仅在首次发生 GPU → CPU 降级时向界面发出一次温和提示。
+static GPU_RESET_NOTICE_EMITTED: AtomicBool = AtomicBool::new(false);
+static GPU_RESET_NOTICE_PENDING: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn is_gpu_invalidated() -> bool {
+    VULKAN_GPU_INVALIDATED.load(Ordering::Acquire)
+}
+
+pub(crate) fn take_gpu_reset_notice() -> bool {
+    GPU_RESET_NOTICE_PENDING.swap(false, Ordering::AcqRel)
+}
+
+/// 由 DXGI 驱动重置监控或运行时故障兜底触发：若进程内已初始化过 Vulkan 后端，则立即熔断 GPU 路径。
+pub(crate) fn notify_gpu_driver_reset() -> bool {
+    if !VULKAN_BACKEND_INITIALIZED.load(Ordering::Acquire) {
+        return false;
+    }
+    let was_invalid = VULKAN_GPU_INVALIDATED.swap(true, Ordering::AcqRel);
+    if VULKAN_GPU_USED.load(Ordering::Acquire)
+        && !GPU_RESET_NOTICE_EMITTED.swap(true, Ordering::AcqRel)
+    {
+        GPU_RESET_NOTICE_PENDING.store(true, Ordering::Release);
+    }
+    !was_invalid
+}
+
+#[cfg(windows)]
+mod windows_dxgi_guard {
+    use super::{GpuAdapterIdentity, GpuChange, classify_gpu_change, notify_gpu_driver_reset};
+    use std::sync::atomic::Ordering;
+    use std::sync::{Mutex, OnceLock};
+    use windows::Win32::Graphics::Dxgi::{
+        CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIDevice, IDXGIFactory1,
+    };
+    use windows::core::Interface;
+
+    struct State {
+        factory: Option<IDXGIFactory1>,
+        baseline: Option<GpuAdapterIdentity>,
+    }
+
+    // `IDXGIFactory1` 仅在互斥锁保护下做只读 `IsCurrent()` 与重新枚举，Windows crate 已为其实现 `Send`。
+    static STATE: OnceLock<Mutex<State>> = OnceLock::new();
+
+    fn state() -> &'static Mutex<State> {
+        STATE.get_or_init(|| {
+            Mutex::new(State {
+                factory: None,
+                baseline: None,
+            })
+        })
+    }
+
+    pub(crate) fn query_primary_gpu_identity_from(
+        factory: &IDXGIFactory1,
+    ) -> Option<GpuAdapterIdentity> {
+        let mut best: Option<(u64, GpuAdapterIdentity)> = None;
+        for index in 0.. {
+            let Ok(adapter) = (unsafe { factory.EnumAdapters1(index) }) else {
+                break;
+            };
+            let Ok(desc) = (unsafe { adapter.GetDesc1() }) else {
+                continue;
+            };
+            let software = desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0;
+            let dedicated = desc.DedicatedVideoMemory as u64;
+            if software || dedicated == 0 {
+                continue;
+            }
+            if best.as_ref().is_none_or(|(prev, _)| dedicated > *prev) {
+                let umd_version =
+                    unsafe { adapter.CheckInterfaceSupport(&IDXGIDevice::IID) }.unwrap_or(0);
+                best = Some((
+                    dedicated,
+                    GpuAdapterIdentity {
+                        luid_low: desc.AdapterLuid.LowPart,
+                        luid_high: desc.AdapterLuid.HighPart,
+                        umd_version,
+                    },
+                ));
+            }
+        }
+        best.map(|(_, id)| id)
+    }
+
+    pub(super) fn record_baseline() {
+        let Ok(mut guard) = state().lock() else {
+            return;
+        };
+        if guard.baseline.is_some() {
+            return;
+        }
+        if let Ok(factory) = unsafe { CreateDXGIFactory1::<IDXGIFactory1>() } {
+            guard.baseline = query_primary_gpu_identity_from(&factory);
+            guard.factory = Some(factory);
+        }
+    }
+
+    /// 纳秒级快路径检查 `IDXGIFactory1::IsCurrent()`；仅在工厂失效时重枚举并比对独显 LUID/驱动版本。
+    pub(super) fn check_driver_reset() -> bool {
+        if super::is_gpu_invalidated() {
+            return true;
+        }
+        let Ok(mut guard) = state().lock() else {
+            return super::is_gpu_invalidated();
+        };
+        if let Some(factory) = &guard.factory {
+            if unsafe { factory.IsCurrent().as_bool() } {
+                return false;
+            }
+        } else if guard.baseline.is_none() {
+            return false;
+        }
+        let next_factory = unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }.ok();
+        let current = next_factory
+            .as_ref()
+            .and_then(query_primary_gpu_identity_from);
+        let change = classify_gpu_change(guard.baseline, current);
+        guard.factory = next_factory;
+        match change {
+            GpuChange::DriverReset => {
+                if super::VULKAN_BACKEND_INITIALIZED.load(Ordering::Acquire) {
+                    notify_gpu_driver_reset();
+                    true
+                } else {
+                    guard.baseline = current;
+                    false
+                }
+            }
+            GpuChange::Appeared => {
+                if guard.baseline.is_none() {
+                    guard.baseline = current;
+                }
+                super::is_gpu_invalidated()
+            }
+            GpuChange::Unchanged => super::is_gpu_invalidated(),
+        }
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn query_primary_gpu_identity_from(
+    factory: &windows::Win32::Graphics::Dxgi::IDXGIFactory1,
+) -> Option<GpuAdapterIdentity> {
+    windows_dxgi_guard::query_primary_gpu_identity_from(factory)
+}
+
+fn record_gpu_baseline() {
+    #[cfg(windows)]
+    windows_dxgi_guard::record_baseline();
+}
+
+pub(crate) fn check_gpu_driver_reset() -> bool {
+    #[cfg(windows)]
+    {
+        windows_dxgi_guard::check_driver_reset()
+    }
+    #[cfg(not(windows))]
+    {
+        is_gpu_invalidated()
+    }
+}
+
+struct SessionSlot {
+    /// 显卡驱动重置后进程内旧 `nvoglv64.dll` 的 `VkDevice` 已失效，
+    /// 此时跳过 `ggml_vk_cleanup` 析构以避免 `vkWaitForFences` 触发 `std::terminate` 或 NVIDIA OOM 弹窗。
+    inner: ManuallyDrop<Session>,
+    on_gpu: bool,
+}
+
+impl Drop for SessionSlot {
+    fn drop(&mut self) {
+        if !(self.on_gpu && is_gpu_invalidated()) {
+            // SAFETY: 仅在 `Drop` 中释放一次，且当前后端为 CPU 或 Vulkan 上下文仍有效。
+            unsafe { ManuallyDrop::drop(&mut self.inner) };
+        }
+    }
+}
+
 pub struct TranscribeRecognizer {
+    model_path: String,
+    params: Value,
+    plugin_id: String,
     // 会话持有模型引用；一个会话同一时刻只能跑一次识别。
-    session: Mutex<Session>,
+    session: Mutex<SessionSlot>,
     cancel: CancelToken,
     language: Option<String>,
-    pub(super) on_gpu: bool,
+    on_gpu: AtomicBool,
     device_name: String,
     load_model_ms: u64,
     warmup_ms: u64,
@@ -50,12 +286,21 @@ pub struct TranscribeRecognizer {
 /// 后端模块只能在进程内登记一次，且必须早于任何模型加载。
 fn init_backends() -> Result<(), String> {
     static INIT: OnceLock<Result<(), String>> = OnceLock::new();
-    INIT.get_or_init(|| {
-        transcribe_cpp::init_logging();
-        transcribe_cpp::init_backends_default()
-            .map_err(|error| format!("加载本地推理后端失败：{error}"))
-    })
-    .clone()
+    let res = INIT
+        .get_or_init(|| {
+            transcribe_cpp::init_logging();
+            transcribe_cpp::init_backends_default()
+                .map_err(|error| format!("加载本地推理后端失败：{error}"))
+        })
+        .clone();
+    if res.is_ok() {
+        #[cfg(windows)]
+        {
+            VULKAN_BACKEND_INITIALIZED.store(true, Ordering::Release);
+            record_gpu_baseline();
+        }
+    }
+    res
 }
 
 pub(super) fn create_recognizer(
@@ -64,9 +309,15 @@ pub(super) fn create_recognizer(
     plugin_id: &str,
 ) -> Result<TranscribeRecognizer, String> {
     init_backends()?;
+    if check_gpu_driver_reset() {
+        return open(path, params, plugin_id, Backend::Cpu);
+    }
     // 显卡驱动异常或显存不足时仍要能用，只是慢一些。
-    open(path, params, Backend::Auto).or_else(|gpu_error| {
-        let recognizer = open(path, params, Backend::Cpu)?;
+    open(path, params, plugin_id, Backend::Auto).or_else(|gpu_error| {
+        if looks_like_gpu_driver_error(&gpu_error) {
+            let _ = check_gpu_driver_reset();
+        }
+        let recognizer = open(path, params, plugin_id, Backend::Cpu)?;
         transcribe_event(
             "warn",
             "localAsr.gpuFallback",
@@ -79,8 +330,12 @@ pub(super) fn create_recognizer(
     })
 }
 
-fn open(path: &str, params: &Value, backend: Backend) -> Result<TranscribeRecognizer, String> {
-    let load_started = std::time::Instant::now();
+fn build_session(
+    path: &str,
+    params: &Value,
+    backend: Backend,
+    cancel: &CancelToken,
+) -> Result<(Session, bool, String, bool, bool, bool, bool), String> {
     let options = ModelOptions {
         backend,
         ..Default::default()
@@ -107,15 +362,52 @@ fn open(path: &str, params: &Value, backend: Backend) -> Result<TranscribeRecogn
             ..Default::default()
         })
         .map_err(|error| format!("创建本地识别会话失败：{error}"))?;
-    let load_model_ms = load_started.elapsed().as_millis() as u64;
+    session.set_cancel_token(cancel);
+    Ok((
+        session,
+        on_gpu,
+        device_name,
+        supports_vocabulary,
+        supports_context,
+        supports_transcript_style,
+        supports_word_timestamps,
+    ))
+}
+
+fn open(
+    path: &str,
+    params: &Value,
+    plugin_id: &str,
+    backend: Backend,
+) -> Result<TranscribeRecognizer, String> {
+    let load_started = std::time::Instant::now();
     let cancel = CancelToken::new();
-    session.set_cancel_token(&cancel);
+    let (
+        session,
+        on_gpu,
+        device_name,
+        supports_vocabulary,
+        supports_context,
+        supports_transcript_style,
+        supports_word_timestamps,
+    ) = build_session(path, params, backend, &cancel)?;
+    if on_gpu {
+        VULKAN_GPU_USED.store(true, Ordering::Release);
+        record_gpu_baseline();
+    }
+    let load_model_ms = load_started.elapsed().as_millis() as u64;
     let language = Some(string_param(params, "language", "auto")).filter(|v| v != "auto");
     let mut recognizer = TranscribeRecognizer {
-        session: Mutex::new(session),
+        model_path: path.to_owned(),
+        params: params.clone(),
+        plugin_id: plugin_id.to_owned(),
+        session: Mutex::new(SessionSlot {
+            inner: ManuallyDrop::new(session),
+            on_gpu,
+        }),
         cancel,
         language,
-        on_gpu,
+        on_gpu: AtomicBool::new(on_gpu),
         device_name,
         load_model_ms,
         warmup_ms: 0,
@@ -145,13 +437,18 @@ fn open(path: &str, params: &Value, backend: Backend) -> Result<TranscribeRecogn
             timestamps: TimestampKind::None,
             ..Default::default()
         };
-        run_session_once(
-            &mut session,
+        if let Err(err) = run_session_once(
+            &mut session.inner,
             &recognizer.cancel,
             &vec![0.0; SAMPLE_RATE as usize],
             &warmup_options,
             None,
-        )?;
+        ) {
+            if session.on_gpu && (check_gpu_driver_reset() || looks_like_gpu_driver_error(&err)) {
+                notify_gpu_driver_reset();
+            }
+            return Err(err);
+        }
     }
     recognizer.warmup_ms = warmup_started.elapsed().as_millis() as u64;
     Ok(recognizer)
@@ -159,7 +456,7 @@ fn open(path: &str, params: &Value, backend: Backend) -> Result<TranscribeRecogn
 
 impl TranscribeRecognizer {
     pub(super) fn on_gpu(&self) -> bool {
-        self.on_gpu
+        self.on_gpu.load(Ordering::Acquire)
     }
 
     pub(super) fn device_name(&self) -> &str {
@@ -175,7 +472,26 @@ impl TranscribeRecognizer {
     }
     /// 整句识别只要几百毫秒，可以在说话过程中反复识别当前这句话来给出预览。
     pub(super) fn fast_enough_for_preview(&self) -> bool {
-        self.on_gpu || self.cpu_preview
+        self.on_gpu() || self.cpu_preview
+    }
+
+    fn switch_slot_to_cpu(&self, slot: &mut SessionSlot, reason: &str) -> Result<(), String> {
+        let (cpu_session, ..) =
+            build_session(&self.model_path, &self.params, Backend::Cpu, &self.cancel)?;
+        *slot = SessionSlot {
+            inner: ManuallyDrop::new(cpu_session),
+            on_gpu: false,
+        };
+        self.on_gpu.store(false, Ordering::Release);
+        transcribe_event(
+            "warn",
+            "localAsr.gpuDriverResetFallback",
+            serde_json::json!({
+                "pluginId": self.plugin_id,
+                "reason": super::redact_paths(reason),
+            }),
+        );
+        Ok(())
     }
 
     /// `draft` 是同一句话上一次识别的原始输出：支持草稿验证的模型一次前向验证多个 token，结果不变，只是更快。
@@ -193,6 +509,10 @@ impl TranscribeRecognizer {
     ) -> Result<TranscribeOutput, String> {
         let mut session = self.session.lock().map_err(|_| "本地识别器锁失败")?;
         check_cancel(cancel)?;
+        // 推理前做一次纳秒级 DXGI 校验：若显卡驱动已更新，先就地切至 CPU，绝不触碰失效的旧 Vulkan 设备。
+        if session.on_gpu && check_gpu_driver_reset() {
+            self.switch_slot_to_cpu(&mut session, "dxgi_driver_reset_precheck")?;
+        }
         let want_words = mode == RunMode::File && self.supports_word_timestamps;
         let timestamps = if want_words {
             TimestampKind::Word
@@ -226,7 +546,25 @@ impl TranscribeRecognizer {
             draft: draft.map(str::to_string),
             ..Default::default()
         };
-        let mut output = run_session_once(&mut session, &self.cancel, samples, &options, cancel)?;
+        let mut output = match run_session_once(
+            &mut session.inner,
+            &self.cancel,
+            samples,
+            &options,
+            cancel,
+        ) {
+            Ok(out) => out,
+            Err(err)
+                if session.on_gpu
+                    && err != CANCELLED
+                    && (check_gpu_driver_reset() || looks_like_gpu_driver_error(&err)) =>
+            {
+                notify_gpu_driver_reset();
+                self.switch_slot_to_cpu(&mut session, &err)?;
+                run_session_once(&mut session.inner, &self.cancel, samples, &options, cancel)?
+            }
+            Err(err) => return Err(err),
+        };
         // 小参数自回归 ASR（如 Qwen3-ASR-0.6B）在短句/低信噪比/歌曲间奏下偶发直接复读热词词表、
         // 个人背景或滚动上文；检出后立刻清掉热词与上下文重跑同一段音频，防止背景说明污染识别结果。
         if !options.vocabulary.is_empty() || options.prompt.is_some() {
@@ -256,8 +594,13 @@ impl TranscribeRecognizer {
                     prompt: None,
                     ..Default::default()
                 };
-                output =
-                    run_session_once(&mut session, &self.cancel, samples, &clean_options, cancel)?;
+                output = run_session_once(
+                    &mut session.inner,
+                    &self.cancel,
+                    samples,
+                    &clean_options,
+                    cancel,
+                )?;
             }
         }
         // Cohere Transcribe 2 在 auto 语种下按空格切词，中文/日文整句会被合为单个超长词块；
@@ -273,9 +616,13 @@ impl TranscribeRecognizer {
                     prompt: None,
                     ..Default::default()
                 };
-                if let Ok(retried) =
-                    run_session_once(&mut session, &self.cancel, samples, &explicit_options, cancel)
-                {
+                if let Ok(retried) = run_session_once(
+                    &mut session.inner,
+                    &self.cancel,
+                    samples,
+                    &explicit_options,
+                    cancel,
+                ) {
                     if !retried.text.is_empty() && retried.words.len() > output.words.len() {
                         output = retried;
                     }
@@ -844,5 +1191,51 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn gpu_change_distinguishes_monitor_hotplug_from_driver_reset() {
+        let base = GpuAdapterIdentity {
+            luid_low: 0x1001,
+            luid_high: 0,
+            umd_version: 3200150000,
+        };
+        // 普通插拔显示器/分辨率变化：LUID 与驱动版本一致，不得误判为驱动重置。
+        assert_eq!(classify_gpu_change(Some(base), Some(base)), GpuChange::Unchanged);
+        assert_eq!(classify_gpu_change(None, None), GpuChange::Unchanged);
+        // 显卡驱动更新后分配新 LUID 或 UMD 版本变化：必须识别为驱动重置。
+        assert_eq!(
+            classify_gpu_change(
+                Some(base),
+                Some(GpuAdapterIdentity {
+                    luid_low: 0x2002,
+                    ..base
+                }),
+            ),
+            GpuChange::DriverReset,
+        );
+        assert_eq!(
+            classify_gpu_change(
+                Some(base),
+                Some(GpuAdapterIdentity {
+                    umd_version: 3200160000,
+                    ..base
+                }),
+            ),
+            GpuChange::DriverReset,
+        );
+        // 驱动卸载中途独显暂时消失：识别为驱动重置。
+        assert_eq!(classify_gpu_change(Some(base), None), GpuChange::DriverReset);
+        // 独显重新上线：识别为 Appeared，便于重启润色子进程重新拿回 GPU。
+        assert_eq!(classify_gpu_change(None, Some(base)), GpuChange::Appeared);
+    }
+
+    #[test]
+    fn detects_gpu_driver_failure_error_messages() {
+        assert!(looks_like_gpu_driver_error("ggml_vulkan: vk::DeviceLostError"));
+        assert!(looks_like_gpu_driver_error("VK_ERROR_OUT_OF_DEVICE_MEMORY"));
+        assert!(looks_like_gpu_driver_error("NVIDIA OpenGL driver out of memory"));
+        assert!(!looks_like_gpu_driver_error("本地语音识别已取消"));
+        assert!(!looks_like_gpu_driver_error("找不到模型文件"));
     }
 }

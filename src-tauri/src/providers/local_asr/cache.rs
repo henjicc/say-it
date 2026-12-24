@@ -508,6 +508,50 @@ pub(crate) fn evict_lingering_for(plugin_ids: &[String]) -> bool {
     had
 }
 
+/// 显卡驱动重置后立即驱逐常驻与短期缓存中仍绑定旧 Vulkan 设备的 `transcribe-cpp` GPU 实例。
+#[cfg(windows)]
+pub(crate) fn evict_gpu_transcribe() -> bool {
+    let is_gpu_transcribe = |rec: &Recognizer| {
+        matches!(
+            rec,
+            Recognizer::Segment(super::SegmentRecognizer::Transcribe(t)) if t.on_gpu()
+        )
+    };
+    let (evicted_entries, evicted_lingering) = match cache().lock() {
+        Ok(mut c) => {
+            let mut removed_entries = Vec::new();
+            c.entries.retain(|_, entry| {
+                let hit = entry.state.lock().is_ok_and(
+                    |state| matches!(&*state, LoadState::Ready(rec) if is_gpu_transcribe(rec)),
+                );
+                if hit {
+                    removed_entries.push(entry.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+            let mut removed_lingering = Vec::new();
+            c.lingering.retain(|_, item| {
+                if is_gpu_transcribe(&item.value) {
+                    removed_lingering.push(item.value.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+            (removed_entries, removed_lingering)
+        }
+        Err(_) => return false,
+    };
+    let had = !evicted_entries.is_empty() || !evicted_lingering.is_empty();
+    if had {
+        drop(evicted_entries);
+        drop(evicted_lingering);
+    }
+    had
+}
+
 /// 包文件正在替换时禁止重新预载；完成后的注册表同步负责再次加载。
 pub struct Suspension(Option<String>);
 
