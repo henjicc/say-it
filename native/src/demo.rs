@@ -1376,22 +1376,53 @@ pub fn scene(s: Studio, section_id: impl Fn() -> usize + 'static) -> AnyElement 
                                 })
                                 .child(field),
                         )
-                        .child(dynamic(move || {
-                            if !live {
-                                return view().into_element();
-                            }
-                            let msg = s.message.get();
-                            if msg.trim().is_empty() {
-                                return view().into_element();
-                            }
-                            view()
-                                .absolute()
-                                .top(px(y + 160. * scale + 6.))
-                                .max_w(px(440.))
-                                .px(px(10.))
-                                .child(line(msg, 12., theme().err).text_center())
-                                .into_element()
-                        }))
+                        .child({
+                            let initial_seq = s.message_seq.get_untracked();
+                            let initial_msg = stored(s.message.get_untracked());
+                            let changed = stored(false);
+                            dynamic(move || {
+                                if !live {
+                                    return view().into_element();
+                                }
+                                let seq = s.message_seq.get();
+                                let msg = s.message.get();
+                                if !changed.get() {
+                                    if seq == initial_seq
+                                        && initial_msg.with(|prev| prev == &msg)
+                                    {
+                                        return view().into_element();
+                                    }
+                                    changed.replace(true);
+                                }
+                                if msg.trim().is_empty() {
+                                    return view().into_element();
+                                }
+                                let is_err = match s.toast_tone.get() {
+                                    Some((ref m, crate::state::ToastTone::Err)) if m == &msg => {
+                                        true
+                                    }
+                                    Some((ref m, crate::state::ToastTone::Info)) if m == &msg => {
+                                        false
+                                    }
+                                    _ => crate::workspace::is_error_toast(&msg),
+                                };
+                                if !is_err {
+                                    return view().into_element();
+                                }
+                                view()
+                                    .absolute()
+                                    .top(px(y + 160. * scale + 6.))
+                                    .max_w(px(360.))
+                                    .px(px(10.))
+                                    .role(AccessibilityRole::Alert)
+                                    .child(
+                                        line(msg, 12., theme().err)
+                                            .line_height(nsh_core::LineHeight::Multiple(1.5))
+                                            .text_center(),
+                                    )
+                                    .into_element()
+                            })
+                        })
                         .child(
                             view()
                                 .child(dynamic(move || {

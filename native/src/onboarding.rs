@@ -4903,12 +4903,6 @@ pub fn show(s: Studio) -> AnyElement {
                                         g.panes(h)
                                     })),
                             )
-                            .child(dynamic(move || {
-                                let message = s.message.get();
-                                view().when(!message.is_empty(), |v| {
-                                    v.child(line(message, 12., t.muted).truncate())
-                                })
-                            }))
                             .child(dynamic(move || g.footer(compact.get()))),
                     ),
             )

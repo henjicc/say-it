@@ -1074,14 +1074,11 @@ fn workspace_body(
             },
         ))
         .when(compact && work, |v| {
-            v.child(when(
-                move || s.busy.get().is_none(),
-                move || {
-                    view()
-                        .mt(px(18.))
-                        .child(dynamic(move || primary(s, page, tab.get())))
-                },
-            ))
+            v.child(
+                view()
+                    .mt(px(18.))
+                    .child(dynamic(move || primary(s, page, tab.get()))),
+            )
         })
         .when(work && !dual, |v| {
             v.child(dynamic(move || {
@@ -1345,7 +1342,7 @@ fn elapsed(s: Studio) -> Text {
     .text_color(rgb(t.muted))
 }
 
-fn is_error_toast(msg: &str) -> bool {
+pub(crate) fn is_error_toast(msg: &str) -> bool {
     let lower = msg.to_ascii_lowercase();
     msg.contains("失败")
         || msg.contains("错误")
@@ -2053,123 +2050,50 @@ fn update_floating_card(s: Studio) -> AnyElement {
 
 fn notice(s: Studio) -> AnyElement {
     dynamic(move || {
+        if s.preview || s.can_save.get() {
+            return view().into_element();
+        }
         let t = theme();
-        let active = s
-            .busy
-            .get()
-            .filter(|(p, _)| *p != s.page.get() || s.layout.get() == Layout::Single);
-        let active_file = s.file_busy.get().filter(|p| *p != s.page.get());
+        let err_detail = s.init_error.get();
         view()
             .flex_none()
-            .flex_col()
-            .when(!s.preview && !s.can_save.get(), |v| {
-                let err_detail = s.init_error.get();
-                v.child(
-                    view()
-                        .flex_row()
-                        .items_start()
-                        .justify_between()
-                        .gap(px(12.))
-                        .px(px(24.))
-                        .py(px(10.))
-                        .bg(rgba((t.err << 8) | 0x1a))
-                        .border_b_1()
-                        .border_color(rgb(t.line))
-                        .child(
-                            view()
-                                .flex_1()
-                                .min_w(px(0.))
-                                .gap(px(4.))
-                                .child(
-                                    line(
-                                        "应用设置加载失败，当前显示的可能不是你的真实配置。请先重启应用；在此之前请勿修改设置，以免覆盖磁盘上的配置。",
-                                        12.,
-                                        t.err,
-                                    )
-                                    .line_height(nsh_core::LineHeight::Multiple(1.5)),
-                                )
-                                .when_some(err_detail, |v, detail| {
-                                    v.child(
-                                        text(crate::i18n::t(&detail).into_owned())
-                                            .font_family(MONO_FONT)
-                                            .text_size(px(11.5))
-                                            .text_color(rgba((t.err << 8) | 0xb3)),
-                                    )
-                                }),
+            .flex_row()
+            .items_start()
+            .justify_between()
+            .gap(px(12.))
+            .px(px(24.))
+            .py(px(10.))
+            .bg(rgba((t.err << 8) | 0x1a))
+            .border_b_1()
+            .border_color(rgb(t.line))
+            .role(AccessibilityRole::Alert)
+            .accessibility_live_region(|| LiveRegion::Assertive)
+            .child(
+                view()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .gap(px(4.))
+                    .child(
+                        line(
+                            "应用设置加载失败，当前显示的可能不是你的真实配置。请先重启应用；在此之前请勿修改设置，以免覆盖磁盘上的配置。",
+                            12.,
+                            t.err,
                         )
-                        .child(button("立即重启", true, move || s.relaunch()).h(px(26.))),
-                )
-            })
-            .when(s.page.get() == Dictation, |v| {
-                v.when_some(s.tools.collection(), |v, label| {
-                    v.child(line(label, 12., t.muted).px(px(16.)).py(px(4.)))
-                })
-            })
-            .when_some(active, |v, (page, kind)| {
-                v.child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(12.))
-                        .px(px(12.))
-                        .bg(rgb(t.soft))
-                        .child(
-                            action(page.name(), move || s.go(page))
-                                .px(px(4.))
-                                .tooltip(tip(page.name()))
-                                .child(icon(page, t.accent, 16.)),
+                        .line_height(nsh_core::LineHeight::Multiple(1.5)),
+                    )
+                    .when_some(err_detail, |v, detail| {
+                        v.child(
+                            text(crate::i18n::t(&detail).into_owned())
+                                .font_family(MONO_FONT)
+                                .text_size(px(11.5))
+                                .text_color(rgba((t.err << 8) | 0xb3)),
                         )
-                        .child(
-                            text(move || crate::i18n::t(&s.status.get()).into_owned())
-                                .font_family(FONT)
-                                .min_w(px(0.))
-                                .flex_1()
-                                .truncate()
-                                .text_size(px(13.))
-                                .text_color(rgb(t.fg)),
-                        )
-                        .when(kind != Activity::Processing, |v| v.child(elapsed(s)))
-                        .child(
-                            button(
-                                if kind == Activity::Mic {
-                                    "结束"
-                                } else {
-                                    "取消"
-                                },
-                                false,
-                                move || s.stop(),
-                            )
-                            .disabled(matches!(kind, Activity::Preparing | Activity::Saving)),
-                        ),
-                )
-            })
-            .when_some(active_file, |v, page| {
-                v.child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(12.))
-                        .px(px(12.))
-                        .bg(rgb(t.soft))
-                        .child(
-                            action(page.name(), move || s.go(page))
-                                .px(px(4.))
-                                .tooltip(tip(page.name()))
-                                .child(icon(page, t.accent, 16.)),
-                        )
-                        .child(
-                            text(move || crate::i18n::t(&s.file_status.get()).into_owned())
-                                .font_family(FONT)
-                                .min_w(px(0.))
-                                .flex_1()
-                                .truncate()
-                                .text_size(px(13.))
-                                .text_color(rgb(t.fg)),
-                        )
-                        .child(button("取消", false, move || s.stop_file())),
-                )
-            })
+                    }),
+            )
+            .child(button("立即重启", true, move || s.relaunch()).h(px(26.)))
+            .into_element()
     })
+    .into_element()
 }
 
 pub(crate) fn show_history(s: Studio) {

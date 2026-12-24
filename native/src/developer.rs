@@ -2694,7 +2694,7 @@ fn remove_persisted_runs() {
 fn collect(s: Studio) -> View {
     let t = theme();
     let tools = s.tools;
-    let active = move || tools.collection().is_some();
+    let active = move || tools.collecting();
     if !s.preview {
         sync_dev_api_context(s);
     }
@@ -3010,13 +3010,8 @@ impl Tools {
             }
         });
     }
-    pub fn collection(self) -> Option<&'static str> {
-        match (self.samples.get(), self.audio.get()) {
-            (true, true) => Some("正在保存训练样本和录音"),
-            (true, false) => Some("正在保存训练样本"),
-            (false, true) => Some("正在保存录音"),
-            _ => None,
-        }
+    pub fn collecting(self) -> bool {
+        self.samples.get() || self.audio.get()
     }
     #[cfg(windows)]
     pub fn preview_collection(self) {
