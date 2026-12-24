@@ -839,21 +839,12 @@ fn task_usage_issue(p: &Preferences, installed: engine::Models, task: Task) -> O
         }
     }
     if let Some(svc) = p.service(task) {
-        if svc.endpoint.starts_with("acp:") {
-            if task == Task::Translate {
-                return Some(UsageIssue {
-                    text: "实时字幕翻译不支持 Agent（ACP），请改选云端或本地模型。".into(),
-                    is_err: true,
-                    action: None,
-                });
-            }
-            if task == Task::Optimize {
-                return Some(UsageIssue {
-                    text: "字幕 AI 优化不支持 Agent（ACP），请改选云端或本地模型".into(),
-                    is_err: true,
-                    action: None,
-                });
-            }
+        if svc.endpoint.starts_with("acp:") && task == Task::Optimize {
+            return Some(UsageIssue {
+                text: "字幕 AI 优化不支持 Agent（ACP），请改选云端或本地模型".into(),
+                is_err: true,
+                action: None,
+            });
         }
         return service_usage_issue(p, svc);
     }
@@ -1057,7 +1048,7 @@ fn uses(s: Studio, pro: bool) -> View {
             }))
         })
         .child(dropdown(s, Picker::Usage(Task::Translate)).tooltip(line(
-            "字幕翻译和助手的翻译输入共用。可以选专用翻译模型，也可以选大模型。",
+            "助手翻译输入使用的模型。可选专用翻译模型、大模型或 Agent。",
             12.,
             theme().fg,
         )))
@@ -1185,7 +1176,7 @@ fn translation(s: Studio, pro: bool) -> View {
     let title = if pro { "翻译字幕" } else { "双语翻译" };
     let model = move || {
         dropdown(s, Picker::SubtitleModel).tooltip(line(
-            "字幕和助手的翻译输入共用这个模型。大模型的译文会比专用翻译模型晚一些出来。",
+            "用于实时双语字幕翻译。大模型的译文会比专用翻译模型晚一些出来。",
             12.,
             t.fg,
         ))
@@ -2868,7 +2859,7 @@ pub fn more(s: Studio) -> View {
     ))
 }
 
-pub fn summary_style(s: Studio) -> View {
+fn summary_style(s: Studio) -> View {
     select(s, "输出格式", &["纪要", "简报", "待办"], |p| {
         &mut p.summary_style
     })

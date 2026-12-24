@@ -34,7 +34,14 @@ const USAGE_KEY: &str = "sayit-usage-totals";
 const LEARNING_KEY: &str = "sayit-learning-memory";
 const PAGE_SIZE: usize = 30;
 const AUTO_DISABLE_NEGATIVE_THRESHOLD: u32 = 2;
-const GREEN: u32 = 0x16a34a;
+
+fn status_display_label(status: &str) -> &str {
+    match status {
+        "已识别" => "原文已保存",
+        "已处理" => "结果已保存，待输入",
+        other => other,
+    }
+}
 
 fn cutoff_ts(retention_days: u32) -> i64 {
     Local::now().timestamp() - i64::from(retention_days.clamp(1, 3650)) * 86_400
@@ -566,7 +573,9 @@ impl Record {
     }
     fn matches(&self, kind: usize, status: usize, query: &str) -> bool {
         (kind == 0 || self.kind == HISTORY_TYPES[kind])
-            && (status == 0 || self.status == HISTORY_STATUS[status])
+            && (status == 0
+                || self.status == crate::picker::HISTORY_STATUS_KEYS[status]
+                || self.status == HISTORY_STATUS[status])
             && (query.is_empty()
                 || [&self.text, &self.source, &self.original, &self.app_name, &self.error]
                     .iter()
@@ -1543,22 +1552,29 @@ impl History {
         true
     }
     pub fn clear_learning_memory(self, message: Signal<String>) -> bool {
-        if !self.save_learned(&[], true, message) {
-            return false;
-        }
         let mut items = self.items.get_untracked();
+        let mut upserts = Vec::new();
         let mut write = false;
         for entry in &mut items {
-            if entry.learning != Learning::None || !entry.pairs.is_empty() {
+            if entry.learning != Learning::None
+                || !entry.pairs.is_empty()
+                || !entry.correction_kind.is_empty()
+                || !entry.applied_rule_ids.is_empty()
+            {
                 entry.learning = Learning::None;
                 entry.pairs.clear();
-                write |= !entry.transient;
+                entry.correction_kind.clear();
+                entry.applied_rule_ids.clear();
+                if !entry.transient {
+                    write = true;
+                    upserts.push(entry.clone());
+                }
             }
         }
-        if !self.commit(items, write, message) {
+        let write_disk = write || !self.learned.with_untracked(Vec::is_empty) || self.writable;
+        if !self.commit_atomic(items, Some(Vec::new()), None, &upserts, write_disk, message) {
             return false;
         }
-        self.learned.set(Vec::new());
         self.clear_expression_draft();
         true
     }
@@ -1586,7 +1602,6 @@ impl History {
             .with_untracked(|items| items.iter().find(|r| r.id == id).cloned())
     }
     pub(crate) fn remove_one(self, id: Uuid, message: Signal<String>) -> bool {
-        stop_history_playback();
         let mut items = self.items.get_untracked();
         let mut write = false;
         let mut audio_to_remove = String::new();
@@ -1617,21 +1632,35 @@ impl History {
         ) {
             return false;
         }
+        if self.playing_audio.get_untracked() == Some(id) {
+            stop_history_playback();
+            let _ = self.playing_audio.try_set(None);
+        }
         delete_history_wav(&audio_to_remove);
         crate::delivery::cancel_draft_observer_for(Some(id));
         true
     }
 
     pub fn clear_all_history(self, message: Signal<String>) -> bool {
-        stop_history_playback();
         let items = self.items.get_untracked();
         let write = items.iter().any(|e| !e.transient) || self.writable;
-        if !self.save_learned(&[], write, message) {
-            return false;
+        if write {
+            if !self.writable {
+                message.set("听写历史或学习记忆不可写，未修改已有数据".into());
+                return false;
+            }
+            let Some(dir) = history_dir() else {
+                message.set("找不到历史数据目录".into());
+                return false;
+            };
+            if let Err(e) = crate::history_db::clear_all_history_and_rules(&dir) {
+                message.set(e);
+                return false;
+            }
         }
-        if !self.commit(Vec::new(), write, message) {
-            return false;
-        }
+        stop_history_playback();
+        let _ = self.playing_audio.try_set(None);
+        self.items.set(Vec::new());
         self.learned.set(Vec::new());
         self.clear_expression_draft();
         clear_all_history_wavs();
@@ -1640,6 +1669,7 @@ impl History {
     }
     pub fn reset_all(self) {
         stop_history_playback();
+        let _ = self.playing_audio.try_set(None);
         Storage::remove_item(KEY);
         Storage::remove_item(USAGE_KEY);
         Storage::remove_item(LEARNING_KEY);
@@ -2262,10 +2292,10 @@ fn learning_meta_label(record: &Record) -> Option<String> {
         return None;
     }
     let src = match record.final_text_source.as_str() {
-        "manual" => "手动编辑",
-        "click" => "点击",
+        "manual" => "手工确认",
+        "click" => "点击发送",
         "autoEnter" => "自动回车",
-        "keyboard" => "键盘",
+        "keyboard" => "回车发送",
         _ => "",
     };
     let label_t = crate::i18n::t(label);
@@ -2307,13 +2337,13 @@ fn render_diff_box(before: &str, after: &str) -> View {
             ChangeTag::Delete => view()
                 .px(px(2.))
                 .rounded(px(3.))
-                .bg(rgba((RED << 8) | 0x24))
-                .child(raw_line(text, 13., RED).line_through()),
+                .bg(rgba((t.err << 8) | 0x24))
+                .child(raw_line(text, 13., t.err).line_through()),
             ChangeTag::Insert => view()
                 .px(px(2.))
                 .rounded(px(3.))
-                .bg(rgba((GREEN << 8) | 0x24))
-                .child(raw_line(text, 13., GREEN)),
+                .bg(rgba((t.success << 8) | 0x24))
+                .child(raw_line(text, 13., t.success)),
             ChangeTag::Equal => view().child(raw_line(text, 13., t.subtle)),
         };
         spans.push(chip);
@@ -2388,6 +2418,7 @@ fn learning(s: Studio) -> View {
                     rules_view.push((
                         r.id,
                         r.active,
+                        r.candidate,
                         r.scope == "global",
                         label,
                         meta,
@@ -2425,7 +2456,7 @@ fn learning(s: Studio) -> View {
             .children(
                 rules
                     .into_iter()
-                    .map(move |(id, active, is_global, pairs, meta, hotword)| {
+                    .map(move |(id, active, candidate, is_global, pairs, meta, hotword)| {
                         view()
                             .flex_row()
                             .flex_wrap()
@@ -2501,34 +2532,41 @@ fn learning(s: Studio) -> View {
                                     },
                                 ))
                             })
-                            .child(action(if active { "停用" } else { "启用" }, move || {
-                                let next_active = !active;
-                                let mut rules = s.history.learned.get_untracked();
-                                if let Some(r) = rules.iter_mut().find(|r| r.id == id) {
-                                    r.active = next_active;
-                                    if next_active {
-                                        r.candidate = false;
-                                        r.negative_count = 0;
-                                        r.confirmed_count = r.confirmed_count.saturating_add(1);
-                                    }
-                                    if s.history.save_learned(&rules, true, s.message) {
-                                        s.history.learned.set(rules);
-                                    }
-                                }
+                            .when(!candidate, |v| {
+                                v.child(
+                                    action(if active { "停用" } else { "启用" }, move || {
+                                        let next_active = !active;
+                                        let mut rules = s.history.learned.get_untracked();
+                                        if let Some(r) = rules.iter_mut().find(|r| r.id == id) {
+                                            if r.candidate {
+                                                return;
+                                            }
+                                            r.active = next_active;
+                                            if next_active {
+                                                r.negative_count = 0;
+                                                r.confirmed_count =
+                                                    r.confirmed_count.saturating_add(1);
+                                            }
+                                            if s.history.save_learned(&rules, true, s.message) {
+                                                s.history.learned.set(rules);
+                                            }
+                                        }
+                                    })
+                                    .h(px(26.))
+                                    .px(px(6.))
+                                    .gap(px(4.))
+                                    .child(glyph(
+                                        if active {
+                                            "M10 4h4v16h-4z"
+                                        } else {
+                                            "M6 4l13 8-13 8z"
+                                        },
+                                        t.muted,
+                                        12.,
+                                    ))
+                                    .child(line(if active { "停用" } else { "启用" }, 12., t.muted)),
+                                )
                             })
-                            .h(px(26.))
-                            .px(px(6.))
-                            .gap(px(4.))
-                            .child(glyph(
-                                if active {
-                                    "M10 4h4v16h-4z"
-                                } else {
-                                    "M6 4l13 8-13 8z"
-                                },
-                                t.muted,
-                                12.,
-                            ))
-                            .child(line(if active { "停用" } else { "启用" }, 12., t.muted)))
                             .child({
                                 let confirming = signal(false);
                                 let hovered = signal(false);
@@ -2644,7 +2682,7 @@ fn article(s: Studio, record: Record, draft: Draft) -> View {
         })
         .unwrap_or_default();
     let kind = record.kind.clone();
-    let question = kind == crate::engine::Task::Ask.usage();
+    let dictation_kind = kind == Page::Dictation.name();
     let status = record.status.clone();
     let locked_status = matches!(status.as_str(), "已识别" | "已处理");
     let original = record.original.clone();
@@ -2661,7 +2699,7 @@ fn article(s: Studio, record: Record, draft: Draft) -> View {
 
     let mut meta_parts: Vec<String> = vec![
         crate::i18n::t(&kind).into_owned(),
-        crate::i18n::t(&status).into_owned(),
+        crate::i18n::t(status_display_label(&status)).into_owned(),
     ];
     if record.smart_processing_applied {
         meta_parts.push(crate::i18n::t("智能处理").into_owned());
@@ -2733,20 +2771,16 @@ fn article(s: Studio, record: Record, draft: Draft) -> View {
             let retry_text = current.clone();
             let edit = current.clone();
             let err_copy = err_text.clone();
-            let mut body = view().gap(px(6.)).child(line(
-                if current.is_empty() {
-                    "未获得识别文字".into()
-                } else {
-                    current.clone()
-                },
-                13.,
-                t.fg,
-            ));
+            let mut body = view().gap(px(6.)).child(if current.is_empty() {
+                line("未获得识别文字", 13., t.fg)
+            } else {
+                raw_line(current.clone(), 13., t.fg)
+            });
             if !original.is_empty() && original != current {
                 body = body.child(render_diff_box(&original, &current));
             }
             if !err_text.is_empty() {
-                body = body.child(line(err_text.clone(), 12., RED));
+                body = body.child(line(err_text.clone(), 12., t.err));
             }
             if !original.is_empty() && original != current {
                 body = body.child(disclosure(s, "系统输出", original.clone()));
@@ -2754,7 +2788,7 @@ fn article(s: Studio, record: Record, draft: Draft) -> View {
             if !source.is_empty() && source != current && source != original {
                 body = body.child(disclosure(
                     s,
-                    if question { "提问" } else { "识别原文" },
+                    if dictation_kind { "识别原文" } else { "原始内容" },
                     source.clone(),
                 ));
             }
@@ -2798,7 +2832,7 @@ fn article(s: Studio, record: Record, draft: Draft) -> View {
             } else if is_candidate {
                 body = body
                     .when(!description.is_empty(), |v| {
-                        v.child(line(description.clone(), 13., t.subtle))
+                        v.child(raw_line(description.clone(), 13., t.subtle))
                     })
                     .child(
                         view()

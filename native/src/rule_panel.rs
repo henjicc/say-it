@@ -163,7 +163,7 @@ impl Item {
                 .child(text(move||self.read(|r|if r.name.is_empty(){crate::i18n::t("（未命名规则）").into_owned()}else{crate::i18n::t(&r.name).into_owned()}))
                     .font_family(FONT).text_size(px(13.)).text_color(move||rgb(if self.read(|r|r.enabled){t.fg}else{t.subtle})).min_w(px(0.)).truncate())
                 .when(builtin,|v|v.child(view().flex_none().rounded(px(5.)).px(px(6.)).py(px(2.)).bg(rgb(t.strong)).child(line("内置",10.,t.subtle))))
-                .child(when(move||self.read(|r|validate_local_rule(r).is_err()),move||line("正则无效",11.,RED).flex_none()))
+                .child(when(move||self.read(|r|validate_local_rule(r).is_err()),move||line("正则无效",11.,t.err).flex_none()))
                 .child(view().flex_1())
                 .child(view().transition_transform().duration(duration(180.)).rotate(move||deg(if open(){90.}else{0.})).child(glyph(NEXT,t.faint,11.)))
                 .when_some(note,|v,n|v.tooltip(line(n,12.,t.fg))))
@@ -331,7 +331,7 @@ impl List{
                     view().min_h(px(0.)).gap(px(10.)).child(line(hint,12.,t.subtle))
                         .child(editor("批量文本编辑",placeholder.to_owned(),242.,move||drafts[i].get(),move|v|{reset();drafts[i].set(v.into())}).font_family(MONO_FONT).text_size(px(12.)))
                 }))
-                .child(when(move||!error.with(String::is_empty),move||text(move||crate::i18n::t(&error.get()).into_owned()).text_size(px(12.)).text_color(rgb(RED)))))
+                .child(when(move||!error.with(String::is_empty),move||text(move||crate::i18n::t(&error.get()).into_owned()).text_size(px(12.)).text_color(rgb(t.err)))))
             .child(view().flex_row().items_center().gap(px(8.)).px(px(20.)).h(px(54.)).border_t_1().border_color(rgb(t.line))
                 .child(text(move||crate::i18n::t(&format!("{}：{} 条",if tab.get()==0{"有效词条"}else{"自定义正则"},drafts[tab.get()].with(|v|rules::count_bulk_entries_with(v,tab.get()==0,allow_bare)))).into_owned()).text_size(px(12.)).text_color(rgb(t.subtle)).flex_1())
                 .child(secondary("取消",close))
@@ -492,7 +492,7 @@ fn trial(s:Studio, target:Target)->View{
         .child(editor("试运行输入",String::new(),90.,move||sample.get(),move|v|sample.set(v.into())))
         .child(line("输出",12.,t.subtle))
         .child(editor("试运行输出",String::new(),90.,move||output.get(),|_|{}).readonly(true).bg(rgb(t.bg)))
-        .child(when(move||!error.with(String::is_empty),move||text(move||crate::i18n::t(&error.get()).into_owned()).text_size(px(12.)).text_color(rgb(RED))))
+        .child(when(move||!error.with(String::is_empty),move||text(move||crate::i18n::t(&error.get()).into_owned()).text_size(px(12.)).text_color(rgb(t.err))))
 }
 fn legacy(s:Studio)->View{
     let t=theme();
@@ -501,7 +501,7 @@ fn legacy(s:Studio)->View{
     view().gap(px(8.)).child(group("查找替换"))
         .child(line("旧版替换表存在格式错误，请修正后保存转换为新版规则表。",12.,t.muted))
         .child(editor("本地规则","查找 → 替换\n正则:表达式 → 替换".to_string(),180.,move||raw.get(),move|v|{issue.set(String::new());raw.set(v.into())}))
-        .child(when(move||!issue.with(String::is_empty),move||text(move||crate::i18n::t(&issue.get()).into_owned()).text_color(rgb(RED)).text_size(px(12.))))
+        .child(when(move||!issue.with(String::is_empty),move||text(move||crate::i18n::t(&issue.get()).into_owned()).text_color(rgb(t.err)).text_size(px(12.))))
         .child(view().flex_row().gap(px(8.)).child(button("保存并转换",true,move||{
             let mut draft=s.prefs.get_untracked();
             draft.substitutions=raw.get_untracked();

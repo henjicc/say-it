@@ -883,16 +883,8 @@ fn summary_panel(s: Studio, player: Option<Transport>) -> View {
                     .child(demo::weave(s, "正在整理会议纪要…"))
                     .child(secondary("取消", move || s.cancel_summary()));
             }
-            let pro = s.layout.get() == Layout::Pro;
             view()
                 .gap(px(12.))
-                .when(pro, |v| {
-                    v.child(picker::dropdown(
-                        s,
-                        picker::Picker::Usage(engine::Task::Summary),
-                    ))
-                    .child(panels::summary_style(s))
-                })
                 .child(dynamic(move || {
                     let has_summary = doc.recording.with(|r| !r.summary.trim().is_empty());
                     let trigger = move || trigger_summary(s);

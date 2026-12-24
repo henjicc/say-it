@@ -748,6 +748,11 @@ impl Output {
                 if let Err(e) = result {
                     self.error.set(e.clone());
                     s.message.set(e);
+                } else if action == Action::Install
+                    && audio
+                    && s.modal.get_untracked() == Some(crate::interpret::OBS)
+                {
+                    s.modal.set(None);
                 }
                 self.busy.set(false);
                 s.finish_exit();
@@ -1024,7 +1029,7 @@ fn browser(s: Studio, audio: bool) -> View {
             })
             .text_size(px(12.))
             .font_family(FONT)
-            .text_color(rgb(RED))
+            .text_color(rgb(theme().err))
         }))
 }
 pub fn panel(s: Studio) -> View {

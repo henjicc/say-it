@@ -584,7 +584,11 @@ fn apply_screen_notice_choice(
                     p.context_online_notice_dismissed = true;
                 }
                 p.selection.routes.insert(route_key, route_value);
-                if !keep_screen_context {
+                if keep_screen_context {
+                    if let Some(svc) = p.service(crate::engine::Task::Ask).cloned() {
+                        p.session_ask_text_consent = Some(svc);
+                    }
+                } else {
                     p.clear_context_access();
                 }
             });

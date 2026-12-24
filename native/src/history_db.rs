@@ -275,6 +275,18 @@ pub fn commit_history_and_rules(
     tx.commit().map_err(|e| format!("提交历史与学习记录失败：{e}"))
 }
 
+/// 在单事务内原子清空全部历史记录与学习规则。
+pub fn clear_all_history_and_rules(dir: &Path) -> Result<(), String> {
+    let _guard = crate::settings_ext::try_enter_data_write()?;
+    let mut conn = open_connection(&db_path_in(dir)).map_err(|e| format!("打开历史数据库失败：{e}"))?;
+    let tx = conn.transaction().map_err(|e| format!("写入历史事务失败：{e}"))?;
+    tx.execute("DELETE FROM nsh_history_records", [])
+        .map_err(|e| format!("清空历史记录失败：{e}"))?;
+    tx.execute("DELETE FROM nsh_learned_rules", [])
+        .map_err(|e| format!("清空学习规则失败：{e}"))?;
+    tx.commit().map_err(|e| format!("提交清空历史事务失败：{e}"))
+}
+
 pub fn save_all_records(dir: &Path, records: &[Record]) -> Result<(), String> {
     let _guard = crate::settings_ext::try_enter_data_write()?;
     let mut conn = open_connection(&db_path_in(dir)).map_err(|e| format!("打开历史数据库失败：{e}"))?;

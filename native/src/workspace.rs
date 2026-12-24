@@ -947,6 +947,9 @@ fn workspace_body(
                                         }
                                         if page == Captions && matches!(selected, 1 | 3 | 4 | 5 | 6)
                                         {
+                                            let captions_running = s.busy.get()
+                                                == Some((Page::Captions, Activity::Mic))
+                                                || s.interpreting.sync.get();
                                             return view()
                                                 .flex_row()
                                                 .gap(px(8.))
@@ -959,20 +962,11 @@ fn workspace_body(
                                                             .child(crate::timeline::exports(
                                                                 s, true, false,
                                                             ))
-                                                            .child(
-                                                                button("清空", false, move || {
-                                                                    s.clear_live_captions()
-                                                                })
-                                                                .border_1()
-                                                                .border_color(rgb(theme().edge))
-                                                                .bg(rgb(theme().surface))
-                                                                .disabled(move || !idle),
-                                                            )
                                                     },
                                                 ))
                                                 .child(
                                                     button(
-                                                        if s.floating.get() {
+                                                        if s.floating.get() && !captions_running {
                                                             "关闭预览"
                                                         } else {
                                                             "预览"
@@ -983,7 +977,11 @@ fn workspace_body(
                                                     .border_1()
                                                     .border_color(rgb(theme().edge))
                                                     .bg(rgb(theme().surface))
-                                                    .disabled(move || !idle),
+                                                    .disabled(move || {
+                                                        s.busy.get()
+                                                            == Some((Page::Captions, Activity::Mic))
+                                                            || s.interpreting.sync.get()
+                                                    }),
                                                 )
                                                 .child(primary(s, page, selected))
                                                 .into_element();
@@ -2881,14 +2879,14 @@ fn stage(s: Studio, page: Page, inline: bool, tab: usize) -> View {
         {
             return transcript::dialogue(s, inline);
         }
-        if page == Captions && s.busy.get() == Some((Captions, Activity::Processing)) {
-            return view().flex_1().items_center().justify_center().child(
-                text(move || crate::i18n::t(&s.status.get()).into_owned())
-                    .text_size(px(13.))
-                    .text_color(rgb(theme().muted)),
-            );
-        }
-        if page == Captions && !empty.get() && matches!(tab, 0 | 2 | 7) && s.busy.get().is_none() {
+        if page == Captions
+            && !empty.get()
+            && matches!(tab, 0 | 2 | 7)
+            && !s
+                .busy
+                .get()
+                .is_some_and(|(p, a)| p != Captions || a != Activity::Processing)
+        {
             let editor = crate::timeline::workbench(s, doc, tab, inline);
             return if s.layout.get() == Layout::Pro {
                 view()
@@ -3162,7 +3160,9 @@ pub fn dialog(s: Studio) -> AnyElement {
         let about = page == Settings && tab == 0;
         let guide = (page, tab) == (Assistant, 3);
         let lang = signal(usize::from(
-            guide && s.preview && std::env::args().nth(11).as_deref() == Some("interpreten"),
+            guide
+                && (crate::i18n::current() == crate::i18n::Locale::En
+                    || (s.preview && std::env::args().nth(11).as_deref() == Some("interpreten"))),
         ));
         let remove_plugin = (page, tab) == (Models, 3) && crate::plugins::removing(s);
         let model_import = (page, tab) == (Models, 3) && crate::plugins::importing_model(s);
@@ -3405,7 +3405,12 @@ pub fn dialog(s: Studio) -> AnyElement {
                                     } else {
                                         title.to_owned()
                                     };
-                                    line(heading_text, 15., t.fg)
+                                    let heading = if guide {
+                                        raw_line(heading_text, 15., t.fg)
+                                    } else {
+                                        line(heading_text, 15., t.fg)
+                                    };
+                                    heading
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .flex_1()
                                         .min_w(px(0.))

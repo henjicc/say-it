@@ -1432,22 +1432,36 @@ pub fn assistant(
             crate::context::screen_target_from_hwnd(target.window as isize, current_cursor_pos());
         let target_cands = target.app_candidates();
         let target_cand_refs: Vec<&str> = target_cands.iter().map(String::as_str).collect();
+        let ask_svc = job.settings.service(Task::Ask);
+        let want_vision =
+            !is_sensitive && ask_svc.is_some_and(|svc| job.settings.screen_vision_authorized(svc));
         let precaptured = screen.as_ref().and_then(|st| {
-            let allow = !is_sensitive
-                && !job.settings.screen_target_blocked(st, &target_cand_refs)
-                && job
-                    .settings
-                    .service(Task::Ask)
-                    .is_some_and(|svc| job.settings.screen_vision_authorized(svc));
+            let allow =
+                want_vision && !job.settings.screen_target_blocked(st, &target_cand_refs);
             allow
                 .then(|| crate::context::capture_screen_data_url(st).ok().flatten())
                 .flatten()
         });
+        let screen_text = if !is_sensitive && !want_vision {
+            ask_svc.and_then(|svc| {
+                screen.as_ref().and_then(|st| {
+                    crate::context::capture_ask_screen_text(
+                        &job.settings,
+                        svc,
+                        st,
+                        &target_cand_refs,
+                    )
+                })
+            })
+        } else {
+            None
+        };
         let insert = capture_verified_for_target(target);
         let _ = job.tx.send(Event::AskTargets {
             screen,
             insert,
             precaptured,
+            screen_text,
         });
         return Ok(Event::Assistant(engine::intent::AssistantOutput::Ask(
             question,
@@ -1573,6 +1587,7 @@ pub fn assistant(
                 screen,
                 insert: None,
                 precaptured: None,
+                screen_text: None,
             });
             return Ok(Event::Assistant(
                 engine::intent::AssistantOutput::EditStream {
@@ -1605,6 +1620,7 @@ pub fn assistant(
             screen,
             insert,
             precaptured: None,
+            screen_text: None,
         });
         return Ok(Event::Assistant(
             engine::intent::AssistantOutput::EditResult {
@@ -1714,6 +1730,7 @@ pub fn assistant(
                 screen,
                 insert,
                 precaptured: None,
+                screen_text: None,
             });
             Ok(Event::Assistant(
                 engine::intent::AssistantOutput::EditResult {
@@ -2422,6 +2439,7 @@ pub fn run(
                     screen,
                     insert,
                     precaptured: None,
+                    screen_text: None,
                 });
                 return Ok(Event::Assistant(
                     engine::intent::AssistantOutput::EditResult {
@@ -2456,21 +2474,45 @@ pub fn run(
                 let insert = matched()
                     .and_then(|field| capture_verified_from_field(target, &field, selection.as_ref()))
                     .or_else(|| capture_verified_for_target(target));
+                let ask_svc = job.settings.service(engine::Task::Ask);
+                let want_vision = !target_is_sensitive
+                    && ask_svc.is_some_and(|svc| job.settings.screen_vision_authorized(svc));
                 let precaptured = screen.as_ref().and_then(|st| {
-                    let allow = !target_is_sensitive
-                        && !job.settings.screen_target_blocked(st, &app_candidates_refs)
-                        && job
-                            .settings
-                            .service(engine::Task::Ask)
-                            .is_some_and(|svc| job.settings.screen_vision_authorized(svc));
+                    let allow = want_vision
+                        && !job.settings.screen_target_blocked(st, &app_candidates_refs);
                     allow
                         .then(|| crate::context::capture_screen_data_url(st).ok().flatten())
                         .flatten()
                 });
+                let screen_text = if !target_is_sensitive && !want_vision {
+                    ask_svc.and_then(|svc| {
+                        if !job.settings.permits_ask_screen_text(svc) {
+                            return None;
+                        }
+                        screen.as_ref().and_then(|st| {
+                            if job.settings.screen_target_blocked(st, &app_candidates_refs) {
+                                return None;
+                            }
+                            let existing = captured_context.borrow();
+                            crate::context::sanitize_ask_screen_text(&job.settings, &existing)
+                                .or_else(|| {
+                                    crate::context::capture_ask_screen_text(
+                                        &job.settings,
+                                        svc,
+                                        st,
+                                        &app_candidates_refs,
+                                    )
+                                })
+                        })
+                    })
+                } else {
+                    None
+                };
                 let _ = job.tx.send(Event::AskTargets {
                     screen,
                     insert,
                     precaptured,
+                    screen_text,
                 });
             }
             return Ok(Event::Assistant(result));

@@ -123,7 +123,15 @@ pub const HISTORY_TYPES: [&str; 5] = [
     "选区编辑",
     "智能助手",
 ];
-pub const HISTORY_STATUS: [&str; 6] = ["全部状态", "已识别", "已处理", "已完成", "失败", "已取消"];
+pub const HISTORY_STATUS: [&str; 6] = [
+    "全部状态",
+    "原文已保存",
+    "结果已保存，待输入",
+    "已完成",
+    "失败",
+    "已取消",
+];
+pub const HISTORY_STATUS_KEYS: [&str; 6] = ["", "已识别", "已处理", "已完成", "失败", "已取消"];
 const ANCHORS: [&str; 3] = ["屏幕底部", "屏幕中部", "屏幕顶部"];
 const CURVES: [&str; 4] = ["缓出（先快后慢）", "缓入缓出", "匀速", "缓入（先慢后快）"];
 
@@ -329,7 +337,13 @@ impl Picker {
             Self::UiLocale => s
                 .prefs
                 .with(|p| crate::settings_ext::locale_display_label(&p.ui_locale)),
-            Self::Reasoning => s.prefs.with(|p| p.assistant.reasoning.label().into()),
+            Self::Reasoning => s.prefs.with(|p| {
+                let r = match p.assistant.reasoning {
+                    services::Thinking::Model => services::Thinking::Low,
+                    other => other,
+                };
+                r.label().into()
+            }),
             Self::Template(tab) => s.prefs.with(|p| {
                 let c = &p.assistant.templates[tab];
                 c.label(c.active)
@@ -397,13 +411,33 @@ impl Picker {
                 }),
             Self::SubtitleModel => {
                 if s.prefs.with(|p| p.cloud_captions()) {
-                    if !s.prefs.with(|p| p.uses_service(engine::Task::Translate)) {
-                        return services::FOLLOW.into();
-                    }
-                    return Self::Usage(engine::Task::Translate).current(s);
+                    return s.prefs.with(|p| {
+                        if let Some(choice) = p.dedicated_translation_for(true) {
+                            return choice.label;
+                        }
+                        if let Some(route) = p.caption_route() {
+                            if route == services::FOLLOW {
+                                return services::FOLLOW.into();
+                            }
+                            if let Some(svc) = p.resolve_service(route) {
+                                return svc.title();
+                            }
+                            return "请重新选择模型".into();
+                        }
+                        services::FOLLOW.into()
+                    });
                 }
                 if s.cloud_only() {
                     return services::FOLLOW.into();
+                }
+                if let Some(extra_label) = s.prefs.with(|p| {
+                    p.selection
+                        .extra_local_polish_for("字幕翻译")
+                        .and_then(packs::find_installed_extra_pack)
+                        .filter(|e| e.kind() == packs::ExtraPackKind::Polish)
+                        .map(|e| e.display_name())
+                }) {
+                    return extra_label;
                 }
                 let model = s.prefs.with(|p| p.subtitle_model());
                 if s.available().local(model) == engine::Model::Current {
@@ -808,7 +842,66 @@ impl Picker {
                 .prefs
                 .update(|p| p.assistant.templates[tab].active = index),
             Self::SubtitleModel => {
-                Self::Usage(engine::Task::Translate).choose(s, index, entries, devices)
+                let picked = entries.with_untracked(|v| v[index].clone());
+                s.update_models(|p| {
+                    if picked == services::FOLLOW {
+                        p.selection.shared_translation = false;
+                        p.selection.caption_model = None;
+                        p.selection.extra_local_polish.remove("字幕翻译");
+                        p.selection.caption_route = Some(services::FOLLOW.to_owned());
+                        return;
+                    }
+                    let plugin_id = p
+                        .plugin_choices(None)
+                        .find(|m| m.label == picked)
+                        .map(|m| m.id);
+                    if let Some(id) = plugin_id {
+                        p.selection.shared_translation = false;
+                        p.selection.caption_model = None;
+                        p.selection.extra_local_polish.remove("字幕翻译");
+                        p.selection.caption_route = Some(id);
+                        return;
+                    }
+                    let dedicated_id = engine::cloud::translations()
+                        .find(|m| m.label == picked && p.offers_translation(*m))
+                        .map(|m| m.id.to_owned());
+                    if let Some(id) = dedicated_id {
+                        p.selection.shared_translation = false;
+                        p.selection.caption_model = None;
+                        p.selection.extra_local_polish.remove("字幕翻译");
+                        p.selection.caption_route = Some(id);
+                        return;
+                    }
+                    let svc_id = p
+                        .services
+                        .iter()
+                        .find(|v| !v.endpoint.starts_with("acp:") && v.title() == picked)
+                        .map(|v| v.id.clone());
+                    if let Some(svc_id) = svc_id {
+                        p.selection.shared_translation = false;
+                        p.selection.caption_model = None;
+                        p.selection.extra_local_polish.remove("字幕翻译");
+                        p.selection.caption_route = Some(svc_id);
+                        return;
+                    }
+                    if let Some(model) = Polish::ALL.into_iter().find(|m| m.label() == picked) {
+                        p.selection.shared_translation = false;
+                        p.selection.caption_route = None;
+                        p.selection.extra_local_polish.remove("字幕翻译");
+                        p.selection.caption_model = Some(model);
+                        return;
+                    }
+                    if let Some(extra) = packs::installed_extra_packs().into_iter().find(|e| {
+                        e.kind() == packs::ExtraPackKind::Polish && e.display_name() == picked
+                    }) {
+                        p.selection.shared_translation = false;
+                        p.selection.caption_route = None;
+                        p.selection.caption_model = None;
+                        p.selection
+                            .extra_local_polish
+                            .insert("字幕翻译".into(), extra.manifest.id);
+                    }
+                });
             }
             Self::Polish | Self::DefaultModel | Self::Usage(_) => {
                 if matches!(
@@ -956,8 +1049,6 @@ impl Picker {
                         self.title()
                     };
                     if self == Self::Usage(engine::Task::Translate) {
-                        p.selection.shared_translation = true;
-                        p.selection.caption_model = None;
                         let plugin = p
                             .plugin_choices(None)
                             .find(|m| entries.with_untracked(|v| m.label == v[index]));
@@ -2153,11 +2244,24 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                 if s.prefs.with(|p| p.cloud_captions()) || s.cloud_only() {
                     return view();
                 }
+                let extra_ok = s.prefs.with(|p| {
+                    p.selection
+                        .extra_local_polish_for("字幕翻译")
+                        .and_then(packs::find_installed_extra_pack)
+                        .is_some_and(|e| {
+                            e.kind() == packs::ExtraPackKind::Polish
+                                && !e.is_legacy_polish()
+                                && e.mode(p) != crate::application::LocalModelMode::Off
+                        })
+                });
+                if extra_ok {
+                    return view();
+                }
                 let model = s.prefs.with(|p| p.subtitle_model());
                 if s.available().local(model) != engine::Model::Current {
                     view()
                         .pb(px(4.))
-                        .child(line("这个模型未安装或不可用，请重新选择。", 12., RED))
+                        .child(line("这个模型未安装或不可用，请重新选择。", 12., t.err))
                 } else {
                     view()
                 }
@@ -2743,8 +2847,8 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                             && s.prefs.with(|p| p.is_acp_route(engine::Task::Optimize)))
                             || (kind == Picker::SubtitleModel
                                 && s.prefs.with(|p| {
-                                    p.dedicated_translation().is_none()
-                                        && p.is_acp_route(engine::Task::Translate)
+                                    p.dedicated_translation_for(true).is_none()
+                                        && p.caption_translation_is_acp()
                                 })),
                         |v| {
                             let msg = if kind == Picker::SubtitleModel {

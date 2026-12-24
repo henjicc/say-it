@@ -1539,7 +1539,7 @@ pub fn subtitle_preview_frame_at(
         let sentence = part(script[index]);
         let count = if is_translation {
             if ms < 260 {
-                0
+                1
             } else {
                 (ms - 260) / translation_ms + 1
             }
@@ -2064,10 +2064,6 @@ pub fn subtitles(s: Studio) -> View {
                             .gap(px(6.))
                             .items_center()
                             .child(crate::timeline::exports(s, true, true))
-                            .child(
-                                button("清空", false, move || s.clear_live_captions())
-                                    .disabled(move || s.busy.get().is_some()),
-                            )
                     },
                 )),
         )

@@ -460,6 +460,7 @@ pub struct Studio {
             Option<crate::context::ScreenCaptureTarget>,
             Option<crate::delivery::VerifiedInputTarget>,
             Option<String>,
+            Option<String>,
             String,
             Vec<String>,
             bool,
@@ -1109,6 +1110,7 @@ impl Studio {
     ) -> Option<(
         Option<crate::context::ScreenCaptureTarget>,
         Option<crate::delivery::VerifiedInputTarget>,
+        Option<String>,
         Option<String>,
         String,
         Vec<String>,
@@ -3355,6 +3357,7 @@ impl Studio {
                 screen,
                 insert,
                 precaptured,
+                screen_text,
             } => {
                 if !self.exiting.get() && !self.cancelled() {
                     let mut candidates: Vec<String> = self
@@ -3389,6 +3392,7 @@ impl Studio {
                         screen,
                         insert,
                         precaptured,
+                        screen_text,
                         app_name,
                         candidates,
                         sensitive,
@@ -3460,6 +3464,7 @@ impl Studio {
                                 None,
                                 None,
                                 None,
+                                None,
                                 source_app,
                                 source_candidates,
                                 source_sensitive,
@@ -3477,6 +3482,7 @@ impl Studio {
                                 || source_sensitive)
                         {
                             self.pending_ask_targets.replace(Some((
+                                None,
                                 None,
                                 None,
                                 None,
@@ -3521,6 +3527,7 @@ impl Studio {
                                 || source_sensitive)
                         {
                             self.pending_ask_targets.replace(Some((
+                                None,
                                 None,
                                 None,
                                 None,
@@ -4421,7 +4428,6 @@ impl Studio {
         let kind = self.task_name.get();
         let dictation = kind == Page::Dictation.name();
         let selection_edit = kind == crate::engine::Task::Edit.usage();
-        let translate_speech = kind == crate::engine::Task::Translate.usage();
         let audio_pcm = self.pending_dictation_audio.replace(Vec::new());
         let smart_trace = self.pending_smart_trace.replace(None);
         let candidate_rules = self.pending_applied_rules.replace(Vec::new());
@@ -4452,8 +4458,8 @@ impl Studio {
         } else {
             String::new()
         };
-        // 按最终处理输出文本和录音音频时长累计使用统计：覆盖听写、翻译输入与选区编辑。
-        if (dictation || selection_edit || translate_speech) && status == "已完成" {
+        // 按最终处理输出文本和录音音频时长累计使用统计：与主分支对齐，仅在听写成功时累计。
+        if dictation && status == "已完成" {
             let counted = if !text.trim().is_empty() {
                 &text
             } else {

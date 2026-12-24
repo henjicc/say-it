@@ -2866,8 +2866,30 @@ impl Preferences {
             && self.asr_keys.contains(model.provider)
             && self.asr_visibility.get(model.id).copied().unwrap_or(true)
     }
+    pub(crate) fn caption_route(&self) -> Option<&str> {
+        if let Some(route) = self.selection.caption_route.as_deref() {
+            return (!route.is_empty()).then_some(route);
+        }
+        if self.selection.caption_model.is_some() {
+            return None;
+        }
+        if self.selection.shared_translation {
+            let r = self.route(Task::Translate)?;
+            if !self.is_acp_route(Task::Translate) {
+                return Some(r);
+            }
+        }
+        None
+    }
     pub(crate) fn dedicated_translation(&self) -> Option<Choice> {
-        let route = self.route(Task::Translate)?;
+        self.dedicated_translation_for(false)
+    }
+    pub(crate) fn dedicated_translation_for(&self, captions: bool) -> Option<Choice> {
+        let route = if captions {
+            self.caption_route()?
+        } else {
+            self.route(Task::Translate)?
+        };
         translations()
             .find(|m| m.id == route && self.offers_translation(*m))
             .map(|m| Choice::builtin(m.id, m.label, m.provider, "translation", false))
@@ -2875,48 +2897,72 @@ impl Preferences {
     }
     pub(crate) fn online_label(&self, task: Task) -> Option<String> {
         if task == Task::Translate
-            && let Some(model) = self.dedicated_translation()
+            && let Some(model) = self.dedicated_translation_for(false)
         {
             return Some(model.label);
         }
         self.service(task).map(crate::application::Service::title)
     }
     // 实时字幕翻译路由：纯本地固定本地模型；纯云端固定云端模型；
-    // 自定义模式下优先显式本地 `caption_model` 或共享翻译路由，未单独配置且已有默认大模型时跟随默认大模型，
-    // 仅当旧助手写入独立 `"翻译"` 路由且未开启共享时保留升级保护不擅自走云端字幕。
+    // 自定义模式下优先显式 `caption_route` 或显式本地 `caption_model`，兼容旧版 `shared_translation`（但绝不继承翻译输入的 ACP Agent）。
     pub(crate) fn cloud_captions(&self) -> bool {
         match self.execution {
             ExecutionMode::Local => false,
             ExecutionMode::Cloud => true,
             ExecutionMode::Custom => {
-                if self.selection.caption_model.is_some() {
+                if self
+                    .selection
+                    .caption_route
+                    .as_deref()
+                    .is_some_and(|r| !r.is_empty())
+                {
+                    return true;
+                }
+                if self.selection.caption_model.is_some()
+                    || self
+                        .selection
+                        .extra_local_polish_for("字幕翻译")
+                        .is_some()
+                {
                     return false;
                 }
                 if self.selection.shared_translation {
-                    return self.uses_service(Task::Translate);
+                    return self.uses_service(Task::Translate)
+                        && !self.is_acp_route(Task::Translate);
                 }
-                !self.selection.routes.contains_key(Task::Translate.usage())
-                    && self.default_service().is_some()
+                self.default_service().is_some()
             }
         }
     }
     pub(crate) fn caption_translation_is_acp(&self) -> bool {
-        if self.uses_service(Task::Translate) {
-            self.is_acp_route(Task::Translate)
-        } else if self.cloud_captions() {
+        if !self.cloud_captions() || self.dedicated_translation_for(true).is_some() {
+            return false;
+        }
+        if let Some(route) = self.caption_route() {
+            if route == crate::services::FOLLOW {
+                self.default_service()
+                    .is_some_and(|s| s.endpoint.starts_with("acp:"))
+            } else {
+                self.resolve_service(route)
+                    .is_some_and(|s| s.endpoint.starts_with("acp:"))
+            }
+        } else {
             self.default_service()
                 .is_some_and(|s| s.endpoint.starts_with("acp:"))
-        } else {
-            false
         }
     }
     pub(crate) fn caption_translation_service(&self) -> Option<&crate::application::Service> {
-        if self.uses_service(Task::Translate) {
-            self.service(Task::Translate)
-        } else if self.cloud_captions() {
-            self.default_service()
+        if !self.cloud_captions() {
+            return None;
+        }
+        if let Some(route) = self.caption_route() {
+            if route == crate::services::FOLLOW {
+                self.default_service()
+            } else {
+                self.resolve_service(route)
+            }
         } else {
-            None
+            self.default_service()
         }
     }
     pub(crate) fn languages(&self, captions: bool) -> &crate::templates::Languages {
@@ -2938,7 +2984,7 @@ impl Preferences {
             return crate::templates::LOCAL.to_vec();
         }
         if self
-            .dedicated_translation()
+            .dedicated_translation_for(captions)
             .is_some_and(|m| m.extension.is_none() && m.provider == "volcengine")
         {
             return volcengine_languages().to_vec();
@@ -2952,13 +2998,14 @@ impl Preferences {
         let cloud = self.translation_online(captions);
         if captions
             && cloud
-            && self.dedicated_translation().is_none()
+            && self.dedicated_translation_for(true).is_none()
             && self.caption_translation_is_acp()
         {
             return Err("实时字幕翻译不支持 Agent（ACP），请在设置中改选云端或本地大模型");
         }
         let cloud_ready = if captions {
-            self.dedicated_translation().is_some() || self.caption_translation_service().is_some()
+            self.dedicated_translation_for(true).is_some()
+                || self.caption_translation_service().is_some()
         } else {
             self.online_label(Task::Translate).is_some()
         };
@@ -3074,7 +3121,7 @@ impl<'a> Translator<'a> {
         let p = &job.settings;
         let captions = job.page == Page::Captions;
         if captions
-            && p.dedicated_translation().is_none()
+            && p.dedicated_translation_for(true).is_none()
             && p.caption_translation_is_acp()
         {
             return Err("实时字幕翻译不支持 Agent（ACP），请在设置中改选云端或本地大模型".into());
@@ -3084,7 +3131,7 @@ impl<'a> Translator<'a> {
         } else {
             p.service(Task::Translate)
         };
-        if p.dedicated_translation().is_none() && target_svc.is_none() {
+        if p.dedicated_translation_for(captions).is_none() && target_svc.is_none() {
             return Err("请先选择可用的翻译模型".into());
         }
         let supported = p.translation_targets(captions);
@@ -3097,7 +3144,7 @@ impl<'a> Translator<'a> {
         if cancel.load(Ordering::Acquire) {
             return Err("已取消翻译".into());
         }
-        if let Some(model) = p.dedicated_translation() {
+        if let Some(model) = p.dedicated_translation_for(captions) {
             let pair = wire::Translation {
                 source: languages.source.clone(),
                 target: languages.target.clone(),
@@ -3150,7 +3197,7 @@ impl<'a> Translator<'a> {
         captions: bool,
     ) -> Result<Translator<'static>, String> {
         let model = p
-            .dedicated_translation()
+            .dedicated_translation_for(captions)
             .ok_or("请先选择可用的专用翻译模型")?;
         let supported = p.translation_targets(captions);
         if languages.source != "auto" && !supported.contains(&languages.source.as_str()) {

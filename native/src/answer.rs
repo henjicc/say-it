@@ -227,6 +227,7 @@ struct Parked {
     acp_session: Option<crate::engine::AcpResumeInfo>,
     screen_target: Option<crate::context::ScreenCaptureTarget>,
     precaptured_screen: Option<String>,
+    precaptured_screen_text: Option<String>,
     insert_target: Option<crate::delivery::VerifiedInputTarget>,
     edit_mode: bool,
     edit_command: String,
@@ -263,6 +264,7 @@ pub struct Session {
     acp_session: Option<crate::engine::AcpResumeInfo>,
     screen_target: Option<crate::context::ScreenCaptureTarget>,
     precaptured_screen: Option<String>,
+    precaptured_screen_text: Option<String>,
     insert_target: Option<crate::delivery::VerifiedInputTarget>,
     edit_mode: bool,
     edit_command: String,
@@ -809,6 +811,7 @@ impl Session {
             acp_session: self.acp_session.take(),
             screen_target: self.screen_target.take(),
             precaptured_screen: self.precaptured_screen.take(),
+            precaptured_screen_text: self.precaptured_screen_text.take(),
             insert_target: self.insert_target.take(),
             edit_mode: std::mem::take(&mut self.edit_mode),
             edit_command: std::mem::take(&mut self.edit_command),
@@ -942,7 +945,7 @@ impl Session {
             self.sync_dock();
         }
         if self.view.session_id.is_empty() {
-            self.blank_with_targets(s, None, None, None, String::new(), Vec::new(), false);
+            self.blank_with_targets(s, None, None, None, None, String::new(), Vec::new(), false);
         }
         let Ok(m) = monitor() else {
             return;
@@ -1143,6 +1146,7 @@ impl Session {
         self.acp_session = None;
         self.screen_target = None;
         self.precaptured_screen = None;
+        self.precaptured_screen_text = None;
         self.insert_target = None;
         self.edit_mode = false;
         self.edit_command.clear();
@@ -1180,7 +1184,7 @@ impl Session {
             .then(|| vec![app.clone()])
             .unwrap_or_default();
         let sens = crate::context::sensitive(&app);
-        self.blank_with_targets(s, screen, None, None, app, cands, sens);
+        self.blank_with_targets(s, screen, None, None, None, app, cands, sens);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1190,6 +1194,7 @@ impl Session {
         screen_target: Option<crate::context::ScreenCaptureTarget>,
         insert_target: Option<crate::delivery::VerifiedInputTarget>,
         precaptured_screen: Option<String>,
+        precaptured_screen_text: Option<String>,
         app_name: String,
         app_candidates: Vec<String>,
         sensitive: bool,
@@ -1262,6 +1267,9 @@ impl Session {
         self.precaptured_screen = (self.view.has_screen && !self.sensitive)
             .then_some(precaptured_screen)
             .flatten();
+        self.precaptured_screen_text = (!self.sensitive)
+            .then_some(precaptured_screen_text)
+            .flatten();
         if self.service.is_none() {
             self.view.error = Some("请先在助手中选择问答模型。".into());
         }
@@ -1273,6 +1281,7 @@ impl Session {
         self.acp_session = None;
         self.screen_target = None;
         self.precaptured_screen = None;
+        self.precaptured_screen_text = None;
         self.insert_target = None;
         self.edit_mode = false;
         self.edit_command.clear();
@@ -1298,8 +1307,8 @@ impl Session {
     ) -> Result<String, String> {
         let targets = s.take_pending_ask_targets();
         self.park()?;
-        if let Some((screen, insert, _precaptured, app, app_cands, sens)) = targets {
-            self.blank_with_targets(s, screen, insert, None, app, app_cands, sens);
+        if let Some((screen, insert, _precaptured, _screen_text, app, app_cands, sens)) = targets {
+            self.blank_with_targets(s, screen, insert, None, None, app, app_cands, sens);
         } else {
             self.blank(s);
         }
@@ -1317,6 +1326,7 @@ impl Session {
         self.edit_command = command.clone();
         self.edit_selection = selection.clone();
         self.precaptured_screen = None;
+        self.precaptured_screen_text = None;
         self.view.label = "改写".into();
         self.view.is_blank = false;
         self.view.can_follow_up = true;
@@ -1338,8 +1348,8 @@ impl Session {
     ) -> Result<(), String> {
         let targets = s.take_pending_ask_targets();
         self.park()?;
-        if let Some((screen, insert, _precaptured, app, app_cands, sens)) = targets {
-            self.blank_with_targets(s, screen, insert, None, app, app_cands, sens);
+        if let Some((screen, insert, _precaptured, _screen_text, app, app_cands, sens)) = targets {
+            self.blank_with_targets(s, screen, insert, None, None, app, app_cands, sens);
         } else {
             self.blank(s);
         }
@@ -1354,6 +1364,7 @@ impl Session {
         self.edit_command = command.clone();
         self.edit_selection = selection.clone();
         self.precaptured_screen = None;
+        self.precaptured_screen_text = None;
         self.view.label = "改写".into();
         self.view.is_blank = false;
         self.view.error = None;
@@ -1362,13 +1373,6 @@ impl Session {
         self.view.citations = extract_citations(&self.view.text);
         self.view.can_follow_up = self.service.is_some();
         self.view.can_insert = self.compute_can_insert();
-        if !self.sensitive && !text.trim().is_empty() {
-            s.history.record_usage(
-                &text,
-                s.elapsed.get_untracked(),
-                s.can_save.get_untracked(),
-            );
-        }
         persist_answer_history(
             s,
             &mut self.history_id,
@@ -1432,11 +1436,20 @@ impl Session {
         crate::engine::AskRuntime {
             session_key: (!self.view.session_id.is_empty()).then(|| self.view.session_id.clone()),
             capture_screen: !self.edit_mode
+                && !self.sensitive
                 && self.view.has_screen
                 && self.vision_authorized(p)
                 && self.screen_target.is_some(),
-            screen_target: self.screen_target.clone(),
-            precaptured_screen: (!self.edit_mode).then(|| self.precaptured_screen.clone()).flatten(),
+            screen_target: (!self.sensitive).then(|| self.screen_target.clone()).flatten(),
+            precaptured_screen: (!self.edit_mode && !self.sensitive)
+                .then(|| self.precaptured_screen.clone())
+                .flatten(),
+            screen_text: (!self.edit_mode && !self.sensitive)
+                .then(|| self.precaptured_screen_text.clone())
+                .flatten(),
+            allow_live_screen_text: !self.edit_mode
+                && !self.sensitive
+                && self.view.earlier.is_empty(),
             edit_mode: self.edit_mode,
             app_name: self.app_name.clone(),
             acp_resume: self.acp_session.clone(),
@@ -1582,8 +1595,8 @@ impl Session {
         if !was_capsule {
             self.park()?;
         }
-        if let Some((screen, insert, precaptured, app, app_cands, sens)) = targets {
-            self.blank_with_targets(s, screen, insert, precaptured, app, app_cands, sens);
+        if let Some((screen, insert, precaptured, screen_text, app, app_cands, sens)) = targets {
+            self.blank_with_targets(s, screen, insert, precaptured, screen_text, app, app_cands, sens);
         } else if !was_capsule || self.service.is_none() {
             let screen = crate::context::capture_screen_target();
             let app = screen
@@ -1594,7 +1607,7 @@ impl Session {
                 .then(|| vec![app.clone()])
                 .unwrap_or_default();
             let sens = crate::context::sensitive(&app);
-            self.blank_with_targets(s, screen, None, None, app, cands, sens);
+            self.blank_with_targets(s, screen, None, None, None, app, cands, sens);
         }
         self.view.is_blank = false;
         self.view.label = summary_label(text);
@@ -1786,6 +1799,7 @@ impl Session {
             && self.view.question.is_none();
         if !is_first_blank_turn {
             self.precaptured_screen = None;
+            self.precaptured_screen_text = None;
         }
         let mut view = self.view.clone();
         if let Some(question) = question {
@@ -2152,6 +2166,7 @@ impl Session {
                     self.acp_session = item.acp_session;
                     self.screen_target = item.screen_target;
                     self.precaptured_screen = item.precaptured_screen;
+                    self.precaptured_screen_text = item.precaptured_screen_text;
                     self.insert_target = item.insert_target;
                     self.edit_mode = item.edit_mode;
                     self.edit_command = item.edit_command;
@@ -2174,6 +2189,7 @@ impl Session {
                 self.blank(s);
                 self.history_id = Some(record.id);
                 self.precaptured_screen = None;
+                self.precaptured_screen_text = None;
                 self.view.is_blank = false;
                 self.view.label = summary_label(&record.source);
                 self.view.question = Some(record.source);
@@ -2630,6 +2646,7 @@ impl Session {
                 self.acp_session = item.acp_session;
                 self.screen_target = item.screen_target;
                 self.precaptured_screen = item.precaptured_screen;
+                self.precaptured_screen_text = item.precaptured_screen_text;
                 self.insert_target = item.insert_target;
                 self.edit_mode = item.edit_mode;
                 self.edit_command = item.edit_command;
@@ -2689,7 +2706,7 @@ impl Session {
                             s.message.set(e);
                             return;
                         }
-                        self.blank_with_targets(s, None, None, None, String::new(), Vec::new(), false);
+                        self.blank_with_targets(s, None, None, None, None, String::new(), Vec::new(), false);
                         self.pending = Pending::Voice;
                         self.voice_hotkey = false;
                         self.show_capsule_from_dock_add(s, add_rect, !anchored_left);
@@ -2717,7 +2734,7 @@ impl Session {
                         s.message.set(e);
                         return;
                     }
-                    self.blank_with_targets(s, None, None, None, String::new(), Vec::new(), false);
+                    self.blank_with_targets(s, None, None, None, None, String::new(), Vec::new(), false);
                     self.pending = Pending::Voice;
                     self.voice_hotkey = false;
                     self.show_capsule_from_dock_add(s, add_rect, !anchored_left);
@@ -2813,21 +2830,36 @@ impl Session {
                         let sens = crate::context::sensitive(&fg_app)
                             || cands.iter().any(|c| crate::context::sensitive(c));
                         let cand_refs: Vec<&str> = cands.iter().map(String::as_str).collect();
+                        let ask_svc = prefs_snap.service(Task::Ask);
+                        let want_vision = !preview
+                            && !sens
+                            && ask_svc
+                                .is_some_and(|svc| prefs_snap.screen_vision_authorized(svc));
                         let precaptured = screen.as_ref().and_then(|st| {
-                            let allow = !preview
-                                && !sens
-                                && !prefs_snap.screen_target_blocked(st, &cand_refs)
-                                && prefs_snap
-                                    .service(Task::Ask)
-                                    .is_some_and(|svc| prefs_snap.screen_vision_authorized(svc));
+                            let allow =
+                                want_vision && !prefs_snap.screen_target_blocked(st, &cand_refs);
                             allow
                                 .then(|| crate::context::capture_screen_data_url(st).ok().flatten())
                                 .flatten()
                         });
-                        (screen, insert, precaptured, fg_app, cands, sens)
+                        let screen_text = if !preview && !sens && !want_vision {
+                            ask_svc.and_then(|svc| {
+                                screen.as_ref().and_then(|st| {
+                                    crate::context::capture_ask_screen_text(
+                                        &prefs_snap,
+                                        svc,
+                                        st,
+                                        &cand_refs,
+                                    )
+                                })
+                            })
+                        } else {
+                            None
+                        };
+                        (screen, insert, precaptured, screen_text, fg_app, cands, sens)
                     })
                     .await
-                    .unwrap_or((None, None, None, String::new(), Vec::new(), false));
+                    .unwrap_or((None, None, None, None, String::new(), Vec::new(), false));
                     if s.exiting.get() {
                         return;
                     }
@@ -2847,6 +2879,7 @@ impl Session {
                             targets.3,
                             targets.4,
                             targets.5,
+                            targets.6,
                         );
                         c.show(s, false, Some(add_rect));
                     });
@@ -2986,6 +3019,7 @@ impl Session {
                         self.acp_session = item.acp_session;
                         self.screen_target = item.screen_target;
                         self.precaptured_screen = item.precaptured_screen;
+                        self.precaptured_screen_text = item.precaptured_screen_text;
                         self.insert_target = item.insert_target;
                         self.edit_mode = item.edit_mode;
                         self.edit_command = item.edit_command;
@@ -3126,6 +3160,7 @@ pub(crate) fn spawn_ask_for_active(
         c.active_request_id = req_id;
         let runtime = c.build_ask_runtime(&job_settings);
         c.precaptured_screen = None;
+        c.precaptured_screen_text = None;
         let sid = c.view.session_id.clone();
         let web = c.web_enabled();
         let app = c.app_name.clone();

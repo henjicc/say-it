@@ -97,7 +97,7 @@ pub fn panel(s: Studio) -> View {
                 dynamic(move || {
                     let v = status.get();
                     let (label, color) = if v.error.is_some() {
-                        ("初始化失败".into(), RED)
+                        ("初始化失败".into(), t.err)
                     } else if !v.active {
                         ("正在初始化…".into(), t.muted)
                     } else if v.width == 0 || v.height == 0 {
@@ -127,7 +127,7 @@ pub fn panel(s: Studio) -> View {
                 })
             })
                 .text_size(px(12.))
-                .text_color(rgb(RED))
+                .text_color(rgb(t.err))
                 .font_family(FONT),
         )
 }

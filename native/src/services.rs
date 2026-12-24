@@ -785,12 +785,12 @@ impl Preferences {
         if !self.cloud_captions() {
             return None;
         }
-        match self.route(Task::Translate)? {
-            FOLLOW => self
+        match self.caption_route() {
+            Some(FOLLOW) | None => self
                 .default_service()
                 .filter(|s| !s.endpoint.starts_with("acp:"))
                 .map(|s| s.id.as_str()),
-            id => {
+            Some(id) => {
                 if self
                     .services
                     .iter()
@@ -890,31 +890,44 @@ impl Preferences {
                         .routes
                         .insert(DEFAULT_MODEL.into(), service.id.clone());
                 }
-                // 字幕优化与实时翻译禁止路由到 ACP Agent，即便默认模型是 ACP 也自动选择首个非 ACP 服务。
-                for slot in [Task::Optimize.usage(), Task::Translate.usage()] {
-                    let existing_acp = self
-                        .selection
-                        .routes
-                        .get(slot)
-                        .and_then(|id| self.resolve_service(id))
-                        .is_some_and(|s| s.endpoint.starts_with("acp:"));
-                    if existing_acp
-                        || (!self.selection.routes.contains_key(slot)
-                            && self
-                                .default_service()
-                                .is_some_and(|s| s.endpoint.starts_with("acp:")))
+                // 字幕优化与实时字幕翻译禁止路由到 ACP Agent，但翻译输入允许保留 ACP Agent。
+                let slot = Task::Optimize.usage();
+                let existing_acp = self
+                    .selection
+                    .routes
+                    .get(slot)
+                    .and_then(|id| self.resolve_service(id))
+                    .is_some_and(|s| s.endpoint.starts_with("acp:"));
+                if existing_acp
+                    || (!self.selection.routes.contains_key(slot)
+                        && self
+                            .default_service()
+                            .is_some_and(|s| s.endpoint.starts_with("acp:")))
+                {
+                    if let Some(non_acp) = self
+                        .services
+                        .iter()
+                        .find(|s| !s.endpoint.starts_with("acp:"))
                     {
-                        if let Some(non_acp) = self
-                            .services
-                            .iter()
-                            .find(|s| !s.endpoint.starts_with("acp:"))
-                        {
-                            self.selection
-                                .routes
-                                .insert(slot.to_owned(), non_acp.id.clone());
-                        } else {
-                            self.selection.routes.remove(slot);
-                        }
+                        self.selection
+                            .routes
+                            .insert(slot.to_owned(), non_acp.id.clone());
+                    } else {
+                        self.selection.routes.remove(slot);
+                    }
+                }
+                if self.dedicated_translation_for(true).is_none()
+                    && self.caption_translation_is_acp()
+                {
+                    if let Some(non_acp) = self
+                        .services
+                        .iter()
+                        .find(|s| !s.endpoint.starts_with("acp:"))
+                    {
+                        self.selection.caption_route = Some(non_acp.id.clone());
+                        self.selection.caption_model = None;
+                    } else {
+                        self.selection.caption_route = None;
                     }
                 }
                 // 切到全云端时：保留已记住且仍可用的云端听写模型（包括 DeepSeek 等仅支持整段识别的模型）；
@@ -1009,6 +1022,8 @@ impl Preferences {
                 {
                     self.selection.local_polish = model;
                 }
+                self.selection.caption_route = None;
+                self.selection.shared_translation = false;
                 if models.local(self.subtitle_model()) != engine::Model::Current
                     && current.is_some()
                 {
@@ -1115,7 +1130,7 @@ impl Preferences {
         }
         svc
     }
-    fn resolve_service(&self, id: &str) -> Option<&Service> {
+    pub(crate) fn resolve_service(&self, id: &str) -> Option<&Service> {
         if id == FOLLOW {
             return self.default_service();
         }
@@ -1140,6 +1155,13 @@ impl Preferences {
             choices
                 .routes
                 .retain(|_, v| v != id && !(default && v == FOLLOW));
+            if choices
+                .caption_route
+                .as_deref()
+                .is_some_and(|v| v == id || (default && v == FOLLOW))
+            {
+                choices.caption_route = None;
+            }
         }
         self.services.retain(|v| v.id != id);
     }
@@ -1411,8 +1433,7 @@ pub enum Thinking {
     Max,
 }
 impl Thinking {
-    pub const LEVELS: [Self; 7] = [
-        Self::Model,
+    pub const LEVELS: [Self; 6] = [
         Self::Off,
         Self::Low,
         Self::Medium,
@@ -3643,9 +3664,14 @@ pub(crate) mod tests {
         p.switch_execution(ExecutionMode::Custom, INSTALLED);
         assert_eq!(p.ocr_model, "plugin:ocr-demo:abc:default");
         p.switch_execution(ExecutionMode::Cloud, INSTALLED);
+        // 实时字幕翻译与字幕优化排除 ACP Agent，而助手翻译输入允许沿用默认 ACP Agent。
+        assert_eq!(
+            p.caption_translation_service().map(|s| s.id.as_str()),
+            Some("cloud-llm")
+        );
         assert_eq!(
             p.service(Task::Translate).map(|s| s.id.as_str()),
-            Some("cloud-llm")
+            Some("acp-agent")
         );
         assert_eq!(
             p.service(Task::Optimize).map(|s| s.id.as_str()),

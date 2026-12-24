@@ -33,7 +33,7 @@ use picker::{Picker, dropdown};
 use std::sync::Arc;
 
 const EXPORT: (Page, usize) = (Page::Assistant, 7);
-const OBS: (Page, usize) = (Page::Assistant, 9);
+pub(crate) const OBS: (Page, usize) = (Page::Assistant, 9);
 const ROUTES: [(Route, &str, &str); 4] = [
     (Route::Obs, "OBS 独立译音源（推荐直播）", "OBS 译音源"),
     (Route::Device, "本机播放设备 / 虚拟声卡", "播放设备"),
@@ -898,16 +898,19 @@ pub fn footer(s: Studio, lang: Signal<usize>) -> View {
             .w(px(132.)),
         )
         .child(dynamic(move || {
-            button(
-                if lang.get() == 1 {
-                    "Got it"
-                } else {
-                    "知道了"
-                },
-                true,
-                move || s.modal.set(None),
-            )
-            .h(px(26.))
+            let is_en = lang.get() == 1;
+            let label = if is_en { "Got it" } else { "知道了" };
+            action(label, move || s.modal.set(None))
+                .label(label)
+                .h(px(26.))
+                .when(true, crate::widgets::primary_face)
+                .child(
+                    text(label)
+                        .font_family(FONT)
+                        .text_size(px(13.))
+                        .line_height(nsh_core::LineHeight::Multiple(1.45))
+                        .font_weight(FontWeight::MEDIUM),
+                )
         }))
 }
 
@@ -929,10 +932,10 @@ fn diagram(index: usize, english: bool) -> View {
             .items_center()
             .justify_center()
             .child(
-                line(main, 12., if active { t.accent } else { t.fg })
+                raw_line(main, 12., if active { t.accent } else { t.fg })
                     .font_weight(FontWeight::SEMIBOLD),
             )
-            .when(!sub.is_empty(), |v| v.child(line(sub, 10.5, t.subtle)))
+            .when(!sub.is_empty(), |v| v.child(raw_line(sub, 10.5, t.subtle)))
     };
     let arrows = match index {
         0 => {
@@ -1148,26 +1151,26 @@ fn diagram(index: usize, english: bool) -> View {
 pub fn guide(english: bool) -> View {
     let t = theme();
     let body =
-        |label: &str| line(label, 13., t.muted).line_height(nsh_core::LineHeight::Multiple(1.625));
-    let title = |label: &str| line(label, 14., t.fg).font_weight(FontWeight::SEMIBOLD);
+        |label: &str| raw_line(label, 13., t.muted).line_height(nsh_core::LineHeight::Multiple(1.625));
+    let title = |label: &str| raw_line(label, 14., t.fg).font_weight(FontWeight::SEMIBOLD);
     let bullet = |label: &str| {
         view()
             .flex_row()
             .gap(px(8.))
             .pl(px(5.))
-            .child(line("•", 13., t.muted))
+            .child(raw_line("•", 13., t.muted))
             .child(body(label).flex_1().min_w(px(0.)))
     };
     let faq = |q: &str, a: &str| {
         view()
             .gap(px(2.))
-            .child(line(q, 13., t.fg).font_weight(FontWeight::MEDIUM))
-            .child(line(a, 12.5, t.muted))
+            .child(raw_line(q, 13., t.fg).font_weight(FontWeight::MEDIUM))
+            .child(raw_line(a, 12.5, t.muted))
     };
     view().gap(px(24.))
-        .child(line(if english {"Speak naturally to output translated speech in your own cloned voice, with optional live bilingual captions."} else {"边说边翻，用模仿你本人的声音输出外语语音，并可同步输出双语字幕。"},13.,t.fg))
+        .child(raw_line(if english {"Speak naturally to output translated speech in your own cloned voice, with optional live bilingual captions."} else {"边说边翻，用模仿你本人的声音输出外语语音，并可同步输出双语字幕。"},13.,t.fg))
         .child(view().gap(px(6.)).child(title(if english {"1. Install the Plugin & Reuse Your DashScope Key"} else {"1. 准备插件与阿里云百炼密钥"})).child(body(if english {"Import the official Alibaba DashScope LiveTranslate plugin in Models → Plugins. It automatically reuses your existing DashScope API Key with zero duplicate setup. Optionally enter a Workspace ID in DashScope settings if your account requires a dedicated endpoint."} else {"在「模型 → 插件管理」导入官方插件包后，同声传译会自动复用你现有的阿里云百炼 API Key，无需重复配置。如需指定专属业务空间，可在阿里云百炼设置里选填「业务空间 ID（可选）」。"}))
-              .child(line(if english {"Tip: Use Voice Clone (Lock Once) for solo streaming/talks, or Voice Clone (Every Turn) when multiple speakers share the mic."} else {"小贴士：单人直播/发言选「声音克隆（首次锁定）」延迟更低；多人同麦轮流发言选「声音克隆（每句跟随）」。"},12.,t.subtle)).child(diagram(0,english)))
+              .child(raw_line(if english {"Tip: Use Voice Clone (Lock Once) for solo streaming/talks, or Voice Clone (Every Turn) when multiple speakers share the mic."} else {"小贴士：单人直播/发言选「声音克隆（首次锁定）」延迟更低；多人同麦轮流发言选「声音克隆（每句跟随）」。"},12.,t.subtle)).child(diagram(0,english)))
         .child(view().gap(px(6.)).child(title(if english {"2. Connect to OBS Studio (No Virtual Cable Needed)"} else {"2. 接入 OBS 直播（推荐，免装虚拟声卡）"})).child(body(if cfg!(windows){if english {"Translated audio and captions run on separate channels, so they work seamlessly whether your captions use Spout2 transparent textures or an OBS Browser Source:"} else {"译音和字幕完全独立，无论你的字幕用 Spout2 透明纹理 还是 OBS 字幕浏览器源，都可以零冲突搭配使用："}}else{if english {"Translated audio and captions run on separate channels, so they work seamlessly alongside an OBS Browser Source for captions:"} else {"译音和字幕完全独立，可与 OBS 字幕浏览器源零冲突搭配使用："}}))
               .child(bullet(if english {"Set Output Routing to OBS Dedicated Audio (Recommended) and click Add to OBS. SayIt adds a 1×1 source with “Control audio via OBS” already enabled."} else {"将「输出路由」设为「OBS 独立译音源（推荐直播）」，点「一键添加到 OBS」自动添加「说吧!同声传译音频」（1×1 不占画面，已自动开启「通过 OBS 控制音频」）。"})).child(bullet(if english {"Or copy the Audio Source URL into a manual OBS Browser Source and check “Control audio via OBS” to get a dedicated audio track in the OBS Mixer."} else {"也可以直接复制译音源地址，在 OBS 中手动新建「浏览器」源并勾选「通过 OBS 控制音频」，混音器里就会多出一条独立译语音轨。"})).child(bullet(if cfg!(windows){if english {"Enable Sync Bilingual Captions to mirror both source and translated text to your current caption target configured in Subtitles → Output (Spout2, OBS Overlay, or Desktop Overlay)."} else {"开启「同步输出双语字幕」后，原文与译文会自动沿用你在「字幕 → 输出」里设好的样式与输出方式（Spout2 / OBS 字幕源 / 桌面悬浮窗）。"}}else{if english {"Enable Sync Bilingual Captions to mirror both source and translated text to your current caption target configured in Subtitles → Output (OBS Overlay or Desktop Overlay)."} else {"开启「同步输出双语字幕」后，原文与译文会自动沿用你在「字幕 → 输出」里设好的样式与输出方式（OBS 字幕源 / 桌面悬浮窗）。"}})).child(diagram(1,english)))
         .child(view().gap(px(6.)).child(title(if english {"3. Connect to Zoom / Teams / Discord (Virtual Audio Cable)"} else {"3. 接入腾讯会议 / Zoom / Discord（虚拟声卡）"})).child(body(if english {"To speak a foreign language in your own voice inside any meeting or voice chat app, route audio through a free virtual cable:"} else {"想在语音通话或会议软件里直接「用你的声音说外语」，只需借助免费虚拟声卡转发即可："}))

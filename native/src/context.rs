@@ -144,6 +144,29 @@ impl Preferences {
     pub fn clear_context_access(&mut self) {
         self.read_context = Permission::Off;
         self.allow_unredacted = false;
+        self.session_ask_text_consent = None;
+    }
+
+    /// 校验当前智能助手问答服务是否已获权限接收脱敏后的屏幕文字上下文（绝不越过本地限定或未授权在线边界）。
+    pub(crate) fn permits_ask_screen_text(&self, service: &Service) -> bool {
+        if !self.context_enabled() {
+            return false;
+        }
+        let is_local = !service.endpoint.starts_with("acp:")
+            && reqwest::Url::parse(&service.endpoint)
+                .ok()
+                .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+                .is_some_and(|h| matches!(h.as_str(), "localhost" | "127.0.0.1" | "::1" | "[::1]"));
+        if is_local {
+            return true;
+        }
+        self.context_online_notice_dismissed
+            || matches!(&self.read_context, Permission::Online(s) if s.same_target(service))
+            || self
+                .session_ask_text_consent
+                .as_ref()
+                .is_some_and(|s| s.same_target(service))
+            || self.screen_vision_authorized(service)
     }
     pub fn clear_polish_access(&mut self) {
         self.polish_consent = None;
@@ -1056,6 +1079,110 @@ pub(crate) fn window_text_any(
     }
 }
 
+#[cfg(windows)]
+fn verify_screen_target_safe(target: &ScreenCaptureTarget) -> bool {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, IsIconic, IsWindow, IsWindowVisible,
+    };
+    if target.hwnd == 0 {
+        return false;
+    }
+    let hwnd = HWND(target.hwnd as *mut _);
+    let window_alive = unsafe { IsWindow(hwnd).as_bool() };
+    let visible = window_alive && unsafe { IsWindowVisible(hwnd).as_bool() };
+    let minimized = window_alive && unsafe { IsIconic(hwnd).as_bool() };
+    let (live_pid, live_app_name) = if window_alive {
+        resolve_window_pid_and_name(hwnd)
+    } else {
+        (0, String::new())
+    };
+    let fg = unsafe { GetForegroundWindow() };
+    let foreground_is_target = fg == hwnd;
+    let occluding = own_foreground_hwnd().filter(|&own| own != target.hwnd);
+    let foreground_is_own = occluding.is_some();
+    let top_external_matches_target = foreground_is_target
+        || (foreground_is_own
+            && top_external_window().is_some_and(|(top_hwnd, _)| top_hwnd == target.hwnd));
+    let uia_verified_non_password = if window_alive
+        && visible
+        && !minimized
+        && live_pid == target.pid
+        && live_app_name.eq_ignore_ascii_case(&target.app_name)
+        && !sensitive(&live_app_name)
+        && (foreground_is_target || (foreground_is_own && top_external_matches_target))
+    {
+        verify_target_non_password(
+            hwnd,
+            live_pid,
+            foreground_is_target,
+            foreground_is_own && top_external_matches_target,
+        )
+    } else {
+        false
+    };
+    let probe = ScreenSafetyProbe {
+        window_alive,
+        visible,
+        minimized,
+        live_pid,
+        live_app_name,
+        foreground_is_target,
+        foreground_is_own,
+        top_external_matches_target,
+        uia_verified_non_password,
+    };
+    evaluate_screen_capture_safety(target, &probe).is_ok()
+}
+
+/// 采集并脱敏目标窗口的文字上下文（用于非视觉智能助手问答或视觉瞬时失败回退，严格复用窗口身份/前台/密码框 fail-closed 门禁与在线授权边界）。
+pub(crate) fn capture_ask_screen_text(
+    p: &Preferences,
+    service: &Service,
+    target: &ScreenCaptureTarget,
+    extra_candidates: &[&str],
+) -> Option<String> {
+    if !p.permits_ask_screen_text(service) || p.screen_target_blocked(target, extra_candidates) {
+        return None;
+    }
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        if !verify_screen_target_safe(target) {
+            return None;
+        }
+        let raw = match capture_or_recognize_window(target.hwnd, &target.app_name, false, || {
+            verify_screen_target_safe(target)
+        }) {
+            Ok(WindowOcrStage::Ready(Some(text))) => text,
+            _ => return None,
+        };
+        sanitize_ask_screen_text(p, &raw)
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let _ = (p, service, target, extra_candidates);
+        None
+    }
+}
+
+pub(crate) fn sanitize_ask_screen_text(p: &Preferences, raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let text: String = if trimmed.chars().count() > blocked::DEFAULT_MAX_CHARS {
+        trimmed.chars().take(blocked::DEFAULT_MAX_CHARS).collect()
+    } else {
+        trimmed.to_owned()
+    };
+    let cleaned = if p.allow_unredacted {
+        text
+    } else {
+        redact::redact_sensitive_text(&text)
+    };
+    (!cleaned.trim().is_empty()).then_some(cleaned)
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct ContextDebugCapture {
     pub app_name: String,
@@ -1513,6 +1640,38 @@ pub(crate) fn capture_screen_target() -> Option<ScreenCaptureTarget> {
         return Some(t);
     }
     top_external_window().and_then(|(wid, _)| screen_target_from_hwnd(wid, cursor))
+}
+
+#[cfg(target_os = "macos")]
+fn verify_screen_target_safe(target: &ScreenCaptureTarget) -> bool {
+    let Ok(wid) = u32::try_from(target.hwnd) else {
+        return false;
+    };
+    if wid == 0 || target.pid == 0 {
+        return false;
+    }
+    let Ok(info) = crate::macos_native::window_info(wid, target.pid) else {
+        return false;
+    };
+    let live_name = if !info.app_name.trim().is_empty() {
+        &info.app_name
+    } else {
+        &info.process_name
+    };
+    if info.process_id != target.pid
+        || !live_name.eq_ignore_ascii_case(&target.app_name)
+        || is_mac_window_sensitive(&info)
+    {
+        return false;
+    }
+    let front_matches = match crate::macos_native::frontmost_window() {
+        Ok(front) => front.process_id == target.pid && (front.window_id == 0 || front.window_id == wid),
+        Err(_) => top_external_window().is_some_and(|(top_wid, _)| top_wid == wid as isize),
+    };
+    if !front_matches {
+        return false;
+    }
+    !crate::macos_native::focused_input_is_secure(info.process_id).unwrap_or(true)
 }
 
 #[cfg(target_os = "macos")]

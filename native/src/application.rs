@@ -112,6 +112,8 @@ pub struct Preferences {
     #[cfg(any(windows, target_os = "macos"))]
     #[serde(default)]
     pub session_vision_consent: Option<crate::templates::VisionConsentScope>,
+    #[serde(skip)]
+    pub session_ask_text_consent: Option<Service>,
     pub pro: bool,
     pub silent_start: bool,
     pub split_width: Option<u32>,
@@ -322,6 +324,8 @@ pub struct ModelChoices {
     #[serde(default)]
     pub extra_local_polish: std::collections::BTreeMap<String, String>,
     pub caption_model: Option<Polish>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caption_route: Option<String>,
     pub shared_translation: bool,
     pub routes: std::collections::BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

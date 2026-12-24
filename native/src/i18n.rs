@@ -1600,6 +1600,22 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
         s,
         "将使用 ",
         " 基于最近 ",
+        " 条修改证据总结你的表达偏好草稿（本地接口、不产生费用），生成后需你确认才会生效。",
+    ) {
+        let mt = sub_name(model);
+        return Some(pick(
+            locale,
+            format!("將使用 {mt} 基於最近 {count} 條修改證據總結你的表達偏好草稿（本機介面、不產生費用），產生後需你確認才會生效。"),
+            format!(
+                "Will summarize your expression profile draft with {mt} from {} (local endpoint, free). Review required before activating.",
+                en_unit(count, "recent edit", "recent edits")
+            ),
+        ));
+    }
+    if let Some((model, count)) = split_pattern(
+        s,
+        "将使用 ",
+        " 基于最近 ",
         " 条修改证据总结你的表达偏好草稿（可能产生少量费用），生成后需你确认才会生效。",
     ) {
         let mt = sub_name(model);
@@ -1628,7 +1644,7 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
     }
     if let Some((scope, rest)) = s.split_once(" · ")
         && let Some((cnt, status)) = rest.split_once(" 次 · ")
-        && matches!(status, "生效中" | "已停用")
+        && matches!(status, "生效中" | "候选" | "已停用")
     {
         let st = sub(scope);
         let stat_t = sub(status);

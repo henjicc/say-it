@@ -5578,5 +5578,21 @@
   "请先填写文稿": [
     "請先填寫文稿",
     "Please enter a script first"
+  ],
+  "已改用文字上下文": [
+    "已改用文字脈絡",
+    "Switched to text context"
+  ],
+  "已读取当前窗口文字上下文": [
+    "已讀取目前視窗文字脈絡",
+    "Read active window text context"
+  ],
+  "助手翻译输入使用的模型。可选专用翻译模型、大模型或 Agent。": [
+    "助手翻譯輸入使用的模型。可選專用翻譯模型、大型模型或 Agent。",
+    "Model used by Assistant Translate Input. Supports dedicated translation models, LLMs, or Agents."
+  ],
+  "用于实时双语字幕翻译。大模型的译文会比专用翻译模型晚一些出来。": [
+    "用於即時雙語字幕翻譯。大型模型的譯文會比專用翻譯模型晚一些出來。",
+    "Used for live bilingual captions. LLMs stream translations slightly slower than dedicated translation models."
   ]
 }

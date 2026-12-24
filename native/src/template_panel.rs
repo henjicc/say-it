@@ -17,33 +17,66 @@ pub struct Trial {
     instruction: Signal<String>,
     pub result: Signal<String>,
 }
+const SAMPLE_SELECTION: (&str, &str, &str) = (
+    "明天下午把新版方案发给客户，内容要写清楚，但是不要承诺具体上线日期。",
+    "明天下午把新版方案寄給客戶，內容要寫清楚，但不要承諾具體上線日期。",
+    "Send the updated proposal to the client tomorrow afternoon. Make the details clear, but do not promise a specific launch date.",
+);
+const SAMPLE_INSTRUCTIONS: [(&str, &str, &str); 3] = [
+    (
+        "Please send the updated proposal tomorrow afternoon.",
+        "Please send the updated proposal tomorrow afternoon.",
+        "Please send the updated proposal tomorrow afternoon.",
+    ),
+    (
+        "改成一封简洁、专业的邮件",
+        "改成一封簡潔、專業的郵件",
+        "Rewrite as a concise, professional email",
+    ),
+    (
+        "这段话有哪些潜在风险？",
+        "這段話有哪些潛在風險？",
+        "What are the potential risks in this statement?",
+    ),
+];
+
+fn localized_sample(current: &str, variants: (&str, &str, &str)) -> String {
+    if current == variants.0 || current == variants.1 || current == variants.2 {
+        match crate::i18n::current() {
+            crate::i18n::Locale::ZhHans => variants.0.to_owned(),
+            crate::i18n::Locale::ZhHant => variants.1.to_owned(),
+            crate::i18n::Locale::En => variants.2.to_owned(),
+        }
+    } else {
+        current.to_owned()
+    }
+}
+
 impl Trial {
     pub fn new(i: usize) -> Self {
         Self {
-            selection: signal(
-                "明天下午把新版方案发给客户，内容要写清楚，但是不要承诺具体上线日期。".into(),
-            ),
-            instruction: signal(
-                [
-                    "Please send the updated proposal tomorrow afternoon.",
-                    "改成一封简洁、专业的邮件",
-                    "这段话有哪些潜在风险？",
-                ][i]
-                    .into(),
-            ),
+            selection: signal(localized_sample(SAMPLE_SELECTION.0, SAMPLE_SELECTION)),
+            instruction: signal(localized_sample(
+                SAMPLE_INSTRUCTIONS[i].0,
+                SAMPLE_INSTRUCTIONS[i],
+            )),
             result: signal(String::new()),
         }
     }
     pub fn input(self, tab: usize) -> (String, String) {
-        let instruction = self.instruction.get_untracked();
-        let selection = self.selection.get_untracked();
+        let instruction =
+            localized_sample(&self.instruction.get_untracked(), SAMPLE_INSTRUCTIONS[tab]);
+        let selection = localized_sample(&self.selection.get_untracked(), SAMPLE_SELECTION);
         Task::assistant(tab)
             .expect("助手任务")
             .input(selection, instruction)
     }
     fn panel(self, s: Studio, tab: usize) -> View {
         let t = theme();
-        let field = move |title: &str, value: Signal<String>, h| {
+        let field = move |title: &str,
+                          value: Signal<String>,
+                          variants: (&'static str, &'static str, &'static str),
+                          h| {
             view()
                 .gap(px(6.))
                 .mt(px(12.))
@@ -52,7 +85,7 @@ impl Trial {
                     title,
                     "",
                     h,
-                    move || value.get(),
+                    move || localized_sample(&value.get(), variants),
                     move |v| value.set(v.into()),
                 ))
         };
@@ -70,12 +103,14 @@ impl Trial {
                         "模拟选区（可留空）"
                     },
                     self.selection,
+                    SAMPLE_SELECTION,
                     100.,
                 ))
             })
             .child(field(
                 ["模拟口述内容", "模拟语音指令", "模拟问题"][tab],
                 self.instruction,
+                SAMPLE_INSTRUCTIONS[tab],
                 78.,
             ))
             .child(
@@ -154,12 +189,15 @@ fn picker_row(s: Studio, tab: usize, confirm: Option<Signal<Option<Confirm>>>) -
                 }),
         ))
         .child(when(
-            move || {
-                task != Task::Ask
-                    && s.prefs.with(|p| p.service(task).is_none())
-                    && (s.local_status(Some(task)) == engine::Model::Current
-                        || task == Task::Translate
-                            && s.prefs.with(|p| p.dedicated_translation().is_some()))
+            move || match tab {
+                0 => s
+                    .prefs
+                    .with(|p| p.dedicated_translation_for(false).is_some()),
+                1 => {
+                    s.prefs.with(|p| p.service(task).is_none())
+                        && s.local_status(Some(task)) == engine::Model::Current
+                }
+                _ => false,
             },
             move || {
                 line(
@@ -289,11 +327,11 @@ pub fn manage(s: Studio, tab: usize, modal: bool) -> View {
                 32.,
                 move || {
                     s.prefs
-                        .with(|p| p.assistant.templates[tab].current().name.clone())
+                        .with(|p| p.assistant.templates[tab].current().display_name())
                 },
                 move |v| {
                     s.prefs
-                        .update(|p| p.assistant.templates[tab].editing().name = v.into())
+                        .update(|p| p.assistant.templates[tab].editing().set_name_from_ui(v))
                 },
             )
             .max_length(80u32)
@@ -320,11 +358,12 @@ pub fn manage(s: Studio, tab: usize, modal: bool) -> View {
                         184.,
                         move || {
                             s.prefs
-                                .with(|p| p.assistant.templates[tab].current().prompt.clone())
+                                .with(|p| p.assistant.templates[tab].current().display_prompt())
                         },
                         move |v| {
-                            s.prefs
-                                .update(|p| p.assistant.templates[tab].editing().prompt = v.into())
+                            s.prefs.update(|p| {
+                                p.assistant.templates[tab].editing().set_prompt_from_ui(v)
+                            })
                         },
                     )
                     .max_length(12000u32)
