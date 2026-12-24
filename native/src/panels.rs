@@ -1270,7 +1270,6 @@ pub fn model_actions(s: Studio) -> View {
                 s.downloads.refresh_online_catalog();
                 spawn(async move {
                     let res = nsh_core::element::blocking(move || {
-                        let detected = engine::Models::detect(&prefs);
                         let mut issues: Vec<(String, String)> =
                             crate::packs::verify_installed_hashes(&prefs)
                                 .into_iter()
@@ -1281,6 +1280,7 @@ pub fn model_actions(s: Studio) -> View {
                                 .into_iter()
                                 .map(|(_, name, err)| (name, err)),
                         );
+                        let detected = engine::Models::detect(&prefs);
                         (detected, issues)
                     })
                     .await;

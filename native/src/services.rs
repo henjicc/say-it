@@ -1153,7 +1153,17 @@ impl Preferences {
                         (available, task),
                         (engine::Model::Current, _) | (engine::Model::Legacy, Task::Polish)
                     ) {
+                        let chosen = self.local_model(Some(task));
                         self.selection.extra_local_polish.remove(task.usage());
+                        if self
+                            .selection
+                            .extra_local_polish
+                            .contains_key(DICTATION_POLISH)
+                        {
+                            self.selection
+                                .assistant_models
+                                .insert(task.usage().into(), chosen);
+                        }
                     } else if let Some(model) = fallback {
                         self.selection.extra_local_polish.remove(task.usage());
                         self.selection

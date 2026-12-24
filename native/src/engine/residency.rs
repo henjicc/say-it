@@ -590,6 +590,12 @@ struct Plan {
     selected_modes: Vec<LocalModelMode>,
     failed: HashSet<String>,
     releases: Vec<Package>,
+    extra_controller: ResidencyController,
+    extra_selected: Vec<(String, PathBuf)>,
+    extra_modes: Vec<LocalModelMode>,
+    extra_failed: HashSet<String>,
+    extra_releases: Vec<String>,
+    had_extra_polish: bool,
 }
 
 fn loaded(pack: Package, path: &Path) -> bool {
@@ -654,7 +660,10 @@ impl Plan {
         let releases = std::mem::take(&mut self.releases);
         if selected.is_empty() {
             release_builtin(has_extra_polish);
-            *self = Self::default();
+            self.controller = ResidencyController::default();
+            self.selected.clear();
+            self.selected_modes.clear();
+            self.failed.clear();
             return;
         }
         let snapshot = snapshot();
@@ -709,7 +718,10 @@ impl Plan {
             self.selected = selected;
             self.selected_modes = selected_modes;
         }
-        let decision = self.controller.evaluate(&snapshot, &loaded_ids, now, true);
+        let decision = self.controller.evaluate(&snapshot, &loaded_ids, now, !busy);
+        if decision.fast_recheck {
+            FAST_RECHECK.store(true, Ordering::Release);
+        }
         for (event, id, reason) in decision.events {
             crate::dlog!("[resident] {event} {id} {reason}");
         }
@@ -860,104 +872,256 @@ fn active_extra_packs(p: &Preferences) -> Vec<crate::packs::ExtraPack> {
     out
 }
 
-fn tick_extra_packs(
-    p: &Preferences,
-    busy: bool,
-    extra_releases: &[String],
-    extras: &[crate::packs::ExtraPack],
-) {
-    let mut active_asr: Vec<(String, PathBuf)> = Vec::new();
-    let mut statuses: HashMap<String, Status> = HashMap::new();
-    for id in extra_releases {
-        recognition::release_extra(id);
-    }
-    for extra in extras {
-        if extra.kind() == crate::packs::ExtraPackKind::Asr {
-            active_asr.push((extra.manifest.id.clone(), extra.dir.clone()));
+impl Plan {
+    fn tick_extra(
+        &mut self,
+        p: &Preferences,
+        busy: bool,
+        extras: &[crate::packs::ExtraPack],
+        on_extra_status: &impl Fn(Vec<(String, Status)>),
+    ) {
+        if STOP.load(Ordering::Acquire) {
+            release();
+            return;
         }
-    }
-    recognition::select_extra(&active_asr);
-    let active_extra_ids: HashSet<&str> = extras.iter().map(|e| e.manifest.id.as_str()).collect();
-    if let Ok(mut ready) = READY.lock() {
-        ready.retain(|id| {
-            Package::ALL.iter().any(|p| p.manifest().id == *id)
-                || active_extra_ids.contains(id.as_str())
-        });
-    }
-    let snap = snapshot();
-    for extra in extras {
-        let id = &extra.manifest.id;
-        let pinned = extra.mode(p) == LocalModelMode::Pinned;
-        let is_loaded = match extra.kind() {
-            crate::packs::ExtraPackKind::Asr => recognition::loaded_extra(id, &extra.dir),
-            crate::packs::ExtraPackKind::Polish => extra
-                .model_file()
-                .ok()
-                .is_some_and(|f| TEXT.loaded(&f).is_some()),
-            _ => false,
-        };
-        if is_loaded {
-            statuses.insert(id.clone(), Status::Ready);
-            if let Ok(mut ready) = READY.lock()
-                && !ready.iter().any(|r| r == id)
+        let now = Instant::now();
+        let extra_releases = std::mem::take(&mut self.extra_releases);
+        for id in &extra_releases {
+            recognition::release_extra(id);
+            if let Some(extra) = extras
+                .iter()
+                .find(|e| e.manifest.id == *id && e.kind() == crate::packs::ExtraPackKind::Polish)
+                && let Ok(file) = extra.model_file()
+                && TEXT.loaded(&file).is_some()
             {
-                ready.push(id.clone());
+                TEXT.select(None);
             }
-            continue;
+            if extras
+                .iter()
+                .any(|e| e.manifest.id == *id && e.mode(p) == LocalModelMode::OnDemand)
+            {
+                self.extra_controller.mark_yielded(id, now);
+            }
         }
-        if !busy {
+        if extras.is_empty() {
+            recognition::select_extra(&[]);
+            self.extra_controller = ResidencyController::default();
+            self.extra_selected.clear();
+            self.extra_modes.clear();
+            self.extra_failed.clear();
+            self.had_extra_polish = false;
+            if let Ok(mut ready) = READY.lock() {
+                ready.retain(|id| Package::ALL.iter().any(|pack| pack.manifest().id == *id));
+            }
+            if let Ok(mut guard) = EXTRA_STATUSES.lock() {
+                guard.clear();
+            }
+            on_extra_status(Vec::new());
+            return;
+        }
+        let snap = snapshot();
+        let selected: Vec<(String, PathBuf)> = extras
+            .iter()
+            .map(|e| (e.manifest.id.clone(), e.dir.clone()))
+            .collect();
+        let selected_modes: Vec<LocalModelMode> = extras.iter().map(|e| e.mode(p)).collect();
+        let extra_loaded = |extra: &crate::packs::ExtraPack| -> bool {
+            match extra.kind() {
+                crate::packs::ExtraPackKind::Asr => {
+                    recognition::loaded_extra(&extra.manifest.id, &extra.dir)
+                }
+                crate::packs::ExtraPackKind::Polish => extra.model_file().ok().is_some_and(|f| {
+                    TEXT.loaded(&f).is_some_and(|cell| {
+                        cell.try_lock().map_or(true, |mut lease| {
+                            lease
+                                .as_mut()
+                                .is_some_and(|proc| matches!(proc.process.try_wait(), Ok(None)))
+                        })
+                    })
+                }),
+                _ => false,
+            }
+        };
+        let mut loaded_ids: HashSet<String> = extras
+            .iter()
+            .filter(|e| extra_loaded(e))
+            .map(|e| e.manifest.id.clone())
+            .collect();
+        if selected != self.extra_selected || selected_modes != self.extra_modes {
+            self.extra_failed.retain(|id| {
+                selected.iter().zip(&selected_modes).any(|(pair, mode)| {
+                    pair.0 == *id
+                        && self
+                            .extra_selected
+                            .iter()
+                            .zip(&self.extra_modes)
+                            .any(|(prev, m)| prev == pair && m == mode)
+                })
+            });
+            let (pinned, auto): (Vec<_>, Vec<_>) = extras
+                .iter()
+                .map(|e| {
+                    (
+                        LocalModelSpec {
+                            plugin_id: e.manifest.id.clone(),
+                            engine: e.manifest.data.engine.clone(),
+                        },
+                        e.mode(p) == LocalModelMode::Pinned,
+                    )
+                })
+                .partition(|(_, is_pinned)| *is_pinned);
+            self.extra_controller.set_targets(
+                pinned.into_iter().map(|(s, _)| s).collect(),
+                auto.into_iter().map(|(s, _)| s).collect(),
+                &snap,
+                &loaded_ids,
+                now,
+                !busy,
+            );
+            self.extra_selected = selected;
+            self.extra_modes = selected_modes;
+        }
+        let decision = self.extra_controller.evaluate(&snap, &loaded_ids, now, !busy);
+        if decision.fast_recheck {
+            FAST_RECHECK.store(true, Ordering::Release);
+        }
+        for (event, id, reason) in decision.events {
+            crate::dlog!("[resident] extra {event} {id} {reason}");
+        }
+        let (resident_polish, resident_speech) = self.extra_controller.effective_resident_specs();
+        let resident_ids: HashSet<String> = resident_polish
+            .into_iter()
+            .chain(resident_speech)
+            .map(|spec| spec.plugin_id)
+            .collect();
+        let active_asr: Vec<(String, PathBuf)> = extras
+            .iter()
+            .filter(|e| {
+                e.kind() == crate::packs::ExtraPackKind::Asr
+                    && resident_ids.contains(&e.manifest.id)
+            })
+            .map(|e| (e.manifest.id.clone(), e.dir.clone()))
+            .collect();
+        recognition::select_extra(&active_asr);
+        let has_extra_polish = extras
+            .iter()
+            .any(|e| e.kind() == crate::packs::ExtraPackKind::Polish);
+        let active_polish_file = extras
+            .iter()
+            .find(|e| {
+                e.kind() == crate::packs::ExtraPackKind::Polish
+                    && resident_ids.contains(&e.manifest.id)
+            })
+            .and_then(|e| e.model_file().ok());
+        // 扩展润色切换、延后或被显存压力驱逐时同步收敛单槽 TEXT，确保旧扩展模型立即释放显存。
+        if has_extra_polish || self.had_extra_polish {
+            TEXT.select(active_polish_file.as_deref());
+        }
+        self.had_extra_polish = has_extra_polish;
+        for extra in extras {
+            let id = &extra.manifest.id;
+            if !resident_ids.contains(id) && loaded_ids.remove(id)
+                && extra.kind() == crate::packs::ExtraPackKind::Asr
+            {
+                recognition::release_extra(id);
+            }
+        }
+        let publish_statuses = |plan: &Self, loaded: &HashSet<String>, loading_id: Option<&str>| {
+            let mut statuses: HashMap<String, Status> = HashMap::new();
+            for extra in extras {
+                let id = &extra.manifest.id;
+                let status = if loading_id == Some(id.as_str()) {
+                    Status::Loading
+                } else if plan.extra_failed.contains(id) {
+                    Status::Failed
+                } else if loaded.contains(id) {
+                    Status::Ready
+                } else if plan.extra_controller.is_yielded(id) {
+                    Status::Yielded
+                } else {
+                    Status::Waiting
+                };
+                statuses.insert(id.clone(), status);
+            }
+            if let Ok(mut guard) = EXTRA_STATUSES.lock() {
+                *guard = statuses.clone();
+            }
+            let mut vec: Vec<(String, Status)> = statuses.into_iter().collect();
+            vec.sort_by(|a, b| a.0.cmp(&b.0));
+            on_extra_status(vec);
+        };
+        if STOP.load(Ordering::Acquire) {
+            release();
+            return;
+        }
+        if !busy
+            && let Some(extra) = extras.iter().find(|e| {
+                let id = &e.manifest.id;
+                resident_ids.contains(id)
+                    && !loaded_ids.contains(id)
+                    && !self.extra_failed.contains(id)
+            })
+        {
+            let id = &extra.manifest.id;
+            let pinned = extra.mode(p) == LocalModelMode::Pinned;
             let fp = model_footprint(id, &extra.manifest.data.engine);
             if !pinned && !snap.can_fit(fp, 0, 0, false) {
-                statuses.insert(id.clone(), Status::Yielded);
-                continue;
-            }
-            if let Ok(mut slot) = LOADING.lock() {
-                *slot = Some(id.clone());
-            }
-            let res = match extra.kind() {
-                crate::packs::ExtraPackKind::Asr => recognition::warm_extra(extra, p),
-                crate::packs::ExtraPackKind::Polish => extra.model_file().and_then(|file| {
-                    TEXT.select(Some(file.as_path()));
-                    model_runtime()
-                        .and_then(|rt| rt.block_on(LocalModel::open(file, &STOP)).map(drop))
-                }),
-                _ => Ok(()),
-            };
-            if let Ok(mut slot) = LOADING.lock() {
-                *slot = None;
-            }
-            match res {
-                Ok(()) => {
-                    statuses.insert(id.clone(), Status::Ready);
-                    if let Ok(mut ready) = READY.lock()
-                        && !ready.iter().any(|r| r == id)
-                    {
-                        ready.push(id.clone());
+                self.extra_controller.mark_yielded(id, now);
+            } else {
+                if let Ok(mut slot) = LOADING.lock() {
+                    *slot = Some(id.clone());
+                }
+                publish_statuses(self, &loaded_ids, Some(id));
+                let res = match extra.kind() {
+                    crate::packs::ExtraPackKind::Asr => recognition::warm_extra(extra, p),
+                    crate::packs::ExtraPackKind::Polish => extra.model_file().and_then(|file| {
+                        TEXT.select(Some(file.as_path()));
+                        model_runtime()
+                            .and_then(|rt| rt.block_on(LocalModel::open(file, &STOP)).map(drop))
+                    }),
+                    _ => Ok(()),
+                };
+                if let Ok(mut slot) = LOADING.lock() {
+                    *slot = None;
+                }
+                if STOP.load(Ordering::Acquire) {
+                    release();
+                    return;
+                }
+                match res {
+                    Ok(()) => {
+                        loaded_ids.insert(id.clone());
+                        if let Ok(mut reasons) = FAIL_REASONS.lock() {
+                            reasons.remove(id);
+                        }
                     }
-                    if let Ok(mut reasons) = FAIL_REASONS.lock() {
-                        reasons.remove(id);
+                    Err(err) => {
+                        let redacted = super::redact_paths(&err);
+                        if pinned {
+                            self.extra_failed.insert(id.clone());
+                            if let Ok(mut reasons) = FAIL_REASONS.lock() {
+                                reasons.insert(id.clone(), redacted.clone());
+                            }
+                        } else {
+                            self.extra_controller.mark_yielded(id, Instant::now());
+                        }
+                        crate::dlog!("[resident] extra {} 预热失败：{}", id, redacted);
                     }
                 }
-                Err(err) => {
-                    let redacted = super::redact_paths(&err);
-                    statuses.insert(
-                        id.clone(),
-                        if pinned { Status::Failed } else { Status::Yielded },
-                    );
-                    if pinned
-                        && let Ok(mut reasons) = FAIL_REASONS.lock()
-                    {
-                        reasons.insert(id.clone(), redacted.clone());
-                    }
-                    crate::dlog!("[resident] extra {} 预热失败：{}", id, redacted);
-                }
             }
-        } else {
-            statuses.insert(id.clone(), Status::Waiting);
         }
-    }
-    if let Ok(mut guard) = EXTRA_STATUSES.lock() {
-        *guard = statuses;
+        if let Ok(mut ready) = READY.lock() {
+            ready.retain(|id| {
+                Package::ALL.iter().any(|pack| pack.manifest().id == *id)
+                    || loaded_ids.contains(id)
+            });
+            for id in &loaded_ids {
+                if !ready.iter().any(|r| r == id) {
+                    ready.push(id.clone());
+                }
+            }
+        }
+        publish_statuses(self, &loaded_ids, None);
     }
 }
 
@@ -1053,10 +1217,12 @@ pub(crate) fn watch(s: Studio) {
                 break;
             }
             let pending_release = !plan.releases.is_empty()
+                || !plan.extra_releases.is_empty()
                 || !RELEASE.lock().expect("释放队列锁").is_empty()
                 || !EXTRA_RELEASE.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
                 || !RELEASE_ACKS.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
             let busy = s.busy.try_get().flatten().is_some()
+                || s.file_busy.try_get().flatten().is_some()
                 || s.downloads.try_any_active()
                 || s.plugins.busy.try_get() == Some(true);
             if busy && !pending_release {
@@ -1086,10 +1252,14 @@ pub(crate) fn watch(s: Studio) {
                 .any(|e| e.kind() == crate::packs::ExtraPackKind::Polish);
             let has_extra = !extras.is_empty()
                 || !extra_releases.is_empty()
+                || !plan.extra_releases.is_empty()
+                || !plan.extra_selected.is_empty()
                 || !extra_status_snapshot().is_empty();
             plan.releases.extend(builtin_releases);
+            plan.extra_releases.extend(extra_releases);
             if wanted.is_empty() && plan.selected.is_empty() && !has_extra {
                 plan.releases.clear();
+                plan.extra_releases.clear();
                 for tx in ack_batch {
                     let _ = tx.try_send(());
                 }
@@ -1098,12 +1268,18 @@ pub(crate) fn watch(s: Studio) {
             let prewarm = true;
             let (status_tx, mut status_rx) =
                 tokio::sync::mpsc::unbounded_channel::<Vec<(Package, Status)>>();
+            let (extra_tx, mut extra_rx) =
+                tokio::sync::mpsc::unbounded_channel::<Vec<(String, Status)>>();
             let work = nsh_core::element::blocking(move || {
                 if let Ok(_guard) = crate::settings_ext::try_enter_data_write() {
                     plan.tick(&prefs, wanted, prewarm, busy, has_extra_polish, &|statuses| {
                         let _ = status_tx.send(statuses);
                     });
-                    tick_extra_packs(&prefs, busy, &extra_releases, &extras);
+                    if !STOP.load(Ordering::Acquire) {
+                        plan.tick_extra(&prefs, busy, &extras, &|statuses| {
+                            let _ = extra_tx.send(statuses);
+                        });
+                    }
                 }
                 plan
             });
@@ -1112,6 +1288,9 @@ pub(crate) fn watch(s: Studio) {
                 tokio::select! {
                     Some(statuses) = status_rx.recv() => {
                         let _ = s.residency.try_set(statuses);
+                    }
+                    Some(extra_statuses) = extra_rx.recv() => {
+                        let _ = s.extra_residency.try_set(extra_statuses);
                     }
                     done = &mut work => break done,
                 }
@@ -1295,5 +1474,44 @@ mod tests {
         assert!(!targets(&p, available, true).contains(&captions));
         p.execution = crate::application::ExecutionMode::Cloud;
         assert!(targets(&p, available, true).is_empty());
+    }
+
+    #[test]
+    fn extra_controller_honors_immediate_release_cooldown_and_memory_pressure() {
+        let mut ctrl = ResidencyController::default();
+        let spec = LocalModelSpec {
+            plugin_id: "extra-asr-demo".into(),
+            engine: "sherpa-onnx".into(),
+        };
+        let t0 = Instant::now();
+        let plenty = ResourceSnapshot {
+            memory_mb: 32_768,
+            memory_available_mb: Some(24_000),
+            ..Default::default()
+        };
+        let mut loaded = HashSet::new();
+        ctrl.set_targets(vec![], vec![spec.clone()], &plenty, &loaded, t0, true);
+        let (_, speech) = ctrl.effective_resident_specs();
+        assert_eq!(speech.len(), 1);
+
+        // 模拟「立即释放」写入 mark_yielded 后，冷却期内不得立刻重新预热。
+        ctrl.mark_yielded(&spec.plugin_id, t0);
+        assert!(ctrl.is_yielded(&spec.plugin_id));
+        let _ = ctrl.evaluate(&plenty, &loaded, t0 + Duration::from_secs(5), true);
+        assert!(ctrl.effective_resident_specs().1.is_empty());
+
+        // 模拟模型已加载后遭遇持续内存压力：过加载保护期并确认持续压力后驱逐出有效驻留集合。
+        loaded.insert(spec.plugin_id.clone());
+        let mut ctrl2 = ResidencyController::default();
+        ctrl2.set_targets(vec![], vec![spec.clone()], &plenty, &loaded, t0, true);
+        let tight = ResourceSnapshot {
+            memory_mb: 16_384,
+            memory_available_mb: Some(800),
+            ..Default::default()
+        };
+        let d1 = ctrl2.evaluate(&tight, &loaded, t0 + Duration::from_secs(10), true);
+        assert!(d1.fast_recheck);
+        let _d2 = ctrl2.evaluate(&tight, &loaded, t0 + Duration::from_secs(13), true);
+        assert!(ctrl2.effective_resident_specs().1.is_empty());
     }
 }

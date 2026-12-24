@@ -97,6 +97,9 @@ impl Pack {
         let manifest = package.manifest_for(p);
         let params = manifest.data.params.clone();
         let dir = package.dir(p);
+        if crate::packs::is_dir_marked_corrupt(&dir) {
+            return Err("模型文件校验和不一致，请重新下载".into());
+        }
         for entry in &manifest.data.files {
             let file = &entry.path;
             let size = std::fs::metadata(dir.join(file))

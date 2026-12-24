@@ -323,6 +323,20 @@ impl Preferences {
             return Ok(());
         }
         match source {
+            Source::Live | Source::File(..) if page == Page::Models => {
+                let models = self.comparison.models();
+                let is_local_slot = |id: &str| {
+                    crate::application::SpeechModel::from_key(id).is_some()
+                        || crate::engine::cloud::is_apple_speech_id(id)
+                        || crate::packs::find_installed_extra_pack(id)
+                            .is_some_and(|e| e.kind() == crate::packs::ExtraPackKind::Asr)
+                };
+                if models.is_empty() || models.iter().all(|id| is_local_slot(id)) {
+                    Err("纯云端模式已暂停本地模型对比")
+                } else {
+                    Ok(())
+                }
+            }
             Source::Text(task, _) if matches!(page, Page::Assistant | Page::Transcript | Page::Captions) => self
                 .service(*task)
                 .map(|_| ())
@@ -810,6 +824,9 @@ fn llm_model_for_subtitle(p: &Preferences) -> Result<(PathBuf, Model), String> {
 fn installed_llm(p: &Preferences, model: Polish) -> Result<(PathBuf, Model), String> {
     let pack = Package::Text(model);
     let dir = pack.dir(p);
+    if crate::packs::is_dir_marked_corrupt(&dir) {
+        return Err("模型文件校验和不一致，请重新下载".into());
+    }
     let manifest = pack.manifest_for(p);
     let data = &manifest.data;
     let current = data.params["model"].as_str().ok_or("缺少整理模型参数")?;
@@ -5166,5 +5183,28 @@ mod tests {
         let mut voiced_file = IdleWatchdog::new(true, true, t0);
         voiced_file.note_pcm(&[0.05; 320]);
         assert!(!voiced_file.is_expired(t0 + IDLE_AUTO_STOP + Duration::from_secs(600)));
+    }
+
+    #[test]
+    fn cloud_only_comparison_allows_cloud_slots_and_blocks_all_local_slots() {
+        let mut p = Preferences::default();
+        p.execution = crate::application::ExecutionMode::Cloud;
+        // 全部槽位为本地模型（含 Apple Speech）时拦截。
+        p.comparison.slots = vec![
+            Some(crate::application::SpeechModel::SenseVoice.key().into()),
+            Some(crate::engine::cloud::APPLE_SPEECH_MODEL_ID.into()),
+            None,
+        ];
+        assert!(p.check_source(Page::Models, &Source::Live).is_err());
+        // 含云端槽位时放行，由 compare() 逐槽处理本地暂停与云端运行。
+        p.comparison.slots[0] = Some("fun-asr-realtime-2026-02-28".into());
+        assert!(p.check_source(Page::Models, &Source::Live).is_ok());
+        assert!(
+            p.check_source(
+                Page::Models,
+                &Source::File(PathBuf::from("demo.wav"), Recognition::File)
+            )
+            .is_ok()
+        );
     }
 }

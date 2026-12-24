@@ -395,7 +395,11 @@ fn item_with_modals(
                                             .set(Some(UninstallModal::Builtin(pack, nm.clone())))
                                     },
                                 )
-                                .disabled(move || s.busy.get().is_some() || uninstalling.get()),
+                                .disabled(move || {
+                                    s.busy.get().is_some()
+                                        || s.file_busy.get().is_some()
+                                        || uninstalling.get()
+                                }),
                             );
                     }
                     if present.get() {
@@ -415,7 +419,11 @@ fn item_with_modals(
                                             .set(Some(UninstallModal::Builtin(pack, nm.clone())))
                                     },
                                 )
-                                .disabled(move || s.busy.get().is_some() || uninstalling.get()),
+                                .disabled(move || {
+                                    s.busy.get().is_some()
+                                        || s.file_busy.get().is_some()
+                                        || uninstalling.get()
+                                }),
                             );
                     }
                     if external_manifest {
@@ -772,7 +780,11 @@ fn extra_item(
                                         )))
                                     },
                                 )
-                                .disabled(move || s.busy.get().is_some() || uninstalling.get()),
+                                .disabled(move || {
+                                    s.busy.get().is_some()
+                                        || s.file_busy.get().is_some()
+                                        || uninstalling.get()
+                                }),
                             );
                     }
                     if partial_bytes.get() > 0 {
@@ -953,7 +965,18 @@ fn model_modals_overlay(
                                 Ok(detected) => {
                                     let _ = uninstall_modal.try_set(None);
                                     let _ = s.installed.try_set(detected);
-                                    let _ = s.message.try_set(format!("已卸载 {name_done}"));
+                                    s.downloads.partial_rev.update(|v| *v = v.wrapping_add(1));
+                                    let still_present = pack.status(detected) != Model::Missing;
+                                    if !still_present {
+                                        s.prefs.update(|p| {
+                                            p.local_model_modes.remove(&pack.manifest().id);
+                                        });
+                                    }
+                                    let _ = s.message.try_set(if still_present {
+                                        "已清理测试版副本（正式版共享目录仍有此模型）".into()
+                                    } else {
+                                        format!("已卸载 {name_done}")
+                                    });
                                 }
                                 Err(e) => {
                                     let _ = uninstall_error.try_set(Some(e));

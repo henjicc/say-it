@@ -200,6 +200,15 @@ impl Job {
                         Err(e) => self.send(Event::Compared(key.clone(), Compared::Error(e)))?,
                     }
                 } else if let Some(choice) = resolve_cloud_choice(&self.settings, key) {
+                    if self.settings.execution == crate::application::ExecutionMode::Cloud
+                        && cloud::is_apple_speech_id(key)
+                    {
+                        self.send(Event::Compared(
+                            key.clone(),
+                            Compared::Error("纯云端模式下已暂停本地模型".into()),
+                        ))?;
+                        continue;
+                    }
                     if self.settings.execution == crate::application::ExecutionMode::Local
                         && !cloud::is_apple_speech_id(key)
                     {

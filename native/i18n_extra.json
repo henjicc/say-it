@@ -5551,6 +5551,18 @@
     "已選擇的擴充本機整理模型未安裝或不可用，請在本機模型頁重新選擇",
     "The selected extra local polish model is not installed or unavailable. Choose another in Local Models."
   ],
+  "该模型位于正式版共享目录，为保护正式版数据不可在测试版中删除": [
+    "該模型位於正式版共用目錄，為保護正式版資料不可在測試版中刪除",
+    "This model is in the production shared folder and cannot be deleted from Beta."
+  ],
+  "已清理测试版副本（正式版共享目录仍有此模型）": [
+    "已清理測試版副本（正式版共用目錄仍有此模型）",
+    "Removed Beta copy (production shared folder still has this model)"
+  ],
+  "模型文件校验和不一致，请重新下载": [
+    "模型檔案校驗和不一致，請重新下載",
+    "Model file checksum mismatch. Please re-download."
+  ],
   "已有纪要，可重新生成覆盖": [
     "已有紀要，可重新產生覆蓋",
     "Summary ready; regenerate to overwrite"

@@ -1483,18 +1483,26 @@ impl Preferences {
     }
     pub fn extra_local_polish_for(&self, task: Option<crate::engine::Task>) -> Option<&str> {
         let key = Self::extra_local_polish_key(task);
-        self.selection
+        if let Some(id) = self
+            .selection
             .extra_local_polish
             .get(key)
-            .or_else(|| {
-                task.and_then(|_| {
-                    self.selection
-                        .extra_local_polish
-                        .get(crate::services::DICTATION_POLISH)
-                })
-            })
             .map(String::as_str)
             .filter(|s| !s.trim().is_empty())
+        {
+            return Some(id);
+        }
+        // 其他用途已显式选定内置本地模型时，不回退到「语音输入整理」的扩展本地模型，避免劫持用户选择。
+        if task.is_some() && self.selection.assistant_models.contains_key(key) {
+            return None;
+        }
+        task.and_then(|_| {
+            self.selection
+                .extra_local_polish
+                .get(crate::services::DICTATION_POLISH)
+                .map(String::as_str)
+                .filter(|s| !s.trim().is_empty())
+        })
     }
     pub fn speech_model(&self, usage: Recognition) -> SpeechModel {
         self.selection
@@ -3505,5 +3513,29 @@ mod tests {
             .select_dictation_profile_any(None, &["微信", "WeChat", "com.tencent.xinWeChat"])
             .expect("should match via non-localized process name");
         assert_eq!(matched.id, id);
+    }
+
+    #[test]
+    fn explicit_builtin_local_model_is_not_hijacked_by_dictation_extra_polish() {
+        let mut p = Preferences::default();
+        p.selection
+            .extra_local_polish
+            .insert(crate::services::DICTATION_POLISH.into(), "extra-polish-v1".into());
+        assert_eq!(p.extra_local_polish_for(None), Some("extra-polish-v1"));
+        // 未显式指定内置本地模型时，继承语音输入整理所选的扩展本地模型。
+        assert_eq!(
+            p.extra_local_polish_for(Some(crate::engine::Task::Translate)),
+            Some("extra-polish-v1")
+        );
+        // 显式为翻译选定内置本地模型后，不得再被语音输入整理的扩展模型劫持。
+        p.selection
+            .assistant_models
+            .insert(crate::engine::Task::Translate.usage().into(), Polish::Balanced);
+        assert_eq!(p.extra_local_polish_for(Some(crate::engine::Task::Translate)), None);
+        // 其他未覆写的用途仍正常继承。
+        assert_eq!(
+            p.extra_local_polish_for(Some(crate::engine::Task::Summary)),
+            Some("extra-polish-v1")
+        );
     }
 }

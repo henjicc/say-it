@@ -739,11 +739,23 @@ impl Pack {
     fn complete(self, dir: &Path) -> bool {
         self.complete_with(self.manifest(), dir)
     }
-    fn complete_with(self, manifest: &Manifest, dir: &Path) -> bool {
+    fn files_match_size(manifest: &Manifest, dir: &Path) -> bool {
         manifest.data.files.iter().all(|entry| {
             dir.join(&entry.path)
                 .metadata()
                 .is_ok_and(|m| m.is_file() && m.len() == entry.size_bytes)
+        })
+    }
+    fn complete_with(self, manifest: &Manifest, dir: &Path) -> bool {
+        !is_dir_marked_corrupt(dir) && Self::files_match_size(manifest, dir)
+    }
+    fn complete_verified(self, manifest: &Manifest, dir: &Path) -> bool {
+        if !Self::files_match_size(manifest, dir) {
+            return false;
+        }
+        manifest.data.files.iter().all(|entry| {
+            file_sha256_cached(&dir.join(&entry.path))
+                .is_ok_and(|actual| actual.eq_ignore_ascii_case(&entry.sha256))
         })
     }
     fn candidates(self, p: &Preferences) -> Vec<PathBuf> {
@@ -791,20 +803,17 @@ impl Pack {
         }
     }
 
-    /// 卸载本地模型包：全程挂起该包的驻留调度并同步释放常驻句柄与进程，再安全移除本地权重目录及 OTA 清单。
+    /// 卸载本地模型包：全程挂起该包的驻留调度并同步释放常驻句柄与进程，仅移除测试版受管 `model-packs` 目录（严禁删除正式版或外部共享目录权重）。
     pub fn uninstall(self, p: &Preferences) -> Result<(), String> {
         let _write_guard = crate::settings_ext::try_enter_data_write()?;
         let _suspend = crate::engine::residency::suspend_pack_blocking(&self.manifest().id);
         let mut removed = false;
-        let packs_root = model_packs_root();
-        let allowed_roots: Vec<PathBuf> = [
-            packs_root.clone(),
-            Some(engine::model_root(p)),
-        ]
-        .into_iter()
-        .flatten()
-        .filter_map(|r| fs::canonicalize(&r).ok())
-        .collect();
+        let mut skipped_external = false;
+        let packs_root = model_packs_root().filter(|r| !is_production_model_dir(r));
+        let allowed_root = packs_root
+            .as_ref()
+            .and_then(|r| fs::canonicalize(r).ok())
+            .filter(|r| !is_production_model_dir(r));
         let mut targets = self.candidates(p);
         if let Some(pr) = packs_root.as_ref()
             && let Ok(entries) = fs::read_dir(pr)
@@ -831,25 +840,33 @@ impl Pack {
             let Ok(canon) = fs::canonicalize(&candidate) else {
                 continue;
             };
-            // 仅允许删除受管模型根目录下的子目录，防止误删符号链接外部路径。
-            let safe = allowed_roots
-                .iter()
-                .any(|root| canon.starts_with(root) && canon != *root);
+            let safe = allowed_root
+                .as_ref()
+                .is_some_and(|root| canon.starts_with(root) && canon != *root)
+                && !is_production_model_dir(&candidate)
+                && !is_production_model_dir(&canon);
             if !safe {
+                skipped_external = true;
                 continue;
             }
             fs::remove_dir_all(&canon)
                 .map_err(|e| format!("卸载模型失败（请确认模型未在使用中）：{e}"))?;
+            clear_dir_corrupt(&candidate);
+            clear_dir_corrupt(&canon);
             removed = true;
+        }
+        if !removed {
+            if skipped_external {
+                return Err("该模型位于正式版共享目录，为保护正式版数据不可在测试版中删除".into());
+            }
+            return Err("未找到可卸载的本地模型目录".into());
         }
         if let Some(mpath) = self.beta_manifest_path()
             && mpath.is_file()
         {
             let _ = fs::remove_file(mpath);
         }
-        if !removed {
-            return Err("未找到可卸载的本地模型目录".into());
-        }
+        self.clear_partial(p);
         Ok(())
     }
 }
@@ -876,6 +893,54 @@ struct HashCache {
 }
 
 static HASH_CACHE: LazyLock<std::sync::Mutex<HashCache>> = LazyLock::new(Default::default);
+static CORRUPT_DIRS: LazyLock<std::sync::Mutex<std::collections::HashSet<PathBuf>>> =
+    LazyLock::new(Default::default);
+
+fn canonical_dir_key(dir: &Path) -> PathBuf {
+    fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf())
+}
+
+pub(crate) fn is_dir_marked_corrupt(dir: &Path) -> bool {
+    let key = canonical_dir_key(dir);
+    CORRUPT_DIRS
+        .lock()
+        .map(|s| s.contains(&key) || s.contains(dir))
+        .unwrap_or(false)
+}
+
+fn mark_dir_corrupt(dir: &Path) {
+    let key = canonical_dir_key(dir);
+    if let Ok(mut s) = CORRUPT_DIRS.lock() {
+        s.insert(key);
+    }
+}
+
+fn clear_dir_corrupt(dir: &Path) {
+    let key = canonical_dir_key(dir);
+    if let Ok(mut s) = CORRUPT_DIRS.lock() {
+        s.remove(&key);
+        s.remove(dir);
+    }
+}
+
+fn is_production_model_dir(path: &Path) -> bool {
+    let check_one = |p: &Path| {
+        crate::settings_ext::touches_production_dir(p)
+            || crate::settings_ext::has_production_artifacts(p)
+    };
+    if check_one(path) {
+        return true;
+    }
+    let mut cur = path.parent();
+    for _ in 0..3 {
+        let Some(p) = cur else { break };
+        if check_one(p) {
+            return true;
+        }
+        cur = p.parent();
+    }
+    false
+}
 
 fn hash_cache_file() -> Option<PathBuf> {
     crate::settings_ext::cached_effective_data_dir().map(|d| d.join("model-hashes.json"))
@@ -963,27 +1028,48 @@ fn file_sha256_cached(path: &Path) -> Result<String, String> {
     Ok(hex)
 }
 
-/// 重新扫描时核验已安装模型包中所有权重的 SHA256（大文件命中缓存，改动或损坏即检出）。
+/// 重新扫描时核验已安装模型包中所有权重的 SHA256（大文件命中缓存，改动或损坏即检出并标记为损坏以允许重下修复）。
 pub fn verify_installed_hashes(p: &Preferences) -> Vec<(Pack, String)> {
     let mut problems = Vec::new();
     for pack in Pack::ALL {
         let manifest = pack.manifest_for(p);
-        let dir = pack.dir(p);
-        if !pack.complete_with(&manifest, &dir) {
-            continue;
-        }
-        for entry in &manifest.data.files {
-            let file_path = dir.join(&entry.path);
-            match file_sha256_cached(&file_path) {
-                Ok(actual) if actual.eq_ignore_ascii_case(&entry.sha256) => {}
-                Ok(_) => {
-                    problems.push((pack, format!("{} 校验和不一致，请重新下载", entry.path)));
-                    break;
+        let mut checked = std::collections::HashSet::new();
+        let mut reported = false;
+        for dir in pack.candidates(p) {
+            if !dir.is_dir() || !Pack::files_match_size(&manifest, &dir) {
+                continue;
+            }
+            let key = canonical_dir_key(&dir);
+            if !checked.insert(key) {
+                continue;
+            }
+            let mut corrupt = false;
+            for entry in &manifest.data.files {
+                let file_path = dir.join(&entry.path);
+                match file_sha256_cached(&file_path) {
+                    Ok(actual) if actual.eq_ignore_ascii_case(&entry.sha256) => {}
+                    Ok(_) => {
+                        corrupt = true;
+                        if !reported {
+                            problems.push((pack, format!("{} 校验和不一致，请重新下载", entry.path)));
+                            reported = true;
+                        }
+                        break;
+                    }
+                    Err(e) => {
+                        corrupt = true;
+                        if !reported {
+                            problems.push((pack, format!("校验 {} 失败：{e}", entry.path)));
+                            reported = true;
+                        }
+                        break;
+                    }
                 }
-                Err(e) => {
-                    problems.push((pack, format!("校验 {} 失败：{e}", entry.path)));
-                    break;
-                }
+            }
+            if corrupt {
+                mark_dir_corrupt(&dir);
+            } else {
+                clear_dir_corrupt(&dir);
             }
         }
     }
@@ -2181,8 +2267,14 @@ fn install(
         (pack.manifest().clone(), None)
     };
     let dest = pack.installed_with(&manifest, &root);
-    if raw_manifest_json.is_none() && pack.complete_with(&manifest, &dest) {
+    if raw_manifest_json.is_none() && pack.complete_verified(&manifest, &dest) {
+        clear_dir_corrupt(&dest);
         return Ok(TransferOutcome::Completed);
+    }
+    if dest.exists() && _suspend.is_none() {
+        _suspend = Some(crate::engine::residency::suspend_pack_blocking(
+            &pack.manifest().id,
+        ));
     }
     fs::create_dir_all(&root).map_err(|e| e.to_string())?;
     let stage = root.join(format!(".part-{}-{}", pack.source().0, manifest.version));
@@ -2209,25 +2301,30 @@ fn install(
                 } else {
                     fs::rename(&stage, &dest).map_err(|e| e.to_string())?
                 }
-                if let Some(raw_json) = raw_manifest_json.as_deref()
-                    && let Some(mpath) = pack.beta_manifest_path()
-                {
-                    crate::services::write_private_file_atomically(&mpath, raw_json.as_bytes())?;
-                    // 清理同模型包的旧版本目录，释放磁盘空间。
-                    let prefix = format!("{}-", pack.source().0);
-                    let expected_id = pack.manifest().id.as_str();
-                    if let Ok(entries) = fs::read_dir(&root) {
-                        for entry in entries.flatten() {
-                            let path = entry.path();
-                            if path.is_dir()
-                                && path != dest
-                                && entry
-                                    .file_name()
-                                    .to_str()
-                                    .is_some_and(|n| pack_dir_matches(&path, n, &prefix, expected_id))
-                            {
-                                let _ = fs::remove_dir_all(path);
-                            }
+                clear_dir_corrupt(&dest);
+                if let Some(mpath) = pack.beta_manifest_path() {
+                    if let Some(raw_json) = raw_manifest_json.as_deref() {
+                        crate::services::write_private_file_atomically(&mpath, raw_json.as_bytes())?;
+                    } else if mpath.is_file() {
+                        // 重装内置版修复损坏的旧 OTA 包后清理残留 OTA 清单，避免重启后回滚选中损坏版本。
+                        let _ = fs::remove_file(&mpath);
+                    }
+                }
+                // 清理同模型包的旧/损坏版本目录，释放磁盘空间并防止重启回滚。
+                let prefix = format!("{}-", pack.source().0);
+                let expected_id = pack.manifest().id.as_str();
+                if let Ok(entries) = fs::read_dir(&root) {
+                    for entry in entries.flatten() {
+                        let path = entry.path();
+                        if path.is_dir()
+                            && path != dest
+                            && entry
+                                .file_name()
+                                .to_str()
+                                .is_some_and(|n| pack_dir_matches(&path, n, &prefix, expected_id))
+                        {
+                            clear_dir_corrupt(&path);
+                            let _ = fs::remove_dir_all(path);
                         }
                     }
                 }
@@ -2742,5 +2839,50 @@ mod tests {
             },
         };
         assert!(verify(&entry, 3, hasher).is_ok());
+    }
+
+    #[test]
+    fn production_model_dir_guard_blocks_formal_app_and_shared_data_paths() {
+        let prod_dir = PathBuf::from(r"C:\Users\example\AppData\Roaming\com.henjicc.sayit\models\sensevoice");
+        assert!(is_production_model_dir(&prod_dir));
+        let prod_data = PathBuf::from(r"D:\Apps\SayItData\models\paraformer");
+        assert!(is_production_model_dir(&prod_data));
+
+        let beta_tmp = std::env::temp_dir().join(format!("sayit-nshbeta-guard-{}", uuid::Uuid::new_v4()));
+        let beta_pack = beta_tmp.join("SayItBetaData").join("model-packs").join("sensevoice-1.0.0");
+        assert!(!is_production_model_dir(&beta_pack));
+
+        // 含正式版 say-it-state.json 的任意自定义目录及其子目录也必须拦截。
+        let custom_formal = beta_tmp.join("custom-root");
+        let custom_models = custom_formal.join("models").join("sensevoice");
+        let _ = fs::create_dir_all(&custom_models);
+        let _ = fs::write(custom_formal.join("say-it-state.json"), b"{}");
+        assert!(is_production_model_dir(&custom_models));
+        let _ = fs::remove_dir_all(&beta_tmp);
+    }
+
+    #[test]
+    fn corrupt_dir_marks_pack_incomplete_and_clear_restores_it() {
+        let tmp = std::env::temp_dir().join(format!("sayit-corrupt-pack-{}", uuid::Uuid::new_v4()));
+        let pack = Pack::Punctuation;
+        let manifest = pack.manifest();
+        let dir = tmp.join(pack.source().0);
+        for entry in &manifest.data.files {
+            let p = dir.join(&entry.path);
+            if let Some(parent) = p.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            let f = fs::File::create(&p).unwrap();
+            f.set_len(entry.size_bytes).unwrap();
+        }
+        assert!(pack.complete_with(manifest, &dir));
+        assert!(!pack.complete_verified(manifest, &dir));
+        mark_dir_corrupt(&dir);
+        assert!(is_dir_marked_corrupt(&dir));
+        assert!(!pack.complete_with(manifest, &dir));
+        clear_dir_corrupt(&dir);
+        assert!(!is_dir_marked_corrupt(&dir));
+        assert!(pack.complete_with(manifest, &dir));
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

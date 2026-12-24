@@ -336,7 +336,7 @@ impl Drop for MigrateLock {
     }
 }
 
-fn has_production_artifacts(dir: &Path) -> bool {
+pub(crate) fn has_production_artifacts(dir: &Path) -> bool {
     PRODUCTION_ARTIFACT_FILES
         .iter()
         .any(|name| std::fs::symlink_metadata(dir.join(name)).is_ok())
