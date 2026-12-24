@@ -143,6 +143,12 @@ fn append_private_jsonl(path: &Path, line: &str) -> Result<(), String> {
     writeln!(file, "{line}").map_err(|e| e.to_string())
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct DictationTraceMeta {
+    pub smart_applied: bool,
+    pub intent: Option<&'static str>,
+}
+
 impl Job {
     pub(crate) fn trial_dictation_event(&self, trace: Trace) -> Event {
         if let Err(e) = self.settings.check_source(self.page, &self.source) {
@@ -153,7 +159,20 @@ impl Job {
         }
         let mut record = trace.audio.then(Recording::default);
         let mut raw = String::new();
-        let output = self.recognize(None, record.as_mut(), Some(&mut raw), None);
+        let meta = std::cell::RefCell::new(DictationTraceMeta::default());
+        let output = self.recognize(
+            None,
+            record.as_mut(),
+            Some(&mut raw),
+            Some(super::DictationContext {
+                prepare: &|| {},
+                collect: &|_| Ok(super::Focus::default()),
+                try_ready_screen: None,
+                note_transcript: None,
+                annotate: None,
+                trace_meta: Some(&meta),
+            }),
+        );
         if let Ok(super::Output::IdleStopped(text)) = output {
             return Event::IdleStopped { text };
         }
@@ -164,6 +183,7 @@ impl Job {
             record,
             raw,
             is_snippet,
+            *meta.borrow(),
             &[],
             "",
             "",
@@ -179,6 +199,7 @@ impl Job {
         record: Option<Recording>,
         raw: String,
         is_snippet: bool,
+        meta: DictationTraceMeta,
         app_candidates: &[&str],
         process_name: &str,
         app_context: &str,
@@ -212,8 +233,7 @@ impl Job {
         let time = chrono::Local::now().timestamp_millis() as u64;
         let id = format!("{}-{}", time, uuid::Uuid::new_v4());
         let mut errors = Vec::new();
-        let polished =
-            self.settings.should_polish(&raw) && self.settings.supports_polish_template();
+        let polished = meta.smart_applied;
         // 合规红线：严禁将 Google Cloud / Vertex AI / Gemini API（含 Gemini ASR 与 Gemini 润色）的生成结果写入训练样本数据集。
         let google_ai_blocked = is_google_ai_asr(&self.settings)
             || (polished
@@ -222,7 +242,6 @@ impl Job {
                     .dictation_service()
                     .is_some_and(is_google_ai_service));
         if trace.samples
-            && self.settings.history
             && !is_snippet
             && !google_ai_blocked
             && !raw.is_empty()
@@ -250,8 +269,8 @@ impl Job {
                 _ => "general",
             };
             let polish_level = match self.settings.level {
-                0 => "light",
-                1 => "medium",
+                0 => "medium",
+                1 => "light",
                 _ => "high",
             };
             let hotwords: Vec<String> = self
@@ -261,19 +280,7 @@ impl Job {
                 .map(|h| h.text.clone())
                 .filter(|t| !t.trim().is_empty())
                 .collect();
-            let mut global_ctx = self.settings.render_context_preview();
-            if let Some(note) = self
-                .settings
-                .active_profile_context_note
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                if !global_ctx.is_empty() {
-                    global_ctx.push('\n');
-                }
-                global_ctx.push_str(note);
-            }
+            let global_ctx = self.settings.render_context_preview();
             let sample = json!({
                 "time": time,
                 "rawText": raw,
@@ -291,7 +298,7 @@ impl Job {
                 "asrModel": asr_model,
                 "smartApplied": polished,
                 "smartTemplateId": template_id,
-                "intent": serde_json::Value::Null,
+                "intent": meta.intent,
             });
             let write = std::fs::create_dir_all(&trace_dir)
                 .map_err(|e| e.to_string())
@@ -450,6 +457,7 @@ fn finish_dictation_trace_respects_all_app_candidates_and_writes_aligned_schema(
         None,
         "今天下午开会".into(),
         false,
+        DictationTraceMeta::default(),
         &["Secret", "secret-bin", "com.secret.vault"],
         "secret-bin",
         "",
@@ -461,6 +469,7 @@ fn finish_dictation_trace_respects_all_app_candidates_and_writes_aligned_schema(
         None,
         "今天下午开会".into(),
         false,
+        DictationTraceMeta::default(),
         &["Notes", "Notes.exe"],
         "Notes.exe",
         "token: sk-1234567890abcdef1234567890abcdef",
@@ -475,6 +484,10 @@ fn finish_dictation_trace_respects_all_app_candidates_and_writes_aligned_schema(
         None,
         "今天下午开会".into(),
         false,
+        DictationTraceMeta {
+            smart_applied: true,
+            intent: Some("edit"),
+        },
         &["Notes", "Notes.exe"],
         "Notes.exe",
         "窗口：会议纪要",
@@ -489,7 +502,9 @@ fn finish_dictation_trace_respects_all_app_candidates_and_writes_aligned_schema(
     assert_eq!(val["processName"], "Notes.exe");
     assert_eq!(val["appContext"], "窗口：会议纪要");
     assert!(val["settings"]["sceneTag"].is_string());
-    assert!(val["settings"]["polishLevel"].is_string());
+    assert_eq!(val["settings"]["polishLevel"], "medium");
+    assert_eq!(val["smartApplied"], true);
+    assert_eq!(val["intent"], "edit");
     if let Some(prev) = prev_root {
         crate::settings_ext::commit_active_root(prev);
     }

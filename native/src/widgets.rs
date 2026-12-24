@@ -611,9 +611,9 @@ pub fn confirm_modal_overlay(
     let t = theme();
     let desc = description.into();
     let confirm_btn = if danger {
-        danger_hover_button(confirm_label, on_confirm)
+        danger_hover_button(confirm_label, on_confirm).h(px(26.))
     } else {
-        button(confirm_label, true, on_confirm)
+        button(confirm_label, true, on_confirm).h(px(26.))
     };
     let footer = view()
         .flex_row()
@@ -625,7 +625,19 @@ pub fn confirm_modal_overlay(
         .border_t_1()
         .border_color(rgb(t.line))
         .child(confirm_btn)
-        .child(cancel_primary_button("取消", true, on_cancel));
+        .child(cancel_primary_button("取消", true, on_cancel).h(px(26.)));
+    let start = if reduce_motion() { 1. } else { 0. };
+    let scrim = animated_value(start);
+    let phase = animated_value(start);
+    let scale = animated_value(0.975 + 0.025 * start);
+    let offset = animated_value((1. - start) * 8.);
+    if start < 1. {
+        let ease = Easing::Bezier(0.22, 1., 0.36, 1.);
+        let _ = scrim.timing(1., duration(160.), ease);
+        let _ = phase.timing(1., duration(180.), ease);
+        let _ = scale.timing(1., duration(180.), ease);
+        let _ = offset.timing(0., duration(180.), ease);
+    }
     overlay()
         .on_cancel(on_cancel)
         .absolute()
@@ -639,6 +651,7 @@ pub fn confirm_modal_overlay(
                 .absolute()
                 .inset(px(0.))
                 .bg(rgba(if dark() { 0x000000ad } else { 0x0f172a4d }))
+                .bind_opacity(&scrim)
                 .on_press(on_cancel),
         )
         .child(
@@ -650,6 +663,11 @@ pub fn confirm_modal_overlay(
                 .border_color(rgb(t.edge))
                 .bg(rgb(t.overlay))
                 .shadow(menu_shadow())
+                .role(AccessibilityRole::AlertDialog)
+                .label(crate::i18n::t(title).into_owned())
+                .bind_opacity(&phase)
+                .bind_scale(&scale)
+                .bind_translate_y(&offset)
                 .child(
                     view()
                         .px(px(20.))

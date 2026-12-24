@@ -51,6 +51,7 @@ pub struct Session {
     history: Signal<Vec<Turn>>,
     record: Stored<Arc<Record>>,
     export: Signal<ExportOptions>,
+    last_caption: Stored<Option<(String, String, bool, bool, bool)>>,
 }
 impl Session {
     pub fn new() -> Self {
@@ -63,6 +64,7 @@ impl Session {
             history: signal(Vec::new()),
             record: stored(Arc::new(Record::default())),
             export: signal(ExportOptions::default()),
+            last_caption: stored(None),
         }
     }
     pub fn clear(self) {
@@ -70,26 +72,45 @@ impl Session {
         self.current.set(Turn::default());
         self.history.set(Vec::new());
         self.record.replace(Arc::new(Record::default()));
+        self.last_caption.replace(None);
+    }
+    pub fn reapply_caption(self, s: Studio) {
+        if !self.sync.get_untracked() {
+            return;
+        }
+        let Some((raw_src, raw_tr, source_done, translation_done, closed)) =
+            self.last_caption.with(|v| v.clone())
+        else {
+            return;
+        };
+        let filter = s.prefs.with_untracked(|p| p.subtitle_filter.clone());
+        let source = crate::application::caption_text(
+            &raw_src,
+            &filter,
+            true,
+            !closed && !source_done,
+        )
+        .unwrap_or(raw_src);
+        let translation = crate::application::caption_text(
+            &raw_tr,
+            &filter,
+            false,
+            !closed && !translation_done,
+        )
+        .unwrap_or(raw_tr);
+        s.live_caption.set(source);
+        s.translated.set(translation);
     }
     pub fn receive(self, s: Studio, turn: Turn, closed: bool) {
         if self.sync.get_untracked() && !turn.empty() {
-            let filter = s.prefs.with_untracked(|p| p.subtitle_filter.clone());
-            let source = crate::application::caption_text(
-                &turn.source,
-                &filter,
-                true,
-                !closed && !turn.source_done,
-            )
-            .unwrap_or_else(|_| turn.source.clone());
-            let translation = crate::application::caption_text(
-                &turn.translation,
-                &filter,
-                false,
-                !closed && !turn.translation_done,
-            )
-            .unwrap_or_else(|_| turn.translation.clone());
-            s.live_caption.set(source);
-            s.translated.set(translation);
+            self.last_caption.replace(Some((
+                turn.source.clone(),
+                turn.translation.clone(),
+                turn.source_done,
+                turn.translation_done,
+                closed,
+            )));
+            self.reapply_caption(s);
         }
         if closed {
             if !turn.empty() {

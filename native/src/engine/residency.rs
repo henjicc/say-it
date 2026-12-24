@@ -32,97 +32,70 @@ fn snapshot() -> ResourceSnapshot {
 }
 
 #[cfg(target_os = "macos")]
-fn mac_capacity_mb() -> (u64, u64) {
-    use std::ffi::{c_char, c_void};
-    #[link(name = "Metal", kind = "framework")]
-    unsafe extern "C" {
-        fn MTLCreateSystemDefaultDevice() -> *mut c_void;
-    }
-    #[link(name = "objc")]
-    unsafe extern "C" {
-        fn sel_registerName(name: *const c_char) -> *const c_void;
-        // Apple Silicon 上 recommendedMaxWorkingSetSize 返回 NSUInteger。
-        fn objc_msgSend(device: *mut c_void, sel: *const c_void) -> usize;
-        fn objc_release(object: *mut c_void);
-    }
-    let mut memory = 0u64;
-    let mut len = std::mem::size_of_val(&memory);
-    unsafe {
-        if libc::sysctlbyname(
-            c"hw.memsize".as_ptr(),
-            (&mut memory as *mut u64).cast(),
-            &mut len,
-            std::ptr::null_mut(),
-            0,
-        ) != 0
-        {
-            memory = 0;
-        }
-        let device = MTLCreateSystemDefaultDevice();
-        let working_set = if device.is_null() {
-            0
-        } else {
-            let bytes = objc_msgSend(
-                device,
-                sel_registerName(c"recommendedMaxWorkingSetSize".as_ptr()),
-            );
-            objc_release(device);
-            bytes as u64
-        };
-        (memory / (1024 * 1024), working_set / (1024 * 1024))
+fn snapshot() -> ResourceSnapshot {
+    let hw = crate::macos_native::hardware();
+    let memory_mb = hw.memory_bytes / (1024 * 1024);
+    let gpu_memory_mb = hw.gpu_working_set_bytes / (1024 * 1024);
+    let memory_available_mb =
+        (hw.available_memory_bytes > 0).then_some(hw.available_memory_bytes / (1024 * 1024));
+    let gpu_available_mb = if hw.unified_memory {
+        memory_available_mb
+            .filter(|_| gpu_memory_mb > 0)
+            .map(|v| v.min(gpu_memory_mb))
+    } else {
+        None
+    };
+    let pressure_level = crate::macos_native::memory_pressure_level().clamp(0, 2) as u8;
+    ResourceSnapshot {
+        memory_mb,
+        memory_available_mb,
+        gpu_available_mb,
+        gpu_memory_mb,
+        unified_memory: hw.unified_memory,
+        pressure_level,
     }
 }
 
-#[cfg(target_os = "macos")]
-fn snapshot() -> ResourceSnapshot {
-    static HOST: OnceLock<libc::mach_port_t> = OnceLock::new();
-    // Apple Silicon 采用统一内存。每次采样都回查压力，避免错过恢复事件。
-    unsafe {
-        let mut level: i32 = 0;
-        let mut len = std::mem::size_of_val(&level);
-        let status = libc::sysctlbyname(
-            c"kern.memorystatus_vm_pressure_level".as_ptr(),
-            (&mut level as *mut i32).cast(),
-            &mut len,
-            std::ptr::null_mut(),
-            0,
-        );
-        let pressure_level = if status != 0 || level >= 4 {
-            2
-        } else if level >= 2 {
-            1
-        } else {
-            0
-        };
-        let host = *HOST.get_or_init(|| libc::mach_host_self());
-        let mut stat: libc::vm_statistics64 = std::mem::zeroed();
-        let mut count = libc::HOST_VM_INFO64_COUNT;
-        let page = libc::sysconf(libc::_SC_PAGESIZE);
-        let ok = libc::host_statistics64(
-            host,
-            libc::HOST_VM_INFO64,
-            (&mut stat as *mut libc::vm_statistics64).cast(),
-            &mut count,
-        ) == 0;
-        let available = (ok && page > 0).then(|| {
-            let pages = stat.free_count as u64
-                + stat.inactive_count as u64
-                + stat.purgeable_count as u64
-                + stat.speculative_count as u64;
-            pages * page as u64 / (1024 * 1024)
-        });
-        static CAPACITY: OnceLock<(u64, u64)> = OnceLock::new();
-        let (memory_mb, gpu_memory_mb) = *CAPACITY.get_or_init(mac_capacity_mb);
-        ResourceSnapshot {
-            memory_mb,
-            memory_available_mb: available,
-            gpu_available_mb: available
+/// 供诊断摘要采集跨平台硬件信息：(memory_mb, memory_available_mb, gpu_name, gpu_memory_mb, gpu_available_mb, unified_memory)。
+pub(crate) fn resource_snapshot_for_diag() -> (u64, Option<u64>, Option<String>, u64, Option<u64>, bool) {
+    #[cfg(windows)]
+    {
+        let probe = hardware_probe();
+        (
+            probe.summary.memory_mb,
+            probe.memory_available_mb,
+            probe.summary.gpu_name,
+            probe.summary.gpu_memory_mb,
+            probe.gpu_available_mb,
+            probe.summary.unified_memory,
+        )
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let hw = crate::macos_native::hardware();
+        let memory_mb = hw.memory_bytes / (1024 * 1024);
+        let memory_available_mb =
+            (hw.available_memory_bytes > 0).then_some(hw.available_memory_bytes / (1024 * 1024));
+        let gpu_memory_mb = hw.gpu_working_set_bytes / (1024 * 1024);
+        let gpu_available_mb = if hw.unified_memory {
+            memory_available_mb
                 .filter(|_| gpu_memory_mb > 0)
-                .map(|v| v.min(gpu_memory_mb)),
+                .map(|v| v.min(gpu_memory_mb))
+        } else {
+            None
+        };
+        (
+            memory_mb,
+            memory_available_mb,
+            hw.gpu_name,
             gpu_memory_mb,
-            unified_memory: true,
-            pressure_level,
-        }
+            gpu_available_mb,
+            hw.unified_memory,
+        )
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        (0, None, None, 0, None, false)
     }
 }
 
@@ -193,6 +166,7 @@ static STOP: LazyLock<crate::cancellation::CancellationFlag> =
 
 static STUDIO_OPEN: AtomicBool = AtomicBool::new(false);
 static READY: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+static LAST_STATUSES: LazyLock<Mutex<Vec<(Package, Status)>>> = LazyLock::new(Default::default);
 static LOADING: Mutex<Option<String>> = Mutex::new(None);
 static FAIL_REASONS: LazyLock<Mutex<HashMap<String, String>>> = LazyLock::new(Default::default);
 static LIVE_RECOMMENDATION: LazyLock<Mutex<(Option<Instant>, Recommendation)>> =
@@ -243,12 +217,23 @@ pub(crate) fn ready_models() -> String {
     READY.lock().expect("驻留诊断锁").join(", ")
 }
 
+pub(crate) fn status_snapshot() -> Vec<(Package, Status)> {
+    LAST_STATUSES
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default()
+}
+
 /// 返回用于脱敏诊断摘要与 JSON 的设备显存/统一内存容量（GB）及是否统一内存。
 pub(crate) fn hardware_memory_gb() -> (Option<f64>, bool) {
     let snap = snapshot();
-    let unified = cfg!(target_os = "macos");
+    let unified = snap.unified_memory;
     let mb = if unified {
-        snap.memory_mb
+        if snap.gpu_memory_mb > 0 {
+            snap.gpu_memory_mb
+        } else {
+            snap.memory_mb
+        }
     } else if snap.gpu_memory_mb > 0 {
         snap.gpu_memory_mb
     } else {
@@ -614,6 +599,10 @@ impl Plan {
             .map(|(pack, _)| pack.manifest().id.as_str())
             .collect();
         *READY.lock().expect("驻留诊断锁") = ready;
+        let snap = self.statuses();
+        if let Ok(mut guard) = LAST_STATUSES.lock() {
+            *guard = snap;
+        }
     }
 }
 
@@ -688,6 +677,17 @@ pub(crate) fn watch(s: Studio) {
 pub(crate) fn release() {
     select(&[]);
     READY.lock().expect("驻留诊断锁").clear();
+}
+/// 仅针对扩展模型包变更模式或释放驻留，绝不误卸载其他已常驻的内置模型。
+pub(crate) fn mode_changed_extra(plugin_id: &str, mode: LocalModelMode, release_now: bool) {
+    if let Some(pack) = crate::packs::Pack::ALL
+        .into_iter()
+        .find(|p| p.manifest().id == plugin_id)
+    {
+        mode_changed(pack, mode, release_now);
+    } else {
+        WAKE.notify_one();
+    }
 }
 pub(crate) fn shutdown() {
     STOP.store(true, Ordering::Release);

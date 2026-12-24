@@ -210,11 +210,10 @@ fn connector_spec(
         return Ok(None);
     };
     if spec.credential_provider_id.is_some() {
-        // 合并的内置配置可能还包含仅供大模型使用的密钥。
-        if !spec.official_signed || !spec.secret_fields.iter().any(|field| field == "apiKey") {
+        // 官方签名插件允许共享内置供应商的任意声明密钥字段（如 apiKey、arkApiKey 等）。
+        if !spec.official_signed {
             return Ok(None);
         }
-        spec.secret_fields = vec!["apiKey".into()];
     }
     Ok(Some((provider, spec)))
 }
@@ -484,9 +483,14 @@ fn execute(root: &Path, op: Packages) -> Result<PackageResult, String> {
             file,
             digest,
             trust,
+            expected_id,
         } => {
             validate_sayit_path(&file)?;
-            if let Some(res) = prepare_from_path(root, &file, Approval::Local(&trust, &digest))? {
+            if let Some(res) = prepare_from_path(
+                root,
+                &file,
+                Approval::Local(&trust, &digest, expected_id.as_deref()),
+            )? {
                 return Ok(res);
             }
         }
@@ -519,8 +523,18 @@ fn execute(root: &Path, op: Packages) -> Result<PackageResult, String> {
             }
         }
         Packages::Remove { id, version } => {
+            #[cfg(target_os = "macos")]
+            let browser_hosts = plugin::read_manifest(&plugins.join(&id))
+                .ok()
+                .and_then(|m| m.provider.browser_session)
+                .map(|b| browser_session_hosts(&b))
+                .unwrap_or_default();
             remove_plugin_dir(&plugins, &id, Some(&version))?;
             clear_disabled(root, &id)?;
+            #[cfg(target_os = "macos")]
+            if !browser_hosts.is_empty() {
+                let _ = crate::macos_native::clear_webkit_browsing_data_for_hosts(&browser_hosts);
+            }
             let data = root.join("plugin-data").join(&id);
             if data.exists() {
                 remove_dir_with_retry(&data).map_err(|e| format!("未能清理插件数据：{e}"))?;
@@ -717,7 +731,14 @@ fn run_action(
 
     match action {
         "clearSession" => {
-            // 仅清理浏览器会话目录与会话缓存文件，不删除插件其余持久化数据。
+            // 仅按该插件声明的登录域名定向清理 macOS WKWebsiteDataStore，避免误清其他已登录插件。
+            #[cfg(target_os = "macos")]
+            if let Some(browser) = spec.browser_session.as_ref() {
+                let hosts = browser_session_hosts(browser);
+                if !hosts.is_empty() {
+                    let _ = crate::macos_native::clear_webkit_browsing_data_for_hosts(&hosts);
+                }
+            }
             let webview_dir = root.join("plugin-webviews").join(id);
             if webview_dir.exists() {
                 remove_dir_with_retry(&webview_dir)
@@ -937,9 +958,27 @@ fn install_native_model_pack(
     Ok(missing_download)
 }
 
+#[cfg(target_os = "macos")]
+fn browser_session_hosts(browser: &plugin::PluginBrowserSessionManifest) -> Vec<String> {
+    let mut hosts = Vec::new();
+    for raw in std::iter::once(browser.login_url.as_str())
+        .chain(browser.allowed_urls.iter().map(String::as_str))
+    {
+        if let Ok(url) = reqwest::Url::parse(raw.trim()) {
+            if let Some(host) = url.host_str() {
+                let h = host.trim().to_ascii_lowercase();
+                if !h.is_empty() && !hosts.contains(&h) {
+                    hosts.push(h);
+                }
+            }
+        }
+    }
+    hosts
+}
+
 enum Approval<'a> {
     Preview,
-    Local(&'a str, &'a str),
+    Local(&'a str, &'a str, Option<&'a str>),
     Official(&'a str, &'a str),
 }
 
@@ -1036,7 +1075,10 @@ fn prepare_from_path(
                         manifest_json,
                     }));
                 }
-                Approval::Local(expected_trust, expected_digest) => {
+                Approval::Local(expected_trust, expected_digest, expected_id) => {
+                    if expected_id.is_some_and(|eid| manifest.id != eid) {
+                        return Err("模型包标识与确认项不一致，请重新预览".into());
+                    }
                     if expected_digest != stamp {
                         return Err("所选文件已变化，请重新预览".into());
                     }
@@ -1108,7 +1150,10 @@ fn prepare_from_path(
             {
                 return Err("插件的官方签名、标识或版本与目录不符".into());
             }
-            Approval::Local(expected_trust, expected_digest) => {
+            Approval::Local(expected_trust, expected_digest, expected_id) => {
+                if expected_id.is_some_and(|eid| manifest.id != eid) {
+                    return Err("插件标识与确认项不一致，请重新预览".into());
+                }
                 if expected_digest != file_digest {
                     return Err("所选文件已变化，请重新预览".into());
                 }
@@ -1123,8 +1168,8 @@ fn prepare_from_path(
         install_from_directory_inner(
             InstallHome::Native(root),
             &dir,
-            matches!(approval, Approval::Local("unsigned" | "integrity-only", _)),
-            matches!(approval, Approval::Local("signed-untrusted", _)),
+            matches!(approval, Approval::Local("unsigned" | "integrity-only", _, _)),
+            matches!(approval, Approval::Local("signed-untrusted", _, _)),
             true,
         )?;
         Ok(None)
@@ -1198,6 +1243,7 @@ mod tests {
             file: file.clone(),
             digest: p.digest.clone(),
             trust: p.plugin.trust.clone(),
+            expected_id: Some(id.into()),
         };
         let bytes = fs::read(&file).unwrap();
         fs::write(&file, b"changed").unwrap();
@@ -1347,6 +1393,7 @@ mod tests {
                 file: archive,
                 digest,
                 trust,
+                expected_id: None,
             },
         )
         .unwrap()

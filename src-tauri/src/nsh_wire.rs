@@ -115,7 +115,7 @@ pub(crate) struct ExtensionModel {
     pub scenes: Vec<String>,
 }
 // 插件操作也使用独立的匿名管道，每个请求只返回一条结果。
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(crate) enum Packages {
     Scan,
     Catalog,
@@ -124,6 +124,8 @@ pub(crate) enum Packages {
         file: std::path::PathBuf,
         digest: String,
         trust: String,
+        #[serde(default)]
+        expected_id: Option<String>,
     },
     Official {
         id: String,
@@ -283,6 +285,8 @@ pub(crate) struct AcpProbeInfo {
 
 #[derive(Clone, Default, Debug, Serialize, Deserialize)]
 pub(crate) struct AcpPromptRequest {
+    #[serde(default)]
+    pub request_id: String,
     pub profile: AcpWireProfile,
     pub system_prompt: String,
     pub user_prompt: String,
@@ -321,7 +325,11 @@ pub(crate) struct AcpPermissionDecision {
 pub(crate) enum AcpDaemonInput {
     Prompt(AcpPromptRequest),
     Permission(AcpPermissionDecision),
-    Cancel,
+    Cancel {
+        #[serde(default)]
+        request_id: String,
+    },
+    CloseSession(String),
     SetKeepLoaded { id: String, keep_loaded: bool },
     Invalidate(String),
 }
@@ -724,6 +732,10 @@ pub(crate) enum Reply {
         session_id: Option<String>,
         #[serde(default)]
         cwd: Option<String>,
+        #[serde(default)]
+        prompt_tokens: Option<u64>,
+        #[serde(default)]
+        output_tokens: Option<u64>,
     },
     AcpToolStep {
         id: String,
@@ -734,6 +746,10 @@ pub(crate) enum Reply {
         request_id: String,
         title: String,
         detail: String,
+    },
+    AcpEvent {
+        request_id: String,
+        inner: Box<Reply>,
     },
     Ready,
     Interpreted(Interpreted),

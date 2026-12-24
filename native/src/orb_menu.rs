@@ -168,7 +168,7 @@ mod native_d2d {
                         crate::studio_window(s);
                     }
                     OrbMenuAction::DisableOrb => {
-                        if crate::orb::is_session_active() || s.busy.get_untracked().is_some() {
+                        if crate::orb::is_session_active() {
                             if VISIBLE.load(Ordering::Acquire) {
                                 host::post_if_started::<OrbMenuWindow>(Command::Update(view_for(
                                     s,
@@ -200,12 +200,15 @@ mod native_d2d {
                     p.orb.opacity,
                     p.orb.auto_enter,
                     p.execution,
+                    p.ui_locale.clone(),
+                    p.colors,
                 )
             })
         });
         effect(move || {
-            let (open, ..) = snapshot.get();
+            let (open, _, _, _, _, loc, _) = snapshot.get();
             if open && VISIBLE.load(Ordering::Acquire) {
+                crate::i18n::set_active(crate::i18n::resolve(&loc));
                 host::post_if_started::<OrbMenuWindow>(Command::Update(view_for(s, None)));
             }
         });

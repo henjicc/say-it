@@ -173,6 +173,10 @@ impl Panel {
         if s.preview || s.busy.get_untracked().is_some() {
             return;
         }
+        if crate::developer::is_dev_api_busy() {
+            s.message.set("开发接口正在运行测试，结束后再试".into());
+            return;
+        }
         let text = match self.source.get_untracked() {
             0 => STANDARD.to_owned(),
             1 => s.tools.latest.get_untracked(),

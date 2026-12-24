@@ -458,6 +458,8 @@ fn capabilities(s: Studio) -> View {
 fn acp_controls(s: Studio, pro: bool) -> View {
     let t = theme();
     let menu_open = signal(false);
+    let place_up = signal(false);
+    let cursor = signal(None::<usize>);
     let anchor = element_ref();
     let draft = signal(s.prefs.with_untracked(|p| p.assistant.acp_workspace_dir.clone()));
     effect(move || {
@@ -474,17 +476,55 @@ fn acp_controls(s: Studio, pro: bool) -> View {
                 .update(|p| p.assistant.acp_workspace_dir = trimmed.clone());
         }
     };
-    let close_menu = move || menu_open.set(false);
+    let close_menu = move || {
+        menu_open.set(false);
+        cursor.set(None);
+    };
+    let toggle_menu = move || {
+        if menu_open.get_untracked() {
+            close_menu();
+            return;
+        }
+        let cur = s.prefs.with_untracked(|p| p.assistant.acp_permission_mode);
+        cursor.set(AcpPermissionMode::ALL.iter().position(|&m| m == cur));
+        menu_open.set(true);
+        spawn(async move {
+            if let (Some(rect), Some(win)) = (
+                anchor.measure().await,
+                nsh_core::element::desktop::window_state(),
+            ) {
+                let below = (win.bounds.size.height.0
+                    - (rect.page.y.0 + rect.frame.size.height.0)
+                    - 16.)
+                    .max(0.);
+                let above = (rect.page.y.0 - 16.).max(0.);
+                place_up.try_set(below < 180. && above > below);
+            }
+        });
+    };
     let perm_row = row(
         "执行权限",
         view()
             .child(
-                action("执行权限", move || menu_open.update(|v| *v = !*v))
+                action("执行权限", toggle_menu)
                     .element_ref(&anchor)
+                    .role(AccessibilityRole::Combobox)
+                    .accessibility_state(move || AccessibilityState {
+                        expanded: Some(menu_open.get()),
+                        has_popup: true,
+                        ..Default::default()
+                    })
+                    .on_key_down(move |e: &KeyEvent| {
+                        if matches!(e.key.as_ref(), "ArrowDown" | "ArrowUp")
+                            && !menu_open.get_untracked()
+                        {
+                            toggle_menu();
+                        }
+                    })
                     .px(px(6.))
                     .mr(px(-6.))
                     .gap(px(6.))
-                    .hover(move |v| v.bg(rgb(t.surface)))
+                    .hover(move |v| v.bg(rgb(t.hover)))
                     .child(dynamic(move || {
                         line(
                             s.prefs.with(|p| p.assistant.acp_permission_mode.label()),
@@ -492,16 +532,73 @@ fn acp_controls(s: Studio, pro: bool) -> View {
                             t.muted,
                         )
                     }))
-                    .child(glyph(DOWN, t.muted, 14.)),
+                    .child(
+                        view()
+                            .transition_transform()
+                            .duration(duration(FAST))
+                            .rotate(move || deg(if menu_open.get() { 180. } else { 0. }))
+                            .child(glyph(DOWN, t.muted, 14.)),
+                    ),
             )
             .child(dynamic(move || {
                 if !menu_open.get() || outgoing() {
                     return view().into_element();
                 }
                 let current = s.prefs.with(|p| p.assistant.acp_permission_mode);
+                let count = AcpPermissionMode::ALL.len();
+                for (key, forward) in [("down", true), ("up", false)] {
+                    on_key_with(
+                        key,
+                        KeyOptions {
+                            when: nsh_core::keymap::When::Always,
+                            ..Default::default()
+                        },
+                        move |_| {
+                            if !menu_open.get_untracked() || count == 0 {
+                                return;
+                            }
+                            cursor.update(|c| {
+                                *c = Some(match (*c, forward) {
+                                    (None, true) => 0,
+                                    (None, false) => count - 1,
+                                    (Some(i), true) => (i + 1) % count,
+                                    (Some(i), false) => (i + count - 1) % count,
+                                });
+                            });
+                        },
+                    );
+                }
+                on_key_with(
+                    "enter",
+                    KeyOptions {
+                        when: nsh_core::keymap::When::Always,
+                        ..Default::default()
+                    },
+                    move |_| {
+                        if !menu_open.get_untracked() {
+                            return;
+                        }
+                        if let Some(i) = cursor.get_untracked()
+                            && let Some(&mode) = AcpPermissionMode::ALL.get(i)
+                        {
+                            close_menu();
+                            anchor.focus();
+                            if mode == AcpPermissionMode::Bypass
+                                && s.prefs.with_untracked(|p| {
+                                    p.assistant.acp_permission_mode != AcpPermissionMode::Bypass
+                                })
+                            {
+                                s.modal.set(Some(ACP_BYPASS));
+                                return;
+                            }
+                            s.prefs.update(|p| p.assistant.acp_permission_mode = mode);
+                        }
+                    },
+                );
+                let up = place_up.get();
                 overlay()
                     .anchor(&anchor)
-                    .placement(Placement::Bottom)
+                    .placement(if up { Placement::Top } else { Placement::Bottom })
                     .align(Align::End)
                     .offset(px(4.))
                     .margin(px(8.))
@@ -513,16 +610,19 @@ fn acp_controls(s: Studio, pro: bool) -> View {
                     })
                     .child(slide(
                         view()
+                            .role(AccessibilityRole::Listbox)
+                            .label(crate::i18n::t("执行权限").into_owned())
                             .rounded(px(8.))
                             .border_1()
                             .border_color(rgb(t.edge))
                             .bg(rgb(t.overlay))
                             .shadow(menu_shadow())
                             .p(px(4.))
-                            .children(AcpPermissionMode::ALL.into_iter().map(move |mode| {
+                            .children(AcpPermissionMode::ALL.into_iter().enumerate().map(move |(idx, mode)| {
                                 let selected = current == mode;
                                 action(mode.label(), move || {
                                     close_menu();
+                                    anchor.focus();
                                     if mode == AcpPermissionMode::Bypass
                                         && s.prefs.with_untracked(|p| {
                                             p.assistant.acp_permission_mode
@@ -534,10 +634,24 @@ fn acp_controls(s: Studio, pro: bool) -> View {
                                     }
                                     s.prefs.update(|p| p.assistant.acp_permission_mode = mode);
                                 })
+                                .role(AccessibilityRole::Option)
+                                .accessibility_state(AccessibilityState {
+                                    selected,
+                                    ..Default::default()
+                                })
                                 .h(px(30.))
                                 .px(px(8.))
                                 .justify_between()
-                                .when(selected, |v| v.bg(rgb(t.soft)))
+                                .bg(move || {
+                                    rgb(if selected {
+                                        t.soft
+                                    } else if cursor.get() == Some(idx) {
+                                        t.hover
+                                    } else {
+                                        t.overlay
+                                    })
+                                })
+                                .hover(move |v| v.bg(rgb(t.hover)))
                                 .child(line(
                                     mode.label(),
                                     13.,
@@ -545,7 +659,7 @@ fn acp_controls(s: Studio, pro: bool) -> View {
                                 ))
                                 .when(selected, |v| v.child(glyph(CHECK, t.accent, 14.)))
                             })),
-                        -4.,
+                        if up { 4. } else { -4. },
                         true,
                         140.,
                     ))

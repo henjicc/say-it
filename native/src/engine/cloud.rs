@@ -44,15 +44,62 @@ pub(crate) fn is_apple_speech_id(id: &str) -> bool {
 
 #[cfg(target_os = "macos")]
 pub(crate) fn apple_speech_runtime_available() -> bool {
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent()
-        && dir.join("sayit-apple-speech").is_file()
+    static CACHE: std::sync::OnceLock<Mutex<Option<(Instant, bool)>>> = std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock()
+        && let Some((at, ok)) = *guard
+        && at.elapsed() < Duration::from_secs(30)
     {
-        return true;
+        return ok;
     }
-    let dev = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../src-tauri/binaries/SayItAppleSpeech.app/Contents/MacOS/sayit-apple-speech");
-    dev.is_file()
+    let bundled = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|d| d.join("sayit-apple-speech")))
+        .filter(|p| p.is_file());
+    #[cfg(debug_assertions)]
+    let (helper, dev_bundle) = match bundled {
+        Some(p) => (Some(p), false),
+        None => {
+            let dev = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../src-tauri/binaries/SayItAppleSpeech.app/Contents/MacOS/sayit-apple-speech");
+            (dev.is_file().then_some(dev), true)
+        }
+    };
+    #[cfg(not(debug_assertions))]
+    let (helper, dev_bundle) = (bundled, false);
+
+    let ok = helper.is_some_and(|bin| {
+        let mut cmd = std::process::Command::new(bin);
+        if dev_bundle {
+            cmd.arg("--self-check");
+        } else {
+            cmd.args(["--probe", "--locale", ""]);
+        }
+        let Ok(out) = cmd.output() else {
+            return false;
+        };
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let parsed = stdout.lines().rev().find_map(|line| {
+            serde_json::from_str::<serde_json::Value>(line.trim()).ok()
+        });
+        let Some(v) = parsed else {
+            return false;
+        };
+        let identity_valid = v
+            .get("identityValid")
+            .or_else(|| v.get("identity_valid"))
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        let backend_nonempty = v
+            .get("backend")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty());
+        identity_valid && (dev_bundle || backend_nonempty)
+    });
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((Instant::now(), ok));
+    }
+    ok
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -137,6 +184,7 @@ pub(crate) struct Choice {
     pub(crate) model: String,
     pub(crate) extension: Option<(String, String)>,
     pub(crate) credential_provider: Option<String>,
+    pub(crate) config_provider: Option<String>,
     account: Option<String>,
     extra_accounts: Vec<(String, String)>,
     browser_session_account: Option<String>,
@@ -158,6 +206,7 @@ impl Choice {
             model: id.into(),
             extension: None,
             credential_provider: None,
+            config_provider: None,
             account: (provider != "apple-speech").then(|| account(provider)),
             extra_accounts: Vec::new(),
             browser_session_account: None,
@@ -226,7 +275,11 @@ impl Choice {
             .extension
             .as_ref()
             .map(|(id, _)| format!("plugin:{id}"))
-            .unwrap_or_else(|| self.provider.clone());
+            .unwrap_or_else(|| {
+                self.config_provider
+                    .clone()
+                    .unwrap_or_else(|| self.provider.clone())
+            });
         if let Some(map) = prefs.provider_config.get(&key) {
             merged.extend(map.clone());
         }
@@ -299,6 +352,7 @@ impl Preferences {
                         model: m.id.clone(),
                         extension: Some((ext.id.clone(), ext.digest.clone())),
                         credential_provider: ext.credential_provider.clone(),
+                        config_provider: None,
                         account: ext.account(),
                         extra_accounts: extra_accounts.clone(),
                         browser_session_account: ext
@@ -371,6 +425,69 @@ impl Preferences {
         }
         out
     }
+    pub(crate) fn custom_asr_choices(
+        &self,
+        usage: Recognition,
+    ) -> Vec<Choice> {
+        if self.execution == ExecutionMode::Local {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for cp in &self.custom_providers {
+            if cp.kind.starts_with("acp:") || cp.kind == "llm:custom" {
+                continue;
+            }
+            let Some(bpid) = builtin_asr_provider_for_adapter(cp.adapter()) else {
+                continue;
+            };
+            // 主内置 ID 已由 `offered_cloud_asr_models` 处理，此处专服务于多实例可选内置供应商。
+            if cp.id == bpid || !self.asr_keys.contains(&cp.id) {
+                continue;
+            }
+            let mut provider_models: Vec<&'static registry::ModelInfo> = models()
+                .filter(|m| {
+                    m.protocol != "builtin-macos-speech"
+                        && m.provider_id == bpid
+                        && scene_matches(&m.scenes, usage)
+                        && self
+                            .asr_visibility
+                            .get(&format!("{}:{}", cp.id, m.id))
+                            .copied()
+                            .or(m.shown_by_default)
+                            .unwrap_or(true)
+                })
+                .collect();
+            if usage == Recognition::Dictation {
+                let selected_id = self.selection.online_asr.get(&usage).map(String::as_str);
+                let has_rt = provider_models.iter().any(|m| m.category == "realtime");
+                if has_rt {
+                    provider_models.retain(|m| {
+                        m.category == "realtime"
+                            || selected_id
+                                == Some(format!("custom-asr:{}:{}", cp.id, m.id).as_str())
+                    });
+                }
+            }
+            for m in provider_models {
+                out.push(Choice {
+                    id: format!("custom-asr:{}:{}", cp.id, m.id),
+                    label: format!("{} · {}", m.label, cp.display_name),
+                    category: m.category.clone(),
+                    supports_alignment_timestamps: m.supports_alignment_timestamps,
+                    provider: m.provider_id.clone(),
+                    model: m.id.clone(),
+                    extension: None,
+                    credential_provider: None,
+                    config_provider: Some(cp.id.clone()),
+                    account: Some(account(&cp.id)),
+                    extra_accounts: Vec::new(),
+                    browser_session_account: None,
+                });
+            }
+        }
+        out
+    }
+
     /// 展示已保存的选择不需要凭据。任务执行仍必须通过 online_asr 校验。
     pub(crate) fn asr_label(&self, usage: Recognition) -> String {
         match self.online_asr(usage) {
@@ -382,6 +499,18 @@ impl Preferences {
                 };
                 if let Some(m) = models().find(|m| m.id == *id) {
                     return m.label.clone();
+                }
+                if let Some(rest) = id.strip_prefix("custom-asr:")
+                    && let Some((cid, mid)) = rest.split_once(':')
+                    && let Some(m) = models().find(|m| m.id == mid)
+                {
+                    let title = self
+                        .custom_providers
+                        .iter()
+                        .find(|c| c.id == cid)
+                        .map(|c| c.display_name.as_str())
+                        .unwrap_or(cid);
+                    return format!("{} · {title}", m.label);
                 }
                 self.extensions
                     .iter()
@@ -426,6 +555,11 @@ impl Preferences {
                         m.supports_alignment_timestamps,
                     )
                 })
+                .or_else(|| {
+                    self.custom_asr_choices(usage)
+                        .into_iter()
+                        .find(|c| c.id == *id)
+                })
                 .or_else(|| self.plugin_choices(Some(usage)).find(|m| m.id == *id))
                 .map(Some)
                 .ok_or("所选云端模型不可用，请检查密钥和模型显示设置");
@@ -437,6 +571,21 @@ impl Preferences {
             return Err("请先为此用途选择云端识别模型");
         }
         Ok(None)
+    }
+}
+
+pub(crate) fn builtin_asr_provider_for_adapter(adapter: &str) -> Option<&'static str> {
+    match adapter {
+        "bailian" => Some("bailian"),
+        "siliconflow" => Some("siliconflow"),
+        "volcengine" => Some("volcengine"),
+        "groq" => Some("llm-groq"),
+        "deepseek" => Some("llm-deepseek"),
+        "mimo" => Some("llm-mimo"),
+        "bigmodel" => Some("llm-bigmodel"),
+        "minimax" => Some("llm-minimax"),
+        "gemini" => Some("llm-gemini"),
+        _ => None,
     }
 }
 fn executable() -> Result<PathBuf, String> {
@@ -465,7 +614,7 @@ pub(crate) fn command() -> Result<Command, String> {
 
 pub(super) struct Process {
     task: &'static str,
-    child: Child,
+    child: Option<Child>,
     pub(super) input: Option<mpsc::SyncSender<Vec<u8>>>,
     pub(super) replies: mpsc::Receiver<Reply>,
     graceful_shutdown: bool,
@@ -475,20 +624,23 @@ impl Drop for Process {
         // 先关闭 stdin 写端触发子进程 EOF 取消与整棵孙进程树同步回收（尤其是 ACP npx/Agent），
         // 超出宽限后再强杀，避免直接 TerminateProcess 泄漏孤儿孙进程。
         self.input.take();
+        let Some(mut child) = self.child.take() else {
+            return;
+        };
         if self.graceful_shutdown {
             let deadline = Instant::now() + Duration::from_secs(4);
             while Instant::now() < deadline {
-                match self.child.try_wait() {
+                match child.try_wait() {
                     Ok(Some(_)) => return,
                     Ok(None) => std::thread::sleep(Duration::from_millis(25)),
                     Err(_) => break,
                 }
             }
         }
-        if let Err(e) = self.child.kill() {
+        if let Err(e) = child.kill() {
             eprintln!("停止服务进程失败：{e}")
         }
-        if let Err(e) = self.child.wait() {
+        if let Err(e) = child.wait() {
             eprintln!("等待服务进程退出失败：{e}")
         }
     }
@@ -532,13 +684,14 @@ impl Process {
         let (tx, replies) = mpsc::sync_channel(128);
         let mut process = Self {
             task,
-            child,
+            child: Some(child),
             input: Some(input),
             replies,
             graceful_shutdown,
         };
-        let mut writer = process.child.stdin.take().ok_or("无法打开服务输入")?;
-        let reader = process.child.stdout.take().ok_or("无法打开服务输出")?;
+        let child_ref = process.child.as_mut().ok_or("无法打开服务进程")?;
+        let mut writer = child_ref.stdin.take().ok_or("无法打开服务输入")?;
+        let reader = child_ref.stdout.take().ok_or("无法打开服务输出")?;
         std::thread::Builder::new()
             .name("sdk-write".into())
             .spawn(move || {
@@ -613,6 +766,16 @@ impl Process {
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
             }
         }
+    }
+    fn into_parts(
+        mut self,
+    ) -> Result<(Child, Option<mpsc::SyncSender<Vec<u8>>>, mpsc::Receiver<Reply>, bool), String> {
+        let child = self.child.take().ok_or("ACP 常驻通道初始化失败")?;
+        let input = self.input.take();
+        let (_, dummy_rx) = mpsc::sync_channel(1);
+        let replies = std::mem::replace(&mut self.replies, dummy_rx);
+        let graceful = self.graceful_shutdown;
+        Ok((child, input, replies, graceful))
     }
 }
 
@@ -781,6 +944,8 @@ pub(crate) struct AskStreamResult {
     pub output: String,
     pub acp_session_id: Option<String>,
     pub acp_cwd: Option<String>,
+    pub prompt_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
 }
 
 pub(crate) enum AskEvent {
@@ -826,12 +991,16 @@ pub(crate) fn sdk_llm_stream(
                 output,
                 session_id,
                 cwd,
+                prompt_tokens,
+                output_tokens,
                 ..
             } => {
                 return Ok(AskStreamResult {
                     output,
                     acp_session_id: session_id,
                     acp_cwd: cwd,
+                    prompt_tokens,
+                    output_tokens,
                 });
             }
             _ => return Err("无效的大模型流式响应".into()),
@@ -868,6 +1037,8 @@ pub(crate) fn plugin_llm_stream(
                 reasoning,
                 session_id,
                 cwd,
+                prompt_tokens,
+                output_tokens,
             } => {
                 if !saw_reasoning_delta && !reasoning.is_empty() {
                     on_event(AskEvent::Delta {
@@ -879,6 +1050,8 @@ pub(crate) fn plugin_llm_stream(
                     output,
                     acp_session_id: session_id,
                     acp_cwd: cwd,
+                    prompt_tokens,
+                    output_tokens,
                 });
             }
             _ => return Err("无效的插件大模型响应".into()),
@@ -886,50 +1059,182 @@ pub(crate) fn plugin_llm_stream(
     }
 }
 
-static ACP_DAEMON: std::sync::LazyLock<Mutex<Option<Process>>> =
-    std::sync::LazyLock::new(|| Mutex::new(None));
-/// 独立于流式读取锁的控制通道发送端，供 UI 线程随时下发 `SetKeepLoaded` / `Invalidate` / `Cancel` 而不死锁。
-static ACP_DAEMON_INPUT: std::sync::LazyLock<Mutex<Option<mpsc::SyncSender<Vec<u8>>>>> =
-    std::sync::LazyLock::new(|| Mutex::new(None));
-
-fn clear_acp_daemon_input() {
-    if let Ok(mut slot) = ACP_DAEMON_INPUT.lock() {
-        *slot = None;
+struct AcpDaemonChild {
+    child: Child,
+    graceful_shutdown: bool,
+}
+impl Drop for AcpDaemonChild {
+    fn drop(&mut self) {
+        if self.graceful_shutdown {
+            let deadline = Instant::now() + Duration::from_secs(4);
+            while Instant::now() < deadline {
+                match self.child.try_wait() {
+                    Ok(Some(_)) => return,
+                    Ok(None) => std::thread::sleep(Duration::from_millis(25)),
+                    Err(_) => break,
+                }
+            }
+        }
+        if let Err(e) = self.child.kill() {
+            eprintln!("停止服务进程失败：{e}")
+        }
+        if let Err(e) = self.child.wait() {
+            eprintln!("等待服务进程退出失败：{e}")
+        }
     }
 }
 
-fn send_acp_control(msg: &wire::AcpDaemonInput) {
-    if let Ok(slot) = ACP_DAEMON_INPUT.lock()
-        && let Some(tx) = slot.as_ref()
-        && let Ok(bytes) = serde_json::to_vec(msg)
-    {
-        let _ = tx.try_send(bytes);
-    }
+struct AcpMultiplexer {
+    input: Mutex<Option<mpsc::SyncSender<Vec<u8>>>>,
+    waiters: Arc<Mutex<std::collections::HashMap<String, mpsc::Sender<Reply>>>>,
+    child: Mutex<Option<AcpDaemonChild>>,
 }
 
-fn drop_acp_daemon(guard: &mut Option<Process>) {
-    // 必须先清除所有 `proc.input` 克隆（包括 `ACP_DAEMON_INPUT`），让 `sdk-write` 立即关闭 stdin EOF，
-    // 使 `acp_daemon_op` 同步执行 `shutdown_all_blocking()` 回收全部孙进程树。
-    clear_acp_daemon_input();
-    guard.take();
-}
-
-fn ensure_acp_daemon(guard: &mut Option<Process>) -> Result<&mut Process, String> {
-    if guard.is_none() {
+impl AcpMultiplexer {
+    fn spawn() -> Result<Arc<Self>, String> {
         let header = Process::encode(&wire::AcpRequest::Daemon)?;
         let process = Process::launch_with_grace("ACP Agent", header, true)?;
         let never = crate::cancellation::CancellationFlag::new(false);
         match process.next(&never, Instant::now() + Duration::from_secs(20))? {
-            Reply::Ready => {
-                if let Ok(mut slot) = ACP_DAEMON_INPUT.lock() {
-                    *slot = process.input.clone();
-                }
-                *guard = Some(process);
-            }
+            Reply::Ready => {}
             _ => return Err("ACP 常驻通道初始化失败".into()),
         }
+        let (child, input, replies, graceful_shutdown) = process.into_parts()?;
+        let waiters: Arc<Mutex<std::collections::HashMap<String, mpsc::Sender<Reply>>>> =
+            Arc::new(Mutex::new(std::collections::HashMap::new()));
+        let mux = Arc::new(Self {
+            input: Mutex::new(input),
+            waiters: waiters.clone(),
+            child: Mutex::new(Some(AcpDaemonChild {
+                child,
+                graceful_shutdown,
+            })),
+        });
+        let mux_weak = Arc::downgrade(&mux);
+        std::thread::Builder::new()
+            .name("acp-mux-read".into())
+            .spawn(move || {
+                for reply in replies {
+                    match reply {
+                        Reply::AcpEvent { request_id, inner } => {
+                            let target = waiters
+                                .lock()
+                                .ok()
+                                .and_then(|map| map.get(&request_id).cloned());
+                            if let Some(tx) = target {
+                                let _ = tx.send(*inner);
+                            }
+                        }
+                        Reply::Error(msg) => {
+                            let all: Vec<_> = waiters
+                                .lock()
+                                .map(|mut map| map.drain().map(|(_, tx)| tx).collect())
+                                .unwrap_or_default();
+                            for tx in all {
+                                let _ = tx.send(Reply::Error(msg.clone()));
+                            }
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+                if let Ok(mut map) = waiters.lock() {
+                    map.clear();
+                }
+                if let Some(live) = mux_weak.upgrade()
+                    && let Ok(mut slot) = ACP_DAEMON.lock()
+                    && slot.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &live))
+                {
+                    slot.take();
+                }
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(mux)
     }
-    Ok(guard.as_mut().expect("ACP daemon initialized"))
+
+    fn clone_input(&self) -> Option<mpsc::SyncSender<Vec<u8>>> {
+        self.input.lock().ok().and_then(|g| g.clone())
+    }
+
+    fn send_control(&self, msg: &wire::AcpDaemonInput) {
+        if let Some(tx) = self.clone_input()
+            && let Ok(bytes) = serde_json::to_vec(msg)
+        {
+            let _ = tx.try_send(bytes);
+        }
+    }
+
+    fn shutdown(&self) {
+        self.send_control(&wire::AcpDaemonInput::Cancel {
+            request_id: String::new(),
+        });
+        if let Ok(mut map) = self.waiters.lock() {
+            map.clear();
+        }
+        if let Ok(mut guard) = self.input.lock() {
+            guard.take();
+        }
+        if let Ok(mut guard) = self.child.lock() {
+            guard.take();
+        }
+    }
+}
+
+static ACP_DAEMON: std::sync::LazyLock<Mutex<Option<Arc<AcpMultiplexer>>>> =
+    std::sync::LazyLock::new(|| Mutex::new(None));
+static ACP_DAEMON_SPAWN: std::sync::LazyLock<Mutex<()>> =
+    std::sync::LazyLock::new(|| Mutex::new(()));
+
+fn ensure_acp_daemon() -> Result<Arc<AcpMultiplexer>, String> {
+    if let Some(mux) = ACP_DAEMON
+        .lock()
+        .map_err(|_| "ACP 常驻通道锁失败")?
+        .as_ref()
+        .filter(|m| m.clone_input().is_some())
+        .cloned()
+    {
+        return Ok(mux);
+    }
+    let _spawn_guard = ACP_DAEMON_SPAWN.lock().map_err(|_| "ACP 常驻通道锁失败")?;
+    if let Some(mux) = ACP_DAEMON
+        .lock()
+        .map_err(|_| "ACP 常驻通道锁失败")?
+        .as_ref()
+        .filter(|m| m.clone_input().is_some())
+        .cloned()
+    {
+        return Ok(mux);
+    }
+    // 启动与握手期间不持有 ACP_DAEMON 锁，防止 UI 线程控制调用（关闭会话/清理/退出）被阻塞。
+    let mux = AcpMultiplexer::spawn()?;
+    let mut guard = ACP_DAEMON.lock().map_err(|_| "ACP 常驻通道锁失败")?;
+    *guard = Some(mux.clone());
+    Ok(mux)
+}
+
+fn evict_acp_daemon(mux: &Arc<AcpMultiplexer>) {
+    let removed = ACP_DAEMON
+        .lock()
+        .ok()
+        .and_then(|mut guard| {
+            guard
+                .as_ref()
+                .is_some_and(|cur| Arc::ptr_eq(cur, mux))
+                .then(|| guard.take())
+                .flatten()
+        });
+    if let Some(dead) = removed {
+        let _ = std::thread::Builder::new()
+            .name("acp-evict".into())
+            .spawn(move || dead.shutdown());
+    }
+}
+
+fn send_acp_control(msg: &wire::AcpDaemonInput) {
+    let mux = ACP_DAEMON.lock().ok().and_then(|g| g.clone());
+    if let Some(mux) = mux {
+        mux.send_control(msg);
+    }
 }
 
 pub(crate) fn acp_set_keep_loaded(id: &str, keep_loaded: bool) {
@@ -943,25 +1248,23 @@ pub(crate) fn acp_invalidate_provider(id: &str) {
     send_acp_control(&wire::AcpDaemonInput::Invalidate(id.to_owned()));
 }
 
+pub(crate) fn acp_close_session(key: &str) {
+    if !key.trim().is_empty() {
+        send_acp_control(&wire::AcpDaemonInput::CloseSession(key.to_owned()));
+    }
+}
+
 pub(crate) fn acp_shutdown_daemon() {
-    send_acp_control(&wire::AcpDaemonInput::Cancel);
-    clear_acp_daemon_input();
-    // 尝试立即非阻塞回收；若流式轮次正在收尾，移交后台线程在释放锁后同步关闭，绝不阻塞 UI 线程。
-    if let Ok(mut guard) = ACP_DAEMON.try_lock() {
-        guard.take();
-    } else {
+    let removed = ACP_DAEMON.lock().ok().and_then(|mut g| g.take());
+    if let Some(mux) = removed {
         let _ = std::thread::Builder::new()
             .name("acp-shutdown".into())
-            .spawn(|| {
-                if let Ok(mut guard) = ACP_DAEMON.lock() {
-                    drop_acp_daemon(&mut guard);
-                }
-            });
+            .spawn(move || mux.shutdown());
     }
 }
 
 pub(crate) fn acp_prompt_stream(
-    request: wire::AcpPromptRequest,
+    mut request: wire::AcpPromptRequest,
     cancel: &crate::cancellation::CancellationFlag,
     permission_slot: Option<&Arc<Mutex<Option<mpsc::SyncSender<Vec<u8>>>>>>,
     mut on_event: impl FnMut(AskEvent),
@@ -969,30 +1272,23 @@ pub(crate) fn acp_prompt_stream(
     if cancel.load(Ordering::Acquire) {
         return Err("已取消处理".into());
     }
-    let keep_loaded = request.profile.keep_loaded;
-    let mut daemon_guard = ACP_DAEMON.lock().map_err(|_| "ACP 常驻通道锁失败")?;
-    if cancel.load(Ordering::Acquire) {
-        return Err("已取消处理".into());
+    if request.request_id.trim().is_empty() {
+        request.request_id = uuid::Uuid::new_v4().to_string();
     }
+    let req_id = request.request_id.clone();
     let payload = serde_json::to_vec(&wire::AcpDaemonInput::Prompt(request))
         .map_err(|_| "无法编码 ACP 对话请求")?;
-    let mut sent = false;
-    for _ in 0..2 {
-        if cancel.load(Ordering::Acquire) {
-            return Err("已取消处理".into());
-        }
-        let proc = ensure_acp_daemon(&mut daemon_guard)?;
-        on_event(AskEvent::Started);
-        if let Some(tx) = proc.input.as_ref()
-            && tx.send(payload.clone()).is_ok()
-        {
-            sent = true;
-            break;
-        }
-        drop_acp_daemon(&mut daemon_guard);
+
+    struct RemoveWaiter {
+        waiters: Arc<Mutex<std::collections::HashMap<String, mpsc::Sender<Reply>>>>,
+        req_id: String,
     }
-    if !sent {
-        return Err("ACP 常驻通道写入失败".into());
+    impl Drop for RemoveWaiter {
+        fn drop(&mut self) {
+            if let Ok(mut map) = self.waiters.lock() {
+                map.remove(&self.req_id);
+            }
+        }
     }
     struct ClearSlot<'a>(Option<&'a Arc<Mutex<Option<mpsc::SyncSender<Vec<u8>>>>>>);
     impl Drop for ClearSlot<'_> {
@@ -1004,74 +1300,103 @@ pub(crate) fn acp_prompt_stream(
             }
         }
     }
-    let mut reset_daemon = false;
-    let outcome = {
-        let proc = daemon_guard.as_ref().expect("ACP daemon live");
-        if let Some(slot) = permission_slot
-            && let Ok(mut guard) = slot.lock()
-        {
-            *guard = proc.input.clone();
+
+    let mut active_mux = None;
+    let mut active_rx = None;
+    let mut active_guard = None;
+    for _ in 0..2 {
+        if cancel.load(Ordering::Acquire) {
+            return Err("已取消处理".into());
         }
-        let _clear = ClearSlot(permission_slot);
-        let until = Instant::now() + Duration::from_secs(210);
-        loop {
-            match proc.next(cancel, until) {
-                Ok(Reply::LlmDelta { text, reasoning }) => {
-                    if !text.is_empty() || !reasoning.is_empty() {
-                        on_event(AskEvent::Delta { text, reasoning });
-                    }
+        let mux = ensure_acp_daemon()?;
+        let (tx, rx) = mpsc::channel::<Reply>();
+        if let Ok(mut map) = mux.waiters.lock() {
+            map.insert(req_id.clone(), tx);
+        }
+        let guard = RemoveWaiter {
+            waiters: mux.waiters.clone(),
+            req_id: req_id.clone(),
+        };
+        on_event(AskEvent::Started);
+        if let Some(input) = mux.clone_input()
+            && input.send(payload.clone()).is_ok()
+        {
+            active_mux = Some(mux);
+            active_rx = Some(rx);
+            active_guard = Some(guard);
+            break;
+        }
+        drop(guard);
+        evict_acp_daemon(&mux);
+    }
+    let (Some(mux), Some(rx), Some(_waiter_guard)) = (active_mux, active_rx, active_guard) else {
+        return Err("ACP 常驻通道写入失败".into());
+    };
+    if let Some(slot) = permission_slot
+        && let Ok(mut guard) = slot.lock()
+    {
+        *guard = mux.clone_input();
+    }
+    let _clear = ClearSlot(permission_slot);
+    let until = Instant::now() + Duration::from_secs(210);
+    loop {
+        if cancel.load(Ordering::Acquire) {
+            mux.send_control(&wire::AcpDaemonInput::Cancel {
+                request_id: req_id.clone(),
+            });
+            return Err("已取消ACP Agent".into());
+        }
+        if Instant::now() >= until {
+            mux.send_control(&wire::AcpDaemonInput::Cancel {
+                request_id: req_id.clone(),
+            });
+            return Err("云端ACP Agent超时".into());
+        }
+        match rx.recv_timeout(Duration::from_millis(50)) {
+            Ok(Reply::LlmDelta { text, reasoning }) => {
+                if !text.is_empty() || !reasoning.is_empty() {
+                    on_event(AskEvent::Delta { text, reasoning });
                 }
-                Ok(Reply::AcpToolStep { id, title, status }) => {
-                    on_event(AskEvent::ToolStep { id, title, status });
-                }
-                Ok(Reply::AcpPermissionRequest {
+            }
+            Ok(Reply::AcpToolStep { id, title, status }) => {
+                on_event(AskEvent::ToolStep { id, title, status });
+            }
+            Ok(Reply::AcpPermissionRequest {
+                request_id,
+                title,
+                detail,
+            }) => {
+                on_event(AskEvent::Permission {
                     request_id,
                     title,
                     detail,
-                }) => {
-                    on_event(AskEvent::Permission {
-                        request_id,
-                        title,
-                        detail,
-                    });
-                }
-                Ok(Reply::LlmDone {
-                    output,
-                    session_id,
-                    cwd,
-                    ..
-                }) => {
-                    break Ok(AskStreamResult {
-                        output,
-                        acp_session_id: session_id,
-                        acp_cwd: cwd,
-                    });
-                }
-                Ok(_) => {
-                    reset_daemon = true;
-                    break Err("无效的 ACP 对话响应".into());
-                }
-                Err(e) => {
-                    if cancel.load(Ordering::Acquire) {
-                        if let Some(tx) = proc.input.as_ref()
-                            && let Ok(bytes) = serde_json::to_vec(&wire::AcpDaemonInput::Cancel)
-                        {
-                            let _ = tx.try_send(bytes);
-                        }
-                        reset_daemon = true;
-                    } else if e.contains("进程已退出") || e.contains("超时") {
-                        reset_daemon = true;
-                    }
-                    break Err(e);
-                }
+                });
             }
+            Ok(Reply::LlmDone {
+                output,
+                session_id,
+                cwd,
+                prompt_tokens,
+                output_tokens,
+                ..
+            }) => {
+                return Ok(AskStreamResult {
+                    output,
+                    acp_session_id: session_id,
+                    acp_cwd: cwd,
+                    prompt_tokens,
+                    output_tokens,
+                });
+            }
+            Ok(Reply::Error(msg)) => return Err(msg),
+            Ok(_) => return Err("无效的 ACP 对话响应".into()),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                evict_acp_daemon(&mux);
+                return Err("云端ACP Agent进程已退出".into());
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
-    };
-    // `_clear` 已在上方作用域退出时清空 `permission_slot`，此时释放 daemon 才不会滞留 stdin 引用。
-    if reset_daemon || (!keep_loaded && outcome.is_err()) {
-        drop_acp_daemon(&mut daemon_guard);
     }
-    outcome
 }
 
 pub(crate) fn send_acp_permission(
@@ -1567,6 +1892,12 @@ impl BrowserLoginHandle {
         let _ = self.input.try_send(Vec::new());
     }
 
+    pub(crate) fn clear_browsing_data(&self) {
+        if self.is_alive() {
+            let _ = self.input.try_send(b"clear".to_vec());
+        }
+    }
+
     pub(crate) fn close_and_wait(&self) {
         self.request_close();
         if let Ok(mut guard) = self.process.lock() {
@@ -1589,6 +1920,7 @@ enum Input {
         hound::WavWriter<BufWriter<std::fs::File>>,
         Request,
     ),
+    DirectFile(Request),
 }
 const MAX_PREROLL_CHUNKS: usize = 240;
 const MAX_RECONNECT_ATTEMPTS: u32 = 6;
@@ -1763,19 +2095,24 @@ impl Session {
             .then(|| SilenceGate::for_job(job))
             .flatten();
         let input = if m.category == "file" {
-            let file = TemporaryFile::create_readable().map_err(|e| e.to_string())?;
-            req.audio = Some(file.readable_path().into());
-            let writer = hound::WavWriter::new(
-                BufWriter::new(file.writer().try_clone().map_err(|e| e.to_string())?),
-                hound::WavSpec {
-                    channels: 1,
-                    sample_rate: 16000,
-                    bits_per_sample: 16,
-                    sample_format: hound::SampleFormat::Int,
-                },
-            )
-            .map_err(|e| e.to_string())?;
-            Input::Wave(file, writer, req)
+            if let crate::engine::Source::File(path, _) = &job.source {
+                req.audio = Some(path.clone());
+                Input::DirectFile(req)
+            } else {
+                let file = TemporaryFile::create_readable().map_err(|e| e.to_string())?;
+                req.audio = Some(file.readable_path().into());
+                let writer = hound::WavWriter::new(
+                    BufWriter::new(file.writer().try_clone().map_err(|e| e.to_string())?),
+                    hound::WavSpec {
+                        channels: 1,
+                        sample_rate: 16000,
+                        bits_per_sample: 16,
+                        sample_format: hound::SampleFormat::Int,
+                    },
+                )
+                .map_err(|e| e.to_string())?;
+                Input::Wave(file, writer, req)
+            }
         } else if silence.is_some() {
             // 启用静音断流时初始处于 WaitingForVoice，检测到人声后再建连并回放预缓冲，避免空白期计费。
             Input::Live {
@@ -1957,6 +2294,7 @@ impl Session {
             return Err("已取消识别".into());
         }
         match &mut self.input {
+            Input::DirectFile(_) => {}
             Input::Wave(_, writer, _) => {
                 for &s in pcm {
                     writer.write_sample(sample(s)).map_err(|e| e.to_string())?
@@ -2103,10 +2441,11 @@ impl Session {
         if self.cancel.load(Ordering::Acquire) {
             return Err("已取消识别".into());
         }
-        if elapsed == 0 {
+        if elapsed == 0 && !matches!(self.input, Input::DirectFile(_)) {
             return Err("没有可识别的音频".into());
         }
         let (proc, _file, timeout) = match self.input {
+            Input::DirectFile(req) => (Process::start(req)?, None, 1810),
             Input::Wave(file, writer, req) => {
                 writer.finalize().map_err(|e| e.to_string())?;
                 (Process::start(req)?, Some(file), 1810)
@@ -2264,11 +2603,43 @@ impl Preferences {
         }
         self.service(task).map(crate::application::Service::title)
     }
-    // 升级时保留字幕的本地选择，不能把旧助手的手动提交权限用于实时字幕。
+    // 实时字幕翻译路由：纯本地固定本地模型；纯云端固定云端模型；
+    // 自定义模式下优先显式本地 `caption_model` 或共享翻译路由，未单独配置且已有默认大模型时跟随默认大模型，
+    // 仅当旧助手写入独立 `"翻译"` 路由且未开启共享时保留升级保护不擅自走云端字幕。
     pub(crate) fn cloud_captions(&self) -> bool {
-        self.selection.shared_translation
-            && self.uses_service(Task::Translate)
-            && self.selection.routes.contains_key(Task::Translate.usage())
+        match self.execution {
+            ExecutionMode::Local => false,
+            ExecutionMode::Cloud => true,
+            ExecutionMode::Custom => {
+                if self.selection.caption_model.is_some() {
+                    return false;
+                }
+                if self.selection.shared_translation {
+                    return self.uses_service(Task::Translate);
+                }
+                !self.selection.routes.contains_key(Task::Translate.usage())
+                    && self.default_service().is_some()
+            }
+        }
+    }
+    pub(crate) fn caption_translation_is_acp(&self) -> bool {
+        if self.uses_service(Task::Translate) {
+            self.is_acp_route(Task::Translate)
+        } else if self.cloud_captions() {
+            self.default_service()
+                .is_some_and(|s| s.endpoint.starts_with("acp:"))
+        } else {
+            false
+        }
+    }
+    pub(crate) fn caption_translation_service(&self) -> Option<&crate::application::Service> {
+        if self.uses_service(Task::Translate) {
+            self.service(Task::Translate)
+        } else if self.cloud_captions() {
+            self.default_service()
+        } else {
+            None
+        }
     }
     pub(crate) fn languages(&self, captions: bool) -> &crate::templates::Languages {
         if captions {
@@ -2301,12 +2672,19 @@ impl Preferences {
     }
     pub(crate) fn check_translation(&self, captions: bool) -> Result<(), &'static str> {
         let cloud = self.translation_online(captions);
-        if captions && cloud && self.dedicated_translation().is_none() && self.is_acp_route(Task::Translate) {
+        if captions
+            && cloud
+            && self.dedicated_translation().is_none()
+            && self.caption_translation_is_acp()
+        {
             return Err("实时字幕翻译不支持 Agent（ACP），请在设置中改选云端或本地大模型");
         }
-        if (cloud && self.online_label(Task::Translate).is_none())
-            || (!cloud && self.execution == ExecutionMode::Cloud)
-        {
+        let cloud_ready = if captions {
+            self.dedicated_translation().is_some() || self.caption_translation_service().is_some()
+        } else {
+            self.online_label(Task::Translate).is_some()
+        };
+        if (cloud && !cloud_ready) || (!cloud && self.execution == ExecutionMode::Cloud) {
             return Err("请先选择可用的翻译模型");
         }
         let pair = self.languages(captions);
@@ -2402,10 +2780,18 @@ impl<'a> Translator<'a> {
     ) -> Result<Self, String> {
         let p = &job.settings;
         let captions = job.page == Page::Captions;
-        if captions && p.dedicated_translation().is_none() && p.is_acp_route(Task::Translate) {
+        if captions
+            && p.dedicated_translation().is_none()
+            && p.caption_translation_is_acp()
+        {
             return Err("实时字幕翻译不支持 Agent（ACP），请在设置中改选云端或本地大模型".into());
         }
-        if p.dedicated_translation().is_none() && p.service(Task::Translate).is_none() {
+        let target_svc = if captions {
+            p.caption_translation_service()
+        } else {
+            p.service(Task::Translate)
+        };
+        if p.dedicated_translation().is_none() && target_svc.is_none() {
             return Err("请先选择可用的翻译模型".into());
         }
         let supported = p.translation_targets(captions);
@@ -2454,7 +2840,7 @@ impl<'a> Translator<'a> {
             }
             return Ok(Self::Sdk(worker));
         }
-        let service = p.service(Task::Translate).ok_or("请先选择翻译服务")?;
+        let service = target_svc.ok_or("请先选择翻译服务")?;
         Ok(Self::Service(
             service,
             p,

@@ -373,6 +373,7 @@ fn Preview() -> impl IntoElement {
             s.downloads.active.set(vec![packs::Progress {
                 pack,
                 bytes: (pack.size() as f32 * frame().unwrap_or(50.) / 100.) as u64,
+                total: pack.size(),
                 command: packs::Command::Run,
             }]);
         }

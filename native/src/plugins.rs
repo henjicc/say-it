@@ -98,11 +98,22 @@ fn action_label(code: &str) -> Option<&'static str> {
     }
 }
 
+fn ensure_online_plugin_action_allowed(s: Studio, action: &str) -> Result<(), String> {
+    if action != "clearSession"
+        && s.prefs
+            .with_untracked(|p| p.execution == crate::application::ExecutionMode::Local)
+    {
+        return Err("当前为纯本地模式，已禁止插件联网操作。如需使用请先切换至自定义或纯云端模式。".into());
+    }
+    Ok(())
+}
+
 fn build_action_op(
     s: Studio,
     ext: &cloud::wire::Extension,
     action: String,
 ) -> Result<Packages, String> {
+    ensure_online_plugin_action_allowed(s, &action)?;
     let mut config = serde_json::Map::new();
     s.prefs.with_untracked(|p| {
         if let Some(base) = ext.credential_provider.as_deref()
@@ -180,6 +191,8 @@ pub struct Manager {
     login_open_for: Signal<Option<String>>,
     pub busy: Signal<bool>,
     modal_installing: Signal<bool>,
+    last_install_error: Signal<Option<String>>,
+    manual_scan: Stored<bool>,
     status: Signal<&'static str>,
     pub(crate) active: Signal<String>,
     tx: Stored<mpsc::UnboundedSender<Packages>>,
@@ -211,6 +224,8 @@ impl Manager {
             login_open_for: signal(None),
             busy: signal(false),
             modal_installing: signal(false),
+            last_install_error: signal(None),
+            manual_scan: stored(false),
             status: signal(""),
             active: signal(String::new()),
             tx: stored(tx),
@@ -253,17 +268,31 @@ impl Manager {
     }
 
     pub async fn close_login_and_wait(self, only_for: Option<&str>) {
+        self.close_login_and_wait_opts(only_for, false).await;
+    }
+
+    pub async fn close_login_and_wait_opts(self, only_for: Option<&str>, clear_data: bool) {
         let slot = self.login_session.get();
         if let Some(handle) = Self::take_matching_login(&slot, only_for) {
             self.login_gen.with(|g| *g = g.wrapping_add(1));
             self.login_open_for.try_set(None);
-            let _ = nsh_core::element::blocking(move || handle.close_and_wait()).await;
+            let _ = nsh_core::element::blocking(move || {
+                if clear_data {
+                    handle.clear_browsing_data();
+                }
+                handle.close_and_wait();
+            })
+            .await;
         } else if only_for.is_none() {
             self.login_open_for.try_set(None);
         }
     }
 
     fn open_login(self, s: Studio, ext: cloud::wire::Extension) {
+        if let Err(err) = ensure_online_plugin_action_allowed(s, "openLogin") {
+            s.message.set(err);
+            return;
+        }
         if s.preview {
             s.message.set("预览模式不打开真实插件登录窗口".into());
             return;
@@ -364,6 +393,10 @@ impl Manager {
     }
 
     fn sync_session(self, s: Studio, ext: cloud::wire::Extension) {
+        if let Err(err) = ensure_online_plugin_action_allowed(s, "syncSession") {
+            s.message.set(err);
+            return;
+        }
         if s.preview {
             s.message.set("预览模式不读取真实浏览器 Cookie".into());
             return;
@@ -438,8 +471,8 @@ impl Manager {
         self.active.set(ext.id.clone());
         self.status.set("正在清除登录会话…");
         spawn(async move {
-            // 必须先等待 WebView2 进程完全退出再清理 plugin-webviews 目录，避免 Windows 文件锁冲突。
-            self.close_login_and_wait(Some(&ext.id)).await;
+            // 必须先清理浏览数据并等待登录 WebView 进程完全退出，再清理 plugin-webviews 目录。
+            self.close_login_and_wait_opts(Some(&ext.id), true).await;
             let op = build_action_op(s, &ext, "clearSession".into());
             let action_res = match op {
                 Ok(pkg) => nsh_core::element::blocking(move || request(pkg, None))
@@ -684,7 +717,9 @@ impl Manager {
     async fn handle(self, s: Studio, op: Packages) {
         let mut id = String::new();
         let mut removed_id: Option<String> = None;
+        let is_scan_op = matches!(op, Packages::Scan);
         let is_install_op = matches!(op, Packages::Install { .. } | Packages::Official { .. });
+        self.last_install_error.set(None);
         let prev_ids: std::collections::HashSet<String> = if is_install_op {
             self.installed
                 .with_untracked(|items| items.iter().map(|p| p.id.clone()).collect())
@@ -694,8 +729,11 @@ impl Manager {
         let label = match &op {
             Packages::Scan => "正在扫描…",
             Packages::Inspect(_) => "正在校验插件包…",
-            Packages::Install { .. } => {
+            Packages::Install { expected_id, .. } => {
                 self.close_login_and_wait(None).await;
+                if let Some(eid) = expected_id {
+                    id = eid.clone();
+                }
                 "正在安装…"
             }
             Packages::Official { id: key, .. } => {
@@ -716,7 +754,7 @@ impl Manager {
                 "正在更新插件状态…"
             }
             Packages::Remove { id: key, .. } => {
-                self.close_login_and_wait(Some(key)).await;
+                self.close_login_and_wait_opts(Some(key), true).await;
                 removed_id = Some(key.clone());
                 id = key.clone();
                 "正在卸载…"
@@ -789,8 +827,20 @@ impl Manager {
                         }
                     })
                     .flatten();
+                let installed_count = list.len();
+                let scan_err_count = errors.len();
                 self.installed.set(list);
                 self.errors.set(errors);
+                if is_scan_op && self.manual_scan.replace(false) {
+                    if scan_err_count > 0 {
+                        s.message.set(format!(
+                            "已重新扫描插件（发现 {installed_count} 个，{scan_err_count} 项存在问题）"
+                        ));
+                    } else {
+                        s.message
+                            .set(format!("已重新扫描插件（共 {installed_count} 个已安装）"));
+                    }
+                }
                 if newly_installed_interpret && s.try_go(Page::Assistant) {
                     s.tab.set(3);
                     s.message
@@ -802,22 +852,17 @@ impl Manager {
                     } else if let Some(ext) = plugin.extension.as_ref().filter(|_| plugin.enabled) {
                         let missing_cred_route = s.prefs.with_untracked(|prefs| {
                             if let Some(base_id) = ext.credential_provider.as_deref() {
-                                if prefs.asr_keys.contains(base_id) {
+                                if ext.all_keys_saved(&prefs.asr_keys) {
                                     None
                                 } else {
                                     cloud::PROVIDERS
                                         .iter()
                                         .position(|(k, _)| *k == base_id)
                                         .map(|i| (crate::provider::FIRST + i, None))
+                                        .or(Some((TAB, Some(format!("plugin:{}", plugin.id)))))
                                 }
                             } else {
-                                let missing_secret = ext
-                                    .secret_field_keys()
-                                    .iter()
-                                    .any(|k| !prefs.asr_keys.contains(&ext.credential_id_for(k)));
-                                let missing_session = ext.browser_session
-                                    && !prefs.asr_keys.contains(&ext.session_credential_id());
-                                if missing_secret || missing_session {
+                                if !ext.all_keys_saved(&prefs.asr_keys) {
                                     Some((TAB, Some(format!("plugin:{}", plugin.id))))
                                 } else {
                                     None
@@ -931,6 +976,8 @@ impl Manager {
             }) => {
                 s.data_root_rev.update(|v| *v = v.wrapping_add(1));
                 s.downloads.refresh_extra_installed();
+                let prefs = s.prefs.get_untracked();
+                s.installed.set(engine::Models::detect(&prefs));
                 let display = if name.trim().is_empty() { id.as_str() } else { name.as_str() };
                 if missing_download
                     && let Some(raw) = manifest_json.as_deref()
@@ -946,10 +993,15 @@ impl Manager {
                         s.downloads
                             .install_verified_extra(parsed, raw.to_owned());
                     }
-                    s.tab.set(1);
+                    if s.try_go(Page::Models) {
+                        s.tab.set(1);
+                    }
                     s.message
                         .set(format!("已安装 {display}，正在下载缺失的权重文件…"));
                 } else {
+                    if s.try_go(Page::Models) {
+                        s.tab.set(1);
+                    }
                     s.message.set(format!(
                         "已安装离线模型包 {display} {}",
                         version_label(&version)
@@ -977,6 +1029,12 @@ impl Manager {
             }
 
             Err(e) => {
+                if is_scan_op {
+                    self.manual_scan.replace(false);
+                }
+                if is_install_op {
+                    self.last_install_error.set(Some(e.clone()));
+                }
                 s.message.set(e.clone());
                 self.errors.set(vec![e]);
             }
@@ -1054,18 +1112,42 @@ pub fn install_package_button(s: Studio, primary: bool) -> View {
 pub fn actions(s: Studio) -> View {
     let manager = s.plugins;
     let disabled = move || manager.busy.get() || s.busy.get().is_some();
+    let scanning = move || manager.busy.get() && manager.status.get() == "正在扫描…";
     view()
         .flex_row()
         .items_center()
         .gap(px(8.))
-        .child(
-            button("重新扫描", false, move || {
-                manager.refresh_catalog(s);
-                manager.dispatch(Packages::Scan)
-            })
-            .disabled(disabled),
-        )
+        .child(dynamic(move || {
+            button(
+                if scanning() { "扫描中…" } else { "重新扫描" },
+                false,
+                move || {
+                    manager.manual_scan.replace(true);
+                    manager.refresh_catalog(s);
+                    manager.dispatch(Packages::Scan)
+                },
+            )
+            .disabled(disabled)
+        }))
         .child(install_package_button(s, true))
+}
+
+fn permission_label(code: &str) -> &str {
+    match code {
+        "network" => "网络",
+        "localNetwork" => "本机网络",
+        "browserSession" => "浏览器会话",
+        "cookies" => "Cookie",
+        _ => code,
+    }
+}
+
+fn format_permissions(perms: &[String]) -> String {
+    perms
+        .iter()
+        .map(|code| crate::i18n::t(permission_label(code)).into_owned())
+        .collect::<Vec<_>>()
+        .join("、")
 }
 
 fn capability(code: &str) -> &str {
@@ -1095,13 +1177,19 @@ fn item(s: Studio, plugin: Connector, installed: bool, update: Option<Connector>
     let key = plugin.id.clone();
     let active = move || manager.active.with(|v| *v == key);
     let disabled = move || manager.busy.get() || s.busy.get().is_some();
-    let standalone_id = installed
+    let configure_target = installed
         .then(|| {
-            plugin
-                .extension
-                .as_ref()
-                .filter(|e| e.credential_provider.is_none())
-                .map(|e| format!("plugin:{}", e.id))
+            plugin.extension.as_ref().map(|e| {
+                if let Some(base_id) = e.credential_provider.as_deref()
+                    && let Some(idx) = cloud::PROVIDERS.iter().position(|(k, _)| *k == base_id)
+                    && e.config_fields.iter().all(|f| f.secret || f.key == "model")
+                    && e.actions.is_empty()
+                {
+                    (crate::provider::FIRST + idx, None)
+                } else {
+                    (TAB, Some(format!("plugin:{}", e.id)))
+                }
+            })
         })
         .flatten();
     let info = view()
@@ -1146,7 +1234,7 @@ fn item(s: Studio, plugin: Connector, installed: bool, update: Option<Connector>
         })
         .when(!plugin.permissions.is_empty(), |v| {
             v.child(line(
-                format!("权限：{}", plugin.permissions.join("、")),
+                format!("权限：{}", format_permissions(&plugin.permissions)),
                 12.,
                 t.faint,
             ))
@@ -1186,12 +1274,15 @@ fn item(s: Studio, plugin: Connector, installed: bool, update: Option<Connector>
                 .items_center()
                 .gap(px(8.))
                 .child(info)
-                .when_some(standalone_id.filter(|_| !installed || current.enabled), |v, key_cfg| {
-                    v.child(secondary("配置", move || {
-                        s.active_custom_provider.set(Some(key_cfg.clone()));
-                        s.tab.set(TAB);
-                    }))
-                })
+                .when_some(
+                    configure_target.filter(|_| !installed || current.enabled),
+                    |v, (target_tab, key_cfg)| {
+                        v.child(secondary("配置", move || {
+                            s.active_custom_provider.set(key_cfg.clone());
+                            s.tab.set(target_tab);
+                        }))
+                    },
+                )
                 .when_some(update, |v, next| v.child(install(next, "更新")))
                 .when(!installed, |v| v.child(install(plugin.clone(), "安装")))
                 .when(installed, |v| {
@@ -1563,7 +1654,7 @@ fn standalone_plugin_view(s: Studio, plugin_id: String) -> View {
                             .child(line(version_label(&plugin.version), 12., t.faint))
                             .when(!plugin.permissions.is_empty(), |v| {
                                 v.child(line(
-                                    format!("权限：{}", plugin.permissions.join("、")),
+                                    format!("权限：{}", format_permissions(&plugin.permissions)),
                                     12.,
                                     t.faint,
                                 ))
@@ -1613,7 +1704,48 @@ fn standalone_plugin_view(s: Studio, plugin_id: String) -> View {
             return body.child(line("启用该插件后可配置密钥与模型", 12.5, t.subtle));
         };
         let config_key = format!("plugin:{}", ext.id);
-        if !ext.config_fields.is_empty() {
+        if let Some(base_id) = ext.credential_provider.as_deref() {
+            let base_name = cloud::PROVIDERS
+                .iter()
+                .find(|(key, _)| *key == base_id)
+                .map_or(base_id, |(_, name)| *name);
+            let target_tab = cloud::PROVIDERS
+                .iter()
+                .position(|(key, _)| *key == base_id)
+                .map(|idx| crate::provider::FIRST + idx);
+            body = body.child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(line(format!("使用{base_name}已保存的密钥"), 12.5, t.muted))
+                    .when_some(target_tab, |v, tab_idx| {
+                        v.child(secondary("前往配置密钥", move || {
+                            s.active_custom_provider.set(None);
+                            s.tab.set(tab_idx);
+                        }))
+                    }),
+            );
+            for field in &ext.config_fields {
+                if field.secret || field.key == "model" {
+                    continue;
+                }
+                let label = if field.label.trim().is_empty() {
+                    field.key.clone()
+                } else {
+                    field.label.clone()
+                };
+                body = body.child(crate::provider::config_field(
+                    s,
+                    config_key.clone(),
+                    field.key.clone(),
+                    label,
+                    field.field_type.clone(),
+                    String::new(),
+                ));
+            }
+        } else if !ext.config_fields.is_empty() {
             for field in &ext.config_fields {
                 if field.key == "model" {
                     continue;
@@ -2312,11 +2444,12 @@ pub fn dialog(s: Studio) -> View {
                     "安装"
                 },
                 SubmitAction::LocalModelInstall {
-                    id,
+                    id: id.clone(),
                     pkg: Packages::Install {
                         file,
                         digest,
                         trust: pack_trust,
+                        expected_id: Some(id),
                     },
                 },
                 consent,
@@ -2393,7 +2526,7 @@ pub fn dialog(s: Studio) -> View {
                     )
                 }),
                 (!inspection.permissions.is_empty())
-                    .then(|| format!("权限：{}", inspection.permissions.join("、"))),
+                    .then(|| format!("权限：{}", format_permissions(&inspection.permissions))),
                 (!p.hosts.is_empty()).then(|| format!("访问域名：{}", p.hosts.join("、"))),
                 inspection
                     .credential_provider
@@ -2425,6 +2558,7 @@ pub fn dialog(s: Studio) -> View {
                     file,
                     digest: inspection.digest,
                     trust: p.trust,
+                    expected_id: Some(p.id),
                 }),
                 consent,
                 false,
@@ -2435,7 +2569,9 @@ pub fn dialog(s: Studio) -> View {
     let model = matches!(action_to_run, SubmitAction::Model(_));
     let op = stored(Some(action_to_run));
     let installing = manager.modal_installing;
+    let failed_error: Signal<Option<String>> = signal(None);
     installing.set(false);
+    manager.last_install_error.set(None);
     cleanup(move || {
         installing.try_set(false);
     });
@@ -2449,11 +2585,31 @@ pub fn dialog(s: Studio) -> View {
             saw_busy.replace(true);
         } else if saw_busy.get() {
             installing.set(false);
-            close();
+            saw_busy.replace(false);
+            if let Some(err) = manager.last_install_error.get_untracked() {
+                failed_error.set(Some(err));
+            } else {
+                close();
+            }
         }
     });
     let submit = move || {
-        if let Some(pending_op) = op.replace(None) {
+        failed_error.set(None);
+        manager.last_install_error.set(None);
+        let action_opt = op.with(|slot| match slot.as_ref() {
+            Some(SubmitAction::Ready(pkg)) if matches!(pkg, Packages::Install { .. }) => {
+                Some(SubmitAction::Ready(pkg.clone()))
+            }
+            Some(SubmitAction::LocalModelInstall { id, pkg }) => {
+                Some(SubmitAction::LocalModelInstall {
+                    id: id.clone(),
+                    pkg: pkg.clone(),
+                })
+            }
+            _ => None,
+        });
+        let action_to_dispatch = action_opt.or_else(|| op.replace(None));
+        if let Some(pending_op) = action_to_dispatch {
             if !s.preview {
                 match pending_op {
                     SubmitAction::Model(verified) => {
@@ -2468,7 +2624,9 @@ pub fn dialog(s: Studio) -> View {
                                 s.downloads.install_verified_extra(manifest, raw_json)
                             }
                         }
-                        s.tab.set(1);
+                        if s.try_go(Page::Models) {
+                            s.tab.set(1);
+                        }
                     }
                     SubmitAction::Ready(pkg) => {
                         let keep_open = matches!(pkg, Packages::Install { .. });
@@ -2476,7 +2634,7 @@ pub fn dialog(s: Studio) -> View {
                             installing.set(true);
                             if !manager.try_dispatch(pkg) {
                                 installing.set(false);
-                                s.message.set("插件管理正忙，请稍后重试安装。".into());
+                                failed_error.set(Some("插件管理正忙，请稍后重试安装。".into()));
                             }
                         } else {
                             close();
@@ -2504,13 +2662,14 @@ pub fn dialog(s: Studio) -> View {
                                 if s.exiting.get() || !mgr.try_dispatch(pkg) {
                                     installing.try_set(false);
                                     if !s.exiting.get() {
-                                        s.message.try_set("插件管理正忙，请稍后重试安装。".into());
+                                        let _ = failed_error
+                                            .try_set(Some("插件管理正忙，请稍后重试安装。".into()));
                                     }
                                 }
                             });
                         } else if !manager.try_dispatch(pkg) {
                             installing.set(false);
-                            s.message.set("插件管理正忙，请稍后重试安装。".into());
+                            failed_error.set(Some("插件管理正忙，请稍后重试安装。".into()));
                         }
                     }
                     SubmitAction::DeferredAction(ext, act) if act == "openLogin" => {
@@ -2574,6 +2733,11 @@ pub fn dialog(s: Studio) -> View {
             .child(line(msg, 12.5, t.accent))
             .into_element()
     }))
+    .child(dynamic(move || {
+        view().when_some(failed_error.get(), |v, err| {
+            v.child(line(err, 12.5, t.err).py(px(2.)))
+        })
+    }))
     .child(if remove || danger {
         footer
             .child(danger_hover_button(label, submit).disabled(disabled))
@@ -2581,6 +2745,13 @@ pub fn dialog(s: Studio) -> View {
     } else {
         footer
             .child(secondary("取消", close).disabled(move || installing.get()))
-            .child(button(label, true, submit).disabled(disabled))
+            .child(dynamic(move || {
+                let btn_lbl = if failed_error.with(Option::is_some) {
+                    "重试安装"
+                } else {
+                    label
+                };
+                button(btn_lbl, true, submit).disabled(disabled)
+            }))
     })
 }

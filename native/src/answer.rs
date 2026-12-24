@@ -266,6 +266,333 @@ pub struct Session {
     speech: Option<crate::cancellation::CancelOnDrop>,
     speaker: std::sync::Arc<std::sync::Mutex<()>>,
 }
+fn close_acp_session_key(session_id: &str) {
+    let trimmed = session_id.trim();
+    if !trimmed.is_empty() {
+        crate::engine::cloud::acp_close_session(&format!("ask:{trimmed}"));
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum AssistantOpenTarget {
+    Url(String),
+    LocalPath {
+        path: std::path::PathBuf,
+        reveal_only: bool,
+    },
+}
+
+fn validate_http_external_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err("仅支持打开合法的 http 或 https 链接".into());
+    }
+    let parsed = reqwest::Url::parse(trimmed)
+        .map_err(|_| "仅支持打开合法的 http 或 https 链接".to_owned())?;
+    if !matches!(parsed.scheme(), "https" | "http") || parsed.host_str().is_none() {
+        return Err("仅支持打开 http 或 https 链接".into());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("仅支持打开安全的网页链接".into());
+    }
+    Ok(parsed.into())
+}
+
+fn is_unc_or_device_str(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    bytes.len() >= 2 && matches!(bytes[0], b'\\' | b'/') && matches!(bytes[1], b'\\' | b'/')
+}
+
+fn is_unc_or_device_path(path: &std::path::Path) -> bool {
+    if is_unc_or_device_str(&path.to_string_lossy()) {
+        return true;
+    }
+    matches!(
+        path.components().next(),
+        Some(std::path::Component::Prefix(prefix))
+            if matches!(
+                prefix.kind(),
+                std::path::Prefix::UNC(..)
+                    | std::path::Prefix::VerbatimUNC(..)
+                    | std::path::Prefix::DeviceNS(..)
+            )
+    )
+}
+
+fn is_windows_drive_path(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/')
+}
+
+fn is_safe_relative_subpath(raw: &str) -> bool {
+    if raw.is_empty() || is_unc_or_device_str(raw) || is_windows_drive_path(raw) {
+        return false;
+    }
+    if raw.starts_with(['/', '\\']) {
+        return false;
+    }
+    !matches!(
+        std::path::Path::new(raw).components().next(),
+        Some(std::path::Component::Prefix(_) | std::path::Component::RootDir)
+    )
+}
+
+fn has_non_drive_url_scheme(s: &str) -> bool {
+    let Some(colon) = s.find(':') else {
+        return false;
+    };
+    if colon < 2 {
+        return false;
+    }
+    let scheme = &s[..colon];
+    scheme.as_bytes()[0].is_ascii_alphabetic()
+        && scheme
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+}
+
+fn strip_path_line_anchor(raw: &str) -> &str {
+    let without_hash = match raw.rfind('#') {
+        Some(idx)
+            if raw[idx + 1..].starts_with(['L', 'l'])
+                || raw[idx + 1..].chars().all(|c| c.is_ascii_digit() || c == '-') =>
+        {
+            &raw[..idx]
+        }
+        _ => raw,
+    };
+    let min_colon = if is_windows_drive_path(without_hash) { 2 } else { 0 };
+    let mut cur = without_hash;
+    for _ in 0..2 {
+        let Some(idx) = cur.rfind(':') else {
+            break;
+        };
+        if idx <= min_colon {
+            break;
+        }
+        let suffix = &cur[idx + 1..];
+        if !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()) {
+            cur = &cur[..idx];
+        } else {
+            break;
+        }
+    }
+    cur
+}
+
+fn expand_home_path(raw: &str) -> Option<std::path::PathBuf> {
+    let rest = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\"))?;
+    if !is_safe_relative_subpath(rest) {
+        return None;
+    }
+    let home = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(std::path::PathBuf::from)?;
+    Some(home.join(rest))
+}
+
+fn normalized_extension(path: &std::path::Path) -> Option<String> {
+    let name = path.file_name()?.to_str()?;
+    let cleaned = name.trim_end_matches(|c: char| c == '.' || c.is_whitespace());
+    let dot = cleaned.rfind('.')?;
+    if dot == 0 || dot + 1 >= cleaned.len() {
+        return None;
+    }
+    Some(cleaned[dot + 1..].to_ascii_lowercase())
+}
+
+fn is_bundle_executable_ext(ext: &str) -> bool {
+    matches!(
+        ext,
+        "app"
+            | "workflow"
+            | "action"
+            | "pkg"
+            | "mpkg"
+            | "bundle"
+            | "prefpane"
+            | "kext"
+            | "plugin"
+            | "xpc"
+            | "appex"
+    )
+}
+
+fn is_dangerous_file_ext(ext: &str) -> bool {
+    is_bundle_executable_ext(ext)
+        || matches!(
+            ext,
+            "exe"
+                | "bat"
+                | "cmd"
+                | "com"
+                | "msi"
+                | "msp"
+                | "msix"
+                | "msixbundle"
+                | "appx"
+                | "appxbundle"
+                | "appref-ms"
+                | "ps1"
+                | "psm1"
+                | "vbs"
+                | "vbe"
+                | "js"
+                | "jse"
+                | "wsf"
+                | "wsh"
+                | "scr"
+                | "pif"
+                | "hta"
+                | "lnk"
+                | "url"
+                | "scf"
+                | "msc"
+                | "jar"
+                | "chm"
+                | "reg"
+                | "inf"
+                | "cpl"
+                | "settingcontent-ms"
+                | "library-ms"
+                | "searchconnector-ms"
+                | "command"
+                | "terminal"
+                | "tool"
+                | "webloc"
+                | "inetloc"
+                | "sh"
+                | "csh"
+                | "zsh"
+                | "py"
+                | "pyw"
+                | "dmg"
+                | "scpt"
+                | "scptd"
+                | "applescript"
+                | "osascript"
+        )
+}
+
+fn has_ntfs_ads(path: &std::path::Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|name| name.contains(':'))
+}
+
+fn check_single_path_reveal_only(path: &std::path::Path) -> bool {
+    if has_ntfs_ads(path) {
+        return true;
+    }
+    if let Some(ext) = normalized_extension(path) {
+        if is_bundle_executable_ext(&ext) {
+            return true;
+        }
+        if !path.is_dir() && is_dangerous_file_ext(&ext) {
+            return true;
+        }
+    }
+    #[cfg(unix)]
+    if let Ok(meta) = std::fs::metadata(path) {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.is_file() && (meta.permissions().mode() & 0o111) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn should_reveal_instead_of_open(path: &std::path::Path) -> bool {
+    if check_single_path_reveal_only(path) {
+        return true;
+    }
+    if let Ok(canonical) = std::fs::canonicalize(path)
+        && check_single_path_reveal_only(&canonical)
+    {
+        return true;
+    }
+    false
+}
+
+fn resolve_assistant_open_target(
+    raw: &str,
+    base_dir: Option<&std::path::Path>,
+) -> Result<AssistantOpenTarget, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err("链接或路径无效".into());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        return validate_http_external_url(trimmed).map(AssistantOpenTarget::Url);
+    }
+    if lower.starts_with("file://") {
+        let stripped = trimmed.split(['#', '?']).next().unwrap_or(trimmed);
+        let parsed = reqwest::Url::parse(stripped).map_err(|_| "无效的 file:// 路径".to_owned())?;
+        if let Some(host) = parsed.host_str()
+            && !host.is_empty()
+            && !host.eq_ignore_ascii_case("localhost")
+        {
+            return Err("不支持打开远程网络共享路径".into());
+        }
+        let path = parsed
+            .to_file_path()
+            .map_err(|()| "无法解析本地文件路径".to_owned())?;
+        if is_unc_or_device_path(&path) || !path.exists() {
+            return Err("目标文件或目录不存在".into());
+        }
+        let reveal_only = should_reveal_instead_of_open(&path);
+        return Ok(AssistantOpenTarget::LocalPath { path, reveal_only });
+    }
+    if is_unc_or_device_str(trimmed) {
+        return Err("不支持打开远程网络共享路径".into());
+    }
+    let stripped = strip_path_line_anchor(trimmed);
+    if has_non_drive_url_scheme(stripped) {
+        return Err("仅支持打开网页链接或本地文件路径".into());
+    }
+    let mut candidates = Vec::with_capacity(2);
+    candidates.push(trimmed);
+    if stripped != trimmed && !stripped.is_empty() {
+        candidates.push(stripped);
+    }
+    for candidate in candidates {
+        if is_unc_or_device_str(candidate) {
+            continue;
+        }
+        let resolved = if let Some(expanded) = expand_home_path(candidate) {
+            Some(expanded)
+        } else if is_windows_drive_path(candidate) || candidate.starts_with('/') {
+            Some(std::path::PathBuf::from(candidate))
+        } else if let Some(dir) = base_dir {
+            if !is_unc_or_device_path(dir) && is_safe_relative_subpath(candidate) {
+                if let (Ok(base_canon), Ok(cand_canon)) =
+                    (std::fs::canonicalize(dir), std::fs::canonicalize(dir.join(candidate)))
+                {
+                    cand_canon.starts_with(&base_canon).then_some(cand_canon)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(path) = resolved
+            && !is_unc_or_device_path(&path)
+            && path.exists()
+        {
+            let reveal_only = should_reveal_instead_of_open(&path);
+            return Ok(AssistantOpenTarget::LocalPath { path, reveal_only });
+        }
+    }
+    Err("目标文件或目录不存在".into())
+}
+
 fn fresh(label: &str) -> AnswerView {
     AnswerView {
         session_id: uuid::Uuid::new_v4().to_string(),
@@ -331,10 +658,24 @@ impl Session {
         if self.mode == Mode::Closed {
             return Ok(());
         }
+        let is_empty_blank = self.view.is_blank
+            && self.view.question.is_none()
+            && self.view.earlier.is_empty()
+            && !self.active()
+            && !self.inserting;
+        if is_empty_blank {
+            self.cancel_pending_insert();
+            self.stop_speech();
+            self.drafts.remove(&self.view.session_id);
+            close_acp_session_key(&self.view.session_id);
+            self.mode = Mode::Closed;
+            return Ok(());
+        }
         if self.parked.len() >= MAX_BUBBLES - 1 {
             if let Some(evict) = self.parked.iter().position(|p| !p.view.streaming) {
                 let removed = self.parked.remove(evict);
                 self.drafts.remove(&removed.view.session_id);
+                close_acp_session_key(&removed.view.session_id);
             } else {
                 return Err("所有挂起的对话都在生成中，请先关闭一个。".into());
             }
@@ -665,6 +1006,7 @@ impl Session {
             self.pending = Pending::Discard;
             s.stop();
         }
+        close_acp_session_key(&self.view.session_id);
         self.drafts.remove(&self.view.session_id);
         self.steers.clear();
         self.step_ids.clear();
@@ -842,6 +1184,7 @@ impl Session {
             }
         };
         crate::engine::AskRuntime {
+            session_key: (!self.view.session_id.is_empty()).then(|| self.view.session_id.clone()),
             capture_screen: self.view.has_screen
                 && self.vision_authorized(p)
                 && self.screen_target.is_some(),
@@ -909,8 +1252,8 @@ impl Session {
         } else {
             self.queued_permissions.push_back(prompt);
         }
-        // 自动折叠为停靠气泡或仍在紧凑胶囊态收到敏感工具审批请求时，必须自动展开聚焦以便用户及时确认。
-        if self.mode == Mode::Folded {
+        // 自动折叠为停靠气泡、正在折叠动画中或仍在紧凑胶囊态收到敏感工具审批请求时，必须自动展开聚焦以便用户及时确认。
+        if matches!(self.mode, Mode::Folded | Mode::Folding) {
             let origin = self.monitor.map(|m| self.target(m));
             self.show(s, false, origin);
         } else if self.mode == Mode::Capsule {
@@ -1174,6 +1517,7 @@ impl Session {
         if regenerate {
             // 重新生成必须放弃含当前待重做轮次的旧 ACP 会话，改由历史上下文重建。
             self.acp_session = None;
+            close_acp_session_key(&self.view.session_id);
         }
         view.tts_playing = false;
         view.text.clear();
@@ -1502,6 +1846,41 @@ impl Session {
             OpenHistory => self.history(s),
             SelectHistory(id) if !voice_busy => {
                 let record = s.history.question(&id).ok_or("该条历史记录已不可用")?;
+                if self.history_id == Some(record.id) {
+                    self.show(s, false, None);
+                    return Ok(None);
+                }
+                if let Some(i) = self
+                    .parked
+                    .iter()
+                    .position(|p| p.history_id == Some(record.id))
+                {
+                    let item = self.parked.remove(i);
+                    if let Err(err) = self.park() {
+                        self.parked.insert(i, item);
+                        return Err(err);
+                    }
+                    self.view = item.view;
+                    self.unread = false;
+                    self.history_id = item.history_id;
+                    self.service = item.service;
+                    self.acp_session = item.acp_session;
+                    self.screen_target = item.screen_target;
+                    self.insert_target = item.insert_target;
+                    self.app_name = item.app_name;
+                    self.app_candidates = item.app_candidates;
+                    self.sensitive = item.sensitive;
+                    self.pending = item.pending;
+                    self.ask_cancel = item.ask_cancel;
+                    self.active_request_id = item.request_id;
+                    self.previous = item.previous;
+                    self.steers = item.steers;
+                    self.step_ids = item.step_ids;
+                    self.queued_permissions = item.queued_permissions;
+                    self.acp_permission_tx = item.acp_permission_tx;
+                    self.show(s, false, None);
+                    return Ok(None);
+                }
                 self.park()?;
                 self.blank(s);
                 self.history_id = Some(record.id);
@@ -1564,6 +1943,7 @@ impl Session {
                     self.queued_permissions.clear();
                     self.view.citations.clear();
                     self.acp_session = None;
+                    close_acp_session_key(&self.view.session_id);
                     supplement(&mut self.view, &mut self.step_ids, &text);
                     self.steers.push(text);
                     let prompt = self.steered_prompt()?;
@@ -1575,6 +1955,7 @@ impl Session {
                 self.queued_permissions.clear();
                 self.view.citations.clear();
                 self.acp_session = None;
+                close_acp_session_key(&self.view.session_id);
                 supplement(&mut self.view, &mut self.step_ids, &text);
                 self.steers.push(text);
                 self.update();
@@ -1678,157 +2059,76 @@ impl Session {
                 });
             }
             OpenLink(link) => {
-                let trimmed = link.trim();
-                if let Ok(url) = reqwest::Url::parse(trimmed)
-                    && matches!(url.scheme(), "http" | "https")
-                {
-                    if !url.username().is_empty() || url.password().is_some() {
-                        return Err("仅支持打开安全的网页链接".into());
-                    }
-                    let target = url.to_string();
-                    spawn(async move {
-                        if !nsh_core::element::open_url(target).await {
-                            s.message.set("无法打开网页".into())
-                        }
-                    });
-                } else {
-                    let raw_path = if trimmed.starts_with("file:") {
-                        let parsed = reqwest::Url::parse(trimmed)
-                            .map_err(|_| "无效的文件链接".to_owned())?;
-                        if parsed.host_str().is_some_and(|h| !h.is_empty() && h != "localhost") {
-                            return Err("不支持打开网络共享路径".into());
-                        }
-                        parsed
-                            .to_file_path()
-                            .map_err(|()| "无法解析本地文件路径".to_owned())?
-                    } else {
-                        if trimmed.starts_with(r"\\") || trimmed.starts_with("//") {
-                            return Err("不支持打开网络共享路径".into());
-                        }
-                        std::path::PathBuf::from(trimmed)
-                    };
-                    let resolved = if raw_path.is_absolute() {
-                        raw_path.exists().then_some(raw_path)
-                    } else {
-                        let base = self
-                            .acp_session
-                            .as_ref()
-                            .map(|a| a.cwd.clone())
-                            .filter(|v| !v.trim().is_empty())
-                            .or_else(|| {
-                                s.prefs.with_untracked(|p| {
-                                    let ws = p.assistant.acp_workspace_dir.trim();
-                                    (!ws.is_empty()).then(|| ws.to_owned())
-                                })
-                            });
-                        base.and_then(|dir| {
-                            let base_canon = std::fs::canonicalize(&dir).ok()?;
-                            let candidate = std::fs::canonicalize(base_canon.join(&raw_path)).ok()?;
-                            candidate.starts_with(&base_canon).then_some(candidate)
+                let base_dir = self
+                    .acp_session
+                    .as_ref()
+                    .map(|a| a.cwd.clone())
+                    .filter(|v| !v.trim().is_empty())
+                    .or_else(|| {
+                        s.prefs.with_untracked(|p| {
+                            let ws = p.assistant.acp_workspace_dir.trim();
+                            (!ws.is_empty()).then(|| ws.to_owned())
                         })
-                    };
-                    let Some(path) = resolved else {
-                        return Err("无法打开此链接或本地路径不存在".into());
-                    };
-                    let ext_lower = path
-                        .extension()
-                        .and_then(|e| e.to_str())
-                        .map(str::to_ascii_lowercase)
-                        .unwrap_or_default();
-                    let is_exec_ext = matches!(
-                        ext_lower.as_str(),
-                        "exe"
-                            | "bat"
-                            | "cmd"
-                            | "ps1"
-                            | "com"
-                            | "msi"
-                            | "msp"
-                            | "pif"
-                            | "scr"
-                            | "vbs"
-                            | "vbe"
-                            | "js"
-                            | "jse"
-                            | "wsf"
-                            | "wsh"
-                            | "hta"
-                            | "lnk"
-                            | "url"
-                            | "reg"
-                            | "inf"
-                            | "cpl"
-                            | "msc"
-                            | "chm"
-                            | "jar"
-                            | "py"
-                            | "pyw"
-                            | "sh"
-                            | "command"
-                            | "app"
-                            | "pkg"
-                            | "dmg"
-                            | "workflow"
-                    );
-                    #[cfg(unix)]
-                    let is_posix_exec = {
-                        use std::os::unix::fs::PermissionsExt;
-                        path.is_file()
-                            && std::fs::metadata(&path)
-                                .is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
-                    };
-                    #[cfg(not(unix))]
-                    let is_posix_exec = false;
-                    let clean_str = path.to_string_lossy();
-                    let clean_path = std::path::PathBuf::from(
-                        clean_str.strip_prefix(r"\\?\").unwrap_or(&clean_str),
-                    );
-                    let reveal_only = is_exec_ext || is_posix_exec;
-                    spawn(async move {
-                        let reveal_in_dir = |target: &std::path::Path| -> bool {
-                            #[cfg(windows)]
-                            {
-                                std::process::Command::new("explorer.exe")
-                                    .arg(format!("/select,{}", target.display()))
-                                    .spawn()
-                                    .is_ok()
+                    });
+                match resolve_assistant_open_target(&link, base_dir.as_deref().map(std::path::Path::new))? {
+                    AssistantOpenTarget::Url(target) => {
+                        spawn(async move {
+                            if !nsh_core::element::open_url(target).await {
+                                s.message.set("无法打开网页".into())
                             }
-                            #[cfg(target_os = "macos")]
-                            {
-                                std::process::Command::new("open")
-                                    .arg("-R")
-                                    .arg(target)
-                                    .spawn()
-                                    .is_ok()
-                            }
-                            #[cfg(not(any(windows, target_os = "macos")))]
-                            {
-                                let _ = target;
-                                false
-                            }
-                        };
-                        if reveal_only {
-                            if !reveal_in_dir(&clean_path) {
-                                if let Some(parent) = clean_path.parent() {
-                                    let _ = nsh_core::element::open_path(parent.to_path_buf()).await;
-                                } else {
-                                    s.message.set("无法在文件夹中定位此路径".into());
+                        });
+                    }
+                    AssistantOpenTarget::LocalPath { path, reveal_only } => {
+                        let clean_str = path.to_string_lossy();
+                        let clean_path = std::path::PathBuf::from(
+                            clean_str.strip_prefix(r"\\?\").unwrap_or(&clean_str),
+                        );
+                        spawn(async move {
+                            let reveal_in_dir = |target: &std::path::Path| -> bool {
+                                #[cfg(windows)]
+                                {
+                                    std::process::Command::new("explorer.exe")
+                                        .arg(format!("/select,{}", target.display()))
+                                        .spawn()
+                                        .is_ok()
                                 }
+                                #[cfg(target_os = "macos")]
+                                {
+                                    std::process::Command::new("open")
+                                        .arg("-R")
+                                        .arg(target)
+                                        .spawn()
+                                        .is_ok()
+                                }
+                                #[cfg(not(any(windows, target_os = "macos")))]
+                                {
+                                    let _ = target;
+                                    false
+                                }
+                            };
+                            if reveal_only {
+                                if !reveal_in_dir(&clean_path) {
+                                    if let Some(parent) = clean_path.parent() {
+                                        let _ = nsh_core::element::open_path(parent.to_path_buf()).await;
+                                    } else {
+                                        s.message.set("无法在文件夹中定位此路径".into());
+                                    }
+                                }
+                                return;
                             }
-                            return;
-                        }
-                        if nsh_core::element::open_path(clean_path.clone()).await.is_err()
-                            && !reveal_in_dir(&clean_path)
-                        {
-                            if let Some(parent) = clean_path.parent() {
-                                if nsh_core::element::open_path(parent.to_path_buf()).await.is_err() {
+                            if nsh_core::element::open_path(clean_path.clone()).await.is_err()
+                                && !reveal_in_dir(&clean_path)
+                            {
+                                if let Some(parent) = clean_path.parent() {
+                                    if nsh_core::element::open_path(parent.to_path_buf()).await.is_err() {
+                                        s.message.set("无法打开本地路径".into());
+                                    }
+                                } else {
                                     s.message.set("无法打开本地路径".into());
                                 }
-                            } else {
-                                s.message.set("无法打开本地路径".into());
                             }
-                        }
-                    });
+                        });
+                    }
                 }
             }
             Dragged { bounds, work, .. } => {
@@ -2040,6 +2340,7 @@ impl Session {
                         if let Some(flag) = &c.ask_cancel {
                             flag.store(true, std::sync::atomic::Ordering::Release);
                         }
+                        close_acp_session_key(&c.view.session_id);
                         false
                     } else {
                         true
@@ -2053,11 +2354,46 @@ impl Session {
                 anchored_left,
             } if self.pending != Pending::Voice && !self.inserting => {
                 let can_voice = s.busy.get_untracked().is_none()
+                    && s.recording_key.get_untracked().is_none()
+                    && s.modal.get_untracked() != Some(crate::onboarding::DIALOG)
+                    && !s.prefs.with_untracked(|p| p.needs_setup)
                     && s.prefs.with_untracked(|p| {
                         p.service(Task::Ask).is_some()
                             && p.online_asr(Recognition::Dictation).is_ok()
                     });
                 if can_voice {
+                    if let Some(ext_target) =
+                        crate::delivery::Target::foreground().filter(|t| !t.is_own_process())
+                        && s.external_ready(2)
+                    {
+                        if let Err(e) = self.park() {
+                            s.message.set(e);
+                            return;
+                        }
+                        self.blank_with_targets(s, None, None, String::new(), Vec::new(), false);
+                        self.pending = Pending::Voice;
+                        self.voice_hotkey = false;
+                        self.show_capsule_from_dock_add(s, add_rect, !anchored_left);
+                        let sid = self.view.session_id.clone();
+                        spawn(async move {
+                            if !s.exiting.get() {
+                                crate::delivery::start_external(
+                                    s,
+                                    ext_target,
+                                    crate::delivery::Origin::DockAsk,
+                                );
+                                if s.busy.get_untracked().is_none() {
+                                    s.answer.with(|c| {
+                                        if c.view.session_id == sid && c.pending == Pending::Voice {
+                                            c.pending = Pending::None;
+                                            c.close(s);
+                                        }
+                                    });
+                                }
+                            }
+                        });
+                        return;
+                    }
                     if let Err(e) = self.park() {
                         s.message.set(e);
                         return;

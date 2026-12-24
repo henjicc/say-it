@@ -478,6 +478,8 @@ pub struct Studio {
     pub shortcut_conflict: Signal<Option<String>>,
     /// 显式 Toast 样式，按当前消息文本匹配，避免旧状态串扰直接写入 `s.message` 的普通提示。
     pub toast_tone: Signal<Option<(String, ToastTone)>>,
+    /// 递增 Toast 序号，保证重复触发相同文本的提示时也能重置 3 秒自动消失计时。
+    pub message_seq: Signal<u64>,
     /// 通用 Toast 动作回调 `(关联消息文本, 按钮文案, 回调)`，替代硬编码的撤销状态。
     pub toast_action: Stored<Option<(String, String, Arc<dyn Fn() + Send + Sync>)>>,
     pub init_error: Stored<Option<String>>,
@@ -488,6 +490,7 @@ pub struct Studio {
     pub llm_picker_provider: Signal<Option<String>>,
     pub acp_probing: Signal<std::collections::BTreeSet<String>>,
     pub content_diag_until: Signal<Option<std::time::Instant>>,
+    pub diag_include_content: Signal<bool>,
     pub diag_log: Signal<Vec<String>>,
     pub update_check: Signal<crate::settings_ext::UpdateSnapshot>,
     pub update_gen: Stored<u64>,
@@ -575,6 +578,7 @@ pub struct Studio {
     previous: Stored<Option<crate::delivery::Previous>>,
     external_clipboard_fallback: Stored<bool>,
     external_clipboard_reason: Stored<Option<String>>,
+    external_auto_enter_failed: Stored<bool>,
     external_notice: Stored<Option<String>>,
     external_ask_followup: Stored<bool>,
     session_sensitive: Stored<bool>,
@@ -1156,9 +1160,12 @@ impl Studio {
                     }
                     if !missing.is_empty() {
                         self.message.set(format!(
-                            "纯本地已生效，但未安装或未启用{}，对应能力已暂停且不会回落在线。",
+                            "已切换至纯本地（缺少{}，可在「本地模型」安装）",
                             missing.join("、")
                         ));
+                    } else {
+                        self.message
+                            .set("已切换至纯本地模式（数据不上传云端）".into());
                     }
                 }
                 crate::application::ExecutionMode::Cloud => {
@@ -1166,6 +1173,7 @@ impl Studio {
                         let asr = !p
                             .offered_cloud_asr_models(Recognition::Dictation)
                             .is_empty()
+                            || !p.custom_asr_choices(Recognition::Dictation).is_empty()
                             || p.plugin_choices(Some(Recognition::Dictation))
                                 .next()
                                 .is_some();
@@ -1180,12 +1188,17 @@ impl Studio {
                     }
                     if !missing.is_empty() {
                         self.message.set(format!(
-                            "纯云端已生效，但尚未配置{}，对应能力暂不可用。",
+                            "已切换至纯云端（尚未配置{}密钥）",
                             missing.join("、")
                         ));
+                    } else {
+                        self.message.set("已切换至纯云端模式".into());
                     }
                 }
-                crate::application::ExecutionMode::Custom => {}
+                crate::application::ExecutionMode::Custom => {
+                    self.message
+                        .set("已切回自定义模式，原模型搭配已还原".into());
+                }
             }
         }
     }
@@ -1277,6 +1290,7 @@ impl Studio {
             pending_screen_notice: signal(None),
             shortcut_conflict: signal(None),
             toast_tone: signal(None),
+            message_seq: signal(0),
             toast_action: stored(None),
             init_error: stored(init_error),
             pending_ocr_switch: signal(None),
@@ -1286,6 +1300,7 @@ impl Studio {
             llm_picker_provider: signal(None),
             acp_probing: signal(std::collections::BTreeSet::new()),
             content_diag_until: signal(None),
+            diag_include_content: signal(false),
             diag_log: signal(Vec::new()),
             update_check: signal(crate::settings_ext::UpdateSnapshot::default()),
             update_gen: stored(0),
@@ -1397,6 +1412,7 @@ impl Studio {
             previous: stored(None),
             external_clipboard_fallback: stored(false),
             external_clipboard_reason: stored(None),
+            external_auto_enter_failed: stored(false),
             external_notice: stored(None),
             external_ask_followup: stored(false),
             session_sensitive: stored(false),
@@ -1490,6 +1506,9 @@ impl Studio {
             }
         });
         effect(move || {
+            crate::delivery::set_own_window_foreground(s.foreground.get());
+        });
+        effect(move || {
             if !s.downloads.any_active() {
                 s.finish_exit()
             }
@@ -1502,6 +1521,7 @@ impl Studio {
                     let _ = s.prefs.with(|_| {});
                     let _ = s.installed.get();
                     crate::developer::sync_dev_api_context(s);
+                    let _ = crate::developer::ensure_dev_api_started();
                 }
             });
         }
@@ -1539,10 +1559,10 @@ impl Studio {
         });
         effect(move || {
             let _ = subtitle_render_key.get();
-            if s.busy.get_untracked() == Some((Page::Captions, Activity::Mic))
-                || s.interpreting.sync.get()
-            {
+            if s.busy.get_untracked() == Some((Page::Captions, Activity::Mic)) {
                 s.show_caption(|_| {});
+            } else if s.interpreting.sync.get() {
+                s.interpreting.reapply_caption(s);
             }
         });
         let mcp_watch_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1795,6 +1815,7 @@ impl Studio {
         self.toast_action.replace(None);
         self.toast_tone.set(Some((msg.clone(), tone)));
         self.message.set(msg);
+        self.message_seq.update(|n| *n = n.wrapping_add(1));
     }
     pub fn show_toast_with_action(
         self,
@@ -1808,6 +1829,7 @@ impl Studio {
             .replace(Some((msg.clone(), label.into(), Arc::new(action))));
         self.toast_tone.set(Some((msg.clone(), tone)));
         self.message.set(msg);
+        self.message_seq.update(|n| *n = n.wrapping_add(1));
     }
 
     pub fn try_go(self, page: Page) -> bool {
@@ -2127,6 +2149,7 @@ impl Studio {
                     };
                     match self.output.get_untracked() {
                         Some((_, crate::delivery::Origin::Assistant(i))) => i,
+                        Some((_, crate::delivery::Origin::DockAsk)) => 2,
                         _ => current,
                     }
                 }
@@ -2182,6 +2205,7 @@ impl Studio {
         {
             self.pending_draft_observe.replace(None);
             self.external_clipboard_fallback.replace(false);
+            self.external_auto_enter_failed.replace(false);
             self.external_notice.replace(None);
         }
         if page == Page::Dictation {
@@ -2315,7 +2339,10 @@ impl Studio {
         {
             if orb_driven {
                 crate::orb::begin_session(self, Some(target));
-            } else if origin == crate::delivery::Origin::Assistant(2) {
+            } else if matches!(
+                origin,
+                crate::delivery::Origin::Assistant(2) | crate::delivery::Origin::DockAsk
+            ) {
                 self.answer.with(|c| {
                     c.show_capsule(
                         self,
@@ -2353,6 +2380,10 @@ impl Studio {
                     },
                     (None, Some((target, crate::delivery::Origin::Assistant(tab)))) => {
                         crate::delivery::assistant(job, target, tab, previous, remember)
+                            .unwrap_or_else(|error| Update::Complete(Err(error)))
+                    }
+                    (None, Some((target, crate::delivery::Origin::DockAsk))) => {
+                        crate::delivery::assistant(job, target, 2, previous, remember)
                             .unwrap_or_else(|error| Update::Complete(Err(error)))
                     }
                     (None, Some((target, origin))) => crate::delivery::run(
@@ -2551,7 +2582,7 @@ impl Studio {
         let external = !self.preview && external_job;
         let is_ask_capsule = matches!(
             self.output.get_untracked(),
-            Some((_, crate::delivery::Origin::Assistant(2)))
+            Some((_, crate::delivery::Origin::Assistant(2) | crate::delivery::Origin::DockAsk))
         ) || self.answer.with(|c| c.is_capsule());
         if external {
             let orb_active = crate::orb::is_session_active();
@@ -2559,20 +2590,25 @@ impl Studio {
                 Update::Complete(Ok(text)) => {
                     let fallback = self.external_clipboard_fallback.replace(false);
                     let fallback_reason = self.external_clipboard_reason.replace(None);
+                    let auto_enter_failed = self.external_auto_enter_failed.replace(false);
                     let notice = self.external_notice.replace(None);
                     let custom_fallback_msg = fallback_reason
                         .as_deref()
                         .filter(|r| r.contains("辅助功能权限"));
                     if orb_active {
                         let auto_enter = self.prefs.with_untracked(|p| p.orb.auto_enter);
-                        crate::orb::finish_session(self, &Ok(text.clone()), false, fallback, auto_enter);
-                        if fallback {
-                            let prefs = self.prefs.get_untracked();
-                            crate::indicator::show_notice(
-                                &prefs,
-                                custom_fallback_msg.unwrap_or("已复制，请粘贴"),
-                            );
-                        } else if let Some(msg) = notice.as_deref() {
+                        crate::orb::finish_session(
+                            self,
+                            &Ok(text.clone()),
+                            false,
+                            fallback,
+                            auto_enter,
+                            auto_enter_failed,
+                        );
+                        if let Some(msg) = notice.as_deref()
+                            && !fallback
+                            && !auto_enter_failed
+                        {
                             let prefs = self.prefs.get_untracked();
                             crate::indicator::show_notice(&prefs, msg);
                         }
@@ -2594,6 +2630,7 @@ impl Studio {
                 Update::Complete(Err(err)) => {
                     self.external_clipboard_fallback.replace(false);
                     self.external_clipboard_reason.replace(None);
+                    self.external_auto_enter_failed.replace(false);
                     self.external_notice.replace(None);
                     let cancelled = self.cancelled() || err.starts_with("已取消");
                     let raw_available = page == Page::Dictation
@@ -2636,12 +2673,26 @@ impl Studio {
                             }
                         });
                         if orb_active {
-                            crate::orb::finish_session(self, &Err(err.clone()), false, false, false);
+                            crate::orb::finish_session(
+                                self,
+                                &Err(err.clone()),
+                                false,
+                                false,
+                                false,
+                                false,
+                            );
                         } else if !is_ask_capsule {
                             crate::indicator::finish(None);
                         }
                     } else if orb_active {
-                        crate::orb::finish_session(self, &Err(err.clone()), cancelled, false, false);
+                        crate::orb::finish_session(
+                            self,
+                            &Err(err.clone()),
+                            cancelled,
+                            false,
+                            false,
+                            false,
+                        );
                         if !cancelled {
                             let prefs = self.prefs.get_untracked();
                             crate::indicator::show_notice(&prefs, err);
@@ -2693,6 +2744,9 @@ impl Studio {
             Update::SensitiveSession => {
                 self.session_sensitive.replace(true);
             }
+            Update::AutoEnterFailed => {
+                self.external_auto_enter_failed.replace(true);
+            }
             Update::RawRecognized(raw) => {
                 self.session_raw_text.replace(raw);
             }
@@ -2721,7 +2775,10 @@ impl Studio {
                         .map(|(target, _)| target.app_candidates())
                         .unwrap_or_default();
                     let is_ask = out.is_some_and(|(_, origin)| {
-                        origin == crate::delivery::Origin::Assistant(2)
+                        matches!(
+                            origin,
+                            crate::delivery::Origin::Assistant(2) | crate::delivery::Origin::DockAsk
+                        )
                     });
                     self.output.set(None);
                     self.external_clipboard_fallback.replace(false);
@@ -2744,6 +2801,9 @@ impl Studio {
                 self.busy.set(None);
                 self.status.set(String::new());
                 self.partial.set(String::new());
+                if page == Page::Dictation {
+                    crate::gestures::resume_detection();
+                }
                 if was_assistant_ask || self.answer.with(|c| c.pending_voice()) {
                     self.answer.with(|c| c.cancel_voice_capsule(self));
                 }
@@ -2795,11 +2855,10 @@ impl Studio {
                     None,
                 );
                 if external_job {
+                    crate::gestures::resume_detection();
                     if external {
                         if crate::orb::is_session_active() {
                             crate::orb::finish_idle_stopped(self);
-                            let prefs = self.prefs.get_untracked();
-                            crate::indicator::show_notice(&prefs, notice);
                         } else {
                             crate::indicator::finish(Some(notice));
                         }
@@ -3341,11 +3400,14 @@ impl Studio {
                             scrubbed,
                         );
                     } else {
-                        self.tools.latest.set(raw_cues_text);
-                        if let Some((target, _)) = self.output.get_untracked() {
-                            if let Some(app) = target.app_name() {
-                                self.tools.latest_app.set(app);
-                            }
+                        self.tools.latest.set(raw_cues_text.clone());
+                        let app_name = self
+                            .output
+                            .get_untracked()
+                            .and_then(|(target, _)| target.app_name())
+                            .unwrap_or_default();
+                        if !app_name.is_empty() {
+                            self.tools.latest_app.set(app_name.clone());
                         }
                         let (model_lbl, provider_lbl, reasoning_lbl, sys_prompt) =
                             self.prefs.with_untracked(|p| match p.dictation_service() {
@@ -3364,21 +3426,44 @@ impl Studio {
                                     String::new(),
                                 ),
                             });
-                        let (user_in, raw_out) = self
+                        let (trace_in, raw_out) = self
                             .pending_smart_trace
                             .with(|slot| slot.clone())
                             .unwrap_or_else(|| {
                                 (
-                                    self.tools.latest.get_untracked(),
+                                    raw_cues_text.clone(),
                                     result.as_ref().cloned().unwrap_or_default(),
                                 )
                             });
+                        let (actual_sys, actual_user) = if let Some((sys_part, usr_part)) =
+                            trace_in
+                                .strip_prefix("[System]\n")
+                                .and_then(|rest| rest.split_once("\n\n[User]\n"))
+                        {
+                            (sys_part.to_owned(), usr_part.to_owned())
+                        } else {
+                            (sys_prompt, trace_in)
+                        };
+                        let screen_ctx = actual_user
+                            .find("<screen_context>")
+                            .and_then(|s_idx| {
+                                let after = s_idx + "<screen_context>".len();
+                                actual_user[after..]
+                                    .find("</screen_context>")
+                                    .map(|e_idx| actual_user[after..after + e_idx].trim().to_owned())
+                            })
+                            .unwrap_or_default();
+                        self.tools.record_dictation_context(
+                            raw_cues_text,
+                            app_name,
+                            screen_ctx,
+                        );
                         self.tools.record_llm_meta(
                             model_lbl,
                             provider_lbl,
                             reasoning_lbl,
-                            sys_prompt,
-                            user_in,
+                            actual_sys,
+                            actual_user,
                             raw_out,
                         );
                     }
@@ -3406,6 +3491,9 @@ impl Studio {
                 self.busy.set(None);
                 self.status.set(String::new());
                 self.partial.set(String::new());
+                if page == Page::Dictation {
+                    crate::gestures::resume_detection();
+                }
                 let target_app = {
                     let external_output = self.output.get_untracked();
                     let app = external_output
@@ -3665,6 +3753,13 @@ impl Studio {
                             self.history.upsert_record(record, persisted, self.message);
                         }
                     }
+                    if prefs.cues.enabled && prefs.cues.tones[1] != "none" {
+                        let _ = crate::cues::play(
+                            crate::cues::directory().as_deref(),
+                            &prefs.cues.tones[1],
+                            1,
+                        );
+                    }
                     let notice = if injected {
                         "已改用识别原文"
                     } else {
@@ -3715,9 +3810,10 @@ impl Studio {
         error: Option<String>,
     ) -> Option<uuid::Uuid> {
         let sensitive_session = self.session_sensitive.replace(false);
-        self.session_raw_text.replace(String::new());
+        let captured_raw = self.session_raw_text.replace(String::new());
         let kind = self.task_name.get();
         let dictation = kind == Page::Dictation.name();
+        let selection_edit = kind == crate::engine::Task::Edit.usage();
         let audio_pcm = self.pending_dictation_audio.replace(Vec::new());
         let smart_trace = self.pending_smart_trace.replace(None);
         let candidate_rules = self.pending_applied_rules.replace(Vec::new());
@@ -3740,6 +3836,8 @@ impl Studio {
             } else {
                 String::new()
             }
+        } else if selection_edit {
+            captured_raw
         } else {
             String::new()
         };
@@ -3780,19 +3878,30 @@ impl Studio {
                     .any(|cand| p.history_prefs.is_app_excluded(cand));
             p.history && p.save_history && !excluded
         }) {
-            let (persisted, retention_days, save_audio, save_smart, observe_edits, smart_applied) =
-                self.prefs.with_untracked(|p| {
-                    (
-                        self.save_record.get() && p.save_history,
-                        p.history_prefs.retention_days,
-                        p.history_prefs.save_audio,
-                        p.history_prefs.save_smart_input,
-                        p.history_prefs.observe_edits,
-                        dictation && p.polish && (smart_trace.is_some() || (!session_raw.is_empty() && session_raw != text)),
-                    )
-                });
-            let mut record = crate::history::Record::new(kind, status, text);
-            record.app_name = app_name;
+            let (
+                persisted,
+                retention_days,
+                save_audio,
+                save_smart,
+                observe_edits,
+                correction_learning,
+                smart_applied,
+            ) = self.prefs.with_untracked(|p| {
+                (
+                    self.save_record.get() && p.save_history,
+                    p.history_prefs.retention_days,
+                    p.history_prefs.save_audio,
+                    p.history_prefs.save_smart_input,
+                    p.history_prefs.observe_edits,
+                    p.history_prefs.correction_learning,
+                    dictation
+                        && p.polish
+                        && (smart_trace.is_some()
+                            || (!session_raw.is_empty() && session_raw != text)),
+                )
+            });
+            let mut record = crate::history::Record::new(kind, status, text.clone());
+            record.app_name = app_name.clone();
             if let Some(err) = error {
                 record.error = err;
             }
@@ -3804,7 +3913,7 @@ impl Studio {
             if preserve_dictation_media {
                 record.spoken_ms = self.elapsed.get_untracked();
                 if !session_raw.is_empty() && session_raw != record.text {
-                    record.source = session_raw;
+                    record.source = session_raw.clone();
                 }
                 if persisted && save_audio && !audio_pcm.is_empty() {
                     if let Some(wav) = crate::history::save_history_wav(record.id, &audio_pcm) {
@@ -3818,13 +3927,31 @@ impl Studio {
                     record.smart_input = input;
                     record.smart_output = raw_out;
                 }
+            } else if selection_edit && !session_raw.is_empty() && session_raw != record.text {
+                record.source = session_raw.clone();
             }
+            let edit_learn_source = (selection_edit
+                && status == "已完成"
+                && correction_learning
+                && !session_raw.trim().is_empty()
+                && session_raw != text)
+                .then(|| session_raw.clone());
             let record_id = self.history.insert_with_retention(
                 record,
                 persisted,
                 retention_days,
                 self.message,
             );
+            if let Some(before_edit) = edit_learn_source {
+                self.history.record_selection_edit_learning(
+                    record_id,
+                    before_edit,
+                    text,
+                    app_name,
+                    persisted,
+                    self.message,
+                );
+            }
             if dictation && status == "已完成" && observe_edits {
                 if let Some((target, field_runtime_id, prefix, suffix, injected)) = draft_obs {
                     let epoch_arc = self.draft_observe_epoch.get();
@@ -4325,13 +4452,18 @@ impl Studio {
             self.message.set("当前没有可导出的实时字幕记录".into());
             return;
         }
+        let edited = cues
+            .iter()
+            .map(|c| c.text.replace('\n', "\u{2028}"))
+            .collect::<Vec<_>>()
+            .join("\n");
         let data = match format {
             Export::Text => cues
                 .iter()
                 .map(|c| c.text.as_str())
                 .collect::<Vec<_>>()
                 .join("\n\n"),
-            _ => match crate::application::export_text(&cues, "", format) {
+            _ => match crate::application::export_text(&cues, &edited, format) {
                 Ok(v) => v,
                 Err(e) => {
                     self.message.set(e);

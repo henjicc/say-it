@@ -75,6 +75,14 @@ mod runtime {
 enum Event {
     Sample(PointerSample),
     Configure(Options),
+    Reset,
+}
+
+pub(crate) fn resume_detection() {
+    if let Some(tx) = SENDER.get() {
+        let _ = tx.send(Event::Reset);
+    }
+    let _ = platform::ensure_enabled();
 }
 
 static SHAKE_ENABLED: AtomicBool = AtomicBool::new(false);
@@ -119,6 +127,7 @@ struct Trigger {
     options: Options,
     origin: Origin,
     target: Option<Target>,
+    cursor_is_ibeam: bool,
     at: Instant,
 }
 
@@ -173,6 +182,11 @@ fn recognize(rx: mpsc::Receiver<Event>, tx: tokio::sync::mpsc::UnboundedSender<T
                 options = next;
                 continue;
             }
+            Some(Event::Reset) => {
+                shake.reset_all();
+                rapid.reset_all();
+                continue;
+            }
             Some(Event::Sample(sample)) => {
                 if sample.button_down {
                     shake.reset_all();
@@ -198,17 +212,12 @@ fn recognize(rx: mpsc::Receiver<Event>, tx: tokio::sync::mpsc::UnboundedSender<T
         };
         let at = Instant::now();
         let target = Target::foreground();
-        if origin == Origin::Rapid
-            && options.input_only
-            && !target.is_some_and(|v| accepts_rapid_click_bounded(v, position, cursor_is_ibeam))
-        {
-            continue;
-        }
         if tx
             .send(Trigger {
                 origin,
                 position,
                 target,
+                cursor_is_ibeam,
                 options,
                 at,
             })
@@ -224,6 +233,7 @@ pub fn bind(s: Studio) {
         return;
     }
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let tx_mon = tx.clone();
     let running = stored(false);
     effect(move || {
         let _ = s.recheck.get();
@@ -273,6 +283,18 @@ pub fn bind(s: Studio) {
                             .with_untracked(|p| p.mouse_gesture.rapid && !p.mouse_gesture.shake);
                         let _ = s.gesture_error.try_set(Some((on_rapid, e)));
                     }
+                }
+            } else {
+                let want = s.prefs.with_untracked(|p| {
+                    if p.needs_setup {
+                        Options::default()
+                    } else {
+                        p.mouse_gesture
+                    }
+                });
+                if want.active() && configure(want, false, tx_mon.clone()).is_ok() {
+                    running.replace(true);
+                    let _ = s.gesture_error.try_set(None);
                 }
             }
         }
@@ -326,7 +348,7 @@ fn handle(s: Studio, event: Trigger) {
     if event.origin == Origin::Rapid && crate::orb::cursor_over_orb() {
         return;
     }
-    if !event.options.direct && crate::orb::cursor_over_orb() {
+    if crate::orb::is_armed() && crate::orb::cursor_over_orb() {
         return;
     }
     #[cfg(target_os = "macos")]
@@ -358,14 +380,27 @@ fn handle(s: Studio, event: Trigger) {
         crate::orb::show_busy_at(s, orb_pos);
         return;
     }
-    let target = event.target;
+    let inline_trial = event
+        .target
+        .map_or_else(delivery::local_window, Target::is_own_process)
+        && s.page.get_untracked() == Page::Dictation
+        && s.trying.get_untracked()
+        && s.modal.get_untracked().is_none();
+    if event.origin == Origin::Rapid && event.options.input_only && !inline_trial {
+        let probe_target = event.target.unwrap_or(Target::empty());
+        let accepted = if event.target.is_some() || cfg!(target_os = "macos") {
+            accepts_rapid_click_bounded(probe_target, event.position, event.cursor_is_ibeam)
+        } else {
+            false
+        };
+        if !accepted {
+            return;
+        }
+    }
+    let target = if inline_trial { None } else { event.target };
     let available = move || match target {
         Some(v) => Target::foreground().is_some_and(|now| now.same_window(v)),
-        None => {
-            delivery::local_window()
-                && s.page.get_untracked() == Page::Dictation
-                && s.trying.get_untracked()
-        }
+        None => inline_trial,
     };
     if !available() {
         return;
@@ -399,6 +434,10 @@ fn handle(s: Studio, event: Trigger) {
 
 #[cfg(any(windows, target_os = "macos"))]
 pub use runtime::bind;
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) use runtime::resume_detection;
+#[cfg(not(any(windows, target_os = "macos")))]
+pub(crate) fn resume_detection() {}
 
 pub fn controls(s: Studio, pro: bool) -> View {
     use picker::{Picker, dropdown};

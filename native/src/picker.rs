@@ -3,6 +3,7 @@ use super::*;
 use crate::interpret::Field;
 use application::{ExecutionMode, Polish, Recognition, SpeechModel};
 use nsh_core::{
+    Checked,
     TransformOrigin,
     element::input,
     overlay::{Align, Placement},
@@ -329,6 +330,9 @@ impl Picker {
                     return m.label.clone();
                 }
                 for u in [Recognition::Dictation, Recognition::File] {
+                    if let Some(c) = p.custom_asr_choices(u).into_iter().find(|c| c.id == key) {
+                        return c.label;
+                    }
                     if let Some(c) = p.plugin_choices(Some(u)).find(|c| c.id == key) {
                         return c.label;
                     }
@@ -369,6 +373,9 @@ impl Picker {
                 }),
             Self::SubtitleModel => {
                 if s.prefs.with(|p| p.cloud_captions()) {
+                    if !s.prefs.with(|p| p.uses_service(engine::Task::Translate)) {
+                        return services::FOLLOW.into();
+                    }
                     return Self::Usage(engine::Task::Translate).current(s);
                 }
                 if s.cloud_only() {
@@ -534,6 +541,9 @@ impl Picker {
                         for m in p.offered_cloud_asr_models(u) {
                             push_unique(m.label.clone());
                         }
+                        for c in p.custom_asr_choices(u) {
+                            push_unique(c.label);
+                        }
                         for m in p.plugin_choices(Some(u)) {
                             push_unique(m.label);
                         }
@@ -554,6 +564,7 @@ impl Picker {
                             .into_iter()
                             .map(|m| m.label.clone()),
                     )
+                    .chain(p.custom_asr_choices(usage).into_iter().map(|c| c.label))
                     .chain(p.plugin_choices(Some(usage)).map(|m| m.label))
                     .collect()
             })),
@@ -919,7 +930,10 @@ impl Picker {
                 }) {
                     Some(m.id.clone())
                 } else if let Some(c) = p
-                    .plugin_choices(Some(Recognition::Dictation))
+                    .custom_asr_choices(Recognition::Dictation)
+                    .into_iter()
+                    .chain(p.custom_asr_choices(Recognition::File))
+                    .chain(p.plugin_choices(Some(Recognition::Dictation)))
                     .chain(p.plugin_choices(Some(Recognition::File)))
                     .find(|c| c.label == name)
                 {
@@ -942,6 +956,12 @@ impl Picker {
                     engine::cloud::by_label(&name).filter(|m| p.offers_asr(m, usage))
                 {
                     p.selection.online_asr.insert(usage, m.id.clone());
+                } else if let Some(c) = p
+                    .custom_asr_choices(usage)
+                    .into_iter()
+                    .find(|c| c.label == name)
+                {
+                    p.selection.online_asr.insert(usage, c.id);
                 } else {
                     let plugin = p.plugin_choices(Some(usage)).find(|m| m.label == name);
                     if let Some(m) = plugin {
@@ -1049,13 +1069,21 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
     let plugin_category = move |name: &str| {
         s.prefs.with(|p| match kind {
             Picker::Asr(usage) => p
-                .plugin_choices(Some(usage))
+                .custom_asr_choices(usage)
+                .into_iter()
                 .find(|m| m.label == name)
+                .or_else(|| p.plugin_choices(Some(usage)).find(|m| m.label == name))
                 .map(|m| m.category),
             Picker::Compare(_) => p
-                .plugin_choices(Some(Recognition::Dictation))
-                .chain(p.plugin_choices(Some(Recognition::File)))
+                .custom_asr_choices(Recognition::Dictation)
+                .into_iter()
+                .chain(p.custom_asr_choices(Recognition::File))
                 .find(|m| m.label == name)
+                .or_else(|| {
+                    p.plugin_choices(Some(Recognition::Dictation))
+                        .chain(p.plugin_choices(Some(Recognition::File)))
+                        .find(|m| m.label == name)
+                })
                 .map(|m| m.category),
             Picker::Usage(engine::Task::Translate) | Picker::SubtitleModel => p
                 .plugin_choices(None)
@@ -1155,9 +1183,10 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
         kind,
         Picker::Usage(engine::Task::Translate) | Picker::SubtitleModel
     );
-    // 每次打开时冻结来源和行号。排序只改变可见顺序，提交仍使用 options 生成的原始索引。
+    // 每次打开时冻结来源、底层模型 ID 和行号。排序只改变可见顺序，提交仍使用 options 生成的原始索引。
     let sources = stored(Vec::<crate::model_sources::Source>::new());
     let source_ids = stored(Vec::<usize>::new());
+    let entry_model_ids = stored(Vec::<String>::new());
     let source_name = move |i: usize| sources.with(|rows| rows[i].name.clone());
     let candidates = computed(move || {
         let query = query.get();
@@ -1174,11 +1203,14 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                     let src_name = source_name(source);
                     let src_tr = crate::i18n::t(&src_name);
                     let v_tr = crate::i18n::t(v);
+                    let raw_id = entry_model_ids
+                        .with(|mids| mids.get(i).cloned().unwrap_or_default());
                     ((filter.get() == 0 || filter.get() == category(v))
                         && (src_name.to_lowercase().contains(&needle)
                             || src_tr.to_lowercase().contains(&needle)
                             || v.to_lowercase().contains(&needle)
-                            || v_tr.to_lowercase().contains(&needle)))
+                            || v_tr.to_lowercase().contains(&needle)
+                            || raw_id.to_lowercase().contains(&needle)))
                     .then_some(i)
                 })
                 .collect::<Vec<_>>();
@@ -1236,7 +1268,7 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
         filter.set(0);
         provider.set(0);
         if model {
-            let (rows, ids) = s.prefs.with_untracked(|p| {
+            let (rows, ids, raw_ids) = s.prefs.with_untracked(|p| {
                 let rows = crate::model_sources::picker_sources(p);
                 let index = |tab| rows.iter().rposition(|src| src.tab == tab).unwrap_or(0);
                 let by_key = |key: &str| rows.iter().position(|src| src.key == key).unwrap_or(0);
@@ -1256,56 +1288,108 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                         .position(|src| src.key == m.provider)
                         .unwrap_or_else(|| index(crate::plugins::TAB))
                 };
-                let ids = items.iter().map(|name| {
-                    let v = name.as_str();
-                    if let Some(choice) = match kind {
-                        Picker::Asr(usage) => p.plugin_choices(Some(usage)).find(|m| m.label == v),
-                        Picker::Compare(_) => p
-                            .plugin_choices(Some(Recognition::Dictation))
-                            .chain(p.plugin_choices(Some(Recognition::File)))
-                            .find(|m| m.label == v),
-                        Picker::Usage(engine::Task::Translate) | Picker::SubtitleModel => {
-                            p.plugin_choices(None).find(|m| m.label == v)
+                let pairs: Vec<(usize, String)> = items
+                    .iter()
+                    .map(|name| {
+                        let v = name.as_str();
+                        if let Some(choice) = match kind {
+                            Picker::Asr(usage) => {
+                                p.plugin_choices(Some(usage)).find(|m| m.label == v)
+                            }
+                            Picker::Compare(_) => p
+                                .plugin_choices(Some(Recognition::Dictation))
+                                .chain(p.plugin_choices(Some(Recognition::File)))
+                                .find(|m| m.label == v),
+                            Picker::Usage(engine::Task::Translate) | Picker::SubtitleModel => {
+                                p.plugin_choices(None).find(|m| m.label == v)
+                            }
+                            _ => None,
+                        } {
+                            return (
+                                resolve_choice_source(&choice),
+                                format!("{} {}", choice.id, choice.model),
+                            );
                         }
-                        _ => None,
-                    } {
-                        return resolve_choice_source(&choice);
-                    }
-                    if matches!(kind, Picker::Asr(_) | Picker::Compare(_))
-                        && let Some(m) = engine::cloud::by_label(v)
-                    {
-                        if m.provider_id == "apple-speech"
-                            || m.id == engine::cloud::APPLE_SPEECH_MODEL_ID
+                        if let Some(choice) = match kind {
+                            Picker::Asr(u) => p
+                                .custom_asr_choices(u)
+                                .into_iter()
+                                .find(|m| m.label == *v),
+                            Picker::Compare(_) => p
+                                .custom_asr_choices(Recognition::Dictation)
+                                .into_iter()
+                                .chain(p.custom_asr_choices(Recognition::File))
+                                .find(|m| m.label == *v),
+                            _ => None,
+                        } {
+                            let src_key = choice
+                                .config_provider
+                                .as_deref()
+                                .unwrap_or(&choice.provider);
+                            return (
+                                by_key(src_key),
+                                format!("{} {}", choice.id, choice.model),
+                            );
+                        }
+                        if matches!(kind, Picker::Asr(_) | Picker::Compare(_))
+                            && let Some(m) = engine::cloud::by_label(v)
                         {
-                            return index(1);
+                            if m.provider_id == "apple-speech"
+                                || m.id == engine::cloud::APPLE_SPEECH_MODEL_ID
+                            {
+                                return (index(1), m.id.clone());
+                            }
+                            return (by_key(&m.provider_id), m.id.clone());
                         }
-                        return by_key(&m.provider_id);
-                    }
-                    if translation && let Some(m) = engine::cloud::translations().find(|m| m.label == v) {
-                        return by_key(m.provider);
-                    }
-                    if let Some(m) = p.interpreters().find(|m| m.label == *v) {
-                        return resolve_choice_source(&m);
-                    }
-                    if v == services::FOLLOW || v == "不选择模型" {
-                        return index(usize::MAX);
-                    }
-                    if let Some(svc) = p.services.iter().find(|svc| svc.title() == v) {
-                        if svc.endpoint.starts_with("plugin:") {
-                            return svc
+                        if translation
+                            && let Some(m) = engine::cloud::translations().find(|m| m.label == v)
+                        {
+                            return (by_key(m.provider), m.id.to_owned());
+                        }
+                        if let Some(m) = p.interpreters().find(|m| m.label == *v) {
+                            return (resolve_choice_source(&m), format!("{} {}", m.id, m.model));
+                        }
+                        if v == services::FOLLOW || v == "不选择模型" {
+                            return (index(usize::MAX), "default".to_owned());
+                        }
+                        if let Some(svc) = p.services.iter().find(|svc| svc.title() == v) {
+                            let mid = format!("{} {}", svc.id, svc.model);
+                            if svc.endpoint.starts_with("plugin:") {
+                                return (
+                                    svc.provider_id
+                                        .as_deref()
+                                        .and_then(|k| rows.iter().position(|src| src.key == k))
+                                        .unwrap_or_else(|| index(crate::plugins::TAB)),
+                                    mid,
+                                );
+                            }
+                            let src_idx = svc
                                 .provider_id
                                 .as_deref()
                                 .and_then(|k| rows.iter().position(|src| src.key == k))
-                                .unwrap_or_else(|| index(crate::plugins::TAB));
+                                .unwrap_or_else(|| index(crate::model_sources::OTHER_TAB));
+                            return (src_idx, mid);
                         }
-                        return svc.provider_id.as_deref().map_or(0, by_key);
-                    }
-                    index(1)
-                }).collect();
-                (rows, ids)
+                        let local_id = crate::packs::Pack::ALL
+                            .into_iter()
+                            .find(|pk| {
+                                matches!(pk, crate::packs::Pack::Speech(m) if {
+                                    [Recognition::Dictation, Recognition::Captions, Recognition::File]
+                                        .iter()
+                                        .any(|u| m.title(*u) == v)
+                                }) || matches!(pk, crate::packs::Pack::Text(m) if m.label() == v)
+                            })
+                            .map(|pk| pk.manifest().id.clone())
+                            .unwrap_or_default();
+                        (index(1), local_id)
+                    })
+                    .collect();
+                let (ids, raw_ids): (Vec<_>, Vec<_>) = pairs.into_iter().unzip();
+                (rows, ids, raw_ids)
             });
             sources.replace(rows);
             source_ids.replace(ids);
+            entry_model_ids.replace(raw_ids);
         }
         entries.set(items);
         query.set(String::new());
@@ -1679,11 +1763,21 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                         return Some(choice.credential_provider.unwrap_or(choice.provider));
                     }
                     if let Some(choice) = s.prefs.with(|p| match kind {
-                        Picker::Asr(u) => p.plugin_choices(Some(u)).find(|m| &m.label == name),
+                        Picker::Asr(u) => p
+                            .custom_asr_choices(u)
+                            .into_iter()
+                            .find(|m| &m.label == name)
+                            .or_else(|| p.plugin_choices(Some(u)).find(|m| &m.label == name)),
                         Picker::Compare(_) => p
-                            .plugin_choices(Some(Recognition::Dictation))
-                            .chain(p.plugin_choices(Some(Recognition::File)))
-                            .find(|m| &m.label == name),
+                            .custom_asr_choices(Recognition::Dictation)
+                            .into_iter()
+                            .chain(p.custom_asr_choices(Recognition::File))
+                            .find(|m| &m.label == name)
+                            .or_else(|| {
+                                p.plugin_choices(Some(Recognition::Dictation))
+                                    .chain(p.plugin_choices(Some(Recognition::File)))
+                                    .find(|m| &m.label == name)
+                            }),
                         _ if translation => p.plugin_choices(None).find(|m| &m.label == name),
                         _ => None,
                     }) {
@@ -1863,6 +1957,12 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                 .justify_between()
         } else if inline {
             trigger.max_w(relative(1.))
+        } else if standalone && kind == Picker::Microphone {
+            trigger
+                .w_full()
+                .max_w(relative(1.))
+                .h(px(32.))
+                .justify_between()
         } else if standalone {
             let w = if kind == Picker::Run {
                 280.
@@ -2020,8 +2120,9 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                                                         .is_some()
                                                 }))
                                     });
+                                const SPARKLES: &str = "M9.937 15.5A2 2 0 0 0 8.5 14.063l-6.135-1.582a.5.5 0 0 1 0-.962L8.5 9.936A2 2 0 0 0 9.937 8.5l1.582-6.135a.5.5 0 0 1 .963 0L14.063 8.5A2 2 0 0 0 15.5 9.937l6.135 1.581a.5.5 0 0 1 0 .964L15.5 14.063a2 2 0 0 0-1.437 1.437l-1.582 6.135a.5.5 0 0 1-.963 0zM20 3v4M22 5h-4M4 17v2M5 18H3";
                                 let header_icon = if grp_tab == usize::MAX {
-                                    view().child(glyph(icon_path(Page::Models), t.subtle, 14.))
+                                    view().child(glyph(SPARKLES, t.subtle, 14.))
                                 } else if grp_tab == crate::plugins::TAB {
                                     view().child(glyph(crate::plugins::ICON, t.subtle, 14.))
                                 } else if !grp_brand.is_empty() {
@@ -2362,10 +2463,15 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                             }
                             let active = i == provider.get();
                             let matched_len = count(i).len();
+                            const SPARKLES_RAIL: &str = "M9.937 15.5A2 2 0 0 0 8.5 14.063l-6.135-1.582a.5.5 0 0 1 0-.962L8.5 9.936A2 2 0 0 0 9.937 8.5l1.582-6.135a.5.5 0 0 1 .963 0L14.063 8.5A2 2 0 0 0 15.5 9.937l6.135 1.581a.5.5 0 0 1 0 .964L15.5 14.063a2 2 0 0 0-1.437 1.437l-1.582 6.135a.5.5 0 0 1-.963 0zM20 3v4M22 5h-4M4 17v2M5 18H3";
                             action(&source.name, move || {
                                 pending.set(None);
                                 provider.set(i);
                                 list_scroll.scroll_to(point(px(0.), px(0.)), false);
+                            })
+                            .accessibility_state(AccessibilityState {
+                                pressed: Some(if active { Checked::True } else { Checked::False }),
+                                ..Default::default()
                             })
                             .gap(px(8.))
                             .h(px(32.))
@@ -2377,7 +2483,7 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                             .when(active, |v| v.bg(rgb(t.hover)))
                             .when(!compact, |v| {
                                 if source.tab == usize::MAX {
-                                    return v.child(glyph(icon_path(Page::Models), t.subtle, 14.));
+                                    return v.child(glyph(SPARKLES_RAIL, t.subtle, 14.));
                                 }
                                 if source.tab == crate::plugins::TAB {
                                     return v.child(glyph(crate::plugins::ICON, t.muted, 14.));
@@ -2395,7 +2501,13 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                                     14.,
                                 ))
                             })
-                            .child(line(&source.name, 13., if active { t.fg } else { t.muted }).flex_1().min_w(px(0.)).truncate())
+                            .child(
+                                line(&source.name, 13., if active { t.fg } else { t.muted })
+                                    .when(active, |l| l.font_weight(FontWeight::MEDIUM))
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .truncate(),
+                            )
                             .child(
                                 text(move || count(i).len().to_string())
                                     .font_family(FONT)
@@ -2536,7 +2648,16 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                                             if source.tab == crate::provider::CUSTOM_TAB {
                                                 s.active_custom_provider.set(Some(source.key));
                                             }
-                                            s.tab.set(if compare { 1 } else { source.tab })
+                                            let target_tab = if compare {
+                                                1
+                                            } else if source.tab == usize::MAX
+                                                || source.tab == crate::model_sources::OTHER_TAB
+                                            {
+                                                0
+                                            } else {
+                                                source.tab
+                                            };
+                                            s.tab.set(target_tab)
                                         }
                                     })),
                             )

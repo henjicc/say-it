@@ -58,6 +58,7 @@ impl Scope {
 }
 
 // 只在识别工作线程使用。选区、输入框和模型答复不写入偏好。
+#[derive(Default)]
 pub(crate) struct Focus {
     pub screen: String,
     pub selection: String,

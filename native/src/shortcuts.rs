@@ -121,6 +121,15 @@ pub(crate) fn is_caps_lock_token(token: &str) -> bool {
     )
 }
 
+/// 判断整个快捷键（无论裸键还是带修饰键组合，如 `cmd+capslock`）主键是否为 Caps Lock。
+pub(crate) fn is_capslock_shortcut(key: &str) -> bool {
+    key.split('+')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .next_back()
+        .is_some_and(is_caps_lock_token)
+}
+
 fn is_standalone_allowed_vk(vk: u16, platform: Os) -> bool {
     if (0x70..=0x87).contains(&vk) {
         return true; // F1..=F24
@@ -983,7 +992,7 @@ pub fn validate_profile_key(p: &Preferences, profile_id: &str, raw: &str) -> Res
     let mut profiles = p.profiles.clone();
     if let Some(prof) = profiles.iter_mut().find(|prof| prof.id == profile_id) {
         prof.shortcut_key = trimmed.to_owned();
-        if host_os() == Os::MacOs && is_caps_lock_token(trimmed) {
+        if host_os() == Os::MacOs && is_capslock_shortcut(trimmed) {
             prof.shortcut_hold = false;
         }
     }
@@ -1912,8 +1921,10 @@ pub fn bind(s: Studio, global: bool) {
 
     #[cfg(target_os = "macos")]
     {
-        if global {
-            static MAC_HOTKEY_TASK_STARTED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+        if !global {
+            return;
+        }
+        static MAC_HOTKEY_TASK_STARTED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
             if MAC_HOTKEY_TASK_STARTED.set(()).is_ok()
                 && let Some(mut events) = macos::events()
             {
@@ -2055,7 +2066,6 @@ pub fn bind(s: Studio, global: bool) {
                 macos::set_dictation_active(active);
             });
             cleanup(macos::stop);
-        }
 
         let keys = computed(move || s.prefs.with(|p| p.shortcuts.clone()));
         let assistants =
@@ -2069,9 +2079,7 @@ pub fn bind(s: Studio, global: bool) {
             let onboarding_open = s.modal.get() == Some(crate::onboarding::DIALOG);
             let recording = s.recording_key.get().is_some();
             if recording || onboarding_open || setup_pending.get() {
-                if global {
-                    let _ = macos::configure(&[], &[], None);
-                }
+                let _ = macos::configure(&[], &[], None);
                 return;
             }
             let dictation_keys = keys.get();
@@ -2097,32 +2105,7 @@ pub fn bind(s: Studio, global: bool) {
             if !subtitle.trim().is_empty()
                 && let Ok(parsed) = parse_shortcut(&subtitle, Os::MacOs)
             {
-                if global {
-                    tap_subtitle = Some((parsed.vk, parsed.mods));
-                } else if let Some(name) = parsed.portable_keystroke(Os::MacOs) {
-                    let bound = subtitle.clone();
-                    on_key_with(
-                        &name,
-                        KeyOptions {
-                            when: When::Always,
-                            ..Default::default()
-                        },
-                        move |_| {
-                            if s.exiting.get()
-                                || s.recording_key.get_untracked().is_some()
-                                || s.modal.get_untracked().is_some()
-                                || s.prefs.with_untracked(|p| p.caption_key != bound)
-                            {
-                                return;
-                            }
-                            match s.busy.get_untracked() {
-                                Some((Page::Captions, Activity::Mic)) => s.stop(),
-                                None => s.start(Page::Captions, engine::Source::Live),
-                                _ => {}
-                            }
-                        },
-                    );
-                }
+                tap_subtitle = Some((parsed.vk, parsed.mods));
             }
 
             for (i, key) in entries
@@ -2133,30 +2116,12 @@ pub fn bind(s: Studio, global: bool) {
                 let Ok(parsed) = parse_shortcut(key, Os::MacOs) else {
                     continue;
                 };
-                if global {
-                    tap_assistants.push(macos::TapAssistantBinding {
-                        slot: i,
-                        vk: parsed.vk,
-                        mods: parsed.mods,
-                        press_hold_mode: assistant_holds[i],
-                    });
-                } else if let Some(name) = parsed.portable_keystroke(Os::MacOs) {
-                    on_key_with(
-                        &name,
-                        KeyOptions {
-                            when: When::Always,
-                            ..Default::default()
-                        },
-                        move |_| {
-                            if !s.exiting.get()
-                                && s.recording_key.get_untracked().is_none()
-                                && s.modal.get_untracked() != Some(crate::onboarding::DIALOG)
-                            {
-                                delivery::trigger_assistant(s, i);
-                            }
-                        },
-                    );
-                }
+                tap_assistants.push(macos::TapAssistantBinding {
+                    slot: i,
+                    vk: parsed.vk,
+                    mods: parsed.mods,
+                    press_hold_mode: assistant_holds[i],
+                });
             }
 
             for entry in &dictation_keys.0 {
@@ -2166,44 +2131,12 @@ pub fn bind(s: Studio, global: bool) {
                 let Ok(parsed) = parse_shortcut(&entry.key, Os::MacOs) else {
                     continue;
                 };
-                if global {
-                    tap_dictation.push(macos::TapDictationBinding {
-                        vk: parsed.vk,
-                        mods: parsed.mods,
-                        profile_id: None,
-                        press_hold_mode: entry.hold,
-                    });
-                } else if let Some(name) = parsed.portable_keystroke(Os::MacOs) {
-                    on_key_with(
-                        &name,
-                        KeyOptions {
-                            when: When::Always,
-                            ..Default::default()
-                        },
-                        move |_| {
-                            if !s.exiting.get()
-                                && s.recording_key.get_untracked().is_none()
-                                && s.modal.get_untracked() != Some(crate::onboarding::DIALOG)
-                            {
-                                if s.answer.with(|c| c.stop_voice_from_hotkey(s, false)) {
-                                    return;
-                                }
-                                if s.answer.with(|c| c.hotkey_follows_up()) {
-                                    match s.answer.with(|c| c.prepare_voice_from_hotkey(s)) {
-                                        Ok(true) => s.start(Page::Assistant, engine::Source::Live),
-                                        Ok(false) => {}
-                                        Err(err) => {
-                                            let prefs = s.prefs.get_untracked();
-                                            crate::indicator::show_notice(&prefs, &err);
-                                        }
-                                    }
-                                    return;
-                                }
-                                delivery::trigger(s, delivery::Target::foreground());
-                            }
-                        },
-                    );
-                }
+                tap_dictation.push(macos::TapDictationBinding {
+                    vk: parsed.vk,
+                    mods: parsed.mods,
+                    profile_id: None,
+                    press_hold_mode: entry.hold,
+                });
             }
 
             for prof in profile_list
@@ -2213,63 +2146,24 @@ pub fn bind(s: Studio, global: bool) {
                 let Ok(parsed) = parse_shortcut(&prof.shortcut_key, Os::MacOs) else {
                     continue;
                 };
-                if global {
-                    tap_dictation.push(macos::TapDictationBinding {
-                        vk: parsed.vk,
-                        mods: parsed.mods,
-                        profile_id: Some(prof.id.clone()),
-                        press_hold_mode: prof.shortcut_hold,
-                    });
-                } else if let Some(name) = parsed.portable_keystroke(Os::MacOs) {
-                    let pid_press = prof.id.clone();
-                    on_key_with(
-                        &name,
-                        KeyOptions {
-                            when: When::Always,
-                            ..Default::default()
-                        },
-                        move |_| {
-                            if !s.exiting.get()
-                                && s.recording_key.get_untracked().is_none()
-                                && s.modal.get_untracked() != Some(crate::onboarding::DIALOG)
-                            {
-                                if s.answer.with(|c| c.stop_voice_from_hotkey(s, false)) {
-                                    return;
-                                }
-                                if s.answer.with(|c| c.hotkey_follows_up()) {
-                                    match s.answer.with(|c| c.prepare_voice_from_hotkey(s)) {
-                                        Ok(true) => s.start(Page::Assistant, engine::Source::Live),
-                                        Ok(false) => {}
-                                        Err(err) => {
-                                            let prefs = s.prefs.get_untracked();
-                                            crate::indicator::show_notice(&prefs, &err);
-                                        }
-                                    }
-                                    return;
-                                }
-                                delivery::trigger_profile(
-                                    s,
-                                    delivery::Target::foreground(),
-                                    pid_press.clone(),
-                                );
-                            }
-                        },
-                    );
-                }
+                tap_dictation.push(macos::TapDictationBinding {
+                    vk: parsed.vk,
+                    mods: parsed.mods,
+                    profile_id: Some(prof.id.clone()),
+                    press_hold_mode: prof.shortcut_hold,
+                });
             }
 
-            if global {
-                let reg_errors = macos::configure(&tap_dictation, &tap_assistants, tap_subtitle);
-                if let Some((_, first_err)) = reg_errors.iter().next() {
-                    s.message.set(first_err.clone());
-                    prev_reg_err.replace(Some(first_err.clone()));
-                } else if let Some(old_err) = prev_reg_err.replace(None)
-                    && s.message.get_untracked() == old_err
-                {
-                    s.message.set(String::new());
-                }
-                s.shortcut_reg_errors.set(reg_errors);
+            let reg_errors = macos::configure(&tap_dictation, &tap_assistants, tap_subtitle);
+            if let Some((_, first_err)) = reg_errors.iter().next() {
+                s.message.set(first_err.clone());
+                prev_reg_err.replace(Some(first_err.clone()));
+            } else if let Some(old_err) = prev_reg_err.replace(None)
+                && s.message.get_untracked() == old_err
+            {
+                s.message.set(String::new());
             }
+            s.shortcut_reg_errors.set(reg_errors);
         });
     }
 }
@@ -2299,15 +2193,58 @@ fn trigger_mode_dropdown(
 ) -> View {
     let t = theme();
     let open = signal(false);
+    let place_up = signal(false);
+    let cursor = signal(None::<usize>);
     let anchor = element_ref();
     let read_cur = std::rc::Rc::new(read_hold);
     let read_menu = read_cur.clone();
+    let read_toggle = read_cur.clone();
     let write_fn = std::rc::Rc::new(set_hold);
     let disable_hold_rc = std::rc::Rc::new(disable_hold);
+    let close = move || {
+        open.set(false);
+        cursor.set(None);
+    };
+    let toggle = {
+        let read_toggle = read_toggle.clone();
+        move || {
+            if open.get_untracked() {
+                close();
+                return;
+            }
+            cursor.set(Some(usize::from(read_toggle())));
+            open.set(true);
+            spawn(async move {
+                if let (Some(rect), Some(win)) = (
+                    anchor.measure().await,
+                    nsh_core::element::desktop::window_state(),
+                ) {
+                    let below = (win.bounds.size.height.0
+                        - (rect.page.y.0 + rect.frame.size.height.0)
+                        - 16.)
+                        .max(0.);
+                    let above = (rect.page.y.0 - 16.).max(0.);
+                    place_up.try_set(below < 140. && above > below);
+                }
+            });
+        }
+    };
+    let toggle_key = toggle.clone();
     view()
         .child(
-            action("触发方式", move || open.update(|b| *b = !*b))
+            action("触发方式", toggle)
                 .element_ref(&anchor)
+                .role(AccessibilityRole::Combobox)
+                .accessibility_state(move || AccessibilityState {
+                    expanded: Some(open.get()),
+                    has_popup: true,
+                    ..Default::default()
+                })
+                .on_key_down(move |e: &KeyEvent| {
+                    if matches!(e.key.as_ref(), "ArrowDown" | "ArrowUp") && !open.get_untracked() {
+                        toggle_key();
+                    }
+                })
                 .h(px(28.))
                 .px(px(8.))
                 .gap(px(6.))
@@ -2316,7 +2253,13 @@ fn trigger_mode_dropdown(
                 .child(dynamic(move || {
                     line(if read_cur() { "按住" } else { "按一下" }, 13., t.fg)
                 }))
-                .child(glyph(DOWN, t.muted, 14.)),
+                .child(
+                    view()
+                        .transition_transform()
+                        .duration(duration(FAST))
+                        .rotate(move || deg(if open.get() { 180. } else { 0. }))
+                        .child(glyph(DOWN, t.muted, 14.)),
+                ),
         )
         .child(dynamic(move || {
             if !open.get() || outgoing() {
@@ -2326,23 +2269,72 @@ fn trigger_mode_dropdown(
             let hold_disabled = disable_hold_rc();
             let w1 = write_fn.clone();
             let w2 = write_fn.clone();
+            let w_enter = write_fn.clone();
+            for key in ["down", "up"] {
+                on_key_with(
+                    key,
+                    KeyOptions {
+                        when: nsh_core::keymap::When::Always,
+                        ..Default::default()
+                    },
+                    move |_| {
+                        if !open.get_untracked() {
+                            return;
+                        }
+                        if hold_disabled {
+                            cursor.set(Some(0));
+                        } else {
+                            cursor.update(|c| *c = Some(usize::from(*c != Some(1))));
+                        }
+                    },
+                );
+            }
+            on_key_with(
+                "enter",
+                KeyOptions {
+                    when: nsh_core::keymap::When::Always,
+                    ..Default::default()
+                },
+                move |_| {
+                    if !open.get_untracked() {
+                        return;
+                    }
+                    let idx = cursor.get_untracked().unwrap_or(0);
+                    let hold_val = idx == 1;
+                    if !(hold_val && hold_disabled) {
+                        w_enter(hold_val);
+                        close();
+                        anchor.focus();
+                    }
+                },
+            );
+            let up = place_up.get();
             overlay()
                 .anchor(&anchor)
                 .align(nsh_core::overlay::Align::End)
-                .placement(nsh_core::overlay::Placement::Bottom)
+                .placement(if up {
+                    nsh_core::overlay::Placement::Top
+                } else {
+                    nsh_core::overlay::Placement::Bottom
+                })
                 .offset(px(4.))
                 .w(px(108.))
-                .on_press_outside(move |_: &Point<Points>| open.set(false))
-                .on_cancel(move || open.set(false))
+                .on_press_outside(move |_: &Point<Points>| close())
+                .on_cancel(move || {
+                    close();
+                    anchor.focus();
+                })
                 .child(
                     view()
+                        .role(AccessibilityRole::Listbox)
+                        .label(crate::i18n::t("触发方式").into_owned())
                         .p(px(4.))
                         .rounded(px(8.))
                         .border_1()
                         .border_color(rgb(t.edge))
                         .bg(rgb(t.overlay))
                         .shadow(menu_shadow())
-                        .children([(false, "按一下"), (true, "按住")].map(|(hold_val, lbl)| {
+                        .children([(false, "按一下"), (true, "按住")].into_iter().enumerate().map(|(idx, (hold_val, lbl))| {
                             let active = cur_hold == hold_val;
                             let disabled = hold_val && hold_disabled;
                             let wf = if hold_val { w2.clone() } else { w1.clone() };
@@ -2351,7 +2343,14 @@ fn trigger_mode_dropdown(
                                     return;
                                 }
                                 wf(hold_val);
-                                open.set(false);
+                                close();
+                                anchor.focus();
+                            })
+                            .role(AccessibilityRole::Option)
+                            .accessibility_state(AccessibilityState {
+                                selected: active,
+                                disabled,
+                                ..Default::default()
                             })
                             .disabled(move || disabled)
                             .h(px(30.))
@@ -2362,7 +2361,16 @@ fn trigger_mode_dropdown(
                             .when(active && !disabled, |v| {
                                 v.bg(rgb(accent())).hover(|v| v.bg(rgb(accent())))
                             })
-                            .when(!active && !disabled, |v| v.hover(move |v| v.bg(rgb(t.hover))))
+                            .when(!active && !disabled, |v| {
+                                v.bg(move || {
+                                    rgb(if cursor.get() == Some(idx) {
+                                        t.hover
+                                    } else {
+                                        t.overlay
+                                    })
+                                })
+                                .hover(move |v| v.bg(rgb(t.hover)))
+                            })
                             .child(line(
                                 lbl,
                                 13.,
@@ -2402,7 +2410,8 @@ pub fn assistant_row(s: Studio, index: usize, title: &str) -> View {
                         }),
                         Box::new(move || {
                             cfg!(target_os = "macos")
-                                && s.prefs.with(|p| is_caps_lock_token(&p.assistant_keys[index]))
+                                && s.prefs
+                                    .with(|p| is_capslock_shortcut(&p.assistant_keys[index]))
                         }),
                     )
                 },
@@ -2435,9 +2444,29 @@ fn presets() -> [String; 3] {
     }
 }
 
-pub fn guide(s: Studio) -> View {
+pub fn guide(s: Studio, pending_caps: Signal<bool>) -> View {
     let t = theme();
     let selected = computed(move || s.prefs.with(|p| p.shortcuts.0[0].key.clone()));
+    let prev_key = stored(selected.get_untracked());
+    effect(move || {
+        let cur = selected.get();
+        if cur != prev_key.get() {
+            prev_key.replace(cur);
+            pending_caps.set(false);
+        }
+    });
+    #[cfg(target_os = "macos")]
+    effect(move || {
+        let _ = s.recheck.get();
+        let _ = s.foreground.get();
+        if pending_caps.get() && crate::onboarding::mac_perm::input_monitoring_granted() {
+            pending_caps.set(false);
+            set_binding(s, 0, |b| {
+                b.key = "capslock".into();
+                b.hold = false;
+            });
+        }
+    });
     view()
         .py(px(16.))
         .gap(px(14.))
@@ -2462,13 +2491,29 @@ pub fn guide(s: Studio) -> View {
                         .children(presets().map(move |key| {
                             let caption = label(&key);
                             let name = caption.clone();
+                            let is_caps = is_capslock_shortcut(&key);
                             let selected = computed(move || {
-                                s.recording_key.get().is_none() && label(&selected.get()) == name
+                                if s.recording_key.get().is_some() {
+                                    return false;
+                                }
+                                if pending_caps.get() {
+                                    is_caps
+                                } else {
+                                    label(&selected.get()) == name
+                                }
                             });
                             action(&caption, move || {
+                                if cfg!(target_os = "macos")
+                                    && is_caps
+                                    && !crate::onboarding::mac_perm::input_monitoring_granted()
+                                {
+                                    pending_caps.set(true);
+                                    return;
+                                }
+                                pending_caps.set(false);
                                 set_binding(s, 0, |b| {
                                     b.key = key.clone();
-                                    if host_os() == Os::MacOs && is_caps_lock_token(&key) {
+                                    if host_os() == Os::MacOs && is_caps {
                                         b.hold = false;
                                     }
                                 });
@@ -2509,7 +2554,7 @@ pub fn guide(s: Studio) -> View {
                 let _ = s.recheck.get();
                 let _ = s.foreground.get();
                 cfg!(target_os = "macos")
-                    && is_caps_lock_token(&selected.get())
+                    && (pending_caps.get() || is_capslock_shortcut(&selected.get()))
                     && !crate::onboarding::mac_perm::input_monitoring_granted()
             },
             move || {
@@ -2602,7 +2647,7 @@ fn recorder_inner(
                 if assistant_presets.is_some()
                     || (host_os() == Os::MacOs
                         && holds[slot]
-                        && keys[slot].eq_ignore_ascii_case("capslock"))
+                        && is_capslock_shortcut(&keys[slot]))
                 {
                     holds[slot] = false;
                 }
@@ -2642,7 +2687,7 @@ fn recorder_inner(
         } else {
             let _ = set_binding(s, i, |b| {
                 #[cfg(target_os = "macos")]
-                if is_capslock_key(&key) {
+                if is_capslock_shortcut(&key) {
                     b.hold = false;
                 }
                 b.key = key;
@@ -2909,7 +2954,7 @@ fn mode(s: Studio, i: usize, guide: bool) -> View {
     let mac_caps = computed(move || {
         cfg!(target_os = "macos")
             && s.prefs
-                .with(|p| p.shortcuts.0.get(i).is_some_and(|b| is_caps_lock_token(&b.key)))
+                .with(|p| p.shortcuts.0.get(i).is_some_and(|b| is_capslock_shortcut(&b.key)))
     });
     view()
         .flex_row()
@@ -2966,7 +3011,7 @@ pub fn rows(s: Studio) -> View {
             move || {
                 cfg!(target_os = "macos")
                     && s.prefs
-                        .with(|p| p.shortcuts.0.first().is_some_and(|b| is_caps_lock_token(&b.key)))
+                        .with(|p| p.shortcuts.0.first().is_some_and(|b| is_capslock_shortcut(&b.key)))
             },
             move || {
                 line("Caps Lock 在 macOS 上仅支持按一下开关。", 12., theme().muted)
@@ -3024,7 +3069,7 @@ pub fn rows(s: Studio) -> View {
                                             p.shortcuts
                                                 .0
                                                 .get(i)
-                                                .is_some_and(|b| is_caps_lock_token(&b.key))
+                                                .is_some_and(|b| is_capslock_shortcut(&b.key))
                                         })
                                 }),
                             )
@@ -3139,7 +3184,7 @@ pub fn overview(s: Studio) -> View {
                             }),
                             Box::new(move || {
                                 cfg!(target_os = "macos")
-                                    && s.prefs.with(|p| is_caps_lock_token(&p.shortcuts.0[0].key))
+                                    && s.prefs.with(|p| is_capslock_shortcut(&p.shortcuts.0[0].key))
                             }),
                         )
                     },
@@ -3182,7 +3227,7 @@ pub fn overview(s: Studio) -> View {
                                                     p.shortcuts
                                                         .0
                                                         .get(i)
-                                                        .is_some_and(|b| is_caps_lock_token(&b.key))
+                                                        .is_some_and(|b| is_capslock_shortcut(&b.key))
                                                 })
                                         }),
                                     )
@@ -3252,7 +3297,7 @@ pub fn overview(s: Studio) -> View {
                                         p.profiles
                                             .iter()
                                             .find(|v| v.id == id_for_mode.get())
-                                            .is_some_and(|v| is_caps_lock_token(&v.shortcut_key))
+                                            .is_some_and(|v| is_capslock_shortcut(&v.shortcut_key))
                                     })
                             }),
                         ))
@@ -3300,7 +3345,7 @@ pub fn overview(s: Studio) -> View {
                                         p.profiles.iter_mut().find(|v| v.id == target)
                                     {
                                         #[cfg(target_os = "macos")]
-                                        if is_capslock_key(&key) {
+                                        if is_capslock_shortcut(&key) {
                                             prof.shortcut_hold = false;
                                         }
                                         prof.shortcut_key = key;
@@ -3353,7 +3398,7 @@ pub fn overview(s: Studio) -> View {
                                     Box::new(move || {
                                         cfg!(target_os = "macos")
                                             && s.prefs
-                                                .with(|p| is_caps_lock_token(&p.assistant_keys[i]))
+                                                .with(|p| is_capslock_shortcut(&p.assistant_keys[i]))
                                     }),
                                 )
                             },

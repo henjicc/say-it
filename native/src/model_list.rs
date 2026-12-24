@@ -219,7 +219,16 @@ fn item_with_modals(
         }
     });
     let pack_name = manifest.name.clone();
-    let cur_version = manifest.version.clone();
+    let cur_version = computed(move || {
+        let _ = s.installed.get();
+        let _ = manager.partial_rev.get();
+        s.prefs.with(|p| pack.manifest_for(p).version.clone())
+    });
+    let cur_size = computed(move || {
+        let _ = s.installed.get();
+        let _ = manager.partial_rev.get();
+        s.prefs.with(|p| pack.size_for(p))
+    });
     let online_update = computed(move || {
         let installed = s.installed.get();
         s.prefs
@@ -261,17 +270,18 @@ fn item_with_modals(
                                         .font_weight(FontWeight::MEDIUM),
                                 )
                                 .child(dynamic(move || {
+                                    let ver_now = cur_version.get();
                                     if let Some(upd) = online_update.get() {
                                         line(
-                                            format!("v{cur_version} → v{}", upd.version),
+                                            format!("v{ver_now} → v{}", upd.version),
                                             12.,
                                             t.accent,
                                         )
                                     } else {
-                                        line(format!("v{cur_version}"), 12., t.muted)
+                                        line(format!("v{ver_now}"), 12., t.muted)
                                     }
                                 }))
-                                .child(line(bytes(size), 12., t.muted))
+                                .child(dynamic(move || line(bytes(cur_size.get()), 12., t.muted)))
                                 .child(when(
                                     move || plan.picks.contains(&Some(pack)),
                                     move || {
@@ -434,6 +444,13 @@ fn item_with_modals(
                         .map(|p| p.bytes)
                         .unwrap_or_else(|| partial_bytes.get())
                 };
+                let total_bytes = move || {
+                    progress
+                        .get()
+                        .map(|p| p.total)
+                        .filter(|&v| v > 0)
+                        .unwrap_or_else(|| cur_size.get().max(size))
+                };
                 entrance(
                     view()
                         .gap(px(4.))
@@ -446,19 +463,21 @@ fn item_with_modals(
                                     .transition()
                                     .duration(duration(100.))
                                     .w(move || {
+                                        let den = total_bytes().max(1);
                                         Length::from(relative(
-                                            (count() as f32 / size.max(1) as f32).clamp(0., 1.),
+                                            (count() as f32 / den as f32).clamp(0., 1.),
                                         ))
                                     }),
                             ),
                         )
                         .child(
                             text(move || {
+                                let den = total_bytes().max(1);
                                 format!(
                                     "{} / {}    {:.0}%",
                                     bytes(count()),
-                                    bytes(size),
-                                    (100. * count() as f64 / size.max(1) as f64).clamp(0., 100.)
+                                    bytes(den),
+                                    (100. * count() as f64 / den as f64).clamp(0., 100.)
                                 )
                             })
                             .font_family(MONO_FONT)
@@ -524,8 +543,13 @@ fn extra_mode_control(
             }
         });
     };
-    segments(
-        &["停用", "按需", "常驻"],
+    let hints = [
+        "停用该模型，不出现在可用模型列表中",
+        "智能按需：显存与内存充裕时后台自动待命以秒出字；玩游戏或其他软件吃紧时自动释放让路，空闲后自动恢复。",
+        "始终常驻：模型一直留在显存/内存中，不因其他程序吃紧而主动释放。",
+    ];
+    let modes = model_modes(
+        hints,
         move || mode_index(selected.get()),
         move |idx| {
             let next = match idx {
@@ -546,8 +570,8 @@ fn extra_mode_control(
                 apply(next);
             }
         },
-    )
-    .w(px(148.))
+    );
+    view().flex_none().child(modes)
 }
 
 fn extra_item(
@@ -569,6 +593,8 @@ fn extra_item(
     let ver_act = ver.clone();
     let id_partial = id.clone();
     let id_partial_bar = id.clone();
+    let id_opacity = id.clone();
+    let id_status = id.clone();
     let extra_name = upd.name.clone();
     let extra_name_un = upd.name.clone();
     let partial_bytes = computed(move || {
@@ -594,6 +620,21 @@ fn extra_item(
                     view()
                         .flex_1()
                         .min_w(px(0.))
+                        .transition()
+                        .duration(duration(FAST))
+                        .opacity(move || {
+                            if s.prefs.with(|p| {
+                                p.local_model_modes
+                                    .get(&id_opacity)
+                                    .copied()
+                                    .unwrap_or_default()
+                            }) == LocalModelMode::Off
+                            {
+                                0.55_f32
+                            } else {
+                                1.
+                            }
+                        })
                         .gap(px(4.))
                         .child(
                             view()
@@ -634,6 +675,18 @@ fn extra_item(
                             .items_center()
                             .gap(px(6.))
                             .child(button("暂停", false, move || manager.pause_extra(&id_p)))
+                            .child(button("取消", false, move || manager.cancel_extra(&id_c)));
+                    }
+                    if manager
+                        .extra_queued
+                        .with(|q| q.iter().any(|x| x == &id_prog))
+                    {
+                        let id_c = id_prog.clone();
+                        return view()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(line("排队中", 12., t.muted))
                             .child(button("取消", false, move || manager.cancel_extra(&id_c)));
                     }
                     let installed_ver = manager
@@ -702,6 +755,20 @@ fn extra_item(
                 })),
         )
         .child(dynamic(move || {
+            let installed_now = manager.extra_installed.with(|m| m.contains_key(&id_status));
+            let mode_now = s.prefs.with(|p| {
+                p.local_model_modes
+                    .get(&id_status)
+                    .copied()
+                    .unwrap_or_default()
+            });
+            if installed_now && mode_now == LocalModelMode::Pinned {
+                view().child(line("没有功能在用这个模型，暂不加载", 12., t.muted))
+            } else {
+                view()
+            }
+        }))
+        .child(dynamic(move || {
             if let Some((done, total)) = manager.extra_progress.with(|m| m.get(&id).copied()) {
                 let ratio = if total > 0 {
                     (done as f32 / total as f32).clamp(0., 1.)
@@ -763,23 +830,38 @@ fn model_modals_overlay(
 ) -> View {
     let t = theme();
     let backdrop_color = if dark() { 0x000000ad } else { 0x0f172a4d };
+    let uninstall_error: Signal<Option<String>> = signal(None);
+    let unpinning = signal(false);
+    let unpin_error: Signal<Option<String>> = signal(None);
+    effect(move || {
+        let _ = uninstall_modal.get();
+        uninstall_error.set(None);
+    });
+    effect(move || {
+        let _ = unpin_modal.get();
+        unpin_error.set(None);
+    });
     view()
         .child(dynamic(move || {
             let Some(target) = uninstall_modal.get() else {
                 return view().into_element();
             };
-            let close = move || uninstall_modal.set(None);
-            match target {
-                UninstallModal::Builtin(pack, name) => confirm_modal_overlay(
-                    "确认卸载模型",
-                    format!("确认卸载“{name}”吗？卸载后会立即释放内存/显存并删除本地模型文件，下次使用需重新下载。"),
-                    "卸载",
-                    true,
-                    move || {
+            let close = move || {
+                if !uninstalling.get_untracked() {
+                    uninstall_error.set(None);
+                    uninstall_modal.set(None);
+                }
+            };
+            let (prompt, on_confirm): (String, std::rc::Rc<dyn Fn()>) = match target {
+                UninstallModal::Builtin(pack, name) => (
+                    format!(
+                        "确认卸载“{name}”吗？卸载后会立即释放内存/显存并删除本地模型文件，下次使用需重新下载。"
+                    ),
+                    std::rc::Rc::new(move || {
                         if uninstalling.get_untracked() {
                             return;
                         }
-                        uninstall_modal.set(None);
+                        uninstall_error.set(None);
                         uninstalling.set(true);
                         let prefs = s.prefs.get_untracked();
                         let name_done = name.clone();
@@ -791,36 +873,31 @@ fn model_modals_overlay(
                             .await
                             .map_err(|e| e.to_string())
                             .and_then(|r| r);
-                            uninstalling.try_set(false);
+                            let _ = uninstalling.try_set(false);
                             match res {
                                 Ok(detected) => {
+                                    let _ = uninstall_modal.try_set(None);
                                     let _ = s.installed.try_set(detected);
                                     let _ = s.message.try_set(format!("已卸载 {name_done}"));
                                 }
                                 Err(e) => {
-                                    let _ = s.message.try_set(e);
+                                    let _ = uninstall_error.try_set(Some(e));
                                 }
                             }
                         });
-                    },
-                    close,
-                )
-                .into_element(),
-                UninstallModal::Extra(id_rm, name) => confirm_modal_overlay(
-                    "确认卸载模型",
+                    }),
+                ),
+                UninstallModal::Extra(id_rm, name) => (
                     format!("确认卸载“{name}”吗？模型文件与该模型包的设置会被删除。"),
-                    "卸载",
-                    true,
-                    move || {
+                    std::rc::Rc::new(move || {
                         if uninstalling.get_untracked() {
                             return;
                         }
                         if let Err(e) = s.downloads.validate_uninstall_extra_pack(&id_rm) {
-                            uninstall_modal.set(None);
-                            s.message.set(e);
+                            uninstall_error.set(Some(e));
                             return;
                         }
-                        uninstall_modal.set(None);
+                        uninstall_error.set(None);
                         uninstalling.set(true);
                         let id_bg = id_rm.clone();
                         let id_done = id_rm.clone();
@@ -832,9 +909,10 @@ fn model_modals_overlay(
                             .await
                             .map_err(|e| e.to_string())
                             .and_then(|r| r);
-                            uninstalling.try_set(false);
+                            let _ = uninstalling.try_set(false);
                             match res {
                                 Ok(()) => {
+                                    let _ = uninstall_modal.try_set(None);
                                     s.downloads.finish_uninstall_extra_pack();
                                     s.prefs.update(|p| {
                                         p.local_model_modes.remove(&id_done);
@@ -842,64 +920,27 @@ fn model_modals_overlay(
                                     let _ = s.message.try_set(format!("已卸载 {name_done}"));
                                 }
                                 Err(e) => {
-                                    let _ = s.message.try_set(e);
+                                    let _ = uninstall_error.try_set(Some(e));
                                 }
                             }
                         });
-                    },
-                    close,
-                )
-                .into_element(),
+                    }),
+                ),
+            };
+            let cancel_ref = element_ref();
+            let focused = stored(false);
+            let start = if reduce_motion() { 1. } else { 0. };
+            let scrim = animated_value(start);
+            let phase = animated_value(start);
+            let scale = animated_value(0.975 + 0.025 * start);
+            let offset = animated_value((1. - start) * 8.);
+            if start < 1. {
+                let ease = Easing::Bezier(0.22, 1., 0.36, 1.);
+                let _ = scrim.timing(1., duration(160.), ease);
+                let _ = phase.timing(1., duration(180.), ease);
+                let _ = scale.timing(1., duration(180.), ease);
+                let _ = offset.timing(0., duration(180.), ease);
             }
-        }))
-        .child(dynamic(move || {
-            let Some(target) = unpin_modal.get() else {
-                return view().into_element();
-            };
-            let close = move || unpin_modal.set(None);
-            let (name, next, apply_fn): (
-                String,
-                LocalModelMode,
-                std::rc::Rc<dyn Fn(bool)>,
-            ) = match target {
-                UnpinModal::Builtin(pack, name, next) => (
-                    name,
-                    next,
-                    std::rc::Rc::new(move |release: bool| {
-                        unpin_modal.set(None);
-                        s.prefs.update(|p| {
-                            p.local_model_modes.insert(pack.manifest().id.clone(), next);
-                        });
-                        if !s.preview {
-                            residency::mode_changed(pack, next, release);
-                        }
-                    }),
-                ),
-                UnpinModal::Extra(id, name, next) => (
-                    name,
-                    next,
-                    std::rc::Rc::new(move |release: bool| {
-                        unpin_modal.set(None);
-                        s.prefs.update(|p| {
-                            if next == LocalModelMode::OnDemand {
-                                p.local_model_modes.remove(&id);
-                            } else {
-                                p.local_model_modes.insert(id.clone(), next);
-                            }
-                        });
-                        if release && !s.preview {
-                            residency::release();
-                        }
-                    }),
-                ),
-            };
-            let off = next == LocalModelMode::Off;
-            let title = if off { "停用并取消常驻" } else { "取消常驻" };
-            let prompt = format!(
-                "要立即释放“{name}”占用的内存和显存吗？模型文件会保留，下次使用时重新加载。正在使用的识别模型会在任务结束后释放。"
-            );
-            let a1 = apply_fn.clone();
-            let a2 = apply_fn;
             overlay()
                 .on_cancel(close)
                 .absolute()
@@ -913,6 +954,7 @@ fn model_modals_overlay(
                         .absolute()
                         .inset(px(0.))
                         .bg(rgba(backdrop_color))
+                        .bind_opacity(&scrim)
                         .on_press(close),
                 )
                 .child(
@@ -924,6 +966,211 @@ fn model_modals_overlay(
                         .border_1()
                         .border_color(rgb(t.edge))
                         .shadow(menu_shadow())
+                        .role(AccessibilityRole::AlertDialog)
+                        .label(crate::i18n::t("确认卸载模型").into_owned())
+                        .bind_opacity(&phase)
+                        .bind_scale(&scale)
+                        .bind_translate_y(&offset)
+                        .child(
+                            view()
+                                .px(px(20.))
+                                .py(px(14.))
+                                .border_b_1()
+                                .border_color(rgb(t.line))
+                                .child(
+                                    line("确认卸载模型", 15., t.fg)
+                                        .font_weight(FontWeight::SEMIBOLD),
+                                ),
+                        )
+                        .child(
+                            view()
+                                .px(px(20.))
+                                .py(px(16.))
+                                .gap(px(8.))
+                                .child(
+                                    line(prompt, 13., t.subtle)
+                                        .line_height(nsh_core::LineHeight::Multiple(1.6)),
+                                )
+                                .child(dynamic(move || {
+                                    view().when_some(uninstall_error.get(), |v, err| {
+                                        v.child(line(err, 12., t.err))
+                                    })
+                                })),
+                        )
+                        .child(
+                            view()
+                                .flex_row()
+                                .justify_end()
+                                .gap(px(8.))
+                                .px(px(20.))
+                                .py(px(12.))
+                                .border_t_1()
+                                .border_color(rgb(t.line))
+                                .child(
+                                    secondary("取消", close)
+                                        .h(px(26.))
+                                        .disabled(move || uninstalling.get())
+                                        .element_ref(&cancel_ref)
+                                        .when(!s.preview, |v| {
+                                            v.on_layout(move |_: &Bounds<Points>| {
+                                                if !focused.replace(true) {
+                                                    cancel_ref.focus();
+                                                }
+                                            })
+                                        }),
+                                )
+                                .child(dynamic(move || {
+                                    let busy = uninstalling.get();
+                                    let run = on_confirm.clone();
+                                    danger_button(
+                                        if busy { "正在卸载…" } else { "卸载" },
+                                        move || run(),
+                                    )
+                                    .h(px(26.))
+                                    .disabled(busy)
+                                })),
+                        ),
+                )
+                .into_element()
+        }))
+        .child(dynamic(move || {
+            let Some(target) = unpin_modal.get() else {
+                return view().into_element();
+            };
+            let close = move || {
+                if !unpinning.get_untracked() {
+                    unpin_error.set(None);
+                    unpin_modal.set(None);
+                }
+            };
+            let (name, next, apply_fn): (
+                String,
+                LocalModelMode,
+                std::rc::Rc<dyn Fn(bool)>,
+            ) = match target {
+                UnpinModal::Builtin(pack, name, next) => (
+                    name,
+                    next,
+                    std::rc::Rc::new(move |release: bool| {
+                        if unpinning.get_untracked() {
+                            return;
+                        }
+                        unpin_error.set(None);
+                        unpinning.set(true);
+                        s.prefs.update(|p| {
+                            p.local_model_modes.insert(pack.manifest().id.clone(), next);
+                        });
+                        if s.preview {
+                            unpinning.set(false);
+                            unpin_modal.set(None);
+                            return;
+                        }
+                        spawn(async move {
+                            let res = nsh_core::element::blocking(move || {
+                                residency::mode_changed(pack, next, release);
+                            })
+                            .await;
+                            let _ = unpinning.try_set(false);
+                            match res {
+                                Ok(()) => {
+                                    let _ = unpin_modal.try_set(None);
+                                }
+                                Err(e) => {
+                                    let _ = unpin_error.try_set(Some(e.to_string()));
+                                }
+                            }
+                        });
+                    }),
+                ),
+                UnpinModal::Extra(id, name, next) => (
+                    name,
+                    next,
+                    std::rc::Rc::new(move |release: bool| {
+                        if unpinning.get_untracked() {
+                            return;
+                        }
+                        unpin_error.set(None);
+                        unpinning.set(true);
+                        let id_run = id.clone();
+                        s.prefs.update(|p| {
+                            if next == LocalModelMode::OnDemand {
+                                p.local_model_modes.remove(&id);
+                            } else {
+                                p.local_model_modes.insert(id.clone(), next);
+                            }
+                        });
+                        if s.preview {
+                            unpinning.set(false);
+                            unpin_modal.set(None);
+                            return;
+                        }
+                        spawn(async move {
+                            let res = nsh_core::element::blocking(move || {
+                                residency::mode_changed_extra(&id_run, next, release);
+                            })
+                            .await;
+                            let _ = unpinning.try_set(false);
+                            match res {
+                                Ok(()) => {
+                                    let _ = unpin_modal.try_set(None);
+                                }
+                                Err(e) => {
+                                    let _ = unpin_error.try_set(Some(e.to_string()));
+                                }
+                            }
+                        });
+                    }),
+                ),
+            };
+            let off = next == LocalModelMode::Off;
+            let title = if off { "停用并取消常驻" } else { "取消常驻" };
+            let prompt = format!(
+                "要立即释放“{name}”占用的内存和显存吗？模型文件会保留，下次使用时重新加载。正在使用的识别模型会在任务结束后释放。"
+            );
+            let a1 = apply_fn.clone();
+            let a2 = apply_fn;
+            let start = if reduce_motion() { 1. } else { 0. };
+            let scrim = animated_value(start);
+            let phase = animated_value(start);
+            let scale = animated_value(0.975 + 0.025 * start);
+            let offset = animated_value((1. - start) * 8.);
+            if start < 1. {
+                let ease = Easing::Bezier(0.22, 1., 0.36, 1.);
+                let _ = scrim.timing(1., duration(160.), ease);
+                let _ = phase.timing(1., duration(180.), ease);
+                let _ = scale.timing(1., duration(180.), ease);
+                let _ = offset.timing(0., duration(180.), ease);
+            }
+            overlay()
+                .on_cancel(close)
+                .absolute()
+                .inset(px(0.))
+                .z_index(90)
+                .p(px(20.))
+                .items_center()
+                .justify_center()
+                .child(
+                    view()
+                        .absolute()
+                        .inset(px(0.))
+                        .bg(rgba(backdrop_color))
+                        .bind_opacity(&scrim)
+                        .on_press(close),
+                )
+                .child(
+                    view()
+                        .w(px(440.))
+                        .max_w(relative(1.))
+                        .rounded(px(10.))
+                        .bg(rgb(t.overlay))
+                        .border_1()
+                        .border_color(rgb(t.edge))
+                        .shadow(menu_shadow())
+                        .role(AccessibilityRole::AlertDialog)
+                        .label(crate::i18n::t(title).into_owned())
+                        .bind_opacity(&phase)
+                        .bind_scale(&scale)
+                        .bind_translate_y(&offset)
                         .child(
                             view()
                                 .px(px(20.))
@@ -935,10 +1182,19 @@ fn model_modals_overlay(
                                 ),
                         )
                         .child(
-                            view().px(px(20.)).py(px(16.)).child(
-                                line(prompt, 13., t.subtle)
-                                    .line_height(nsh_core::LineHeight::Multiple(1.6)),
-                            ),
+                            view()
+                                .px(px(20.))
+                                .py(px(16.))
+                                .gap(px(8.))
+                                .child(
+                                    line(prompt, 13., t.subtle)
+                                        .line_height(nsh_core::LineHeight::Multiple(1.6)),
+                                )
+                                .child(dynamic(move || {
+                                    view().when_some(unpin_error.get(), |v, err| {
+                                        v.child(line(err, 12., t.err))
+                                    })
+                                })),
                         )
                         .child({
                             let cancel_ref = element_ref();
@@ -954,6 +1210,8 @@ fn model_modals_overlay(
                                 .border_color(rgb(t.line))
                                 .child(
                                     secondary("取消", close)
+                                        .h(px(26.))
+                                        .disabled(move || unpinning.get())
                                         .element_ref(&cancel_ref)
                                         .when(!s.preview, |v| {
                                             v.on_layout(move |_: &Bounds<Points>| {
@@ -963,15 +1221,39 @@ fn model_modals_overlay(
                                             })
                                         }),
                                 )
-                                .child(secondary(
-                                    if off { "仅停用" } else { "仅取消常驻" },
-                                    move || a1(false),
-                                ))
-                                .child(button(
-                                    if off { "停用并释放" } else { "立即释放" },
-                                    true,
-                                    move || a2(true),
-                                ))
+                                .child(dynamic(move || {
+                                    let busy = unpinning.get();
+                                    let run = a1.clone();
+                                    secondary(
+                                        if busy {
+                                            "处理中…"
+                                        } else if off {
+                                            "仅停用"
+                                        } else {
+                                            "仅取消常驻"
+                                        },
+                                        move || run(false),
+                                    )
+                                    .h(px(26.))
+                                    .disabled(busy)
+                                }))
+                                .child(dynamic(move || {
+                                    let busy = unpinning.get();
+                                    let run = a2.clone();
+                                    button(
+                                        if busy {
+                                            "处理中…"
+                                        } else if off {
+                                            "停用并释放"
+                                        } else {
+                                            "立即释放"
+                                        },
+                                        true,
+                                        move || run(true),
+                                    )
+                                    .h(px(26.))
+                                    .disabled(busy)
+                                }))
                         }),
                 )
                 .into_element()
@@ -1051,6 +1333,7 @@ pub fn list(s: Studio, pro: bool) -> View {
             .child(catalog_status_banner(s))
             .child(dynamic(move || {
                 let plan = plan_sig.get();
+                let _ = s.installed.get();
                 if plan.picks[0].is_none() {
                     return view();
                 }

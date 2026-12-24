@@ -1331,8 +1331,36 @@ fn hotword_row(s: Studio, index: usize, initial_text: String) -> View {
 fn provider_dropdown(s: Studio) -> View {
     let t = theme();
     let open = signal(false);
+    let place_up = signal(false);
+    let cursor = signal(None::<usize>);
     let anchor = element_ref();
-    let close = move || open.set(false);
+    let close = move || {
+        open.set(false);
+        cursor.set(None);
+    };
+    let toggle = move || {
+        if open.get_untracked() {
+            close();
+            return;
+        }
+        let providers = s.prefs.with_untracked(sync_providers_for);
+        let sel = s.lexicon.selected_provider.get_untracked();
+        cursor.set(providers.iter().position(|p| p.id == sel).or(Some(0)));
+        open.set(true);
+        spawn(async move {
+            if let (Some(rect), Some(win)) = (
+                anchor.measure().await,
+                nsh_core::element::desktop::window_state(),
+            ) {
+                let below = (win.bounds.size.height.0
+                    - (rect.page.y.0 + rect.frame.size.height.0)
+                    - 16.)
+                    .max(0.);
+                let above = (rect.page.y.0 - 16.).max(0.);
+                place_up.try_set(below < 180. && above > below);
+            }
+        });
+    };
     let current_label = move || {
         let providers = s.prefs.with(sync_providers_for);
         let sel = s.lexicon.selected_provider.get();
@@ -1345,8 +1373,19 @@ fn provider_dropdown(s: Studio) -> View {
     };
     view()
         .child(
-            action("云端词表所属的供应商", move || open.update(|v| *v = !*v))
+            action("云端词表所属的供应商", toggle)
                 .element_ref(&anchor)
+                .role(AccessibilityRole::Combobox)
+                .accessibility_state(move || AccessibilityState {
+                    expanded: Some(open.get()),
+                    has_popup: true,
+                    ..Default::default()
+                })
+                .on_key_down(move |e: &KeyEvent| {
+                    if matches!(e.key.as_ref(), "ArrowDown" | "ArrowUp") && !open.get_untracked() {
+                        toggle();
+                    }
+                })
                 .h(px(30.))
                 .px(px(8.))
                 .gap(px(6.))
@@ -1356,7 +1395,13 @@ fn provider_dropdown(s: Studio) -> View {
                         .text_size(px(13.))
                         .text_color(rgb(t.fg)),
                 )
-                .child(glyph(DOWN, t.muted, 13.)),
+                .child(
+                    view()
+                        .transition_transform()
+                        .duration(duration(FAST))
+                        .rotate(move || deg(if open.get() { 180. } else { 0. }))
+                        .child(glyph(DOWN, t.muted, 13.)),
+                ),
         )
         .child(dynamic(move || {
             if !open.get() || outgoing() {
@@ -1370,9 +1415,53 @@ fn provider_dropdown(s: Studio) -> View {
                 .or_else(|| providers.first())
                 .map(|p| p.id.clone())
                 .unwrap_or_else(|| "bailian".into());
+            let count = providers.len();
+            let ids_enter: Vec<String> = providers.iter().map(|p| p.id.clone()).collect();
+            for (key, forward) in [("down", true), ("up", false)] {
+                on_key_with(
+                    key,
+                    KeyOptions {
+                        when: nsh_core::keymap::When::Always,
+                        ..Default::default()
+                    },
+                    move |_| {
+                        if !open.get_untracked() || count == 0 {
+                            return;
+                        }
+                        cursor.update(|c| {
+                            *c = Some(match (*c, forward) {
+                                (None, true) => 0,
+                                (None, false) => count - 1,
+                                (Some(i), true) => (i + 1) % count,
+                                (Some(i), false) => (i + count - 1) % count,
+                            });
+                        });
+                    },
+                );
+            }
+            on_key_with(
+                "enter",
+                KeyOptions {
+                    when: nsh_core::keymap::When::Always,
+                    ..Default::default()
+                },
+                move |_| {
+                    if !open.get_untracked() {
+                        return;
+                    }
+                    if let Some(i) = cursor.get_untracked()
+                        && let Some(id_val) = ids_enter.get(i)
+                    {
+                        s.lexicon.selected_provider.set(id_val.clone());
+                        close();
+                        anchor.focus();
+                    }
+                },
+            );
+            let up = place_up.get();
             overlay()
                 .anchor(&anchor)
-                .placement(Placement::Bottom)
+                .placement(if up { Placement::Top } else { Placement::Bottom })
                 .align(Align::End)
                 .offset(px(4.))
                 .margin(px(8.))
@@ -1384,24 +1473,40 @@ fn provider_dropdown(s: Studio) -> View {
                 })
                 .child(slide(
                     view()
+                        .role(AccessibilityRole::Listbox)
+                        .label(crate::i18n::t("云端词表所属的供应商").into_owned())
                         .rounded(px(8.))
                         .border_1()
                         .border_color(rgb(t.edge))
                         .bg(rgb(t.overlay))
                         .shadow(menu_shadow())
                         .p(px(4.))
-                        .children(providers.into_iter().map(move |item| {
+                        .children(providers.into_iter().enumerate().map(move |(idx, item)| {
                             let is_active = item.id == active_id;
                             let id_click = item.id.clone();
                             action(&item.display_name, move || {
                                 s.lexicon.selected_provider.set(id_click.clone());
                                 close();
+                                anchor.focus();
+                            })
+                            .role(AccessibilityRole::Option)
+                            .accessibility_state(AccessibilityState {
+                                selected: is_active,
+                                ..Default::default()
                             })
                             .h(px(30.))
                             .px(px(8.))
                             .justify_between()
                             .gap(px(8.))
-                            .bg(rgb(if is_active { t.soft } else { t.overlay }))
+                            .bg(move || {
+                                rgb(if is_active {
+                                    t.soft
+                                } else if cursor.get() == Some(idx) {
+                                    t.hover
+                                } else {
+                                    t.overlay
+                                })
+                            })
                             .hover(move |v| v.bg(rgb(t.hover)))
                             .child(line(
                                 item.display_name,
@@ -1410,7 +1515,7 @@ fn provider_dropdown(s: Studio) -> View {
                             ))
                             .when(is_active, |v| v.child(glyph(CHECK, t.accent, 14.)))
                         })),
-                    -4.,
+                    if up { 4. } else { -4. },
                     true,
                     140.,
                 ))

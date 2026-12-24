@@ -175,6 +175,10 @@ fn cursor_near_rect((cx, cy): (i32, i32), size_percent: i32) -> (i32, i32, i32) 
     (x, y, size)
 }
 
+pub(crate) fn is_armed() -> bool {
+    CTRL.with(|cell| cell.borrow().armed.is_some())
+}
+
 pub(crate) fn cursor_over_orb() -> bool {
     let Some((x, y, size)) = MIRRORS.rect() else {
         return false;
@@ -284,7 +288,7 @@ fn schedule_settle(s: Studio, epoch: u64, delay_ms: u64) {
 /// - 常驻悬浮球已开启时，听写快捷键与直接手势也复用悬浮球（对齐正式版 `shortcut_uses_floating_orb`）；
 /// - 智能助手快捷键始终走胶囊/回答窗，不走悬浮球。
 pub(crate) fn should_drive_orb(s: Studio, origin: Origin) -> bool {
-    if matches!(origin, Origin::Assistant(_)) {
+    if matches!(origin, Origin::Assistant(_) | Origin::DockAsk) {
         return false;
     }
     if origin == Origin::Orb {
@@ -385,6 +389,7 @@ pub(crate) fn finish_session(
     cancelled: bool,
     fallback: bool,
     auto_enter: bool,
+    auto_enter_failed: bool,
 ) {
     let (was_active, transient, target, epoch) = CTRL.with(|cell| {
         let mut ctrl = cell.borrow_mut();
@@ -420,7 +425,10 @@ pub(crate) fn finish_session(
                     cell.borrow_mut().recent_injected_target = Some((injected_target, Instant::now()));
                 });
             }
-            if auto_enter {
+            if auto_enter_failed {
+                set_orb_phase(OrbPhase::Error, transient, false, true);
+                schedule_settle(s, epoch, ORB_ERROR_HIDE_MS);
+            } else if auto_enter {
                 set_orb_phase(OrbPhase::Submitted, transient, false, true);
                 if transient {
                     schedule_rearm_or_settle(s, epoch, ORB_SUBMITTED_FEEDBACK_MS);

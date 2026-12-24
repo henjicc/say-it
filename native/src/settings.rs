@@ -547,17 +547,64 @@ pub(crate) fn fresh_install_preferences(_needs_setup: bool) -> Preferences {
     prefs
 }
 
+fn storage_file_path() -> Option<std::path::PathBuf> {
+    if let Some(dir) = nsh_core::element::data_dir() {
+        return Some(dir.join("storage.json"));
+    }
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        beta_storage_path()
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        None
+    }
+}
+
+/// 在读取 `Storage::get_item` 之前直接校验磁盘上的 `storage.json`，避免 `nsh-core` 在文件损坏或不可读时
+/// 静默返回空映射而被误判为首次安装并覆盖原设置文件。
+pub(crate) fn inspect_storage_preferences(
+    path: &std::path::Path,
+) -> Result<Option<Preferences>, String> {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(format!("无法读取本地设置文件（storage.json）：{err}")),
+    };
+    let storage: serde_json::Value = serde_json::from_slice(&bytes)
+        .map_err(|err| format!("本地设置文件（storage.json）已损坏，已暂停自动保存：{err}"))?;
+    let Some(obj) = storage.as_object() else {
+        return Err("本地设置文件（storage.json）格式异常，已暂停自动保存".into());
+    };
+    match obj.get("preferences") {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::String(raw)) => decode(raw)
+            .map(Some)
+            .map_err(|err| format!("偏好设置解析失败，已暂停自动保存：{err}")),
+        Some(_) => Err("本地设置中的 preferences 字段格式异常，已暂停自动保存".into()),
+    }
+}
+
 pub fn preferences(
     persist: bool,
     message: Signal<String>,
 ) -> (Signal<Preferences>, bool, Option<String>) {
-    let loaded = if persist {
-        Storage::get_item("preferences")
+    let loaded: Result<Option<Preferences>, String> = if persist {
+        match storage_file_path() {
+            Some(path) => match inspect_storage_preferences(&path) {
+                Ok(Some(prefs)) => Ok(Some(prefs)),
+                Ok(None) => Storage::get_item("preferences")
+                    .map(|value| decode(&value).map_err(|e| e.to_string()))
+                    .transpose(),
+                Err(err) => Err(err),
+            },
+            None => Storage::get_item("preferences")
+                .map(|value| decode(&value).map_err(|e| e.to_string()))
+                .transpose(),
+        }
     } else {
-        None
-    }
-    .map(|value| decode(&value))
-    .transpose();
+        Ok(None)
+    };
     let mut prefs = loaded
         .as_ref()
         .ok()
@@ -644,4 +691,41 @@ fn beta_storage_path() -> Option<std::path::PathBuf> {
     }
     #[allow(unreachable_code)]
     None
+}
+
+#[cfg(test)]
+mod storage_guard_tests {
+    use super::*;
+
+    #[test]
+    fn inspect_storage_preferences_protects_corrupt_storage() {
+        let dir = std::env::temp_dir().join(format!(
+            "sayit-nsh-storage-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("storage.json");
+
+        assert!(inspect_storage_preferences(&path).unwrap().is_none());
+
+        std::fs::write(&path, b"{truncated-json").unwrap();
+        assert!(inspect_storage_preferences(&path).is_err());
+
+        std::fs::write(&path, b"[]").unwrap();
+        assert!(inspect_storage_preferences(&path).is_err());
+
+        std::fs::write(&path, br#"{"preferences": 123}"#).unwrap();
+        assert!(inspect_storage_preferences(&path).is_err());
+
+        std::fs::write(&path, br#"{"preferences": "{bad"}"#).unwrap();
+        assert!(inspect_storage_preferences(&path).is_err());
+
+        let valid = serde_json::json!({
+            "preferences": serde_json::to_string(&Preferences::default()).unwrap()
+        });
+        std::fs::write(&path, serde_json::to_vec(&valid).unwrap()).unwrap();
+        assert!(inspect_storage_preferences(&path).unwrap().is_some());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

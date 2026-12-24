@@ -133,8 +133,10 @@ impl DelayedMute {
             match started.try_recv() {
                 Ok(length) => {
                     self.started = None;
+                    let margin = if cfg!(target_os = "macos") { 30 } else { 70 };
                     self.deadline = Some(
-                        now + length.min(Duration::from_millis(450)) + Duration::from_millis(70),
+                        now + length.min(Duration::from_millis(450))
+                            + Duration::from_millis(margin),
                     );
                     return;
                 }

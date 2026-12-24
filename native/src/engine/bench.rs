@@ -137,18 +137,16 @@ impl Stream {
                 match kind {
                     "content_block_delta" => {
                         let delta = &event["delta"];
-                        if let Some(text) = delta["text"].as_str() {
-                            if !text.is_empty() {
-                                self.sample.first.get_or_insert(ms);
-                                self.sample.total = Some(ms);
-                                self.sample.output.push_str(text);
-                            }
-                        } else if let Some(thought) = delta["thinking"].as_str() {
-                            if !thought.is_empty() {
-                                self.sample.first.get_or_insert(ms);
-                                self.sample.total = Some(ms);
-                                self.notes.push_str(thought);
-                            }
+                        if let Some(text) = delta["text"].as_str()
+                            && !text.is_empty()
+                        {
+                            let mapped = serde_json::json!({ "content": text });
+                            self.sample.content(&mapped, Some(ms), &mut self.notes);
+                        } else if let Some(thought) = delta["thinking"].as_str()
+                            && !thought.is_empty()
+                        {
+                            let mapped = serde_json::json!({ "reasoning": thought });
+                            self.sample.content(&mapped, Some(ms), &mut self.notes);
                         }
                     }
                     "message_delta" => {
@@ -175,13 +173,12 @@ impl Stream {
                             if let Some(txt) = part["text"].as_str()
                                 && !txt.is_empty()
                             {
-                                self.sample.first.get_or_insert(ms);
-                                self.sample.total = Some(ms);
-                                if part["thought"].as_bool().unwrap_or(false) {
-                                    self.notes.push_str(txt);
+                                let mapped = if part["thought"].as_bool().unwrap_or(false) {
+                                    serde_json::json!({ "reasoning": txt })
                                 } else {
-                                    self.sample.output.push_str(txt);
-                                }
+                                    serde_json::json!({ "content": txt })
+                                };
+                                self.sample.content(&mapped, Some(ms), &mut self.notes);
                             }
                         }
                     }
@@ -583,7 +580,10 @@ where
             if sample.output.trim().is_empty() {
                 return Err("模型未返回文本".into());
             }
-            sample.count(None, sample.total.unwrap_or(total_ms));
+            sample.count(
+                res.output_tokens.map(|n| n as f64),
+                sample.total.unwrap_or(total_ms),
+            );
             sample.finished = true;
             Ok(sample)
         })
@@ -594,6 +594,7 @@ where
         let effort = thinking.sdk_effort(service.thinking.as_deref());
         let profile = services::acp_wire_profile(prefs, service)?;
         let req = cloud::wire::AcpPromptRequest {
+            request_id: uuid::Uuid::new_v4().to_string(),
             profile,
             system_prompt: system.to_owned(),
             user_prompt: text.to_owned(),
@@ -641,7 +642,10 @@ where
             if sample.output.trim().is_empty() {
                 return Err("模型未返回文本".into());
             }
-            sample.count(None, sample.total.unwrap_or(total_ms));
+            sample.count(
+                res.output_tokens.map(|n| n as f64),
+                sample.total.unwrap_or(total_ms),
+            );
             sample.finished = true;
             Ok(sample)
         })
@@ -696,7 +700,10 @@ where
             if sample.output.trim().is_empty() {
                 return Err("模型未返回文本".into());
             }
-            sample.count(None, sample.total.unwrap_or(total_ms));
+            sample.count(
+                res.output_tokens.map(|n| n as f64),
+                sample.total.unwrap_or(total_ms),
+            );
             sample.finished = true;
             Ok(sample)
         })

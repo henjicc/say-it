@@ -414,10 +414,13 @@ pub fn route(s: Studio) -> Memo<bool> {
             });
         }
     });
+    let live_active = computed(move || {
+        s.busy.get() == Some((Page::Captions, Activity::Mic)) || s.interpreting.sync.get()
+    });
     computed(move || {
         s.floating.get()
             && match mode.get() {
-                1 => !debounced_connected.get(),
+                1 => !live_active.get() || !debounced_connected.get(),
                 2 => !cfg!(windows),
                 _ => true,
             }

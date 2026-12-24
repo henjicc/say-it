@@ -667,12 +667,12 @@ fn format_timed_transcript_for_summary(
 fn parse_summary_timestamp_ms(token: &str) -> Option<u64> {
     let parts: Vec<&str> = token.split(':').collect();
     match parts.as_slice() {
-        [mm, ss] => {
+        [mm, ss] if (1..=2).contains(&mm.len()) && ss.len() == 2 => {
             let m: u64 = mm.parse().ok()?;
             let s: u64 = ss.parse().ok()?;
             (s < 60).then_some((m * 60 + s) * 1000)
         }
-        [hh, mm, ss] => {
+        [hh, mm, ss] if (1..=2).contains(&hh.len()) && mm.len() == 2 && ss.len() == 2 => {
             let h: u64 = hh.parse().ok()?;
             let m: u64 = mm.parse().ok()?;
             let s: u64 = ss.parse().ok()?;

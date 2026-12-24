@@ -83,6 +83,9 @@ fn resolve_cloud_choice(prefs: &Preferences, key: &str) -> Option<cloud::Choice>
         ));
     }
     for u in [Recognition::Dictation, Recognition::File] {
+        if let Some(c) = prefs.custom_asr_choices(u).into_iter().find(|c| c.id == key) {
+            return Some(c);
+        }
         if let Some(c) = prefs.plugin_choices(Some(u)).find(|c| c.id == key) {
             return Some(c);
         }

@@ -148,6 +148,20 @@ fn asr_label(p: &Preferences, key: Option<&str>) -> String {
     if let Some(m) = engine::cloud::models().find(|m| m.id == raw) {
         return m.label.clone();
     }
+    if let Some(c) = p
+        .custom_asr_choices(Recognition::Dictation)
+        .into_iter()
+        .find(|c| c.id == raw)
+    {
+        return c.label;
+    }
+    if let Some(rest) = raw.strip_prefix("custom-asr:")
+        && let Some((cp_id, model_id)) = rest.split_once(':')
+        && let Some(cp) = p.custom_providers.iter().find(|c| c.id == cp_id)
+        && let Some(m) = engine::cloud::models().find(|m| m.id == model_id)
+    {
+        return format!("{} · {}（不可用）", m.label, cp.display_name);
+    }
     if let Some(ext) = p.plugin_choices(Some(Recognition::Dictation)).find(|c| c.id == raw) {
         return ext.label;
     }
@@ -349,7 +363,7 @@ fn dual_column_model_select(
         }
         let ordered_sources = s.prefs.with_untracked(crate::model_sources::picker_sources);
         let group_rank = |name: &str, brand: Option<&str>| -> usize {
-            if name == "通用" {
+            if name == "默认" || name == "通用" {
                 return 0;
             }
             if name == "本地" {
@@ -417,6 +431,12 @@ fn dual_column_model_select(
         })
     };
 
+    effect(move || {
+        if !s.foreground.get() && open.get_untracked() {
+            close();
+        }
+    });
+
     view()
         .child(
             action(aria_label, toggle)
@@ -427,14 +447,24 @@ fn dual_column_model_select(
                     has_popup: true,
                     ..Default::default()
                 })
+                .on_key_down(move |e: &KeyEvent| {
+                    if matches!(e.key.as_ref(), "ArrowDown" | "ArrowUp") && !open.get_untracked() {
+                        toggle();
+                    }
+                })
                 .w(px(width))
                 .max_w(px(width))
                 .h(px(30.))
-                .px(px(10.))
+                .px(px(8.))
                 .rounded(px(6.))
-                .border_1()
-                .border_color(rgb(t.edge))
-                .bg(t.surface_bg())
+                .bg(move || -> AdaptiveColor {
+                    if open.get() {
+                        rgb(t.hover).into()
+                    } else {
+                        rgba(0).into()
+                    }
+                })
+                .hover(move |v| v.bg(rgb(t.hover)))
                 .justify_between()
                 .gap(px(6.))
                 .child(
@@ -454,13 +484,19 @@ fn dual_column_model_select(
                             _ => view().into_element(),
                         }))
                         .child(dynamic(move || {
-                            line(current_label(), 12.5, t.fg)
+                            line(current_label(), 13., t.fg)
                                 .flex_1()
                                 .min_w(px(0.))
                                 .truncate()
                         })),
                 )
-                .child(glyph(DOWN, t.muted, 13.)),
+                .child(
+                    view()
+                        .transition_transform()
+                        .duration(duration(FAST))
+                        .rotate(move || deg(if open.get() { 180. } else { 0. }))
+                        .child(glyph(DOWN, t.muted, 13.)),
+                ),
         )
         .child(dynamic(move || {
             if !open.get() || outgoing() {
@@ -492,29 +528,25 @@ fn dual_column_model_select(
                     },
                 );
             }
-            on_key_with(
-                "enter",
-                KeyOptions {
-                    when: nsh_core::keymap::When::Always,
-                    ..Default::default()
-                },
-                move |_| {
-                    if !open.get_untracked() {
-                        return;
-                    }
-                    let items = filtered_items();
-                    let idx = cursor.get_untracked().unwrap_or(0);
-                    if let Some(item) = items.get(idx) {
-                        on_select(item.value.clone());
-                        close();
-                        anchor.focus();
-                    }
-                },
-            );
+            let submit_search = move || {
+                if !open.get_untracked() {
+                    return;
+                }
+                let items = filtered_items();
+                let idx = cursor.get_untracked().unwrap_or(0);
+                if let Some(item) = items.get(idx) {
+                    on_select(item.value.clone());
+                    close();
+                    anchor.focus();
+                }
+            };
             let groups = snap_groups.get();
             let show_mode_filter = snapshot.with(|list| list.iter().any(|o| o.asr_mode.is_some()));
             let right_scroll = element_ref();
-            let placement = if place_up.get() {
+            let did_scroll_sel = stored(false);
+            let initial_sel_idx = cursor.get_untracked();
+            let up = place_up.get();
+            let placement = if up {
                 Placement::Top
             } else {
                 Placement::Bottom
@@ -530,7 +562,7 @@ fn dual_column_model_select(
                     close();
                     anchor.focus();
                 })
-                .child(
+                .child(slide(
                     view()
                         .role(AccessibilityRole::Listbox)
                         .label(crate::i18n::t(aria_label).into_owned())
@@ -543,6 +575,17 @@ fn dual_column_model_select(
                         .bg(rgb(t.overlay))
                         .shadow(menu_shadow())
                         .flex_col()
+                        .on_layout(move |_: &Bounds<Points>| {
+                            if !did_scroll_sel.replace(true)
+                                && let Some(idx) = initial_sel_idx
+                                && idx > 3
+                            {
+                                right_scroll.scroll_to(
+                                    point(px(0.), px(((idx - 2) as f32) * 34.)),
+                                    false,
+                                );
+                            }
+                        })
                         .child(
                             view()
                                 .flex_row()
@@ -570,6 +613,7 @@ fn dual_column_model_select(
                                                     cursor.set(None);
                                                     query.set(v.to_owned());
                                                 })
+                                                .on_submit(move |_: &str| submit_search())
                                                 .font_family(FONT)
                                                 .text_size(px(13.))
                                                 .text_color(rgb(t.fg))
@@ -935,16 +979,42 @@ fn dual_column_model_select(
                                 .border_t_1()
                                 .border_color(rgb(t.line))
                                 .child(button("管理模型", false, move || {
+                                    let grp = active_group.get_untracked();
+                                    let matched_src = if !grp.is_empty() {
+                                        s.prefs.with_untracked(|p| {
+                                            crate::model_sources::picker_sources(p)
+                                                .into_iter()
+                                                .find(|src| src.name == grp)
+                                        })
+                                    } else {
+                                        None
+                                    };
                                     close();
-                                    let _ = s.try_go(Page::Models);
+                                    if s.try_go(Page::Models) {
+                                        if let Some(src) = matched_src {
+                                            if src.tab == crate::provider::CUSTOM_TAB {
+                                                s.active_custom_provider.set(Some(src.key));
+                                            }
+                                            if src.tab != usize::MAX
+                                                && src.tab != crate::model_sources::OTHER_TAB
+                                            {
+                                                s.tab.set(src.tab);
+                                            } else {
+                                                s.tab.set(0);
+                                            }
+                                        }
+                                    }
                                 })),
                         ),
-                )
+                    if up { 4. } else { -4. },
+                    true,
+                    180.,
+                ))
                 .into_element()
         }))
 }
 
-/// 独立浮层下拉选择器：仅在展开且非退场时挂载 `overlay()`，支持窗口底边自动上翻、方向键/回车选择与点外部关闭。
+/// 独立浮层下拉选择器：仅在展开且非退场时挂载 `overlay()`，支持窗口底边自动上翻、完整 Combobox/Listbox 无障碍属性、方向键/回车选择与焦点恢复。
 pub(crate) fn popup_select(
     aria_label: &'static str,
     width: f32,
@@ -958,10 +1028,13 @@ pub(crate) fn popup_select(
     let place_up = signal(false);
     let cursor = signal(None::<usize>);
     let anchor = element_ref();
+    let close = move || {
+        open.set(false);
+        cursor.set(None);
+    };
     let toggle = move || {
         if open.get_untracked() {
-            open.set(false);
-            cursor.set(None);
+            close();
             return;
         }
         let cur = selected_value();
@@ -988,13 +1061,24 @@ pub(crate) fn popup_select(
         .child(
             action(aria_label, toggle)
                 .element_ref(&anchor)
+                .role(AccessibilityRole::Combobox)
+                .accessibility_state(move || AccessibilityState {
+                    expanded: Some(open.get()),
+                    has_popup: true,
+                    ..Default::default()
+                })
+                .on_key_down(move |e: &KeyEvent| {
+                    if matches!(e.key.as_ref(), "ArrowDown" | "ArrowUp") && !open.get_untracked() {
+                        toggle();
+                    }
+                })
                 .w_full()
                 .h(px(30.))
                 .px(px(10.))
                 .rounded(px(6.))
                 .border_1()
                 .border_color(move || rgb(if open.get() { t.accent } else { t.edge }))
-                .bg(rgb(t.surface))
+                .bg(t.surface_bg())
                 .hover(move |v| v.border_color(rgb(t.accent)))
                 .justify_between()
                 .gap(px(6.))
@@ -1004,7 +1088,13 @@ pub(crate) fn popup_select(
                         .min_w(px(0.))
                         .truncate()
                 }))
-                .child(glyph(CHEVRON_DOWN, t.muted, 13.)),
+                .child(
+                    view()
+                        .transition_transform()
+                        .duration(duration(FAST))
+                        .rotate(move || deg(if open.get() { 180. } else { 0. }))
+                        .child(glyph(CHEVRON_DOWN, t.muted, 13.)),
+                ),
         )
         .child(dynamic(move || {
             if !open.get() || outgoing() {
@@ -1014,26 +1104,49 @@ pub(crate) fn popup_select(
             let list = options();
             let count = list.len();
             let values_enter: Vec<String> = list.iter().map(|(v, _)| v.clone()).collect();
-            on_key("down", move |_| {
-                if count > 0 {
-                    cursor.update(|c| *c = Some(c.map_or(0, |i| (i + 1) % count)));
-                }
-            });
-            on_key("up", move |_| {
-                if count > 0 {
-                    cursor.update(|c| *c = Some(c.map_or(count - 1, |i| (i + count - 1) % count)));
-                }
-            });
-            on_key("enter", move |_| {
-                if let Some(i) = cursor.get_untracked()
-                    && let Some(v) = values_enter.get(i)
-                {
-                    on_select(v.clone());
-                    open.set(false);
-                    cursor.set(None);
-                }
-            });
-            let placement = if place_up.get() {
+            for (key, forward) in [("down", true), ("up", false)] {
+                on_key_with(
+                    key,
+                    KeyOptions {
+                        when: nsh_core::keymap::When::Always,
+                        ..Default::default()
+                    },
+                    move |_| {
+                        if count == 0 || !open.get_untracked() {
+                            return;
+                        }
+                        cursor.update(|c| {
+                            *c = Some(match (*c, forward) {
+                                (None, true) => 0,
+                                (None, false) => count - 1,
+                                (Some(i), true) => (i + 1) % count,
+                                (Some(i), false) => (i + count - 1) % count,
+                            });
+                        });
+                    },
+                );
+            }
+            on_key_with(
+                "enter",
+                KeyOptions {
+                    when: nsh_core::keymap::When::Always,
+                    ..Default::default()
+                },
+                move |_| {
+                    if !open.get_untracked() {
+                        return;
+                    }
+                    if let Some(i) = cursor.get_untracked()
+                        && let Some(v) = values_enter.get(i)
+                    {
+                        on_select(v.clone());
+                        close();
+                        anchor.focus();
+                    }
+                },
+            );
+            let up = place_up.get();
+            let placement = if up {
                 Placement::Top
             } else {
                 Placement::Bottom
@@ -1050,15 +1163,14 @@ pub(crate) fn popup_select(
                 .align(Align::End)
                 .offset(px(4.))
                 .on_cancel(move || {
-                    open.set(false);
-                    cursor.set(None);
+                    close();
+                    anchor.focus();
                 })
-                .on_press_outside(move |_: &Point<Points>| {
-                    open.set(false);
-                    cursor.set(None);
-                })
-                .child(
+                .on_press_outside(move |_: &Point<Points>| close())
+                .child(slide(
                     view()
+                        .role(AccessibilityRole::Listbox)
+                        .label(crate::i18n::t(aria_label).into_owned())
                         .w(px(natural_w))
                         .max_h(px(280.))
                         .rounded(px(8.))
@@ -1075,8 +1187,13 @@ pub(crate) fn popup_select(
                                         let chosen = val.clone();
                                         action(&lbl, move || {
                                             on_select(chosen.clone());
-                                            open.set(false);
-                                            cursor.set(None);
+                                            close();
+                                            anchor.focus();
+                                        })
+                                        .role(AccessibilityRole::Option)
+                                        .accessibility_state(AccessibilityState {
+                                            selected: active,
+                                            ..Default::default()
                                         })
                                         .h(px(30.))
                                         .w_full()
@@ -1086,26 +1203,41 @@ pub(crate) fn popup_select(
                                         .gap(px(6.))
                                         .bg(move || {
                                             rgb(if active {
-                                                t.soft
+                                                accent()
                                             } else if cursor.get() == Some(idx) {
                                                 t.hover
                                             } else {
                                                 t.overlay
                                             })
                                         })
-                                        .hover(move |v| v.bg(rgb(t.hover)))
+                                        .when(!active, |v| v.hover(move |v| v.bg(rgb(t.hover))))
                                         .child(
-                                            line(lbl, 12.5, if active { t.accent } else { t.fg })
-                                                .flex_1()
-                                                .min_w(px(0.))
-                                                .truncate(),
+                                            line(
+                                                lbl,
+                                                12.5,
+                                                if active { on_accent() } else { t.fg },
+                                            )
+                                            .flex_1()
+                                            .min_w(px(0.))
+                                            .truncate(),
                                         )
-                                        .when(active, |v| v.child(glyph(CHECK, t.accent, 13.)))
+                                        .when(active, |v| {
+                                            v.child(
+                                                view()
+                                                    .w(px(5.))
+                                                    .h(px(5.))
+                                                    .rounded_full()
+                                                    .bg(rgb(on_accent())),
+                                            )
+                                        })
                                     },
                                 )),
                             ),
                         ),
-                )
+                    if up { 4. } else { -4. },
+                    true,
+                    140.,
+                ))
                 .into_element()
         }))
 }
@@ -1819,7 +1951,11 @@ fn profile_item(
                                                     .child(
                                                         editor(
                                                             "手动输入进程名",
-                                                            "输入进程名（如 Weixin.exe）后回车",
+                                                            if cfg!(target_os = "macos") {
+                                                                "输入应用名或 Bundle ID 后回车"
+                                                            } else {
+                                                                "输入进程名（如 Weixin.exe）后回车"
+                                                            },
                                                             28.,
                                                             move || matcher_draft.get(),
                                                             move |v| matcher_draft.set(v.into()),
@@ -1915,7 +2051,7 @@ fn profile_item(
                                                                 let mac_caps = computed(move || {
                                                                     cfg!(target_os = "macos")
                                                                         && read_profile().is_some_and(|p| {
-                                                                            crate::shortcuts::is_caps_lock_token(
+                                                                            crate::shortcuts::is_capslock_shortcut(
                                                                                 &p.shortcut_key,
                                                                             )
                                                                         })
@@ -2045,7 +2181,7 @@ fn profile_item(
                                                                                 prof.shortcut_key =
                                                                                     next_key.clone();
                                                                                 if cfg!(target_os = "macos")
-                                                                                    && crate::shortcuts::is_caps_lock_token(
+                                                                                    && crate::shortcuts::is_capslock_shortcut(
                                                                                         &next_key,
                                                                                     )
                                                                                 {
@@ -2201,6 +2337,40 @@ fn profile_item(
                                                                 price: crate::provider::asr_price(&m.id).map(|v| v.to_owned()),
                                                                 has_token_price: false,
                                                                 asr_mode: Some(if m.category == "file" {
+                                                                    2
+                                                                } else {
+                                                                    1
+                                                                }),
+                                                                is_acp: false,
+                                                            });
+                                                        }
+                                                        for c in p.custom_asr_choices(
+                                                            Recognition::Dictation,
+                                                        ) {
+                                                            let gname = c
+                                                                .config_provider
+                                                                .as_deref()
+                                                                .and_then(|cid| {
+                                                                    p.custom_providers
+                                                                        .iter()
+                                                                        .find(|cp| cp.id == cid)
+                                                                })
+                                                                .map(|cp| cp.display_name.clone())
+                                                                .unwrap_or_else(|| {
+                                                                    crate::provider::provider_display_name(
+                                                                        p,
+                                                                        &c.provider,
+                                                                    )
+                                                                });
+                                                            opts.push(GroupedModelOption {
+                                                                group: gname,
+                                                                brand: Some(c.provider.clone()),
+                                                                value: c.id.clone(),
+                                                                label: c.label.clone(),
+                                                                price: crate::provider::asr_price(&c.model)
+                                                                    .map(|v| v.to_owned()),
+                                                                has_token_price: false,
+                                                                asr_mode: Some(if c.category == "file" {
                                                                     2
                                                                 } else {
                                                                     1

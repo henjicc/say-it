@@ -230,6 +230,7 @@ unsafe extern "C" {
     fn sayit_macos_request_screen_capture();
     fn sayit_macos_main_bundle_identifier() -> *mut c_char;
     fn sayit_macos_running_from_translocated_or_volume() -> bool;
+    fn sayit_macos_clear_webkit_browsing_data_for_hosts(hosts_csv: *const c_char) -> bool;
     fn sayit_macos_show_permission_helper(
         kind: u32,
         title: *const c_char,
@@ -718,6 +719,19 @@ pub(crate) fn main_bundle_identifier() -> Option<String> {
 
 pub(crate) fn running_from_translocated_or_volume() -> bool {
     unsafe { sayit_macos_running_from_translocated_or_volume() }
+}
+
+pub(crate) fn clear_webkit_browsing_data_for_hosts(hosts: &[String]) -> bool {
+    let joined = hosts
+        .iter()
+        .map(|h| h.trim())
+        .filter(|h| !h.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let Ok(cstr) = CString::new(joined) else {
+        return false;
+    };
+    unsafe { sayit_macos_clear_webkit_browsing_data_for_hosts(cstr.as_ptr()) }
 }
 
 fn is_valid_tcc_bundle_id(bundle_id: &str) -> bool {

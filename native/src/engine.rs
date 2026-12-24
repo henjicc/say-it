@@ -398,6 +398,7 @@ pub struct ReplayMetrics {
 
 pub enum Event {
     SensitiveSession,
+    AutoEnterFailed,
     RawRecognized(String),
     Delivered(Option<crate::delivery::Previous>),
     ClipboardFallback(String),
@@ -623,6 +624,7 @@ pub struct AcpResumeInfo {
 
 #[derive(Default)]
 pub struct AskRuntime {
+    pub session_key: Option<String>,
     pub capture_screen: bool,
     pub screen_target: Option<crate::context::ScreenCaptureTarget>,
     pub acp_resume: Option<AcpResumeInfo>,
@@ -636,6 +638,8 @@ pub(crate) struct DictationContext<'a> {
     pub collect: &'a dyn Fn(bool) -> Result<Focus, String>,
     pub try_ready_screen: Option<&'a dyn Fn() -> Option<String>>,
     pub note_transcript: Option<&'a dyn Fn(u64, &str)>,
+    pub annotate: Option<&'a dyn Fn(&str, String, bool) -> String>,
+    pub trace_meta: Option<&'a std::cell::RefCell<trace::DictationTraceMeta>>,
 }
 
 fn extract_screen_vocab_terms(screen: &str) -> Vec<String> {
@@ -1318,6 +1322,8 @@ impl Job {
             return self.benchmark(request);
         }
         if let Source::Replay(text) = &self.source {
+            const BASELINE_SYS: &str = "只回复一个字：好";
+            const BASELINE_USR: &str = "好";
             let (fresh_ms, reused_ms) = self.probe_connection();
             let breakdown = self.compute_prompt_breakdown(text);
             let mut last_out = String::new();
@@ -1328,8 +1334,8 @@ impl Job {
                 let variant_job = self.clone_for_replay_variant(variant);
                 let cur_breakdown = if variant == "baseline" {
                     PromptBreakdown {
-                        template_chars: breakdown.template_chars,
-                        input_chars: breakdown.input_chars,
+                        template_chars: BASELINE_SYS.chars().count(),
+                        input_chars: BASELINE_USR.chars().count(),
                         ..Default::default()
                     }
                 } else {
@@ -1341,29 +1347,80 @@ impl Job {
                     + cur_breakdown.hotwords_chars
                     + cur_breakdown.learned_chars;
                 let est_prompt_toks = ((prompt_chars as f64) / 2.2).ceil() as u64;
-                let (out, first_token_ms, first_visible_ms, comp_toks) = if variant == "stream"
-                    && let Some(svc) = variant_job
-                        .settings
-                        .dictation_service()
-                        .filter(|s| !s.endpoint.starts_with("acp:") && !s.endpoint.starts_with("plugin:"))
-                        .cloned()
-                {
-                    let system = crate::services::polish_prompt(&variant_job.settings);
-                    let creds = variant_job.credentials.clone();
+                let (out, first_token_ms, first_visible_ms, comp_toks) = if variant == "baseline" {
                     let rt = local_runtime()?;
-                    let m = rt.block_on(bench::cloud(
-                        &svc,
-                        creds,
-                        &system,
-                        text,
-                        crate::services::Thinking::Off,
-                        |_, _, _| {},
-                    ))?;
-                    let toks = m
-                        .tokens
-                        .map(|t| t.round() as u64)
-                        .unwrap_or_else(|| ((m.output.chars().count() as f64) / 2.2).ceil() as u64);
-                    (m.output, m.first, m.visible, toks)
+                    if let Some(svc) = variant_job.settings.dictation_service().cloned() {
+                        let creds = variant_job.credentials.clone();
+                        let out = rt.block_on(crate::services::complete_for_dictation(
+                            &svc,
+                            creds,
+                            BASELINE_SYS,
+                            BASELINE_USR,
+                            &variant_job.settings,
+                            &variant_job.cancel,
+                        ))?;
+                        let toks = ((out.chars().count() as f64) / 2.2).ceil() as u64;
+                        (out, None, None, toks)
+                    } else {
+                        let m = rt.block_on(bench::measure_local_polish(
+                            &variant_job.settings,
+                            BASELINE_SYS,
+                            BASELINE_USR,
+                            &variant_job.cancel,
+                        ))?;
+                        let toks = m
+                            .tokens
+                            .map(|t| t.round() as u64)
+                            .unwrap_or_else(|| ((m.output.chars().count() as f64) / 2.2).ceil() as u64);
+                        (m.output, m.first, m.visible, toks)
+                    }
+                } else if variant == "stream" {
+                    let rt = local_runtime()?;
+                    let screen = variant_job.dev_screen.as_str();
+                    if let Some(svc) = variant_job.settings.dictation_service().cloned() {
+                        let rendered = variant_job
+                            .settings
+                            .render_dictation_with_learning(
+                                text,
+                                &svc,
+                                screen,
+                                &variant_job.corrections,
+                            )?;
+                        let route = Routing::new(&variant_job.settings, None, false);
+                        let (system, prompt) = route.online_prompt(
+                            rendered,
+                            variant_job.settings.dictation_scene.unwrap_or("通用"),
+                        );
+                        let creds = variant_job.credentials.clone();
+                        let m = rt.block_on(bench::measure_service(
+                            &variant_job.settings,
+                            &svc,
+                            creds,
+                            &system,
+                            &prompt,
+                            crate::services::Thinking::Model,
+                            &variant_job.cancel,
+                            |_| {},
+                        ))?;
+                        let toks = m
+                            .tokens
+                            .map(|t| t.round() as u64)
+                            .unwrap_or_else(|| ((m.output.chars().count() as f64) / 2.2).ceil() as u64);
+                        (m.output, m.first, m.visible, toks)
+                    } else {
+                        let system = crate::services::polish_prompt(&variant_job.settings);
+                        let m = rt.block_on(bench::measure_local_polish(
+                            &variant_job.settings,
+                            &system,
+                            text,
+                            &variant_job.cancel,
+                        ))?;
+                        let toks = m
+                            .tokens
+                            .map(|t| t.round() as u64)
+                            .unwrap_or_else(|| ((m.output.chars().count() as f64) / 2.2).ceil() as u64);
+                        (m.output, m.first, m.visible, toks)
+                    }
                 } else {
                     let out = variant_job.transform(Task::Polish, text)?;
                     let toks = ((out.chars().count() as f64) / 2.2).ceil() as u64;
@@ -1894,12 +1951,14 @@ impl Job {
             self.send(Event::Processing(Stage::Recognize))?;
         }
         let final_elapsed = samples * 1000 / TARGET_SAMPLE_RATE as u64;
-        receive(
-            session.finish(final_elapsed)?,
-            &mut idle_watchdog,
-            final_elapsed,
-            true,
-        )?;
+        let finish_res = session
+            .finish(final_elapsed)
+            .and_then(|out| receive(out, &mut idle_watchdog, final_elapsed, true));
+        // 录音结束后即便识别报错或为空，只要开启历史录音归档即先发送原始 PCM 供失败历史留档。
+        if save_audio && !history_pcm.is_empty() {
+            let _ = self.send(Event::DictationAudio(std::mem::take(&mut history_pcm)));
+        }
+        finish_res?;
         self.check_file_cancelled()?;
         if lines.is_empty() {
             return Err("没有识别到语音".into());
@@ -1908,9 +1967,6 @@ impl Job {
             && !raw_finals_for_cache.is_empty()
         {
             store_file_transcription_cache(key, &raw_finals_for_cache);
-        }
-        if save_audio && !history_pcm.is_empty() {
-            let _ = self.send(Event::DictationAudio(history_pcm));
         }
         if self.page != Page::Dictation {
             return Ok(Output::Text(lines.join("\n")));
@@ -1936,7 +1992,7 @@ impl Job {
         let automatic = self.settings.auto_intent && self.settings.polish && !raw.trim().is_empty();
         let skipped = self.stop.skip.load(Ordering::Acquire);
         let focus = if !skipped && (normal || automatic) && !self.cancel.load(Ordering::Acquire) {
-            context.map(|ctx| (ctx.collect)(normal)).transpose()?
+            context.as_ref().map(|ctx| (ctx.collect)(normal)).transpose()?
         } else {
             None
         };
@@ -1953,7 +2009,7 @@ impl Job {
                 "本地整理模型只支持场景感知润色和通用润色，已使用识别结果".into(),
             ))?;
         }
-        let result = if polish && !unsupported {
+        let (smart_text, smart_applied) = if polish && !unsupported {
             if self.cancel.load(Ordering::Acquire) {
                 spec_cancel.cancel_now();
                 return Err("已取消处理".into());
@@ -1979,36 +2035,44 @@ impl Job {
                         raw_output: precomputed.clone(),
                     });
                 }
-                self.send(Event::Processing(Stage::Rules))?;
-                match self.settings.process(&precomputed) {
-                    Ok(v) => Ok(v),
-                    Err(e) => {
-                        let _ = self.send(Event::Notice(format!(
-                            "本地规则处理失败，已使用识别结果：{e}"
-                        )));
-                        Ok(precomputed)
-                    }
-                }
+                (precomputed, true)
             } else {
-                match self.transform_with_context(Task::Polish, &raw, focus.as_ref())? {
-                    Output::Text(s) | Output::Snippet(s) => Ok::<String, String>(s),
+                let mut intent_hit = None;
+                let out = self.transform_with_context_inner(
+                    Task::Polish,
+                    &raw,
+                    focus.as_ref(),
+                    false,
+                    &mut intent_hit,
+                )?;
+                if let Some(meta) = context.as_ref().and_then(|c| c.trace_meta)
+                    && let Some(kind) = intent_hit
+                {
+                    meta.borrow_mut().intent = Some(kind);
+                }
+                match out {
+                    Output::Text(s) => (s, !self.stop.skip.load(Ordering::Acquire)),
+                    Output::Snippet(s) => return Ok(Output::Snippet(s)),
                     draft => return Ok(draft),
                 }
             }
         } else {
             spec_cancel.cancel_now();
             self.send(Event::Processing(Stage::Process))?;
-            let raw = self.with_punctuation(&raw)?;
-            self.send(Event::Processing(Stage::Rules))?;
-            match self.settings.process(&raw) {
-                Ok(v) => Ok(v),
-                Err(e) => {
-                    let _ = self.send(Event::Notice(format!("本地规则处理失败，已使用识别结果：{e}")));
-                    Ok(raw)
-                }
-            }
-        }?;
-        Ok(Output::Text(correct(&self.corrections, result)))
+            (self.with_punctuation(&raw)?, false)
+        };
+        if let Some(meta) = context.as_ref().and_then(|c| c.trace_meta) {
+            meta.borrow_mut().smart_applied = smart_applied;
+        }
+        // 对齐主分支 dictation.rs:3935-3983：在本地规则与学习纠错之前补注指代内容。
+        let annotated = if let Some(annotate) = context.as_ref().and_then(|c| c.annotate) {
+            annotate(&raw_spoken, smart_text, false)
+        } else {
+            smart_text
+        };
+        self.send(Event::Processing(Stage::Rules))?;
+        let ruled = self.settings.process(&annotated)?;
+        Ok(Output::Text(correct(&self.corrections, ruled)))
     }
 
     fn fallback_dictation_text(&self, raw: &str) -> String {
@@ -2084,6 +2148,10 @@ impl Job {
             Source::File(path, _) => {
                 let mut session = open()?;
                 self.send(Event::Status("正在转写"))?;
+                if raw_feed_only {
+                    // 云端文件识别直传原始音频文件，不经 Symphonia 转码膨胀为未压缩 WAV。
+                    return Ok(session);
+                }
                 decode::decode_with_symphonia(
                     path.to_str().ok_or("文件路径不是有效的 Unicode")?,
                     &mut || {
@@ -2337,6 +2405,18 @@ impl Job {
         text: &str,
         focus: Option<&Focus>,
     ) -> Result<Output, String> {
+        let mut intent_hit = None;
+        self.transform_with_context_inner(task, text, focus, true, &mut intent_hit)
+    }
+
+    fn transform_with_context_inner(
+        &self,
+        task: Task,
+        text: &str,
+        focus: Option<&Focus>,
+        apply_rules: bool,
+        intent_hit: &mut Option<&'static str>,
+    ) -> Result<Output, String> {
         let p = &self.settings;
         let screen = if self.page == Page::Developer && !self.dev_screen.trim().is_empty() {
             self.dev_screen.as_str()
@@ -2385,6 +2465,13 @@ impl Job {
                 editable,
             }) = route.direct_action(text)
             {
+                *intent_hit = Some(match action {
+                    prompt::Intent::Ask => "ask",
+                    prompt::Intent::Define => "define",
+                    prompt::Intent::Edit => "edit",
+                    prompt::Intent::Translate => "translate",
+                    prompt::Intent::Dictate => "dictate",
+                });
                 return self.dispatch_online_intent(action, selection, spoken, editable, screen);
             }
             if self.page == Page::Dictation {
@@ -2511,43 +2598,19 @@ impl Job {
             };
             match response {
                 Ok(out) => out,
-                Err(OnlineErr::PreserveSelection(e)) => return Err(e),
-                Err(OnlineErr::FallbackAllowed(e))
-                    if self.page == Page::Dictation
-                        && !self.cancel.load(Ordering::Acquire)
-                        && !self.stop.skip.load(Ordering::Acquire) =>
-                {
-                    self.send(Event::Notice(format!("在线润色失败，已使用识别结果：{e}")))?;
-                    Output::Text(self.with_punctuation(text)?)
+                Err(OnlineErr::PreserveSelection(e)) | Err(OnlineErr::FallbackAllowed(e)) => {
+                    return Err(e);
                 }
-                Err(OnlineErr::FallbackAllowed(e)) => return Err(e),
             }
         } else {
-            match self.local_text(task, text, screen, &route) {
-                Err(e)
-                    if self.page == Page::Dictation
-                        && !self.cancel.load(Ordering::Acquire)
-                        && !self.stop.skip.load(Ordering::Acquire) =>
-                {
-                    self.send(Event::Notice(format!("本地整理失败，已使用识别结果：{e}")))?;
-                    Output::Text(self.with_punctuation(text)?)
-                }
-                result => result?,
-            }
+            self.local_text(task, text, screen, &route)?
         };
         let Output::Text(output) = output else {
             return Ok(output);
         };
-        if task == Task::Polish {
+        if apply_rules && task == Task::Polish {
             self.send(Event::Processing(Stage::Rules))?;
-            match p.process(&output) {
-                Ok(v) => Ok(Output::Text(v)),
-                Err(e) if self.page == Page::Dictation => {
-                    let _ = self.send(Event::Notice(format!("本地规则处理失败，已使用识别结果：{e}")));
-                    Ok(Output::Text(output))
-                }
-                Err(e) => Err(e),
-            }
+            Ok(Output::Text(p.process(&output)?))
         } else {
             Ok(Output::Text(output))
         }
@@ -2793,14 +2856,18 @@ impl Job {
             let workspace_dir = (interactive_acp && !p.assistant.acp_workspace_dir.trim().is_empty())
                 .then(|| p.assistant.acp_workspace_dir.trim().to_owned());
             let reuse_session_key = if interactive_acp {
-                Some(match resume_session_id.as_deref() {
-                    Some(sid) => format!("ask:{sid}"),
-                    None => format!("ask-{}", uuid::Uuid::new_v4().simple()),
+                Some(match self.ask.session_key.as_deref() {
+                    Some(sid) if !sid.trim().is_empty() => format!("ask:{}", sid.trim()),
+                    _ => match resume_session_id.as_deref() {
+                        Some(sid) => format!("ask:{sid}"),
+                        None => format!("ask-{}", uuid::Uuid::new_v4().simple()),
+                    },
                 })
             } else {
                 None
             };
             let req = cloud::wire::AcpPromptRequest {
+                request_id: uuid::Uuid::new_v4().to_string(),
                 profile,
                 system_prompt: system,
                 user_prompt,
@@ -3313,7 +3380,7 @@ impl Job {
                         if let Ok(mut guard) = sdk_translator.lock() {
                             *guard = None;
                         }
-                        if prefs.is_acp_route(Task::Translate) {
+                        if prefs.caption_translation_is_acp() {
                             cancel_active(&active_tokens);
                             last_llm_route = None;
                             let _ = tx_ev.send(Event::TranslationError(
@@ -3322,7 +3389,7 @@ impl Job {
                             ));
                             continue;
                         }
-                        let Some(svc) = prefs.service(Task::Translate).cloned() else {
+                        let Some(svc) = prefs.caption_translation_service().cloned() else {
                             cancel_active(&active_tokens);
                             last_llm_route = None;
                             let _ = tx_ev.send(Event::TranslationError("请先选择翻译服务".into()));
@@ -3392,7 +3459,7 @@ impl Job {
                                                 && g.source == er.1
                                                 && g.target == er.2
                                                 && g.prefs
-                                                    .service(Task::Translate)
+                                                    .caption_translation_service()
                                                     .is_some_and(|s| s.id == er.0)
                                         })
                                         .unwrap_or(false)
@@ -3795,6 +3862,100 @@ fn model_runtime() -> Result<&'static tokio::runtime::Runtime, String> {
         .map_err(Clone::clone)
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct LocalLlmLoadStat {
+    pub model_name: String,
+    pub on_gpu: bool,
+    pub device_name: String,
+    pub load_ms: u64,
+    pub gpu_total_mb: u64,
+    pub gpu_free_mb: u64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct LocalLlmRunStat {
+    pub prompt_ms: f64,
+    pub prompt_evaluated: u64,
+    pub prompt_tokens: u64,
+    pub generate_ms: f64,
+    pub output_tokens: u64,
+    pub forward_passes: u64,
+    pub tokens_per_sec: Option<f64>,
+}
+
+static LAST_LOCAL_LLM_LOAD: std::sync::LazyLock<Mutex<Option<LocalLlmLoadStat>>> =
+    std::sync::LazyLock::new(|| Mutex::new(None));
+static RECENT_LOCAL_LLM_RUNS: std::sync::LazyLock<Mutex<std::collections::VecDeque<LocalLlmRunStat>>> =
+    std::sync::LazyLock::new(|| Mutex::new(std::collections::VecDeque::with_capacity(10)));
+
+pub fn last_local_llm_load_stat() -> Option<LocalLlmLoadStat> {
+    LAST_LOCAL_LLM_LOAD.lock().ok().and_then(|g| g.clone())
+}
+
+pub fn recent_local_llm_runs() -> Vec<LocalLlmRunStat> {
+    RECENT_LOCAL_LLM_RUNS
+        .lock()
+        .map(|g| g.iter().cloned().collect())
+        .unwrap_or_default()
+}
+
+fn record_local_llm_load(model: &Path, reply: &Value, elapsed_ms: u64) {
+    let model_name = model
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("local-llm")
+        .to_owned();
+    let on_gpu = reply["gpu"].as_bool().unwrap_or(false);
+    let device_name = reply["gpuDevice"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| if on_gpu { "GPU".into() } else { "CPU".into() });
+    let load_ms = reply["loadMs"].as_u64().unwrap_or(elapsed_ms);
+    let gpu_total_mb = reply["gpuTotalMb"].as_u64().unwrap_or(0);
+    let gpu_free_mb = reply["gpuFreeMb"].as_u64().unwrap_or(0);
+    if let Ok(mut guard) = LAST_LOCAL_LLM_LOAD.lock() {
+        *guard = Some(LocalLlmLoadStat {
+            model_name,
+            on_gpu,
+            device_name,
+            load_ms,
+            gpu_total_mb,
+            gpu_free_mb,
+        });
+    }
+}
+
+fn record_local_llm_run(reply: &Value, elapsed_ms: u64) {
+    if reply["cancelled"] == true {
+        return;
+    }
+    let output_tokens = reply["outputTokens"].as_u64().unwrap_or(0);
+    let generate_ms = reply["generateMs"].as_f64().unwrap_or(elapsed_ms as f64);
+    let prompt_ms = reply["promptMs"].as_f64().unwrap_or(0.0);
+    let prompt_evaluated = reply["promptEvaluated"].as_u64().unwrap_or(0);
+    let prompt_tokens = reply["promptTokens"].as_u64().unwrap_or(prompt_evaluated);
+    let forward_passes = reply["forwardPasses"].as_u64().unwrap_or(output_tokens);
+    let tokens_per_sec = reply["tokensPerSec"].as_f64().or_else(|| {
+        (output_tokens > 0 && generate_ms > 0.0)
+            .then(|| (output_tokens as f64) * 1000.0 / generate_ms)
+    });
+    if let Ok(mut guard) = RECENT_LOCAL_LLM_RUNS.lock() {
+        if guard.len() >= 10 {
+            guard.pop_front();
+        }
+        guard.push_back(LocalLlmRunStat {
+            prompt_ms,
+            prompt_evaluated,
+            prompt_tokens,
+            generate_ms,
+            output_tokens,
+            forward_passes,
+            tokens_per_sec,
+        });
+    }
+}
+
 struct ModelProcess {
     process: tokio::process::Child,
     stdin: tokio::process::ChildStdin,
@@ -3867,7 +4028,9 @@ impl<'a> LocalModel<'a> {
             cancel,
             ready: false,
         };
-        client.exchange(json!({"op":"load","model":model,"gpu":true,"threads":4,"contextTokens":8192,"draftTokens":7})).await?;
+        let load_started = Instant::now();
+        let load_reply = client.exchange(json!({"op":"load","model":model,"gpu":true,"threads":4,"contextTokens":8192,"draftTokens":7})).await?;
+        record_local_llm_load(&model, &load_reply, load_started.elapsed().as_millis() as u64);
         Ok(client)
     }
 
@@ -3937,9 +4100,11 @@ impl<'a> LocalModel<'a> {
         body: &str,
         tail: &str,
     ) -> Result<String, String> {
+        let started = Instant::now();
         let reply = self
             .exchange(json!({"op":"run","head":head,"body":body,"tail":tail,"source":source,"previous":"","maxTokens":MAX_OUTPUT_TOKENS,"speculative":true}))
             .await?;
+        record_local_llm_run(&reply, started.elapsed().as_millis() as u64);
         complete_text(&reply)
     }
     async fn generate_reply(
@@ -3949,7 +4114,10 @@ impl<'a> LocalModel<'a> {
         body: &str,
         tail: &str,
     ) -> Result<Value, String> {
-        self.exchange(json!({"op":"run","head":head,"body":body,"tail":tail,"source":source,"previous":"","maxTokens":MAX_OUTPUT_TOKENS,"speculative":false})).await
+        let started = Instant::now();
+        let reply = self.exchange(json!({"op":"run","head":head,"body":body,"tail":tail,"source":source,"previous":"","maxTokens":MAX_OUTPUT_TOKENS,"speculative":false})).await?;
+        record_local_llm_run(&reply, started.elapsed().as_millis() as u64);
+        Ok(reply)
     }
 }
 
@@ -4098,7 +4266,10 @@ mod tests {
         let response = job.transform(Task::Polish, "example");
         assert_eq!(response.unwrap(), "processed");
         worker.join().unwrap();
-        assert_eq!(job.transform(Task::Polish, "original").unwrap(), "original");
+        // 对齐主分支 fail_with_raw_fallback：智能润色失败时 transform 向上报错，
+        // 听写主流程再通过 fallback_dictation_text 保留兜底原文而不是静默当成功。
+        assert!(job.transform(Task::Polish, "original").is_err());
+        assert_eq!(job.fallback_dictation_text("original"), "original");
         #[cfg(windows)]
         let job = {
             let mut job = job;

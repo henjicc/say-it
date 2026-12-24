@@ -236,7 +236,14 @@ fn read_aloud(task: crate::nsh_wire::ReadAloud) -> Result<(), String> {
         &task.answer,
         cancel,
     ))
-    .map_err(|_| "播报失败，请检查语音权限、额度和输出设备")?;
+    .map_err(|e| {
+        let msg = e.to_string();
+        if msg.trim().is_empty() {
+            "播报失败，请检查语音权限、额度和输出设备".to_owned()
+        } else {
+            msg
+        }
+    })?;
     send(Reply::Done)
 }
 
@@ -789,16 +796,40 @@ fn acp_daemon_op() -> Result<(), String> {
     };
     let runtime = Arc::new(AcpRuntime::default());
     let pending: Arc<
-        std::sync::Mutex<std::collections::HashMap<String, tokio::sync::oneshot::Sender<bool>>>,
+        std::sync::Mutex<
+            std::collections::HashMap<String, (String, tokio::sync::oneshot::Sender<bool>)>,
+        >,
     > = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
-    let active_cancel: Arc<std::sync::Mutex<Option<tokio_util::sync::CancellationToken>>> =
-        Arc::new(std::sync::Mutex::new(None));
-    let (prompt_tx, mut prompt_rx) =
-        tokio::sync::mpsc::unbounded_channel::<crate::nsh_wire::AcpPromptRequest>();
+    let active_cancels: Arc<
+        std::sync::Mutex<std::collections::HashMap<String, tokio_util::sync::CancellationToken>>,
+    > = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+    let stdout_lock = Arc::new(std::sync::Mutex::new(()));
+    let send_locked = {
+        let lock = stdout_lock.clone();
+        move |reply: Reply| {
+            let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            send(reply)
+        }
+    };
+    enum DaemonCmd {
+        Prompt {
+            req_id: String,
+            req: crate::nsh_wire::AcpPromptRequest,
+            cancel: tokio_util::sync::CancellationToken,
+        },
+        CloseSession(String),
+        SetKeepLoaded {
+            id: String,
+            keep_loaded: bool,
+        },
+        Invalidate(String),
+    }
 
-    let rt_stdin = runtime.clone();
+    let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel::<DaemonCmd>();
+    let shutting_down = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let shutdown_stdin = shutting_down.clone();
     let pending_stdin = pending.clone();
-    let cancel_stdin = active_cancel.clone();
+    let cancel_stdin = active_cancels.clone();
     std::thread::Builder::new()
         .name("nsh-acp-daemon-stdin".into())
         .spawn(move || {
@@ -818,36 +849,71 @@ fn acp_daemon_op() -> Result<(), String> {
                 }
                 match serde_json::from_slice::<AcpDaemonInput>(&buf) {
                     Ok(AcpDaemonInput::Prompt(req)) => {
-                        let _ = prompt_tx.send(req);
+                        let req_id = if req.request_id.trim().is_empty() {
+                            uuid::Uuid::new_v4().to_string()
+                        } else {
+                            req.request_id.clone()
+                        };
+                        let cancel = tokio_util::sync::CancellationToken::new();
+                        if let Ok(mut map) = cancel_stdin.lock() {
+                            map.insert(req_id.clone(), cancel.clone());
+                        }
+                        if cmd_tx
+                            .send(DaemonCmd::Prompt {
+                                req_id: req_id.clone(),
+                                req,
+                                cancel,
+                            })
+                            .is_err()
+                        {
+                            if let Ok(mut map) = cancel_stdin.lock() {
+                                map.remove(&req_id);
+                            }
+                        }
                     }
                     Ok(AcpDaemonInput::Permission(decision)) => {
                         if let Ok(mut map) = pending_stdin.lock() {
-                            if let Some(tx) = map.remove(&decision.request_id) {
+                            if let Some((_, tx)) = map.remove(&decision.request_id) {
                                 let _ = tx.send(decision.allow);
                             }
                         }
                     }
-                    Ok(AcpDaemonInput::Cancel) => {
-                        if let Ok(guard) = cancel_stdin.lock() {
-                            if let Some(tok) = guard.as_ref() {
-                                tok.cancel();
+                    Ok(AcpDaemonInput::Cancel { request_id }) => {
+                        if request_id.trim().is_empty() {
+                            if let Ok(map) = cancel_stdin.lock() {
+                                for tok in map.values() {
+                                    tok.cancel();
+                                }
+                            }
+                            if let Ok(mut map) = pending_stdin.lock() {
+                                map.clear();
+                            }
+                        } else {
+                            if let Ok(map) = cancel_stdin.lock() {
+                                if let Some(tok) = map.get(&request_id) {
+                                    tok.cancel();
+                                }
+                            }
+                            if let Ok(mut map) = pending_stdin.lock() {
+                                map.retain(|_, (owner, _)| owner != &request_id);
                             }
                         }
-                        if let Ok(mut map) = pending_stdin.lock() {
-                            map.clear();
-                        }
+                    }
+                    Ok(AcpDaemonInput::CloseSession(key)) => {
+                        let _ = cmd_tx.send(DaemonCmd::CloseSession(key));
                     }
                     Ok(AcpDaemonInput::SetKeepLoaded { id, keep_loaded }) => {
-                        rt_stdin.set_provider_keep_loaded(&id, keep_loaded);
+                        let _ = cmd_tx.send(DaemonCmd::SetKeepLoaded { id, keep_loaded });
                     }
                     Ok(AcpDaemonInput::Invalidate(id)) => {
-                        rt_stdin.invalidate_provider(&id);
+                        let _ = cmd_tx.send(DaemonCmd::Invalidate(id));
                     }
                     Err(_) => {}
                 }
             }
-            if let Ok(guard) = cancel_stdin.lock() {
-                if let Some(tok) = guard.as_ref() {
+            shutdown_stdin.store(true, std::sync::atomic::Ordering::Release);
+            if let Ok(map) = cancel_stdin.lock() {
+                for tok in map.values() {
                     tok.cancel();
                 }
             }
@@ -857,7 +923,7 @@ fn acp_daemon_op() -> Result<(), String> {
         })
         .map_err(|_| "无法启动 ACP 常驻通道监听")?;
 
-    send(Reply::Ready)?;
+    send_locked(Reply::Ready)?;
     tauri::async_runtime::block_on(async {
         let mut reclaim = tokio::time::interval(Duration::from_secs(30));
         loop {
@@ -865,17 +931,58 @@ fn acp_daemon_op() -> Result<(), String> {
                 _ = reclaim.tick() => {
                     runtime.reclaim_idle();
                 }
-                maybe_req = prompt_rx.recv() => {
-                    let Some(req) = maybe_req else { break; };
+                maybe_cmd = cmd_rx.recv() => {
+                    let Some(cmd) = maybe_cmd else { break; };
+                    if shutting_down.load(std::sync::atomic::Ordering::Acquire) {
+                        break;
+                    }
+                    let (req_id, req, cancel) = match cmd {
+                        DaemonCmd::CloseSession(key) => {
+                            runtime.close_session_by_key(&key);
+                            continue;
+                        }
+                        DaemonCmd::SetKeepLoaded { id, keep_loaded } => {
+                            runtime.set_provider_keep_loaded(&id, keep_loaded);
+                            continue;
+                        }
+                        DaemonCmd::Invalidate(id) => {
+                            runtime.invalidate_provider(&id);
+                            continue;
+                        }
+                        DaemonCmd::Prompt { req_id, req, cancel } => (req_id, req, cancel),
+                    };
+                    if cancel.is_cancelled() {
+                        if let Ok(mut map) = active_cancels.lock() {
+                            map.remove(&req_id);
+                        }
+                        continue;
+                    }
+                    let emit = {
+                        let lock = stdout_lock.clone();
+                        let rid = req_id.clone();
+                        move |inner: Reply| {
+                            let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                            let _ = send(Reply::AcpEvent {
+                                request_id: rid.clone(),
+                                inner: Box::new(inner),
+                            });
+                        }
+                    };
                     let profile = match acp_wire_to_profile(req.profile) {
                         Ok(p) => p,
                         Err(e) => {
-                            let _ = send(Reply::Error(e));
+                            if let Ok(mut map) = active_cancels.lock() {
+                                map.remove(&req_id);
+                            }
+                            emit(Reply::Error(e));
                             continue;
                         }
                     };
                     if req.model.trim().is_empty() {
-                        let _ = send(Reply::Error("请先选择 ACP Agent 模型".into()));
+                        if let Ok(mut map) = active_cancels.lock() {
+                            map.remove(&req_id);
+                        }
+                        emit(Reply::Error("请先选择 ACP Agent 模型".into()));
                         continue;
                     }
                     let permission_mode = AcpPermissionMode::from_str_lossy(&req.permission_mode);
@@ -923,76 +1030,95 @@ fn acp_daemon_op() -> Result<(), String> {
                         reuse_session_key,
                         resume_session,
                     };
-                    let cancel = tokio_util::sync::CancellationToken::new();
-                    if let Ok(mut guard) = active_cancel.lock() {
-                        *guard = Some(cancel.clone());
-                    }
-                    let pending_cb = pending.clone();
-                    let res = runtime
-                        .run_prompt(
-                            &profile,
-                            input,
-                            cancel,
-                            |event| match event {
-                                AcpStreamEvent::TextDelta(text) => {
-                                    if !text.is_empty() {
-                                        let _ = send(Reply::LlmDelta {
-                                            text,
-                                            reasoning: String::new(),
-                                        });
-                                    }
-                                }
-                                AcpStreamEvent::ThoughtDelta(reasoning) => {
-                                    if !reasoning.is_empty() {
-                                        let _ = send(Reply::LlmDelta {
-                                            text: String::new(),
-                                            reasoning,
-                                        });
-                                    }
-                                }
-                                AcpStreamEvent::ToolStep(step) => {
-                                    let _ = send(Reply::AcpToolStep {
-                                        id: step.id,
-                                        title: step.title,
-                                        status: step.status,
-                                    });
-                                }
-                            },
-                            |prompt| {
-                                let id = prompt.request_id.clone();
-                                if let Ok(mut map) = pending_cb.lock() {
-                                    map.insert(id.clone(), prompt.decision);
-                                }
-                                let _ = send(Reply::AcpPermissionRequest {
-                                    request_id: id,
-                                    title: prompt.title,
-                                    detail: prompt.detail,
+                    let rt_task = runtime.clone();
+                    let cancels_task = active_cancels.clone();
+                    let pending_task = pending.clone();
+                    let lock_task = stdout_lock.clone();
+                    tokio::spawn(async move {
+                        let emit_stream = {
+                            let lock = lock_task.clone();
+                            let rid = req_id.clone();
+                            move |inner: Reply| {
+                                let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                                let _ = send(Reply::AcpEvent {
+                                    request_id: rid.clone(),
+                                    inner: Box::new(inner),
                                 });
-                            },
-                        )
-                        .await;
-                    if let Ok(mut guard) = active_cancel.lock() {
-                        *guard = None;
-                    }
-                    if let Ok(mut map) = pending.lock() {
-                        map.clear();
-                    }
-                    if !profile.keep_loaded {
-                        runtime.reclaim_idle();
-                    }
-                    match res {
-                        Ok(done) => {
-                            let _ = send(Reply::LlmDone {
+                            }
+                        };
+                        let pending_cb = pending_task.clone();
+                        let rid_perm = req_id.clone();
+                        let emit_perm = emit_stream.clone();
+                        let res = rt_task
+                            .run_prompt(
+                                &profile,
+                                input,
+                                cancel,
+                                move |event| match event {
+                                    AcpStreamEvent::TextDelta(text) => {
+                                        if !text.is_empty() {
+                                            emit_stream(Reply::LlmDelta {
+                                                text,
+                                                reasoning: String::new(),
+                                            });
+                                        }
+                                    }
+                                    AcpStreamEvent::ThoughtDelta(reasoning) => {
+                                        if !reasoning.is_empty() {
+                                            emit_stream(Reply::LlmDelta {
+                                                text: String::new(),
+                                                reasoning,
+                                            });
+                                        }
+                                    }
+                                    AcpStreamEvent::ToolStep(step) => {
+                                        emit_stream(Reply::AcpToolStep {
+                                            id: step.id,
+                                            title: step.title,
+                                            status: step.status,
+                                        });
+                                    }
+                                },
+                                move |prompt| {
+                                    let id = prompt.request_id.clone();
+                                    if let Ok(mut map) = pending_cb.lock() {
+                                        map.insert(id.clone(), (rid_perm.clone(), prompt.decision));
+                                    }
+                                    emit_perm(Reply::AcpPermissionRequest {
+                                        request_id: id,
+                                        title: prompt.title,
+                                        detail: prompt.detail,
+                                    });
+                                },
+                            )
+                            .await;
+                        if let Ok(mut map) = cancels_task.lock() {
+                            map.remove(&req_id);
+                        }
+                        if let Ok(mut map) = pending_task.lock() {
+                            map.retain(|_, (owner, _)| owner != &req_id);
+                        }
+                        if !profile.keep_loaded {
+                            rt_task.reclaim_idle();
+                        }
+                        let final_reply = match res {
+                            Ok(done) => Reply::LlmDone {
                                 output: done.output,
                                 reasoning: done.reasoning,
-                                session_id: (!done.session_id.trim().is_empty()).then_some(done.session_id),
+                                session_id: (!done.session_id.trim().is_empty())
+                                    .then_some(done.session_id),
                                 cwd: (!done.cwd.trim().is_empty()).then_some(done.cwd),
-                            });
-                        }
-                        Err(e) => {
-                            let _ = send(Reply::Error(e));
-                        }
-                    }
+                                prompt_tokens: None,
+                                output_tokens: None,
+                            },
+                            Err(e) => Reply::Error(e),
+                        };
+                        let _guard = lock_task.lock().unwrap_or_else(|e| e.into_inner());
+                        let _ = send(Reply::AcpEvent {
+                            request_id: req_id,
+                            inner: Box::new(final_reply),
+                        });
+                    });
                 }
             }
         }
@@ -1266,7 +1392,7 @@ fn sdk_llm_op(mut task: crate::nsh_wire::SdkLlmRequest) -> Result<(), String> {
         runtime.run_llm(payload, &worker_req_id, true, Duration::from_secs(180))
     })?;
 
-    let (output, reasoning) = tauri::async_runtime::block_on(async {
+    let (output, reasoning, prompt_tokens, output_tokens) = tauri::async_runtime::block_on(async {
         let mut output = String::new();
         let mut reasoning = String::new();
         let mut event_rx_open = true;
@@ -1294,7 +1420,20 @@ fn sdk_llm_op(mut task: crate::nsh_wire::SdkLlmRequest) -> Result<(), String> {
                             reasoning.push_str(r);
                         }
                     }
-                    return Ok::<_, String>((output, reasoning));
+                    let usage = value.get("usage");
+                    let prompt_tokens = usage.and_then(|u| {
+                        u.get("inputTokens")
+                            .or_else(|| u.get("promptTokens"))
+                            .or_else(|| u.get("prompt_tokens"))
+                            .and_then(serde_json::Value::as_u64)
+                    });
+                    let output_tokens = usage.and_then(|u| {
+                        u.get("outputTokens")
+                            .or_else(|| u.get("completionTokens"))
+                            .or_else(|| u.get("completion_tokens"))
+                            .and_then(serde_json::Value::as_u64)
+                    });
+                    return Ok::<_, String>((output, reasoning, prompt_tokens, output_tokens));
                 }
             }
         }
@@ -1310,6 +1449,8 @@ fn sdk_llm_op(mut task: crate::nsh_wire::SdkLlmRequest) -> Result<(), String> {
         reasoning,
         session_id: None,
         cwd: None,
+        prompt_tokens,
+        output_tokens,
     })
 }
 
@@ -1873,6 +2014,12 @@ fn browser_login_op(req: crate::nsh_wire::BrowserLoginRequest) -> Result<(), Str
                                 let _ = win.show();
                                 let _ = win.set_focus();
                             }
+                        } else if buf.as_slice() == b"clear" {
+                            if let Some(win) = app_handle.get_webview_window("plugin-login") {
+                                let _ = win.clear_all_browsing_data();
+                            }
+                            let _ = send(Reply::Done);
+                            break;
                         }
                     }
                     app_handle.exit(0);
@@ -2113,7 +2260,7 @@ fn plugin_llm_op(wire: crate::nsh_wire::PluginLlmWire) -> Result<(), String> {
         )
     })?;
 
-    let (output, reasoning) = tauri::async_runtime::block_on(async {
+    let (output, reasoning, prompt_tokens, output_tokens) = tauri::async_runtime::block_on(async {
         let mut output = String::new();
         let mut reasoning = String::new();
         let mut event_rx_open = streaming;
@@ -2141,7 +2288,20 @@ fn plugin_llm_op(wire: crate::nsh_wire::PluginLlmWire) -> Result<(), String> {
                             reasoning.push_str(r);
                         }
                     }
-                    return Ok::<_, String>((output, reasoning));
+                    let usage = value.get("usage");
+                    let prompt_tokens = usage.and_then(|u| {
+                        u.get("inputTokens")
+                            .or_else(|| u.get("promptTokens"))
+                            .or_else(|| u.get("prompt_tokens"))
+                            .and_then(serde_json::Value::as_u64)
+                    });
+                    let output_tokens = usage.and_then(|u| {
+                        u.get("outputTokens")
+                            .or_else(|| u.get("completionTokens"))
+                            .or_else(|| u.get("completion_tokens"))
+                            .and_then(serde_json::Value::as_u64)
+                    });
+                    return Ok::<_, String>((output, reasoning, prompt_tokens, output_tokens));
                 }
             }
         }
@@ -2157,6 +2317,8 @@ fn plugin_llm_op(wire: crate::nsh_wire::PluginLlmWire) -> Result<(), String> {
         reasoning,
         session_id: None,
         cwd: None,
+        prompt_tokens,
+        output_tokens,
     })
 }
 
@@ -2382,7 +2544,14 @@ fn dispatch() -> Result<(), String> {
         })?;
         tauri::async_runtime::block_on(rx)
             .map_err(|_| "同传线程退出")?
-            .map_err(|_| "同声传译失败，请检查插件、密钥、额度与网络")?;
+            .map_err(|e| {
+                let msg = e.to_string();
+                if msg.trim().is_empty() {
+                    "同声传译失败，请检查插件、密钥、额度与网络".to_owned()
+                } else {
+                    msg
+                }
+            })?;
         return send(Reply::Done);
     }
     if let Some(path) = audio {
@@ -2394,13 +2563,22 @@ fn dispatch() -> Result<(), String> {
             if limits.max_bytes > 0 && size > limits.max_bytes {
                 return Err("音频超过该模型的大小限制".into());
             }
-            if !limits.extensions.is_empty()
-                && !limits
+            if !limits.extensions.is_empty() {
+                let ext = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or("")
+                    .trim_start_matches('.');
+                if ext.is_empty() {
+                    return Err("该音频文件缺少扩展名，无法识别格式".into());
+                }
+                if !limits
                     .extensions
                     .iter()
-                    .any(|s| s.trim_start_matches('.').eq_ignore_ascii_case("wav"))
-            {
-                return Err("该模型不支持 WAV 音频".into());
+                    .any(|s| s.trim_start_matches('.').eq_ignore_ascii_case(ext))
+                {
+                    return Err(format!("该模型不支持 .{ext} 格式音频"));
+                }
             }
         }
         let service = providers::capabilities::file_recognition_for_with_extensions(
@@ -2418,7 +2596,14 @@ fn dispatch() -> Result<(), String> {
             },
             None,
         ))
-        .map_err(|_| "云端转写失败，请检查密钥、额度、音频限制与网络")?;
+        .map_err(|e| {
+            let msg = e.to_string();
+            if msg.trim().is_empty() {
+                "云端转写失败，请检查密钥、额度、音频限制与网络".to_owned()
+            } else {
+                msg
+            }
+        })?;
         let mut segments = Vec::new();
         for track in result.transcripts {
             if track.sentences.is_empty() && !track.text.trim().is_empty() {
@@ -2458,7 +2643,14 @@ fn dispatch() -> Result<(), String> {
         })?;
         tauri::async_runtime::block_on(rx)
             .map_err(|_| "云端识别线程退出")?
-            .map_err(|_| "实时识别失败，请检查密钥、额度与网络")?;
+            .map_err(|e| {
+                let msg = e.to_string();
+                if msg.trim().is_empty() {
+                    "实时识别失败，请检查密钥、额度与网络".to_owned()
+                } else {
+                    msg
+                }
+            })?;
     }
     send(Reply::Done)
 }

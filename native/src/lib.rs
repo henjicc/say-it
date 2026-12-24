@@ -440,6 +440,16 @@ fn desktop_app() -> AnyElement {
         });
     };
     refresh_tray_mics();
+    // NSH 托盘 API 不提供右键菜单弹出前/悬停回调，后台空闲时按低频同步麦克风热插拔，仅在列表变化时更新菜单。
+    spawn(async move {
+        loop {
+            nsh_core::prelude::timer(std::time::Duration::from_secs(30)).await;
+            if s.exiting.get() {
+                break;
+            }
+            refresh_tray_mics();
+        }
+    });
     effect(move || {
         if s.foreground.get() {
             refresh_tray_mics();

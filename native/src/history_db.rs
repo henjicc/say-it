@@ -19,6 +19,7 @@ pub struct LoadedHistoryDb {
     pub records: Vec<Record>,
     pub learned: Vec<LearnedRule>,
     pub totals: Option<UsageTotals>,
+    pub expression_draft: String,
     pub recovery_notice: Option<String>,
     pub writable: bool,
 }
@@ -70,6 +71,10 @@ fn open_connection(path: &Path) -> Result<Connection, rusqlite::Error> {
            chars INTEGER NOT NULL DEFAULT 0,
            spoken_ms INTEGER NOT NULL DEFAULT 0,
            saved_ms INTEGER NOT NULL DEFAULT 0
+         );
+         CREATE TABLE IF NOT EXISTS nsh_preference_draft (
+           id INTEGER PRIMARY KEY CHECK (id = 1),
+           draft_text TEXT NOT NULL DEFAULT ''
          );",
     )?;
     Ok(conn)
@@ -135,10 +140,12 @@ pub fn load_from(dir: &Path) -> LoadedHistoryDb {
     let records = load_records(&conn).unwrap_or_default();
     let learned = load_rules(&conn).unwrap_or_default();
     let totals = load_totals(&conn).unwrap_or(None);
+    let expression_draft = load_expression_draft(&conn).unwrap_or_default();
     LoadedHistoryDb {
         records,
         learned,
         totals,
+        expression_draft,
         recovery_notice,
         writable: true,
     }
@@ -196,6 +203,71 @@ fn load_totals(conn: &Connection) -> Result<Option<UsageTotals>, String> {
     )
     .optional()
     .map_err(|e| e.to_string())
+}
+
+fn load_expression_draft(conn: &Connection) -> Result<String, String> {
+    conn.query_row(
+        "SELECT draft_text FROM nsh_preference_draft WHERE id = 1",
+        [],
+        |row| row.get::<_, String>(0),
+    )
+    .optional()
+    .map(|opt| opt.unwrap_or_default())
+    .map_err(|e| e.to_string())
+}
+
+pub fn save_expression_draft(dir: &Path, draft: &str) -> Result<(), String> {
+    let _guard = crate::settings_ext::try_enter_data_write()?;
+    let conn = open_connection(&db_path_in(dir)).map_err(|e| format!("打开历史数据库失败：{e}"))?;
+    conn.execute(
+        "INSERT INTO nsh_preference_draft (id, draft_text) VALUES (1, ?1)
+         ON CONFLICT(id) DO UPDATE SET draft_text = excluded.draft_text",
+        params![draft],
+    )
+    .map_err(|e| format!("保存表达偏好草稿失败：{e}"))?;
+    Ok(())
+}
+
+/// 在单事务内原子提交历史记录增删改与学习规则全量快照，防止磁盘与内存状态分裂。
+pub fn commit_history_and_rules(
+    dir: &Path,
+    delete_id: Option<uuid::Uuid>,
+    upsert_records: &[Record],
+    rules: Option<&[LearnedRule]>,
+) -> Result<(), String> {
+    let _guard = crate::settings_ext::try_enter_data_write()?;
+    let mut conn = open_connection(&db_path_in(dir)).map_err(|e| format!("打开历史数据库失败：{e}"))?;
+    let tx = conn.transaction().map_err(|e| format!("写入历史事务失败：{e}"))?;
+    if let Some(id) = delete_id {
+        tx.execute(
+            "DELETE FROM nsh_history_records WHERE id = ?1",
+            params![id.to_string()],
+        )
+        .map_err(|e| format!("删除历史记录失败：{e}"))?;
+    }
+    if !upsert_records.is_empty() {
+        let mut stmt = tx
+            .prepare("INSERT OR REPLACE INTO nsh_history_records (id, created_at, payload_json) VALUES (?1, ?2, ?3)")
+            .map_err(|e| format!("准备写入历史失败：{e}"))?;
+        for rec in upsert_records.iter().filter(|r| !r.is_transient()) {
+            let json = serde_json::to_string(rec).map_err(|e| e.to_string())?;
+            stmt.execute(params![rec.id.to_string(), rec.created_at, json])
+                .map_err(|e| format!("保存历史记录失败：{e}"))?;
+        }
+    }
+    if let Some(rules) = rules {
+        tx.execute("DELETE FROM nsh_learned_rules", [])
+            .map_err(|e| format!("更新学习规则失败：{e}"))?;
+        let mut stmt = tx
+            .prepare("INSERT OR REPLACE INTO nsh_learned_rules (id, created_at, payload_json) VALUES (?1, ?2, ?3)")
+            .map_err(|e| format!("准备写入学习规则失败：{e}"))?;
+        for rule in rules {
+            let json = serde_json::to_string(rule).map_err(|e| e.to_string())?;
+            stmt.execute(params![rule.id.to_string(), rule.created_at, json])
+                .map_err(|e| format!("保存学习规则失败：{e}"))?;
+        }
+    }
+    tx.commit().map_err(|e| format!("提交历史与学习记录失败：{e}"))
 }
 
 pub fn save_all_records(dir: &Path, records: &[Record]) -> Result<(), String> {

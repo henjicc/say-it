@@ -2009,8 +2009,7 @@ pub fn subtitles(s: Studio) -> View {
                 .child(dynamic(move || {
                     let live_running = s.busy.get() == Some((Page::Captions, Activity::Mic))
                         || s.interpreting.sync.get();
-                    let broadcast_mode = s.prefs.with(|p| p.broadcast.mode != 0);
-                    let active = if broadcast_mode || live_running {
+                    let active = if live_running {
                         1
                     } else {
                         s.floating.get() as usize
@@ -2024,7 +2023,7 @@ pub fn subtitles(s: Studio) -> View {
                         .bg(rgb(t.well))
                         .children(["快速预览", "真实预览"].into_iter().enumerate().map(
                             move |(idx, lbl)| {
-                                let disabled = idx == 0 && (live_running || broadcast_mode);
+                                let disabled = idx == 0 && live_running;
                                 let selected = active == idx;
                                 action(lbl, move || {
                                     if disabled {

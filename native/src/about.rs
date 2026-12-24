@@ -456,12 +456,7 @@ fn checks(s: Studio, orb_trigger: bool) -> Vec<Check> {
         let screen_ok = crate::onboarding::mac_perm::screen_recording_granted();
         let im_ok = crate::onboarding::mac_perm::input_monitoring_granted();
         let uses_caps = s.prefs.with(|p| {
-            let is_caps = |k: &str| {
-                matches!(
-                    k.trim().to_ascii_lowercase().as_str(),
-                    "capslock" | "caps_lock" | "caps lock"
-                )
-            };
+            let is_caps = crate::shortcuts::is_capslock_shortcut;
             p.shortcuts.0.iter().any(|b| is_caps(&b.key))
                 || p.profiles
                     .iter()
@@ -469,11 +464,14 @@ fn checks(s: Studio, orb_trigger: bool) -> Vec<Check> {
                 || p.assistant_keys.iter().any(|k| is_caps(k))
                 || is_caps(&p.caption_key)
         });
+        let translocated = crate::macos_native::running_from_translocated_or_volume();
         items.push(Check {
             title: "辅助功能权限",
             ok: ax_ok,
             detail: if ax_ok {
                 "已授权，可正常响应全局快捷键与自动上屏文字。".into()
+            } else if translocated {
+                "当前从安装包或临时目录运行，请先将「说吧!」拖入「应用程序」文件夹后打开再授权".into()
             } else {
                 "用于全局快捷键与自动上屏文字；如未生效请前往系统设置授权。".into()
             },
@@ -493,16 +491,14 @@ fn checks(s: Studio, orb_trigger: bool) -> Vec<Check> {
                 "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture",
             ),
         });
-        if uses_caps || !im_ok {
+        if im_ok || uses_caps {
             items.push(Check {
                 title: "输入监控权限",
-                ok: im_ok || !uses_caps,
+                ok: im_ok,
                 detail: if im_ok {
                     "已授权，可正常监听 Caps Lock 等系统按键。".into()
-                } else if uses_caps {
-                    "已绑定 Caps Lock，需要授权输入监控权限才能生效。".into()
                 } else {
-                    "仅绑定 Caps Lock 快捷键时需要授权。".into()
+                    "已绑定 Caps Lock，需要授权输入监控权限才能生效。".into()
                 },
                 settings_url: (!im_ok).then_some(
                     "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent",

@@ -26,6 +26,102 @@ const PLAY_ICON: &str = "M6 4v16l14-8z";
 const ALERT_CIRCLE_ICON: &str = "M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20m0 6v4m0 4h.01";
 const SHIELD_ALERT_ICON: &str = "M12 2 4 5v6c0 5.5 3.4 9.7 8 11 4.6-1.3 8-5.5 8-11V5l-8-3m0 6v4m0 4h.01";
 const CHECK_CIRCLE_ICON: &str = "M22 11.08V12a10 10 0 1 1-5.93-9.14M22 4 12 14.01l-3-3";
+const EYE_ICON: &str =
+    "M2 12Q6 4 12 4T22 12Q18 20 12 20T2 12ZM15 12a3 3 0 1 1-6 0 3 3 0 1 1 6 0";
+const EYE_OFF_ICON: &str = "M9.88 9.88a3 3 0 1 0 4.24 4.24M10.73 5.08A10.43 10.43 0 0 1 12 5c7 0 10 7 10 7a13.16 13.16 0 0 1-1.67 2.68M6.61 6.61A13.526 13.526 0 0 0 2 12s3 7 10 7a9.74 9.74 0 0 0 5.39-1.61M2 2l20 20";
+
+fn default_ask_shortcut() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "alt+q"
+    } else {
+        "capslock+q"
+    }
+}
+
+fn with_default_ask_shortcut(
+    mut prefs: crate::application::Preferences,
+) -> crate::application::Preferences {
+    if prefs.assistant_keys[2].trim().is_empty() {
+        prefs.assistant_keys[2] = default_ask_shortcut().to_owned();
+        prefs.assistant_holds[2] = false;
+    }
+    prefs
+}
+
+fn api_key_link(aria_label: &str, url: &'static str, height: f32) -> View {
+    let t = theme();
+    action(aria_label, move || {
+        spawn(async move {
+            let _ = nsh_core::element::open_url(url).await;
+        });
+    })
+    .px(px(4.))
+    .h(px(height))
+    .gap(px(4.))
+    .child(line("获取 Key", 12., t.accent))
+    .child(glyph(EXTERNAL_LINK, t.accent, 12.))
+}
+
+fn secret_editor(
+    label: &str,
+    placeholder: &str,
+    height: f32,
+    value: Signal<String>,
+    step_error: Signal<String>,
+) -> View {
+    let visible = signal(false);
+    let field = element_ref();
+    view()
+        .w_full()
+        .relative()
+        .justify_center()
+        .child(
+            editor(
+                label,
+                placeholder,
+                height,
+                move || value.get(),
+                move |v| {
+                    value.set(v.into());
+                    if v.is_empty() {
+                        visible.set(false);
+                    }
+                    step_error.set(String::new());
+                },
+            )
+            .element_ref(&field)
+            .masked(move || !visible.get())
+            .on_blur(move || visible.set(false))
+            .pr(px(36.)),
+        )
+        .child(
+            action("显示或隐藏密钥", move || {
+                if value.with_untracked(String::is_empty) {
+                    return;
+                }
+                visible.update(|b| *b = !*b);
+                field.focus();
+            })
+            .tooltip(line("显示或隐藏密钥", 12., theme().fg))
+            .px(px(0.))
+            .w(px(28.))
+            .h(px((height - 4.).max(24.)))
+            .disabled(move || value.with(String::is_empty))
+            .absolute()
+            .right(px(4.))
+            .child(dynamic(move || {
+                glyph(
+                    if visible.get() {
+                        EYE_OFF_ICON
+                    } else {
+                        EYE_ICON
+                    },
+                    theme().muted,
+                    15.,
+                )
+            })),
+        )
+}
 
 pub(crate) mod mac_perm {
     use nsh_core::prelude::spawn;
@@ -35,6 +131,15 @@ pub(crate) mod mac_perm {
         spawn(async move {
             let _ = nsh_core::element::open_url(url).await;
         });
+    }
+
+    pub(crate) async fn open_privacy_settings_async(pane: &'static str) -> Result<(), String> {
+        let url = format!("x-apple.systempreferences:com.apple.preference.security?{pane}");
+        if nsh_core::element::open_url(url).await {
+            Ok(())
+        } else {
+            Err("无法打开系统设置".into())
+        }
     }
 
     #[cfg(target_os = "macos")]
@@ -113,9 +218,46 @@ pub(crate) mod mac_perm {
         ok
     }
 
+    #[cfg(target_os = "macos")]
+    pub(crate) async fn request_accessibility_result() -> Result<bool, String> {
+        let ok = nsh_core::element::run_on_main_thread(|| unsafe {
+            let keys = [kAXTrustedCheckOptionPrompt];
+            let values = [kCFBooleanTrue];
+            let dict = CFDictionaryCreate(
+                std::ptr::null(),
+                keys.as_ptr(),
+                values.as_ptr(),
+                1,
+                &raw const kCFTypeDictionaryKeyCallBacks,
+                &raw const kCFTypeDictionaryValueCallBacks,
+            );
+            if dict.is_null() {
+                AXIsProcessTrusted()
+            } else {
+                let res = AXIsProcessTrustedWithOptions(dict);
+                CFRelease(dict);
+                res
+            }
+        })
+        .await
+        .map_err(|e| format!("请求辅助功能权限失败：{e}"))?;
+        if !ok {
+            open_privacy_settings_async("Privacy_Accessibility").await?;
+            crate::macos_native::show_permission_drag_helper(
+                crate::macos_native::MacPermissionHelperKind::Accessibility,
+            );
+        }
+        Ok(ok)
+    }
+
     #[cfg(not(target_os = "macos"))]
     pub(crate) async fn request_accessibility_async() -> bool {
         true
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub(crate) async fn request_accessibility_result() -> Result<bool, String> {
+        Ok(true)
     }
 
     #[cfg(target_os = "macos")]
@@ -498,6 +640,7 @@ struct Guide {
     mac_screen_ok: Signal<bool>,
     mac_input_ok: Signal<bool>,
     mac_perm_busy: Signal<bool>,
+    pending_caps: Signal<bool>,
 }
 
 fn title(heading: &str, detail: &str) -> View {
@@ -1930,35 +2073,20 @@ impl Guide {
                                     ),
                             )
                             .when_some(key_url, |v, url| {
-                                v.child(
-                                    action("获取 API Key", move || {
-                                        spawn(async move {
-                                            let _ = nsh_core::element::open_url(url).await;
-                                        });
-                                    })
-                                    .px(px(4.))
-                                    .h(px(22.))
-                                    .child(line("获取 Key ↗", 12., t.accent)),
-                                )
+                                v.child(api_key_link("获取 API Key", url, 22.))
                             }),
                     )
-                    .child(
-                        editor(
-                            spec.key1_label,
-                            if key1_ready {
-                                "已保存密钥（留空保持不变，输入新值可覆盖）"
-                            } else {
-                                spec.key1_placeholder
-                            },
-                            32.,
-                            move || self.cloud_key1.get(),
-                            move |v| {
-                                self.cloud_key1.set(v.into());
-                                self.step_error.set(String::new());
-                            },
-                        )
-                        .masked(true),
-                    )
+                    .child(secret_editor(
+                        spec.key1_label,
+                        if key1_ready {
+                            "已保存密钥（留空保持不变，输入新值可覆盖）"
+                        } else {
+                            spec.key1_placeholder
+                        },
+                        32.,
+                        self.cloud_key1,
+                        self.step_error,
+                    ))
                     .when_some(spec.key2, |v, (owner2, _, lbl2, ph2)| {
                         let key2_ready = s.prefs.with(|p| p.asr_keys.contains(owner2));
                         let key2_url = provider::key_url_for(owner2);
@@ -1969,35 +2097,20 @@ impl Guide {
                                 .justify_between()
                                 .child(line(lbl2, 12.5, t.fg).font_weight(FontWeight::MEDIUM))
                                 .when_some(key2_url, |vv, url| {
-                                    vv.child(
-                                        action("获取方舟 API Key", move || {
-                                            spawn(async move {
-                                                let _ = nsh_core::element::open_url(url).await;
-                                            });
-                                        })
-                                        .px(px(4.))
-                                        .h(px(22.))
-                                        .child(line("获取 Key ↗", 12., t.accent)),
-                                    )
+                                    vv.child(api_key_link("获取方舟 API Key", url, 22.))
                                 }),
                         )
-                        .child(
-                            editor(
-                                lbl2,
-                                if key2_ready {
-                                    "已保存密钥（留空保持不变）"
-                                } else {
-                                    ph2
-                                },
-                                32.,
-                                move || self.cloud_key2.get(),
-                                move |val| {
-                                    self.cloud_key2.set(val.into());
-                                    self.step_error.set(String::new());
-                                },
-                            )
-                            .masked(true),
-                        )
+                        .child(secret_editor(
+                            lbl2,
+                            if key2_ready {
+                                "已保存密钥（留空保持不变）"
+                            } else {
+                                ph2
+                            },
+                            32.,
+                            self.cloud_key2,
+                            self.step_error,
+                        ))
                     })
             }))
     }
@@ -2257,35 +2370,20 @@ impl Guide {
                                             ),
                                     )
                                     .when_some(key_url, |v, url| {
-                                        v.child(
-                                            action("获取 API Key", move || {
-                                                spawn(async move {
-                                                    let _ = nsh_core::element::open_url(url).await;
-                                                });
-                                            })
-                                            .px(px(4.))
-                                            .h(px(22.))
-                                            .child(line("获取 Key ↗", 12., t.accent)),
-                                        )
+                                        v.child(api_key_link("获取 API Key", url, 22.))
                                     }),
                             )
-                            .child(
-                                editor(
-                                    h_label,
-                                    if key_ready {
-                                        "已保存密钥（留空保持不变）"
-                                    } else {
-                                        h_placeholder
-                                    },
-                                    30.,
-                                    move || self.hybrid_key.get(),
-                                    move |v| {
-                                        self.hybrid_key.set(v.into());
-                                        self.step_error.set(String::new());
-                                    },
-                                )
-                                .masked(true),
-                            ),
+                            .child(secret_editor(
+                                h_label,
+                                if key_ready {
+                                    "已保存密钥（留空保持不变）"
+                                } else {
+                                    h_placeholder
+                                },
+                                30.,
+                                self.hybrid_key,
+                                self.step_error,
+                            )),
                     )
                     .child(self.pack_download_section(if online_asr {
                         "下载独家本地润色模型"
@@ -3151,32 +3249,18 @@ impl Guide {
                                             .items_center()
                                             .gap(px(8.))
                                             .child(
-                                                editor(
+                                                secret_editor(
                                                     active.key_label,
                                                     active.placeholder,
                                                     30.,
-                                                    move || self.assistant_cloud_key.get(),
-                                                    move |val| {
-                                                        self.assistant_cloud_key.set(val.into());
-                                                        self.step_error.set(String::new());
-                                                    },
+                                                    self.assistant_cloud_key,
+                                                    self.step_error,
                                                 )
-                                                .masked(true)
-                                                .flex_1(),
+                                                .flex_1()
+                                                .min_w(px(0.)),
                                             )
                                             .when_some(key_url, |vv, url| {
-                                                vv.child(
-                                                    action("获取 Key", move || {
-                                                        spawn(async move {
-                                                            let _ =
-                                                                nsh_core::element::open_url(url)
-                                                                    .await;
-                                                        });
-                                                    })
-                                                    .px(px(6.))
-                                                    .h(px(28.))
-                                                    .child(line("获取 Key ↗", 12., t.accent)),
-                                                )
+                                                vv.child(api_key_link("获取 Key", url, 28.).px(px(6.)))
                                             }),
                                     )
                                 })
@@ -3312,7 +3396,7 @@ impl Guide {
                     .mb(px(16.)),
                 )
                 .child(demo::trigger_guide(s))
-                .child(shortcuts::guide(s).mt(px(16.))),
+                .child(shortcuts::guide(s, self.pending_caps).mt(px(16.))),
             _ => self.assistant_step(),
         }
     }
@@ -4142,7 +4226,6 @@ impl Guide {
 }
 
 pub fn show(s: Studio) -> AnyElement {
-    let t = theme();
     let p = s.prefs.get_untracked();
     let mut required = p.needs_setup;
     let step = signal(0usize);
@@ -4229,10 +4312,12 @@ pub fn show(s: Studio) -> AnyElement {
     nested.layout = signal(Layout::Pro);
 
     let mut assistant = s;
-    assistant.prefs = signal(p.clone());
+    assistant.prefs = signal(with_default_ask_shortcut(p.clone()));
     effect(move || {
         if step.get() == 6 {
-            assistant.prefs.set(s.prefs.get_untracked());
+            assistant
+                .prefs
+                .set(with_default_ask_shortcut(s.prefs.get_untracked()));
         }
     });
     let services_sig = computed(move || s.prefs.with(|p| p.services.clone()));
@@ -4300,6 +4385,7 @@ pub fn show(s: Studio) -> AnyElement {
     let draft_context_touched = signal(false);
     let draft_redact = signal(!p.allow_unredacted);
     let mac_perm_busy = signal(false);
+    let pending_caps = signal(false);
     if !s.preview {
         let selected_mic = computed(move || s.prefs.with(|p| p.mic.clone()));
         effect(move || {
@@ -4326,8 +4412,10 @@ pub fn show(s: Studio) -> AnyElement {
                 let cur = step.get();
                 let wants_screen = cur == 4 && draft_context.get();
                 let wants_caps = cur == 5
-                    && s.prefs
-                        .with(|p| p.shortcuts.0[0].key.eq_ignore_ascii_case("capslock"));
+                    && (pending_caps.get()
+                        || s.prefs.with(|p| {
+                            crate::shortcuts::is_capslock_shortcut(&p.shortcuts.0[0].key)
+                        }));
                 let need_poll = (cur == 1 && !mac_ax_ok.get())
                     || (wants_screen && !mac_screen_ok.get())
                     || (wants_caps && !mac_input_ok.get())
@@ -4402,6 +4490,7 @@ pub fn show(s: Studio) -> AnyElement {
         mac_screen_ok,
         mac_input_ok,
         mac_perm_busy,
+        pending_caps,
     };
 
     let compact = computed(move || s.width.get() < 552.);
@@ -4421,128 +4510,136 @@ pub fn show(s: Studio) -> AnyElement {
         }
     };
     let h = signal(0.);
-    overlay()
-        .absolute()
-        .inset(px(0.))
-        .top(px(if cfg!(windows) { 42. } else { 0. }))
-        .bg(rgb(t.bg))
-        .on_cancel(close)
-        .closing(move || s.modal.get().is_none())
-        .when(cfg!(target_os = "macos") || !required, |v| {
-            v.child(
+    let locale = computed(move || crate::i18n::resolve(&s.prefs.with(|p| p.ui_locale.clone())));
+    let palette = computed(move || s.prefs.with(|p| p.colors));
+    dynamic(move || {
+        crate::i18n::set_active(locale.get());
+        nsh_core::element::provide_context(Theme::resolve(palette.get(), dark()));
+        let t = theme();
+        overlay()
+            .absolute()
+            .inset(px(0.))
+            .top(px(if cfg!(windows) { 42. } else { 0. }))
+            .bg(rgb(t.bg))
+            .on_cancel(close)
+            .closing(move || s.modal.get().is_none())
+            .when(cfg!(target_os = "macos") || !required, |v| {
+                v.child(
+                    view()
+                        .flex_row()
+                        .justify_end()
+                        .items_center()
+                        .gap(px(10.))
+                        .when(cfg!(target_os = "macos"), |hdr| {
+                            hdr.h(px(40.)).pl(px(86.)).pr(px(20.)).window_drag(true)
+                        })
+                        .when(!cfg!(target_os = "macos"), |hdr| {
+                            hdr.min_h(px(36.)).pt(px(6.)).px(px(24.))
+                        })
+                        .when(!required, |v| v.child(button("关闭", false, close))),
+                )
+            })
+            .child(
                 view()
-                    .flex_row()
-                    .justify_end()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .px(px(24.))
+                    .pt(px(4.))
+                    .pb(px(24.))
                     .items_center()
-                    .gap(px(10.))
-                    .when(cfg!(target_os = "macos"), |hdr| {
-                        hdr.h(px(40.)).pl(px(86.)).pr(px(20.)).window_drag(true)
-                    })
-                    .when(!cfg!(target_os = "macos"), |hdr| {
-                        hdr.min_h(px(36.)).pt(px(6.)).px(px(24.))
-                    })
-                    .when(!required, |v| v.child(button("关闭", false, close))),
+                    .justify_center()
+                    .child(
+                        view()
+                            .h_full()
+                            .max_h(px(580.))
+                            .w_full()
+                            .max_w(px(760.))
+                            .flex_col()
+                            .child(
+                                view()
+                                    .flex_1()
+                                    .min_h(px(0.))
+                                    .overflow_hidden()
+                                    .on_layout(move |b: &Bounds<Points>| h.set(b.size.height.0))
+                                    .child(dynamic(move || {
+                                        let _ = narrow.get();
+                                        g.panes(h)
+                                    })),
+                            )
+                            .child(dynamic(move || {
+                                let message = s.message.get();
+                                view().when(!message.is_empty(), |v| {
+                                    v.child(line(message, 12., t.muted).truncate())
+                                })
+                            }))
+                            .child(dynamic(move || g.footer(compact.get()))),
+                    ),
             )
-        })
-        .child(
-            view()
-                .flex_1()
-                .min_h(px(0.))
-                .px(px(24.))
-                .pt(px(4.))
-                .pb(px(24.))
-                .items_center()
-                .justify_center()
-                .child(
-                    view()
-                        .h_full()
-                        .max_h(px(580.))
-                        .w_full()
-                        .max_w(px(760.))
-                        .flex_col()
-                        .child(
-                            view()
-                                .flex_1()
-                                .min_h(px(0.))
-                                .overflow_hidden()
-                                .on_layout(move |b: &Bounds<Points>| h.set(b.size.height.0))
-                                .child(dynamic(move || {
-                                    let _ = narrow.get();
-                                    g.panes(h)
-                                })),
-                        )
-                        .child(dynamic(move || {
-                            let message = s.message.get();
-                            view().when(!message.is_empty(), |v| {
-                                v.child(line(message, 12., t.muted).truncate())
-                            })
-                        }))
-                        .child(dynamic(move || g.footer(compact.get()))),
-                ),
-        )
-        .child(crate::workspace::dialog(g.nested))
-        .child(dynamic(move || {
-            if !g.data_dir_open.get() {
-                return view().into_element();
-            }
-            let close_dir = move || {
-                if g.data_dir_busy.try_get() == Some(false) {
-                    g.data_dir_open.try_set(false);
+            .child(crate::workspace::dialog(g.nested))
+            .child(dynamic(move || {
+                if !g.data_dir_open.get() {
+                    return view().into_element();
                 }
-            };
-            overlay()
-                .absolute()
-                .inset(px(0.))
-                .items_center()
-                .justify_center()
-                .p(px(24.))
-                .on_cancel(close_dir)
-                .child(
-                    view()
-                        .absolute()
-                        .inset(px(0.))
-                        .bg(rgba(if dark() { 0x000000ad } else { 0x0f172a4d }))
-                        .on_press(close_dir),
-                )
-                .child(
-                    view()
-                        .w_full()
-                        .max_w(px(468.))
-                        .rounded(px(10.))
-                        .border_1()
-                        .border_color(rgb(t.edge))
-                        .bg(rgb(t.overlay))
-                        .shadow(menu_shadow())
-                        .child(
-                            view()
-                                .flex_row()
-                                .items_center()
-                                .justify_between()
-                                .px(px(20.))
-                                .py(px(14.))
-                                .border_b_1()
-                                .border_color(rgb(t.line))
-                                .child(
-                                    line("选择数据与模型存放目录", 15., t.fg)
-                                        .font_weight(FontWeight::SEMIBOLD),
-                                )
-                                .child(
-                                    tool("关闭", CLOSE, close_dir)
-                                        .w(px(26.))
-                                        .h(px(26.))
-                                        .disabled(move || g.data_dir_busy.get()),
-                                ),
-                        )
-                        .child(
-                            view().p(px(20.)).child(settings_ext::data_dir_dialog(
-                                s,
-                                g.data_root,
-                                g.data_dir_busy,
-                                close_dir,
-                            )),
-                        ),
-                )
-                .into_element()
-        }))
-        .into_element()
+                let close_dir = move || {
+                    if g.data_dir_busy.try_get() == Some(false) {
+                        g.data_dir_open.try_set(false);
+                    }
+                };
+                overlay()
+                    .absolute()
+                    .inset(px(0.))
+                    .items_center()
+                    .justify_center()
+                    .p(px(24.))
+                    .on_cancel(close_dir)
+                    .child(
+                        view()
+                            .absolute()
+                            .inset(px(0.))
+                            .bg(rgba(if dark() { 0x000000ad } else { 0x0f172a4d }))
+                            .on_press(close_dir),
+                    )
+                    .child(
+                        view()
+                            .w_full()
+                            .max_w(px(468.))
+                            .rounded(px(10.))
+                            .border_1()
+                            .border_color(rgb(t.edge))
+                            .bg(rgb(t.overlay))
+                            .shadow(menu_shadow())
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .px(px(20.))
+                                    .py(px(14.))
+                                    .border_b_1()
+                                    .border_color(rgb(t.line))
+                                    .child(
+                                        line("选择数据与模型存放目录", 15., t.fg)
+                                            .font_weight(FontWeight::SEMIBOLD),
+                                    )
+                                    .child(
+                                        tool("关闭", CLOSE, close_dir)
+                                            .w(px(26.))
+                                            .h(px(26.))
+                                            .disabled(move || g.data_dir_busy.get()),
+                                    ),
+                            )
+                            .child(
+                                view().p(px(20.)).child(settings_ext::data_dir_dialog(
+                                    s,
+                                    g.data_root,
+                                    g.data_dir_busy,
+                                    close_dir,
+                                )),
+                            ),
+                    )
+                    .into_element()
+            }))
+            .into_element()
+    })
+    .into_element()
 }

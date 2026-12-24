@@ -11,7 +11,7 @@ mod redact;
 #[allow(dead_code)]
 mod pointing;
 pub(crate) mod dynamic {
-    pub(crate) use super::pointing::{PointerGesture, PointerTracker, phrase_around, phrase_at};
+    pub(crate) use super::pointing::{PointerGesture, PointerTracker};
 
     #[derive(Clone, Debug, PartialEq)]
     pub(crate) struct DynamicEntry {
@@ -129,8 +129,50 @@ impl Preferences {
     }
 }
 
+const BUILTIN_SENSITIVE_BUNDLE_IDS: &[&str] = &[
+    "com.apple.passwords",
+    "com.apple.keychainaccess",
+    "com.apple.securityagent",
+    "com.apple.localauthenticationuiagent",
+    "com.1password",
+    "com.agilebits.onepassword",
+    "com.bitwarden",
+    "org.keepassxc",
+    "in.sinew.enpass",
+    "com.lastpass",
+    "com.dashlane",
+    "com.roboform",
+    "com.strongboxsafe.strongbox",
+    "com.macpass",
+    "com.nordpass",
+    "ch.protonmail.pass",
+    "me.proton.pass",
+];
+
+pub(crate) fn is_blocked_app_bundle_id(bundle_id: &str, blocked_apps: &[String]) -> bool {
+    let normalized = bundle_id.trim().to_ascii_lowercase();
+    if normalized.is_empty() {
+        return false;
+    }
+    if BUILTIN_SENSITIVE_BUNDLE_IDS.iter().any(|builtin| {
+        normalized == *builtin
+            || normalized
+                .strip_prefix(builtin)
+                .is_some_and(|rest| rest.starts_with('.') || rest.starts_with('-'))
+    }) {
+        return true;
+    }
+    blocked_apps.iter().any(|entry| {
+        let blocked = entry.trim().to_ascii_lowercase();
+        !blocked.is_empty() && normalized == blocked
+    })
+}
+
 pub(crate) fn sensitive(app: &str) -> bool {
-    app.trim().is_empty() || blocked::is_blocked_app_name(app, &[])
+    let trimmed = app.trim();
+    trimmed.is_empty()
+        || blocked::is_blocked_app_name(trimmed, &[])
+        || is_blocked_app_bundle_id(trimmed, &[])
 }
 
 #[cfg(windows)]
@@ -951,7 +993,8 @@ pub(crate) fn debug_capture_window(
     let side = max_side.clamp(800, 4000);
     out.max_capture_side = side;
     out.capture_method = "ocr".into();
-    let captured = screen_capture::capture_window_with_policy(hwnd, None, Some(side), true)
+    let occluding = find_own_debug_window_hwnd(hwnd);
+    let captured = screen_capture::capture_window(hwnd, occluding, Some(side))
         .map_err(|e| format!("窗口截图失败：{e}"))?;
     out.capture_ms = cap_start.elapsed().as_millis();
     out.screenshot_width = captured.image.width();
@@ -1112,11 +1155,57 @@ pub(crate) fn top_external_window() -> Option<(isize, Option<String>)> {
     None
 }
 
+#[cfg(windows)]
+fn find_own_debug_window_hwnd(target_hwnd: isize) -> Option<isize> {
+    use windows::Win32::Foundation::{BOOL, HWND, LPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GWL_EXSTYLE, GetWindowLongPtrW, GetWindowThreadProcessId, IsWindowVisible,
+        WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    };
+    struct State {
+        self_pid: u32,
+        target: isize,
+        found: Option<isize>,
+    }
+    unsafe extern "system" fn cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let state = unsafe { &mut *(lparam.0 as *mut State) };
+        let raw = hwnd.0 as isize;
+        if raw == state.target || !unsafe { IsWindowVisible(hwnd).as_bool() } {
+            return BOOL(1);
+        }
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+        if pid != state.self_pid {
+            return BOOL(1);
+        }
+        let ex = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
+        // 独立调试窗为置顶常规窗（带 WS_EX_TOPMOST 且非 WS_EX_TOOLWINDOW 悬浮胶囊/球）。
+        if (ex & WS_EX_TOPMOST.0) != 0 && (ex & WS_EX_TOOLWINDOW.0) == 0 {
+            state.found = Some(raw);
+            return BOOL(0);
+        }
+        BOOL(1)
+    }
+    let mut state = State {
+        self_pid: std::process::id(),
+        target: target_hwnd,
+        found: None,
+    };
+    let _ = unsafe { EnumWindows(Some(cb), LPARAM(&raw mut state as isize)) };
+    state.found.or_else(|| own_foreground_hwnd().filter(|&own| own != target_hwnd))
+}
+
 #[cfg(target_os = "macos")]
 pub(crate) fn is_mac_window_sensitive(info: &crate::macos_native::MacWindowInfo) -> bool {
-    sensitive(&info.app_name)
-        || sensitive(&info.process_name)
-        || info.bundle_id.as_deref().is_some_and(sensitive)
+    let app = info.app_name.trim();
+    let proc_name = info.process_name.trim();
+    let bundle = info.bundle_id.as_deref().map(str::trim).unwrap_or("");
+    if app.is_empty() && proc_name.is_empty() && bundle.is_empty() {
+        return true;
+    }
+    (!app.is_empty() && blocked::is_blocked_app_name(app, &[]))
+        || (!proc_name.is_empty() && blocked::is_blocked_app_name(proc_name, &[]))
+        || (!bundle.is_empty() && is_blocked_app_bundle_id(bundle, &[]))
 }
 
 #[cfg(target_os = "macos")]
@@ -1186,6 +1275,14 @@ pub(crate) fn capture_screen_data_url(
     {
         return Ok(None);
     }
+    // 校验目标窗口仍为当前前台或本应用悬浮窗下方首个外部窗口，切窗后禁止静默截取旧后台窗口。
+    let front_matches = match crate::macos_native::frontmost_window() {
+        Ok(front) => front.process_id == target.pid && (front.window_id == 0 || front.window_id == wid),
+        Err(_) => top_external_window().is_some_and(|(top_wid, _)| top_wid == wid as isize),
+    };
+    if !front_matches {
+        return Ok(None);
+    }
     if crate::macos_native::focused_input_is_secure(info.process_id).unwrap_or(true) {
         return Ok(None);
     }
@@ -1193,19 +1290,30 @@ pub(crate) fn capture_screen_data_url(
     let img = image::load_from_memory(&cap.png)
         .map_err(|e| format!("解码 macOS 窗口截图失败：{e}"))?;
     let mut rgba = img.into_rgba8();
-    if let (Some((cx, cy)), Some(bounds)) = (target.cursor, crate::macos_native::window_bounds(wid))
-        && let Some((img_x, img_y)) = cursor_overlay::map_cursor_to_image(
-            (cx as f64, cy as f64),
-            bounds.x,
-            bounds.y,
-            bounds.width,
-            bounds.height,
-            rgba.width(),
-            rgba.height(),
-        )
-    {
-        cursor_overlay::draw_cursor_highlight_backdrop(&mut rgba, img_x, img_y);
-        cursor_overlay::draw_arrow_cursor(&mut rgba, img_x, img_y);
+    if let Some(bounds) = crate::macos_native::window_bounds(wid) {
+        let live_cursor = crate::macos_native::input_state().and_then(|st| {
+            let over_target = !crate::macos_native::point_over_own_window(st.x, st.y)
+                && st.x >= bounds.x
+                && st.x <= bounds.x + bounds.width
+                && st.y >= bounds.y
+                && st.y <= bounds.y + bounds.height;
+            over_target.then_some((st.x, st.y))
+        });
+        let cursor_pt = live_cursor.or_else(|| target.cursor.map(|(x, y)| (x as f64, y as f64)));
+        if let Some(pt) = cursor_pt
+            && let Some((img_x, img_y)) = cursor_overlay::map_cursor_to_image(
+                pt,
+                bounds.x,
+                bounds.y,
+                bounds.width,
+                bounds.height,
+                rgba.width(),
+                rgba.height(),
+            )
+        {
+            cursor_overlay::draw_cursor_highlight_backdrop(&mut rgba, img_x, img_y);
+            cursor_overlay::draw_arrow_cursor(&mut rgba, img_x, img_y);
+        }
     }
     let mut png = Vec::new();
     let encoder = image::codecs::png::PngEncoder::new_with_quality(
@@ -1522,20 +1630,26 @@ pub(crate) fn pointer_crop_ocr_macos(wid: u32, cx: f64, cy: f64) -> Option<Strin
     if info.window_id != wid {
         return None;
     }
+    let bounds = crate::macos_native::window_bounds(wid)?;
+    if bounds.width <= 1.0
+        || bounds.height <= 1.0
+        || cx < bounds.x
+        || cx > bounds.x + bounds.width
+        || cy < bounds.y
+        || cy > bounds.y + bounds.height
+    {
+        return None;
+    }
     let cap = crate::macos_native::capture_window(wid, 1280).ok()?;
     let img = image::load_from_memory(&cap.png).ok()?;
     let img_w = img.width().max(1);
     let img_h = img.height().max(1);
-    let (px, py) = if let Some(bounds) = crate::macos_native::window_bounds(wid)
-        && bounds.width > 1.0
-        && bounds.height > 1.0
-    {
-        let rx = ((cx - bounds.x) / bounds.width).clamp(0.0, 1.0);
-        let ry = ((cy - bounds.y) / bounds.height).clamp(0.0, 1.0);
-        ((rx * img_w as f64).round() as u32, (ry * img_h as f64).round() as u32)
-    } else {
-        (img_w / 2, img_h / 2)
-    };
+    let rx = (cx - bounds.x) / bounds.width;
+    let ry = (cy - bounds.y) / bounds.height;
+    let (px, py) = (
+        (rx * img_w as f64).round() as u32,
+        (ry * img_h as f64).round() as u32,
+    );
     let crop_w = 360u32.min(img_w);
     let crop_h = 120u32.min(img_h);
     let x0 = px.saturating_sub(crop_w / 2).min(img_w.saturating_sub(crop_w));

@@ -796,6 +796,78 @@ pub fn verify_installed_hashes(p: &Preferences) -> Vec<(Pack, String)> {
     problems
 }
 
+/// 核验所有非内置（扩展目录 / 离线导入）模型包已安装权重的 SHA256。
+pub fn verify_installed_extra_hashes() -> Vec<(String, String, String)> {
+    let mut problems = Vec::new();
+    let Some(root) = model_packs_root() else {
+        return problems;
+    };
+    let Ok(entries) = fs::read_dir(&root) else {
+        return problems;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(fname) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        let Some(pack_id) = fname.strip_suffix(".manifest.json") else {
+            continue;
+        };
+        if Pack::ALL.into_iter().any(|p| p.manifest().id == pack_id) {
+            continue;
+        }
+        let Ok(raw) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(manifest) = serde_json::from_str::<Manifest>(&raw) else {
+            continue;
+        };
+        let dir = root.join(format!("{}-{}", manifest.id, manifest.version));
+        if !dir.is_dir() {
+            continue;
+        }
+        let label = if manifest.name.trim().is_empty() {
+            manifest.id.clone()
+        } else {
+            manifest.name.clone()
+        };
+        for file_entry in &manifest.data.files {
+            let Some(rel) = safe_model_file_path(&file_entry.path) else {
+                problems.push((
+                    manifest.id.clone(),
+                    label.clone(),
+                    format!("{} 路径不合法", file_entry.path),
+                ));
+                break;
+            };
+            let file_path = dir.join(rel);
+            match file_sha256_cached(&file_path) {
+                Ok(actual) if actual.eq_ignore_ascii_case(&file_entry.sha256) => {}
+                Ok(_) => {
+                    problems.push((
+                        manifest.id.clone(),
+                        label.clone(),
+                        format!("{} 校验和不一致，请重新下载", file_entry.path),
+                    ));
+                    break;
+                }
+                Err(e) => {
+                    problems.push((
+                        manifest.id.clone(),
+                        label.clone(),
+                        format!("校验 {} 失败：{e}", file_entry.path),
+                    ));
+                    break;
+                }
+            }
+        }
+    }
+    problems
+}
+
 fn is_forbidden_v4(v4: std::net::Ipv4Addr) -> bool {
     v4.is_loopback()
         || v4.is_private()
@@ -1005,6 +1077,7 @@ enum TransferOutcome {
 pub struct Progress {
     pub pack: Pack,
     pub bytes: u64,
+    pub total: u64,
     pub command: Command,
 }
 
@@ -1015,10 +1088,32 @@ struct DownloadJob {
     verified: Option<(Manifest, Option<String>)>,
 }
 
+#[derive(Clone)]
+enum ExtraDownloadJob {
+    Verified {
+        manifest: Manifest,
+        raw_json: String,
+    },
+    Catalog {
+        id: String,
+        version: String,
+    },
+}
+
+impl ExtraDownloadJob {
+    fn id(&self) -> &str {
+        match self {
+            Self::Verified { manifest, .. } => &manifest.id,
+            Self::Catalog { id, .. } => id,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct Manager {
     pub active: Signal<Vec<Progress>>,
     pub queued: Signal<Vec<Pack>>,
+    pub extra_queued: Signal<Vec<String>>,
     pub errors: Signal<BTreeMap<Pack, String>>,
     pub online_updates: Signal<BTreeMap<String, OnlineModelUpdate>>,
     pub online_loading: Signal<bool>,
@@ -1029,6 +1124,7 @@ pub struct Manager {
     pub extra_errors: Signal<BTreeMap<String, String>>,
     pub partial_rev: Signal<u64>,
     pending_jobs: Stored<VecDeque<DownloadJob>>,
+    pending_extra_jobs: Stored<VecDeque<ExtraDownloadJob>>,
     controls: Stored<BTreeMap<Pack, watch::Sender<Command>>>,
     extra_controls: Stored<BTreeMap<String, watch::Sender<Command>>>,
     extra_cancels: Stored<BTreeMap<String, std::sync::Arc<crate::cancellation::CancellationFlag>>>,
@@ -1045,6 +1141,7 @@ impl Manager {
         let manager = Self {
             active: signal(Vec::new()),
             queued: signal(Vec::new()),
+            extra_queued: signal(Vec::new()),
             errors: signal(BTreeMap::new()),
             online_updates: signal(BTreeMap::new()),
             online_loading: signal(false),
@@ -1055,6 +1152,7 @@ impl Manager {
             extra_errors: signal(BTreeMap::new()),
             partial_rev: signal(0),
             pending_jobs: stored(VecDeque::new()),
+            pending_extra_jobs: stored(VecDeque::new()),
             controls: stored(BTreeMap::new()),
             extra_controls: stored(BTreeMap::new()),
             extra_cancels: stored(BTreeMap::new()),
@@ -1368,14 +1466,34 @@ impl Manager {
             verified: Some((manifest, raw_json)),
         }]);
     }
+    fn enqueue_extra_job(self, job: ExtraDownloadJob) {
+        if !self.persist {
+            return;
+        }
+        let id = job.id().to_owned();
+        if self.extra_progress.with_untracked(|m| m.contains_key(&id)) {
+            return;
+        }
+        let queued_ids = self.pending_extra_jobs.with(|q| {
+            if !q.iter().any(|existing| existing.id() == id) {
+                self.extra_errors.update(|m| {
+                    m.remove(&id);
+                });
+                q.push_back(job);
+            }
+            q.iter().map(|j| j.id().to_owned()).collect::<Vec<_>>()
+        });
+        self.extra_queued.set(queued_ids);
+        self.pump();
+    }
     pub fn install_verified_extra(self, manifest: Manifest, raw_json: String) {
+        self.enqueue_extra_job(ExtraDownloadJob::Verified { manifest, raw_json });
+    }
+    fn start_extra_verified(self, manifest: Manifest, raw_json: String) {
         if !self.persist {
             return;
         }
         let id = manifest.id.clone();
-        if self.extra_progress.with_untracked(|m| m.contains_key(&id)) {
-            return;
-        }
         let total: u64 = manifest.data.files.iter().map(|f| f.size_bytes).sum();
         let (tx, rx) = watch::channel(Command::Run);
         self.extra_controls.with(|m| {
@@ -1388,7 +1506,7 @@ impl Manager {
             m.insert(id.clone(), (0, total));
         });
         spawn(async move {
-            let (report, mut updates) = mpsc::unbounded_channel();
+            let (report, mut updates) = mpsc::unbounded_channel::<(u64, u64)>();
             let id_done = id.clone();
             let work = nsh_core::element::blocking(move || {
                 install_extra_manifest(manifest, raw_json, rx, report)
@@ -1396,10 +1514,13 @@ impl Manager {
             tokio::pin!(work);
             let result = loop {
                 tokio::select! {
-                    Some(bytes) = updates.recv() => {
+                    Some((bytes, live_total)) = updates.recv() => {
                         self.extra_progress.update(|m| {
                             if let Some(slot) = m.get_mut(&id_done) {
                                 slot.0 = bytes;
+                                if live_total > 0 {
+                                    slot.1 = live_total;
+                                }
                             }
                         });
                     }
@@ -1425,12 +1546,13 @@ impl Manager {
                 }
             }
             let _ = self
-            .partial_rev
-            .try_set(self.partial_rev.try_get().unwrap_or(0).wrapping_add(1));
+                .partial_rev
+                .try_set(self.partial_rev.try_get().unwrap_or(0).wrapping_add(1));
+            self.pump();
         });
     }
     pub fn download_extra_catalog(self, id: String, version: String) {
-        if !self.persist || self.extra_progress.with_untracked(|m| m.contains_key(&id)) {
+        if !self.persist {
             return;
         }
         if !is_safe_pack_segment(&id) || !is_safe_pack_segment(&version) {
@@ -1439,6 +1561,9 @@ impl Manager {
             });
             return;
         }
+        self.enqueue_extra_job(ExtraDownloadJob::Catalog { id, version });
+    }
+    fn start_extra_catalog(self, id: String, version: String) {
         let size = self
             .online_updates
             .with_untracked(|m| m.get(&id).map_or(0, |u| u.size_bytes));
@@ -1476,23 +1601,39 @@ impl Manager {
             self.extra_cancels.with(|m| {
                 m.remove(&id);
             });
-            self.extra_progress.update(|m| {
-                m.remove(&id);
-            });
             if cancel.load(std::sync::atomic::Ordering::Acquire) {
+                self.extra_progress.update(|m| {
+                    m.remove(&id);
+                });
+                self.pump();
                 return;
             }
             match manifest_res {
-                Ok((manifest, raw)) => self.install_verified_extra(manifest, raw),
+                Ok((manifest, raw)) => self.start_extra_verified(manifest, raw),
                 Err(e) => {
+                    self.extra_progress.update(|m| {
+                        m.remove(&id);
+                    });
                     self.extra_errors.update(|m| {
                         m.insert(id, e);
                     });
+                    self.pump();
                 }
             }
         });
     }
+    pub fn cancel_queued_extra(self, id: &str) {
+        let queued_ids = self.pending_extra_jobs.with(|q| {
+            q.retain(|j| j.id() != id);
+            q.iter().map(|j| j.id().to_owned()).collect::<Vec<_>>()
+        });
+        self.extra_queued.set(queued_ids);
+    }
     pub fn pause_extra(self, id: &str) {
+        if self.extra_queued.with_untracked(|q| q.iter().any(|x| x == id)) {
+            self.cancel_queued_extra(id);
+            return;
+        }
         self.extra_cancels.with(|m| {
             if let Some(flag) = m.get(id) {
                 flag.store(true, std::sync::atomic::Ordering::Release);
@@ -1505,6 +1646,10 @@ impl Manager {
         });
     }
     pub fn cancel_extra(self, id: &str) {
+        if self.extra_queued.with_untracked(|q| q.iter().any(|x| x == id)) {
+            self.cancel_queued_extra(id);
+            return;
+        }
         self.extra_cancels.with(|m| {
             if let Some(flag) = m.get(id) {
                 flag.store(true, std::sync::atomic::Ordering::Release);
@@ -1643,7 +1788,9 @@ impl Manager {
     }
     pub fn cancel_all(self) {
         self.pending_jobs.with(|q| q.clear());
+        self.pending_extra_jobs.with(|q| q.clear());
         self.queued.set(Vec::new());
+        self.extra_queued.set(Vec::new());
         // 退出应用时按暂停方式收尾，保留磁盘 `.part` 断点以便下次续传。
         self.controls.with(|map| {
             for tx in map.values() {
@@ -1675,23 +1822,49 @@ impl Manager {
     }
     fn pump(self) {
         loop {
-            let active_count = self.active.with_untracked(Vec::len);
+            let active_count = self.active.with_untracked(Vec::len)
+                + self.extra_progress.with_untracked(BTreeMap::len);
             if active_count >= MAX_PARALLEL_DOWNLOADS {
                 break;
             }
-            let next = self.pending_jobs.with(|q| q.pop_front());
-            let Some(job) = next else {
-                break;
-            };
-            let queued_packs: Vec<Pack> = self
-                .pending_jobs
-                .with(|q| q.iter().map(|j| j.pack).collect());
-            self.queued.set(queued_packs);
-            self.spawn_job(job);
+            if let Some(job) = self.pending_jobs.with(|q| q.pop_front()) {
+                let queued_packs: Vec<Pack> = self
+                    .pending_jobs
+                    .with(|q| q.iter().map(|j| j.pack).collect());
+                self.queued.set(queued_packs);
+                self.spawn_job(job);
+                continue;
+            }
+            if let Some(extra_job) = self.pending_extra_jobs.with(|q| q.pop_front()) {
+                let queued_ids: Vec<String> = self
+                    .pending_extra_jobs
+                    .with(|q| q.iter().map(|j| j.id().to_owned()).collect());
+                self.extra_queued.set(queued_ids);
+                match extra_job {
+                    ExtraDownloadJob::Verified { manifest, raw_json } => {
+                        self.start_extra_verified(manifest, raw_json);
+                    }
+                    ExtraDownloadJob::Catalog { id, version } => {
+                        self.start_extra_catalog(id, version);
+                    }
+                }
+                continue;
+            }
+            break;
         }
     }
     fn spawn_job(self, job: DownloadJob) {
         let pack = job.pack;
+        let initial_total = if let Some((ref m, _)) = job.verified {
+            m.data.files.iter().map(|f| f.size_bytes).sum()
+        } else if let Some(ref upd) = job.update
+            && upd.size_bytes > 0
+        {
+            upd.size_bytes
+        } else {
+            let prefs = self.prefs.get_untracked();
+            pack.size_for(&prefs)
+        };
         let initial_bytes = if let Some((ref m, _)) = job.verified {
             pack.partial_bytes_for(m)
         } else if let Some(ref upd) = job.update {
@@ -1731,19 +1904,23 @@ impl Manager {
             list.push(Progress {
                 pack,
                 bytes: initial_bytes,
+                total: initial_total,
                 command: Command::Run,
             });
         });
         spawn(async move {
-            let (report, mut updates) = mpsc::unbounded_channel();
+            let (report, mut updates) = mpsc::unbounded_channel::<(u64, u64)>();
             let work = nsh_core::element::blocking(move || install(job, control, report));
             tokio::pin!(work);
             let result = loop {
                 tokio::select! {
-                    Some(bytes) = updates.recv() => {
+                    Some((bytes, live_total)) = updates.recv() => {
                         self.active.update(|list| {
                             if let Some(p) = list.iter_mut().find(|p| p.pack == pack) {
                                 p.bytes = bytes;
+                                if live_total > 0 {
+                                    p.total = live_total;
+                                }
                             }
                         });
                     }
@@ -1805,7 +1982,7 @@ fn validate_remote_manifest(pack: Pack, manifest: &Manifest, expected_version: &
 fn install(
     job: DownloadJob,
     control: watch::Receiver<Command>,
-    report: mpsc::UnboundedSender<u64>,
+    report: mpsc::UnboundedSender<(u64, u64)>,
 ) -> Result<TransferOutcome, String> {
     let pack = job.pack;
     let _write_guard = crate::settings_ext::try_enter_data_write()?;
@@ -1892,7 +2069,7 @@ fn install_extra_manifest(
     manifest: Manifest,
     raw_json: String,
     control: watch::Receiver<Command>,
-    report: mpsc::UnboundedSender<u64>,
+    report: mpsc::UnboundedSender<(u64, u64)>,
 ) -> Result<TransferOutcome, String> {
     let _write_guard = crate::settings_ext::try_enter_data_write()?;
     let root = model_packs_root().ok_or("无法定位测试版数据目录")?;
@@ -1981,12 +2158,14 @@ async fn transfer(
     manifest: &Manifest,
     stage: &Path,
     mut control: watch::Receiver<Command>,
-    report: mpsc::UnboundedSender<u64>,
+    report: mpsc::UnboundedSender<(u64, u64)>,
 ) -> Result<TransferOutcome, String> {
     let mut client = build_download_client(false)?;
     let mut direct_fallback = false;
+    let manifest_total: u64 = manifest.data.files.iter().map(|f| f.size_bytes).sum();
     let mut total = 0u64;
     let mut last = Instant::now();
+    let _ = report.send((0, manifest_total));
     for entry in &manifest.data.files {
         match *control.borrow() {
             Command::Pause => return Ok(TransferOutcome::Paused),
@@ -2003,7 +2182,7 @@ async fn transfer(
                 .is_ok_and(|h| h.eq_ignore_ascii_case(&entry.sha256))
         {
             total += entry.size_bytes;
-            let _ = report.send(total);
+            let _ = report.send((total, manifest_total));
             continue;
         }
         if file_dest.exists() {
@@ -2022,7 +2201,7 @@ async fn transfer(
             {
                 fs::rename(&part_dest, &file_dest).map_err(|e| e.to_string())?;
                 total += entry.size_bytes;
-                let _ = report.send(total);
+                let _ = report.send((total, manifest_total));
                 continue;
             }
             let _ = fs::remove_file(&part_dest);
@@ -2052,7 +2231,7 @@ async fn transfer(
             output
                 .seek(SeekFrom::Start(offset))
                 .map_err(|e| e.to_string())?;
-            let _ = report.send(total + offset);
+            let _ = report.send((total + offset, manifest_total));
         }
         // 断点续传：暂停或网络失败时保留磁盘 `.part` 文件；仅显式取消时清理。
         'resume: loop {
@@ -2112,7 +2291,9 @@ async fn transfer(
                 let Some(chunk) = next else { break 'resume };
                 checked_write(entry, &mut output, &mut hash, &mut offset, &chunk)?;
                 if last.elapsed() >= Duration::from_millis(80) {
-                    report.send(total + offset).map_err(|_| "下载窗口已退出")?;
+                    report
+                        .send((total + offset, manifest_total))
+                        .map_err(|_| "下载窗口已退出")?;
                     last = Instant::now();
                 }
             }
@@ -2122,7 +2303,7 @@ async fn transfer(
         drop(output);
         fs::rename(&part_dest, &file_dest).map_err(|e| e.to_string())?;
         total += offset;
-        let _ = report.send(total);
+        let _ = report.send((total, manifest_total));
     }
     Ok(match *control.borrow() {
         Command::Run => TransferOutcome::Completed,

@@ -1,6 +1,7 @@
 use super::*;
 use Page::*;
 use application::Export;
+use nsh_core::LiveRegion;
 use panels::{controls, primary, tabs};
 
 fn navigation_motion(
@@ -53,6 +54,7 @@ pub fn workspace(s: Studio) -> View {
     // 自动 3 秒消退普通提示，报错保留至手动关闭（对齐 ui/src/components/ui/Toast.tsx）。
     let toast_gen = stored(0u64);
     effect(move || {
+        let _seq = s.message_seq.get();
         let msg = s.message.get();
         if msg.is_empty() {
             return;
@@ -149,8 +151,10 @@ pub fn workspace(s: Studio) -> View {
             ));
             let t = theme();
             let root_bg = if glass_on {
+                // 对齐 ui/src/index.css:95-96 的 --system-glass-color（#F8FAFC / #05070B）。
+                let glass_base: u32 = if dark() { 0x05070b } else { 0xf8fafc };
                 let alpha = (glass_tint.clamp(0, 40) as u32 * 255) / 100;
-                rgba((t.bg << 8) | alpha)
+                rgba((glass_base << 8) | alpha)
             } else {
                 rgb(t.bg)
             };
@@ -171,6 +175,7 @@ pub fn workspace(s: Studio) -> View {
                 crate::onboarding::mac_perm::input_monitoring_granted()
             });
             let mac_perm_busy = signal(false);
+            let mac_action_error = signal(String::new());
             #[cfg(target_os = "macos")]
             if !s.preview {
                 effect(move || {
@@ -182,26 +187,28 @@ pub fn workspace(s: Studio) -> View {
                     mac_ax_ok.set(now_ax);
                     mac_im_ok.set(now_im);
                     mac_mic_denied.set(crate::onboarding::microphone_permission_denied());
+                    if now_ax && !mac_mic_denied.get_untracked() {
+                        mac_action_error.set(String::new());
+                    }
                     if (!prev_ax && now_ax) || (!prev_im && now_im) {
                         crate::shortcuts::refresh_macos_after_permission();
                         s.recheck.update(|n| *n = n.wrapping_add(1));
                     }
                 });
                 let poll_gen = stored(0u64);
+                cleanup(move || {
+                    poll_gen.with(|g| *g = g.wrapping_add(1));
+                });
                 effect(move || {
                     let suppressed = s.modal.get() == Some(crate::onboarding::DIALOG);
                     let needs_im = s.prefs.with(|p| {
+                        let is_caps = crate::shortcuts::is_capslock_shortcut;
                         p.mouse_gesture.active()
-                            || p.shortcuts
-                                .0
-                                .iter()
-                                .any(|b| b.key.eq_ignore_ascii_case("capslock"))
-                            || p.assistant_keys
-                                .iter()
-                                .any(|k| k.eq_ignore_ascii_case("capslock"))
+                            || p.shortcuts.0.iter().any(|b| is_caps(&b.key))
+                            || p.assistant_keys.iter().any(|k| is_caps(k))
                             || p.profiles
                                 .iter()
-                                .any(|pr| pr.enabled && pr.shortcut_key.eq_ignore_ascii_case("capslock"))
+                                .any(|pr| pr.enabled && is_caps(&pr.shortcut_key))
                     });
                     let missing = !suppressed
                         && (!mac_ax_ok.get()
@@ -321,19 +328,30 @@ pub fn workspace(s: Studio) -> View {
                                                             16.,
                                                         ))
                                                         .child(
-                                                            line(
-                                                                if ax_missing {
-                                                                    "缺少「辅助功能」权限，语音识别后将无法自动输入到输入框（仅复制到剪贴板）"
-                                                                } else {
-                                                                    "麦克风权限已被拒绝，语音输入暂时无法收音"
-                                                                },
-                                                                12.,
-                                                                t.fg,
-                                                            )
-                                                            .font_weight(FontWeight::MEDIUM)
-                                                            .flex_1()
-                                                            .min_w(px(0.))
-                                                            .truncate(),
+                                                            view()
+                                                                .flex_1()
+                                                                .min_w(px(0.))
+                                                                .gap(px(2.))
+                                                                .child(
+                                                                    line(
+                                                                        if ax_missing {
+                                                                            "缺少「辅助功能」权限，语音识别后将无法自动输入到输入框（仅复制到剪贴板）"
+                                                                        } else {
+                                                                            "麦克风权限已被拒绝，语音输入暂时无法收音"
+                                                                        },
+                                                                        12.,
+                                                                        t.fg,
+                                                                    )
+                                                                    .font_weight(FontWeight::MEDIUM)
+                                                                    .min_w(px(0.))
+                                                                    .truncate(),
+                                                                )
+                                                                .child(dynamic(move || {
+                                                                    let err = mac_action_error.get();
+                                                                    view().when(!err.is_empty(), |v| {
+                                                                        v.child(line(err, 11.5, t.err))
+                                                                    })
+                                                                })),
                                                         ),
                                                 )
                                                 .child(
@@ -352,17 +370,29 @@ pub fn workspace(s: Studio) -> View {
                                                             if mac_perm_busy.get_untracked() {
                                                                 return;
                                                             }
+                                                            mac_action_error.set(String::new());
                                                             if ax_missing {
                                                                 mac_perm_busy.set(true);
                                                                 spawn(async move {
-                                                                    let ok = crate::onboarding::mac_perm::request_accessibility_async().await;
-                                                                    let _ = mac_ax_ok.try_set(ok);
+                                                                    let res = crate::onboarding::mac_perm::request_accessibility_result().await;
+                                                                    match res {
+                                                                        Ok(ok) => {
+                                                                            let _ = mac_ax_ok.try_set(ok);
+                                                                        }
+                                                                        Err(err) => {
+                                                                            let _ = mac_action_error.try_set(err);
+                                                                        }
+                                                                    }
                                                                     let _ = mac_perm_busy.try_set(false);
                                                                 });
                                                             } else {
-                                                                crate::onboarding::mac_perm::open_privacy_settings(
-                                                                    "Privacy_Microphone",
-                                                                );
+                                                                spawn(async move {
+                                                                    if let Err(err) = crate::onboarding::mac_perm::open_privacy_settings_async(
+                                                                        "Privacy_Microphone",
+                                                                    ).await {
+                                                                        let _ = mac_action_error.try_set(err);
+                                                                    }
+                                                                });
                                                             }
                                                         },
                                                     )
@@ -408,7 +438,8 @@ pub fn workspace(s: Studio) -> View {
         .child(when(
             move || drag_sayit.get(),
             move || {
-                let t = Theme::resolve(palette.get_untracked(), dark());
+                crate::i18n::set_active(locale.get());
+                let t = Theme::resolve(palette.get(), dark());
                 view()
                     .absolute()
                     .inset(px(0.))
@@ -692,7 +723,7 @@ fn workspace_body(
                                                         18.,
                                                     ))
                                                     .child(
-                                                        raw_line(name, 18., theme().fg)
+                                                        line(name, 18., theme().fg)
                                                             .font_weight(FontWeight::SEMIBOLD)
                                                             .min_w(px(0.))
                                                             .truncate(),
@@ -713,7 +744,7 @@ fn workspace_body(
                                             let (icon_key, title_el) = match current {
                                                 Some(cp) => (
                                                     cp.kind,
-                                                    raw_line(cp.display_name, 18., theme().fg)
+                                                    line(cp.display_name, 18., theme().fg)
                                                         .font_weight(FontWeight::SEMIBOLD)
                                                         .min_w(px(0.))
                                                         .truncate(),
@@ -1251,66 +1282,95 @@ fn unified_update_counts(s: Studio) -> (bool, usize, usize) {
 }
 
 fn toast_host(s: Studio) -> AnyElement {
-    dynamic(move || {
-        let msg = s.message.get();
-        if msg.is_empty() {
-            return view().into_element();
-        }
-        let t = Theme::resolve(s.prefs.with_untracked(|p| p.colors), dark());
-        let err = match s.toast_tone.get() {
-            Some((ref m, crate::state::ToastTone::Err)) if m == &msg => true,
-            Some((ref m, crate::state::ToastTone::Info)) if m == &msg => false,
-            _ => is_error_toast(&msg),
-        };
-        let custom_action = s
-            .toast_action
-            .get()
-            .filter(|(m, _, _)| m == &msg)
-            .map(|(_, label, cb)| (label, cb));
-        view()
-            .absolute()
-            .bottom(px(20.))
-            .left(px(0.))
-            .right(px(0.))
-            .z_index(70)
-            .items_center()
-            .pointer_events(PointerEvents::BoxNone)
-            .child(
-                view()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(10.))
-                    .max_w(px(520.))
-                    .px(px(14.))
-                    .py(px(9.))
-                    .rounded(px(8.))
-                    .border_1()
-                    .border_color(if err {
-                        rgba((t.err << 8) | 0x66)
+    view()
+        .absolute()
+        .bottom(px(20.))
+        .left(px(0.))
+        .right(px(0.))
+        .z_index(70)
+        .items_center()
+        .pointer_events(PointerEvents::BoxNone)
+        .role(AccessibilityRole::Summary)
+        .accessibility_live_region(|| LiveRegion::Polite)
+        .child(dynamic(move || {
+            let _seq = s.message_seq.get();
+            let msg = s.message.get();
+            if msg.is_empty() {
+                return view().into_element();
+            }
+            let loc = crate::i18n::resolve(&s.prefs.with(|p| p.ui_locale.clone()));
+            crate::i18n::set_active(loc);
+            let colors = s.prefs.with(|p| p.colors);
+            let t = Theme::resolve(colors, dark());
+            let err = match s.toast_tone.get() {
+                Some((ref m, crate::state::ToastTone::Err)) if m == &msg => true,
+                Some((ref m, crate::state::ToastTone::Info)) if m == &msg => false,
+                _ => is_error_toast(&msg),
+            };
+            let custom_action = s
+                .toast_action
+                .get()
+                .filter(|(m, _, _)| m == &msg)
+                .map(|(_, label, cb)| (label, cb));
+            let start = if s.preview || reduce_motion() { 1. } else { 0. };
+            let opacity = animated_value(start);
+            let dy = animated_value((1. - start) * 8.);
+            if start < 1. {
+                let ease = Easing::Bezier(0.22, 1., 0.36, 1.);
+                let _ = opacity.timing(1., duration(160.), ease);
+                let _ = dy.timing(0., duration(160.), ease);
+            }
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(10.))
+                .max_w(px(520.))
+                .px(px(14.))
+                .py(px(9.))
+                .rounded(px(8.))
+                .border_1()
+                .border_color(if err { rgb(t.err) } else { rgb(t.edge) })
+                .bg(rgb(t.overlay))
+                .shadow(menu_shadow())
+                .role(if err {
+                    AccessibilityRole::Alert
+                } else {
+                    AccessibilityRole::Summary
+                })
+                .accessibility_live_region(move || {
+                    if err {
+                        LiveRegion::Assertive
                     } else {
-                        rgb(t.edge)
-                    })
-                    .bg(rgb(t.overlay))
-                    .shadow(menu_shadow())
-                    .child(line(msg, 13., if err { t.err } else { t.fg }).flex_1().min_w(px(0.)))
-                    .when_some(custom_action, |v, (act_label, cb)| {
-                        v.child(link_button(&act_label, move || {
-                            s.toast_action.replace(None);
-                            s.toast_tone.set(None);
-                            s.message.set(String::new());
-                            cb();
-                        }))
-                    })
-                    .when(err, |v| {
-                        v.child(tool("关闭", CLOSE, move || {
-                            s.toast_tone.set(None);
-                            s.toast_action.replace(None);
-                            s.message.set(String::new());
-                        }))
-                    }),
-            )
-            .into_element()
-    })
+                        LiveRegion::Polite
+                    }
+                })
+                .bind_opacity(&opacity)
+                .bind_translate_y(&dy)
+                .child(
+                    scroll()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .max_h(px(128.))
+                        .child(line(msg, 13., if err { t.err } else { t.fg })),
+                )
+                .when_some(custom_action, |v, (act_label, cb)| {
+                    v.child(link_button(&act_label, move || {
+                        s.toast_action.replace(None);
+                        s.toast_tone.set(None);
+                        s.message.set(String::new());
+                        cb();
+                    }))
+                })
+                .when(err, |v| {
+                    v.child(tool("关闭", CLOSE, move || {
+                        s.toast_tone.set(None);
+                        s.toast_action.replace(None);
+                        s.message.set(String::new());
+                    }))
+                })
+                .into_element()
+        }))
+        .into_element()
 }
 
 fn shortcut_conflict_overlay(s: Studio) -> AnyElement {
@@ -1318,7 +1378,9 @@ fn shortcut_conflict_overlay(s: Studio) -> AnyElement {
         let Some(reason) = s.shortcut_conflict.get() else {
             return view().into_element();
         };
-        let t = Theme::resolve(s.prefs.with_untracked(|p| p.colors), dark());
+        let loc = crate::i18n::resolve(&s.prefs.with(|p| p.ui_locale.clone()));
+        crate::i18n::set_active(loc);
+        let t = Theme::resolve(s.prefs.with(|p| p.colors), dark());
         let close = move || s.shortcut_conflict.set(None);
         const TRIANGLE_ALERT: &str =
             "m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3M12 9v4M12 17h.01";
@@ -1420,7 +1482,9 @@ fn pro_mode_tip(s: Studio, settings_anchor: ElementRef) -> AnyElement {
         {
             return view().into_element();
         }
-        let t = Theme::resolve(s.prefs.with_untracked(|p| p.colors), dark());
+        let loc = crate::i18n::resolve(&s.prefs.with(|p| p.ui_locale.clone()));
+        crate::i18n::set_active(loc);
+        let t = Theme::resolve(s.prefs.with(|p| p.colors), dark());
         let dismiss = move || {
             s.prefs.update(|p| {
                 p.pro_mode_tip_pending = false;
@@ -1701,7 +1765,9 @@ fn update_floating_card(s: Studio) -> AnyElement {
             (format!("{model_n} 个本地模型有更新"), names.join("、"))
         };
 
-        let t = Theme::resolve(s.prefs.with_untracked(|p| p.colors), dark());
+        let loc = crate::i18n::resolve(&s.prefs.with(|p| p.ui_locale.clone()));
+        crate::i18n::set_active(loc);
+        let t = Theme::resolve(s.prefs.with(|p| p.colors), dark());
         let sig_close = signature.clone();
         let sig_later = signature.clone();
         let sig_view = signature;
@@ -2977,13 +3043,20 @@ pub fn dialog(s: Studio) -> AnyElement {
         let Some((page, tab)) = shown.get() else {
             return view().h(px(0.)).into_element();
         };
-        nsh_core::element::provide_context(Theme::resolve(
-            s.prefs.with_untracked(|p| p.colors),
-            dark(),
-        ));
         if (page, tab) == crate::onboarding::DIALOG {
+            // onboarding::show 内部保留步骤与草稿状态，在内部订阅 ui_locale 与 colors 实时刷新文案和主题。
+            nsh_core::element::provide_context(Theme::resolve(
+                s.prefs.with_untracked(|p| p.colors),
+                dark(),
+            ));
             return crate::onboarding::show(s);
         }
+        let loc = crate::i18n::resolve(&s.prefs.with(|p| p.ui_locale.clone()));
+        crate::i18n::set_active(loc);
+        nsh_core::element::provide_context(Theme::resolve(
+            s.prefs.with(|p| p.colors),
+            dark(),
+        ));
         let t = theme();
         let close = move || {
             if s.resetting.get_untracked()
@@ -3048,7 +3121,7 @@ pub fn dialog(s: Studio) -> AnyElement {
             (Captions, _) => "文稿对齐",
             (Lexicon, 3) => "快捷短语",
             (Models, 1) => "模型目录",
-            (Models, 2) => "添加供应商",
+            (Models, 2) => "添加大模型服务",
             (Models, 3) if model_import => "安装本地模型",
             (Models, 3) if remove_plugin => "确认卸载插件",
             (Models, 3) if confirm_plugin_action => "确认执行插件操作",

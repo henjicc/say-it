@@ -5164,3 +5164,137 @@ bool sayit_macos_system_mute_restore(SayItMacSavedMute saved, char **error) {
         return true;
     }
 }
+
+@interface SayItWebKitClearState : NSObject
+@property (atomic, assign) BOOL cleared;
+@end
+
+@implementation SayItWebKitClearState
+@end
+
+static BOOL sayit_host_matches_record_name(NSString *host, NSString *displayName) {
+    NSString *h = [[host stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] lowercaseString];
+    NSString *d = [[displayName stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] lowercaseString];
+    if (h.length == 0 || d.length == 0) {
+        return NO;
+    }
+    if ([h isEqualToString:d]) {
+        return YES;
+    }
+    NSString *dotSuffix = [@"." stringByAppendingString:d];
+    if ([h hasSuffix:dotSuffix]) {
+        return YES;
+    }
+    NSString *dotHost = [@"." stringByAppendingString:h];
+    return [d hasSuffix:dotHost];
+}
+
+bool sayit_macos_clear_webkit_browsing_data_for_hosts(const char *hosts_csv) {
+    @autoreleasepool {
+        static dispatch_once_t once;
+        dispatch_once(&once, ^{
+            dlopen("/System/Library/Frameworks/WebKit.framework/WebKit", RTLD_LAZY);
+        });
+        Class storeClass = NSClassFromString(@"WKWebsiteDataStore");
+        if (storeClass == nil) {
+            return false;
+        }
+        SEL defaultSel = NSSelectorFromString(@"defaultDataStore");
+        SEL allTypesSel = NSSelectorFromString(@"allWebsiteDataTypes");
+        SEL fetchSel = NSSelectorFromString(@"fetchDataRecordsOfTypes:completionHandler:");
+        SEL removeForRecordsSel = NSSelectorFromString(@"removeDataOfTypes:forDataRecords:completionHandler:");
+        SEL removeSinceSel = NSSelectorFromString(@"removeDataOfTypes:modifiedSince:completionHandler:");
+        if (![storeClass respondsToSelector:defaultSel] || ![storeClass respondsToSelector:allTypesSel]) {
+            return false;
+        }
+        NSMutableArray<NSString *> *targetHosts = [NSMutableArray array];
+        if (hosts_csv != NULL && hosts_csv[0] != '\0') {
+            NSString *raw = [NSString stringWithUTF8String:hosts_csv];
+            if (raw != nil) {
+                for (NSString *part in [raw componentsSeparatedByString:@"\n"]) {
+                    NSString *trimmed = [[part stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] lowercaseString];
+                    if (trimmed.length > 0) {
+                        [targetHosts addObject:trimmed];
+                    }
+                }
+            }
+        }
+        dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+        SayItWebKitClearState *state = [[SayItWebKitClearState alloc] init];
+        void (^work)(void) = ^{
+            id store = ((id (*)(id, SEL))objc_msgSend)(storeClass, defaultSel);
+            NSSet *types = ((NSSet * (*)(id, SEL))objc_msgSend)(storeClass, allTypesSel);
+            if (store == nil || types == nil) {
+                dispatch_semaphore_signal(sem);
+                return;
+            }
+            void (^done)(void) = ^{
+                state.cleared = YES;
+                dispatch_semaphore_signal(sem);
+            };
+            if (targetHosts.count > 0 && [store respondsToSelector:fetchSel] && [store respondsToSelector:removeForRecordsSel]) {
+                SEL displayNameSel = NSSelectorFromString(@"displayName");
+                void (^onRecords)(NSArray *) = ^(NSArray *records) {
+                    NSMutableArray *matched = [NSMutableArray array];
+                    for (id rec in records) {
+                        if (![rec respondsToSelector:displayNameSel]) {
+                            continue;
+                        }
+                        NSString *name = ((NSString * (*)(id, SEL))objc_msgSend)(rec, displayNameSel);
+                        if (name == nil) {
+                            continue;
+                        }
+                        for (NSString *host in targetHosts) {
+                            if (sayit_host_matches_record_name(host, name)) {
+                                [matched addObject:rec];
+                                break;
+                            }
+                        }
+                    }
+                    if (matched.count == 0) {
+                        done();
+                        return;
+                    }
+                    ((void (*)(id, SEL, id, id, id))objc_msgSend)(
+                        store,
+                        removeForRecordsSel,
+                        types,
+                        matched,
+                        done
+                    );
+                };
+                ((void (*)(id, SEL, id, id))objc_msgSend)(store, fetchSel, types, onRecords);
+                return;
+            }
+            if (![store respondsToSelector:removeSinceSel]) {
+                dispatch_semaphore_signal(sem);
+                return;
+            }
+            ((void (*)(id, SEL, id, id, id))objc_msgSend)(
+                store,
+                removeSinceSel,
+                types,
+                [NSDate distantPast],
+                done
+            );
+        };
+        if ([NSThread isMainThread]) {
+            work();
+            NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:3.0];
+            while (!state.cleared && [[NSDate date] compare:deadline] == NSOrderedAscending) {
+                if (dispatch_semaphore_wait(sem, DISPATCH_TIME_NOW) == 0) {
+                    break;
+                }
+                [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode
+                                         beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.02]];
+            }
+        } else {
+            dispatch_async(dispatch_get_main_queue(), work);
+            dispatch_semaphore_wait(
+                sem,
+                dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC))
+            );
+        }
+        return state.cleared ? true : false;
+    }
+}

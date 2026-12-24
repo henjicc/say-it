@@ -154,6 +154,8 @@ fn rank(order: &[String], key: &str, name: &str) -> (usize, (u8, u8, String), St
     (usize::MAX, pinyin_sort_key(title.as_ref()), key.to_owned())
 }
 
+pub(crate) const OTHER_TAB: usize = usize::MAX - 1;
+
 pub(super) fn picker_sources(p: &Preferences) -> Vec<Source> {
     let fixed = |tab: usize, name: &str| Source {
         key: String::new(),
@@ -169,7 +171,8 @@ pub(super) fn picker_sources(p: &Preferences) -> Vec<Source> {
         }
         src
     }));
-    rows.push(fixed(usize::MAX, "通用"));
+    rows.push(fixed(usize::MAX, "默认"));
+    rows.push(fixed(OTHER_TAB, "其他"));
     rows.push(fixed(crate::plugins::TAB, "插件"));
     rows
 }

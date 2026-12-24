@@ -215,6 +215,65 @@ fn is_number_token(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit() || b == b'.')
 }
 
+fn is_one(n: &str) -> bool {
+    n == "1"
+}
+
+fn en_unit(n: &str, singular: &str, plural: &str) -> String {
+    format!("{n} {}", if is_one(n) { singular } else { plural })
+}
+
+fn localize_model_suffixes(locale: Locale, s: &str) -> Option<String> {
+    let has_marker = s.contains("（内置）")
+        || s.contains("（轻量）")
+        || s.contains("（均衡）")
+        || s.contains("（旗舰）")
+        || s.contains("（实时）")
+        || s.contains("（非实时）")
+        || s.contains("（无标点）")
+        || s.contains(" 文件识别")
+        || s.contains(" 整句")
+        || s.starts_with("本地 ");
+    if !has_marker {
+        return None;
+    }
+    let out = match locale {
+        Locale::En => {
+            let mut r = s
+                .replace("（内置）", " (Built-in)")
+                .replace("（轻量）", " (Light)")
+                .replace("（均衡）", " (Balanced)")
+                .replace("（旗舰）", " (Pro)")
+                .replace("（实时）", " (Realtime)")
+                .replace("（非实时）", " (Offline)")
+                .replace("（无标点）", " (No Punctuation)")
+                .replace(" 文件识别", " File ASR")
+                .replace(" 整句", " Sentence");
+            if let Some(rest) = r.strip_prefix("本地 ") {
+                r = format!("Local {rest}");
+            }
+            r
+        }
+        Locale::ZhHant => {
+            let mut r = s
+                .replace("（内置）", "（內建）")
+                .replace("（轻量）", "（輕量）")
+                .replace("（均衡）", "（均衡）")
+                .replace("（旗舰）", "（旗艦）")
+                .replace("（实时）", "（即時）")
+                .replace("（非实时）", "（非即時）")
+                .replace("（无标点）", "（無標點）")
+                .replace(" 文件识别", " 檔案辨識");
+            if let Some(rest) = r.strip_prefix("本地 ") {
+                r = format!("本機 {rest}");
+            }
+            r
+        }
+        Locale::ZhHans => s.to_owned(),
+    };
+    (out != s).then_some(out)
+}
+
 fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
     let sub = |inner: &str| t_for(locale, inner).into_owned();
     if let Some(size) = strip_surround(s, "此包仅含模型清单，还需下载 ", " 的权重文件。") {
@@ -229,21 +288,13 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
         return Some(pick(locale, format!("{n} 個"), n.to_owned()));
     }
     if let Some(n) = s.strip_suffix(" 个软件") && is_number_token(n) {
-        return Some(pick(locale, format!("{n} 個軟體"), format!("{n} apps")));
+        return Some(pick(locale, format!("{n} 個軟體"), en_unit(n, "app", "apps")));
     }
     if let Some(n) = s.strip_suffix(" 条") && is_number_token(n) {
-        return Some(pick(
-            locale,
-            format!("{n} 條"),
-            if n == "1" {
-                "1 item".into()
-            } else {
-                format!("{n} items")
-            },
-        ));
+        return Some(pick(locale, format!("{n} 條"), en_unit(n, "item", "items")));
     }
     if let Some(n) = s.strip_suffix(" 字") && is_number_token(n) {
-        return Some(pick(locale, format!("{n} 字"), format!("{n} chars")));
+        return Some(pick(locale, format!("{n} 字"), en_unit(n, "char", "chars")));
     }
     if let Some(n) = s.strip_suffix(" 毫秒") && is_number_token(n) {
         return Some(pick(locale, format!("{n} 毫秒"), format!("{n} ms")));
@@ -258,21 +309,17 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
         return Some(pick(locale, format!("{n} 小時"), format!("{n}h")));
     }
     if let Some(n) = s.strip_suffix(" 行") && is_number_token(n) {
-        return Some(pick(
-            locale,
-            format!("{n} 行"),
-            if n == "1" {
-                "1 line".into()
-            } else {
-                format!("{n} lines")
-            },
-        ));
+        return Some(pick(locale, format!("{n} 行"), en_unit(n, "line", "lines")));
     }
     if let Some(n) = s.strip_suffix(" 项需要处理") && is_number_token(n) {
         return Some(pick(
             locale,
             format!("{n} 項需要處理"),
-            format!("{n} items need attention"),
+            if is_one(n) {
+                "1 item needs attention".into()
+            } else {
+                format!("{n} items need attention")
+            },
         ));
     }
     if let Some((a, b)) = split_pattern(s, "", " / ", " 字符") {
@@ -293,14 +340,14 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
         return Some(pick(
             locale,
             format!("·  {n} 句"),
-            format!("·  {n} segments"),
+            format!("·  {}", en_unit(n, "segment", "segments")),
         ));
     }
     if let Some(n) = strip_surround(s, "共 ", " 条字幕") {
         return Some(pick(
             locale,
             format!("共 {n} 條字幕"),
-            format!("{n} subtitles"),
+            en_unit(n, "subtitle", "subtitles"),
         ));
     }
     if let Some(n) = strip_surround(s, "管理 (", ")") {
@@ -334,7 +381,7 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
         return Some(pick(
             locale,
             format!("搜尋 {n} 條尋找取代詞條…"),
-            format!("Search {n} find & replace rules…"),
+            format!("Search {}…", en_unit(n, "find & replace rule", "find & replace rules")),
         ));
     }
     if let Some(n) = strip_surround(s, "显示更多（还有 ", " 条）") {
@@ -348,14 +395,18 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
         return Some(pick(
             locale,
             format!("已覆寫 {n} 項"),
-            format!("{n} overrides"),
+            en_unit(n, "override", "overrides"),
         ));
     }
     if let Some(n) = strip_surround(s, "连击 ", " 次") {
         return Some(pick(
             locale,
             format!("連擊 {n} 次"),
-            format!("{n}× clicks"),
+            if is_one(n) {
+                "1× click".into()
+            } else {
+                format!("{n}× clicks")
+            },
         ));
     }
     if let Some(n) = strip_surround(s, "左键连击 ", " 次") {
@@ -435,7 +486,11 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
         return Some(pick(
             locale,
             format!("再點 {n} 次開啟開發者模式"),
-            format!("Tap {n} more times to enable Developer Mode"),
+            if is_one(n) {
+                "Tap 1 more time to enable Developer Mode".into()
+            } else {
+                format!("Tap {n} more times to enable Developer Mode")
+            },
         ));
     }
     if let Some((a, b)) = split_pattern(s, "当前 v", " → v", "") {
@@ -536,7 +591,7 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
         return Some(pick(
             locale,
             format!("已保護 {n} 個 Cookie，登入工作階段已儲存。"),
-            format!("Protected {n} cookies; sign-in session saved."),
+            format!("Protected {}; sign-in session saved.", en_unit(n, "cookie", "cookies")),
         ));
     }
     if let Some(host) = s.strip_prefix("访问域名：") {
@@ -648,11 +703,19 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
             format!("Get {xt} API Key"),
         ));
     }
-    if let Some(x) = s.strip_prefix("已就绪 · ") {
+    if let Some((w, h)) = split_pattern(s, "已就绪 · ", " × ", "") {
         return Some(pick(
             locale,
-            format!("已就緒 · {x}"),
-            format!("Ready · {x}"),
+            format!("已就緒 · {w} × {h}"),
+            format!("Ready · {w} × {h}"),
+        ));
+    }
+    if let Some(x) = s.strip_prefix("已就绪 · ") {
+        let xt = sub(x);
+        return Some(pick(
+            locale,
+            format!("已就緒 · {xt}"),
+            format!("Ready · {xt}"),
         ));
     }
     if let Some(x) = s.strip_prefix("别名：") {
@@ -722,7 +785,10 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
         return Some(pick(
             locale,
             format!("立即執行 {n} 條已啟用的本機規則（{key} 可復原）"),
-            format!("Run {n} enabled local rules now ({key} to undo)"),
+            format!(
+                "Run {} now ({key} to undo)",
+                en_unit(n, "enabled local rule", "enabled local rules")
+            ),
         ));
     }
     if let Some(m) = strip_surround(s, "包含输入文本，将在 ", " 分钟内自动关闭。") {
@@ -1046,7 +1112,11 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
         return Some(pick(
             locale,
             format!("成功 {n} 次 · 輸出 {chars} 字 · 口述 {st} · 估算節省 {svt}"),
-            format!("{n} sessions · {chars} chars · Spoken {st} · Est. saved {svt}"),
+            format!(
+                "{} · {} · Spoken {st} · Est. saved {svt}",
+                en_unit(n, "session", "sessions"),
+                en_unit(chars, "char", "chars")
+            ),
         ));
     }
     if let Some((active, rest)) = s.split_once(" 条生效规则   ·   ")
@@ -1056,7 +1126,12 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
         return Some(pick(
             locale,
             format!("{active} 條生效規則   ·   {pending} 條待處理   ·   {samples} 條有效證據 / {entries} 次語音輸入"),
-            format!("{active} active rules   ·   {pending} pending   ·   {samples} samples / {entries} dictations"),
+            format!(
+                "{}   ·   {pending} pending   ·   {} / {}",
+                en_unit(active, "active rule", "active rules"),
+                en_unit(samples, "sample", "samples"),
+                en_unit(entries, "dictation", "dictations")
+            ),
         ));
     }
 
@@ -1070,7 +1145,10 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
         return Some(pick(
             locale,
             format!("本次共記錄 {count} 句，譯後音訊時長 {dur}。直接重用工作階段譯音與分句資訊產生，無需額外呼叫辨識或對齊介面。"),
-            format!("Recorded {count} segments (translated audio {dur}). Generated directly from session audio and segments with no extra API calls."),
+            format!(
+                "Recorded {} (translated audio {dur}). Generated directly from session audio and segments with no extra API calls.",
+                en_unit(count, "segment", "segments")
+            ),
         ));
     }
     if let Some(count) = strip_surround(
@@ -1081,7 +1159,10 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
         return Some(pick(
             locale,
             format!("本次共記錄 {count} 句文字（未錄到譯後音訊），可匯出字幕與純文字。"),
-            format!("Recorded {count} text segments (no translated audio captured). You can export subtitles and plain text."),
+            format!(
+                "Recorded {} (no translated audio captured). You can export subtitles and plain text.",
+                en_unit(count, "text segment", "text segments")
+            ),
         ));
     }
     if let Some((count, secs)) = split_pattern(
@@ -1093,28 +1174,35 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
         return Some(pick(
             locale,
             format!("本次共記錄 {count} 句，譯後音訊約 {secs} 秒。直接重用工作階段譯音與分句資訊產生，無需額外呼叫辨識或對齊介面。"),
-            format!("Recorded {count} segments (~{secs}s translated audio). Generated directly from session audio and segments with no extra API calls."),
+            format!(
+                "Recorded {} (~{secs}s translated audio). Generated directly from session audio and segments with no extra API calls.",
+                en_unit(count, "segment", "segments")
+            ),
         ));
     }
     if let Some(n) = strip_surround(s, "已导出 ", " 个文件") {
         return Some(pick(
             locale,
             format!("已匯出 {n} 個檔案"),
-            format!("Exported {n} files"),
+            format!("Exported {}", en_unit(n, "file", "files")),
         ));
     }
     if let Some(n) = strip_surround(s, "同时请求，云端 ", " 次") {
         return Some(pick(
             locale,
             format!("同時請求，雲端 {n} 次"),
-            format!("Concurrent, {n} cloud requests"),
+            format!("Concurrent, {}", en_unit(n, "cloud request", "cloud requests")),
         ));
     }
     if let Some((sel, req)) = split_pattern(s, "", " 个模型同时测速，共 ", " 次真实请求") {
         return Some(pick(
             locale,
             format!("{sel} 個模型同時測速，共 {req} 次真實請求"),
-            format!("Benchmarking {sel} models concurrently ({req} live requests)"),
+            format!(
+                "Benchmarking {} concurrently ({})",
+                en_unit(sel, "model", "models"),
+                en_unit(req, "live request", "live requests")
+            ),
         ));
     }
     if let Some((m, val)) = split_pattern(s, "首字最快的是 ", "（", "）") {
@@ -1174,10 +1262,11 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
         ));
     }
     if let Some((n, err)) = split_pattern(s, "第 ", " 行：", "") {
+        let et = sub(err);
         return Some(pick(
             locale,
-            format!("第 {n} 行：{err}"),
-            format!("Line {n}: {err}"),
+            format!("第 {n} 行：{et}"),
+            format!("Line {n}: {et}"),
         ));
     }
     if let Some((a, b)) = split_pattern(s, "", "：", " 条") {
@@ -1246,14 +1335,14 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
         return Some(pick(
             locale,
             format!("已取得 {n} 條熱詞"),
-            format!("Fetched {n} hotwords"),
+            format!("Fetched {}", en_unit(n, "hotword", "hotwords")),
         ));
     }
     if let Some(n) = strip_surround(s, "已导入 ", " 条过滤规则") {
         return Some(pick(
             locale,
             format!("已匯入 {n} 條過濾規則"),
-            format!("Imported {n} filter rules"),
+            format!("Imported {}", en_unit(n, "filter rule", "filter rules")),
         ));
     }
     if let Some(n) = strip_surround(s, "最多支持创建 ", " 条听写方案") {
@@ -1346,7 +1435,10 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
         return Some(pick(
             locale,
             format!("已匯入 {applied} 條過濾規則（達 {max} 條上限，略過 {skipped} 條）"),
-            format!("Imported {applied} rules (limit {max}; skipped {skipped})"),
+            format!(
+                "Imported {} (limit {max}; skipped {skipped})",
+                en_unit(applied, "rule", "rules")
+            ),
         ));
     }
     if let Some((lufs, rest)) = split_pattern(s, "LUFS ", "｜RMS ", " dB")
@@ -1362,7 +1454,7 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
         return Some(pick(
             locale,
             format!("最近 {n} 次成功的語音輸入"),
-            format!("Latest {n} successful dictations"),
+            format!("Latest {}", en_unit(n, "successful dictation", "successful dictations")),
         ));
     }
     if let Some(err) = s.strip_prefix("实时翻译失败，原文字幕继续运行。") {
@@ -1382,7 +1474,11 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
         return Some(pick(
             locale,
             format!("將向 {model} 傳送以下 {count} 條局部修改，可能產生費用。請確認沒有私人內容。"),
-            format!("Will send these {count} local edits to {model} (fees may apply). Confirm there is no private content."),
+            if is_one(count) {
+                format!("Will send this 1 local edit to {model} (fees may apply). Confirm there is no private content.")
+            } else {
+                format!("Will send these {count} local edits to {model} (fees may apply). Confirm there is no private content.")
+            },
         ));
     }
     if let Some(name) = strip_surround(
@@ -1447,7 +1543,10 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
         return Some(pick(
             locale,
             format!("將使用 {model} 基於最近 {count} 條修改證據總結你的表達偏好草稿（可能產生少量費用），產生後需你確認才會生效。"),
-            format!("Will summarize your expression profile draft with {model} from {count} recent edits (small fee may apply). Review required before activating."),
+            format!(
+                "Will summarize your expression profile draft with {model} from {} (small fee may apply). Review required before activating.",
+                en_unit(count, "recent edit", "recent edits")
+            ),
         ));
     }
     if let Some(count) = strip_surround(
@@ -1458,7 +1557,10 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
         return Some(pick(
             locale,
             format!("將使用本機整理模型基於最近 {count} 條修改證據總結你的表達偏好草稿（不連網、不產生費用），產生後需你確認才會生效。"),
-            format!("Will summarize your expression profile draft locally from {count} recent edits (offline, free). Review required before activating."),
+            format!(
+                "Will summarize your expression profile draft locally from {} (offline, free). Review required before activating.",
+                en_unit(count, "recent edit", "recent edits")
+            ),
         ));
     }
     if let Some((scope, rest)) = s.split_once(" · ")
@@ -1480,7 +1582,10 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
         return Some(pick(
             locale,
             format!("發現 {n} 個官方外掛 {tail_t}"),
-            format!("{n} official plugin updates available"),
+            format!(
+                "{} available",
+                en_unit(n, "official plugin update", "official plugin updates")
+            ),
         ));
     }
     if let Some(name) = strip_surround(
@@ -1678,7 +1783,7 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
         return Some(pick(
             locale,
             format!("共 {total} 句 · 符合度 {ratio}%"),
-            format!("{total} segments · {ratio}% match"),
+            format!("{} · {ratio}% match", en_unit(total, "segment", "segments")),
         ));
     }
     if let Some(name) = s.strip_prefix("录音已保存：") {
@@ -1692,7 +1797,7 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
         return Some(pick(
             locale,
             format!("已載入 {n} 行"),
-            format!("Loaded {n} lines"),
+            format!("Loaded {}", en_unit(n, "line", "lines")),
         ));
     }
     if let Some(rem) = strip_surround(s, "包含输入文本，剩余 ", " 自动关闭。") {
@@ -1738,7 +1843,7 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
         return Some(pick(
             locale,
             format!("檢視 {n} 項更新"),
-            format!("View {n} updates"),
+            format!("View {}", en_unit(n, "update", "updates")),
         ));
     }
     if let Some(extra) = strip_surround(s, "发现 ", " 可更新，点击「查看更新」前往升级") {
@@ -1746,9 +1851,9 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
             .split('、')
             .map(|part| {
                 if let Some(n) = part.strip_suffix(" 个模型") {
-                    pick(locale, format!("{n} 個模型"), format!("{n} models"))
+                    pick(locale, format!("{n} 個模型"), en_unit(n, "model", "models"))
                 } else if let Some(n) = part.strip_suffix(" 个插件") {
-                    pick(locale, format!("{n} 個外掛"), format!("{n} plugins"))
+                    pick(locale, format!("{n} 個外掛"), en_unit(n, "plugin", "plugins"))
                 } else {
                     sub(part)
                 }
@@ -1766,21 +1871,21 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
         return Some(pick(
             locale,
             format!("{n} 個本機模型"),
-            format!("{n} local models"),
+            en_unit(n, "local model", "local models"),
         ));
     }
     if let Some(n) = s.strip_suffix(" 个插件") && is_number_token(n) {
         return Some(pick(
             locale,
             format!("{n} 個外掛"),
-            format!("{n} plugins"),
+            en_unit(n, "plugin", "plugins"),
         ));
     }
     if let Some(n) = s.strip_suffix(" 个热词") && is_number_token(n) {
         return Some(pick(
             locale,
             format!("{n} 個熱詞"),
-            format!("{n} hotwords"),
+            en_unit(n, "hotword", "hotwords"),
         ));
     }
     if let Some(n) = strip_surround(s, "模型（已选 ", "）") {
@@ -1815,7 +1920,7 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
         return Some(pick(
             locale,
             format!("已同步 {n} 個遠端模型"),
-            format!("Synced {n} remote models"),
+            format!("Synced {}", en_unit(n, "remote model", "remote models")),
         ));
     }
     if let Some((total, rest)) = split_pattern(s, "共 ", " / ", " 项")
@@ -1929,7 +2034,7 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
         return Some(pick(
             locale,
             format!("{fmt} · {count} 條字幕"),
-            format!("{fmt} · {count} subtitles"),
+            format!("{fmt} · {}", en_unit(count, "subtitle", "subtitles")),
         ));
     }
     if let Some(k) = s.strip_prefix("全局听写 · ") {
@@ -1960,7 +2065,7 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
         return Some(pick(
             locale,
             format!("{first}  (+{extra} 行)"),
-            format!("{first}  (+{extra} lines)"),
+            format!("{first}  (+{})", en_unit(extra, "line", "lines")),
         ));
     }
     if let Some(name) = s.strip_prefix("显示 ") {
@@ -2033,13 +2138,6 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
             format!("Failed to fetch official model catalog (HTTP {code})"),
         ));
     }
-    if let Some((w, h)) = split_pattern(s, "已就绪 · ", " × ", "") {
-        return Some(pick(
-            locale,
-            format!("已就緒 · {w} × {h}"),
-            format!("Ready · {w} × {h}"),
-        ));
-    }
 
     // 模型价格文案（约 ¥.../时、¥.../时、... 起）
     if let Some(p) = strip_surround(s, "约 ", "/时") {
@@ -2075,9 +2173,9 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
             .split('、')
             .map(|part| {
                 if let Some(n) = part.strip_suffix(" 个模型") {
-                    pick(locale, format!("{n} 個模型"), format!("{n} models"))
+                    pick(locale, format!("{n} 個模型"), en_unit(n, "model", "models"))
                 } else if let Some(n) = part.strip_suffix(" 个插件") {
-                    pick(locale, format!("{n} 個外掛"), format!("{n} plugins"))
+                    pick(locale, format!("{n} 個外掛"), en_unit(n, "plugin", "plugins"))
                 } else {
                     sub(part)
                 }
@@ -2146,21 +2244,31 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
         return Some(pick(
             locale,
             format!("{m} 個本機模型與 {p} 個外掛有更新"),
-            format!("{m} local models & {p} plugins have updates"),
+            format!(
+                "{} & {} have updates",
+                en_unit(m, "local model", "local models"),
+                en_unit(p, "plugin", "plugins")
+            ),
         ));
     }
     if let Some(n) = s.strip_suffix(" 个官方插件有更新") {
         return Some(pick(
             locale,
             format!("{n} 個官方外掛有更新"),
-            format!("{n} official plugin updates available"),
+            format!(
+                "{} available",
+                en_unit(n, "official plugin update", "official plugin updates")
+            ),
         ));
     }
     if let Some(n) = s.strip_suffix(" 个本地模型有更新") {
         return Some(pick(
             locale,
             format!("{n} 個本機模型有更新"),
-            format!("{n} local model updates available"),
+            format!(
+                "{} available",
+                en_unit(n, "local model update", "local model updates")
+            ),
         ));
     }
 
@@ -2323,7 +2431,10 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
         return Some(pick(
             locale,
             format!("共 {total} 句 · 符合度 {ratio}% · {low} 句偏低"),
-            format!("{total} segments · {ratio}% match · {low} low"),
+            format!(
+                "{} · {ratio}% match · {low} low",
+                en_unit(total, "segment", "segments")
+            ),
         ));
     }
 
@@ -2411,20 +2522,22 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
         "」（云端请求可能产生费用）。",
     ) {
         let tpl_t = sub(tpl);
+        let model_t = sub(model);
         return Some(pick(
             locale,
-            format!("目前範本「{tpl_t}」· 模型「{model}」（雲端請求可能產生費用）。"),
-            format!("Template \"{tpl_t}\" · Model \"{model}\" (cloud requests may incur fees)."),
+            format!("目前範本「{tpl_t}」· 模型「{model_t}」（雲端請求可能產生費用）。"),
+            format!("Template \"{tpl_t}\" · Model \"{model_t}\" (cloud requests may incur fees)."),
         ));
     }
     if let Some((tpl, model)) =
         split_pattern(s, "当前模板「", "」· 模型「", "」，仅在本机运行。")
     {
         let tpl_t = sub(tpl);
+        let model_t = sub(model);
         return Some(pick(
             locale,
-            format!("目前範本「{tpl_t}」· 模型「{model}」，僅在本機執行。"),
-            format!("Template \"{tpl_t}\" · Model \"{model}\", running locally only."),
+            format!("目前範本「{tpl_t}」· 模型「{model_t}」，僅在本機執行。"),
+            format!("Template \"{tpl_t}\" · Model \"{model_t}\", running locally only."),
         ));
     }
     if let Some(word) = s.strip_prefix("已加入热词：") {
@@ -2435,33 +2548,89 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
         ));
     }
     if let Some(pname) = strip_surround(s, "已安装 ", "，配置密钥后即可使用") {
+        let pt = sub(pname);
         return Some(pick(
             locale,
-            format!("已安裝 {pname}，設定金鑰後即可使用"),
-            format!("Installed {pname}. Configure its API key to use it."),
+            format!("已安裝 {pt}，設定金鑰後即可使用"),
+            format!("Installed {pt}. Configure its API key to use it."),
         ));
     }
     if let Some(pname) = s.strip_prefix("已安装 ") {
+        let pt = sub(pname);
         return Some(pick(
             locale,
-            format!("已安裝 {pname}"),
-            format!("Installed {pname}"),
+            format!("已安裝 {pt}"),
+            format!("Installed {pt}"),
         ));
     }
     if let Some(pname) = s.strip_prefix("已更新 ") {
+        let pt = sub(pname);
         return Some(pick(
             locale,
-            format!("已更新 {pname}"),
-            format!("Updated {pname}"),
+            format!("已更新 {pt}"),
+            format!("Updated {pt}"),
         ));
     }
     if let Some((model, n)) = split_pattern(s, "", "（", " 次）")
         && is_number_token(n)
     {
+        let mt = sub(model);
         return Some(pick(
             locale,
-            format!("{model}（{n} 次）"),
-            format!("{model} ({n} runs)"),
+            format!("{mt}（{n} 次）"),
+            format!("{mt} ({})", en_unit(n, "run", "runs")),
+        ));
+    }
+    if let Some((title, n)) = split_pattern(s, "", "（", " 字符）")
+        && is_number_token(n)
+    {
+        let tt = sub(title);
+        return Some(pick(
+            locale,
+            format!("{tt}（{n} 字元）"),
+            format!("{tt} ({})", en_unit(n, "char", "chars")),
+        ));
+    }
+    if let Some((dims, max_side)) = split_pattern(s, "", "（长边上限 ", "）")
+        && is_number_token(max_side)
+    {
+        return Some(pick(
+            locale,
+            format!("{dims}（長邊上限 {max_side}）"),
+            format!("{dims} (max side {max_side})"),
+        ));
+    }
+    if let Some(backup) = s.strip_prefix("历史数据库异常，已自动重建空库并将原文件备份为 ") {
+        return Some(pick(
+            locale,
+            format!("歷史資料庫異常，已自動重建空庫並將原檔案備份為 {backup}"),
+            format!("History database was corrupted; rebuilt an empty database and backed up the original file to {backup}"),
+        ));
+    }
+    if let Some(task) = s.strip_suffix("内容过长")
+        && !task.is_empty()
+    {
+        let tt = sub(task);
+        return Some(pick(
+            locale,
+            format!("{tt}內容過長"),
+            format!("{tt} payload is too large"),
+        ));
+    }
+    if let Some(rest) = s.strip_prefix("本地模型 · ") {
+        let rt = sub(rest);
+        return Some(pick(
+            locale,
+            format!("本機模型 · {rt}"),
+            format!("Local Model · {rt}"),
+        ));
+    }
+    if let Some(rest) = s.strip_prefix("专用翻译模型 · ") {
+        let rt = sub(rest);
+        return Some(pick(
+            locale,
+            format!("專用翻譯模型 · {rt}"),
+            format!("Dedicated Translation · {rt}"),
         ));
     }
     if let Some((first, rest)) = split_pattern(s, "首字 ", " · 速率 ", "")
@@ -2499,7 +2668,10 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
         return Some(pick(
             locale,
             format!("{n} 個模型有失敗的輪次，詳情見每輪明細"),
-            format!("{n} model(s) had failed rounds — see per-round details"),
+            format!(
+                "{} had failed rounds — see per-round details",
+                en_unit(n, "model", "models")
+            ),
         ));
     }
     if let Some(model_name) = strip_surround(s, "说吧 AI 自动重排当前使用专用模型：", "。") {
@@ -2660,6 +2832,22 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
         ("安装包文件名非法：", "安裝套件檔案名稱非法：", "Invalid installer filename: "),
         ("安装包扩展名与当前平台不匹配：", "安裝套件副檔名與目前平台不相符：", "Installer extension does not match current platform: "),
         ("本地字幕服务已中断：", "本機字幕服務已中斷：", "Local subtitle server interrupted: "),
+        ("快捷键抓拍注册失败：", "快捷鍵抓拍註冊失敗：", "Failed to register capture hotkey: "),
+        ("启动服务进程失败：", "啟動服務程序失敗：", "Failed to start service process: "),
+        ("大语言模型请求失败：", "大型語言模型請求失敗：", "LLM request failed: "),
+        ("无法打开系统设置：", "無法開啟系統設定：", "Unable to open System Settings: "),
+        ("模型调用失败：", "模型呼叫失敗：", "Model request failed: "),
+        ("网络请求失败：", "網路請求失敗：", "Network request failed: "),
+        ("插件执行失败：", "外掛執行失敗：", "Plugin execution failed: "),
+        ("识别失败：", "辨識失敗：", "Recognition failed: "),
+        ("翻译失败：", "翻譯失敗：", "Translation failed: "),
+        ("同传失败：", "同步口譯失敗：", "Interpretation failed: "),
+        ("连接失败：", "連線失敗：", "Connection failed: "),
+        ("请求失败：", "請求失敗：", "Request failed: "),
+        ("读取失败：", "讀取失敗：", "Read failed: "),
+        ("保存失败：", "儲存失敗：", "Save failed: "),
+        ("未知的胶囊状态：", "未知的膠囊狀態：", "Unknown capsule state: "),
+        ("未知的悬浮球状态：", "未知的懸浮球狀態：", "Unknown orb state: "),
         ("JSON 格式无效：", "JSON 格式無效：", "Invalid JSON: "),
         ("失败：", "失敗：", "Failed: "),
     ];
@@ -2672,6 +2860,10 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
                 format!("{en_p}{dt}"),
             ));
         }
+    }
+
+    if let Some(localized) = localize_model_suffixes(locale, s) {
+        return Some(localized);
     }
 
     None
@@ -2727,11 +2919,11 @@ mod tests {
         assert_eq!(t_for(Locale::En, "说话人 2"), "Speaker 2");
         assert_eq!(
             t_for(Locale::En, "同步失败：网络超时"),
-            "Sync failed: 网络超时"
+            "Sync failed: Network timeout"
         );
         assert_eq!(
             t_for(Locale::En, "成功 1 次 · 输出 9 字 · 口述 0 分钟 · 估算节省 0 分钟"),
-            "1 sessions · 9 chars · Spoken 0 min · Est. saved 0 min"
+            "1 session · 9 chars · Spoken 0 min · Est. saved 0 min"
         );
         assert_eq!(
             t_for(Locale::En, "版本 0.1.0-nsh-beta"),
@@ -2817,11 +3009,11 @@ mod tests {
         );
         assert_eq!(
             t_for(Locale::En, "发现软件 v2.3.0 及 1 个模型、2 个插件更新"),
-            "SayIt v2.3.0 and 1 models & 2 plugins updates available"
+            "SayIt v2.3.0 and 1 model & 2 plugins updates available"
         );
         assert_eq!(
             t_for(Locale::En, "2 个本地模型与 1 个插件有更新"),
-            "2 local models & 1 plugins have updates"
+            "2 local models & 1 plugin have updates"
         );
         assert_eq!(
             t_for(Locale::En, "快捷键「Alt+Q」已被「智能助手」占用"),
@@ -2847,7 +3039,62 @@ mod tests {
                 Locale::En,
                 "发现 2 个模型、1 个插件 可更新，点击「查看更新」前往升级"
             ),
-            "Updates available for 2 models & 1 plugins; click \"View Updates\" to upgrade"
+            "Updates available for 2 models & 1 plugin; click \"View Updates\" to upgrade"
+        );
+        // 供应商、本地 ASR、单复数与调试文案三语回归断言
+        assert_eq!(t_for(Locale::ZhHant, "硅基流动"), "矽基流動");
+        assert_eq!(t_for(Locale::En, "硅基流动"), "SiliconFlow");
+        assert_eq!(
+            t_for(Locale::En, "Cohere Transcribe 2 文件识别"),
+            "Cohere Transcribe 2 File ASR"
+        );
+        assert_eq!(
+            t_for(Locale::ZhHant, "Cohere Transcribe 2 文件识别"),
+            "Cohere Transcribe 2 檔案辨識"
+        );
+        assert_eq!(
+            t_for(Locale::En, "Qwen3-ASR-1.7B 整句"),
+            "Qwen3-ASR-1.7B Sentence"
+        );
+        assert_eq!(
+            t_for(Locale::En, "Fun-ASR-Nano CTC 整句 INT8（无标点）"),
+            "Fun-ASR-Nano CTC Sentence INT8 (No Punctuation)"
+        );
+        assert_eq!(
+            t_for(Locale::En, "已就绪 · 1920 × 1080"),
+            "Ready · 1920 × 1080"
+        );
+        assert_eq!(
+            t_for(Locale::En, "已就绪 · 本地模型"),
+            "Ready · Local Models"
+        );
+        assert_eq!(t_for(Locale::En, "1 项需要处理"), "1 item needs attention");
+        assert_eq!(t_for(Locale::En, "查看 1 项更新"), "View 1 update");
+        assert_eq!(t_for(Locale::En, "已导出 1 个文件"), "Exported 1 file");
+        assert_eq!(t_for(Locale::En, "已载入 1 行"), "Loaded 1 line");
+        assert_eq!(t_for(Locale::En, "1 个热词"), "1 hotword");
+        assert_eq!(
+            t_for(Locale::En, "1280×720（长边上限 1600）"),
+            "1280×720 (max side 1600)"
+        );
+        assert_eq!(
+            t_for(Locale::En, "System Prompt（42 字符）"),
+            "System Prompt (42 chars)"
+        );
+        assert_eq!(
+            t_for(Locale::En, "全局 · 3 次 · 生效中"),
+            "Global · 3× · Active"
+        );
+        assert_eq!(
+            t_for(Locale::En, "管理快捷键、模型与历史记录"),
+            "Manage shortcuts, models, and history"
+        );
+        assert_eq!(
+            t_for(
+                Locale::En,
+                "Caps Lock 全局快捷键需要授予「输入监控」权限"
+            ),
+            "Caps Lock global shortcut requires Input Monitoring permission"
         );
         assert_eq!(t_for(Locale::En, "当前版本 v2.2.12"), "Current version v2.2.12");
         assert_eq!(t_for(Locale::En, "已加入热词：Antigravity"), "Added to hotwords: Antigravity");

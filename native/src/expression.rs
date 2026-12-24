@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 include!("../../src-tauri/src/application/learning/summary.rs");
 
 #[derive(Clone, PartialEq, Default)]
-pub(super) struct Evidence {
+pub(crate) struct Evidence {
     pairs: Vec<(String, String, String, String)>,
     pub(super) entries: usize,
     pub(super) samples: usize,
@@ -23,13 +23,11 @@ impl Evidence {
         let cutoff = super::cutoff_ts(retention_days);
         let mut result = Self::default();
         let mut seen_records = std::collections::HashSet::new();
+        let mut counted_entries = std::collections::HashSet::new();
         for rule in learned
             .iter()
             .filter(|r| r.active && (r.effective_ts() <= 0 || r.effective_ts() >= cutoff))
         {
-            if let Some(rid) = rule.record_id {
-                seen_records.insert(rid);
-            }
             let start = result.samples;
             for pair in &rule.pairs {
                 if has_sensitive_content(&pair.0) || has_sensitive_content(&pair.1) {
@@ -45,7 +43,14 @@ impl Evidence {
                     ))
                 }
             }
-            result.entries += usize::from(result.samples > start);
+            if result.samples > start {
+                if let Some(rid) = rule.record_id {
+                    seen_records.insert(rid);
+                    counted_entries.insert((0, rid));
+                } else {
+                    counted_entries.insert((1, rule.id));
+                }
+            }
         }
         for item in records.iter().filter(|e| {
             !seen_records.contains(&e.id)
@@ -93,8 +98,11 @@ impl Evidence {
                     ))
                 }
             }
-            result.entries += usize::from(result.samples > start);
+            if result.samples > start {
+                counted_entries.insert((0, item.id));
+            }
         }
+        result.entries = counted_entries.len();
         result
     }
     fn enough(&self) -> bool {
@@ -132,12 +140,14 @@ impl Profile {
         learned: Signal<Vec<LearnedRule>>,
         prefs: Signal<crate::application::Preferences>,
         message: Signal<String>,
+        initial_draft: String,
+        writable: bool,
     ) -> Self {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let profile = Self {
             sender: stored(tx),
             running: signal(false),
-            draft: signal(String::new()),
+            draft: signal(initial_draft),
         };
         spawn(async move {
             while let Some((evidence, result)) = rx.recv().await {
@@ -151,7 +161,12 @@ impl Profile {
                     continue;
                 }
                 match result {
-                    Ok(summary) => profile.draft.set(summary),
+                    Ok(summary) => {
+                        if writable && let Some(dir) = super::history_dir() {
+                            let _ = crate::history_db::save_expression_draft(&dir, &summary);
+                        }
+                        profile.draft.set(summary);
+                    }
                     Err(e) => message.set(e),
                 }
             }
@@ -215,6 +230,20 @@ impl Profile {
     }
 }
 
+fn service_is_local_endpoint(svc: &Service) -> bool {
+    let ep = svc.endpoint.trim();
+    if ep.is_empty() {
+        return false;
+    }
+    let Ok(url) = reqwest::Url::parse(ep) else {
+        return false;
+    };
+    matches!(
+        url.host_str().map(str::to_ascii_lowercase).as_deref(),
+        Some("localhost" | "127.0.0.1" | "::1" | "[::1]")
+    )
+}
+
 fn save_expression(s: Studio, value: String) -> bool {
     if !s.can_save || s.preview {
         s.message.set("本机偏好不可写，未更改表达偏好。".into());
@@ -276,6 +305,9 @@ pub(super) fn panel(s: Studio) -> View {
             .child(
                 button("确认生效", true, move || {
                     if save_expression(s, draft.clone()) {
+                        if s.history.writable && let Some(dir) = super::history_dir() {
+                            let _ = crate::history_db::save_expression_draft(&dir, "");
+                        }
                         profile.draft.set(String::new());
                     }
                 })
@@ -342,7 +374,13 @@ pub(super) fn panel(s: Studio) -> View {
             return body;
         }
         let samples = evidence.get();
+        let is_local_custom = cloud_model.as_ref().is_some_and(service_is_local_endpoint);
         let notice = match &cloud_model {
+            Some(model) if is_local_custom => format!(
+                "将使用 {} 基于最近 {} 条修改证据总结你的表达偏好草稿（本地接口、不产生费用），生成后需你确认才会生效。",
+                model.title(),
+                samples.pairs.len()
+            ),
             Some(model) => format!(
                 "将使用 {} 基于最近 {} 条修改证据总结你的表达偏好草稿（可能产生少量费用），生成后需你确认才会生效。",
                 model.title(),
@@ -354,7 +392,7 @@ pub(super) fn panel(s: Studio) -> View {
             ),
         };
         let target_service = cloud_model.clone();
-        let confirm_btn = if target_service.is_some() {
+        let confirm_btn = if target_service.is_some() && !is_local_custom {
             "发送并生成"
         } else {
             "开始生成"
@@ -411,7 +449,13 @@ mod tests {
             ("示例".into(), "https://example.org".into()),
         ];
         item.learning = Learning::Active;
-        let mut records = vec![item; 5];
+        let mut records: Vec<Record> = (0..5)
+            .map(|_| {
+                let mut r = item.clone();
+                r.id = uuid::Uuid::new_v4();
+                r
+            })
+            .collect();
         records[0].learning = Learning::Pending;
         assert!(Evidence::collect(&records).prompt().is_err());
         records[0].learning = Learning::Active;
@@ -421,7 +465,12 @@ mod tests {
                 && !prompt.contains("完整原文")
                 && !prompt.contains("example.org")
         );
-        records.extend(vec![records[0].clone(); 20]);
+        let base = records[0].clone();
+        records.extend((0..20).map(|_| {
+            let mut r = base.clone();
+            r.id = uuid::Uuid::new_v4();
+            r
+        }));
         assert_eq!(Evidence::collect(&records).pairs.len(), 30)
     }
 }

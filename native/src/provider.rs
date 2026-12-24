@@ -400,7 +400,11 @@ fn mode_badge(realtime: bool) -> View {
         ))
 }
 
-fn model_row(s: Studio, m: &'static cloud::registry::ModelInfo) -> View {
+fn model_row(
+    s: Studio,
+    m: &'static cloud::registry::ModelInfo,
+    allow_undo: impl Fn() -> bool + Copy + 'static,
+) -> View {
     let t = theme();
     let disabled =
         move || s.mode_locked() || !s.prefs.with(|p| p.asr_keys.contains(&m.provider_id));
@@ -447,7 +451,7 @@ fn model_row(s: Studio, m: &'static cloud::registry::ModelInfo) -> View {
                         s.prefs.update(|p| {
                             p.asr_visibility.insert(m.id.clone(), next);
                         });
-                        if !next {
+                        if !next && untracked(allow_undo) {
                             let undo_key = m.id.clone();
                             s.show_toast_with_action(
                                 format!("已隐藏 {}", m.label),
@@ -610,6 +614,8 @@ pub(crate) fn thinking_picker(
 ) -> View {
     let t = theme();
     let open = signal(false);
+    let place_up = signal(false);
+    let cursor = signal(None::<usize>);
     let anchor = element_ref();
     let vis_key = stored(application::Preferences::llm_visibility_key(
         &provider_id,
@@ -637,31 +643,81 @@ pub(crate) fn thinking_picker(
             .map(|(_, lbl)| lbl.clone())
             .unwrap_or_else(|| "不思考".into())
     };
+    let close = move || {
+        open.set(false);
+        cursor.set(None);
+    };
+    let toggle = move || {
+        if untracked(disabled) {
+            return;
+        }
+        if open.get_untracked() {
+            close();
+            return;
+        }
+        let saved = s
+            .prefs
+            .with_untracked(|p| p.llm_thinking.get(&vis_key.get()).cloned())
+            .unwrap_or_else(|| def.get());
+        let list = opts.get();
+        cursor.set(
+            list.iter()
+                .position(|(v, _)| v.eq_ignore_ascii_case(&saved) || (saved.is_empty() && *v == def.get())),
+        );
+        open.set(true);
+        spawn(async move {
+            if let (Some(rect), Some(win)) = (
+                anchor.measure().await,
+                nsh_core::element::desktop::window_state(),
+            ) {
+                let below = (win.bounds.size.height.0
+                    - (rect.page.y.0 + rect.frame.size.height.0)
+                    - 16.)
+                    .max(0.);
+                let above = (rect.page.y.0 - 16.).max(0.);
+                place_up.try_set(below < 180. && above > below);
+            }
+        });
+    };
     view()
         .child(
-            action("思考程度", move || {
-                if !untracked(disabled) {
-                    open.update(|v| *v = !*v)
-                }
-            })
-            .element_ref(&anchor)
-            .disabled(disabled)
-            .h(px(26.))
-            .min_w(px(88.))
-            .px(px(8.))
-            .rounded(px(5.))
-            .border_1()
-            .border_color(rgb(t.edge))
-            .bg(rgb(t.surface))
-            .justify_between()
-            .gap(px(4.))
-            .child(
-                text(move || crate::i18n::t(&current()).into_owned())
-                    .font_family(FONT)
-                    .text_size(px(12.))
-                    .text_color(rgb(t.fg)),
-            )
-            .child(glyph("M6 9l6 6 6-6", t.muted, 12.)),
+            action("思考程度", toggle)
+                .element_ref(&anchor)
+                .role(AccessibilityRole::Combobox)
+                .accessibility_state(move || AccessibilityState {
+                    disabled: disabled(),
+                    expanded: Some(open.get()),
+                    has_popup: true,
+                    ..Default::default()
+                })
+                .on_key_down(move |e: &KeyEvent| {
+                    if matches!(e.key.as_ref(), "ArrowDown" | "ArrowUp") && !open.get_untracked() {
+                        toggle();
+                    }
+                })
+                .disabled(disabled)
+                .h(px(26.))
+                .min_w(px(88.))
+                .px(px(8.))
+                .rounded(px(5.))
+                .border_1()
+                .border_color(rgb(t.edge))
+                .bg(t.surface_bg())
+                .justify_between()
+                .gap(px(4.))
+                .child(
+                    text(move || crate::i18n::t(&current()).into_owned())
+                        .font_family(FONT)
+                        .text_size(px(12.))
+                        .text_color(rgb(t.fg)),
+                )
+                .child(
+                    view()
+                        .transition_transform()
+                        .duration(duration(FAST))
+                        .rotate(move || deg(if open.get() { 180. } else { 0. }))
+                        .child(glyph("M6 9l6 6 6-6", t.muted, 12.)),
+                ),
         )
         .child(dynamic(move || {
             if !open.get() || outgoing() {
@@ -671,15 +727,69 @@ pub(crate) fn thinking_picker(
                 .prefs
                 .with(|p| p.llm_thinking.get(&vis_key.get()).cloned())
                 .unwrap_or_else(|| def.get());
+            let list = opts.get();
+            let count = list.len();
+            let vals_enter: Vec<String> = list.iter().map(|(v, _)| v.clone()).collect();
+            for (key, forward) in [("down", true), ("up", false)] {
+                on_key_with(
+                    key,
+                    KeyOptions {
+                        when: nsh_core::keymap::When::Always,
+                        ..Default::default()
+                    },
+                    move |_| {
+                        if count == 0 || !open.get_untracked() {
+                            return;
+                        }
+                        cursor.update(|c| {
+                            *c = Some(match (*c, forward) {
+                                (None, true) => 0,
+                                (None, false) => count - 1,
+                                (Some(i), true) => (i + 1) % count,
+                                (Some(i), false) => (i + count - 1) % count,
+                            });
+                        });
+                    },
+                );
+            }
+            on_key_with(
+                "enter",
+                KeyOptions {
+                    when: nsh_core::keymap::When::Always,
+                    ..Default::default()
+                },
+                move |_| {
+                    if !open.get_untracked() {
+                        return;
+                    }
+                    if let Some(i) = cursor.get_untracked()
+                        && let Some(next_val) = vals_enter.get(i)
+                    {
+                        let chosen = next_val.clone();
+                        s.update_models(|p| {
+                            p.llm_thinking.insert(vis_key.get(), chosen);
+                            p.sync_provider_services();
+                        });
+                        close();
+                        anchor.focus();
+                    }
+                },
+            );
+            let up = place_up.get();
             overlay()
                 .anchor(&anchor)
-                .placement(Placement::Bottom)
+                .placement(if up { Placement::Top } else { Placement::Bottom })
                 .align(Align::End)
                 .offset(px(4.))
-                .on_cancel(move || open.set(false))
-                .on_press_outside(move |_: &Point<Points>| open.set(false))
+                .on_cancel(move || {
+                    close();
+                    anchor.focus();
+                })
+                .on_press_outside(move |_: &Point<Points>| close())
                 .child(
                     view()
+                        .role(AccessibilityRole::Listbox)
+                        .label(crate::i18n::t("思考程度").into_owned())
                         .min_w(px(112.))
                         .rounded(px(8.))
                         .border_1()
@@ -687,7 +797,7 @@ pub(crate) fn thinking_picker(
                         .bg(rgb(t.overlay))
                         .shadow(menu_shadow())
                         .p(px(4.))
-                        .children(opts.get().into_iter().map(move |(val, lbl)| {
+                        .children(list.into_iter().enumerate().map(move |(idx, (val, lbl))| {
                             let active = saved.eq_ignore_ascii_case(&val)
                                 || (saved.is_empty() && val == def.get());
                             let next_val = val.clone();
@@ -696,14 +806,28 @@ pub(crate) fn thinking_picker(
                                     p.llm_thinking.insert(vis_key.get(), next_val.clone());
                                     p.sync_provider_services();
                                 });
-                                open.set(false);
+                                close();
+                                anchor.focus();
+                            })
+                            .role(AccessibilityRole::Option)
+                            .accessibility_state(AccessibilityState {
+                                selected: active,
+                                ..Default::default()
                             })
                             .h(px(28.))
                             .w_full()
                             .px(px(8.))
                             .rounded(px(4.))
                             .justify_start()
-                            .bg(rgb(if active { t.soft } else { t.overlay }))
+                            .bg(move || {
+                                rgb(if active {
+                                    t.soft
+                                } else if cursor.get() == Some(idx) {
+                                    t.hover
+                                } else {
+                                    t.overlay
+                                })
+                            })
                             .hover(move |v| v.bg(rgb(t.hover)))
                             .child(line(lbl, 12., if active { t.accent } else { t.fg }))
                         })),
@@ -771,7 +895,8 @@ fn merge_remote_models_in_prefs(
 }
 
 fn format_synced_at(ts: i64) -> String {
-    chrono::DateTime::from_timestamp(ts, 0)
+    let secs = if ts > 10_000_000_000 { ts / 1000 } else { ts };
+    chrono::DateTime::from_timestamp(secs, 0)
         .map(|dt| {
             dt.with_timezone(&chrono::Local)
                 .format("%Y-%m-%d %H:%M")
@@ -1208,7 +1333,7 @@ fn llm_group(
                                     p.asr_visibility.insert(key, !shown);
                                     p.sync_provider_services();
                                 });
-                                if shown {
+                                if shown && query.with_untracked(|v| v.trim().is_empty()) {
                                     let msg = if is_default {
                                         format!("已隐藏原默认模型 {label_undo}")
                                     } else {
@@ -1287,7 +1412,8 @@ pub fn panel(s: Studio, tab: usize, all: bool) -> View {
                 .pt(px(14.))
                 .child(line("没有匹配的模型", 13., t.muted));
         }
-        view().children(list.into_iter().map(move |m| model_row(s, m)))
+        let allow_undo = move || !all && query.with(|v| v.trim().is_empty());
+        view().children(list.into_iter().map(move |m| model_row(s, m, allow_undo)))
     };
 
     let mut cat_kinds: Vec<&'static str> = Vec::new();
@@ -1589,7 +1715,7 @@ pub fn panel(s: Studio, tab: usize, all: bool) -> View {
                                                         p.asr_visibility
                                                             .insert(m.id.into(), value);
                                                     });
-                                                    if !value {
+                                                    if !value && query.with_untracked(|v| v.trim().is_empty()) {
                                                         let undo_key = m.id.to_owned();
                                                         s.show_toast_with_action(
                                                             format!("已隐藏 {}", m.label),
@@ -1667,7 +1793,7 @@ pub fn panel(s: Studio, tab: usize, all: bool) -> View {
                                             s.prefs.update(|p| {
                                                 p.asr_visibility.insert(mid_slot.get(), next);
                                             });
-                                            if !next {
+                                            if !next && query.with_untracked(|v| v.trim().is_empty()) {
                                                 let lbl = lbl_for_cb.clone();
                                                 let undo_key = mid_slot.get();
                                                 s.show_toast_with_action(
@@ -2374,6 +2500,113 @@ pub fn custom_panel(s: Studio, simple: bool) -> View {
                             )),
                     ),
             )
+            .when(!is_acp && !is_custom_llm, |v| {
+                let bpid = cloud::builtin_asr_provider_for_adapter(&adapter);
+                let has_asr = bpid.is_some_and(|bp| cloud::models().any(|m| m.provider_id == bp));
+                v.when(has_asr, |v| {
+                    let bpid = bpid.unwrap();
+                    let cid_asr = cid.clone();
+                    v.child(group("识别模型").pt(px(24.)).pb(px(4.)))
+                        .child(dynamic(move || {
+                            let q = query.get();
+                            let list: Vec<&'static cloud::registry::ModelInfo> = cloud::models()
+                                .filter(|m| {
+                                    m.provider_id == bpid && matches_query(&q, &m.label, &m.id)
+                                })
+                                .collect();
+                            if list.is_empty() {
+                                return view()
+                                    .pt(px(8.))
+                                    .child(line("没有匹配的模型", 13., t.muted));
+                            }
+                            let cid_row = cid_asr.clone();
+                            view().children(list.into_iter().map(move |m| {
+                                let cid_item = stored(cid_row.clone());
+                                let vis_key = stored(if cid_row == bpid {
+                                    m.id.clone()
+                                } else {
+                                    format!("{cid_row}:{}", m.id)
+                                });
+                                let disabled = move || {
+                                    s.mode_locked()
+                                        || !s.prefs.with(|p| p.asr_keys.contains(&cid_item.get()))
+                                };
+                                let checked = move || {
+                                    let k = vis_key.get();
+                                    s.prefs.with(|p| {
+                                        p.asr_visibility
+                                            .get(&k)
+                                            .copied()
+                                            .or(m.shown_by_default)
+                                            .unwrap_or(true)
+                                    })
+                                };
+                                let price = asr_price(&m.id);
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .min_h(px(42.))
+                                    .gap(px(10.))
+                                    .mx(px(-8.))
+                                    .px(px(8.))
+                                    .rounded(px(6.))
+                                    .hover(move |v| v.bg(rgb(t.hover)))
+                                    .opacity(move || if disabled() { 0.5_f32 } else { 1. })
+                                    .child(
+                                        view()
+                                            .flex_1()
+                                            .min_w(px(0.))
+                                            .gap(px(1.))
+                                            .child(
+                                                line(&m.label, 13.5, t.fg)
+                                                    .truncate()
+                                                    .tooltip(line(&m.label, 13., t.fg)),
+                                            )
+                                            .when(m.label != m.id, |v| {
+                                                v.child(
+                                                    text(m.id.clone())
+                                                        .font_family(MONO_FONT)
+                                                        .text_size(px(11.))
+                                                        .text_color(rgb(t.faint))
+                                                        .truncate(),
+                                                )
+                                            }),
+                                    )
+                                    .when(price.is_some(), |v| v.child(price_badge(price)))
+                                    .child(mode_badge(m.category == "realtime"))
+                                    .child(
+                                        switch(&m.label, checked, move || {
+                                            if !untracked(disabled) {
+                                                let next = !untracked(checked);
+                                                let k = vis_key.get();
+                                                s.prefs.update(|p| {
+                                                    p.asr_visibility.insert(k.clone(), next);
+                                                });
+                                                if !next
+                                                    && query.with_untracked(|v| v.trim().is_empty())
+                                                {
+                                                    let undo_k = k;
+                                                    s.show_toast_with_action(
+                                                        format!("已隐藏 {}", m.label),
+                                                        crate::state::ToastTone::Info,
+                                                        "撤销",
+                                                        move || {
+                                                            let kk = undo_k.clone();
+                                                            s.update_models(|p| {
+                                                                p.asr_visibility.insert(kk, true);
+                                                                p.sync_provider_services();
+                                                            });
+                                                        },
+                                                    );
+                                                }
+                                            }
+                                        })
+                                        .disabled(disabled),
+                                    )
+                            }))
+                        }))
+                })
+            })
             .child(llm_group(s, cid, adapter, is_acp, query))
     }))
 }
@@ -2578,40 +2811,13 @@ pub fn llm_picker_dialog(s: Studio) -> View {
                             )
                             .when(price.is_some(), |v| v.child(price_badge(price)))
                             .child({
-                                let lbl_for_cb = entry.label.clone();
                                 switch(&entry.label, move || shown, move || {
-                                    let is_default = shown
-                                        && s.prefs.with_untracked(|p| {
-                                            let svc_id = format!("provider:{pid_item}:{mid}");
-                                            p.default_service().is_some_and(|svc| svc.id == svc_id)
-                                        });
                                     let key =
                                         application::Preferences::llm_visibility_key(&pid_item, &mid);
-                                    let key_undo = key.clone();
-                                    let lbl_undo = lbl_for_cb.clone();
                                     s.update_models(|p| {
                                         p.asr_visibility.insert(key, !shown);
                                         p.sync_provider_services();
                                     });
-                                    if shown {
-                                        let msg = if is_default {
-                                            format!("已隐藏原默认模型 {lbl_undo}")
-                                        } else {
-                                            format!("已隐藏 {lbl_undo}")
-                                        };
-                                        s.show_toast_with_action(
-                                            msg,
-                                            crate::state::ToastTone::Info,
-                                            "撤销",
-                                            move || {
-                                                let k = key_undo.clone();
-                                                s.update_models(|p| {
-                                                    p.asr_visibility.insert(k, true);
-                                                    p.sync_provider_services();
-                                                });
-                                            },
-                                        );
-                                    }
                                 })
                             })
                     }))

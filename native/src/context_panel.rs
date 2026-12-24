@@ -185,7 +185,7 @@ pub fn guide_draft(
                 )))
             .child(view().flex_row().flex_wrap().gap(px(6.)).items_center().border_1().border_color(rgb(t.line)).rounded(px(6.)).bg(rgb(t.bg)).px(px(12.)).py(px(8.))
                 .child(line("脱敏效果",11.,t.faint)).child(line("请把密钥",12.,t.muted))
-                .child(example("[已脱敏密钥]","sk-demo-0000xxxx")).child(line("发给",12.,t.muted)).child(example("138****1234","13800001234"))),
+                .child(example("[已脱敏密钥]","sk-demo-0000xxxx")).child(line("发给",12.,t.muted)).child(example("138****0000","13800001234"))),
             -4.,true,180.)))
 }
 
@@ -232,15 +232,15 @@ pub fn dialog_title(s: Studio) -> &'static str {
         })
         | Some(PendingScreenNotice::AssistantVisionSwitch { .. }) => "提问时将附带窗口截图",
         Some(PendingScreenNotice::AssistantVisionToggle { .. }) => "开启提问时看屏截图",
+        Some(PendingScreenNotice::AssistantTextSwitch { .. }) => "提问时将附带窗口文字",
         Some(
             PendingScreenNotice::UsageDefaultModelSwitch { .. }
             | PendingScreenNotice::DictationModelSwitch { .. }
-            | PendingScreenNotice::AssistantTextSwitch { .. }
             | PendingScreenNotice::ProfileOnlineSwitch {
                 target_context: None,
                 ..
             },
-        ) => "切换至在线模型将发送窗口文字",
+        ) => "使用在线模型时的屏幕文字说明",
         _ => {
             if s.layout.get_untracked() == crate::application::Layout::Pro {
                 "开启软件上下文"
@@ -315,7 +315,7 @@ pub fn dialog(s: Studio) -> View {
             vision_only: true, ..
         }
         | PendingScreenNotice::AssistantVisionSwitch { .. } => "切换并关闭截图",
-        _ => "关闭看屏并切换",
+        _ => "切换并关闭看屏",
     };
     let sub = "自动跳过密码框和隐私黑名单软件，默认遮蔽常见 API 密钥与手机号，仍可能有遗漏。";
 

@@ -242,6 +242,7 @@ pub struct DataRootStatus {
 pub struct MigrationOutcome {
     pub status: DataRootStatus,
     pub backup_dir: Option<PathBuf>,
+    pub cleanup_warnings: Vec<String>,
 }
 
 #[derive(serde::Deserialize, serde::Serialize)]
@@ -364,15 +365,17 @@ pub(crate) fn verify_no_link_in_ancestors(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// 校验目录在磁盘层真实可写（且既有 `storage.json` 非只读），避免重置磁盘文件后因存储层不可写造成半重置分裂。
-fn probe_dir_writable(dir: &Path) -> Result<(), String> {
-    let storage_file = dir.join("storage.json");
-    if let Ok(meta) = std::fs::symlink_metadata(&storage_file) {
-        if meta.file_type().is_symlink() || !meta.is_file() {
-            return Err("本地存储文件（storage.json）异常，已拒绝重置".into());
-        }
-        if meta.permissions().readonly() {
-            return Err("本地偏好与历史存储文件为只读状态，无法完成重置".into());
+/// 校验目录在磁盘层真实可写，避免迁移或重置半途因权限不足导致分裂。
+fn probe_dir_writable_inner(dir: &Path, check_storage_file: bool) -> Result<(), String> {
+    if check_storage_file {
+        let storage_file = dir.join("storage.json");
+        if let Ok(meta) = std::fs::symlink_metadata(&storage_file) {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err("本地存储文件（storage.json）异常，已拒绝重置".into());
+            }
+            if meta.permissions().readonly() {
+                return Err("本地偏好与历史存储文件为只读状态，无法完成重置".into());
+            }
         }
     }
     let probe = dir.join(format!(
@@ -385,14 +388,18 @@ fn probe_dir_writable(dir: &Path) -> Result<(), String> {
             .write(true)
             .create_new(true)
             .open(&probe)
-            .map_err(|e| format!("测试版数据目录不可写：{e}"))?;
+            .map_err(|e| format!("目标目录不可写：{e}"))?;
         f.write_all(b"ok")
             .and_then(|_| f.sync_all())
-            .map_err(|e| format!("测试版数据目录写入校验失败：{e}"))?;
+            .map_err(|e| format!("目标目录写入校验失败：{e}"))?;
         Ok(())
     })();
     let _ = std::fs::remove_file(&probe);
     res
+}
+
+fn probe_dir_writable(dir: &Path) -> Result<(), String> {
+    probe_dir_writable_inner(dir, true)
 }
 
 /// 严格校验数据根归属于原生测试版，绝不仅依赖目录名黑名单：
@@ -1055,6 +1062,7 @@ fn migrate_test_data_root_impl(
         return Ok(MigrationOutcome {
             status: load_data_root_status(&canon_default, &canon_default),
             backup_dir: None,
+            cleanup_warnings: Vec::new(),
         });
     }
 
@@ -1109,6 +1117,12 @@ fn migrate_test_data_root_impl(
     let canon_target = std::fs::canonicalize(&target)
         .map(strip_verbatim)
         .map_err(|e| format!("解析目标目录真实路径失败：{e}"))?;
+    if let Err(err) = probe_dir_writable_inner(&canon_target, false) {
+        if !target_existed {
+            let _ = std::fs::remove_dir(&canon_target);
+        }
+        return Err(err);
+    }
 
     let mut txn = MigrationTxn {
         target_dir: canon_target.clone(),
@@ -1259,6 +1273,7 @@ fn migrate_test_data_root_impl(
         crate::dlog!("[data-root] 原目录已撤权，清理 MCP 快照失败：{err}");
     }
     // 校验复制与指针提交均成功后，清理源目录中已迁出的白名单数据，避免数 GB 模型/录音双份滞留旧盘。
+    let mut cleanup_warnings = Vec::new();
     for dir in MIGRATABLE_DIRS {
         let src = canon_active.join(dir);
         if let Ok(meta) = std::fs::symlink_metadata(&src)
@@ -1267,6 +1282,7 @@ fn migrate_test_data_root_impl(
             && let Err(err) = std::fs::remove_dir_all(&src)
         {
             crate::dlog!("[data-root] 清理已迁移源目录 {dir} 失败：{err}");
+            cleanup_warnings.push(format!("{dir}（{err}）"));
         }
     }
     for file in MIGRATABLE_FILES {
@@ -1277,6 +1293,7 @@ fn migrate_test_data_root_impl(
             && let Err(err) = std::fs::remove_file(&src)
         {
             crate::dlog!("[data-root] 清理已迁移源文件 {file} 失败：{err}");
+            cleanup_warnings.push(format!("{file}（{err}）"));
         }
     }
     let is_custom = !path_eq(&canon_target, &canon_default);
@@ -1292,6 +1309,7 @@ fn migrate_test_data_root_impl(
             fallback_notice: None,
         },
         backup_dir: txn.backup_root,
+        cleanup_warnings,
     })
 }
 
@@ -1531,11 +1549,20 @@ fn append_log_line(root: &Path, file_name: &str, line: &str) {
         redact_diag_line(line)
     };
     let path = dir.join(file_name);
-    if let Ok(mut f) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
     {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+        opts.mode(0o600);
+    }
+    if let Ok(mut f) = opts.open(&path) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        }
         let _ = writeln!(f, "{sanitized}");
     }
 }
@@ -1809,45 +1836,150 @@ pub(crate) fn format_diagnostic_summary(
     } else {
         format!("{} (local)", prefs.selection.local_polish.label())
     };
-    let (memory_gb, unified_memory) = crate::engine::residency::hardware_memory_gb();
-    let mem_desc = match (memory_gb, unified_memory) {
-        (Some(gb), true) => format!("{gb:.1} GB unified"),
-        (Some(gb), false) => format!("{gb:.1} GB VRAM"),
-        (None, _) => "CPU / unknown VRAM".to_owned(),
+    let (mem_mb, mem_avail_mb, gpu_name, gpu_mb, gpu_avail_mb, unified_memory) =
+        crate::engine::residency::resource_snapshot_for_diag();
+    let gpu_desc = match (&gpu_name, gpu_mb) {
+        (Some(name), total) if total > 0 => {
+            let avail_note = gpu_avail_mb
+                .map(|a| format!("，当前可用 {a} MB"))
+                .unwrap_or_default();
+            if unified_memory {
+                format!("{name}（统一内存显卡上限 {total} MB{avail_note}）")
+            } else {
+                format!("{name}（显存 {total} MB{avail_note}）")
+            }
+        }
+        (Some(name), _) => name.clone(),
+        _ => "未检测到独立显卡".to_owned(),
     };
+    let mem_avail_note = mem_avail_mb
+        .map(|a| format!("（当前可用 {a} MB）"))
+        .unwrap_or_default();
     let mut lines = vec![
-        "SayIt Diagnostics Summary (NSH Beta · Redacted)".to_owned(),
-        format!("App: sayit-nsh (beta) v{}", app_version()),
-        format!("Platform: {} / {}", std::env::consts::OS, std::env::consts::ARCH),
-        format!("Hardware: {mem_desc}"),
+        "### SayIt 诊断摘要 (NSH Beta · Redacted)".to_owned(),
         format!(
-            "Layout: {} · Execution: {:?}",
+            "- **版本 / 系统**：v{} (`{}` / `{}`)",
+            app_version(),
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        ),
+        format!("- **硬件**：{gpu_desc}｜内存 {mem_mb} MB{mem_avail_note}"),
+        format!(
+            "- **界面 / 运行模式**：{} · {:?}",
             if prefs.pro { "pro" } else { "simple" },
             prefs.execution
         ),
-        format!("Dictation ASR: {asr_route}"),
-        format!("Resident Models: [{}]", crate::engine::residency::ready_models()),
         format!(
-            "Dictation Polish: {polish_route} (minChars={})",
+            "- **听写配置**：识别模型 `{asr_route}`｜智能润色 `{polish_route}` (minChars={})",
             prefs.polish_min_chars
         ),
         format!(
-            "Verbose Logging: {} · Custom Providers: {} · Extensions: {}",
+            "- **扩展与日志**：Verbose Logging={} · Custom Providers={} · Extensions={}",
             prefs.diagnostics_verbose,
             prefs.custom_providers.len(),
             prefs.extensions.len()
         ),
     ];
+    let statuses = crate::engine::residency::status_snapshot();
+    let installed = crate::engine::Models::detect(prefs);
+    let mut active_models = Vec::new();
+    for pack in crate::packs::Pack::ALL {
+        let mode = pack.mode(prefs);
+        if mode == crate::application::LocalModelMode::Off {
+            continue;
+        }
+        let m = pack.manifest();
+        let mode_label = match mode {
+            crate::application::LocalModelMode::Pinned => "常驻",
+            crate::application::LocalModelMode::OnDemand => "按需",
+            crate::application::LocalModelMode::Off => "停用",
+        };
+        let state_label = statuses
+            .iter()
+            .find(|(p, _)| *p == pack)
+            .map(|(_, st)| match st {
+                crate::engine::residency::Status::Ready => {
+                    if mode == crate::application::LocalModelMode::OnDemand {
+                        "自动待命/loaded"
+                    } else {
+                        "loaded"
+                    }
+                }
+                crate::engine::residency::Status::Loading => "loading",
+                crate::engine::residency::Status::Failed => "failed",
+                crate::engine::residency::Status::Yielded => "已暂让显存/yielded",
+                crate::engine::residency::Status::Waiting => "waiting",
+            })
+            .unwrap_or("unloaded");
+        let pack_state = if match pack {
+            crate::packs::Pack::Speech(m) => installed.has(m),
+            crate::packs::Pack::Punctuation => installed.punctuation,
+            crate::packs::Pack::Text(m) => {
+                installed.polish[m as usize] != crate::engine::Model::Missing
+            }
+        } {
+            "installed"
+        } else {
+            "missing"
+        };
+        active_models.push(format!(
+            "  - `{}`：{mode_label}（{state_label}，文件：{pack_state}）",
+            m.id
+        ));
+    }
+    if !active_models.is_empty() {
+        lines.push("- **本地模型状态**：".to_owned());
+        lines.extend(active_models);
+    }
     if let Some(stat) = asr_stat {
         lines.push(format!(
-            "Last Local ASR Load: model={}, backend={}, device={}, load={}ms, warmup={}ms",
+            "- **本地识别最近加载**：`{}`｜设备 `{}`（GPU={}）｜加载耗时 {} ms，预热 {} ms",
             stat.model_name,
-            if stat.on_gpu { "gpu" } else { "cpu" },
             crate::engine::redact_paths(&stat.device_name),
+            stat.on_gpu,
             stat.load_model_ms,
             stat.warmup_ms
         ));
     }
+    if let Some(load) = crate::engine::last_local_llm_load_stat() {
+        let mem_note = if load.gpu_total_mb > 0 {
+            format!("，加载后显存余量 {}/{} MB", load.gpu_free_mb, load.gpu_total_mb)
+        } else {
+            String::new()
+        };
+        lines.push(format!(
+            "- **本地润色最近加载**：`{}`｜设备 `{}`（GPU={}{mem_note}）｜加载耗时 {} ms",
+            load.model_name,
+            crate::engine::redact_paths(&load.device_name),
+            load.on_gpu,
+            load.load_ms
+        ));
+    }
+    let llm_runs = crate::engine::recent_local_llm_runs();
+    if !llm_runs.is_empty() {
+        let count = llm_runs.len();
+        let avg_gen = llm_runs.iter().map(|r| r.generate_ms).sum::<f64>() / count as f64;
+        let tps_vals: Vec<f64> = llm_runs.iter().filter_map(|r| r.tokens_per_sec).collect();
+        let tps_note = if tps_vals.is_empty() {
+            String::new()
+        } else {
+            let avg_tps = tps_vals.iter().sum::<f64>() / tps_vals.len() as f64;
+            format!("（约 {avg_tps:.1} tok/s）")
+        };
+        if let Some(latest) = llm_runs.last() {
+            lines.push(format!(
+                "- **本地润色近期推理**（最近 {count} 次）：平均生成 {:.0} ms{tps_note}；最近一次 prompt {:.0} ms（评估 {}/{} tokens）+ generate {:.0} ms（{} tokens / {} 次前向）",
+                avg_gen,
+                latest.prompt_ms.round(),
+                latest.prompt_evaluated,
+                latest.prompt_tokens,
+                latest.generate_ms.round(),
+                latest.output_tokens,
+                latest.forward_passes,
+            ));
+        }
+    }
+    lines.push("> 以上摘要仅包含软硬件配置与纯数字性能数据，不含任何用户输入内容、热词、屏幕文字、密钥或本机用户名路径。".to_owned());
     lines.join("\n")
 }
 
@@ -1894,14 +2026,86 @@ pub fn export_diagnostic_bundle_dialog(
         let summary =
             format_diagnostic_summary(p, crate::engine::last_local_asr_stat().as_ref());
         let (memory_gb, unified_memory) = crate::engine::residency::hardware_memory_gb();
+        let (mem_mb, mem_avail_mb, gpu_name, gpu_mb, gpu_avail_mb, _) =
+            crate::engine::residency::resource_snapshot_for_diag();
+        let llm_load = crate::engine::last_local_llm_load_stat().map(|l| {
+            serde_json::json!({
+                "modelName": l.model_name,
+                "gpu": l.on_gpu,
+                "gpuDevice": crate::engine::redact_paths(&l.device_name),
+                "loadMs": l.load_ms,
+                "gpuTotalMb": l.gpu_total_mb,
+                "gpuFreeMb": l.gpu_free_mb,
+            })
+        });
+        let llm_runs: Vec<serde_json::Value> = crate::engine::recent_local_llm_runs()
+            .into_iter()
+            .map(|r| {
+                serde_json::json!({
+                    "promptMs": r.prompt_ms,
+                    "promptEvaluated": r.prompt_evaluated,
+                    "promptTokens": r.prompt_tokens,
+                    "generateMs": r.generate_ms,
+                    "outputTokens": r.output_tokens,
+                    "forwardPasses": r.forward_passes,
+                    "tokensPerSec": r.tokens_per_sec,
+                })
+            })
+            .collect();
+        let statuses = crate::engine::residency::status_snapshot();
+        let installed = crate::engine::Models::detect(p);
+        let local_models: Vec<serde_json::Value> = crate::packs::Pack::ALL
+            .into_iter()
+            .map(|pack| {
+                let m = pack.manifest();
+                let mode = match pack.mode(p) {
+                    crate::application::LocalModelMode::Pinned => "pinned",
+                    crate::application::LocalModelMode::OnDemand => "on_demand",
+                    crate::application::LocalModelMode::Off => "off",
+                };
+                let state = statuses
+                    .iter()
+                    .find(|(pk, _)| *pk == pack)
+                    .map(|(_, st)| match st {
+                        crate::engine::residency::Status::Ready => "loaded",
+                        crate::engine::residency::Status::Loading => "loading",
+                        crate::engine::residency::Status::Failed => "failed",
+                        crate::engine::residency::Status::Yielded => "yielded",
+                        crate::engine::residency::Status::Waiting => "waiting",
+                    })
+                    .unwrap_or("unloaded");
+                serde_json::json!({
+                    "pluginId": m.id,
+                    "mode": mode,
+                    "residencyState": state,
+                    "packState": if match pack {
+                        crate::packs::Pack::Speech(m) => installed.has(m),
+                        crate::packs::Pack::Punctuation => installed.punctuation,
+                        crate::packs::Pack::Text(m) => {
+                            installed.polish[m as usize] != crate::engine::Model::Missing
+                        }
+                    } { "installed" } else { "missing" },
+                })
+            })
+            .collect();
         let summary_json = serde_json::json!({
             "app": "sayit-nsh",
             "version": app_version(),
             "os": std::env::consts::OS,
             "arch": std::env::consts::ARCH,
             "memoryGb": memory_gb,
+            "memoryMb": mem_mb,
+            "memoryAvailableMb": mem_avail_mb,
+            "gpuName": gpu_name,
+            "gpuMemoryMb": gpu_mb,
+            "gpuAvailableMb": gpu_avail_mb,
             "unifiedMemory": unified_memory,
             "residentModels": crate::engine::residency::ready_models(),
+            "localModels": local_models,
+            "localLlm": {
+                "lastLoad": llm_load,
+                "recentRuns": llm_runs,
+            },
             "text": summary,
         });
         let config_json = serde_json::json!({
@@ -1945,18 +2149,28 @@ pub fn export_diagnostic_bundle_dialog(
             return;
         };
         let root = effective_data_dir();
-        if let Some(root_dir) = root.as_deref() {
-            let dest_canon = canonical_or_lexical(&dest);
-            let root_canon = canonical_or_lexical(root_dir);
-            if dest_canon.starts_with(&root_canon) {
-                let err = "请将诊断包保存到数据目录之外的位置，避免把日志递归打包。".to_owned();
-                if let Some(sig) = feedback {
-                    sig.try_set(err);
-                } else {
-                    s.message.try_set(err);
-                }
-                return;
+        let default_dir = nsh_core::element::data_dir();
+        let dest_canon = canonical_or_lexical(&dest);
+        let restricted_dirs: Vec<PathBuf> = [
+            root.clone(),
+            default_dir.clone(),
+            root.as_ref().map(|d| d.join(LOGS_DIR)),
+            default_dir.as_ref().map(|d| d.join(LOGS_DIR)),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        if restricted_dirs.iter().any(|dir| {
+            let canon = canonical_or_lexical(dir);
+            path_eq(&dest_canon, &canon) || path_is_inside(&dest_canon, &canon)
+        }) {
+            let err = "诊断包不能导出到应用内部数据或日志目录。".to_owned();
+            if let Some(sig) = feedback {
+                sig.try_set(err);
+            } else {
+                s.message.try_set(err);
             }
+            return;
         }
         let res = nsh_core::element::blocking(move || {
             let bytes = build_diagnostic_bundle_full(
@@ -2642,6 +2856,16 @@ pub fn data_dir_dialog(
                                     if let Some(v) = s.data_root_rev.try_get() {
                                         let _ = s.data_root_rev.try_set(v.wrapping_add(1));
                                     }
+                                    let prefs_now = s.prefs.get_untracked();
+                                    let _ = s.installed.try_set(engine::Models::detect(&prefs_now));
+                                    s.plugins.rescan();
+                                    s.downloads.refresh_extra();
+                                    if !outcome.cleanup_warnings.is_empty() {
+                                        s.message.try_set(format!(
+                                            "数据目录已切换，但旧目录部分文件未能清理（{}），可稍后手动删除。",
+                                            outcome.cleanup_warnings.join("、")
+                                        ));
+                                    }
                                     close();
                                 }
                                 Err(err) => {
@@ -2782,15 +3006,25 @@ pub fn data_root_section(s: Studio) -> View {
                     let prefs_now = s.prefs.get_untracked();
                     let _ = s.installed.try_set(engine::Models::detect(&prefs_now));
                     s.plugins.rescan();
-                    is_error.try_set(false);
-                    if let Some(backup) = outcome.backup_dir {
-                        message.try_set(format!(
+                    s.downloads.refresh_extra();
+                    let mut note = if let Some(backup) = outcome.backup_dir {
+                        format!(
                             "测试版数据目录已切换并立即生效；默认目录中原有的同名旧文件已安全备份至 {}",
                             backup.file_name().unwrap_or_default().to_string_lossy()
+                        )
+                    } else {
+                        "测试版数据目录已切换并立即生效。".into()
+                    };
+                    if !outcome.cleanup_warnings.is_empty() {
+                        is_error.try_set(true);
+                        note.push_str(&format!(
+                            "（但旧目录部分文件未能清理：{}，可稍后手动删除）",
+                            outcome.cleanup_warnings.join("、")
                         ));
                     } else {
-                        message.try_set("测试版数据目录已切换并立即生效。".into());
+                        is_error.try_set(false);
                     }
+                    message.try_set(note);
                 }
                 Err(err) => {
                     is_error.try_set(true);
@@ -2853,7 +3087,7 @@ pub fn data_root_section(s: Studio) -> View {
                             )),
                     )
                     .tooltip(line(
-                        "测试版模型包、提示音、录音、日志与 MCP 配置保存在独立文件夹中，与正式版完全隔离；本地偏好、历史记录、插件包与加密凭据留在测试版默认私有目录。",
+                        "测试版模型包、历史记录、插件包、提示音、录音、日志与 MCP 配置保存在独立文件夹中，与正式版完全隔离；本地偏好设置与加密凭据留在测试版默认私有目录。",
                         12.,
                         t.fg,
                     )),
@@ -4455,7 +4689,7 @@ fn danger_button(label: &'static str, click: impl Fn() + 'static) -> View {
 pub fn diagnostics_panel(s: Studio) -> View {
     let t = theme();
     let doc = s.document(Page::Dictation);
-    let include_content = signal(false);
+    let include_content = s.diag_include_content;
     let tick = signal(0u64);
     let timer_gen = stored(0u64);
 
@@ -4809,11 +5043,13 @@ pub(crate) fn context_debug_window(s: Studio) -> AnyElement {
                 let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
                 crate::context::set_context_debug_hotkey_tx(Some(tx));
                 #[cfg(target_os = "macos")]
-                let _ = desk::register_global_shortcut("ctrl+shift+f8", move || {
+                if let Err(err) = desk::register_global_shortcut("ctrl+shift+f8", move || {
                     if !s.exiting.get() && s.recording_key.get_untracked().is_none() {
                         let _ = crate::context::try_trigger_context_debug_hotkey();
                     }
-                });
+                }) {
+                    cap_error.set(format!("快捷键抓拍注册失败：{err}"));
+                }
                 spawn(async move {
                     while rx.recv().await.is_some() {
                         run_capture(0);
@@ -4851,20 +5087,25 @@ pub(crate) fn context_debug_window(s: Studio) -> AnyElement {
                 }
             })
             .content(move || {
-                let wt = theme();
-                let ocr_opts = s.prefs.with(|p| {
-                    let mut opts = vec![
-                        (String::new(), "跟随全局设置".to_owned()),
-                        ("__builtin__".to_owned(), crate::ocr::LABEL.to_owned()),
-                    ];
-                    for c in p.ocr_plugins() {
-                        opts.push((c.id, c.label));
-                    }
-                    opts
-                });
-                let ocr_opts_stored = stored(ocr_opts);
-                let side_vals: [u32; 5] = [1600, 2200, 2800, 3400, 4000];
-                view()
+                dynamic(move || {
+                    let loc = crate::i18n::resolve(&s.prefs.with(|p| p.ui_locale.clone()));
+                    crate::i18n::set_active(loc);
+                    let colors = s.prefs.with(|p| p.colors);
+                    nsh_core::element::provide_context(Theme::resolve(colors, dark()));
+                    let wt = theme();
+                    let ocr_opts = s.prefs.with(|p| {
+                        let mut opts = vec![
+                            (String::new(), "跟随全局设置".to_owned()),
+                            ("__builtin__".to_owned(), crate::ocr::LABEL.to_owned()),
+                        ];
+                        for c in p.ocr_plugins() {
+                            opts.push((c.id, c.label));
+                        }
+                        opts
+                    });
+                    let ocr_opts_stored = stored(ocr_opts);
+                    let side_vals: [u32; 5] = [1600, 2200, 2800, 3400, 4000];
+                    view()
                     .flex_1()
                     .flex_col()
                     .p(px(16.))
@@ -5030,10 +5271,12 @@ pub(crate) fn context_debug_window(s: Studio) -> AnyElement {
                                                 .text_color(rgb(wt.fg)),
                                         )
                                 };
-                                let status_label = if data.status.is_empty() {
-                                    "captured"
-                                } else {
-                                    &data.status
+                                let status_label = match data.status.as_str() {
+                                    "" | "captured" => "已抓拍",
+                                    "blocked" => "隐私已拦截",
+                                    "sensitive" => "敏感保护已拦截",
+                                    "disabled" => "未启用",
+                                    other => other,
                                 };
                                 let dims = if data.screenshot_width > 0
                                     && data.screenshot_height > 0
@@ -5077,7 +5320,7 @@ pub(crate) fn context_debug_window(s: Studio) -> AnyElement {
                                             &data.window_title
                                         },
                                         crate::i18n::t("状态"),
-                                        status_label,
+                                        crate::i18n::t(status_label),
                                         crate::i18n::t("结果"),
                                         trunc_label,
                                         crate::i18n::t("模式"),
@@ -5091,7 +5334,7 @@ pub(crate) fn context_debug_window(s: Studio) -> AnyElement {
                                             &data.ocr_model
                                         },
                                         crate::i18n::t("截图尺寸"),
-                                        dims,
+                                        crate::i18n::t(&dims),
                                         data.total_ms,
                                         data.uia_ms,
                                         crate::i18n::t("截图"),
@@ -5186,6 +5429,8 @@ pub(crate) fn context_debug_window(s: Studio) -> AnyElement {
                                 panel
                             }))),
                     )
+                    .into_element()
+                })
             })
             .into_element()
     })
@@ -5245,7 +5490,7 @@ pub fn clear_logs_dialog(s: Studio) -> View {
                     if let Some(root) = effective_data_dir() {
                         match clear_diagnostic_logs(&root) {
                             Ok(_) => {
-                                s.content_diag_until.set(None);
+                                s.diag_include_content.set(false);
                                 s.diag_log.set(Vec::new());
                                 s.message.set("诊断日志已清空".into());
                             }
@@ -5347,8 +5592,15 @@ pub fn reset_data_dialog(s: Studio) -> View {
                                         s.plugins.refresh_catalog(s);
                                         s.downloads.refresh_extra();
                                         s.installed.set(models);
-                                        s.developer.set(false);
+                                        let keep_dev = cfg!(debug_assertions);
+                                        s.developer.set(keep_dev);
+                                        s.tools.deactivate_dev_mode();
+                                        s.tools.clear();
+                                        if keep_dev {
+                                            s.tools.activate_dev_mode();
+                                        }
                                         s.diag_log.set(Vec::new());
+                                        s.diag_include_content.set(false);
                                         s.content_diag_until.set(None);
                                         s.update_check.set(UpdateSnapshot::default());
                                         s.lexicon.proposal.set(None);
@@ -5922,9 +6174,9 @@ mod tests {
             warmup_ms: 180,
         };
         let summary = format_diagnostic_summary(&prefs, Some(&stat));
-        assert!(summary.contains("SayIt Diagnostics Summary"));
+        assert!(summary.contains("SayIt 诊断摘要"));
         assert!(summary.contains("Qwen3-ASR-0.6B"));
-        assert!(summary.contains("load=420ms, warmup=180ms"));
+        assert!(summary.contains("加载耗时 420 ms，预热 180 ms"));
         assert!(summary.contains(r"C:\Users\<user>\driver"));
         assert!(!summary.contains("SECRET_HOTWORD_XYZ"));
         assert!(!summary.contains("SECRET_CONTEXT_ABC"));

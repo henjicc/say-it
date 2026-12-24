@@ -873,6 +873,12 @@ impl Preferences {
                             .into_iter()
                             .next()
                             .map(|m| m.id.clone())
+                            .or_else(|| {
+                                self.custom_asr_choices(usage)
+                                    .into_iter()
+                                    .next()
+                                    .map(|c| c.id)
+                            })
                             .or_else(|| self.plugin_choices(Some(usage)).next().map(|p| p.id));
                         if let Some(id) = picked {
                             self.selection.online_asr.insert(usage, id);
@@ -1493,6 +1499,7 @@ pub async fn request_with_cancel(
             service.thinking.clone().unwrap_or_default()
         };
         let req = engine::cloud::wire::AcpPromptRequest {
+            request_id: uuid::Uuid::new_v4().to_string(),
             profile,
             system_prompt: system,
             user_prompt: payload.to_owned(),
@@ -1545,6 +1552,7 @@ pub(crate) async fn complete_for_dictation(
     if service.endpoint.starts_with("acp:") {
         let profile = acp_wire_profile(p, service)?;
         let req = engine::cloud::wire::AcpPromptRequest {
+            request_id: uuid::Uuid::new_v4().to_string(),
             profile,
             system_prompt: system.to_owned(),
             user_prompt: text.to_owned(),
@@ -1951,15 +1959,37 @@ pub(crate) async fn chat_with_full_options(
         let ws_opt = workspace_id.map(str::to_owned);
         async move {
             let client = client.map_err(|e| (e, false))?;
+            let model_effort = openai_model_effort(service.thinking.as_deref());
+            let active_effort = stream.and_then(|e| e.effort()).or(model_effort);
+            let explicitly_off = stream == Some(Thinking::Off)
+                || service.thinking.as_deref().map(str::trim) == Some("zero");
+            let thinking_budget = |eff: &str| -> u32 {
+                match eff {
+                    "low" => 2048,
+                    "medium" => 8192,
+                    "high" => 16384,
+                    "xhigh" | "max" => 32768,
+                    _ => 8192,
+                }
+            };
             let req_builder = if is_anthropic_messages(&url) {
                 let user_content = build_user_content_anthropic(text, images);
                 let mut request = serde_json::json!({
                     "model": service.model,
                     "max_tokens": 4096,
-                    "temperature": DEFAULT_LLM_TEMPERATURE,
                     "system": system,
                     "messages": [{"role": "user", "content": user_content}]
                 });
+                if let Some(eff) = active_effort.filter(|_| !explicitly_off) {
+                    let budget = thinking_budget(eff);
+                    request["thinking"] = serde_json::json!({
+                        "type": "enabled",
+                        "budget_tokens": budget
+                    });
+                    request["max_tokens"] = (budget + 4096).into();
+                } else {
+                    request["temperature"] = DEFAULT_LLM_TEMPERATURE.into();
+                }
                 if stream.is_some() {
                     request["stream"] = true.into();
                 }
@@ -1987,10 +2017,66 @@ pub(crate) async fn chat_with_full_options(
                         }));
                     }
                 }
+                let mut gen_cfg = serde_json::json!({ "temperature": DEFAULT_LLM_TEMPERATURE });
+                let raw_model = service.model.trim().to_ascii_lowercase();
+                let norm_model = raw_model
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(&raw_model)
+                    .strip_prefix("models/")
+                    .unwrap_or(&raw_model);
+                let is_legacy_gemini25 = norm_model.starts_with("gemini-2.5-");
+                if is_legacy_gemini25 {
+                    if explicitly_off {
+                        let budget = if norm_model.starts_with("gemini-2.5-pro") {
+                            1024
+                        } else {
+                            0
+                        };
+                        gen_cfg["thinkingConfig"] = serde_json::json!({
+                            "thinkingBudget": budget,
+                            "includeThoughts": false
+                        });
+                    } else if let Some(eff) = active_effort {
+                        let budget = match eff {
+                            "low" => 2048,
+                            "medium" => 8192,
+                            "high" => 24576,
+                            "xhigh" | "max" => 32768,
+                            _ => 8192,
+                        };
+                        gen_cfg["thinkingConfig"] = serde_json::json!({
+                            "thinkingBudget": budget,
+                            "includeThoughts": true
+                        });
+                    }
+                } else if explicitly_off {
+                    let supports_minimal = norm_model.starts_with("gemini-3.5-flash-lite")
+                        || norm_model.starts_with("gemini-3.1-flash-lite")
+                        || norm_model.starts_with("gemini-3.6-flash")
+                        || norm_model.starts_with("gemini-3-flash")
+                        || norm_model.starts_with("gemini-robotics-er-2");
+                    gen_cfg["thinkingConfig"] = serde_json::json!({
+                        "thinkingLevel": if supports_minimal { "minimal" } else { "low" },
+                        "includeThoughts": false
+                    });
+                } else if let Some(eff) = active_effort {
+                    let supports_xhigh = norm_model.starts_with("gemini-4-neon")
+                        || norm_model.starts_with("gemini-4-hydrogen");
+                    let level = if matches!(eff, "xhigh" | "max") {
+                        if supports_xhigh { "xhigh" } else { "high" }
+                    } else {
+                        eff
+                    };
+                    gen_cfg["thinkingConfig"] = serde_json::json!({
+                        "thinkingLevel": level,
+                        "includeThoughts": true
+                    });
+                }
                 let mut request = serde_json::json!({
                     "system_instruction": { "parts": [{ "text": system }] },
                     "contents": [{ "role": "user", "parts": parts }],
-                    "generationConfig": { "temperature": DEFAULT_LLM_TEMPERATURE }
+                    "generationConfig": gen_cfg
                 });
                 if web_search {
                     request["tools"] = serde_json::json!([{ "google_search": {} }]);
@@ -2020,42 +2106,192 @@ pub(crate) async fn chat_with_full_options(
                     "model": service.model,
                     "messages": [{"role": "system", "content": system}, {"role": "user", "content": user_content}]
                 });
-                let model_effort = openai_model_effort(service.thinking.as_deref());
-                let active_effort = stream.and_then(|e| e.effort()).or(model_effort);
-                if active_effort.is_none() || stream == Some(Thinking::Off) {
+                let pick_effort = |eff: &str, supported: &[&'static str]| -> &'static str {
+                    const SCALE: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+                    let target = SCALE.iter().position(|&e| e == eff).unwrap_or(1);
+                    let mut picked = supported[0];
+                    for &cand in supported {
+                        let rank = SCALE.iter().position(|&e| e == cand).unwrap_or(0);
+                        if rank <= target {
+                            picked = cand;
+                        }
+                    }
+                    picked
+                };
+                let model_lc = service.model.trim().to_ascii_lowercase();
+                let thinking_on = active_effort.is_some() && !explicitly_off;
+                let eff = active_effort.unwrap_or("high");
+                // 对齐 @henjicc/ai-sdk providerReasoningRequest.js 的各厂商 Chat 思考参数契约。
+                if !thinking_on && !matches!(adapter, "mimo" if active_effort.is_some()) {
                     request["temperature"] = DEFAULT_LLM_TEMPERATURE.into();
-                    if adapter == "bailian" {
-                        request["enable_thinking"] = false.into();
+                }
+                match adapter {
+                    "mimo" => {
+                        request["thinking"] = serde_json::json!({
+                            "type": if thinking_on { "enabled" } else { "disabled" }
+                        });
+                        if thinking_on {
+                            if let Some(obj) = request.as_object_mut() {
+                                obj.remove("temperature");
+                            }
+                        }
+                    }
+                    "deepseek" => {
+                        if thinking_on {
+                            let mapped = match eff {
+                                "low" => "low",
+                                "max" => "max",
+                                _ => "high",
+                            };
+                            request["thinking"] = serde_json::json!({ "type": "enabled" });
+                            request["reasoning_effort"] = mapped.into();
+                        } else {
+                            request["thinking"] = serde_json::json!({ "type": "disabled" });
+                        }
+                    }
+                    "bigmodel" => {
+                        // GLM-5.3 传 thinking.type="disabled" 会 400，关闭时整段省略。
+                        if thinking_on {
+                            request["thinking"] = serde_json::json!({ "type": "enabled" });
+                            request["reasoning_effort"] =
+                                pick_effort(eff, &["low", "high", "max"]).into();
+                        }
+                    }
+                    "volcengine" => {
+                        if thinking_on {
+                            request["thinking"] = serde_json::json!({ "type": "enabled" });
+                            request["reasoning_effort"] =
+                                pick_effort(eff, &["low", "medium", "high", "xhigh", "max"]).into();
+                        } else {
+                            request["thinking"] = serde_json::json!({ "type": "disabled" });
+                        }
+                    }
+                    "bailian" => {
+                        if model_lc == "minimax/minimax-m4" {
+                            request["reasoning_effort"] = if thinking_on {
+                                pick_effort(eff, &["low", "medium", "high", "xhigh", "max"])
+                            } else {
+                                "low"
+                            }
+                            .into();
+                        } else {
+                            request["enable_thinking"] = thinking_on.into();
+                            if thinking_on
+                                && (model_lc.starts_with("qwen4-")
+                                    || model_lc.starts_with("qwen3.8-omni-flash"))
+                            {
+                                request["reasoning_effort"] =
+                                    pick_effort(eff, &["low", "high", "xhigh"]).into();
+                            }
+                        }
+                    }
+                    "siliconflow" => {
+                        request["enable_thinking"] = thinking_on.into();
+                        if thinking_on
+                            && matches!(
+                                model_lc.as_str(),
+                                "deepseek-ai/deepseek-v4-flash"
+                                    | "pro/deepseek-ai/deepseek-v4"
+                                    | "pro/zai-org/glm-5.2"
+                            )
+                        {
+                            request["reasoning_effort"] =
+                                if matches!(eff, "xhigh" | "max") { "max" } else { "high" }.into();
+                        }
+                    }
+                    "kimi" => {
+                        if model_lc == "kimi-k3" || model_lc.starts_with("kimi-k3.1-pro") {
+                            request["reasoning_effort"] = if thinking_on {
+                                pick_effort(eff, &["low", "high", "max"])
+                            } else {
+                                "low"
+                            }
+                            .into();
+                        }
+                    }
+                    "minimax" => {
+                        if matches!(
+                            model_lc.as_str(),
+                            "minimax-internal-model" | "minimax-m4" | "minimax-m3.1-flash"
+                        ) {
+                            request["reasoning_effort"] = if thinking_on {
+                                pick_effort(eff, &["low", "medium", "high", "xhigh", "max"])
+                            } else {
+                                "low"
+                            }
+                            .into();
+                        } else if thinking_on {
+                            request["reasoning_effort"] = eff.into();
+                        }
+                    }
+                    "groq" => {
+                        if thinking_on {
+                            request["reasoning_effort"] =
+                                pick_effort(eff, &["low", "medium", "high"]).into();
+                            request["include_reasoning"] = true.into();
+                        } else if model_lc == "qwen/qwen3.8-27b" {
+                            request["reasoning_effort"] = "none".into();
+                        } else {
+                            request["include_reasoning"] = false.into();
+                        }
+                    }
+                    _ => {
+                        if thinking_on {
+                            request["reasoning_effort"] = eff.into();
+                        }
                     }
                 }
                 if web_search {
+                    // 对齐 @henjicc/ai-sdk providerProtocolCore.js 的 Chat 端点联网搜索契约。
                     match adapter {
-                        "bailian" => request["enable_search"] = true.into(),
+                        "bailian"
+                            if model_lc.starts_with("qwen")
+                                || model_lc.starts_with("deepseek") =>
+                        {
+                            request["enable_search"] = true.into();
+                        }
+                        "deepseek"
+                            if matches!(
+                                model_lc.as_str(),
+                                "deepseek-flash"
+                                    | "deepseek-v4-flash"
+                                    | "deepseek-v4-flash-vision-exp"
+                            ) =>
+                        {
+                            request["tools"] = serde_json::json!([
+                                { "type": "deepseek_web_search" },
+                                { "type": "deepseek_read_url" }
+                            ]);
+                        }
                         "bigmodel" => {
                             request["tools"] = serde_json::json!([{
                                 "type": "web_search",
-                                "web_search": { "enable": true }
+                                "web_search": {
+                                    "enable": true,
+                                    "search_engine": "search_std"
+                                }
                             }]);
                         }
-                        "kimi" => {
-                            request["tools"] = serde_json::json!([{
-                                "type": "builtin_function",
-                                "function": { "name": "$web_search" }
-                            }]);
+                        "mimo" => {
+                            request["tools"] = serde_json::json!([{ "type": "web_search" }]);
+                        }
+                        "volcengine" | "openai" => {
+                            request["web_search_options"] = serde_json::json!({});
+                        }
+                        "open_router" => {
+                            request["plugins"] = serde_json::json!([{ "id": "web" }]);
                         }
                         _ => {}
                     }
                 }
-                if let Some(effort) = stream {
+                if stream.is_some() {
                     request["stream"] = true.into();
                     request["stream_options"] = serde_json::json!({"include_usage": true});
-                    if let Some(value) = effort.effort().or(model_effort) {
-                        request["reasoning_effort"] = value.into();
-                    }
-                } else if let Some(value) = model_effort {
-                    request["reasoning_effort"] = value.into();
                 }
-                let mut builder = client.post(url).bearer_auth(key_str);
+                let mut builder = client.post(url).bearer_auth(&key_str);
+                if adapter == "mimo" && !key_str.is_empty() {
+                    builder = builder.header("api-key", &key_str);
+                }
                 if adapter == "bailian"
                     && let Some(ws) = ws_opt
                         .as_deref()
@@ -2534,6 +2770,30 @@ pub fn form(s: Studio, height: Signal<f32>) -> View {
     };
 
     let submitting = signal(false);
+    let menu_place_up = signal(false);
+    let menu_cursor = signal(None::<usize>);
+    let toggle_service_menu = move || {
+        if menu_open.get_untracked() {
+            menu_open.set(false);
+            menu_cursor.set(None);
+            return;
+        }
+        menu_cursor.set(Some(preset_idx.get_untracked()));
+        menu_open.set(true);
+        spawn(async move {
+            if let (Some(rect), Some(win)) = (
+                menu_anchor.measure().await,
+                nsh_core::element::desktop::window_state(),
+            ) {
+                let below = (win.bounds.size.height.0
+                    - (rect.page.y.0 + rect.frame.size.height.0)
+                    - 16.)
+                    .max(0.);
+                let above = (rect.page.y.0 - 16.).max(0.);
+                menu_place_up.try_set(below < 240. && above > below);
+            }
+        });
+    };
     let can_submit = move || {
         if submitting.get() {
             return false;
@@ -2577,15 +2837,28 @@ pub fn form(s: Studio, height: Signal<f32>) -> View {
                             .gap(px(6.))
                             .child(line("服务", 12., t.muted).font_weight(FontWeight::MEDIUM))
                             .child(
-                                action("选择服务", move || menu_open.update(|v| *v = !*v))
+                                action("选择服务", toggle_service_menu)
                                     .element_ref(&menu_anchor)
+                                    .role(AccessibilityRole::Combobox)
+                                    .accessibility_state(move || AccessibilityState {
+                                        expanded: Some(menu_open.get()),
+                                        has_popup: true,
+                                        ..Default::default()
+                                    })
+                                    .on_key_down(move |e: &KeyEvent| {
+                                        if matches!(e.key.as_ref(), "ArrowDown" | "ArrowUp")
+                                            && !menu_open.get_untracked()
+                                        {
+                                            toggle_service_menu();
+                                        }
+                                    })
                                     .h(px(34.))
                                     .w_full()
                                     .px(px(10.))
                                     .rounded(px(6.))
                                     .border_1()
                                     .border_color(rgb(t.edge))
-                                    .bg(rgb(t.surface))
+                                    .bg(t.surface_bg())
                                     .justify_between()
                                     .child(
                                         view()
@@ -2597,21 +2870,85 @@ pub fn form(s: Studio, height: Signal<f32>) -> View {
                                             .child(crate::provider::brand(&brand_id, 16.))
                                             .child(line(preset.name, 13., t.fg).truncate()),
                                     )
-                                    .child(glyph("M6 9l6 6 6-6", t.muted, 14.)),
+                                    .child(
+                                        view()
+                                            .transition_transform()
+                                            .duration(duration(FAST))
+                                            .rotate(move || {
+                                                deg(if menu_open.get() { 180. } else { 0. })
+                                            })
+                                            .child(glyph("M6 9l6 6 6-6", t.muted, 14.)),
+                                    ),
                             )
                             .child(dynamic(move || {
                                 if !menu_open.get() || outgoing() {
                                     return view().into_element();
                                 }
+                                let count = CLOUD_PRESETS.len();
+                                for (key, forward) in [("down", true), ("up", false)] {
+                                    on_key_with(
+                                        key,
+                                        KeyOptions {
+                                            when: nsh_core::keymap::When::Always,
+                                            ..Default::default()
+                                        },
+                                        move |_| {
+                                            if !menu_open.get_untracked() || count == 0 {
+                                                return;
+                                            }
+                                            menu_cursor.update(|c| {
+                                                *c = Some(match (*c, forward) {
+                                                    (None, true) => 0,
+                                                    (None, false) => count - 1,
+                                                    (Some(i), true) => (i + 1) % count,
+                                                    (Some(i), false) => (i + count - 1) % count,
+                                                });
+                                            });
+                                        },
+                                    );
+                                }
+                                on_key_with(
+                                    "enter",
+                                    KeyOptions {
+                                        when: nsh_core::keymap::When::Always,
+                                        ..Default::default()
+                                    },
+                                    move |_| {
+                                        if !menu_open.get_untracked() {
+                                            return;
+                                        }
+                                        if let Some(i) = menu_cursor.get_untracked()
+                                            && i < count
+                                        {
+                                            preset_idx.set(i);
+                                            llm_name.set(String::new());
+                                            addr.set(String::new());
+                                            error.set(String::new());
+                                            menu_open.set(false);
+                                            menu_cursor.set(None);
+                                            menu_anchor.focus();
+                                        }
+                                    },
+                                );
+                                let up = menu_place_up.get();
                                 overlay()
                                     .anchor(&menu_anchor)
-                                    .placement(Placement::Bottom)
+                                    .placement(if up { Placement::Top } else { Placement::Bottom })
                                     .align(Align::Start)
                                     .offset(px(4.))
-                                    .on_cancel(move || menu_open.set(false))
-                                    .on_press_outside(move |_: &Point<Points>| menu_open.set(false))
+                                    .on_cancel(move || {
+                                        menu_open.set(false);
+                                        menu_cursor.set(None);
+                                        menu_anchor.focus();
+                                    })
+                                    .on_press_outside(move |_: &Point<Points>| {
+                                        menu_open.set(false);
+                                        menu_cursor.set(None);
+                                    })
                                     .child(
                                         view()
+                                            .role(AccessibilityRole::Listbox)
+                                            .label(crate::i18n::t("选择服务").into_owned())
                                             .w(px(340.))
                                             .max_h(px(280.))
                                             .rounded(px(8.))
@@ -2634,18 +2971,33 @@ pub fn form(s: Studio, height: Signal<f32>) -> View {
                                                                     addr.set(String::new());
                                                                     error.set(String::new());
                                                                     menu_open.set(false);
+                                                                    menu_cursor.set(None);
+                                                                    menu_anchor.focus();
                                                                 })
+                                                                .role(AccessibilityRole::Option)
+                                                                .accessibility_state(
+                                                                    AccessibilityState {
+                                                                        selected: active,
+                                                                        ..Default::default()
+                                                                    },
+                                                                )
                                                                 .h(px(32.))
                                                                 .w_full()
                                                                 .px(px(8.))
                                                                 .rounded(px(4.))
                                                                 .justify_start()
                                                                 .gap(px(8.))
-                                                                .bg(rgb(if active {
-                                                                    t.soft
-                                                                } else {
-                                                                    t.overlay
-                                                                }))
+                                                                .bg(move || {
+                                                                    rgb(if active {
+                                                                        t.soft
+                                                                    } else if menu_cursor.get()
+                                                                        == Some(i)
+                                                                    {
+                                                                        t.hover
+                                                                    } else {
+                                                                        t.overlay
+                                                                    })
+                                                                })
                                                                 .hover(move |v| v.bg(rgb(t.hover)))
                                                                 .child(crate::provider::brand(
                                                                     &icon_key, 15.,
