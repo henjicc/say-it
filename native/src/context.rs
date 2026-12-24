@@ -100,11 +100,16 @@ impl Preferences {
     }
 
     pub(crate) fn permits_window_ocr(&self, app: &str) -> bool {
+        self.permits_window_ocr_any(&[app])
+    }
+
+    pub(crate) fn permits_window_ocr_any(&self, apps: &[&str]) -> bool {
         matches!(
             self.read_context,
             Permission::WindowLocal | Permission::Online(_)
         ) && self.wants_window_text()
-            && !self.context_blocked(app)
+            && !apps.is_empty()
+            && !apps.iter().any(|app| self.context_blocked(app))
     }
 
     pub fn clear_context_access(&mut self) {
@@ -703,30 +708,164 @@ pub(crate) fn capture_screen_data_url(
     )))
 }
 
-pub(crate) enum WindowOcrStage {
-    Ready(Option<String>),
-    DeferredPlugin(image::DynamicImage),
+pub(crate) const NATIVE_ENOUGH_CHARS: usize = 200;
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct NativeWindowContext {
+    pub app_name: String,
+    pub window_title: String,
+    pub selected_text: String,
+    pub focused_text: String,
+    pub caret_context: String,
+    pub visible_text: Vec<String>,
+    pub document_text: Vec<String>,
 }
 
-fn blocks_to_window_text(blocks: Vec<crate::ocr::OcrTextBlock>) -> Option<String> {
+impl NativeWindowContext {
+    pub(crate) fn has_body_content(&self) -> bool {
+        !self.selected_text.trim().is_empty()
+            || !self.focused_text.trim().is_empty()
+            || !self.caret_context.trim().is_empty()
+            || self.visible_text.iter().any(|v| !v.trim().is_empty())
+            || self.document_text.iter().any(|v| !v.trim().is_empty())
+    }
+
+    pub(crate) fn needs_ocr_supplement(&self) -> bool {
+        // 对重复/子串字段去重后再统计字数，防止同一输入框内容在 focused/caret/document 中重复计数误跳过 OCR。
+        let mut unique: Vec<String> = Vec::new();
+        for raw in [
+            self.selected_text.as_str(),
+            self.focused_text.as_str(),
+            self.caret_context.as_str(),
+        ]
+        .into_iter()
+        .chain(self.visible_text.iter().map(String::as_str))
+        .chain(self.document_text.iter().map(String::as_str))
+        {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if unique.iter().any(|prev| prev.contains(trimmed)) {
+                continue;
+            }
+            unique.retain(|prev| !trimmed.contains(prev.as_str()));
+            unique.push(trimmed.to_owned());
+        }
+        let chars: usize = unique.iter().map(|s| s.chars().count()).sum();
+        chars < NATIVE_ENOUGH_CHARS
+    }
+
+    pub(crate) fn dedupe_ocr_lines(&self, ocr_lines: &[String]) -> Vec<String> {
+        let normalize_key = |value: &str| -> String {
+            value
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .to_lowercase()
+        };
+        let native_pool: Vec<String> = [
+            self.window_title.as_str(),
+            self.selected_text.as_str(),
+            self.focused_text.as_str(),
+            self.caret_context.as_str(),
+        ]
+        .into_iter()
+        .chain(self.visible_text.iter().map(String::as_str))
+        .chain(self.document_text.iter().map(String::as_str))
+        .flat_map(|text| text.lines())
+        .map(normalize_key)
+        .filter(|line| !line.is_empty())
+        .collect();
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Vec::with_capacity(ocr_lines.len());
+        for line in ocr_lines {
+            let key = normalize_key(line);
+            if key.is_empty() || !seen.insert(key.clone()) {
+                continue;
+            }
+            let key_chars = key.chars().count();
+            let covered = native_pool.iter().any(|native| {
+                native == &key || (key_chars >= 6 && native.contains(key.as_str()))
+            });
+            if !covered {
+                out.push(line.clone());
+            }
+        }
+        out
+    }
+
+    pub(crate) fn format_non_empty(&self, ocr_lines: &[String]) -> Option<String> {
+        let mut lines = Vec::new();
+        if !self.app_name.trim().is_empty() {
+            lines.push(format!("应用：{}", self.app_name.trim()));
+        }
+        if !self.window_title.trim().is_empty() {
+            lines.push(format!("窗口：{}", self.window_title.trim()));
+        }
+        let sel = self.selected_text.trim();
+        if !sel.is_empty() {
+            lines.push(format!("选中文本：{sel}"));
+        }
+        let focused = self.focused_text.trim();
+        let show_focused = !focused.is_empty() && focused != sel;
+        if show_focused {
+            lines.push(format!("当前输入区域：{focused}"));
+        }
+        let caret = self.caret_context.trim();
+        let show_caret = !caret.is_empty() && caret != sel && caret != focused;
+        if show_caret {
+            lines.push(format!("光标附近内容：{caret}"));
+        }
+        let mut visible = self.visible_text.clone();
+        visible.extend(self.dedupe_ocr_lines(ocr_lines));
+        if !visible.is_empty() {
+            lines.push(format!("窗口可见文字：\n{}", visible.join("\n")));
+        }
+        let docs: Vec<&str> = self
+            .document_text
+            .iter()
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|d| !d.is_empty() && *d != sel && *d != focused && *d != caret)
+            .collect();
+        if !docs.is_empty() {
+            lines.push(format!("文档内容：\n{}", docs.join("\n")));
+        }
+        // 仅当有真实正文或 OCR 结果时才视为有效上下文；不能因存在窗口标题就吞掉截图权限/OCR 报错。
+        let has_content = self.has_body_content() || !visible.is_empty();
+        has_content.then(|| lines.join("\n"))
+    }
+}
+
+pub(crate) enum WindowOcrStage {
+    Ready(Option<String>),
+    DeferredPlugin {
+        native: NativeWindowContext,
+        image: image::DynamicImage,
+    },
+}
+
+fn blocks_to_ocr_lines(blocks: Vec<crate::ocr::OcrTextBlock>) -> Vec<String> {
     let lines = ocr_layout::finalize_blocks(blocks);
-    let mut text = String::new();
-    // 与正式版 active_app_context::ocr 的图片文字预算一致，按整行保留以免拆断脱敏字段。
     const OCR_TEXT_LIMIT: usize = 2_000;
     let limit = OCR_TEXT_LIMIT.min(blocked::DEFAULT_MAX_CHARS);
-    let mut used = 0;
+    let mut out = Vec::new();
+    let mut used = 0usize;
     for block in lines {
-        let next = block.text.encode_utf16().count() + usize::from(!text.is_empty());
+        let next = block.text.encode_utf16().count() + usize::from(!out.is_empty());
         if used + next > limit {
             break;
         }
-        if !text.is_empty() {
-            text.push('\n');
-        }
-        text.push_str(&block.text);
+        out.push(block.text);
         used += next;
     }
-    (!text.is_empty()).then_some(text)
+    out
+}
+
+fn blocks_to_window_text(blocks: Vec<crate::ocr::OcrTextBlock>) -> Option<String> {
+    let lines = blocks_to_ocr_lines(blocks);
+    (!lines.is_empty()).then(|| lines.join("\n"))
 }
 
 #[cfg(windows)]
@@ -742,39 +881,87 @@ pub(crate) fn capture_or_recognize_window(
     if !target.app_name.eq_ignore_ascii_case(app) || !valid() {
         return Ok(WindowOcrStage::Ready(None));
     }
-    let captured = screen_capture::capture_window_with_policy(hwnd, None, None, true)
-        .map_err(|_| "无法读取当前窗口，已跳过看屏识词")?;
+    // 对齐正式版 active_app_context/mod.rs：始终先读取 UIA 原生结构化文本，仅在不足 200 字时截图并 OCR 补充。
+    let window_title = window_title_of(hwnd);
+    let (selected_text, focused_text, caret_context, document) =
+        crate::delivery::read_debug_uia_sections(hwnd);
+    let native = NativeWindowContext {
+        app_name: target.app_name.clone(),
+        window_title,
+        selected_text,
+        focused_text,
+        caret_context,
+        visible_text: Vec::new(),
+        document_text: if document.trim().is_empty() {
+            Vec::new()
+        } else {
+            vec![document]
+        },
+    };
+    if !native.needs_ocr_supplement() {
+        return Ok(WindowOcrStage::Ready(
+            native.format_non_empty(&[]).filter(|_| valid()),
+        ));
+    }
+    let captured = match screen_capture::capture_window_with_policy(hwnd, None, None, true) {
+        Ok(c) => c,
+        Err(_) => {
+            if let Some(fallback) = native.format_non_empty(&[]).filter(|_| valid()) {
+                return Ok(WindowOcrStage::Ready(Some(fallback)));
+            }
+            return Err("无法读取当前窗口，已跳过看屏识词");
+        }
+    };
     if !valid() || screen_target_from_hwnd(hwnd, None).as_ref() != Some(&target) {
         return Ok(WindowOcrStage::Ready(None));
     }
     if defer_plugin {
-        return Ok(WindowOcrStage::DeferredPlugin(captured.image));
+        return Ok(WindowOcrStage::DeferredPlugin {
+            native,
+            image: captured.image,
+        });
     }
-    let blocks = crate::ocr::recognize(&captured.image)
-        .map_err(|_| "内置文字识别失败，请检查模型与服务中的屏幕文字")?;
+    let ocr_lines = match crate::ocr::recognize(&captured.image) {
+        Ok(blocks) => blocks_to_ocr_lines(blocks),
+        Err(_) => {
+            if let Some(fallback) = native.format_non_empty(&[]).filter(|_| valid()) {
+                return Ok(WindowOcrStage::Ready(Some(fallback)));
+            }
+            return Err("内置文字识别失败，请检查模型与服务中的屏幕文字");
+        }
+    };
     Ok(WindowOcrStage::Ready(
-        blocks_to_window_text(blocks).filter(|_| valid()),
+        native.format_non_empty(&ocr_lines).filter(|_| valid()),
     ))
 }
 
 pub(crate) fn finalize_plugin_window_ocr(
     spec: &crate::engine::cloud::PluginOcrSpec,
+    native: &NativeWindowContext,
     image: &image::DynamicImage,
     cancel: &crate::cancellation::CancellationFlag,
     mut on_notice: impl FnMut(String),
 ) -> Result<Option<String>, &'static str> {
-    match crate::engine::cloud::recognize_plugin_ocr(spec, image, cancel) {
-        Ok(blocks) => Ok(blocks_to_window_text(blocks)),
+    let blocks = match crate::engine::cloud::recognize_plugin_ocr(spec, image, cancel) {
+        Ok(blocks) => blocks,
         Err(err) => {
             if cancel.load(std::sync::atomic::Ordering::Acquire) {
-                return Ok(None);
+                return Ok(native.format_non_empty(&[]));
             }
             on_notice(format!("屏幕文字插件识别失败（{err}），已降级为内置文字识别"));
-            let blocks = crate::ocr::recognize(image)
-                .map_err(|_| "内置文字识别失败，请检查模型与服务中的屏幕文字")?;
-            Ok(blocks_to_window_text(blocks))
+            match crate::ocr::recognize(image) {
+                Ok(b) => b,
+                Err(_) => {
+                    if let Some(fallback) = native.format_non_empty(&[]) {
+                        return Ok(Some(fallback));
+                    }
+                    return Err("内置文字识别失败，请检查模型与服务中的屏幕文字");
+                }
+            }
         }
-    }
+    };
+    let ocr_lines = blocks_to_ocr_lines(blocks);
+    Ok(native.format_non_empty(&ocr_lines))
 }
 
 pub(crate) fn window_text(
@@ -798,12 +985,15 @@ pub(crate) fn window_text_any(
     {
         return String::new();
     }
-    let Some(text) = read(blocked::DEFAULT_MAX_CHARS) else {
+    let Some(raw) = read(blocked::DEFAULT_MAX_CHARS) else {
         return String::new();
     };
-    if text.encode_utf16().count() > blocked::DEFAULT_MAX_CHARS {
-        return String::new();
-    }
+    // 超出预算时按字安全截断，绝不整段清零（对齐主分支 normalize::truncate_chars）。
+    let text = if raw.chars().count() > blocked::DEFAULT_MAX_CHARS {
+        raw.chars().take(blocked::DEFAULT_MAX_CHARS).collect()
+    } else {
+        raw
+    };
     if p.allow_unredacted {
         text
     } else {
@@ -1347,20 +1537,60 @@ pub(crate) fn capture_or_recognize_window(
     let Ok(wid) = u32::try_from(window_id_raw) else {
         return Ok(WindowOcrStage::Ready(None));
     };
-    let cap = crate::macos_native::capture_window(wid, model::DEFAULT_MAX_CAPTURE_SIDE)
-        .map_err(|_| "无法读取当前窗口，已跳过看屏识词")?;
+    let window_title = crate::macos_native::window_info(wid, target.pid)
+        .ok()
+        .and_then(|i| i.window_title)
+        .unwrap_or_default();
+    let mut native = NativeWindowContext {
+        app_name: target.app_name.clone(),
+        window_title,
+        ..Default::default()
+    };
+    if let Ok(ax) =
+        crate::macos_native::accessibility_context(target.pid, blocked::DEFAULT_MAX_CHARS, true)
+    {
+        if ax.secure {
+            return Ok(WindowOcrStage::Ready(None));
+        }
+        native.selected_text = ax.selected_text.unwrap_or_default();
+        native.focused_text = ax.focused_text.unwrap_or_default();
+        native.caret_context = ax.caret_context.unwrap_or_default();
+        native.visible_text = ax.visible_text;
+        native.document_text = ax.document_text;
+    }
+    if !native.needs_ocr_supplement() {
+        return Ok(WindowOcrStage::Ready(
+            native.format_non_empty(&[]).filter(|_| valid()),
+        ));
+    }
+    let cap = match crate::macos_native::capture_window(wid, model::DEFAULT_MAX_CAPTURE_SIDE) {
+        Ok(c) => c,
+        Err(_) => {
+            if let Some(fallback) = native.format_non_empty(&[]).filter(|_| valid()) {
+                return Ok(WindowOcrStage::Ready(Some(fallback)));
+            }
+            return Err("无法读取当前窗口，已跳过看屏识词");
+        }
+    };
     if !valid() || screen_target_from_hwnd(window_id_raw, None).as_ref() != Some(&target) {
         return Ok(WindowOcrStage::Ready(None));
     }
     if defer_plugin {
         let img = image::load_from_memory(&cap.png)
             .map_err(|_| "解码窗口截图失败，已跳过看屏识词")?;
-        return Ok(WindowOcrStage::DeferredPlugin(img));
+        return Ok(WindowOcrStage::DeferredPlugin { native, image: img });
     }
-    let blocks = crate::ocr::recognize_png(&cap.png)
-        .map_err(|_| "Apple Vision 识别失败，请检查屏幕录制权限")?;
+    let ocr_lines = match crate::ocr::recognize_png(&cap.png) {
+        Ok(blocks) => blocks_to_ocr_lines(blocks),
+        Err(_) => {
+            if let Some(fallback) = native.format_non_empty(&[]).filter(|_| valid()) {
+                return Ok(WindowOcrStage::Ready(Some(fallback)));
+            }
+            return Err("Apple Vision 识别失败，请检查屏幕录制权限");
+        }
+    };
     Ok(WindowOcrStage::Ready(
-        blocks_to_window_text(blocks).filter(|_| valid()),
+        native.format_non_empty(&ocr_lines).filter(|_| valid()),
     ))
 }
 
@@ -1904,5 +2134,52 @@ mod tests {
         let mut password_or_unverifiable = safe_live.clone();
         password_or_unverifiable.uia_verified_non_password = false;
         assert!(evaluate_screen_capture_safety(&target, &password_or_unverifiable).is_err());
+    }
+
+    #[test]
+    fn native_context_skips_ocr_at_200_chars_dedupes_and_truncates_safely() {
+        let mut ctx = NativeWindowContext {
+            app_name: "Code".into(),
+            window_title: "main.rs".into(),
+            selected_text: "hello world".into(),
+            focused_text: "focused input".into(),
+            visible_text: vec!["x".repeat(NATIVE_ENOUGH_CHARS)],
+            ..Default::default()
+        };
+        assert!(!ctx.needs_ocr_supplement());
+        // 同一 70 字同时出现在 focused/caret/document 中不得重复计数为 210 字而跳过 OCR。
+        let dup = "a".repeat(70);
+        let dup_ctx = NativeWindowContext {
+            app_name: "Code".into(),
+            window_title: "main.rs".into(),
+            focused_text: dup.clone(),
+            caret_context: dup.clone(),
+            document_text: vec![dup],
+            ..Default::default()
+        };
+        assert!(dup_ctx.needs_ocr_supplement());
+        // 仅有窗口标题但无正文/OCR 时 format_non_empty(&[]) 必须返回 None，不得吞掉权限/OCR 报错。
+        let title_only = NativeWindowContext {
+            app_name: "Code".into(),
+            window_title: "main.rs".into(),
+            ..Default::default()
+        };
+        assert!(title_only.format_non_empty(&[]).is_none());
+        ctx.visible_text = vec!["short".into()];
+        assert!(ctx.needs_ocr_supplement());
+        let prompt = ctx
+            .format_non_empty(&["hello world".into(), "new ocr line".into()])
+            .unwrap();
+        assert!(prompt.contains("应用：Code"));
+        assert!(prompt.contains("选中文本：hello world"));
+        assert!(prompt.contains("new ocr line"));
+        assert_eq!(prompt.matches("hello world").count(), 1);
+
+        let mut p = Preferences::default();
+        p.polish = true;
+        p.read_context = Permission::Local;
+        let long = "a".repeat(blocked::DEFAULT_MAX_CHARS + 50);
+        let out = window_text_any(&p, &["Code.exe"], |_| Some(long));
+        assert_eq!(out.chars().count(), blocked::DEFAULT_MAX_CHARS);
     }
 }

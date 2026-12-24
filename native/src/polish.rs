@@ -196,7 +196,7 @@ impl Preferences {
         } else {
             String::new()
         };
-        let rendered_context = self.render_context_preview();
+        let rendered_context = self.render_smart_context();
         let mut prompt = render_prompt_with_scene(
             &item.prompt,
             text,

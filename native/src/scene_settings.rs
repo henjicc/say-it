@@ -114,7 +114,17 @@ impl Preferences {
     }
     // 只在听写任务的设置副本上解析场景，不把进程名或路径带入模型请求。
     pub fn apply_scene(&mut self, app: &str) {
-        let scene = scene_apps::resolve_app_scene(app, Some(&self.scene_overrides));
+        self.apply_scene_any(&[app]);
+    }
+    pub fn apply_scene_any(&mut self, candidates: &[&str]) {
+        let mut scene = "通用";
+        for app in candidates {
+            let matched = scene_apps::resolve_app_scene(app, Some(&self.scene_overrides));
+            if matched != "通用" {
+                scene = matched;
+                break;
+            }
+        }
         self.level = self.scene_level(Group::from_scene(scene));
         self.dictation_scene = Some(scene);
     }

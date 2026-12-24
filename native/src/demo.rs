@@ -838,8 +838,13 @@ pub fn live_capsule(s: Studio) -> View {
 }
 fn live_scene(s: Studio, tab: usize, clock: AnimatedValue, shake: bool, direct: bool) -> View {
     let t = theme();
-    let busy = move || {
+    let inline_busy = move || {
         s.busy.get().is_some_and(|v| v.0 == Page::Dictation) && s.output.get().is_none()
+    };
+    let dictating = move || {
+        s.busy.get().is_some_and(|v| v.0 == Page::Dictation)
+            || crate::orb::is_session_active()
+            || crate::orb::is_armed()
     };
     let text = s.draft.text;
     let external = s.output.get_untracked().is_some();
@@ -855,7 +860,7 @@ fn live_scene(s: Studio, tab: usize, clock: AnimatedValue, shake: bool, direct: 
         _ => format!("{prompt}，直接开始说话…"),
     };
     let exit = move || {
-        if !busy() {
+        if !dictating() {
             s.trying.set(false);
             s.draft.text.set(String::new());
         }
@@ -886,7 +891,7 @@ fn live_scene(s: Studio, tab: usize, clock: AnimatedValue, shake: bool, direct: 
                         .auto_focus(!s.preview && !external)
                         .value(move || text.get())
                         .on_change(move |value: &str| text.set(value.into()))
-                        .readonly(busy)
+                        .readonly(inline_busy)
                         .on_blur(exit),
                 )
                 .when(tab != 1, |v| {
@@ -904,11 +909,11 @@ fn live_scene(s: Studio, tab: usize, clock: AnimatedValue, shake: bool, direct: 
                 }),
         )
         .when(tab != 2, |v| v.child(shortcut(s, clock, true)))
-        .child(when(busy, move || {
+        .child(when(inline_busy, move || {
             dynamic(move || live_capsule(s).absolute().top(px(118.)).w_full())
         }))
         .child(when(
-            move || (tab == 0 || direct) && busy() && s.partial.with(|v| !v.is_empty()),
+            move || (tab == 0 || direct) && inline_busy() && s.partial.with(|v| !v.is_empty()),
             move || {
                 view()
                     .absolute()

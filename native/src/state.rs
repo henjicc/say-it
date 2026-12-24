@@ -424,19 +424,6 @@ pub enum ToastTone {
     Err,
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub struct PendingFallback {
-    pub id: u64,
-    pub error: String,
-    pub raw_text: String,
-    pub target: Option<crate::delivery::Target>,
-    pub app_name: String,
-    pub app_candidates: Vec<String>,
-    pub sensitive: bool,
-    pub paste_mode: bool,
-    pub failed_record_id: Option<uuid::Uuid>,
-}
-
 #[derive(Clone, Copy)]
 pub struct Studio {
     pub page: Signal<Page>,
@@ -583,7 +570,8 @@ pub struct Studio {
     external_ask_followup: Stored<bool>,
     session_sensitive: Stored<bool>,
     session_raw_text: Stored<String>,
-    pub pending_fallback: Signal<Option<PendingFallback>>,
+    session_preserve_selection: Stored<bool>,
+    session_effective_paste: Stored<Option<bool>>,
     pub ctx_debug_open: Signal<bool>,
     pub shortcut_reg_errors: Signal<std::collections::BTreeMap<String, String>>,
     pub gesture_error: Signal<Option<(bool, String)>>,
@@ -1417,7 +1405,8 @@ impl Studio {
             external_ask_followup: stored(false),
             session_sensitive: stored(false),
             session_raw_text: stored(String::new()),
-            pending_fallback: signal(None),
+            session_preserve_selection: stored(false),
+            session_effective_paste: stored(None),
             ctx_debug_open: signal(false),
             shortcut_reg_errors: signal(std::collections::BTreeMap::new()),
             gesture_error: signal(None),
@@ -2202,12 +2191,12 @@ impl Studio {
         self.recent.replace(CaptionBuffer::default());
         self.pending_dictation_audio.replace(Vec::new());
         self.pending_smart_trace.replace(None);
-        {
-            self.pending_draft_observe.replace(None);
-            self.external_clipboard_fallback.replace(false);
-            self.external_auto_enter_failed.replace(false);
-            self.external_notice.replace(None);
-        }
+        self.pending_draft_observe.replace(None);
+        self.external_clipboard_fallback.replace(false);
+        self.external_auto_enter_failed.replace(false);
+        self.external_notice.replace(None);
+        self.session_preserve_selection.replace(false);
+        self.session_effective_paste.replace(None);
         if page == Page::Dictation {
             self.cancel_draft_observer();
         }
@@ -2323,9 +2312,6 @@ impl Studio {
         self.session_sensitive.replace(false);
         self.session_raw_text.replace(String::new());
         self.external_clipboard_reason.replace(None);
-        if is_live_dictation {
-            self.pending_fallback.set(None);
-        }
         let trace = trace.or_else(|| {
             is_live_dictation
                 .then(|| self.tools.trace(self, Page::Dictation))
@@ -2633,80 +2619,105 @@ impl Studio {
                     self.external_auto_enter_failed.replace(false);
                     self.external_notice.replace(None);
                     let cancelled = self.cancelled() || err.starts_with("已取消");
-                    let raw_available = page == Page::Dictation
-                        && !cancelled
-                        && err != "没有识别到语音"
-                        && !self.session_raw_text.with(|r| r.trim().is_empty());
-                    if raw_available {
-                        let raw_text = self.session_raw_text.with(|r| r.clone());
-                        let (target, app_name, app_candidates) = match self.output.get_untracked() {
-                            Some((t, _)) => (
-                                Some(t),
-                                t.app_name().unwrap_or_default(),
-                                t.app_candidates(),
-                            ),
-                            None => (None, String::new(), Vec::new()),
-                        };
-                        let sensitive = self.session_sensitive.get();
-                        let paste_mode = self.prefs.with_untracked(|p| p.paste);
-                        static FALLBACK_SEQ: std::sync::atomic::AtomicU64 =
-                            std::sync::atomic::AtomicU64::new(1);
-                        let fb_id = FALLBACK_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        self.pending_fallback.set(Some(PendingFallback {
-                            id: fb_id,
-                            error: err.clone(),
-                            raw_text,
-                            target,
-                            app_name,
-                            app_candidates,
-                            sensitive,
-                            paste_mode,
-                            failed_record_id: None,
-                        }));
-                        spawn(async move {
-                            nsh_core::element::timer(std::time::Duration::from_secs(15)).await;
-                            if self
-                                .pending_fallback
-                                .with_untracked(|cur| cur.as_ref().is_some_and(|f| f.id == fb_id))
-                            {
-                                self.pending_fallback.set(None);
-                            }
-                        });
-                        if orb_active {
-                            crate::orb::finish_session(
-                                self,
-                                &Err(err.clone()),
-                                false,
-                                false,
-                                false,
-                                false,
-                            );
-                        } else if !is_ask_capsule {
-                            crate::indicator::finish(None);
-                        }
-                    } else if orb_active {
+                    let preserve_selection = self.session_preserve_selection.replace(false);
+                    let effective_paste = self
+                        .session_effective_paste
+                        .replace(None)
+                        .unwrap_or_else(|| self.prefs.with_untracked(|p| p.paste));
+                    if orb_active && !cancelled && err == "没有识别到语音" {
+                        // 空识别对齐主分支 dictation.rs:4509-4510：悬浮球切 Success 态 2000ms，不另弹通知窗。
                         crate::orb::finish_session(
                             self,
-                            &Err(err.clone()),
-                            cancelled,
+                            &Ok(String::new()),
+                            false,
                             false,
                             false,
                             false,
                         );
-                        if !cancelled {
-                            let prefs = self.prefs.get_untracked();
-                            crate::indicator::show_notice(&prefs, err);
-                        }
-                    } else if is_ask_capsule {
-                        // 外部提问快捷键语音胶囊未调用 indicator::begin，此处直接通过通知胶囊提示错误，
-                        // 既不误唤醒听写胶囊，也不吞掉识别失败原因。
-                        if !cancelled {
-                            let prefs = self.prefs.get_untracked();
-                            crate::indicator::show_notice(&prefs, err);
-                        }
                     } else {
-                        let show = !cancelled;
-                        crate::indicator::finish(show.then_some(err.as_str()));
+                        let raw_available = page == Page::Dictation
+                            && !cancelled
+                            && !preserve_selection
+                            && err != "没有识别到语音"
+                            && !self.session_raw_text.with(|r| r.trim().is_empty());
+                        if raw_available {
+                            // 对齐主分支 dictation.rs::fail_with_raw_fallback：
+                            // 智能处理失败且有原文时自动激活原窗口注入（遵从方案注入方式覆写），注入失败自动复制剪贴板。
+                            let raw_text = self.session_raw_text.with(|r| r.clone());
+                            let target = self.output.get_untracked().map(|(t, _)| t);
+                            let prefs = self.prefs.get_untracked();
+                            let is_orb = orb_active;
+                            let orb_epoch = if is_orb {
+                                crate::orb::current_session_epoch()
+                            } else {
+                                0
+                            };
+                            let ind_epoch = if !is_orb && !is_ask_capsule {
+                                crate::indicator::finish(None);
+                                crate::indicator::current_epoch()
+                            } else {
+                                0
+                            };
+                            spawn(async move {
+                                let text_for_inject = raw_text.clone();
+                                let outcome = nsh_core::element::blocking(move || {
+                                    crate::delivery::inject_raw_fallback(
+                                        target,
+                                        &text_for_inject,
+                                        effective_paste,
+                                    )
+                                })
+                                .await
+                                .map_err(|e| e.to_string())
+                                .and_then(|r| r);
+                                let (orb_phase, notice) = match outcome {
+                                    Ok(true) => (
+                                        sayit_overlay_core::orb::OrbPhase::Success,
+                                        "智能处理失败，已注入原文",
+                                    ),
+                                    Ok(false) => (
+                                        sayit_overlay_core::orb::OrbPhase::Fallback,
+                                        "智能处理失败，原文已复制到剪贴板",
+                                    ),
+                                    Err(_) => (
+                                        sayit_overlay_core::orb::OrbPhase::Error,
+                                        "智能处理失败，原文已保存在历史记录",
+                                    ),
+                                };
+                                if is_orb {
+                                    crate::orb::finish_raw_fallback(
+                                        self, orb_epoch, orb_phase, 3500,
+                                    );
+                                } else if !is_ask_capsule {
+                                    crate::indicator::show_notice_if_epoch(
+                                        &prefs, ind_epoch, notice,
+                                    );
+                                }
+                            });
+                        } else if orb_active {
+                            crate::orb::finish_session(
+                                self,
+                                &Err(err.clone()),
+                                cancelled,
+                                false,
+                                false,
+                                false,
+                            );
+                            if !cancelled {
+                                let prefs = self.prefs.get_untracked();
+                                crate::indicator::show_notice(&prefs, err);
+                            }
+                        } else if is_ask_capsule {
+                            // 外部提问快捷键语音胶囊未调用 indicator::begin，此处直接通过通知胶囊提示错误，
+                            // 既不误唤醒听写胶囊，也不吞掉识别失败原因。
+                            if !cancelled {
+                                let prefs = self.prefs.get_untracked();
+                                crate::indicator::show_notice(&prefs, err);
+                            }
+                        } else {
+                            let show = !cancelled;
+                            crate::indicator::finish(show.then_some(err.as_str()));
+                        }
                     }
                 }
                 Update::Assistant(_) => {
@@ -2749,6 +2760,12 @@ impl Studio {
             }
             Update::RawRecognized(raw) => {
                 self.session_raw_text.replace(raw);
+            }
+            Update::PreserveSelection => {
+                self.session_preserve_selection.replace(true);
+            }
+            Update::EffectivePasteMode(paste) => {
+                self.session_effective_paste.replace(Some(paste));
             }
             Update::Delivered(previous) => {
                 if untracked(|| crate::delivery::Origin::Assistant(1).enabled(self)) {
@@ -2859,6 +2876,8 @@ impl Studio {
                     if external {
                         if crate::orb::is_session_active() {
                             crate::orb::finish_idle_stopped(self);
+                            let prefs = self.prefs.get_untracked();
+                            crate::indicator::show_notice(&prefs, notice);
                         } else {
                             crate::indicator::finish(Some(notice));
                         }
@@ -3600,6 +3619,10 @@ impl Studio {
                                     });
                                 }
                                 doc.text.set(text.clone());
+                                if page == Page::Dictation && !text.trim().is_empty() {
+                                    let prefs = self.prefs.get_untracked();
+                                    crate::engine::play_end_cue(&prefs);
+                                }
                             }
                         }
                         if align.is_none() {
@@ -3627,45 +3650,49 @@ impl Studio {
                             &format!("end page={} status={status_kind} err={e}", page.name()),
                             None,
                         );
+                        let preserve_sel = self.session_preserve_selection.replace(false);
+                        self.session_effective_paste.replace(None);
                         let failed_text = if page == Page::Dictation && status_kind == "失败" {
                             self.session_raw_text.replace(String::new())
                         } else {
                             self.session_raw_text.replace(String::new());
                             String::new()
                         };
-                        let failed_id = self.remember_with_app(
+                        let _ = self.remember_with_app(
                             status_kind,
-                            failed_text,
+                            failed_text.clone(),
                             target_app,
                             target_app_candidates,
                             external_job,
                             (status_kind == "失败").then(|| e.clone()),
                         );
-                        if let Some(fid) = failed_id {
-                            self.pending_fallback.update(|slot| {
-                                if let Some(fb) = slot.as_mut() {
-                                    fb.failed_record_id = Some(fid);
-                                }
-                            });
-                        }
                         if !external_job {
-                            if page == Page::Transcript
-                                && matches!(
-                                    activity,
-                                    Activity::Preparing | Activity::Mic | Activity::Saving
-                                )
+                            if page == Page::Dictation
+                                && status_kind == "失败"
+                                && !preserve_sel
+                                && !failed_text.trim().is_empty()
                             {
-                                if status_kind == "失败" {
-                                    self.meeting_error.set(e.clone());
-                                }
-                                if matches!(activity, Activity::Mic | Activity::Saving)
-                                    && crate::recorder_overlay::take_stopped_from_overlay()
+                                doc.text.set(failed_text);
+                                self.message.set("智能处理失败，已保留原文".into());
+                            } else {
+                                if page == Page::Transcript
+                                    && matches!(
+                                        activity,
+                                        Activity::Preparing | Activity::Mic | Activity::Saving
+                                    )
                                 {
-                                    let prefs = self.prefs.get_untracked();
-                                    crate::indicator::show_notice(&prefs, &e);
+                                    if status_kind == "失败" {
+                                        self.meeting_error.set(e.clone());
+                                    }
+                                    if matches!(activity, Activity::Mic | Activity::Saving)
+                                        && crate::recorder_overlay::take_stopped_from_overlay()
+                                    {
+                                        let prefs = self.prefs.get_untracked();
+                                        crate::indicator::show_notice(&prefs, &e);
+                                    }
                                 }
+                                self.message.set(e)
                             }
-                            self.message.set(e)
                         }
                     }
                 }
@@ -3697,88 +3724,12 @@ impl Studio {
         let _ = self.remember_with_app(status, text, String::new(), Vec::new(), false, None);
     }
 
-    pub fn apply_raw_fallback(self) {
-        let Some(fb) = self.pending_fallback.get_untracked() else {
-            return;
-        };
-        self.pending_fallback.set(None);
-        let paste_mode = fb.paste_mode;
-        let raw = fb.raw_text.clone();
-        let target = fb.target;
-        let app_name = fb.app_name.clone();
-        let app_candidates = fb.app_candidates.clone();
-        let sensitive = fb.sensitive;
-        let failed_record_id = fb.failed_record_id;
-        let prefs = self.prefs.get_untracked();
-        spawn(async move {
-            let text_for_inject = raw.clone();
-            let result = nsh_core::element::blocking(move || {
-                crate::delivery::inject_raw_fallback(target, &text_for_inject, paste_mode)
-            })
-            .await
-            .map_err(|e| e.to_string())
-            .and_then(|r| r);
-            match result {
-                Ok(injected) => {
-                    if !sensitive {
-                        // 独立更新原失败记录（若存在）或写入回退记录，避免污染当前会话状态或产生重复历史。
-                        let save_ok = self.prefs.with_untracked(|p| {
-                            let excluded = p.history_prefs.is_app_excluded(&app_name)
-                                || app_candidates
-                                    .iter()
-                                    .any(|a| p.history_prefs.is_app_excluded(a));
-                            p.history && p.save_history && !excluded
-                        });
-                        if save_ok {
-                            let persisted = self
-                                .prefs
-                                .with_untracked(|p| self.save_record.get() && p.save_history);
-                            self.history.record_usage(&raw, 0, self.can_save);
-                            let mut record = crate::history::Record::new(
-                                Page::Dictation.name(),
-                                "已完成",
-                                raw,
-                            );
-                            if let Some(fid) = failed_record_id {
-                                record.id = fid;
-                                if let Some(prev) = self.history.items.with_untracked(|items| {
-                                    items.iter().find(|it| it.id == fid).cloned()
-                                }) {
-                                    record.audio_file = prev.audio_file;
-                                    record.spoken_ms = prev.spoken_ms;
-                                    record.source = prev.source;
-                                }
-                            }
-                            record.app_name = app_name;
-                            self.history.upsert_record(record, persisted, self.message);
-                        }
-                    }
-                    if prefs.cues.enabled && prefs.cues.tones[1] != "none" {
-                        let _ = crate::cues::play(
-                            crate::cues::directory().as_deref(),
-                            &prefs.cues.tones[1],
-                            1,
-                        );
-                    }
-                    let notice = if injected {
-                        "已改用识别原文"
-                    } else {
-                        "已复制识别原文，请粘贴"
-                    };
-                    crate::indicator::show_notice(&prefs, notice);
-                }
-                Err(e) => {
-                    crate::indicator::show_notice(&prefs, &e);
-                }
-            }
-        });
-    }
-
     pub fn retry_history_injection(self, text: String, expected_app: String) {
         if self.preview || text.trim().is_empty() {
             return;
         }
-        let paste_mode = self.prefs.with_untracked(|p| p.paste);
+        // 对齐主分支 history.rs:1642：历史记录重新输入固定走粘贴方式。
+        let paste_mode = true;
         let win = nsh_core::element::desktop::current_window();
         win.hide();
         spawn(async move {

@@ -27,20 +27,49 @@ const ORB_SUBMIT_ENTER_PRE_DELAY_MS: u64 = 40;
 const ORB_SUBMIT_ENTER_SPINNER_DELAY_MS: u64 = 150;
 const ORB_SUBMITTED_FEEDBACK_MS: u64 = 500;
 const ORB_FEEDBACK_HIDE_MS: u64 = 1200;
+const ORB_EMPTY_FEEDBACK_MS: u64 = 2000;
 const ORB_BUSY_FEEDBACK_MS: u64 = 1500;
 const ORB_FALLBACK_HIDE_MS: u64 = 2400;
 const ORB_ERROR_HIDE_MS: u64 = 2500;
 const ORB_CANCELLED_HIDE_MS: u64 = 700;
-const ORB_ARMED_INITIAL_MS: u64 = 5000;
+const ORB_ARMED_INITIAL_MS: u64 = 2000;
 const ORB_ARMED_LEAVE_DISMISS_MS: u64 = 2000;
 const ORB_ARMED_POLL_MS: u64 = 100;
 const ORB_MOVE_DURATION_MS: u32 = 200;
 const ORB_RECENT_INJECTED_WINDOW_SECS: u64 = 60;
 const MIN_VISIBLE_EDGE_PX: i32 = 16;
 const DEFAULT_MARGIN_DIP: f64 = 24.0;
+const ORB_REOPEN_SUPPRESS_MS: u64 = 450;
 
 static MIRRORS: OrbMirrors = OrbMirrors::new();
 static ACTIONS: OnceLock<tokio::sync::mpsc::UnboundedSender<OrbAction>> = OnceLock::new();
+static ORB_DRAGGING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static ORB_LAST_INTERACTION_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static ORB_EPOCH_START: OnceLock<Instant> = OnceLock::new();
+
+fn orb_now_ms() -> u64 {
+    ORB_EPOCH_START.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+fn mark_orb_interaction() {
+    ORB_LAST_INTERACTION_MS.store(orb_now_ms().max(1), std::sync::atomic::Ordering::Release);
+}
+
+pub(crate) fn should_suppress_reopen() -> bool {
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let on_orb = cursor_over_orb() || ORB_DRAGGING.load(std::sync::atomic::Ordering::Acquire);
+        let pointer_over_dock = crate::macos_native::pointer_is_over_dock();
+        let last = ORB_LAST_INTERACTION_MS.load(std::sync::atomic::Ordering::Acquire);
+        let suppression_active =
+            last != 0 && orb_now_ms().saturating_sub(last) <= ORB_REOPEN_SUPPRESS_MS;
+        on_orb || (!pointer_over_dock && suppression_active)
+    }
+}
 
 pub(crate) struct OrbWindow;
 impl OverlaySpec for OrbWindow {
@@ -55,6 +84,20 @@ impl OverlaySpec for OrbWindow {
         Orb::new(dpi, look).with_mirrors(&MIRRORS)
     }
     fn dispatch(action: OrbAction) {
+        // 同步在事件线程记录交互与拖拽态，早于 AppKit 主线程的 applicationShouldHandleReopen 竞态窗口。
+        match action {
+            OrbAction::DragStarted => {
+                ORB_DRAGGING.store(true, std::sync::atomic::Ordering::Release);
+                mark_orb_interaction();
+            }
+            OrbAction::DragFinished => {
+                ORB_DRAGGING.store(false, std::sync::atomic::Ordering::Release);
+                mark_orb_interaction();
+            }
+            OrbAction::Click(_) | OrbAction::Context(_) => {
+                mark_orb_interaction();
+            }
+        }
         if let Some(tx) = ACTIONS.get() {
             let _ = tx.send(action);
         }
@@ -145,14 +188,35 @@ fn clamp_fully_inside(x: i32, y: i32, size: i32, work: PxRect) -> (i32, i32) {
     (x.clamp(work.x, max_x), y.clamp(work.y, max_y))
 }
 
+fn position_is_on_a_monitor(x: i32, y: i32, size: i32, monitors: &[PxRect]) -> bool {
+    let right = x.saturating_add(size);
+    let bottom = y.saturating_add(size);
+    monitors.iter().any(|monitor| {
+        let visible_width = right.min(monitor.right()).saturating_sub(x.max(monitor.x));
+        let visible_height = bottom.min(monitor.bottom()).saturating_sub(y.max(monitor.y));
+        visible_width >= MIN_VISIBLE_EDGE_PX && visible_height >= MIN_VISIBLE_EDGE_PX
+    })
+}
+
 fn default_permanent_rect(size_percent: i32, saved: Option<(i32, i32)>) -> (i32, i32, i32) {
-    if let Some((sx, sy)) = saved
-        && point_on_any_monitor(sx, sy)
-    {
-        let (work, monitor, dpi) = monitor_metrics_at(sx, sy);
+    if let Some((sx, sy)) = saved {
+        let monitors = host::all_monitor_rects();
+        // 先用主屏或最近屏的物理尺寸估算球体矩形，避免左/上贴边（负坐标）被单点检测误判离屏。
+        let (_work, monitor, dpi) = monitor_metrics_at(sx, sy);
         let size = orb_physical_size(size_percent, monitor, dpi);
-        let (x, y) = clamp_origin(sx, sy, size, work);
-        return (x, y, size);
+        let on_monitor = if monitors.is_empty() {
+            point_on_any_monitor(sx, sy)
+                || point_on_any_monitor(sx + size / 2, sy + size / 2)
+        } else {
+            position_is_on_a_monitor(sx, sy, size, &monitors)
+        };
+        if on_monitor {
+            let (cx, cy) = (sx + size / 2, sy + size / 2);
+            let (work, monitor, dpi) = monitor_metrics_at(cx, cy);
+            let size = orb_physical_size(size_percent, monitor, dpi);
+            let (x, y) = clamp_origin(sx, sy, size, work);
+            return (x, y, size);
+        }
     }
     let (work, monitor, dpi) = primary_monitor_metrics();
     let size = orb_physical_size(size_percent, monitor, dpi);
@@ -317,6 +381,10 @@ pub(crate) fn is_session_active() -> bool {
     CTRL.with(|cell| cell.borrow().session_active)
 }
 
+pub(crate) fn current_session_epoch() -> u64 {
+    CTRL.with(|cell| cell.borrow().feedback_epoch)
+}
+
 pub(crate) fn begin_session(s: Studio, target: Option<Target>) {
     let prefs = s.prefs.get_untracked();
     let permanent_enabled = prefs.orb.enabled
@@ -328,9 +396,10 @@ pub(crate) fn begin_session(s: Studio, target: Option<Target>) {
         ctrl.armed_epoch = ctrl.armed_epoch.wrapping_add(1);
         ctrl.armed = None;
         ctrl.pending_submit = None;
+        let from_gesture = ctrl.transient_visible && !ctrl.busy_only;
         ctrl.busy_only = false;
-        let from_gesture = ctrl.transient_visible;
-        let transient = !permanent_enabled;
+        // 手势唤出的悬浮球即便常驻球已开启也保持 session_transient = true，支持右键关闭回车提示与原地重武装。
+        let transient = !permanent_enabled || from_gesture;
         if !ctrl.configured {
             ensure_configured(&mut ctrl, &prefs, None);
         }
@@ -340,10 +409,12 @@ pub(crate) fn begin_session(s: Studio, target: Option<Target>) {
         ctrl.wave_peaks = [0.0; 5];
         if transient {
             ctrl.transient_visible = true;
+            if permanent_enabled {
+                ctrl.permanent_visible = true;
+            }
         } else {
             ctrl.permanent_visible = true;
-            // 若本次会话是由鼠标手势从常驻球飞到光标处触发的，保留 transient_visible 以便结束后平滑归位。
-            ctrl.transient_visible = from_gesture;
+            ctrl.transient_visible = false;
         }
         set_orb_phase(OrbPhase::Recording, transient, false, true);
         show_orb_window();
@@ -448,14 +519,38 @@ pub(crate) fn finish_session(
             }
         }
         Ok(_) => {
-            set_orb_phase(OrbPhase::Cancelled, transient, false, true);
-            schedule_settle(s, epoch, ORB_CANCELLED_HIDE_MS);
+            // 空识别对齐正式版 dictation.rs:4509-4510：悬浮球进入 Success 态保持 2000ms，不另弹通知窗。
+            set_orb_phase(OrbPhase::Success, transient, false, true);
+            schedule_settle(s, epoch, ORB_EMPTY_FEEDBACK_MS);
         }
         Err(_) => {
             set_orb_phase(OrbPhase::Error, transient, false, true);
             schedule_settle(s, epoch, ORB_ERROR_HIDE_MS);
         }
     }
+}
+
+pub(crate) fn finish_raw_fallback(
+    s: Studio,
+    expected_epoch: u64,
+    phase: OrbPhase,
+    delay_ms: u64,
+) {
+    let (was_active, transient, epoch) = CTRL.with(|cell| {
+        let mut ctrl = cell.borrow_mut();
+        if !ctrl.session_active || ctrl.feedback_epoch != expected_epoch {
+            return (false, false, 0);
+        }
+        ctrl.session_active = false;
+        ctrl.session_target = None;
+        ctrl.feedback_epoch = ctrl.feedback_epoch.wrapping_add(1);
+        (true, ctrl.session_transient, ctrl.feedback_epoch)
+    });
+    if !was_active {
+        return;
+    }
+    set_orb_phase(phase, transient, false, true);
+    schedule_settle(s, epoch, delay_ms);
 }
 
 pub(crate) fn finish_idle_stopped(s: Studio) {
@@ -492,7 +587,10 @@ fn schedule_rearm_or_settle(s: Studio, epoch: u64, delay_ms: u64) {
             && !s.exiting.get()
             && s.busy.get_untracked().is_none()
         {
-            show_transient_armed(s, (x + size / 2, y + size / 2), Target::foreground().or(g.target), g.origin, g.options);
+            let next_target = Target::foreground()
+                .filter(|t| !t.is_own_process())
+                .or_else(|| g.target.filter(|t| t.is_alive()));
+            show_transient_armed(s, (x + size / 2, y + size / 2), next_target, g.origin, g.options);
         } else {
             settle_to_rest(s);
         }
@@ -527,15 +625,20 @@ pub(crate) fn show_busy_at(s: Studio, cursor_pos: (i32, i32)) {
             return (false, 0);
         }
         ctrl.feedback_epoch = ctrl.feedback_epoch.wrapping_add(1);
-        if !ctrl.permanent_visible && !ctrl.transient_visible {
-            ensure_configured(&mut ctrl, &prefs, Some(rect));
-            ctrl.transient_visible = true;
-            ctrl.busy_only = true;
-            show_orb_window();
-            (true, ctrl.feedback_epoch)
+        if ctrl.configured && (ctrl.permanent_visible || ctrl.transient_visible) {
+            MIRRORS.set_rect(rect.0, rect.1, rect.2);
+            host::post_if_started::<OrbWindow>(Command::AnimateTo {
+                x: rect.0,
+                y: rect.1,
+                duration_ms: ORB_MOVE_DURATION_MS,
+            });
         } else {
-            (ctrl.transient_visible, ctrl.feedback_epoch)
+            ensure_configured(&mut ctrl, &prefs, Some(rect));
         }
+        ctrl.transient_visible = true;
+        ctrl.busy_only = true;
+        show_orb_window();
+        (true, ctrl.feedback_epoch)
     });
     if epoch == 0 {
         return;
@@ -680,20 +783,28 @@ fn handle_action(s: Studio, action: OrbAction) {
     }
     match action {
         OrbAction::DragStarted => {
+            ORB_DRAGGING.store(true, std::sync::atomic::Ordering::Release);
+            mark_orb_interaction();
             crate::orb_menu::hide();
             CTRL.with(|cell| cell.borrow_mut().dragging = true);
         }
         OrbAction::DragFinished => {
-            let save_permanent = CTRL.with(|cell| {
+            ORB_DRAGGING.store(false, std::sync::atomic::Ordering::Release);
+            mark_orb_interaction();
+            let (was_dragging, save_permanent) = CTRL.with(|cell| {
                 let mut ctrl = cell.borrow_mut();
-                ctrl.dragging = false;
-                ctrl.permanent_visible && !ctrl.transient_visible
+                let dragged = std::mem::replace(&mut ctrl.dragging, false);
+                (dragged, ctrl.permanent_visible && !ctrl.transient_visible)
             });
-            if save_permanent && let Some((x, y, _)) = MIRRORS.rect() {
+            if was_dragging
+                && save_permanent
+                && let Some((x, y, _)) = MIRRORS.rect()
+            {
                 s.prefs.update(|p| p.orb.position = Some((x, y)));
             }
         }
         OrbAction::Click(OrbClickAction::Activate) => {
+            mark_orb_interaction();
             crate::orb_menu::hide();
             if s.busy.get_untracked().is_some() {
                 show_busy_feedback(s);
@@ -701,16 +812,13 @@ fn handle_action(s: Studio, action: OrbAction) {
             }
             let armed = CTRL.with(|cell| cell.borrow_mut().armed.take());
             if let Some(gesture) = armed {
-                // 若前台已切到其他外部窗口则自动跟进最新前台目标，对齐正式版。
-                let active_target = Target::foreground().or(gesture.target);
-                if let Some(target) = active_target {
-                    crate::delivery::start_external(s, target, gesture.origin);
-                    if s.busy.get_untracked().is_none() {
-                        settle_to_rest(s);
-                    }
-                } else {
+                // 若前台已切到其他外部窗口则自动跟进最新前台目标；仍为本进程时校验旧目标存活，无目标时走悬浮球剪贴板兜底。
+                let fg = Target::foreground().filter(|t| !t.is_own_process());
+                let active_target = fg.or_else(|| gesture.target.filter(|t| t.is_alive()));
+                let resolved = active_target.unwrap_or_else(Target::empty);
+                crate::delivery::start_external(s, resolved, gesture.origin);
+                if s.busy.get_untracked().is_none() {
                     settle_to_rest(s);
-                    crate::toggle_dictation(s);
                 }
                 return;
             }
@@ -757,23 +865,21 @@ fn handle_action(s: Studio, action: OrbAction) {
                 if s.exiting.get() || s.busy.get_untracked().is_some() {
                     return;
                 }
-                if let Some(target) = target {
-                    crate::delivery::start_external(s, target, Origin::Orb);
-                    if s.busy.get_untracked().is_none() {
-                        set_orb_phase(OrbPhase::Idle, false, false, true);
-                    }
-                } else {
+                let resolved = target.unwrap_or_else(Target::empty);
+                crate::delivery::start_external(s, resolved, Origin::Orb);
+                if s.busy.get_untracked().is_none() {
                     set_orb_phase(OrbPhase::Idle, false, false, true);
-                    crate::toggle_dictation(s);
                 }
             });
         }
         OrbAction::Click(OrbClickAction::Stop) => {
+            mark_orb_interaction();
             if s.busy.get_untracked() == Some((Page::Dictation, Activity::Mic)) {
                 s.stop();
             }
         }
         OrbAction::Click(OrbClickAction::Submit) => {
+            mark_orb_interaction();
             let pending = CTRL.with(|cell| {
                 let mut ctrl = cell.borrow_mut();
                 let target = ctrl.pending_submit.take().map(|(_, t)| t);
@@ -869,12 +975,14 @@ fn handle_action(s: Studio, action: OrbAction) {
             }
         }
         OrbAction::Context(OrbContextAction::Menu) => {
+            mark_orb_interaction();
             crate::orb_menu::open(s);
         }
     }
 }
 
 pub(crate) fn shutdown() {
+    ORB_DRAGGING.store(false, std::sync::atomic::Ordering::Release);
     crate::orb_menu::hide();
     CTRL.with(|cell| {
         let mut ctrl = cell.borrow_mut();
@@ -1046,5 +1154,16 @@ mod tests {
         for mode in [ExecutionMode::Custom, ExecutionMode::Local, ExecutionMode::Cloud] {
             assert_eq!(execution_mode_from_orb(execution_mode_to_orb(mode)), mode);
         }
+    }
+
+    #[test]
+    fn edge_snapped_orb_remains_on_monitor_and_protects_disconnected_monitor() {
+        let primary = [PxRect::new(0, 0, 1920, 1080)];
+        // 贴靠左/上边缘（留出 16px 可见）仍应判定在显示器内
+        assert!(position_is_on_a_monitor(-48, -48, 64, &primary));
+        // 少于 16px 可见则离屏
+        assert!(!position_is_on_a_monitor(-49, 100, 64, &primary));
+        // 断开后的副屏坐标离屏
+        assert!(!position_is_on_a_monitor(2500, 300, 64, &primary));
     }
 }

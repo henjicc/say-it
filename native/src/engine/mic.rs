@@ -50,7 +50,7 @@ type Meter = watch::Sender<Result<Levels, String>>;
 enum Command {
     Configure(String, MicHold),
     Meter(String, DspParams, Meter),
-    Begin(String, mpsc::Sender<Result<Capture, String>>),
+    Begin(String, bool, mpsc::Sender<Result<Capture, String>>),
     End,
 }
 #[derive(Clone, Default)]
@@ -89,11 +89,11 @@ impl Input {
             .map_err(|_| "无法监听输入电平")?;
         Ok(rx)
     }
-    pub(super) fn record(&self, name: String) -> Result<(Session, Capture), String> {
+    pub(super) fn record(&self, name: String, preroll: bool) -> Result<(Session, Capture), String> {
         let channel = self.channel()?;
         let (tx, rx) = mpsc::channel();
         channel
-            .send(Command::Begin(name, tx))
+            .send(Command::Begin(name, preroll, tx))
             .map_err(|_| "无法开始录音")?;
         let capture = rx.recv().map_err(|_| "麦克风线程已退出")??;
         Ok((Session(channel.clone()), capture))
@@ -144,17 +144,19 @@ impl Live {
         use cpal::platform::DeviceInner::Wasapi as Inner;
         matches!((self.device.as_inner(),default.as_inner()), (Inner(previous),Inner(current)) if previous==current)
     }
-    fn begin(&mut self) -> Result<Capture, String> {
+    fn begin(&mut self, preroll: bool) -> Result<Capture, String> {
         let rate = self.capture.rate;
         let converter = MonoResampler::new(rate)?;
         let (tx, rx) = mpsc::sync_channel(100);
-        if !self.buffer.is_empty() {
+        if preroll && !self.buffer.is_empty() {
             let samples = self.buffer.drain(..).collect();
             tx.send(Ok(Chunk {
                 at: Instant::now(),
                 samples,
             }))
             .map_err(|_| "预录传送失败")?;
+        } else {
+            self.buffer.clear();
         }
         self.idle = None;
         self.sink = Some(tx);
@@ -234,7 +236,7 @@ fn run(commands: mpsc::Receiver<Command>) {
                         }
                     }
                 }
-                Command::Begin(_, reply) if recording => {
+                Command::Begin(_, _, reply) if recording => {
                     let _ = reply.send(Err("麦克风正在录音".into()));
                     continue;
                 }
@@ -256,7 +258,7 @@ fn run(commands: mpsc::Receiver<Command>) {
                         v.idle = Some(Instant::now());
                     }
                 }
-                Command::Meter(ref name, _, _) | Command::Begin(ref name, _) => {
+                Command::Meter(ref name, _, _) | Command::Begin(ref name, _, _) => {
                     if live
                         .as_ref()
                         .is_some_and(|v| v.sink.is_none() && !v.matches_input(name))
@@ -271,7 +273,7 @@ fn run(commands: mpsc::Receiver<Command>) {
                                     Command::Meter(_, _, tx) => {
                                         let _ = tx.send(Err(e));
                                     }
-                                    Command::Begin(_, tx) => {
+                                    Command::Begin(_, _, tx) => {
                                         let _ = tx.send(Err(e));
                                     }
                                     _ => unreachable!(),
@@ -285,8 +287,8 @@ fn run(commands: mpsc::Receiver<Command>) {
                         Command::Meter(_, params, tx) => {
                             v.meter = Some((tx, VoiceLevelMeter::new(params, v.capture.rate)))
                         }
-                        Command::Begin(_, tx) => {
-                            let result = v.begin();
+                        Command::Begin(_, preroll, tx) => {
+                            let result = v.begin(preroll);
                             recording = result.is_ok();
                             if tx.send(result).is_err() && recording {
                                 recording = false;
@@ -329,8 +331,8 @@ mod tests {
         let (tx, commands) = mpsc::channel();
         let input = Input(Some(tx));
         std::thread::scope(|scope| {
-            let rejected = scope.spawn(|| input.record(String::new()).is_err());
-            let Command::Begin(_, reply) = commands.recv_timeout(Duration::from_secs(2)).unwrap()
+            let rejected = scope.spawn(|| input.record(String::new(), true).is_err());
+            let Command::Begin(_, _, reply) = commands.recv_timeout(Duration::from_secs(2)).unwrap()
             else {
                 panic!("expected Begin");
             };
@@ -384,7 +386,7 @@ mod tests {
         let count = job
             .audio(
                 || {
-                    let Command::Begin(_, reply) =
+                    let Command::Begin(_, _, reply) =
                         commands.recv_timeout(Duration::from_secs(2)).unwrap()
                     else {
                         panic!()

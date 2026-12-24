@@ -162,13 +162,13 @@ pub fn dialog(s: Studio) -> View {
         .child(option(
             s,
             "查词",
-            "选中单词、缩写或短语时，在助手中准备释义问题，确认后再提交。",
+            "选中单词、缩写或短语时，在独立窗口显示词典释义。",
             |p| &mut p.intent_scope.define,
         ))
         .child(option(
             s,
             "智能助手",
-            "默认关闭。开启后，提问或焦点不可输入时会转到助手，确认后再提交。",
+            "默认关闭。开启后，提问或焦点不可输入时会自动转给智能助手；关闭后仅通过专属快捷键唤起。",
             |p| &mut p.intent_scope.ask,
         ))
         .when(pro, |v| v.child(ignored(s)));

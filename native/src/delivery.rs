@@ -174,7 +174,10 @@ pub(crate) fn own_window_foreground() -> bool {
 pub(crate) fn app_name_matches(actual: &str, expected: &str) -> bool {
     let norm = |s: &str| {
         let t = s.trim().to_ascii_lowercase();
-        t.strip_suffix(".exe").unwrap_or(&t).to_owned()
+        t.strip_suffix(".exe")
+            .or_else(|| t.strip_suffix(".app"))
+            .unwrap_or(&t)
+            .to_owned()
     };
     let e = norm(expected);
     if e.is_empty() {
@@ -900,11 +903,12 @@ pub(crate) fn spawn_draft_observer(
 struct Selection {
     range: IUIAutomationTextRange,
     text: String,
+    truncated: bool,
 }
 
 #[cfg(windows)]
 impl Selection {
-    fn read(field: &IUIAutomationElement) -> Result<Self, &'static str> {
+    fn read_inner(field: &IUIAutomationElement, allow_truncated: bool) -> Result<Self, &'static str> {
         const LIMIT: i32 = 12000;
         let range = unsafe {
             let ranges = field
@@ -917,15 +921,35 @@ impl Selection {
             ranges.GetElement(0).map_err(|_| "无法读取当前选区")?
         };
         let value = unsafe { range.GetText(LIMIT + 1) }.map_err(|_| "无法读取选区文字")?;
-        if value.as_wide().len() > LIMIT as usize {
-            return Err("选中文字超过 12000 字符，请缩小选区");
+        let wide = value.as_wide();
+        if wide.len() > LIMIT as usize {
+            if !allow_truncated {
+                return Err("选中文字超过 12000 字符，请缩小选区");
+            }
+            let text = String::from_utf16_lossy(&wide[..LIMIT as usize]);
+            return Ok(Self {
+                range,
+                text,
+                truncated: true,
+            });
         }
-        let text = String::from_utf16(value.as_wide()).map_err(|_| "无法解析选区文字")?;
-        Ok(Self { range, text })
+        let text = String::from_utf16(wide).map_err(|_| "无法解析选区文字")?;
+        Ok(Self {
+            range,
+            text,
+            truncated: false,
+        })
+    }
+    fn read(field: &IUIAutomationElement) -> Result<Self, &'static str> {
+        Self::read_inner(field, false)
+    }
+    fn read_for_intent(field: &IUIAutomationElement) -> Result<Self, &'static str> {
+        Self::read_inner(field, true)
     }
     fn unchanged(&self, field: &IUIAutomationElement) -> bool {
-        Self::read(field).is_ok_and(|now| {
-            self.text == now.text
+        Self::read_inner(field, self.truncated).is_ok_and(|now| {
+            self.truncated == now.truncated
+                && self.text == now.text
                 && unsafe { self.range.Compare(&now.range) }.is_ok_and(|v| v.as_bool())
         })
     }
@@ -1081,7 +1105,11 @@ impl Previous {
         if !self.matches(&start, &text) {
             return Err(MOVED);
         }
-        Ok(Selection { range, text })
+        Ok(Selection {
+            range,
+            text,
+            truncated: false,
+        })
     }
 }
 #[cfg(windows)]
@@ -1603,15 +1631,16 @@ impl WindowRead {
                 .recv_timeout(remaining.min(std::time::Duration::from_millis(50)))
             {
                 Ok(Ok(crate::context::WindowOcrStage::Ready(text))) => return Ok(text),
-                Ok(Ok(crate::context::WindowOcrStage::DeferredPlugin(image))) => {
+                Ok(Ok(crate::context::WindowOcrStage::DeferredPlugin { native, image })) => {
                     if job.stop.skip.load(Ordering::Acquire) {
-                        return Ok(None);
+                        return Ok(native.format_non_empty(&[]));
                     }
                     let Some(spec) = self.plugin_ocr.as_ref() else {
-                        return Ok(None);
+                        return Ok(native.format_non_empty(&[]));
                     };
                     return crate::context::finalize_plugin_window_ocr(
                         spec,
+                        &native,
                         &image,
                         &job.cancel,
                         |notice| {
@@ -1648,8 +1677,15 @@ pub fn run(
     };
     // 本进程主窗口内输入不读取自身窗口上下文或应用外部场景规则。
     let app = (!own_window).then(|| target.app_name()).flatten();
+    let app_candidates_owned: Vec<String> = (!own_window && !no_target_window)
+        .then(|| target.app_candidates())
+        .unwrap_or_default();
+    let app_candidates_refs: Vec<&str> = app_candidates_owned.iter().map(String::as_str).collect();
     let target_is_sensitive = initial_inject_check.is_some_and(|c| c.is_sensitive)
-        || (!own_window && app.as_deref().is_some_and(crate::context::sensitive));
+        || (!own_window
+            && app_candidates_refs
+                .iter()
+                .any(|cand| crate::context::sensitive(cand)));
     if target_is_sensitive {
         // 密码框、受保护输入框及敏感软件绝不落盘听写历史、录音与统计（对齐主分支 dictation.rs:1266）。
         job.settings.history = false;
@@ -1657,34 +1693,47 @@ pub fn run(
         let _ = job.tx.send(Event::SensitiveSession);
     }
     let matched_profile = if let Some(pid) = profile_id.as_deref() {
-        match job.settings.select_dictation_profile(Some(pid), None).cloned() {
+        match job
+            .settings
+            .select_dictation_profile_any(Some(pid), &app_candidates_refs)
+            .cloned()
+        {
             Some(found) => Some(found),
             // 失效或已停用方案的专属快捷键直接静默忽略，不回落全局默认听写（对齐主分支 dictation.rs:182-193）。
             None => return Err("已取消处理".into()),
         }
     } else {
         job.settings
-            .select_dictation_profile(None, app.as_deref())
+            .select_dictation_profile_any(None, &app_candidates_refs)
             .cloned()
     };
     if let Some(profile) = &matched_profile {
         job.settings.apply_dictation_profile(profile);
     }
+    let _ = job.tx.send(Event::EffectivePasteMode(job.settings.paste));
     job.settings
         .check_source(job.page, &job.source)
         .map_err(String::from)?;
     let orb_driven = matches!(origin, Origin::Orb | Origin::Shake | Origin::Rapid)
         || (origin == Origin::Shortcut && job.settings.orb.enabled);
     job.settings.auto_intent &= !orb_driven && job.settings.intent_scope.active();
-    if let Some(name) = &app {
+    if !app_candidates_refs.is_empty() {
         if job.settings.polish {
-            job.settings.apply_scene(name);
+            job.settings.apply_scene_any(&app_candidates_refs);
         }
         let force_intent = matched_profile.as_ref().and_then(|p| p.auto_intent) == Some(true);
         let force_context = matched_profile.as_ref().and_then(|p| p.screen_context) == Some(true);
-        if (!force_intent && job.settings.intent_scope.ignores(name))
-            || (!force_context && job.settings.context_blocked(name))
-            || crate::context::sensitive(name)
+        if (!force_intent
+            && app_candidates_refs
+                .iter()
+                .any(|c| job.settings.intent_scope.ignores(c)))
+            || (!force_context
+                && app_candidates_refs
+                    .iter()
+                    .any(|c| job.settings.context_blocked(c)))
+            || app_candidates_refs
+                .iter()
+                .any(|c| crate::context::sensitive(c))
         {
             job.settings.auto_intent = false;
         }
@@ -1694,7 +1743,8 @@ pub fn run(
     let job = &job;
     let selection = initial
         .as_ref()
-        .and_then(|(_, field, _)| Selection::read(field).ok());
+        .and_then(|(_, field, _)| Selection::read_for_intent(field).ok());
+    let selection_truncated = selection.as_ref().is_some_and(|s| s.truncated);
     let anchor = initial
         .as_ref()
         .filter(|_| track)
@@ -1745,9 +1795,7 @@ pub fn run(
     let permits_dynamic = !own_window
         && !no_target_window
         && !target_is_sensitive
-        && app
-            .as_deref()
-            .is_some_and(|name| job.settings.permits_window_ocr(name));
+        && job.settings.permits_window_ocr_any(&app_candidates_refs);
     let prepare = || {
         if !permits_dynamic {
             return;
@@ -1946,9 +1994,9 @@ pub fn run(
             .get()
             .and_then(|r| r.as_ref().ok())
             .and_then(WindowRead::try_ready)?;
-        let redacted = crate::context::window_text(
+        let redacted = crate::context::window_text_any(
             &job.settings,
-            app.as_deref().unwrap_or_default(),
+            &app_candidates_refs,
             |_| Some(raw.clone()),
         );
         (!redacted.trim().is_empty()).then_some(redacted)
@@ -1970,20 +2018,18 @@ pub fn run(
     let captured_context = std::cell::RefCell::new(String::new());
     let context = |normal: bool| {
         dynamic_stop.store(true, Ordering::Release);
-        if selected.is_some()
+        // 说话期间选区变化不在此硬中断普通听写或提问，交由自动意图按 Edit/Translate 降级回答窗（对齐主分支 assistant.rs:1565-1570）。
+        let selection_changed = selected.is_some()
             && !matched().is_some_and(|field| {
                 valid_window() && selection.as_ref().is_some_and(|sel| sel.unchanged(&field))
-            })
-        {
-            return Err("输入焦点或选区已改变，已保留原文。".into());
-        }
+            });
         let mut screen = if !own_window
             && !no_target_window
             && (normal || (selected.is_some() && job.settings.dictation_service().is_some()))
         {
-            crate::context::window_text(
+            crate::context::window_text_any(
                 &job.settings,
-                app.as_deref().unwrap_or_default(),
+                &app_candidates_refs,
                 |budget| {
                     if !valid_window() {
                         return None;
@@ -2034,9 +2080,9 @@ pub fn run(
                 total_chars += len;
             }
             if total_chars > 0 {
-                let redacted = crate::context::window_text(
+                let redacted = crate::context::window_text_any(
                     &job.settings,
-                    app.as_deref().unwrap_or_default(),
+                    &app_candidates_refs,
                     |_| Some(dyn_buf.clone()),
                 );
                 if !redacted.trim().is_empty() {
@@ -2065,9 +2111,10 @@ pub fn run(
             screen,
             selection: selected.map(|s| s.text.clone()).unwrap_or_default(),
             editable,
+            selection_truncated,
+            selection_changed,
         })
     };
-    let app_candidates_vec: Vec<&str> = app.as_deref().into_iter().collect();
     let mut trace_record = trace
         .as_ref()
         .filter(|t| t.audio)
@@ -2116,7 +2163,7 @@ pub fn run(
                     raw_spoken,
                     false,
                     *trace_meta.borrow(),
-                    &app_candidates_vec,
+                    &app_candidates_refs,
                     app.as_deref().unwrap_or(""),
                     &captured_context.borrow(),
                     target_is_sensitive,
@@ -2129,20 +2176,26 @@ pub fn run(
     dynamic_stop.store(true, Ordering::Release);
     drop(pending);
     let (text, snippet_matched) = match output {
-        engine::intent::Output::Text(text) => (text, false),
+        engine::intent::Output::Text(text) => {
+            // 带选区改写/翻译若说话期间选区已变，不覆写新光标位置，降级在回答窗展示结果（对齐主分支 assistant.rs:1565-1570）。
+            let is_edit_or_translate = matches!(
+                trace_meta.borrow().intent,
+                Some("edit" | "translate")
+            );
+            if is_edit_or_translate && selected.is_some() && valid_field().is_none() {
+                return Ok(Event::Assistant(engine::intent::AssistantOutput::Definition(
+                    text,
+                )));
+            }
+            (text, false)
+        }
         engine::intent::Output::Snippet(text) => (text, true),
         engine::intent::Output::IdleStopped(text) => {
             return Ok(Event::IdleStopped { text });
         }
         engine::intent::Output::Assistant(mut result) => {
-            if job.cancel.load(Ordering::Acquire)
-                || !Target::foreground().is_some_and(|now| now.same_window(target))
-                || selected.is_some()
-                    && !matched().is_some_and(|field| {
-                        selection.as_ref().is_some_and(|v| v.unchanged(&field))
-                    })
-            {
-                return Err("输入焦点或选区已改变，已取消助手操作".into());
+            if job.cancel.load(Ordering::Acquire) {
+                return Err("已取消处理".into());
             }
             if let engine::intent::AssistantOutput::Ask(ref mut q) = result {
                 *q = annotate_if_needed(&raw_spoken, std::mem::take(q), true);
@@ -2171,15 +2224,18 @@ pub fn run(
         return Err("已取消处理".into());
     }
     let delivered = delivered_text(&text);
+    if !delivered.trim().is_empty() {
+        crate::engine::play_end_cue(&job.settings);
+    }
     let observe_snapshot = (!own_window
         && !snippet_matched
         && !auto_enter
         && !target_is_sensitive
         && job.settings.history
         && job.settings.history_prefs.observe_edits
-        && !app
-            .as_deref()
-            .is_some_and(|a| job.settings.history_prefs.is_app_excluded(a)))
+        && !app_candidates_refs
+            .iter()
+            .any(|a| job.settings.history_prefs.is_app_excluded(a)))
     .then(|| {
         let field = matched()?;
         let rid = runtime_id(&field)?;
@@ -2220,7 +2276,7 @@ pub fn run(
             raw_spoken,
             snippet_matched,
             *trace_meta.borrow(),
-            &app_candidates_vec,
+            &app_candidates_refs,
             app.as_deref().unwrap_or(""),
             &captured_context.borrow(),
             target_is_sensitive,
@@ -2607,6 +2663,115 @@ impl Target {
 }
 
 #[cfg(windows)]
+fn windows_process_friendly_name(pid: u32) -> Option<String> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::Storage::FileSystem::{
+        GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW,
+    };
+    use windows::Win32::System::Threading::{
+        OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+        QueryFullProcessImageNameW,
+    };
+    use windows::core::PCWSTR;
+    if pid == 0 {
+        return None;
+    }
+    let path_wide: Vec<u16> = unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut buf = vec![0u16; 512];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_WIN32,
+            windows::core::PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        )
+        .is_ok();
+        let _ = CloseHandle(handle);
+        if !ok || len == 0 {
+            return None;
+        }
+        buf.truncate(len as usize);
+        buf.push(0);
+        buf
+    };
+    unsafe {
+        let mut dummy = 0u32;
+        let size = GetFileVersionInfoSizeW(PCWSTR(path_wide.as_ptr()), Some(&mut dummy));
+        if size == 0 || size > 4 * 1024 * 1024 {
+            return None;
+        }
+        let mut data = vec![0u32; (size as usize).div_ceil(4)];
+        GetFileVersionInfoW(
+            PCWSTR(path_wide.as_ptr()),
+            0,
+            size,
+            data.as_mut_ptr().cast(),
+        )
+        .ok()?;
+        let mut trans_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+        let mut trans_len = 0u32;
+        let trans_query: Vec<u16> = "\\VarFileInfo\\Translation\0".encode_utf16().collect();
+        let mut langs = Vec::new();
+        if VerQueryValueW(
+            data.as_ptr().cast(),
+            PCWSTR(trans_query.as_ptr()),
+            &mut trans_ptr,
+            &mut trans_len,
+        )
+        .as_bool()
+            && !trans_ptr.is_null()
+            && trans_len >= 4
+        {
+            let count = (trans_len as usize) / 4;
+            let base = trans_ptr as *const u16;
+            for i in 0..count {
+                let lang = std::ptr::read_unaligned(base.add(i * 2));
+                let cp = std::ptr::read_unaligned(base.add(i * 2 + 1));
+                langs.push((lang, cp));
+            }
+        }
+        if langs.is_empty() {
+            langs.push((0x0409, 0x04B0));
+            langs.push((0x0804, 0x04B0));
+        }
+        for (lang, cp) in langs {
+            for field in ["FileDescription", "ProductName"] {
+                let sub: Vec<u16> = format!("\\StringFileInfo\\{lang:04x}{cp:04x}\\{field}\0")
+                    .encode_utf16()
+                    .collect();
+                let mut val_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+                let mut val_len = 0u32;
+                if VerQueryValueW(
+                    data.as_ptr().cast(),
+                    PCWSTR(sub.as_ptr()),
+                    &mut val_ptr,
+                    &mut val_len,
+                )
+                .as_bool()
+                    && !val_ptr.is_null()
+                    && val_len > 1
+                {
+                    let base = val_ptr as *const u16;
+                    let mut units = Vec::with_capacity(val_len as usize);
+                    for i in 0..(val_len as usize) {
+                        units.push(std::ptr::read_unaligned(base.add(i)));
+                    }
+                    let s = String::from_utf16_lossy(&units)
+                        .trim_end_matches('\0')
+                        .trim()
+                        .to_owned();
+                    if !s.is_empty() {
+                        return Some(s);
+                    }
+                }
+            }
+        }
+        None
+    }
+}
+
+#[cfg(windows)]
 impl Target {
     pub fn foreground() -> Option<Self> {
         // 对齐正式版 active_app_context::windows::activation_target：
@@ -2658,7 +2823,41 @@ impl Target {
     }
 
     pub(crate) fn app_candidates(self) -> Vec<String> {
-        self.app_name().into_iter().collect()
+        let mut out = Vec::new();
+        let mut push = |val: &str| {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() && !out.iter().any(|x: &String| x.eq_ignore_ascii_case(trimmed)) {
+                out.push(trimmed.to_owned());
+            }
+        };
+        if let Some(proc_name) = self.app_name() {
+            push(&proc_name);
+            if let Some(stem) = std::path::Path::new(&proc_name)
+                .file_stem()
+                .and_then(|s| s.to_str())
+            {
+                push(stem);
+            }
+        }
+        let hwnd = HWND(self.window as *mut _);
+        if !hwnd.0.is_null() {
+            let (real_pid, _) = crate::context::resolve_window_pid_and_name(hwnd);
+            let pid = if real_pid != 0 { real_pid } else { self.process };
+            if let Some(desc) = windows_process_friendly_name(pid) {
+                push(&desc);
+            }
+        }
+        out
+    }
+
+    pub(crate) fn is_alive(self) -> bool {
+        let hwnd = HWND(self.window as *mut _);
+        if hwnd.0.is_null() || !unsafe { IsWindow(hwnd).as_bool() } {
+            return false;
+        }
+        let mut live_pid = 0u32;
+        unsafe { WinGetWindowThreadProcessId(hwnd, Some(&mut live_pid)) };
+        live_pid != 0 && live_pid == self.process
     }
 
     pub fn accepts_rapid_click_input(self, position: (i32, i32), cursor_is_ibeam: bool) -> bool {
@@ -2841,8 +3040,8 @@ pub(crate) fn reinject_text(
     if text.trim().is_empty() {
         return Err("这条记录没有可重试注入的结果".into());
     }
-    // 给系统留出时间将焦点从已隐藏的主窗口交还给先前应用窗口。
-    std::thread::sleep(Duration::from_millis(180));
+    // 给系统留出时间将焦点从已隐藏的主窗口交还给先前应用窗口（对齐主分支 history.rs:1581 的 250ms）。
+    std::thread::sleep(Duration::from_millis(250));
     let hwnd = unsafe { GetForegroundWindow() };
     if hwnd.0.is_null() {
         return Err("没有可输入的目标窗口".into());
@@ -2852,17 +3051,23 @@ pub(crate) fn reinject_text(
     if pid == 0 || pid == std::process::id() {
         return Err("请先聚焦到目标输入框再重试输入".into());
     }
-    if crate::context::sensitive(&app_name) {
-        return Err("目标窗口属于受保护应用，请手动复制粘贴".into());
-    }
-    if !app_name_matches(&app_name, expected_app) {
-        return Err("当前激活窗口与记录来源应用不一致，已取消重新输入".into());
-    }
     let target = Target {
         process: pid,
         window: hwnd.0 as usize,
         focus: 0,
     };
+    let candidates = target.app_candidates();
+    if crate::context::sensitive(&app_name)
+        || candidates.iter().any(|c| crate::context::sensitive(c))
+    {
+        return Err("目标窗口属于受保护应用，请手动复制粘贴".into());
+    }
+    if !expected_app.trim().is_empty()
+        && !app_name_matches(&app_name, expected_app)
+        && !candidates.iter().any(|c| app_name_matches(c, expected_app))
+    {
+        return Err("当前激活窗口与记录来源应用不一致，已取消重新输入".into());
+    }
     let (check, _) = probe_target_uia(target).map_err(String::from)?;
     validate_injection_target(check).map_err(String::from)?;
     if paste_mode {
@@ -3049,7 +3254,7 @@ pub fn start_external(s: Studio, target: Target, origin: Origin) {
     }
 }
 
-pub fn trigger_assistant(s: Studio, tab: usize) {
+pub fn trigger_assistant(s: Studio, tab: usize, captured_target: Option<Target>) {
     if s.preview
         || s.exiting.get()
         || s.modal.get_untracked() == Some(crate::onboarding::DIALOG)
@@ -3058,18 +3263,16 @@ pub fn trigger_assistant(s: Studio, tab: usize) {
         return;
     }
     if let Some((owner, activity)) = s.busy.get_untracked() {
-        if owner == Page::Assistant
-            && !s.interpreting.active.get_untracked()
-            && activity == Activity::Mic
-            && s.output
-                .get_untracked()
-                .is_none_or(|(_, origin)| origin == Origin::Assistant(tab))
+        // 听写与助手快捷键互停（对齐主分支 assistant.rs:370-374 / dictation.rs:1010-1035）。
+        if activity == Activity::Mic
+            && (owner == Page::Dictation
+                || (owner == Page::Assistant && !s.interpreting.active.get_untracked()))
         {
             s.stop();
         }
         return;
     }
-    if let Some(target) = Target::foreground() {
+    if let Some(target) = captured_target.or_else(Target::foreground) {
         if target.is_own_process()
             && s.page.get_untracked() == Page::Assistant
             && s.modal.get_untracked().is_none()
@@ -3210,7 +3413,10 @@ fn trigger_with_profile(s: Studio, target: Option<Target>, profile_id: Option<St
         return;
     }
     if let Some((page, activity)) = s.busy.get_untracked() {
-        if page == Page::Dictation && activity == Activity::Mic {
+        if activity == Activity::Mic
+            && (page == Page::Dictation
+                || (page == Page::Assistant && !s.interpreting.active.get_untracked()))
+        {
             s.stop()
         }
         return;

@@ -116,6 +116,6 @@ pub fn set_look(look: core::look::Look) {
 }
 
 pub use screens::{
-    cursor_anchor, cursor_px, monitor_metrics_at, monitor_metrics_for_anchor, point_on_any_monitor,
-    primary_monitor_metrics, quartz_to_desktop_px, reference_size,
+    all_monitor_rects, cursor_anchor, cursor_px, monitor_metrics_at, monitor_metrics_for_anchor,
+    point_on_any_monitor, primary_monitor_metrics, quartz_to_desktop_px, reference_size,
 };

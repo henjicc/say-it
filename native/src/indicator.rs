@@ -126,6 +126,17 @@ pub fn begin(job: &Job) {
     host::post::<Capsule>(Command::SetState(IndicatorState::Recording));
 }
 
+pub fn current_epoch() -> u64 {
+    SESSION_EPOCH.load(Ordering::Acquire)
+}
+
+pub fn show_notice_if_epoch(p: &Preferences, expected_epoch: u64, message: &str) {
+    if SESSION_EPOCH.load(Ordering::Acquire) != expected_epoch {
+        return;
+    }
+    show_notice(p, message);
+}
+
 pub fn show_notice(p: &Preferences, message: &str) {
     SESSION_EPOCH.fetch_add(1, Ordering::AcqRel);
     let anchor = prepare_anchor(p);

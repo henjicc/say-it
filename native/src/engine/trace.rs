@@ -280,7 +280,7 @@ impl Job {
                 .map(|h| h.text.clone())
                 .filter(|t| !t.trim().is_empty())
                 .collect();
-            let global_ctx = self.settings.render_context_preview();
+            let global_ctx = self.settings.render_smart_context();
             let sample = json!({
                 "time": time,
                 "rawText": raw,

@@ -155,6 +155,10 @@ impl Target {
         out
     }
 
+    pub(crate) fn is_alive(self) -> bool {
+        self.process != 0 && target_window_info(self).is_some()
+    }
+
     pub fn accepts_rapid_click_input(self, position: (i32, i32), cursor_is_ibeam: bool) -> bool {
         let verdict = match macos_native::rapid_click_input_verdict(self.process, position)
             .ok()
@@ -356,7 +360,7 @@ pub(crate) fn reinject_text(
     if text.trim().is_empty() {
         return Err("这条记录没有可重试注入的结果".into());
     }
-    std::thread::sleep(Duration::from_millis(180));
+    std::thread::sleep(Duration::from_millis(250));
     let info = macos_native::frontmost_window().map_err(|_| "没有可输入的目标窗口".to_owned())?;
     if info.process_id == 0 || info.process_id == std::process::id() {
         return Err("请先聚焦到目标输入框再重试输入".into());
@@ -670,15 +674,16 @@ impl WindowRead {
                 .recv_timeout(remaining.min(Duration::from_millis(50)))
             {
                 Ok(Ok(crate::context::WindowOcrStage::Ready(text))) => return Ok(text),
-                Ok(Ok(crate::context::WindowOcrStage::DeferredPlugin(image))) => {
+                Ok(Ok(crate::context::WindowOcrStage::DeferredPlugin { native, image })) => {
                     if job.stop.skip.load(Ordering::Acquire) {
-                        return Ok(None);
+                        return Ok(native.format_non_empty(&[]));
                     }
                     let Some(spec) = self.plugin_ocr.as_ref() else {
-                        return Ok(None);
+                        return Ok(native.format_non_empty(&[]));
                     };
                     return crate::context::finalize_plugin_window_ocr(
                         spec,
+                        &native,
                         &image,
                         &job.cancel,
                         |notice| {
@@ -904,6 +909,7 @@ pub fn run(
     if let Some(profile) = &matched_profile {
         job.settings.apply_dictation_profile(profile);
     }
+    let _ = job.tx.send(Event::EffectivePasteMode(job.settings.paste));
     job.settings
         .check_source(job.page, &job.source)
         .map_err(String::from)?;
@@ -945,6 +951,7 @@ pub fn run(
         .then(|| macos_native::accessibility_context(target.process, 6000, false).ok())
         .flatten()
         .filter(|ax| !ax.secure);
+    let selection_truncated = initial_ax.as_ref().is_some_and(|ax| ax.truncated);
     let selected_text = initial_ax
         .as_ref()
         .and_then(|ax| ax.selected_text.as_deref())
@@ -953,6 +960,19 @@ pub fn run(
     let valid_window = || {
         Target::foreground().is_some_and(|now| same_target_window(now, target))
             && !job.cancel.load(Ordering::Acquire)
+    };
+    let selection_unchanged = || -> bool {
+        let Some(ref expected_sel) = selected_text else {
+            return true;
+        };
+        if !valid_window() {
+            return false;
+        }
+        macos_native::accessibility_context(target.process, 6000, false)
+            .ok()
+            .filter(|ax| !ax.secure)
+            .and_then(|ax| ax.selected_text)
+            .is_some_and(|now| now == *expected_sel)
     };
     let pending = std::cell::OnceCell::new();
     struct StopFlagGuard(std::sync::Arc<std::sync::atomic::AtomicBool>);
@@ -1309,10 +1329,13 @@ pub fn run(
             }
         }
         *captured_context.borrow_mut() = screen.clone();
+        let selection_changed = selected_text.is_some() && !selection_unchanged();
         Ok(crate::engine::intent::Focus {
             screen,
             selection: selected_text.clone().unwrap_or_default(),
             editable,
+            selection_truncated,
+            selection_changed,
         })
     };
     let process_name_str = win_info
@@ -1382,14 +1405,25 @@ pub fn run(
     dynamic_stop.store(true, Ordering::Release);
     drop(pending);
     let (text, snippet_matched) = match output {
-        crate::engine::intent::Output::Text(text) => (text, false),
+        crate::engine::intent::Output::Text(text) => {
+            let is_edit_or_translate = matches!(
+                trace_meta.borrow().intent,
+                Some("edit" | "translate")
+            );
+            if is_edit_or_translate && selected_text.is_some() && !selection_unchanged() {
+                return Ok(Event::Assistant(
+                    crate::engine::intent::AssistantOutput::Definition(text),
+                ));
+            }
+            (text, false)
+        }
         crate::engine::intent::Output::Snippet(text) => (text, true),
         crate::engine::intent::Output::IdleStopped(text) => {
             return Ok(Event::IdleStopped { text });
         }
         crate::engine::intent::Output::Assistant(mut result) => {
-            if job.cancel.load(Ordering::Acquire) || !valid_window() {
-                return Err("输入焦点或选区已改变，已取消助手操作".into());
+            if job.cancel.load(Ordering::Acquire) {
+                return Err("已取消处理".into());
             }
             if let crate::engine::intent::AssistantOutput::Ask(ref mut q) = result {
                 *q = annotate_if_needed(&raw_spoken, std::mem::take(q), true);
@@ -1416,6 +1450,9 @@ pub fn run(
         return Err("已取消处理".into());
     }
     let delivered = delivered_text(&text);
+    if !delivered.trim().is_empty() {
+        crate::engine::play_end_cue(&job.settings);
+    }
     let observe_snapshot = (!own_window
         && !snippet_matched
         && !auto_enter

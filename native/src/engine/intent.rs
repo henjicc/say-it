@@ -63,6 +63,8 @@ pub(crate) struct Focus {
     pub screen: String,
     pub selection: String,
     pub editable: bool,
+    pub selection_truncated: bool,
+    pub selection_changed: bool,
 }
 
 impl Focus {
@@ -95,6 +97,23 @@ pub(crate) enum OnlineResolution {
 }
 
 #[derive(Debug, PartialEq)]
+pub(crate) enum LocalResolution {
+    Dictate(String),
+    Ready {
+        action: Intent,
+        text: String,
+        editable: bool,
+    },
+    Delegate {
+        action: Intent,
+        selection: String,
+        spoken: String,
+        editable: bool,
+    },
+    SelectionTooLong,
+}
+
+#[derive(Debug, PartialEq)]
 pub enum AssistantOutput {
     Definition(String),
     Ask(String),
@@ -118,6 +137,8 @@ pub(super) struct Routing<'a> {
     plan: OnlineIntentPlan,
     selection: &'a str,
     editable: bool,
+    selection_truncated: bool,
+    selection_changed: bool,
     pub(super) language: &'static str,
 }
 impl<'a> Routing<'a> {
@@ -126,6 +147,8 @@ impl<'a> Routing<'a> {
         let online = p.dictation_service().is_some();
         let mut selection = "";
         let editable = focus.is_none_or(|f| f.editable);
+        let selection_truncated = focus.is_some_and(|f| f.selection_truncated);
+        let selection_changed = focus.is_some_and(|f| f.selection_changed);
         let mut plan = OnlineIntentPlan::PlainDictation;
         if automatic && p.auto_intent && (focus.is_some() || !online) {
             if let Some(f) = focus {
@@ -146,6 +169,8 @@ impl<'a> Routing<'a> {
             plan,
             selection,
             editable,
+            selection_truncated,
+            selection_changed,
             language: match p.assistant.languages.target.as_str() {
                 "ja" => "日文",
                 "ko" => "韩文",
@@ -155,6 +180,13 @@ impl<'a> Routing<'a> {
                 _ => "英文",
             },
         }
+    }
+
+    pub fn selection_truncated(&self) -> bool {
+        self.selection_truncated
+    }
+    pub fn selection_changed(&self) -> bool {
+        self.selection_changed
     }
 
     pub fn has_selection(&self) -> bool {
@@ -254,7 +286,7 @@ impl<'a> Routing<'a> {
             forced: None,
         }
     }
-    pub fn local(&self, raw: &str, spoken: &str) -> Option<Output> {
+    pub fn resolve_local(&self, raw: &str, spoken: &str) -> Option<LocalResolution> {
         let OnlineIntentPlan::Classify { candidates, .. } = &self.plan else {
             return None;
         };
@@ -267,23 +299,61 @@ impl<'a> Routing<'a> {
         if !candidates.contains(&intent) {
             return None;
         }
+        let has_selection = !self.selection.is_empty();
+        let over_local_selection_limit =
+            has_selection && self.selection.chars().count() > SELECTION_CHARS;
         match intent {
-            Intent::Define if !text.is_empty() => {
-                Some(Output::Assistant(AssistantOutput::Definition(text.into())))
-            }
-            Intent::Ask | Intent::Define => Some(self.dispatch_fallback_output(intent, spoken)),
+            Intent::Dictate => (!text.is_empty()).then(|| LocalResolution::Dictate(text.into())),
+            Intent::Define if !text.is_empty() => Some(LocalResolution::Ready {
+                action: Intent::Define,
+                text: text.into(),
+                editable: false,
+            }),
+            Intent::Ask | Intent::Define => Some(LocalResolution::Delegate {
+                action: intent,
+                selection: self.selection.to_owned(),
+                spoken: spoken.to_owned(),
+                editable: self.editable,
+            }),
             Intent::Edit | Intent::Translate
-                if text.is_empty()
-                    || (!self.selection.is_empty()
-                        && self.selection.chars().count() > SELECTION_CHARS) =>
+                if has_selection
+                    && (self.selection_truncated || (!text.is_empty() && over_local_selection_limit)) =>
             {
-                Some(self.dispatch_fallback_output(intent, spoken))
+                Some(LocalResolution::SelectionTooLong)
             }
-            _ if text.is_empty() => None,
-            Intent::Edit | Intent::Translate if !self.editable => {
-                Some(Output::Assistant(AssistantOutput::Definition(text.into())))
+            Intent::Edit | Intent::Translate if text.is_empty() => Some(LocalResolution::Delegate {
+                action: intent,
+                selection: self.selection.to_owned(),
+                spoken: spoken.to_owned(),
+                editable: self.editable,
+            }),
+            Intent::Edit | Intent::Translate => Some(LocalResolution::Ready {
+                action: intent,
+                text: text.into(),
+                editable: self.editable && !self.selection_changed,
+            }),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn local(&self, raw: &str, spoken: &str) -> Option<Output> {
+        match self.resolve_local(raw, spoken)? {
+            LocalResolution::Dictate(s) => Some(Output::Text(s)),
+            LocalResolution::Ready {
+                action,
+                text,
+                editable,
+            } => {
+                if action == Intent::Define || !editable {
+                    Some(Output::Assistant(AssistantOutput::Definition(text)))
+                } else {
+                    Some(Output::Text(text))
+                }
             }
-            _ => Some(Output::Text(text.into())),
+            LocalResolution::Delegate { action, spoken, .. } => {
+                Some(self.dispatch_fallback_output(action, &spoken))
+            }
+            LocalResolution::SelectionTooLong => None,
         }
     }
     fn dispatch_fallback_output(&self, action: Intent, spoken: &str) -> Output {
@@ -356,6 +426,7 @@ mod tests {
             screen: String::new(),
             selection: "Example".into(),
             editable: true,
+            ..Default::default()
         };
         let r = Routing::new(&p, Some(&focus), true);
         assert_eq!(
@@ -395,6 +466,7 @@ mod tests {
             selection: "示例".into(),
             screen: String::new(),
             editable: true,
+            ..Default::default()
         };
         let route = Routing::new(&p, Some(&focus), true);
         assert_eq!(route.local_input().target_lang, "日文");
@@ -415,6 +487,7 @@ mod tests {
             editable: true,
             screen: String::new(),
             selection: "保留原文".into(),
+            ..Default::default()
         };
         let mut scope = Scope::default();
         assert!(f.bypass_min(&scope, "你好"));
@@ -450,6 +523,7 @@ mod tests {
             editable: true,
             screen: String::new(),
             selection: "selected text".into(),
+            ..Default::default()
         };
         let route = Routing::new(&p, Some(&focus), true);
         let (system, user) = route.online_prompt("test".into(), "通用");
@@ -463,6 +537,45 @@ mod tests {
                 editable: true,
                 ..
             } if selection == "selected text"
+        ));
+    }
+
+    #[test]
+    fn resolve_local_handles_truncated_selection_changed_focus_and_empty_delegate() {
+        let p = Preferences {
+            auto_intent: true,
+            ..Default::default()
+        };
+        let truncated = Focus {
+            editable: true,
+            selection: "abc".into(),
+            selection_truncated: true,
+            ..Default::default()
+        };
+        assert!(matches!(
+            Routing::new(&p, Some(&truncated), true).resolve_local("</think><edit>改好", "改短"),
+            Some(LocalResolution::SelectionTooLong)
+        ));
+        let changed = Focus {
+            editable: true,
+            selection: "abc".into(),
+            selection_changed: true,
+            ..Default::default()
+        };
+        assert!(matches!(
+            Routing::new(&p, Some(&changed), true).resolve_local("</think><edit>改好", "改短"),
+            Some(LocalResolution::Ready {
+                action: Intent::Edit,
+                editable: false,
+                ..
+            })
+        ));
+        assert!(matches!(
+            Routing::new(&p, Some(&changed), true).resolve_local("</think><edit>", "改短"),
+            Some(LocalResolution::Delegate {
+                action: Intent::Edit,
+                ..
+            })
         ));
     }
 }

@@ -396,10 +396,34 @@ pub struct ReplayMetrics {
     pub breakdown: PromptBreakdown,
 }
 
+fn intent_label(action: prompt::Intent) -> &'static str {
+    match action {
+        prompt::Intent::Ask => "ask",
+        prompt::Intent::Define => "define",
+        prompt::Intent::Edit => "edit",
+        prompt::Intent::Translate => "translate",
+        prompt::Intent::Dictate => "dictate",
+    }
+}
+
+pub(crate) fn play_end_cue(prefs: &Preferences) {
+    if prefs.cues.enabled && prefs.cues.tones[1] != "none" {
+        let dir = crate::cues::directory();
+        let tone = prefs.cues.tones[1].clone();
+        let _ = std::thread::Builder::new()
+            .name("sayit-end-cue".into())
+            .spawn(move || {
+                let _ = crate::cues::play(dir.as_deref(), &tone, 1);
+            });
+    }
+}
+
 pub enum Event {
     SensitiveSession,
     AutoEnterFailed,
     RawRecognized(String),
+    PreserveSelection,
+    EffectivePasteMode(bool),
     Delivered(Option<crate::delivery::Previous>),
     ClipboardFallback(String),
     IdleStopped {
@@ -1857,25 +1881,21 @@ impl Job {
                                     .name("sayit-spec-polish".into())
                                     .spawn(move || {
                                         let selected = prefs_clone.local_model(None);
-                                        let Ok((model_path, _)) = llm_model(&prefs_clone, selected) else {
+                                        let Ok((model_path, kind)) = llm_model(&prefs_clone, selected) else {
                                             return;
                                         };
                                         let hotwords = prefs_clone
                                             .hotwords()
                                             .take(prompt::MAX_HOTWORDS)
                                             .collect::<Vec<_>>();
-                                        let rendered_ctx = prefs_clone.render_context_preview();
-                                        let note = if prefs_clone.history
-                                            && prefs_clone.history_prefs.correction_learning
-                                            && !prefs_clone.expression.is_empty()
-                                        {
-                                            if rendered_ctx.is_empty() {
-                                                format!("表达偏好：{}", prefs_clone.expression)
-                                            } else {
-                                                format!("{rendered_ctx}\n表达偏好：{}", prefs_clone.expression)
-                                            }
-                                        } else {
-                                            rendered_ctx
+                                        let note = prefs_clone.render_smart_context();
+                                        let target_lang = match prefs_clone.assistant.languages.target.as_str() {
+                                            "ja" => "日文",
+                                            "ko" => "韩文",
+                                            "fr" => "法文",
+                                            "de" => "德文",
+                                            "es" => "西班牙文",
+                                            _ => "英文",
                                         };
                                         let (head, body) = prompt::PolishInput {
                                             scene: crate::scene_apps::scene_tag(
@@ -1885,7 +1905,12 @@ impl Job {
                                             hotwords,
                                             note,
                                             screen: screen_snap.clone(),
-                                            intent: None,
+                                            intent: (kind == Model::Current).then(|| prompt::IntentInput {
+                                                editable: true,
+                                                selection: String::new(),
+                                                target_lang,
+                                                forced: Some(prompt::Intent::Dictate),
+                                            }),
                                             text: candidate.clone(),
                                         }
                                         .prompt();
@@ -2005,11 +2030,11 @@ impl Job {
                         .is_some_and(|f| f.bypass_min(&self.settings.intent_scope, &raw))));
         let unsupported = polish && !self.settings.supports_polish_template();
         if unsupported {
-            self.send(Event::Notice(
-                "本地整理模型只支持场景感知润色和通用润色，已使用识别结果".into(),
-            ))?;
+            spec_cancel.cancel_now();
+            return Err("本地听写整理模型只支持内置的润色模板，其他模板请换用大模型".into());
         }
-        let (smart_text, smart_applied) = if polish && !unsupported {
+        let mut dispatched_intent = false;
+        let (smart_text, smart_applied) = if polish {
             if self.cancel.load(Ordering::Acquire) {
                 spec_cancel.cancel_now();
                 return Err("已取消处理".into());
@@ -2050,6 +2075,7 @@ impl Job {
                 {
                     meta.borrow_mut().intent = Some(kind);
                 }
+                dispatched_intent = matches!(intent_hit, Some("edit" | "translate"));
                 match out {
                     Output::Text(s) => (s, !self.stop.skip.load(Ordering::Acquire)),
                     Output::Snippet(s) => return Ok(Output::Snippet(s)),
@@ -2063,6 +2089,10 @@ impl Job {
         };
         if let Some(meta) = context.as_ref().and_then(|c| c.trace_meta) {
             meta.borrow_mut().smart_applied = smart_applied;
+        }
+        // 自动意图派发成功（选区改写/翻译）跳过听写指代补注、本地规则与学习纠错（对齐主分支 dictation.rs:3816-3822）。
+        if dispatched_intent {
+            return Ok(Output::Text(smart_text));
         }
         // 对齐主分支 dictation.rs:3935-3983：在本地规则与学习纠错之前补注指代内容。
         let annotated = if let Some(annotate) = context.as_ref().and_then(|c| c.annotate) {
@@ -2258,7 +2288,10 @@ impl Job {
             Device::selected(&self.settings, self.page)
         };
         let (stream, session, input) = if dictation {
-            let (session, capture) = self.mic.record(self.settings.mic.clone())?;
+            // 仅实时模式回放 300ms 麦克风预录，文件模式禁用预录避免开头混入按键前噪声（对齐主分支 dictation.rs:1587-1592）。
+            let (session, capture) = self
+                .mic
+                .record(self.settings.mic.clone(), !raw_feed_only)?;
             (None, Some(session), capture)
         } else {
             let (stream, capture) = device.capture()?;
@@ -2365,7 +2398,6 @@ impl Job {
         drop(stream);
         drop(session);
         drop(mute);
-        drop(play(1));
         self.send(Event::Status("正在收尾"))?;
         for chunk in rx {
             push(&chunk?.samples)?;
@@ -2465,14 +2497,74 @@ impl Job {
                 editable,
             }) = route.direct_action(text)
             {
-                *intent_hit = Some(match action {
-                    prompt::Intent::Ask => "ask",
-                    prompt::Intent::Define => "define",
-                    prompt::Intent::Edit => "edit",
-                    prompt::Intent::Translate => "translate",
-                    prompt::Intent::Dictate => "dictate",
+                let has_selection = !selection.trim().is_empty();
+                let direct_res = local_runtime()?.block_on(async {
+                    tokio::select! {
+                        biased;
+                        _ = self.cancel.cancelled() => Err("已取消处理".into()),
+                        res = self.dispatch_online_intent(
+                            action,
+                            selection,
+                            spoken,
+                            editable && !route.selection_changed(),
+                            route.selection_truncated(),
+                            screen,
+                        ) => res,
+                    }
                 });
-                return self.dispatch_online_intent(action, selection, spoken, editable, screen);
+                match direct_res {
+                    Ok(out) => {
+                        *intent_hit = Some(intent_label(action));
+                        return Ok(out);
+                    }
+                    Err(err)
+                        if !has_selection
+                            && !self.cancel.load(Ordering::Acquire)
+                            && !self.stop.skip.load(Ordering::Acquire) =>
+                    {
+                        let _ = self.send(Event::Notice(format!(
+                            "意图执行失败，已按普通听写处理：{err}"
+                        )));
+                        let runtime = local_runtime()?;
+                        let fallback_prompt = p.render_dictation_with_learning(
+                            text,
+                            service,
+                            screen,
+                            &self.corrections,
+                        )?;
+                        return runtime.block_on(async {
+                            tokio::select! {
+                                biased;
+                                _ = self.cancel.cancelled() => Err("已取消处理".into()),
+                                _ = self.stop.skip.cancelled() => {
+                                    self.with_punctuation(text).map(Output::Text)
+                                }
+                                res = async {
+                                    let fallback_cancel = Arc::new(
+                                        crate::cancellation::CancellationFlag::default(),
+                                    );
+                                    let _guard = fallback_cancel.cancel_on_drop();
+                                    crate::services::complete_for_dictation(
+                                        service,
+                                        self.credentials.clone(),
+                                        crate::smart_prompt::SYSTEM_PROMPT,
+                                        &fallback_prompt,
+                                        p,
+                                        &fallback_cancel,
+                                    )
+                                    .await
+                                    .map(Output::Text)
+                                } => res,
+                            }
+                        });
+                    }
+                    Err(err) => {
+                        if has_selection {
+                            let _ = self.send(Event::PreserveSelection);
+                        }
+                        return Err(err);
+                    }
+                }
             }
             if self.page == Page::Dictation {
                 self.send(Event::Processing(Stage::Smart))?;
@@ -2541,11 +2633,26 @@ impl Job {
                                         editable,
                                     } => {
                                         let has_selection = !selection.trim().is_empty();
-                                        match self.dispatch_online_intent(
-                                            action, selection, spoken, editable, screen,
-                                        ) {
-                                            Ok(out) => Ok(out),
-                                            Err(err) if !has_selection => {
+                                        match self
+                                            .dispatch_online_intent(
+                                                action,
+                                                selection,
+                                                spoken,
+                                                editable && !route.selection_changed(),
+                                                route.selection_truncated(),
+                                                screen,
+                                            )
+                                            .await
+                                        {
+                                            Ok(out) => {
+                                                *intent_hit = Some(intent_label(action));
+                                                Ok(out)
+                                            }
+                                            Err(err)
+                                                if !has_selection
+                                                    && !self.cancel.load(Ordering::Acquire)
+                                                    && !self.stop.skip.load(Ordering::Acquire) =>
+                                            {
                                                 // 无选区意图执行失败时回退普通听写润色，不中断用户输入。
                                                 let _ = self.send(Event::Notice(format!(
                                                     "意图执行失败，已按普通听写处理：{err}"
@@ -2574,7 +2681,11 @@ impl Job {
                                                 .map(Output::Text)
                                                 .map_err(OnlineErr::FallbackAllowed)
                                             }
-                                            Err(err) => Err(OnlineErr::PreserveSelection(err)),
+                                            Err(err) => Err(if has_selection {
+                                                OnlineErr::PreserveSelection(err)
+                                            } else {
+                                                OnlineErr::FallbackAllowed(err)
+                                            }),
                                         }
                                     }
                                 }
@@ -2598,12 +2709,16 @@ impl Job {
             };
             match response {
                 Ok(out) => out,
-                Err(OnlineErr::PreserveSelection(e)) | Err(OnlineErr::FallbackAllowed(e)) => {
+                Err(OnlineErr::PreserveSelection(e)) => {
+                    let _ = self.send(Event::PreserveSelection);
+                    return Err(e);
+                }
+                Err(OnlineErr::FallbackAllowed(e)) => {
                     return Err(e);
                 }
             }
         } else {
-            self.local_text(task, text, screen, &route)?
+            self.local_text(task, text, screen, &route, intent_hit)?
         };
         let Output::Text(output) = output else {
             return Ok(output);
@@ -2616,15 +2731,31 @@ impl Job {
         }
     }
 
-    fn dispatch_online_intent(
+    async fn dispatch_online_intent(
         &self,
         action: prompt::Intent,
         selection: String,
         spoken: String,
         editable: bool,
+        selection_truncated: bool,
         _screen: &str,
     ) -> Result<Output, String> {
         let p = &self.settings;
+        let has_selection = !selection.trim().is_empty();
+        if selection_truncated
+            && has_selection
+            && matches!(action, prompt::Intent::Edit | prompt::Intent::Translate)
+        {
+            return Err("选中文本过长，为避免只处理部分内容，已停止选区编辑".into());
+        }
+        let target_lang = || match p.assistant.languages.target.as_str() {
+            "ja" => "日文",
+            "ko" => "韩文",
+            "fr" => "法文",
+            "de" => "德文",
+            "es" => "西班牙文",
+            _ => "英文",
+        };
         match action {
             prompt::Intent::Ask => {
                 let (body, cmd) = Task::Ask.input(selection, spoken);
@@ -2641,35 +2772,9 @@ impl Job {
                 "请解释下列词语的含义和用法：\n{selection}"
             )))),
             prompt::Intent::Edit => {
-                let Some(svc) = p.service(Task::Edit).or_else(|| p.dictation_service()) else {
-                    return Err("未配置可用于选区编辑的模型".into());
-                };
                 self.send(Event::Processing(Stage::Smart))?;
-                let runtime = local_runtime()?;
-                let edited = runtime.block_on(crate::services::request_with_cancel(
-                    svc,
-                    self.credentials.clone(),
-                    Task::Edit,
-                    &selection,
-                    &spoken,
-                    p,
-                    &self.cancel,
-                ))?;
-                if editable {
-                    Ok(Output::Text(edited))
-                } else {
-                    Ok(Output::Assistant(intent::AssistantOutput::Definition(edited)))
-                }
-            }
-            prompt::Intent::Translate => {
-                let has_selection = !selection.trim().is_empty();
-                self.send(Event::Processing(Stage::Smart))?;
-                let translated = if has_selection {
-                    let Some(svc) = p.service(Task::Edit).or_else(|| p.dictation_service()) else {
-                        return Err("未配置可用于翻译选区的模型".into());
-                    };
-                    let runtime = local_runtime()?;
-                    runtime.block_on(crate::services::request_with_cancel(
+                let edited = if let Some(svc) = p.service(Task::Edit).or_else(|| p.dictation_service()) {
+                    crate::services::request_with_cancel(
                         svc,
                         self.credentials.clone(),
                         Task::Edit,
@@ -2677,17 +2782,86 @@ impl Job {
                         &spoken,
                         p,
                         &self.cancel,
-                    ))?
+                    )
+                    .await?
+                } else if let Ok((model, Model::Current)) = llm_model(p, p.local_model(Some(Task::Edit))) {
+                    if selection.chars().count() > intent::SELECTION_CHARS {
+                        return Err("选中文本过长，为避免只处理部分内容，已停止选区编辑".into());
+                    }
+                    let hotwords = p.hotwords().take(prompt::MAX_HOTWORDS).collect::<Vec<_>>();
+                    let (head, body) = prompt::PolishInput {
+                        scene: crate::scene_apps::scene_tag(p.dictation_scene.unwrap_or("通用")),
+                        level: p.polish_level().tag(),
+                        hotwords,
+                        note: p.render_smart_context(),
+                        screen: String::new(),
+                        intent: Some(prompt::IntentInput {
+                            editable: true,
+                            selection: selection.clone(),
+                            target_lang: target_lang(),
+                            forced: Some(prompt::Intent::Edit),
+                        }),
+                        text: spoken.clone(),
+                    }
+                    .prompt();
+                    let tail = format!("{}{}", prompt::V12_FORCED_TAIL, prompt::Intent::Edit.tag());
+                    let mut client = LocalModel::open(model, &self.cancel).await?;
+                    client.generate(&spoken, &head, &body, &tail).await?
+                } else {
+                    return Err("未配置可用于选区编辑的模型".into());
+                };
+                if editable {
+                    Ok(Output::Text(edited))
+                } else {
+                    Ok(Output::Assistant(intent::AssistantOutput::Definition(edited)))
+                }
+            }
+            prompt::Intent::Translate => {
+                self.send(Event::Processing(Stage::Smart))?;
+                let translated = if has_selection {
+                    if let Some(svc) = p.service(Task::Edit).or_else(|| p.dictation_service()) {
+                        crate::services::request_with_cancel(
+                            svc,
+                            self.credentials.clone(),
+                            Task::Edit,
+                            &selection,
+                            &spoken,
+                            p,
+                            &self.cancel,
+                        )
+                        .await?
+                    } else if let Ok((model, Model::Current)) = llm_model(p, p.local_model(Some(Task::Edit))) {
+                        if selection.chars().count() > intent::SELECTION_CHARS {
+                            return Err("选中文本过长，为避免只处理部分内容，已停止选区编辑".into());
+                        }
+                        let hotwords = p.hotwords().take(prompt::MAX_HOTWORDS).collect::<Vec<_>>();
+                        let (head, body) = prompt::PolishInput {
+                            scene: crate::scene_apps::scene_tag(p.dictation_scene.unwrap_or("通用")),
+                            level: p.polish_level().tag(),
+                            hotwords,
+                            note: p.render_smart_context(),
+                            screen: String::new(),
+                            intent: Some(prompt::IntentInput {
+                                editable: true,
+                                selection: selection.clone(),
+                                target_lang: target_lang(),
+                                forced: Some(prompt::Intent::Translate),
+                            }),
+                            text: spoken.clone(),
+                        }
+                        .prompt();
+                        let tail =
+                            format!("{}{}", prompt::V12_FORCED_TAIL, prompt::Intent::Translate.tag());
+                        let mut client = LocalModel::open(model, &self.cancel).await?;
+                        client.generate(&spoken, &head, &body, &tail).await?
+                    } else {
+                        return Err("未配置可用于翻译选区的模型".into());
+                    }
                 } else if p.dedicated_translation().is_some() {
                     let translator = cloud::Translator::open(self, &self.cancel)?;
                     translator.translate(&spoken, &self.cancel)?
-                } else {
-                    let Some(svc) = p.service(Task::Translate).or_else(|| p.dictation_service())
-                    else {
-                        return Err("未配置可用于翻译输入的模型".into());
-                    };
-                    let runtime = local_runtime()?;
-                    runtime.block_on(crate::services::request_with_cancel(
+                } else if let Some(svc) = p.service(Task::Translate).or_else(|| p.dictation_service()) {
+                    crate::services::request_with_cancel(
                         svc,
                         self.credentials.clone(),
                         Task::Translate,
@@ -2695,7 +2869,15 @@ impl Job {
                         "",
                         p,
                         &self.cancel,
-                    ))?
+                    )
+                    .await?
+                } else if let Ok((model, Model::Current)) = llm_model(p, p.local_model(Some(Task::Translate))) {
+                    let (source, target) = p.languages(false).local_languages()?;
+                    let (head, body, tail) = prompt::subtitle_translate_prompt(&spoken, source, target);
+                    let mut client = LocalModel::open(model, &self.cancel).await?;
+                    client.generate(&spoken, &head, &body, &tail).await?
+                } else {
+                    return Err("未配置可用于翻译输入的模型".into());
                 };
                 if editable {
                     Ok(Output::Text(translated))
@@ -3016,6 +3198,7 @@ impl Job {
         text: &str,
         screen: &str,
         route: &Routing,
+        intent_hit: &mut Option<&'static str>,
     ) -> Result<Output, String> {
         use prompt::*;
         let p = &self.settings;
@@ -3026,9 +3209,50 @@ impl Job {
         };
         let (model, kind) = llm_model(p, selected)?;
         if kind == Model::Current
-            && let Some(review) = route.direct(text)
+            && let Some(intent::OnlineResolution::Dispatch {
+                action,
+                selection,
+                spoken,
+                editable,
+            }) = route.direct_action(text)
         {
-            return Ok(review);
+            let has_selection = !selection.trim().is_empty();
+            let direct_res = local_runtime()?.block_on(async {
+                tokio::select! {
+                    biased;
+                    _ = self.cancel.cancelled() => Err("已取消处理".into()),
+                    res = self.dispatch_online_intent(
+                        action,
+                        selection,
+                        spoken,
+                        editable && !route.selection_changed(),
+                        route.selection_truncated(),
+                        screen,
+                    ) => res,
+                }
+            });
+            match direct_res {
+                Ok(out) => {
+                    *intent_hit = Some(intent_label(action));
+                    return Ok(out);
+                }
+                Err(err)
+                    if !has_selection
+                        && !self.cancel.load(Ordering::Acquire)
+                        && !self.stop.skip.load(Ordering::Acquire) =>
+                {
+                    let _ = self.send(Event::Notice(format!(
+                        "意图执行失败，已按普通听写处理：{err}"
+                    )));
+                    // 继续落入下方强制听写路径完成本地润色。
+                }
+                Err(err) => {
+                    if has_selection {
+                        let _ = self.send(Event::PreserveSelection);
+                    }
+                    return Err(err);
+                }
+            }
         }
         let automatic = route.classify() && kind == Model::Current;
         let hotwords = p.hotwords().take(prompt::MAX_HOTWORDS).collect::<Vec<_>>();
@@ -3047,24 +3271,11 @@ impl Job {
             Task::Ask => return Err("请先选择问答模型".into()),
             Task::Edit | Task::Polish => {
                 let editing = task == Task::Edit;
-                let rendered_ctx = p.render_context_preview();
                 let (head, body) = PolishInput {
                     scene: crate::scene_apps::scene_tag(p.dictation_scene.unwrap_or("通用")),
                     level: p.polish_level().tag(),
                     hotwords,
-                    note: if self.page == Page::Dictation
-                        && p.history
-                        && p.history_prefs.correction_learning
-                        && !p.expression.is_empty()
-                    {
-                        if rendered_ctx.is_empty() {
-                            format!("表达偏好：{}", p.expression)
-                        } else {
-                            format!("{rendered_ctx}\n表达偏好：{}", p.expression)
-                        }
-                    } else {
-                        rendered_ctx
-                    },
+                    note: p.render_smart_context(),
                     screen: screen.into(),
                     intent: if editing {
                         Some(IntentInput {
@@ -3073,8 +3284,19 @@ impl Job {
                             target_lang: route.language,
                             forced: Some(Intent::Edit),
                         })
+                    } else if automatic {
+                        Some(route.local_input())
+                    } else if kind == Model::Current {
+                        // 对齐主分支 smart_text.rs:1023-1057：支持意图的本地模型在关闭自动意图/悬浮球时
+                        // 同样携带 <target_lang> 并强制 <dictate>，匹配训练分布。
+                        Some(IntentInput {
+                            editable: true,
+                            selection: String::new(),
+                            target_lang: route.language,
+                            forced: Some(Intent::Dictate),
+                        })
                     } else {
-                        automatic.then(|| route.local_input())
+                        None
                     },
                     text: if editing {
                         self.command.clone()
@@ -3110,21 +3332,92 @@ impl Job {
             && task == Task::Polish
             && p.history
             && p.history_prefs.save_smart_input;
+        let mut local_intent_hit: Option<&'static str> = None;
+        let mut preserve_selection_err = false;
         let generate = async {
-            let mut client = LocalModel::open(model, &self.cancel).await?;
+            let mut client = Some(LocalModel::open(model.clone(), &self.cancel).await?);
             if automatic {
-                let response = client.generate(text, &head, &body, &tail).await?;
-                if let Some(output) = route.local(&response, text) {
+                let response = client
+                    .as_mut()
+                    .unwrap()
+                    .generate(text, &head, &body, &tail)
+                    .await?;
+                if let Some(resolved) = route.resolve_local(&response, text) {
                     if save_smart {
                         let _ = self.send(Event::SmartTrace {
                             input: format!("{head}{body}{tail}"),
                             raw_output: response,
                         });
                     }
-                    return Ok(output);
+                    match resolved {
+                        intent::LocalResolution::Dictate(s) => return Ok(Output::Text(s)),
+                        intent::LocalResolution::SelectionTooLong => {
+                            preserve_selection_err = true;
+                            return Err("选中文本过长，为避免只处理部分内容，已停止选区编辑".into());
+                        }
+                        intent::LocalResolution::Ready {
+                            action,
+                            text: out_text,
+                            editable,
+                        } => {
+                            local_intent_hit = Some(intent_label(action));
+                            if action == Intent::Define || !editable {
+                                return Ok(Output::Assistant(intent::AssistantOutput::Definition(
+                                    out_text,
+                                )));
+                            }
+                            return Ok(Output::Text(out_text));
+                        }
+                        intent::LocalResolution::Delegate {
+                            action,
+                            selection,
+                            spoken,
+                            editable,
+                        } => {
+                            let has_selection = !selection.trim().is_empty();
+                            // 释放本地模型锁后再派发意图，防止回退同本地模型时重入 residency::TEXT 自死锁。
+                            client = None;
+                            match self
+                                .dispatch_online_intent(
+                                    action,
+                                    selection,
+                                    spoken,
+                                    editable && !route.selection_changed(),
+                                    route.selection_truncated(),
+                                    screen,
+                                )
+                                .await
+                            {
+                                Ok(out) => {
+                                    local_intent_hit = Some(intent_label(action));
+                                    return Ok(out);
+                                }
+                                Err(err)
+                                    if !has_selection
+                                        && !self.cancel.load(Ordering::Acquire)
+                                        && !self.stop.skip.load(Ordering::Acquire) =>
+                                {
+                                    let _ = self.send(Event::Notice(format!(
+                                        "意图执行失败，已按普通听写处理：{err}"
+                                    )));
+                                    // 落入下方强制听写重新生成。
+                                }
+                                Err(err) => {
+                                    if has_selection {
+                                        preserve_selection_err = true;
+                                    }
+                                    return Err(err);
+                                }
+                            }
+                        }
+                    }
                 }
                 // 标签不完整或超出本次允许的范围时，使用固定听写重新生成。
                 let forced_tail = format!("{V12_FORCED_TAIL}{}", Intent::Dictate.tag());
+                let mut client = match client {
+                    Some(c) => c,
+                    None => LocalModel::open(model, &self.cancel).await?,
+                };
                 let raw = client
                     .generate(text, &head, &body, &forced_tail)
                     .await?;
@@ -3136,6 +3429,7 @@ impl Job {
                 }
                 return Ok(Output::Text(raw));
             }
+            let client = client.as_mut().unwrap();
             if self.page != Page::Captions || task != Task::Translate {
                 let raw = client.generate(text, &head, &body, &tail).await?;
                 if save_smart {
@@ -3153,13 +3447,20 @@ impl Job {
             }
             Ok(Output::Text(output.join("\n")))
         };
-        runtime.block_on(async {
+        let res = runtime.block_on(async {
             tokio::select! {
                 biased;
                 _ = self.stop.skip.cancelled() => self.with_punctuation(text).map(Output::Text),
                 output = generate => output,
             }
-        })
+        });
+        if preserve_selection_err {
+            let _ = self.send(Event::PreserveSelection);
+        }
+        if let Some(hit) = local_intent_hit {
+            *intent_hit = Some(hit);
+        }
+        res
     }
 
     fn translated_line(&self, source: &str, translation: &str) -> String {

@@ -172,6 +172,15 @@ pub fn point_on_any_monitor(x: i32, y: i32) -> bool {
     })
 }
 
+/// 返回全部物理显示器的 DesktopPx 矩形列表。
+pub fn all_monitor_rects() -> Vec<PxRect> {
+    snapshot()
+        .list
+        .iter()
+        .map(screen::screen_px_rect)
+        .collect()
+}
+
 /// 输入是模型相对 visibleFrame 排好的帧（含入退场位移），只修正底部 Dock 锚点。
 pub(crate) fn indicator_placement(screen: &ScreenInfo, requested: PxRect) -> PxRect {
     let visible = screen::rect_pts_to_px(&[*screen], screen.visible, Some(screen.id));

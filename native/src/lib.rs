@@ -620,7 +620,15 @@ fn desktop_app() -> AnyElement {
             }),
             desk::MenuItem::new(tr("悬浮球", "懸浮球", "Floating Orb"))
                 .checked(orb_enabled)
-                .on_select(move || s.prefs.update(|p| p.orb.enabled = !p.orb.enabled)),
+                .on_select(move || {
+                    if crate::orb::is_session_active()
+                        && s.prefs.with_untracked(|p| p.orb.enabled)
+                    {
+                        s.message.set("当前正在使用悬浮球听写，请先结束本次听写".into());
+                        return;
+                    }
+                    s.prefs.update(|p| p.orb.enabled = !p.orb.enabled);
+                }),
             desk::MenuItem::new(tr("智能处理", "智慧處理", "Smart Polish"))
                 .checked(polish)
                 .on_select(move || {
@@ -664,6 +672,9 @@ fn desktop_app() -> AnyElement {
         );
     });
     desk::on_reopen(move || {
+        if orb::should_suppress_reopen() {
+            return;
+        }
         refresh_tray_mics();
         studio_window(s);
     });
@@ -737,73 +748,6 @@ fn desktop_app() -> AnyElement {
     });
     view()
         .child(settings_ext::context_debug_window(s))
-        .child(dynamic(move || {
-            let Some(fb) = s.pending_fallback.get() else {
-                return view().into_element();
-            };
-            let t = widgets::theme();
-            let mut attrs = WindowAttributes::default();
-            let mut title = nsh_core::desktop::TitleBarOptions::default();
-            title.style = nsh_core::desktop::TitleBarStyle::Hidden;
-            title.height = Some(px(0.));
-            attrs.title_bar = Some(title);
-            attrs.level = Some(nsh_core::desktop::WindowLevel::Floating);
-            attrs.resizable = Some(false);
-            let err_msg = indicator::truncate_notice(&fb.error);
-            desk::window()
-                .id("dictation-raw-fallback")
-                .title(i18n::t("听写失败").into_owned())
-                .attributes(attrs)
-                .default_size(size(px(460.), px(64.)))
-                .open(true)
-                .on_open_change(move |e| {
-                    if !e.open {
-                        s.pending_fallback.set(None);
-                    }
-                })
-                .content(move || {
-                    effect(move || {
-                        if let Some(area) = desk::window_state()
-                            .and_then(|w| w.display)
-                            .and_then(desk::display)
-                            .map(|d| d.bounds)
-                        {
-                            let w = 460.;
-                            let h = 64.;
-                            desk::current_window().set_bounds(nsh_core::desktop::WindowFrame {
-                                x: Some(px(area.origin.x.0 + (area.size.width.0 - w) / 2.)),
-                                y: Some(px((area.origin.y.0 + area.size.height.0 - h - 96.).max(area.origin.y.0 + 24.))),
-                                width: Some(px(w)),
-                                height: Some(px(h)),
-                                animated: Some(false),
-                            });
-                        }
-                    });
-                    view()
-                        .flex_1()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(10.))
-                        .px(px(14.))
-                        .bg(rgb(t.overlay))
-                        .border_1()
-                        .border_color(rgb(t.edge))
-                        .child(
-                            widgets::raw_line(err_msg.clone(), 12.5, t.err)
-                                .flex_1()
-                                .truncate(),
-                        )
-                        .child(
-                            widgets::button("改用原文", true, move || s.apply_raw_fallback())
-                                .h(px(28.)),
-                        )
-                        .child(
-                            widgets::button("关闭", false, move || s.pending_fallback.set(None))
-                                .h(px(28.)),
-                        )
-                })
-                .into_element()
-        }))
         .into_element()
 }
 

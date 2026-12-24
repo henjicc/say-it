@@ -623,7 +623,7 @@ fn is_macos_supported_regular_vk(vk: u16) -> bool {
     (b'A' as u16..=b'Z' as u16).contains(&vk)
         || (b'0' as u16..=b'9' as u16).contains(&vk)
         || (0x60..=0x69).contains(&vk) // Numpad0..=Numpad9
-        || (0x70..=0x83).contains(&vk) // F1..=F20
+        || (0x70..=0x83).contains(&vk) // F1..=F20（macOS Carbon Events.h / global-hotkey 仅定义至 kVK_F20）
         || matches!(
             vk,
             VK_SPACE
@@ -969,8 +969,8 @@ fn format_modifier_preview(parts: &[String], os: Os) -> String {
             (_, _) => "Shift",
         })
         .collect::<Vec<_>>()
-        .join(if os == Os::MacOs { "" } else { " + " })
-        + if os == Os::MacOs { "…" } else { " + …" }
+        .join(" + ")
+        + " + …"
 }
 
 pub(crate) fn label(key: &str) -> String {
@@ -1715,7 +1715,7 @@ fn start_win_hotkey_task(s: Studio) {
                         s.cancel_active();
                     }
                 }
-                crate::win_hotkey::Event::DictationToggle { profile_id } => {
+                crate::win_hotkey::Event::DictationToggle { profile_id, target } => {
                     if s.answer.with(|c| c.stop_voice_from_hotkey(s, false)) {
                         continue;
                     }
@@ -1732,18 +1732,22 @@ fn start_win_hotkey_task(s: Studio) {
                         }
                         continue;
                     }
-                    let target = delivery::Target::foreground();
+                    let target = target.or_else(delivery::Target::foreground);
                     match profile_id {
                         Some(pid) => delivery::trigger_profile(s, target, pid),
                         None => delivery::trigger(s, target),
                     }
                 }
-                crate::win_hotkey::Event::DictationPressStart { profile_id } => {
+                crate::win_hotkey::Event::DictationPressStart { profile_id, target } => {
                     if s.answer.with(|c| c.stop_voice_from_hotkey(s, false)) {
                         continue;
                     }
-                    if let Some(active) = s.busy.get_untracked() {
-                        if active == (Page::Dictation, Activity::Mic) {
+                    if let Some((owner, activity)) = s.busy.get_untracked() {
+                        if activity == Activity::Mic
+                            && (owner == Page::Dictation
+                                || (owner == Page::Assistant
+                                    && !s.interpreting.active.get_untracked()))
+                        {
                             s.stop();
                         }
                         continue;
@@ -1759,7 +1763,7 @@ fn start_win_hotkey_task(s: Studio) {
                         }
                         continue;
                     }
-                    let target = delivery::Target::foreground();
+                    let target = target.or_else(delivery::Target::foreground);
                     match profile_id {
                         Some(pid) => delivery::trigger_profile(s, target, pid),
                         None => delivery::trigger(s, target),
@@ -1769,7 +1773,11 @@ fn start_win_hotkey_task(s: Studio) {
                     if s.answer.with(|c| c.stop_voice_from_hotkey(s, false)) {
                         continue;
                     }
-                    if s.busy.get_untracked() == Some((Page::Dictation, Activity::Mic)) {
+                    if let Some((owner, Activity::Mic)) = s.busy.get_untracked()
+                        && (owner == Page::Dictation
+                            || (owner == Page::Assistant
+                                && !s.interpreting.active.get_untracked()))
+                    {
                         s.stop();
                     }
                 }
@@ -1785,11 +1793,22 @@ fn start_win_hotkey_task(s: Studio) {
                         _ => {}
                     }
                 }
-                crate::win_hotkey::Event::AssistantPress { slot, press_hold } => {
-                    if press_hold && s.busy.get_untracked().is_some() {
+                crate::win_hotkey::Event::AssistantPress {
+                    slot,
+                    press_hold,
+                    target,
+                } => {
+                    if press_hold && let Some((owner, activity)) = s.busy.get_untracked() {
+                        if activity == Activity::Mic
+                            && (owner == Page::Dictation
+                                || (owner == Page::Assistant
+                                    && !s.interpreting.active.get_untracked()))
+                        {
+                            s.stop();
+                        }
                         continue;
                     }
-                    delivery::trigger_assistant(s, slot);
+                    delivery::trigger_assistant(s, slot, target);
                 }
                 crate::win_hotkey::Event::AssistantRelease { slot } => {
                     let matches_slot = match s.output.get_untracked() {
@@ -1963,7 +1982,7 @@ pub fn bind(s: Studio, global: bool) {
                                     s.cancel_active();
                                 }
                             }
-                            macos::TapEvent::DictationToggle { profile_id } => {
+                            macos::TapEvent::DictationToggle { profile_id, target } => {
                                 if s.answer.with(|c| c.stop_voice_from_hotkey(s, false)) {
                                     continue;
                                 }
@@ -1980,18 +1999,22 @@ pub fn bind(s: Studio, global: bool) {
                                     }
                                     continue;
                                 }
-                                let target = delivery::Target::foreground();
+                                let target = target.or_else(delivery::Target::foreground);
                                 match profile_id {
                                     Some(pid) => delivery::trigger_profile(s, target, pid),
                                     None => delivery::trigger(s, target),
                                 }
                             }
-                            macos::TapEvent::DictationPressStart { profile_id } => {
+                            macos::TapEvent::DictationPressStart { profile_id, target } => {
                                 if s.answer.with(|c| c.stop_voice_from_hotkey(s, false)) {
                                     continue;
                                 }
-                                if let Some(active) = s.busy.get_untracked() {
-                                    if active == (Page::Dictation, Activity::Mic) {
+                                if let Some((owner, activity)) = s.busy.get_untracked() {
+                                    if activity == Activity::Mic
+                                        && (owner == Page::Dictation
+                                            || (owner == Page::Assistant
+                                                && !s.interpreting.active.get_untracked()))
+                                    {
                                         s.stop();
                                     }
                                     continue;
@@ -2007,7 +2030,7 @@ pub fn bind(s: Studio, global: bool) {
                                     }
                                     continue;
                                 }
-                                let target = delivery::Target::foreground();
+                                let target = target.or_else(delivery::Target::foreground);
                                 match profile_id {
                                     Some(pid) => delivery::trigger_profile(s, target, pid),
                                     None => delivery::trigger(s, target),
@@ -2017,7 +2040,11 @@ pub fn bind(s: Studio, global: bool) {
                                 if s.answer.with(|c| c.stop_voice_from_hotkey(s, false)) {
                                     continue;
                                 }
-                                if s.busy.get_untracked() == Some((Page::Dictation, Activity::Mic)) {
+                                if let Some((owner, Activity::Mic)) = s.busy.get_untracked()
+                                    && (owner == Page::Dictation
+                                        || (owner == Page::Assistant
+                                            && !s.interpreting.active.get_untracked()))
+                                {
                                     s.stop();
                                 }
                             }
@@ -2033,11 +2060,22 @@ pub fn bind(s: Studio, global: bool) {
                                     _ => {}
                                 }
                             }
-                            macos::TapEvent::AssistantPress { slot, press_hold } => {
-                                if press_hold && s.busy.get_untracked().is_some() {
+                            macos::TapEvent::AssistantPress {
+                                slot,
+                                press_hold,
+                                target,
+                            } => {
+                                if press_hold && let Some((owner, activity)) = s.busy.get_untracked() {
+                                    if activity == Activity::Mic
+                                        && (owner == Page::Dictation
+                                            || (owner == Page::Assistant
+                                                && !s.interpreting.active.get_untracked()))
+                                    {
+                                        s.stop();
+                                    }
                                     continue;
                                 }
-                                delivery::trigger_assistant(s, slot);
+                                delivery::trigger_assistant(s, slot, target);
                             }
                             macos::TapEvent::AssistantRelease { slot } => {
                                 let matches_slot = match s.output.get_untracked() {
@@ -2074,6 +2112,16 @@ pub fn bind(s: Studio, global: bool) {
         let profiles = computed(move || s.prefs.with(|p| p.profiles.clone()));
         let setup_pending = computed(move || s.prefs.with(|p| p.needs_setup));
         let prev_reg_err = stored(Option::<String>::None);
+        type MacHotkeySnapshot = (
+            Shortcuts,
+            [String; 3],
+            [bool; 3],
+            String,
+            Vec<(String, bool, String, bool)>,
+        );
+        let last_good = stored(Option::<MacHotkeySnapshot>::None);
+        let rolled_back_err = stored(Option::<String>::None);
+        let rolling_back = stored(false);
         effect(move || {
             let _ = s.recheck.get();
             let onboarding_open = s.modal.get() == Some(crate::onboarding::DIALOG);
@@ -2086,6 +2134,16 @@ pub fn bind(s: Studio, global: bool) {
             let (entries, assistant_holds) = assistants.get();
             let subtitle = caption.get();
             let profile_list = profiles.get();
+            let snapshot: MacHotkeySnapshot = (
+                dictation_keys.clone(),
+                entries.clone(),
+                assistant_holds,
+                subtitle.clone(),
+                profile_list
+                    .iter()
+                    .map(|p| (p.id.clone(), p.enabled, p.shortcut_key.clone(), p.shortcut_hold))
+                    .collect(),
+            );
             if let Err(e) = validate_hotkeys_with_holds(
                 &dictation_keys,
                 &entries,
@@ -2154,16 +2212,52 @@ pub fn bind(s: Studio, global: bool) {
                 });
             }
 
+            let was_rolling_back = rolling_back.replace(false);
             let reg_errors = macos::configure(&tap_dictation, &tap_assistants, tap_subtitle);
             if let Some((_, first_err)) = reg_errors.iter().next() {
+                // 新绑定的热键被系统或其他应用占用时原子回滚到上一份可用热键，避免旧绑定失效且新失效配置落盘。
+                if !was_rolling_back
+                    && let Some(prev) = last_good.get()
+                    && prev != snapshot
+                {
+                    rolling_back.replace(true);
+                    rolled_back_err.replace(Some(first_err.clone()));
+                    s.message.set(first_err.clone());
+                    s.shortcut_conflict.set(Some(first_err.clone()));
+                    s.prefs.update(|p| {
+                        p.shortcuts = prev.0.clone();
+                        p.assistant_keys = prev.1.clone();
+                        p.assistant_holds = prev.2;
+                        p.caption_key = prev.3.clone();
+                        for prof in &mut p.profiles {
+                            if let Some((_, enabled, key, hold)) =
+                                prev.4.iter().find(|(pid, ..)| pid == &prof.id)
+                            {
+                                prof.enabled = *enabled;
+                                prof.shortcut_key = key.clone();
+                                prof.shortcut_hold = *hold;
+                            } else {
+                                // 新增方案绑定冲突时清空其快捷键，保留方案条目本身且不触发二次回滚死循环。
+                                prof.shortcut_key.clear();
+                            }
+                        }
+                    });
+                    return;
+                }
                 s.message.set(first_err.clone());
                 prev_reg_err.replace(Some(first_err.clone()));
-            } else if let Some(old_err) = prev_reg_err.replace(None)
-                && s.message.get_untracked() == old_err
-            {
-                s.message.set(String::new());
+                s.shortcut_reg_errors.set(reg_errors);
+            } else {
+                last_good.replace(Some(snapshot));
+                if let Some(rb_err) = rolled_back_err.replace(None) {
+                    prev_reg_err.replace(Some(rb_err));
+                } else if let Some(old_err) = prev_reg_err.replace(None)
+                    && s.message.get_untracked() == old_err
+                {
+                    s.message.set(String::new());
+                }
+                s.shortcut_reg_errors.set(reg_errors);
             }
-            s.shortcut_reg_errors.set(reg_errors);
         });
     }
 }

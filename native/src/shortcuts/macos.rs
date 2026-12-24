@@ -19,12 +19,22 @@ use tokio::sync::mpsc;
 pub(super) enum TapEvent {
     CaptureKey { vk: u16, mods: u8 },
     ReleaseMouseCapture,
-    DictationToggle { profile_id: Option<String> },
-    DictationPressStart { profile_id: Option<String> },
+    DictationToggle {
+        profile_id: Option<String>,
+        target: Option<crate::delivery::Target>,
+    },
+    DictationPressStart {
+        profile_id: Option<String>,
+        target: Option<crate::delivery::Target>,
+    },
     DictationPressEnd,
     DictationCancel,
     SubtitleToggle,
-    AssistantPress { slot: usize, press_hold: bool },
+    AssistantPress {
+        slot: usize,
+        press_hold: bool,
+        target: Option<crate::delivery::Target>,
+    },
     AssistantRelease { slot: usize },
 }
 
@@ -383,6 +393,7 @@ unsafe extern "C" fn carbon_hotkey_handler(
                 send_event(TapEvent::AssistantPress {
                     slot: binding.slot,
                     press_hold: binding.press_hold_mode,
+                    target: crate::delivery::Target::foreground(),
                 });
             } else if binding.press_hold_mode {
                 send_event(TapEvent::AssistantRelease { slot: binding.slot });
@@ -817,7 +828,10 @@ fn dispatch_dictation_group(pressed: bool, group: &DictationGroup) {
     if pressed {
         if group.press_hold_profile_id.is_none() {
             if let Some(profile_id) = group.toggle_profile_id.clone() {
-                send_event(TapEvent::DictationToggle { profile_id });
+                let target = (!DICTATION_ACTIVE.load(Ordering::SeqCst))
+                    .then(crate::delivery::Target::foreground)
+                    .flatten();
+                send_event(TapEvent::DictationToggle { profile_id, target });
             }
             return;
         }
@@ -845,9 +859,10 @@ fn dispatch_dictation_group(pressed: bool, group: &DictationGroup) {
                 .store(true, Ordering::SeqCst);
             return;
         }
+        let target = crate::delivery::Target::foreground();
         if group.toggle_profile_id.is_none() {
             group.press_state.started.store(true, Ordering::SeqCst);
-            send_event(TapEvent::DictationPressStart { profile_id });
+            send_event(TapEvent::DictationPressStart { profile_id, target });
             return;
         }
         let state = group.press_state.clone();
@@ -856,7 +871,7 @@ fn dispatch_dictation_group(pressed: bool, group: &DictationGroup) {
             if state.pressed.load(Ordering::SeqCst) && state.sequence.load(Ordering::SeqCst) == seq
             {
                 state.started.store(true, Ordering::SeqCst);
-                send_event(TapEvent::DictationPressStart { profile_id });
+                send_event(TapEvent::DictationPressStart { profile_id, target });
             }
         });
     } else {
@@ -874,7 +889,10 @@ fn dispatch_dictation_group(pressed: bool, group: &DictationGroup) {
         {
             send_event(TapEvent::DictationPressEnd);
         } else if let Some(profile_id) = group.toggle_profile_id.clone() {
-            send_event(TapEvent::DictationToggle { profile_id });
+            send_event(TapEvent::DictationToggle {
+                profile_id,
+                target: crate::delivery::Target::foreground(),
+            });
         }
     }
 }
@@ -919,6 +937,7 @@ unsafe extern "C" fn handle_caps_lock_event(
         if trigger {
             send_event(TapEvent::DictationToggle {
                 profile_id: binding.profile_id,
+                target: crate::delivery::Target::foreground(),
             });
         }
         return true;
@@ -932,6 +951,7 @@ unsafe extern "C" fn handle_caps_lock_event(
             send_event(TapEvent::AssistantPress {
                 slot: binding.slot,
                 press_hold: false,
+                target: crate::delivery::Target::foreground(),
             });
         }
         return true;
@@ -1006,6 +1026,7 @@ unsafe extern "C" fn handle_fn_key_event(
         send_event(TapEvent::AssistantPress {
             slot: binding.slot,
             press_hold: binding.press_hold_mode,
+            target: crate::delivery::Target::foreground(),
         });
         return true;
     }
@@ -1123,6 +1144,7 @@ unsafe extern "C" fn handle_mouse_side_event(
             send_event(TapEvent::AssistantPress {
                 slot: binding.slot,
                 press_hold: binding.press_hold_mode,
+                target: crate::delivery::Target::foreground(),
             });
         }
         return true;

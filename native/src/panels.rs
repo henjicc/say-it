@@ -499,10 +499,10 @@ fn execution_mode(s: Studio) -> View {
         }))
 }
 #[derive(Clone)]
-struct UsageIssue {
-    text: String,
-    is_err: bool,
-    action: Option<(&'static str, usize, Option<String>)>,
+pub(crate) struct UsageIssue {
+    pub(crate) text: String,
+    pub(crate) is_err: bool,
+    pub(crate) action: Option<(&'static str, usize, Option<String>)>,
 }
 
 fn provider_tab_for_key(p: &Preferences, key: &str) -> (usize, Option<String>) {
@@ -542,7 +542,11 @@ fn provider_display_name(p: &Preferences, key: &str) -> String {
     key.to_owned()
 }
 
-fn asr_usage_issue(p: &Preferences, installed: engine::Models, usage: Recognition) -> Option<UsageIssue> {
+pub(crate) fn asr_usage_issue(
+    p: &Preferences,
+    installed: engine::Models,
+    usage: Recognition,
+) -> Option<UsageIssue> {
     if p.execution == ExecutionMode::Local {
         let model = p.speech_model(usage);
         let pack = crate::packs::Pack::Speech(model);
@@ -1388,7 +1392,13 @@ fn orb_options(s: Studio, pro: bool) -> View {
             "常驻桌面悬浮球"
         },
         move || s.prefs.with(|p| p.orb.enabled),
-        move || s.prefs.update(|p| p.orb.enabled = !p.orb.enabled),
+        move || {
+            if s.prefs.with_untracked(|p| p.orb.enabled) && crate::orb::is_session_active() {
+                s.message.set("请先结束当前悬浮球语音输入".into());
+                return;
+            }
+            s.prefs.update(|p| p.orb.enabled = !p.orb.enabled);
+        },
     ))
     .child(when(
         move || s.prefs.with(|p| p.orb.enabled),

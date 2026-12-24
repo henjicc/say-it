@@ -144,3 +144,49 @@ pub(crate) fn point_on_any_monitor(x: i32, y: i32) -> bool {
         sayit_overlay_macos::point_on_any_monitor(x, y)
     }
 }
+
+pub(crate) fn all_monitor_rects() -> Vec<PxRect> {
+    #[cfg(windows)]
+    {
+        use windows::Win32::{
+            Foundation::{BOOL, LPARAM, RECT},
+            Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO},
+        };
+        unsafe extern "system" fn cb(
+            hmon: HMONITOR,
+            _hdc: HDC,
+            _rc: *mut RECT,
+            lparam: LPARAM,
+        ) -> BOOL {
+            let out = unsafe { &mut *(lparam.0 as *mut Vec<PxRect>) };
+            let mut info = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if unsafe { GetMonitorInfoW(hmon, &mut info).as_bool() } {
+                let m = info.rcMonitor;
+                out.push(PxRect::new(
+                    m.left,
+                    m.top,
+                    m.right - m.left,
+                    m.bottom - m.top,
+                ));
+            }
+            BOOL(1)
+        }
+        let mut rects = Vec::new();
+        unsafe {
+            let _ = EnumDisplayMonitors(
+                None,
+                None,
+                Some(cb),
+                LPARAM((&raw mut rects) as isize),
+            );
+        }
+        rects
+    }
+    #[cfg(target_os = "macos")]
+    {
+        sayit_overlay_macos::all_monitor_rects()
+    }
+}

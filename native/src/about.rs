@@ -524,7 +524,14 @@ pub fn readiness(s: Studio) -> View {
     }
     let trigger = s.prefs.with(|p| p.orb.enabled || p.mouse_gesture.active());
     let pending = checks(s, trigger).iter().filter(|item| !item.ok).count();
-    if pending == 0 {
+    let installed = s.installed.get();
+    let model_issue = if pro && pending == 0 {
+        s.prefs
+            .with(|p| crate::panels::asr_usage_issue(p, installed, Recognition::Dictation))
+    } else {
+        None
+    };
+    if pending == 0 && model_issue.is_none() {
         if pro {
             return view();
         }
@@ -536,6 +543,19 @@ pub fn readiness(s: Studio) -> View {
             .child(view().w(px(7.)).h(px(7.)).rounded_full().bg(rgb(t.success)))
             .child(line("已就绪", 12., t.subtle));
     }
+    let msg = if pending > 0 {
+        format!("{pending} 项需要处理")
+    } else {
+        model_issue
+            .as_ref()
+            .map(|i| i.text.clone())
+            .unwrap_or_default()
+    };
+    let model_action = if pending == 0 {
+        model_issue.and_then(|i| i.action)
+    } else {
+        None
+    };
     view()
         .flex_row()
         .items_center()
@@ -556,15 +576,30 @@ pub fn readiness(s: Studio) -> View {
         ))
         .child(
             line(
-                format!("{pending} 项需要处理"),
+                msg,
                 if pro { 13. } else { 12. },
                 t.fg,
             )
+            .accessibility_live_region(move || nsh_core::LiveRegion::Polite)
             .flex_1()
             .min_w(px(0.))
             .truncate(),
         )
-        .child(secondary("查看", move || s.modal.set(Some((Page::Settings, 1)))).h(px(26.)))
+        .when(pending > 0, |v| {
+            v.child(secondary("查看", move || s.modal.set(Some((Page::Settings, 1)))).h(px(26.)))
+        })
+        .when_some(model_action, |v, (label, tab, custom)| {
+            v.child(
+                secondary(label, move || {
+                    if let Some(ref cid) = custom {
+                        s.active_custom_provider.set(Some(cid.clone()));
+                    }
+                    s.page.set(Page::Models);
+                    s.tab.set(tab);
+                })
+                .h(px(26.)),
+            )
+        })
 }
 
 pub fn environment(s: Studio) -> View {

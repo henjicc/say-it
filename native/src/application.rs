@@ -1185,18 +1185,23 @@ impl Profile {
         self.matches_app_any(&[app_name])
     }
     pub fn matches_app_any(&self, candidates: &[&str]) -> bool {
+        fn strip_ext(s: &str) -> &str {
+            s.strip_suffix(".exe")
+                .or_else(|| s.strip_suffix(".app"))
+                .unwrap_or(s)
+        }
         candidates.iter().any(|raw_app| {
             let app = raw_app.trim().to_ascii_lowercase();
             if app.is_empty() {
                 return false;
             }
-            let app_stem = app.strip_suffix(".exe").unwrap_or(&app);
+            let app_stem = strip_ext(&app);
             self.matchers.iter().any(|raw| {
                 let m = raw.trim().to_ascii_lowercase();
                 if m.is_empty() {
                     return false;
                 }
-                let m_stem = m.strip_suffix(".exe").unwrap_or(&m);
+                let m_stem = strip_ext(&m);
                 m == app || m_stem == app_stem
             })
         })
@@ -1786,12 +1791,23 @@ impl Preferences {
         if let Some(note) = profile.context_note.as_deref()
             && !note.trim().is_empty()
         {
-            let trimmed = note.trim();
-            self.active_profile_context_note = Some(trimmed.to_owned());
-            if !self.context.trim().is_empty() {
-                self.context.push('\n');
-            }
-            self.context.push_str(trimmed);
+            self.active_profile_context_note = Some(note.trim().to_owned());
+        }
+    }
+    pub fn render_smart_context(&self) -> String {
+        let base = self.render_context_preview();
+        let Some(note) = self
+            .active_profile_context_note
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return base;
+        };
+        if base.is_empty() {
+            note.to_owned()
+        } else {
+            format!("{base}\n{note}")
         }
     }
     pub fn hotword_terms(&self) -> Vec<String> {

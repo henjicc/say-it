@@ -91,12 +91,22 @@ pub struct AssistantHotkeyBinding {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Event {
-    DictationToggle { profile_id: Option<String> },
-    DictationPressStart { profile_id: Option<String> },
+    DictationToggle {
+        profile_id: Option<String>,
+        target: Option<crate::delivery::Target>,
+    },
+    DictationPressStart {
+        profile_id: Option<String>,
+        target: Option<crate::delivery::Target>,
+    },
     DictationPressEnd,
     DictationCancel,
     SubtitleToggle,
-    AssistantPress { slot: usize, press_hold: bool },
+    AssistantPress {
+        slot: usize,
+        press_hold: bool,
+        target: Option<crate::delivery::Target>,
+    },
     AssistantRelease { slot: usize },
     CaptureKey { vk: u16, down: bool, mods: u8 },
     CaptureLostFocus,
@@ -164,6 +174,7 @@ struct HotkeySignal {
     slot: u8,
     generation: u32,
     sequence: u32,
+    target: Option<crate::delivery::Target>,
 }
 
 enum PressSignal {
@@ -184,6 +195,7 @@ enum AssistantSignal {
         delay_ms: u32,
         press_hold: bool,
         mask_modifier: bool,
+        target: Option<crate::delivery::Target>,
     },
     Release {
         slot: u8,
@@ -295,7 +307,8 @@ pub fn init() {
                     delay_ms,
                     press_hold,
                     mask_modifier,
-                } => emit_assistant_press(slot, sequence, delay_ms, press_hold, mask_modifier),
+                    target,
+                } => emit_assistant_press(slot, sequence, delay_ms, press_hold, mask_modifier, target),
                 AssistantSignal::Release { slot } => {
                     emit_event(Event::AssistantRelease {
                         slot: slot as usize,
@@ -430,6 +443,7 @@ fn signal_assistant_press(
     delay_ms: u32,
     press_hold: bool,
     mask_modifier: bool,
+    target: Option<crate::delivery::Target>,
 ) {
     if let Some(lock) = ASSISTANT_TX.get()
         && let Ok(tx) = lock.lock()
@@ -440,6 +454,7 @@ fn signal_assistant_press(
             delay_ms,
             press_hold,
             mask_modifier,
+            target,
         });
     }
 }
@@ -898,7 +913,10 @@ fn emit_toggle(signal: HotkeySignal, delay_ms: u32, mask_modifier: bool) {
         mask_modifier_release();
     }
     if let Some(profile_id) = profile_for_signal(signal) {
-        emit_event(Event::DictationToggle { profile_id });
+        emit_event(Event::DictationToggle {
+            profile_id,
+            target: signal.target,
+        });
     }
 }
 
@@ -923,7 +941,10 @@ fn emit_press_start(signal: HotkeySignal, delay_ms: u32, mask_modifier: bool) {
         mask_modifier_release();
     }
     if let Some(profile_id) = profile_for_signal(signal) {
-        emit_event(Event::DictationPressStart { profile_id });
+        emit_event(Event::DictationPressStart {
+            profile_id,
+            target: signal.target,
+        });
     }
 }
 
@@ -952,6 +973,7 @@ fn emit_assistant_press(
     delay_ms: u32,
     press_hold: bool,
     mask_modifier: bool,
+    target: Option<crate::delivery::Target>,
 ) {
     if delay_ms > 0 {
         std::thread::sleep(Duration::from_millis(u64::from(delay_ms)));
@@ -972,6 +994,7 @@ fn emit_assistant_press(
     emit_event(Event::AssistantPress {
         slot: idx,
         press_hold,
+        target,
     });
 }
 
@@ -1030,6 +1053,7 @@ fn release_active_capslock_press_hold(generation: u32, now_ms: u32) {
                 slot: slot as u8,
                 generation,
                 sequence: PRESS_SEQUENCE[slot].load(Ordering::SeqCst),
+                target: None,
             });
         } else if let Some(toggle_slot) = paired_toggle {
             let sequence = PRESS_SEQUENCE[toggle_slot]
@@ -1040,6 +1064,7 @@ fn release_active_capslock_press_hold(generation: u32, now_ms: u32) {
                     slot: toggle_slot as u8,
                     generation,
                     sequence,
+                    target: crate::delivery::Target::foreground(),
                 },
                 0,
                 needs_modifier_mask_for_vk(mods, target_vk),
@@ -1106,6 +1131,7 @@ fn handle_capslock_modifier_key(is_down: bool, is_up: bool, now_ms: u32, generat
                             slot: slot as u8,
                             generation,
                             sequence,
+                            target: crate::delivery::Target::foreground(),
                         },
                         PRESS_HOLD_START_MS.load(Ordering::SeqCst),
                         needs_modifier_mask(mods),
@@ -1145,6 +1171,7 @@ fn handle_capslock_modifier_key(is_down: bool, is_up: bool, now_ms: u32, generat
                         PRESS_HOLD_START_MS.load(Ordering::SeqCst),
                         true,
                         needs_modifier_mask(mods),
+                        crate::delivery::Target::foreground(),
                     );
                 }
             }
@@ -1175,6 +1202,7 @@ fn handle_capslock_modifier_key(is_down: bool, is_up: bool, now_ms: u32, generat
                         slot: slot as u8,
                         generation,
                         sequence: PRESS_SEQUENCE[slot].load(Ordering::SeqCst),
+                        target: None,
                     });
                 } else {
                     PRESS_SEQUENCE[slot].fetch_add(1, Ordering::SeqCst);
@@ -1233,6 +1261,7 @@ fn handle_capslock_modifier_key(is_down: bool, is_up: bool, now_ms: u32, generat
                 slot: slot as u8,
                 generation,
                 sequence: PRESS_SEQUENCE[slot].load(Ordering::SeqCst),
+                target: None,
             });
         } else if let Some(toggle_slot) = paired_toggle {
             let sequence = PRESS_SEQUENCE[toggle_slot]
@@ -1243,6 +1272,7 @@ fn handle_capslock_modifier_key(is_down: bool, is_up: bool, now_ms: u32, generat
                     slot: toggle_slot as u8,
                     generation,
                     sequence,
+                    target: crate::delivery::Target::foreground(),
                 },
                 0,
                 needs_modifier_mask(mods),
@@ -1278,6 +1308,7 @@ fn handle_capslock_modifier_key(is_down: bool, is_up: bool, now_ms: u32, generat
                 slot: slot as u8,
                 generation,
                 sequence,
+                target: crate::delivery::Target::foreground(),
             },
             0,
             needs_modifier_mask(mods),
@@ -1325,7 +1356,14 @@ fn handle_capslock_modifier_key(is_down: bool, is_up: bool, now_ms: u32, generat
             let sequence = ASSISTANT_SEQUENCE[slot]
                 .fetch_add(1, Ordering::SeqCst)
                 .wrapping_add(1);
-            signal_assistant_press(slot, sequence, 0, false, needs_modifier_mask(mods));
+            signal_assistant_press(
+                slot,
+                sequence,
+                0,
+                false,
+                needs_modifier_mask(mods),
+                crate::delivery::Target::foreground(),
+            );
         }
     }
 
@@ -1605,6 +1643,7 @@ fn handle_binding_event(
                             slot: slot as u8,
                             generation,
                             sequence,
+                            target: crate::delivery::Target::foreground(),
                         },
                         press_hold_delay_ms(vk, mods, matching_toggle.is_some()),
                         needs_modifier_mask_for_vk(mods, vk),
@@ -1627,6 +1666,7 @@ fn handle_binding_event(
                         slot: slot as u8,
                         generation,
                         sequence,
+                        target: crate::delivery::Target::foreground(),
                     },
                     toggle_trigger_delay_ms(vk, is_injected),
                     needs_modifier_mask_for_vk(mods, vk),
@@ -1673,6 +1713,7 @@ fn handle_binding_event(
                     slot: slot as u8,
                     generation,
                     sequence: PRESS_SEQUENCE[slot].load(Ordering::SeqCst),
+                    target: None,
                 });
             } else if let Some(toggle_slot) = paired_toggle {
                 let sequence = PRESS_SEQUENCE[toggle_slot]
@@ -1683,6 +1724,7 @@ fn handle_binding_event(
                         slot: toggle_slot as u8,
                         generation,
                         sequence,
+                        target: crate::delivery::Target::foreground(),
                     },
                     0,
                     needs_modifier_mask_for_vk(mods, vk),
@@ -1809,6 +1851,7 @@ fn handle_binding_event(
                         },
                         press_hold,
                         needs_modifier_mask_for_vk(mods, vk),
+                        crate::delivery::Target::foreground(),
                     );
                 }
                 if !lock {
