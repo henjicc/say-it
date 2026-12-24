@@ -5,14 +5,14 @@ export function prefersReducedMotion(): boolean {
 }
 
 /** 演示只在自己处于视口中部时播放，避免同一页面多个动画同时运行。 */
-export function useInView(ref: RefObject<HTMLElement | null>, threshold = 0.45): boolean {
+export function useInView(ref: RefObject<HTMLElement | null>, threshold = 0.45, rootMargin = "0px"): boolean {
   const [inView, setInView] = useState(false);
   useEffect(() => {
     if (!ref.current) return;
-    const observer = new IntersectionObserver(([entry]) => setInView(entry.isIntersecting), { threshold });
+    const observer = new IntersectionObserver(([entry]) => setInView(entry.isIntersecting), { threshold, rootMargin });
     observer.observe(ref.current);
     return () => observer.disconnect();
-  }, [ref, threshold]);
+  }, [ref, threshold, rootMargin]);
   return inView;
 }
 

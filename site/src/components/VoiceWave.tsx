@@ -2,7 +2,7 @@ import { useEffect, useRef } from "react";
 import { prefersReducedMotion } from "@site/lib/motion";
 
 /**
- * 声波，speaking 时升起。默认从中心向两侧传开；toward="left" 时从右往左涌向左端，越靠左越高。
+ * 声波，speaking 时升起。默认从中心向两侧缓慢传开；toward="left" 时从右往左涌向左端，越靠左越高。
  * 鼠标靠近时，附近的声波会被带起来并跟着移动，与说话的起伏叠加。
  * 颜色取自元素的 color（平时）与 --wave-on（说话时）。
  */
@@ -52,7 +52,7 @@ export function VoiceWave({ speaking, toward = "sides" }: { speaking: boolean; t
       for (let i = left ? 0 : -count; i <= count; i += 1) {
         const x = center + i * gap;
         const distance = Math.abs(i);
-        const travel = distance * 0.34 + t * (left ? 7 : -7);
+        const travel = distance * 0.34 + t * (left ? 7 : -2.4);
         const voice = Math.abs(Math.sin(travel) * 0.55 + Math.sin(travel * 0.43 + 1.7) * 0.3 + Math.sin(distance * 1.9) * 0.25);
         const falloff = 1 - (distance / count) * 0.72;
         const near = Math.exp(-(((x - pointer) / 110) ** 2)) * pointerLevel;

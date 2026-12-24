@@ -30,6 +30,7 @@ export function TopBar({
       <a className="bar-link" href="#use">{nav.use}</a>
       <a className="bar-link" href="#subtitle">{nav.subtitle}</a>
       <a className="bar-link" href="#models">{nav.models}</a>
+      <a className="bar-link" href="#plugins">{nav.plugins}</a>
       <a className={showDownload ? "bar-get is-on" : "bar-get"} href="#download">{nav.download}</a>
       <a className="bar-link bar-end" href={REPO_LINKS.authorHome}>{nav.home}</a>
       <a className="star" href={REPO_LINKS.github} target="_blank" rel="noreferrer">

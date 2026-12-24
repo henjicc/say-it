@@ -15,7 +15,7 @@ export function PluginSkillModal({
   messages: SiteMessages;
   onClose: () => void;
 }) {
-  const modal = messages.onlineDemo.skillModal;
+  const modal = messages.plugins.skillModal;
   const [mounted, setMounted] = useState(open);
   const [visible, setVisible] = useState(false);
 

@@ -29,7 +29,7 @@ export interface HeroScene {
 export interface SiteMessages {
   brand: string;
   docTitle: string;
-  nav: { use: string; subtitle: string; models: string; download: string; home: string };
+  nav: { use: string; subtitle: string; models: string; plugins: string; download: string; home: string };
   toggleToneLabel: string;
   toggleLangLabel: string;
   downloadPrefix: string;
@@ -69,7 +69,15 @@ export interface SiteMessages {
     title: string;
     say: string;
     providers: readonly { id: string; name: string }[];
-    skillCta: string;
+  };
+  plugins: {
+    title: string;
+    say: string;
+    listTitle: string;
+    /** id 决定图标：供应商 ID，或 local 表示本地模型。 */
+    examples: readonly { id: string; name: string; text: string }[];
+    points: readonly { name: string; text: string }[];
+    make: string;
     skillModal: {
       title: string;
       summary: string;
@@ -106,7 +114,7 @@ export const MESSAGES: Record<Locale, SiteMessages> = {
   zh: {
     brand: "说吧!",
     docTitle: "说吧! · 电脑上的全能语音工作台",
-    nav: { use: "功能", subtitle: "字幕", models: "模型", download: "下载", home: "痕继痕迹" },
+    nav: { use: "功能", subtitle: "字幕", models: "模型", plugins: "插件", download: "下载", home: "痕继痕迹" },
     toggleToneLabel: "切换明暗",
     toggleLangLabel: "Switch to English",
     downloadPrefix: "下载 ",
@@ -180,8 +188,8 @@ export const MESSAGES: Record<Locale, SiteMessages> = {
     },
     local: {
       title: "可以完全离线使用",
-      say: "识别和整理都在本机运行，短句说完不到半秒出字。",
-      polishTitle: "整理模型",
+      say: "识别和润色都在本机运行，短句说完不到半秒出字。",
+      polishTitle: "润色模型",
       tiers: [
         { name: "SayIt-Polish 1.7B", tag: "4 GB 显存 · 轻量" },
         { name: "SayIt-Polish 4B", tag: "6 GB 显存 · 推荐" },
@@ -204,7 +212,23 @@ export const MESSAGES: Record<Locale, SiteMessages> = {
         ...PROVIDERS,
         { id: "bigmodel", name: "智谱 GLM" },
       ],
-      skillCta: "用插件接入其他服务",
+    },
+    plugins: {
+      title: "用插件添加模型和功能",
+      say: "把 .sayit 文件拖进窗口就能装，在线服务、本地模型都可以。",
+      listTitle: "插件",
+      examples: [
+        { id: "xfyun", name: "讯飞语音", text: "实时语音识别，支持 23 种方言" },
+        { id: "teleai", name: "天翼星辰", text: "实时语音识别，自动加标点" },
+        { id: "dashscope", name: "百炼同声传译", text: "用你的音色说外语，同时出双语字幕" },
+        { id: "local", name: "Cohere Transcribe 2 Nano", text: "本地语音识别，没有显卡也流畅" },
+      ],
+      points: [
+        { name: "在线模型", text: "语音识别、翻译、图片文字识别和大模型都能接。" },
+        { name: "本地模型", text: "下载后离线运行，也能连接本机已有的模型服务。" },
+        { name: "自己做一个", text: "把开发 Skill 发给 AI Agent，让它适配你要用的服务。" },
+      ],
+      make: "制作插件",
       skillModal: {
         title: "插件开发 Skill",
         summary: "包含接口规范、连接器模板和校验签名脚本。",
@@ -229,7 +253,7 @@ export const MESSAGES: Record<Locale, SiteMessages> = {
   en: {
     brand: "SayIt",
     docTitle: "SayIt · All-in-one voice workspace for desktop",
-    nav: { use: "Features", subtitle: "Subtitles", models: "Models", download: "Download", home: "henjicc.com" },
+    nav: { use: "Features", subtitle: "Subtitles", models: "Models", plugins: "Plugins", download: "Download", home: "henjicc.com" },
     toggleToneLabel: "Toggle light or dark",
     toggleLangLabel: "切换到中文",
     downloadPrefix: "Download for ",
@@ -303,8 +327,8 @@ export const MESSAGES: Record<Locale, SiteMessages> = {
     },
     local: {
       title: "Works fully offline",
-      say: "Recognition and cleanup run on your computer. Short sentences appear in under half a second.",
-      polishTitle: "Cleanup model",
+      say: "Recognition and polishing run on your computer. Short sentences appear in under half a second.",
+      polishTitle: "Polish model",
       tiers: [
         { name: "SayIt-Polish 1.7B", tag: "4 GB GPU · Light" },
         { name: "SayIt-Polish 4B", tag: "6 GB GPU · Recommended" },
@@ -327,7 +351,23 @@ export const MESSAGES: Record<Locale, SiteMessages> = {
         ...PROVIDERS,
         { id: "bigmodel", name: "Zhipu GLM" },
       ],
-      skillCta: "Connect other services with plugins",
+    },
+    plugins: {
+      title: "Add models and features with plugins",
+      say: "Drop a .sayit file into the window to install it. Works for online services and local models.",
+      listTitle: "Plugins",
+      examples: [
+        { id: "xfyun", name: "iFLYTEK Speech", text: "Live recognition, 23 Chinese dialects" },
+        { id: "teleai", name: "TeleAI Xingchen", text: "Live recognition with punctuation" },
+        { id: "dashscope", name: "DashScope Live Interpret", text: "Speaks other languages in your voice, with captions" },
+        { id: "local", name: "Cohere Transcribe 2 Nano", text: "Local recognition, no GPU needed" },
+      ],
+      points: [
+        { name: "Online models", text: "Speech recognition, translation, OCR and language models." },
+        { name: "Local models", text: "Run offline after download, or connect to a model server on your computer." },
+        { name: "Build your own", text: "Give the developer skill to an AI agent and let it adapt your service." },
+      ],
+      make: "Build a plugin",
       skillModal: {
         title: "Plugin builder skill",
         summary: "Includes the API spec, connector templates and signing scripts.",
