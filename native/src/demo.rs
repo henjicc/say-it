@@ -468,7 +468,7 @@ fn bubble(s: Studio) -> View {
         .border_1()
         .border_color(rgb(t.soft_border))
         .bg(t.overlay_bg())
-        .shadow_2xs()
+        .shadow(control_shadow())
         .hover(move |v| {
             v.border_color(rgb(t.accent))
                 .translate_y(px(-1.))

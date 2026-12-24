@@ -740,7 +740,7 @@ pub fn picker(s: Studio) -> View {
                                     .into()
                                 })
                                 .bg(t.surface_bg())
-                                .shadow_sm()
+                                .shadow(control_shadow())
                                 .child(dynamic(move || {
                                     if active.get() && !custom_file {
                                         return glyph(CHECK, t.accent, 14.).into_element();

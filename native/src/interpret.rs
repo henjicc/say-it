@@ -12,7 +12,7 @@ fn guide_button(s: Studio, outlined: bool) -> View {
             v.border_1()
                 .border_color(rgb(t.edge))
                 .bg(t.surface_bg())
-                .shadow_sm()
+                .shadow(control_shadow())
         })
         .child(glyph(BOOK, t.muted, 14.))
         .child(line("使用指南", 12., t.fg))

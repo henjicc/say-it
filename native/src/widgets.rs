@@ -275,6 +275,30 @@ mod palette_tests {
             assert!(contrast(t.accent, t.soft) >= 4.5)
         }
     }
+    #[test]
+    fn segment_padding_snaps_outer_inset_to_whole_device_pixels() {
+        for scale in [1.0_f32, 1.25, 1.5, 1.75, 2.0, 3.0] {
+            let inset_px = (1.0 + segment_padding(scale)) * scale;
+            assert!(
+                (inset_px - inset_px.round()).abs() < 1e-4,
+                "scale={scale} produced non-integer inset {inset_px}px"
+            );
+        }
+        assert_eq!(segment_padding(1.0), 2.0);
+        assert_eq!(segment_padding(2.0), 2.0);
+        assert!(((1.0 + segment_padding(1.5)) * 1.5 - 4.0).abs() < 1e-4);
+    }
+    #[test]
+    fn control_shadow_is_single_lightweight_layer() {
+        let light = control_shadow_for(false);
+        assert_eq!(light.len(), 1);
+        assert_eq!(light[0].offset_y, px(1.));
+        assert_eq!(light[0].blur, px(1.));
+        let dark = control_shadow_for(true);
+        assert_eq!(dark.len(), 1);
+        assert_eq!(dark[0].offset_y, px(1.));
+        assert_eq!(dark[0].blur, px(2.));
+    }
 }
 use nsh_core::{Checked, LayoutAnimation, LayoutCurve, LayoutTransition, LineHeight};
 pub const FONT: &str = "HarmonyOS Sans SC, MiSans, Source Han Sans SC, Noto Sans SC, system-ui, Segoe UI, Microsoft YaHei UI, Microsoft YaHei, PingFang SC, sans-serif";
@@ -504,7 +528,7 @@ pub fn secondary(label: &str, f: impl Fn() + 'static) -> View {
         .border_1()
         .border_color(rgb(t.edge))
         .bg(t.surface_bg())
-        .shadow_sm()
+        .shadow(control_shadow())
         .child(line(label, 12.5, t.fg))
 }
 
@@ -841,7 +865,7 @@ fn copy_action(
             .bg(t.surface_bg())
             .border_1()
             .border_color(rgb(t.edge))
-            .shadow_sm()
+            .shadow(control_shadow())
             .h(px(28.))
             .child(dynamic(move || {
                 line(
@@ -1066,6 +1090,17 @@ pub fn model_modes(
     segment_strip(&["停用", "按需", "常驻"], &[], Some(hints), read, set).w(px(144.))
 }
 
+/// 分段外框含 1pt 边框，按缩放倍率将 `1pt + padding` 贴齐整物理像素，避免 150% DPI 等倍率下上下净空隙差 1px。
+fn segment_padding(scale: f32) -> f32 {
+    let s = if scale.is_finite() && scale > 0. {
+        scale
+    } else {
+        1.
+    };
+    let inset_px = (3. * s - 0.01).round().max(s);
+    (inset_px / s - 1.).max(0.)
+}
+
 fn segment_strip(
     names: &[&str],
     paths: &[&'static str],
@@ -1076,6 +1111,12 @@ fn segment_strip(
     let t = theme();
     let active_color = if dark() { t.fg } else { t.accent };
     let selected = computed(read);
+    let pad = computed(|| {
+        let scale = nsh_core::element::desktop::window_state()
+            .map(|w| w.scale_factor)
+            .unwrap_or(1.);
+        segment_padding(scale)
+    });
     let count = names.len();
     let set = std::rc::Rc::new(set);
     let refs = std::rc::Rc::new((0..count).map(|_| element_ref()).collect::<Vec<_>>());
@@ -1087,7 +1128,13 @@ fn segment_strip(
         .border_1()
         .border_color(rgb(t.line))
         .rounded(px(7.))
-        .p(px(2.))
+        .when(modes, |v| {
+            v.px(px(2.))
+                .py(move || DefiniteLength::from(px(pad.get())))
+        })
+        .when(!modes, |v| {
+            v.p(move || DefiniteLength::from(px(pad.get())))
+        })
         .h(px(if modes {
             28.
         } else if tabs {
@@ -1114,9 +1161,9 @@ fn segment_strip(
                             .top(px(0.))
                             .left(px(0.))
                             .w(px(46.))
-                            .h(px(22.))
+                            .h_full()
                             .rounded(px(5.))
-                            .shadow_2xs()
+                            .shadow(control_shadow())
                             .pointer_events(PointerEvents::None)
                             .transition()
                             .duration(ms)
@@ -1195,7 +1242,7 @@ fn segment_strip(
                                     .border_1()
                                     .border_color(rgb(t.edge))
                                     .bg(rgb(t.selected))
-                                    .shadow_2xs()
+                                    .shadow(control_shadow())
                                     .pointer_events(PointerEvents::None)
                                     .transition()
                                     .duration(ms)
@@ -1432,6 +1479,16 @@ pub(crate) fn layer(y: f32, blur: f32, spread: f32, color: u32) -> nsh_core::Box
         color: rgba(color).into(),
         inset: false,
     }
+}
+fn control_shadow_for(is_dark: bool) -> Vec<nsh_core::BoxShadow> {
+    if is_dark {
+        vec![layer(1., 2., 0., 0x00000066)]
+    } else {
+        vec![layer(1., 1., 0., 0x0f172a0b)]
+    }
+}
+pub fn control_shadow() -> Vec<nsh_core::BoxShadow> {
+    control_shadow_for(dark())
 }
 pub fn stage_shadow() -> Vec<nsh_core::BoxShadow> {
     if dark() {
