@@ -293,15 +293,34 @@ where
 }
 
 #[cfg(any(windows, target_os = "macos"))]
-fn studio_attributes() -> WindowAttributes {
+fn studio_backdrop(glass_enabled: bool, glass_material: &str) -> nsh_core::desktop::Backdrop {
+    if !glass_enabled {
+        return nsh_core::desktop::Backdrop::None;
+    }
+    match glass_material {
+        "hudWindow" | "hud" => nsh_core::desktop::Backdrop::Hud,
+        "popover" | "content" => nsh_core::desktop::Backdrop::Popover,
+        "underWindow" | "underWindowBackground" => nsh_core::desktop::Backdrop::Window,
+        _ => nsh_core::desktop::Backdrop::Sidebar,
+    }
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+fn studio_attributes_for(glass_enabled: bool, glass_material: &str) -> WindowAttributes {
     let mut attrs = WindowAttributes::default();
     let mut title = nsh_core::desktop::TitleBarOptions::default();
     title.style = nsh_core::desktop::TitleBarStyle::Hidden;
     title.height = Some(px(42.));
     attrs.title_bar = Some(title);
-    attrs.transparent = Some(true);
+    // 保留系统标题栏框架以绘制 Windows 原生最小化/最大化/关闭按钮；玻璃材质由 DWM backdrop 承载，不能设为 transparent（会退化为无边框 WS_POPUP）。
+    attrs.backdrop = Some(studio_backdrop(glass_enabled, glass_material));
     attrs.min_size = Some(Some(size(px(400.), px(360.))));
     attrs
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+fn studio_attributes() -> WindowAttributes {
+    studio_attributes_for(false, "sidebar")
 }
 
 #[cfg(any(windows, target_os = "macos"))]
@@ -311,7 +330,6 @@ fn studio_window(s: Studio) {
     }
     #[cfg(target_os = "macos")]
     set_macos_dock_visibility(true);
-    let attrs = studio_attributes();
     let window = desk::window()
         .id("studio")
         .title(move || {
@@ -320,7 +338,14 @@ fn studio_window(s: Studio) {
         })
         .default_size(studio_default_size())
         .restore_bounds(true)
-        .attributes(attrs)
+        .attributes(studio_attributes())
+        .attributes(move || {
+            let mut attrs = WindowAttributes::default();
+            attrs.backdrop = Some(s.prefs.with(|p| {
+                studio_backdrop(p.orb.glass_enabled, &p.orb.glass_material)
+            }));
+            attrs
+        })
         .on_close_press(move |_| {
             // 关闭主窗口仅收起到托盘，绝不中断正在进行的实时字幕、会议录音或语音听写，
             // 同时复位快捷键录制态避免钩子继续吞键。
@@ -761,3 +786,29 @@ fn desktop_app() -> AnyElement {
 
 #[cfg(any(windows, target_os = "macos"))]
 mod orb_menu;
+
+#[cfg(all(test, any(windows, target_os = "macos")))]
+mod studio_window_tests {
+    use super::{studio_attributes, studio_attributes_for};
+    use nsh_core::desktop::{Backdrop, TitleBarStyle};
+
+    #[test]
+    fn studio_attributes_preserve_native_caption_buttons_and_map_backdrop() {
+        let base = studio_attributes();
+        assert_ne!(base.transparent, Some(true));
+        assert_eq!(base.title_bar.map(|t| t.style), Some(TitleBarStyle::Hidden));
+        assert_eq!(base.backdrop, Some(Backdrop::None));
+
+        let glass = studio_attributes_for(true, "popover");
+        assert_ne!(glass.transparent, Some(true));
+        assert_eq!(glass.backdrop, Some(Backdrop::Popover));
+        assert_eq!(
+            studio_attributes_for(true, "sidebar").backdrop,
+            Some(Backdrop::Sidebar)
+        );
+        assert_eq!(
+            studio_attributes_for(true, "underWindow").backdrop,
+            Some(Backdrop::Window)
+        );
+    }
+}

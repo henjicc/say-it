@@ -970,6 +970,11 @@ pub fn trigger_guide(s: Studio, pending_caps: Signal<bool>) -> View {
     cleanup(move || {
         timer_gen.replace(timer_gen.get().wrapping_add(1));
     });
+    let active = computed(move || {
+        s.preview
+            || (lifecycle() != Lifecycle::Background
+                && desk::window_state().is_none_or(|w| w.visible))
+    });
     effect(move || {
         let _ = binding.get();
         let epoch = timer_gen.get().wrapping_add(1);
@@ -981,11 +986,7 @@ pub fn trigger_guide(s: Studio, pending_caps: Signal<bool>) -> View {
             phase.set((1 + (frame / 25.) as usize) % 4);
             return;
         }
-        if reduce_motion()
-            || !s.preview
-                && (lifecycle() == Lifecycle::Background
-                    || desk::window_state().is_some_and(|w| !w.visible))
-        {
+        if reduce_motion() || !active.get() {
             phase.set(2);
             return;
         }
@@ -1244,6 +1245,9 @@ fn demo_stage(pro: bool, layout: Signal<(f32, f32)>) -> View {
         .relative()
         .on_layout(move |b: &Bounds<Points>| {
             let w = b.size.width.0;
+            if w <= 0. {
+                return;
+            }
             layout.set(if pro {
                 (
                     if w > 470. {
@@ -1295,8 +1299,8 @@ pub fn scene(s: Studio, section_id: impl Fn() -> usize + 'static) -> AnyElement 
                         rapid.then_some(settings.count),
                     )
                 };
-                let live =
-                    !pro && (s.trying.get() || matches!(s.busy.get(), Some((Page::Dictation, _))));
+                // 对齐主分支 FeatureDemo.tsx：仅用户主动进入试说态时切换为 LiveScene，外部听写不劫持右侧演示区。
+                let live = !pro && s.trying.get();
                 let clock = if live {
                     let clock = animated_value(0.);
                     effect(move || {
@@ -1358,7 +1362,6 @@ pub fn scene(s: Studio, section_id: impl Fn() -> usize + 'static) -> AnyElement 
                     _ => [first.as_str(), end, "文字出现在输入框"],
                 };
                 let labels = labels.map(str::to_owned);
-                let (scale, y) = layout.get();
                 view()
                     .w_full()
                         .h_full()
@@ -1366,10 +1369,10 @@ pub fn scene(s: Studio, section_id: impl Fn() -> usize + 'static) -> AnyElement 
                         .child(
                             view()
                                 .absolute()
-                                .top(px(y))
+                                .top(move || Length::from(px(layout.get().1)))
                                 .w(px(440.))
                                 .h(px(160.))
-                                .scale(scale)
+                                .scale(move || layout.get().0)
                                 .transform_origin(nsh_core::TransformOrigin {
                                     y: px(0.).into(),
                                     ..Default::default()
@@ -1409,6 +1412,7 @@ pub fn scene(s: Studio, section_id: impl Fn() -> usize + 'static) -> AnyElement 
                                 if !is_err {
                                     return view().into_element();
                                 }
+                                let (scale, y) = layout.get();
                                 view()
                                     .absolute()
                                     .top(px(y + 160. * scale + 6.))
@@ -1441,14 +1445,17 @@ pub fn scene(s: Studio, section_id: impl Fn() -> usize + 'static) -> AnyElement 
                                         clock,
                                         labels.each_ref().map(String::as_str),
                                         if direct { 0 } else { tab },
-                                        scale <= 1.,
+                                        layout.get().0 <= 1.,
                                         current,
                                     )
                                 }))
                                 .absolute()
                                 .bottom(px(12.))
                                 .flex_none()
-                                .scale(if scale < 1. { scale } else { 1. }),
+                                .scale(move || {
+                                    let s = layout.get().0;
+                                    if s < 1. { s } else { 1. }
+                                }),
                         )
                         .bg(if pro {
                             theme().canvas_bg()
@@ -1672,15 +1679,17 @@ pub fn subtitle_sample(s: Studio) -> [Signal<String>; 2] {
         update((cycle as f32 * frame / 100.) as u64);
         return [source, translation];
     }
+    let active = computed(move || {
+        s.preview
+            || (lifecycle() != Lifecycle::Background
+                && desk::window_state().is_none_or(|w| w.visible))
+    });
     effect(move || {
         if reduce_motion() {
             update(spans[0] - 1);
             return;
         }
-        if !s.preview
-            && (lifecycle() == Lifecycle::Background
-                || desk::window_state().is_some_and(|w| !w.visible))
-        {
+        if !active.get() {
             return;
         }
         let start = std::time::Instant::now();

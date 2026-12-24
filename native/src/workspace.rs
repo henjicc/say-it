@@ -19,7 +19,8 @@ fn navigation_motion(
     };
 
     if last_mode != mode {
-        SlideMotion::Horizontal(mode == Layout::Pro)
+        // 对齐主分支 App.tsx：窗口初次布局、缩放或切换简易/专业布局不做整窗横滑动画。
+        SlideMotion::None
     } else if page == last_page {
         SlideMotion::Horizontal(detail)
     } else if mode == Layout::Pro {
@@ -112,7 +113,11 @@ pub fn workspace(s: Studio) -> View {
                 b
             })
         })
-        .on_layout(move |b: &Bounds<Points>| s.width.set(b.size.width.0))
+        .on_layout(move |b: &Bounds<Points>| {
+            if b.size.width.0 > 0. {
+                s.width.set(b.size.width.0);
+            }
+        })
         .on_file_drag_enter(move |e: &FileDragEvent| {
             let has_sayit = e.uris.iter().any(|u| u.to_ascii_lowercase().ends_with(".sayit"));
             if has_sayit {
@@ -991,7 +996,7 @@ fn workspace_body(
                                                     ))
                                                 )
                                                 && s.file_busy.get() != Some(Transcript)
-                                            || page == Dictation && idle
+                                            || page == Dictation
                                             || page == Transcript
                                                 && selected == 0
                                                 && idle
@@ -1073,7 +1078,7 @@ fn workspace_body(
                 content.bg(t.canvas_bg())
             },
         ))
-        .when(compact && work, |v| {
+        .when(compact && work && page != Dictation, |v| {
             v.child(
                 view()
                     .mt(px(18.))
@@ -1126,7 +1131,7 @@ fn workspace_body(
                             && tab.get() < 3
                             && !s.composing.get()
                             && s.busy.get().is_none()
-                            || page == Dictation && s.busy.get().is_none()
+                            || page == Dictation
                             || page == Assistant && tab.get() == 3
                         {
                             about::readiness(s).into_element()
@@ -3181,12 +3186,51 @@ fn document_editor(s: Studio, page: Page, inline: bool) -> View {
 
 #[cfg(test)]
 mod tests {
-    use super::clamp_width;
+    use super::{clamp_width, navigation_motion, Layout, Page, SlideMotion};
     #[test]
     fn split_reserves_both_panes_at_the_desktop_breakpoint() {
         assert_eq!(clamp_width(420., 720.), 340.);
         assert_eq!(clamp_width(780., 1060.), 679.);
         assert_eq!(clamp_width(215., 1060.), 340.);
+    }
+
+    #[test]
+    fn layout_changes_do_not_trigger_full_window_slide_motion() {
+        assert_eq!(
+            navigation_motion(
+                (Layout::Single, Page::Dictation, false),
+                (Layout::Split, Page::Dictation, false),
+            ),
+            SlideMotion::None
+        );
+        assert_eq!(
+            navigation_motion(
+                (Layout::Split, Page::Dictation, false),
+                (Layout::Pro, Page::Dictation, false),
+            ),
+            SlideMotion::None
+        );
+        assert_eq!(
+            navigation_motion(
+                (Layout::Split, Page::Dictation, false),
+                (Layout::Split, Page::Captions, false),
+            ),
+            SlideMotion::Main(true)
+        );
+        assert_eq!(
+            navigation_motion(
+                (Layout::Pro, Page::Dictation, false),
+                (Layout::Pro, Page::Settings, false),
+            ),
+            SlideMotion::Vertical(true)
+        );
+        assert_eq!(
+            navigation_motion(
+                (Layout::Split, Page::Assistant, false),
+                (Layout::Split, Page::Assistant, true),
+            ),
+            SlideMotion::Horizontal(true)
+        );
     }
 }
 

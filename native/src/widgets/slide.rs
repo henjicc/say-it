@@ -2,8 +2,9 @@ use nsh_core::prelude::*;
 
 // 每次切换只保留旧、新两个实例，退场层立即退出命中测试和无障碍树。
 // 新层按序号复用，退场计时器不能卸载下一次切换的内容。
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SlideMotion {
+    None,
     Main(bool),
     Guide(bool),
     Horizontal(bool),
@@ -22,6 +23,7 @@ struct Slide {
 impl SlideMotion {
     fn spec(self) -> Slide {
         let (next, start, end, enter, leave) = match self {
+            Self::None => (true, 0., 0., 0., 0.),
             Self::Main(next) => (next, 20., 14., 320., 260.),
             Self::Guide(next) => (next, 48., 48., 380., 340.),
             Self::Horizontal(next) => (next, 16., 12., 280., 230.),
@@ -79,7 +81,9 @@ pub fn cross_slide<K: Copy + PartialEq + 'static>(
         if next == last.key {
             return;
         }
-        let enter = (!reduce_motion()).then(|| direction(last.key, next));
+        let enter = (!reduce_motion())
+            .then(|| direction(last.key, next))
+            .filter(|motion| !matches!(motion, SlideMotion::None));
         let id = last.id + 1;
         let new = Layer {
             id,

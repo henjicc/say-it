@@ -327,11 +327,21 @@ pub fn observe_environment(s: Studio) {
     let focus = computed(move || desk::window_state().is_some_and(|w| w.visible && w.focused));
     let input = computed(move || s.prefs.with(|p| (p.mic.clone(), p.models.clone())));
     let detail = computed(move || s.modal.get() == Some((Page::Settings, 1)));
+    let last_key = stored(None::<(u32, String, String, bool)>);
     effect(move || {
-        let _ = focus.get();
-        let _ = s.recheck.get();
+        let focused = focus.get();
+        let recheck = s.recheck.get();
         let (name, models) = input.get();
         let refresh_models = detail.get();
+        let key = (recheck, name.clone(), models.clone(), refresh_models);
+        let key_changed = last_key.with(|prev| {
+            let changed = prev.as_ref() != Some(&key);
+            *prev = Some(key);
+            changed
+        });
+        if !focused && !key_changed {
+            return;
+        }
         s.checking.set(true);
         spawn(async move {
             let result = nsh_core::element::blocking(move || {
