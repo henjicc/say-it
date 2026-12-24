@@ -5758,5 +5758,41 @@
   "数据目录不存在或无法访问": [
     "資料目錄不存在或無法存取",
     "Data directory does not exist or cannot be accessed"
+  ],
+  "主动取消": [
+    "主動取消",
+    "Cancelled"
+  ],
+  "异常中断": [
+    "異常中斷",
+    "Interrupted"
+  ],
+  "异常错误": [
+    "異常錯誤",
+    "Failed"
+  ],
+  "实时已保存": [
+    "即時已儲存",
+    "Live saved"
+  ],
+  "重新识别": [
+    "重新辨識",
+    "Re-transcribe"
+  ],
+  "识别中…": [
+    "辨識中…",
+    "Transcribing…"
+  ],
+  "重新识别完成": [
+    "重新辨識完成",
+    "Re-transcription complete"
+  ],
+  "未找到该条记录的录音文件": [
+    "找不到該筆記錄的錄音檔案",
+    "Recording file not found for this entry"
+  ],
+  "尚未产出文字，已保留录音（可回放或重新识别）": [
+    "尚未產出文字，已保留錄音（可回放或重新辨識）",
+    "No text yet — audio saved (playable or re-transcribable)"
   ]
 }

@@ -35,11 +35,92 @@ const LEARNING_KEY: &str = "sayit-learning-memory";
 const PAGE_SIZE: usize = 30;
 const AUTO_DISABLE_NEGATIVE_THRESHOLD: u32 = 2;
 
-fn status_display_label(status: &str) -> &str {
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum StatusTone {
+    Normal,
+    Cancelled,
+    Interrupted,
+    Error,
+    Live,
+}
+
+fn status_badge_spec<'a>(status: &'a str, error: &str) -> (StatusTone, &'a str) {
     match status {
-        "已识别" => "原文已保存",
-        "已处理" => "结果已保存，待输入",
-        other => other,
+        "已完成" => (StatusTone::Normal, "已完成"),
+        "已取消" => (StatusTone::Cancelled, "主动取消"),
+        "失败" => {
+            if error.contains("中断") {
+                (StatusTone::Interrupted, "异常中断")
+            } else {
+                (StatusTone::Error, "异常错误")
+            }
+        }
+        "已识别" => (StatusTone::Live, "实时已保存"),
+        "已处理" => (StatusTone::Live, "结果已保存，待输入"),
+        other => (StatusTone::Normal, other),
+    }
+}
+
+fn render_status_badge(status: &str, error: &str) -> View {
+    let t = theme();
+    let (tone, raw_label) = status_badge_spec(status, error);
+    let label = crate::i18n::t(raw_label).into_owned();
+    let dot = |color: Rgba| view().w(px(5.)).h(px(5.)).rounded(px(999.)).bg(color);
+    match tone {
+        StatusTone::Normal => view()
+            .flex_row()
+            .items_center()
+            .gap(px(5.))
+            .child(dot(rgba((t.success << 8) | 0xb3)))
+            .child(raw_line(label, 11.5, t.subtle)),
+        StatusTone::Cancelled => view()
+            .flex_row()
+            .items_center()
+            .gap(px(5.))
+            .px(px(6.))
+            .py(px(1.5))
+            .rounded(px(999.))
+            .bg(rgb(t.well))
+            .border_1()
+            .border_color(rgb(t.line))
+            .child(dot(rgb(t.subtle)))
+            .child(raw_line(label, 11.5, t.muted)),
+        StatusTone::Interrupted => view()
+            .flex_row()
+            .items_center()
+            .gap(px(5.))
+            .px(px(6.))
+            .py(px(1.5))
+            .rounded(px(999.))
+            .bg(rgba((t.warn << 8) | 0x1a))
+            .border_1()
+            .border_color(rgba((t.warn << 8) | 0x45))
+            .child(dot(rgb(t.warn)))
+            .child(raw_line(label, 11.5, t.warn)),
+        StatusTone::Error => view()
+            .flex_row()
+            .items_center()
+            .gap(px(5.))
+            .px(px(6.))
+            .py(px(1.5))
+            .rounded(px(999.))
+            .bg(rgba((t.err << 8) | 0x16))
+            .border_1()
+            .border_color(rgba((t.err << 8) | 0x3d))
+            .child(dot(rgb(t.err)))
+            .child(raw_line(label, 11.5, t.err)),
+        StatusTone::Live => view()
+            .flex_row()
+            .items_center()
+            .gap(px(5.))
+            .px(px(6.))
+            .py(px(1.5))
+            .rounded(px(999.))
+            .bg(rgb(t.soft))
+            .border_1()
+            .border_color(rgb(t.soft_border))
+            .child(dot(rgb(t.accent)))
+            .child(raw_line(label, 11.5, t.accent)),
     }
 }
 
@@ -224,39 +305,111 @@ fn history_audio_dir() -> Option<std::path::PathBuf> {
     history_dir().map(|d| d.join("history-audio"))
 }
 
-pub(crate) fn save_history_wav(record_id: Uuid, pcm: &[i16]) -> Option<String> {
+fn replace_wav_atomic(tmp_path: &std::path::Path, dest_path: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::Win32::Storage::FileSystem::{MOVEFILE_REPLACE_EXISTING, MoveFileExW};
+        use windows::core::PCWSTR;
+        let src: Vec<u16> = tmp_path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let dst: Vec<u16> = dest_path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        unsafe {
+            MoveFileExW(
+                PCWSTR(src.as_ptr()),
+                PCWSTR(dst.as_ptr()),
+                MOVEFILE_REPLACE_EXISTING,
+            )
+            .map_err(|_| std::io::Error::last_os_error())
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::rename(tmp_path, dest_path)
+    }
+}
+
+fn save_history_wav_in_dir(dir: &std::path::Path, record_id: Uuid, pcm: &[i16]) -> Option<String> {
     if pcm.is_empty() {
         return None;
     }
-    let dir = history_audio_dir()?;
-    std::fs::create_dir_all(&dir).ok()?;
+    std::fs::create_dir_all(dir).ok()?;
     let filename = format!("{record_id}.wav");
     let path = dir.join(&filename);
-    let file = std::fs::File::create(&path).ok()?;
-    let mut writer = hound::WavWriter::new(
-        std::io::BufWriter::new(file),
-        hound::WavSpec {
-            channels: 1,
-            sample_rate: 16_000,
-            bits_per_sample: 16,
-            sample_format: hound::SampleFormat::Int,
-        },
-    )
-    .ok()?;
-    for &sample in pcm {
-        writer.write_sample(sample).ok()?;
+    let tmp_path = dir.join(format!("{record_id}.wav.tmp"));
+    let write_res = (|| -> Result<(), String> {
+        let file = std::fs::File::create(&tmp_path).map_err(|e| e.to_string())?;
+        let mut writer = hound::WavWriter::new(
+            std::io::BufWriter::new(file),
+            hound::WavSpec {
+                channels: 1,
+                sample_rate: 16_000,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            },
+        )
+        .map_err(|e| e.to_string())?;
+        for &sample in pcm {
+            writer.write_sample(sample).map_err(|e| e.to_string())?;
+        }
+        writer.finalize().map_err(|e| e.to_string())?;
+        replace_wav_atomic(&tmp_path, &path).map_err(|e| e.to_string())?;
+        Ok(())
+    })();
+    if write_res.is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+        return None;
     }
-    writer.finalize().ok()?;
     Some(filename)
 }
 
-fn delete_history_wav(filename: &str) {
+pub(crate) fn save_history_wav(record_id: Uuid, pcm: &[i16]) -> Option<String> {
+    let dir = history_audio_dir()?;
+    save_history_wav_in_dir(&dir, record_id, pcm)
+}
+
+pub(crate) fn history_wav_path(filename: &str) -> Option<std::path::PathBuf> {
+    let trimmed = filename.trim();
+    if trimmed.is_empty() || trimmed.contains(['\\', '/', ':']) {
+        return None;
+    }
+    let path = history_audio_dir()?.join(trimmed);
+    path.is_file().then_some(path)
+}
+
+pub(crate) fn delete_history_wav(filename: &str) {
     let trimmed = filename.trim();
     if trimmed.is_empty() || trimmed.contains(['\\', '/', ':']) {
         return;
     }
     if let Some(dir) = history_audio_dir() {
         let _ = std::fs::remove_file(dir.join(trimmed));
+    }
+}
+
+fn cleanup_stale_wav_temps() {
+    let Some(dir) = history_audio_dir() else {
+        return;
+    };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.ends_with(".wav.tmp"))
+        {
+            let _ = std::fs::remove_file(path);
+        }
     }
 }
 
@@ -612,6 +765,7 @@ pub struct History {
     totals: Signal<UsageTotals>,
     recovery_notice: Signal<Option<String>>,
     playing_audio: Signal<Option<Uuid>>,
+    pub(crate) retranscribing: Signal<Option<Uuid>>,
     prefs: Signal<crate::application::Preferences>,
     profile: expression::Profile,
     writable: bool,
@@ -742,6 +896,7 @@ impl History {
                 }
                 // 过期清理
                 if writable {
+                    cleanup_stale_wav_temps();
                     let cutoff = cutoff_ts(retention_days);
                     let before_len = items.len();
                     items.retain(|r| {
@@ -826,6 +981,7 @@ impl History {
             totals,
             recovery_notice,
             playing_audio: signal(None),
+            retranscribing: signal(None),
             prefs,
             profile: expression::Profile::new(
                 items,
@@ -1600,7 +1756,7 @@ impl History {
         self.clear_expression_draft();
         true
     }
-    fn update(self, id: Uuid, message: Signal<String>, f: impl FnOnce(&mut Record)) -> bool {
+    pub(crate) fn update(self, id: Uuid, message: Signal<String>, f: impl FnOnce(&mut Record)) -> bool {
         let mut items = self.items.get_untracked();
         if let Some(entry) = items.iter_mut().find(|e| e.id == id) {
             f(entry);
@@ -2694,23 +2850,22 @@ fn article(s: Studio, record: Record, draft: Draft) -> View {
     let is_pending_non_medium = record.learning == Learning::Pending && !is_medium;
     let description = pair_text(&record.pairs);
 
-    let mut meta_parts: Vec<String> = vec![
-        crate::i18n::t(&kind).into_owned(),
-        crate::i18n::t(status_display_label(&status)).into_owned(),
-    ];
+    let mut extra_meta: Vec<String> = Vec::new();
     if record.smart_processing_applied {
-        meta_parts.push(crate::i18n::t("经过智能处理").into_owned());
+        extra_meta.push(crate::i18n::t("经过智能处理").into_owned());
     }
     if let Some(m) = learning_meta_label(&record) {
-        meta_parts.push(m);
+        extra_meta.push(m);
     }
     if let Some(ck) = correction_kind_label(&record.correction_kind) {
-        meta_parts.push(crate::i18n::t(ck).into_owned());
+        extra_meta.push(crate::i18n::t(ck).into_owned());
     }
     if !app_name.is_empty() {
-        meta_parts.push(app_name.clone());
+        extra_meta.push(app_name.clone());
     }
-    let meta_header = meta_parts.join("   ·   ");
+    let extra_meta_text = extra_meta.join("   ·   ");
+    let kind_label = crate::i18n::t(&kind).into_owned();
+    let status_badge = render_status_badge(&status, &err_text);
 
     view()
         .py(px(12.))
@@ -2723,7 +2878,19 @@ fn article(s: Studio, record: Record, draft: Draft) -> View {
                 .flex_wrap()
                 .items_center()
                 .justify_between()
-                .child(raw_line(meta_header, 12., t.subtle))
+                .gap(px(8.))
+                .child(
+                    view()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(raw_line(kind_label, 12., t.subtle))
+                        .child(status_badge)
+                        .when(!extra_meta_text.is_empty(), |v| {
+                            v.child(raw_line(format!("·   {extra_meta_text}"), 12., t.subtle))
+                        }),
+                )
                 .child(line(timestamp, 12., t.subtle)),
         )
         .child(dynamic(move || {
@@ -2769,7 +2936,11 @@ fn article(s: Studio, record: Record, draft: Draft) -> View {
             let edit = current.clone();
             let err_copy = err_text.clone();
             let mut body = view().gap(px(6.)).child(if current.is_empty() {
-                line("未获得识别文字", 13., t.fg)
+                if !audio_file.is_empty() {
+                    line("尚未产出文字，已保留录音（可回放或重新识别）", 13., t.subtle)
+                } else {
+                    line("未获得识别文字", 13., t.fg)
+                }
             } else {
                 raw_line(current.clone(), 13., t.fg)
             });
@@ -2880,6 +3051,30 @@ fn article(s: Studio, record: Record, draft: Draft) -> View {
                             )
                         }))
                     })
+                    .when(
+                        dictation_kind
+                            && !audio_file.is_empty()
+                            && !locked_status
+                            && (current.is_empty() || matches!(status.as_str(), "失败" | "已取消")),
+                        |v| {
+                            let wav = audio_file.clone();
+                            let retranscribing = s.history.retranscribing;
+                            v.child(dynamic(move || {
+                                let this_running = retranscribing.get() == Some(id);
+                                let other_busy = retranscribing.get().is_some()
+                                    || s.busy.get().is_some();
+                                let wav_name = wav.clone();
+                                button(
+                                    if this_running { "识别中…" } else { "重新识别" },
+                                    false,
+                                    move || {
+                                        s.retranscribe_history_record(id, wav_name.clone());
+                                    },
+                                )
+                                .disabled(other_busy)
+                            }))
+                        },
+                    )
                     .child({
                         let no_text = current.is_empty();
                         copy_button(move || copy.clone(), s.message).disabled(no_text)
@@ -3278,5 +3473,43 @@ mod tests {
         r_unlearned.apply_edit_inner("请发给测试组".into(), "manual", "confirmed", true, true);
         assert_eq!(r_unlearned.learning, Learning::Active);
         assert!(!r_unlearned.pairs.is_empty());
+    }
+
+    #[test]
+    fn status_badge_distinguishes_normal_cancelled_interrupted_and_error() {
+        assert_eq!(status_badge_spec("已完成", ""), (StatusTone::Normal, "已完成"));
+        assert_eq!(status_badge_spec("已取消", ""), (StatusTone::Cancelled, "主动取消"));
+        assert_eq!(
+            status_badge_spec("失败", "上次任务因应用退出中断"),
+            (StatusTone::Interrupted, "异常中断")
+        );
+        assert_eq!(
+            status_badge_spec("失败", "网络连接超时"),
+            (StatusTone::Error, "异常错误")
+        );
+        assert_eq!(
+            status_badge_spec("已识别", ""),
+            (StatusTone::Live, "实时已保存")
+        );
+        assert_eq!(
+            status_badge_spec("已处理", ""),
+            (StatusTone::Live, "结果已保存，待输入")
+        );
+    }
+
+    #[test]
+    fn atomic_wav_save_replaces_existing_file_without_leaving_tmp() {
+        let dir = std::env::temp_dir().join(format!("sayit-wav-atomic-{}", Uuid::new_v4()));
+        let id = Uuid::new_v4();
+        let first = save_history_wav_in_dir(&dir, id, &[100i16; 160]).expect("first wav");
+        let second = save_history_wav_in_dir(&dir, id, &[200i16; 320]).expect("second wav");
+        assert_eq!(first, second);
+        let path = dir.join(&second);
+        let tmp = dir.join(format!("{id}.wav.tmp"));
+        assert!(path.is_file());
+        assert!(!tmp.exists());
+        let reader = hound::WavReader::open(&path).expect("valid wav");
+        assert_eq!(reader.len(), 320);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

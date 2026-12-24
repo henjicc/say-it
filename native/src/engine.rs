@@ -501,6 +501,7 @@ pub enum Event {
     TranslationError(String),
     Notice(String),
     DictationAudio(Vec<i16>),
+    DictationAudioCheckpoint(Vec<i16>),
     SmartTrace {
         input: String,
         raw_output: String,
@@ -1712,6 +1713,51 @@ impl Job {
         self.recognize(None, recording, original, Some(context))
     }
 
+    pub(crate) fn transcribe_saved_wav(
+        settings: Preferences,
+        path: PathBuf,
+        credentials: Option<PathBuf>,
+        cue_dir: Option<PathBuf>,
+        mic: mic::Input,
+    ) -> Result<String, String> {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let is_local = settings.online_asr(Recognition::Dictation)?.is_none();
+        let job = Job {
+            corrections: Vec::new(),
+            page: Page::Transcript,
+            command: String::new(),
+            dev_screen: String::new(),
+            cue_dir,
+            mic,
+            credentials,
+            source: Source::File(path, Recognition::Dictation),
+            settings: settings.clone(),
+            ask: AskRuntime::default(),
+            stop: Arc::new(Stop::default()),
+            cancel: Arc::new(crate::cancellation::CancellationFlag::default()),
+            tx,
+        };
+        let raw = match job.recognize(None, None, None, None)? {
+            Output::Text(t) | Output::IdleStopped(t) | Output::Snippet(t) => t,
+            Output::Assistant(_) => String::new(),
+        };
+        let merged = raw
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        if merged.is_empty() {
+            return Err("没有识别到语音".into());
+        }
+        let normalized = if is_local {
+            settings.apply_local_itn(&merged)
+        } else {
+            merged
+        };
+        Ok(job.fallback_dictation_text(&normalized))
+    }
+
     fn recognize(
         &self,
         mut translate: Option<tokio::sync::mpsc::Sender<(u64, String, CaptionTranslationKind)>>,
@@ -2004,7 +2050,17 @@ impl Job {
             && matches!(self.source, Source::Live)
             && self.settings.history
             && self.settings.history_prefs.save_audio;
+        let record_recovery_audio = self.page == Page::Dictation
+            && matches!(self.source, Source::Live)
+            && self.settings.history
+            && self.settings.save_history;
+        let capture_history_pcm = save_audio || record_recovery_audio;
         const MAX_HISTORY_AUDIO_SAMPLES: usize = TARGET_SAMPLE_RATE as usize * 300;
+        const AUDIO_CHECKPOINT_MIN_SAMPLES: u64 = TARGET_SAMPLE_RATE as u64 * 2;
+        const AUDIO_CHECKPOINT_STEP_SAMPLES: u64 = TARGET_SAMPLE_RATE as u64 * 3;
+        let mut last_audio_checkpoint_samples: u64 = 0;
+        let mut last_audio_checkpoint_len: usize = 0;
+        let mut has_live_sentence = false;
         let mut history_pcm: Vec<i16> = Vec::new();
         let session = self.audio_with_mode(
             open,
@@ -2028,7 +2084,7 @@ impl Job {
                 } else {
                     idle_watchdog.note_pcm(pcm);
                 }
-                if save_audio && history_pcm.len() < MAX_HISTORY_AUDIO_SAMPLES {
+                if capture_history_pcm && history_pcm.len() < MAX_HISTORY_AUDIO_SAMPLES {
                     let room = MAX_HISTORY_AUDIO_SAMPLES - history_pcm.len();
                     history_pcm.extend(
                         pcm.iter()
@@ -2048,6 +2104,7 @@ impl Job {
                         elapsed,
                         true,
                     )? {
+                        has_live_sentence = true;
                         if let Some(cb) = note_transcript_cb {
                             cb(elapsed, &spoken);
                         }
@@ -2133,6 +2190,21 @@ impl Job {
                         }
                     }
                 }
+                if record_recovery_audio
+                    && !has_live_sentence
+                    && idle_watchdog.last_partial.trim().is_empty()
+                    && raw_voice_heard.load(Ordering::Acquire)
+                    && !self.stop.requested()
+                    && samples >= AUDIO_CHECKPOINT_MIN_SAMPLES
+                    && history_pcm.len() > last_audio_checkpoint_len
+                    && (last_audio_checkpoint_samples == 0
+                        || samples.saturating_sub(last_audio_checkpoint_samples)
+                            >= AUDIO_CHECKPOINT_STEP_SAMPLES)
+                {
+                    last_audio_checkpoint_samples = samples;
+                    last_audio_checkpoint_len = history_pcm.len();
+                    let _ = self.send(Event::DictationAudioCheckpoint(history_pcm.clone()));
+                }
                 if file_mode_asr && samples >= FILE_MODE_MAX_SAMPLES && !self.stop.requested() {
                     let _ = self.send(Event::Notice("已达到单次 30 分钟录音上限，正在自动结束并识别".into()));
                     self.stop.request();
@@ -2157,6 +2229,21 @@ impl Job {
             }
             return Ok(Output::IdleStopped(recognized.trim().to_owned()));
         }
+        if self.page == Page::Dictation
+            && matches!(self.source, Source::Live)
+            && self.cancel.load(Ordering::Acquire)
+        {
+            if capture_history_pcm
+                && !history_pcm.is_empty()
+                && (save_audio
+                    || (raw_voice_heard.load(Ordering::Acquire)
+                        && !has_live_sentence
+                        && idle_watchdog.last_partial.trim().is_empty()))
+            {
+                let _ = self.send(Event::DictationAudio(std::mem::take(&mut history_pcm)));
+            }
+            return Err("已取消".into());
+        }
         if matches!(self.page, Page::Dictation | Page::Assistant)
             && matches!(self.source, Source::Live)
         {
@@ -2167,8 +2254,11 @@ impl Job {
             .finish(final_elapsed)
             .and_then(|out| receive(out, &mut idle_watchdog, final_elapsed, true));
         if finish_res.is_err() {
-            // 录音结束后识别报错时，若开启历史录音归档即发送原始 PCM 供失败历史留档。
-            if save_audio && !history_pcm.is_empty() {
+            // 录音结束后识别报错时，发送原始 PCM 供失败历史留档与后续补识别。
+            if capture_history_pcm
+                && !history_pcm.is_empty()
+                && (save_audio || raw_voice_heard.load(Ordering::Acquire))
+            {
                 let _ = self.send(Event::DictationAudio(std::mem::take(&mut history_pcm)));
             }
             finish_res?;

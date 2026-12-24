@@ -598,6 +598,10 @@ pub struct Studio {
     external_ask_followup: Stored<bool>,
     session_sensitive: Stored<bool>,
     session_raw_text: Stored<String>,
+    session_live_text: Stored<String>,
+    session_live_saved_text: Stored<String>,
+    session_live_saved_at: Stored<Option<std::time::Instant>>,
+    session_audio_recovery_temp: Stored<bool>,
     session_history_id: Stored<Option<uuid::Uuid>>,
     session_preserve_selection: Stored<bool>,
     session_effective_paste: Stored<Option<bool>>,
@@ -615,6 +619,49 @@ const CAPTION_BUFFER_MAX_CHARS: usize = 1800;
 const CAPTION_TRANSCRIPT_MAX_ENTRIES: usize = 10_000;
 const REPLACE_CONTINUE_GAP_MS: u64 = 2500;
 const REPLACE_MAX_CHARS: usize = 1800;
+const LIVE_HISTORY_THROTTLE_MS: u64 = 1000;
+
+fn combine_live_dictation_text(cues: &[Cue], partial: &str) -> String {
+    let confirmed = cues
+        .iter()
+        .map(|c| c.text.trim())
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let tail = partial.trim();
+    if confirmed.is_empty() {
+        tail.to_owned()
+    } else if tail.is_empty() {
+        confirmed
+    } else {
+        format!("{confirmed} {tail}")
+    }
+}
+
+fn should_flush_live_partial(
+    last_saved: Option<std::time::Instant>,
+    now: std::time::Instant,
+    prev_saved_text: &str,
+    next_text: &str,
+) -> bool {
+    let trimmed = next_text.trim();
+    if trimmed.is_empty() || trimmed == prev_saved_text.trim() {
+        return false;
+    }
+    match last_saved {
+        None => true,
+        Some(prev) => now.saturating_duration_since(prev).as_millis()
+            >= u128::from(LIVE_HISTORY_THROTTLE_MS),
+    }
+}
+
+fn resolve_preserved_dictation_text(raw: &str, live: &str) -> String {
+    if !raw.trim().is_empty() {
+        raw.trim().to_owned()
+    } else {
+        live.trim().to_owned()
+    }
+}
 
 fn truncate_tail_chars(text: &mut String, max_chars: usize) {
     let count = text.chars().count();
@@ -1536,6 +1583,10 @@ impl Studio {
             external_ask_followup: stored(false),
             session_sensitive: stored(false),
             session_raw_text: stored(String::new()),
+            session_live_text: stored(String::new()),
+            session_live_saved_text: stored(String::new()),
+            session_live_saved_at: stored(None),
+            session_audio_recovery_temp: stored(false),
             session_history_id: stored(None),
             session_preserve_selection: stored(false),
             session_effective_paste: stored(None),
@@ -2687,6 +2738,10 @@ impl Studio {
         };
         self.session_sensitive.replace(false);
         self.session_raw_text.replace(String::new());
+        self.session_live_text.replace(String::new());
+        self.session_live_saved_text.replace(String::new());
+        self.session_live_saved_at.replace(None);
+        self.session_audio_recovery_temp.replace(false);
         self.session_history_id.replace(None);
         self.external_clipboard_reason.replace(None);
         let trace = trace.or_else(|| {
@@ -2842,6 +2897,7 @@ impl Studio {
             self.stop_file();
         }
         if self.busy.get_untracked().is_some() {
+            self.flush_interrupted_dictation_on_exit();
             self.task
                 .with(|task| task.cancel.store(true, Ordering::Release));
             self.stop();
@@ -3168,11 +3224,21 @@ impl Studio {
                     }
                     .into()))
                 }
-                Update::Complete(Ok(_)) | Update::IdleStopped { .. } => {
+                Update::Complete(Ok(text)) => {
+                    if !text.trim().is_empty() && self.session_live_text.with(|s| s.trim().is_empty()) {
+                        self.session_live_text.replace(text);
+                    }
+                    Update::Complete(Err("已取消处理".into()))
+                }
+                Update::IdleStopped { text } => {
+                    if !text.trim().is_empty() && self.session_live_text.with(|s| s.trim().is_empty()) {
+                        self.session_live_text.replace(text);
+                    }
                     Update::Complete(Err("已取消处理".into()))
                 }
                 Update::Partial(_)
                 | Update::Sentence(..)
+                | Update::DictationAudioCheckpoint(_)
                 | Update::Processing(_)
                 | Update::LocalPreloaded(_)
                 | Update::Measured(..)
@@ -3380,6 +3446,7 @@ impl Studio {
         };
         match event {
             Update::SensitiveSession => {
+                self.clear_session_staging(true);
                 self.session_sensitive.replace(true);
             }
             Update::AutoEnterFailed => {
@@ -3612,16 +3679,27 @@ impl Studio {
                 self.status.set(String::new());
                 if self.exiting.get() {
                     self.pending_ask_targets.replace(None);
-                    if let Some(id) = self.session_history_id.replace(None) {
-                        let _ = self.history.remove_one(id, self.message);
-                    }
+                    self.flush_interrupted_dictation_on_exit();
                     self.finish_exit();
                     return;
                 }
                 if self.cancelled() {
                     self.pending_ask_targets.replace(None);
-                    if let Some(id) = self.session_history_id.replace(None) {
-                        let _ = self.history.remove_one(id, self.message);
+                    let live = self.session_live_text.replace(String::new());
+                    let raw = self.session_raw_text.get();
+                    let preserved = resolve_preserved_dictation_text(&raw, &live);
+                    let has_audio = self.pending_dictation_audio.with(|b| !b.is_empty());
+                    if !preserved.is_empty() || has_audio || self.session_history_id.get().is_some() {
+                        let _ = self.remember_with_app(
+                            "已取消",
+                            preserved,
+                            source_app,
+                            source_candidates,
+                            external_job,
+                            None,
+                        );
+                    } else {
+                        self.clear_session_staging(true);
                     }
                     return;
                 }
@@ -3830,6 +3908,11 @@ impl Studio {
             Update::DictationAudio(pcm) => {
                 self.pending_dictation_audio.replace(pcm);
             }
+            Update::DictationAudioCheckpoint(pcm) => {
+                if page == Page::Dictation && !pcm.is_empty() {
+                    self.persist_audio_checkpoint(&pcm);
+                }
+            }
             Update::SmartTrace { input, raw_output } => {
                 self.pending_smart_trace.replace(Some((input, raw_output)));
             }
@@ -3994,7 +4077,29 @@ impl Studio {
                 }
                 // 外部听写进行中不向主窗试说区泄漏实时部分文本（对齐主分支 inline_demo 隔离）。
                 if !(external_job && page == Page::Dictation) {
-                    self.partial.set(text);
+                    self.partial.set(text.clone());
+                }
+                if page == Page::Dictation {
+                    let combined = self
+                        .cues
+                        .with(|items| combine_live_dictation_text(items, &text));
+                    if !combined.is_empty() {
+                        self.session_live_text.replace(combined.clone());
+                        let now = std::time::Instant::now();
+                        let should_flush = self.session_live_saved_text.with(|prev| {
+                            should_flush_live_partial(
+                                self.session_live_saved_at.get(),
+                                now,
+                                prev,
+                                &combined,
+                            )
+                        });
+                        if should_flush {
+                            self.persist_staged_history("已识别", combined.clone(), None);
+                            self.session_live_saved_text.replace(combined);
+                            self.session_live_saved_at.replace(Some(now));
+                        }
+                    }
                 }
             }
             Update::Sentence(cue, _) if page == Page::Assistant => {
@@ -4056,6 +4161,18 @@ impl Studio {
                     }
                 }
                 self.cues.with(|v| v.push(cue));
+                if page == Page::Dictation {
+                    let confirmed = self
+                        .cues
+                        .with(|items| combine_live_dictation_text(items, ""));
+                    if !confirmed.is_empty() {
+                        self.session_live_text.replace(confirmed.clone());
+                        self.persist_staged_history("已识别", confirmed.clone(), None);
+                        self.session_live_saved_text.replace(confirmed);
+                        self.session_live_saved_at
+                            .replace(Some(std::time::Instant::now()));
+                    }
+                }
                 if external && !crate::orb::is_session_active() {
                     let confirmed = self.cues.with(|items| {
                         items
@@ -4068,6 +4185,7 @@ impl Studio {
                 }
             }
             Update::Complete(_) if self.exiting.get() => {
+                self.flush_interrupted_dictation_on_exit();
                 self.busy.set(None);
                 self.finish_exit()
             }
@@ -4407,22 +4525,25 @@ impl Studio {
                         let preserve_sel = self.session_preserve_selection.replace(false);
                         self.session_effective_paste.replace(None);
                         let raw_snapshot = self.session_raw_text.get();
-                        let failed_text = if page == Page::Dictation && status_kind == "失败" {
-                            raw_snapshot.clone()
+                        let live_snapshot = self.session_live_text.get();
+                        let preserved_text = if page == Page::Dictation {
+                            resolve_preserved_dictation_text(&raw_snapshot, &live_snapshot)
                         } else {
                             String::new()
                         };
+                        let has_audio = self.pending_dictation_audio.with(|b| !b.is_empty());
                         let skip_history = page == Page::Dictation
                             && (e == "没有识别到语音"
                                 || (status_kind == "已取消"
-                                    && raw_snapshot.trim().is_empty()
+                                    && preserved_text.trim().is_empty()
+                                    && !has_audio
                                     && self.session_history_id.get().is_none()));
                         if skip_history {
                             self.clear_session_staging(true);
                         } else {
                             let _ = self.remember_with_app(
                                 status_kind,
-                                failed_text.clone(),
+                                preserved_text.clone(),
                                 target_app,
                                 target_app_candidates,
                                 external_job,
@@ -4433,10 +4554,14 @@ impl Studio {
                             if page == Page::Dictation
                                 && status_kind == "失败"
                                 && !preserve_sel
-                                && !failed_text.trim().is_empty()
+                                && !preserved_text.trim().is_empty()
                             {
-                                doc.text.set(failed_text);
-                                self.message.set("智能处理失败，已保留原文".into());
+                                doc.text.set(preserved_text);
+                                if !raw_snapshot.trim().is_empty() {
+                                    self.message.set("智能处理失败，已保留原文".into());
+                                } else {
+                                    self.message.set(e);
+                                }
                             } else {
                                 self.message.set(e)
                             }
@@ -4634,10 +4759,12 @@ impl Studio {
             .get_untracked()
             .map(|(target, _)| (target.app_name().unwrap_or_default(), target.app_candidates()))
             .unwrap_or_default();
-        if crate::context::sensitive(&app_name)
+        if (!app_name.trim().is_empty() && crate::context::sensitive(&app_name))
             || app_candidates.iter().any(|c| crate::context::sensitive(c))
             || crate::context::has_sensitive_content(&text)
         {
+            self.clear_session_staging(true);
+            self.session_sensitive.replace(true);
             return;
         }
         let (allowed, persisted, save_audio, save_smart) = self.prefs.with_untracked(|p| {
@@ -4687,22 +4814,161 @@ impl Studio {
                 record.smart_output = raw_out;
             }
         }
-        if dictation && persisted && save_audio && record.audio_file.is_empty() {
-            let pcm = self.pending_dictation_audio.with(|buf| buf.clone());
+        if dictation && persisted && save_audio {
+            let pcm = self.pending_dictation_audio.replace(Vec::new());
             if !pcm.is_empty()
                 && let Some(wav) = crate::history::save_history_wav(record.id, &pcm)
             {
                 record.audio_file = wav;
+                self.session_audio_recovery_temp.replace(false);
             }
         }
         let saved_id = self.history.upsert_record(record, persisted, self.message);
         self.session_history_id.replace(Some(saved_id));
     }
 
+    pub fn retranscribe_history_record(self, id: uuid::Uuid, wav_name: String) {
+        if self.preview
+            || self.busy.get_untracked().is_some()
+            || self.history.retranscribing.get_untracked().is_some()
+        {
+            return;
+        }
+        let Some(path) = crate::history::history_wav_path(&wav_name) else {
+            self.message.set("未找到该条记录的录音文件".into());
+            return;
+        };
+        let settings = self.prefs.get_untracked();
+        let credentials = crate::services::directory();
+        let cue_dir = crate::cues::directory();
+        let mic = self.input.get();
+        self.history.retranscribing.set(Some(id));
+        spawn(async move {
+            let result = nsh_core::element::blocking(move || {
+                Job::transcribe_saved_wav(settings, path, credentials, cue_dir, mic)
+            })
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|r| r);
+            let _ = self.history.retranscribing.try_set(None);
+            match result {
+                Ok(text) => {
+                    if self.history.update(id, self.message, |r| {
+                        r.text = text;
+                        r.status = "已完成".into();
+                        r.error.clear();
+                    }) {
+                        let _ = self.message.try_set("重新识别完成".into());
+                    }
+                }
+                Err(err) => {
+                    let _ = self.message.try_set(format!("重新识别失败：{err}"));
+                }
+            }
+        });
+    }
+
+    fn persist_audio_checkpoint(self, pcm: &[i16]) {
+        if self.session_sensitive.get() || pcm.is_empty() {
+            return;
+        }
+        let kind = self.task_name.get();
+        if kind != Page::Dictation.name() {
+            return;
+        }
+        let (app_name, app_candidates) = self
+            .output
+            .get_untracked()
+            .map(|(target, _)| (target.app_name().unwrap_or_default(), target.app_candidates()))
+            .unwrap_or_default();
+        if (!app_name.trim().is_empty() && crate::context::sensitive(&app_name))
+            || app_candidates.iter().any(|c| crate::context::sensitive(c))
+        {
+            self.clear_session_staging(true);
+            self.session_sensitive.replace(true);
+            return;
+        }
+        let (allowed, persisted, save_audio) = self.prefs.with_untracked(|p| {
+            let excluded = p.history_prefs.is_app_excluded(&app_name)
+                || app_candidates
+                    .iter()
+                    .any(|cand| p.history_prefs.is_app_excluded(cand));
+            (
+                p.history && p.save_history && !excluded,
+                self.save_record.get() && p.save_history,
+                p.history_prefs.save_audio,
+            )
+        });
+        if !allowed || !persisted {
+            return;
+        }
+        // 流式模型已落盘文字且用户未开启录音归档时，不再写临时音频。
+        if !save_audio && !self.session_live_text.with(|s| s.trim().is_empty()) {
+            return;
+        }
+        let existing = self
+            .session_history_id
+            .get()
+            .and_then(|id| self.history.find_record(id));
+        let mut record = existing.unwrap_or_else(|| {
+            let mut r = crate::history::Record::new(kind, "已识别", String::new());
+            r.app_name = app_name.clone();
+            r
+        });
+        if record.app_name.is_empty() {
+            record.app_name = app_name;
+        }
+        record.spoken_ms = self.elapsed.get_untracked();
+        if let Some(wav) = crate::history::save_history_wav(record.id, pcm) {
+            record.audio_file = wav;
+            if !save_audio {
+                self.session_audio_recovery_temp.replace(true);
+            }
+        }
+        let saved_id = self.history.upsert_record(record, persisted, self.message);
+        self.session_history_id.replace(Some(saved_id));
+    }
+
+    fn flush_interrupted_dictation_on_exit(self) {
+        if self.session_sensitive.get() {
+            self.clear_session_staging(true);
+            return;
+        }
+        let is_dictation = self.task_name.get() == Page::Dictation.name();
+        if !is_dictation {
+            return;
+        }
+        let raw = self.session_raw_text.get();
+        let live = self.session_live_text.get();
+        let preserved = resolve_preserved_dictation_text(&raw, &live);
+        let has_audio = self.pending_dictation_audio.with(|b| !b.is_empty());
+        if preserved.is_empty() && !has_audio && self.session_history_id.get().is_none() {
+            return;
+        }
+        let (target_app, target_candidates) = self
+            .output
+            .get_untracked()
+            .map(|(target, _)| (target.app_name().unwrap_or_default(), target.app_candidates()))
+            .unwrap_or_default();
+        let external_job = self.output.get_untracked().is_some();
+        let _ = self.remember_with_app(
+            "失败",
+            preserved,
+            target_app,
+            target_candidates,
+            external_job,
+            Some("上次任务因应用退出中断".into()),
+        );
+    }
+
     fn clear_session_staging(self, remove_staged: bool) {
         self.session_sensitive.replace(false);
         let staged_id = self.session_history_id.replace(None);
         self.session_raw_text.replace(String::new());
+        self.session_live_text.replace(String::new());
+        self.session_live_saved_text.replace(String::new());
+        self.session_live_saved_at.replace(None);
+        self.session_audio_recovery_temp.replace(false);
         self.pending_dictation_audio.replace(Vec::new());
         self.pending_smart_trace.replace(None);
         self.pending_applied_rules.replace(Vec::new());
@@ -4726,6 +4992,10 @@ impl Studio {
         let sensitive_session = self.session_sensitive.replace(false);
         let staged_id = self.session_history_id.replace(None);
         let captured_raw = self.session_raw_text.replace(String::new());
+        let _captured_live = self.session_live_text.replace(String::new());
+        self.session_live_saved_text.replace(String::new());
+        self.session_live_saved_at.replace(None);
+        let was_temp_recovery_audio = self.session_audio_recovery_temp.replace(false);
         let kind = self.task_name.get();
         let dictation = kind == Page::Dictation.name();
         let selection_edit = kind == crate::engine::Task::Edit.usage();
@@ -4849,16 +5119,30 @@ impl Studio {
             record.applied_rule_ids = applied_rule_ids;
             let preserve_dictation_media = dictation
                 && (status == "已完成"
-                    || (status == "失败" && (!record.text.trim().is_empty() || !audio_pcm.is_empty())));
+                    || (matches!(status, "失败" | "已取消")
+                        && (!record.text.trim().is_empty()
+                            || !audio_pcm.is_empty()
+                            || !record.audio_file.is_empty())));
             if preserve_dictation_media {
                 record.spoken_ms = self.elapsed.get_untracked();
                 if !session_raw.is_empty() && session_raw != record.text {
                     record.source = session_raw.clone();
                 }
-                if persisted && save_audio && record.audio_file.is_empty() && !audio_pcm.is_empty() {
+                // 用户未开启录音归档但本次任务已产出文字时，清理中途兜底用的临时 WAV；
+                // 反之若中止/失败时仍未出字，保留或补写恢复用 WAV 以便回放与重新识别。
+                let needs_recovery_audio =
+                    matches!(status, "失败" | "已取消") && record.text.trim().is_empty();
+                if persisted && (save_audio || needs_recovery_audio) && !audio_pcm.is_empty() {
                     if let Some(wav) = crate::history::save_history_wav(record.id, &audio_pcm) {
                         record.audio_file = wav;
                     }
+                } else if !save_audio
+                    && !needs_recovery_audio
+                    && was_temp_recovery_audio
+                    && !record.audio_file.is_empty()
+                {
+                    crate::history::delete_history_wav(&record.audio_file);
+                    record.audio_file.clear();
                 }
                 if status == "已完成"
                     && save_smart
@@ -6407,5 +6691,141 @@ mod tests {
         assert!(tr.contains("revised first clause, tail one."), "tr={tr}");
         assert!(!tr.contains("stale clause"), "tr={tr}");
         assert!(tr.contains("second sentence clause, tail two."), "tr={tr}");
+    }
+
+    #[test]
+    fn live_dictation_helpers_combine_throttle_and_preserve_text() {
+        let cues = vec![
+            Cue {
+                start: 0,
+                end: 1000,
+                text: "第一句".into(),
+                speaker: None,
+            },
+            Cue {
+                start: 1000,
+                end: 2000,
+                text: "  ".into(),
+                speaker: None,
+            },
+        ];
+        assert_eq!(combine_live_dictation_text(&cues, "正在说"), "第一句 正在说");
+        assert_eq!(combine_live_dictation_text(&cues, "  "), "第一句");
+        assert_eq!(combine_live_dictation_text(&[], "测试片段"), "测试片段");
+
+        let t0 = std::time::Instant::now();
+        assert!(!should_flush_live_partial(None, t0, "", "   "));
+        assert!(should_flush_live_partial(None, t0, "", "你好"));
+        assert!(!should_flush_live_partial(
+            Some(t0),
+            t0 + std::time::Duration::from_millis(500),
+            "你好",
+            "你好世界"
+        ));
+        assert!(!should_flush_live_partial(
+            Some(t0),
+            t0 + std::time::Duration::from_millis(1200),
+            "你好",
+            " 你好 "
+        ));
+        assert!(should_flush_live_partial(
+            Some(t0),
+            t0 + std::time::Duration::from_millis(1000),
+            "你好",
+            "你好世界"
+        ));
+
+        assert_eq!(resolve_preserved_dictation_text(" 完整原文 ", "草稿"), "完整原文");
+        assert_eq!(resolve_preserved_dictation_text("  ", " 实时识别内容 "), "实时识别内容");
+    }
+
+    #[test]
+    fn live_dictation_stages_in_place_preserves_cancel_and_respects_sensitive() {
+        static FINISHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        #[component]
+        fn LiveHistoryProbe() -> impl IntoElement {
+            let s = Studio::new(false);
+            s.prefs.update(|p| {
+                p.history = true;
+                p.save_history = true;
+            });
+
+            // 1. 实时听写边说边落盘（Partial + Sentence 原地更新同一条），用户主动取消后仍保留记录。
+            s.busy.set(Some((Page::Dictation, Activity::Mic)));
+            s.task_name.replace(Page::Dictation.name());
+            s.save_record.replace(false);
+            s.receive_busy_event(
+                Page::Dictation,
+                Activity::Mic,
+                Update::Partial("正在说第一句".into()),
+            );
+            let after_partial = s.history.items.get_untracked();
+            assert_eq!(after_partial.len(), 1);
+            assert_eq!(after_partial[0].status, "已识别");
+            assert_eq!(after_partial[0].text, "正在说第一句");
+            let staged_id = after_partial[0].id;
+
+            s.receive_busy_event(
+                Page::Dictation,
+                Activity::Mic,
+                Update::Sentence(
+                    Cue {
+                        start: 0,
+                        end: 1500,
+                        text: "第一句完成".into(),
+                        speaker: None,
+                    },
+                    Vec::new(),
+                ),
+            );
+            let after_sentence = s.history.items.get_untracked();
+            assert_eq!(after_sentence.len(), 1);
+            assert_eq!(after_sentence[0].id, staged_id);
+            assert_eq!(after_sentence[0].text, "第一句完成");
+
+            s.task.with(|t| t.cancel.store(true, Ordering::Release));
+            s.receive_busy_event(
+                Page::Dictation,
+                Activity::Mic,
+                Update::Complete(Err("已取消".into())),
+            );
+            let after_cancel = s.history.items.get_untracked();
+            assert_eq!(after_cancel.len(), 1);
+            assert_eq!(after_cancel[0].id, staged_id);
+            assert_eq!(after_cancel[0].status, "已取消");
+            assert_eq!(after_cancel[0].text, "第一句完成");
+            assert!(after_cancel[0].error.is_empty());
+
+            // 2. 敏感会话标记触发后，立即清除已暂存的实时记录，不留痕迹。
+            s.task.with(|t| t.cancel.store(false, Ordering::Release));
+            s.cues.with(Vec::clear);
+            s.busy.set(Some((Page::Dictation, Activity::Mic)));
+            s.task_name.replace(Page::Dictation.name());
+            s.receive_busy_event(
+                Page::Dictation,
+                Activity::Mic,
+                Update::Partial("临时内容".into()),
+            );
+            assert_eq!(s.history.items.get_untracked().len(), 2);
+            s.receive_busy_event(
+                Page::Dictation,
+                Activity::Mic,
+                Update::SensitiveSession,
+            );
+            assert_eq!(s.history.items.get_untracked().len(), 1);
+            s.receive_busy_event(
+                Page::Dictation,
+                Activity::Mic,
+                Update::Partial("敏感会话后续不应落盘".into()),
+            );
+            assert_eq!(s.history.items.get_untracked().len(), 1);
+
+            FINISHED.store(true, Ordering::Release);
+            view()
+        }
+        let mut core = nsh_core::Core::new(nsh_core::ApproxTextEngine, size(px(1060.), px(720.)));
+        core.mount_root(&nsh_core::element::Root::new::<LiveHistoryProbe>(|| ()));
+        core.commit().expect("实时听写历史落盘");
+        assert!(FINISHED.load(Ordering::Acquire), "实时听写历史断言未执行完毕");
     }
 }
