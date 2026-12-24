@@ -16,6 +16,162 @@ struct Position {
     up: bool,
 }
 
+fn dropdown_width(natural: f32, anchor_width: f32, viewport_width: f32, model: bool) -> f32 {
+    let limit = (viewport_width - 16.).max(0.);
+    if model {
+        640f32.min(limit)
+    } else {
+        natural.min(limit.max(anchor_width)).max(anchor_width)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DeviceListKind {
+    Microphone,
+    CaptionSource,
+    InterpretInput,
+    InterpretOutput,
+}
+
+impl DeviceListKind {
+    fn from_picker(kind: Picker) -> Option<Self> {
+        match kind {
+            Picker::Microphone => Some(Self::Microphone),
+            Picker::CaptionSource => Some(Self::CaptionSource),
+            Picker::Interpret(Field::Input) => Some(Self::InterpretInput),
+            Picker::Interpret(Field::Output | Field::Monitor) => Some(Self::InterpretOutput),
+            _ => None,
+        }
+    }
+
+    fn slot(self) -> usize {
+        match self {
+            Self::Microphone => 0,
+            Self::CaptionSource => 1,
+            Self::InterpretInput => 2,
+            Self::InterpretOutput => 3,
+        }
+    }
+
+    fn load_blocking(self) -> Result<Vec<engine::Device>, String> {
+        match self {
+            Self::Microphone => engine::devices(false),
+            Self::CaptionSource => engine::devices(true),
+            Self::InterpretInput => {
+                let mut list = engine::devices(false)?;
+                list.insert(1, engine::Device::Output(String::new()));
+                Ok(list)
+            }
+            Self::InterpretOutput => engine::interpreting::outputs(),
+        }
+    }
+
+    fn fallback(self, p: &application::Preferences, kind: Picker) -> Vec<engine::Device> {
+        let mut list = match self {
+            Self::Microphone => vec![engine::Device::Input(String::new())],
+            Self::CaptionSource | Self::InterpretInput => vec![
+                engine::Device::Input(String::new()),
+                engine::Device::Output(String::new()),
+            ],
+            Self::InterpretOutput => vec![engine::Device::Output(String::new())],
+        };
+        let current = match kind {
+            Picker::Microphone => engine::Device::Input(p.mic.clone()),
+            Picker::CaptionSource => engine::Device::selected(p, Page::Captions),
+            Picker::Interpret(Field::Input) => {
+                if p.interpret.system {
+                    engine::Device::Output(String::new())
+                } else {
+                    engine::Device::Input(p.interpret.input.clone())
+                }
+            }
+            Picker::Interpret(Field::Output) => {
+                engine::Device::Output(p.interpret.output.clone())
+            }
+            Picker::Interpret(Field::Monitor) => {
+                engine::Device::Output(p.interpret.headphones.clone())
+            }
+            _ => return list,
+        };
+        if !list.contains(&current) {
+            list.push(current);
+        }
+        list
+    }
+}
+
+thread_local! {
+    static DEVICE_CACHE: std::cell::RefCell<[Option<Vec<engine::Device>>; 4]> =
+        const { std::cell::RefCell::new([None, None, None, None]) };
+    static DEVICE_WARMING: std::cell::RefCell<[bool; 4]> =
+        const { std::cell::RefCell::new([false; 4]) };
+    static FONT_CACHE: std::cell::RefCell<Option<Vec<String>>> =
+        const { std::cell::RefCell::new(None) };
+    static FONT_WARMING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn cached_devices(kind: DeviceListKind) -> Option<Vec<engine::Device>> {
+    DEVICE_CACHE.with(|cache| cache.borrow()[kind.slot()].clone())
+}
+
+fn store_devices(kind: DeviceListKind, items: Vec<engine::Device>) {
+    DEVICE_CACHE.with(|cache| cache.borrow_mut()[kind.slot()] = Some(items));
+}
+
+fn warm_devices(kind: DeviceListKind) {
+    let slot = kind.slot();
+    let should_load = DEVICE_CACHE.with(|c| c.borrow()[slot].is_none())
+        && DEVICE_WARMING.with(|w| {
+            let mut flags = w.borrow_mut();
+            if flags[slot] {
+                false
+            } else {
+                flags[slot] = true;
+                true
+            }
+        });
+    if !should_load {
+        return;
+    }
+    spawn(async move {
+        let result = nsh_core::element::blocking(move || kind.load_blocking()).await;
+        DEVICE_WARMING.with(|w| w.borrow_mut()[slot] = false);
+        if let Ok(Ok(items)) = result {
+            store_devices(kind, items);
+        }
+    });
+}
+
+fn cached_fonts() -> Option<Vec<String>> {
+    FONT_CACHE.with(|cache| cache.borrow().clone())
+}
+
+fn store_fonts(items: Vec<String>) {
+    FONT_CACHE.with(|cache| *cache.borrow_mut() = Some(items));
+}
+
+fn warm_fonts() {
+    let should_load = FONT_CACHE.with(|c| c.borrow().is_none())
+        && FONT_WARMING.with(|w| {
+            if w.get() {
+                false
+            } else {
+                w.set(true);
+                true
+            }
+        });
+    if !should_load {
+        return;
+    }
+    spawn(async move {
+        let result = nsh_core::element::blocking(system_fonts).await;
+        FONT_WARMING.with(|w| w.set(false));
+        if let Ok(items) = result {
+            store_fonts(items);
+        }
+    });
+}
+
 fn position(top: f32, bottom: f32, height: f32, search: bool, model: bool) -> (bool, f32) {
     let below = (height - bottom - 14.).max(0.);
     let above = (top - 14.).max(0.);
@@ -1447,14 +1603,19 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
     let devices = stored(Vec::<engine::Device>::new());
     let interpreter_ids = stored(Vec::<String>::new());
     let languages = stored(Vec::<Option<&'static str>>::new());
-    let loading = signal(false);
+    if !s.preview {
+        if let Some(dev_kind) = DeviceListKind::from_picker(kind) {
+            warm_devices(dev_kind);
+        } else if kind == Picker::Font {
+            warm_fonts();
+        }
+    }
     let disabled = move || {
         #[cfg(windows)]
         if matches!(kind, Picker::Probe(_,active) if active.get()) {
             return true;
         }
-        loading.get()
-            || kind.paused(s)
+        kind.paused(s)
             || matches!(kind, Picker::Interpret(f) if f.locked(s))
             || matches!(
                 kind,
@@ -1715,12 +1876,12 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
         query.set(String::new());
         opened.set(true);
     };
-    let show_devices = move |items: Vec<engine::Device>| {
-        let labels = items
+    let device_labels = move |items: &[engine::Device]| -> Vec<String> {
+        items
             .iter()
             .map(|d| {
                 if matches!(kind, Picker::Interpret(Field::Output | Field::Monitor))
-                    && matches!(d,engine::Device::Output(name) if name.is_empty())
+                    && matches!(d, engine::Device::Output(name) if name.is_empty())
                 {
                     "系统默认输出".into()
                 } else if matches!(kind, Picker::Interpret(_)) {
@@ -1729,9 +1890,20 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                     device_label(d, kind == Picker::CaptionSource)
                 }
             })
-            .collect();
+            .collect()
+    };
+    let show_devices = move |items: Vec<engine::Device>| {
+        let labels = device_labels(&items);
         devices.replace(items);
         show(labels)
+    };
+    let refresh_open_devices = move |items: Vec<engine::Device>| {
+        if devices.with(|cur| *cur == items) {
+            return;
+        }
+        let labels = device_labels(&items);
+        devices.replace(items);
+        entries.set(labels);
     };
     let open = move || {
         if disabled() || opened.get_untracked() {
@@ -1768,6 +1940,7 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
             Picker::CaptionSource
             | Picker::Microphone
             | Picker::Interpret(Field::Input | Field::Output | Field::Monitor) => {
+                let dev_kind = DeviceListKind::from_picker(kind).expect("device picker");
                 let input = kind == Picker::Interpret(Field::Input);
                 let output = matches!(kind, Picker::Interpret(Field::Monitor | Field::Output));
                 #[cfg(windows)]
@@ -1792,38 +1965,21 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                     show_devices(list);
                     return;
                 }
-                loading.set(true);
-                show(Vec::new());
+                let initial = cached_devices(dev_kind)
+                    .unwrap_or_else(|| s.prefs.with_untracked(|p| dev_kind.fallback(p, kind)));
+                show_devices(initial);
                 spawn(async move {
-                    let result = nsh_core::element::blocking(move || {
-                        if output {
-                            return engine::interpreting::outputs();
+                    let result = nsh_core::element::blocking(move || dev_kind.load_blocking()).await;
+                    if let Ok(Ok(items)) = result {
+                        store_devices(dev_kind, items.clone());
+                        if opened.try_get() == Some(true) && !disabled() {
+                            refresh_open_devices(items);
                         }
-                        let mut list = engine::devices(kind == Picker::CaptionSource)?;
-                        if input {
-                            list.insert(1, engine::Device::Output(String::new()));
-                        }
-                        Ok(list)
-                    })
-                    .await;
-                    loading.set(false);
-                    if !opened.get_untracked() {
-                        return;
-                    }
-                    match result {
-                        Ok(Ok(items)) => {
-                            if !disabled() {
-                                show_devices(items)
-                            }
-                        }
-                        Ok(Err(e)) => {
-                            opened.set(false);
-                            s.message.set(e)
-                        }
-                        Err(e) => {
-                            opened.set(false);
-                            s.message.set(e.to_string())
-                        }
+                    } else if let Ok(Err(e)) = result
+                        && opened.try_get() == Some(true)
+                        && cached_devices(dev_kind).is_none()
+                    {
+                        s.message.set(e);
                     }
                 });
             }
@@ -1832,29 +1988,23 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                     show(application::COMMON_FONTS.map(String::from).to_vec());
                     return;
                 }
-                if entries.with_untracked(|items| !items.is_empty()) {
-                    show(entries.get_untracked());
+                let with_current = move |mut items: Vec<String>| {
+                    let current = selected.get_untracked();
+                    if !items.contains(&current) {
+                        items.insert(0, current);
+                    }
+                    items
+                };
+                if let Some(items) = cached_fonts() {
+                    show(with_current(items));
                     return;
                 }
-                loading.set(true);
-                show(Vec::new());
+                show(with_current(application::COMMON_FONTS.map(String::from).to_vec()));
                 spawn(async move {
-                    let result = nsh_core::element::blocking(system_fonts).await;
-                    loading.set(false);
-                    if !opened.get_untracked() {
-                        return;
-                    }
-                    match result {
-                        Ok(mut items) => {
-                            let current = selected.get_untracked();
-                            if !items.contains(&current) {
-                                items.insert(0, current)
-                            }
-                            show(items)
-                        }
-                        Err(e) => {
-                            opened.set(false);
-                            s.message.set(e.to_string())
+                    if let Ok(items) = nsh_core::element::blocking(system_fonts).await {
+                        store_fonts(items.clone());
+                        if opened.try_get() == Some(true) {
+                            entries.set(with_current(items));
                         }
                     }
                 });
@@ -1972,13 +2122,7 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                     search,
                     model,
                 );
-                let width = if model {
-                    640f32.min(viewport.width.0 - 16.)
-                } else {
-                    natural
-                        .min(m.page.x.0 + m.frame.size.width.0 - 8.)
-                        .max(m.frame.size.width.0)
-                };
+                let width = dropdown_width(natural, m.frame.size.width.0, viewport.width.0, model);
                 place.try_set(Some(Position { width, limit, up }));
             }
         });
@@ -1998,8 +2142,7 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
     });
     effect(move || {
         if opened.get()
-            && ((!s.preview && desk::window_state().is_some_and(|w| !w.focused))
-                || (!loading.get() && disabled()))
+            && ((!s.preview && desk::window_state().is_some_and(|w| !w.focused)) || disabled())
         {
             close()
         }
@@ -2168,9 +2311,6 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
             v.child(
                 text(move || {
                     selected.with(|v| {
-                        if loading.get() {
-                            return crate::i18n::t("加载中…").into_owned();
-                        }
                         if kind.paused(s) {
                             return crate::i18n::t("当前模式已暂停").into_owned();
                         }
@@ -2747,9 +2887,7 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                         .flex_col()
                         .when(ids.is_empty(), |v| {
                             v.child(view().px(px(12.)).py(px(8.)).child(line(
-                                if loading.get() {
-                                    "加载中…"
-                                } else if model {
+                                if model {
                                     "没有符合条件的模型"
                                 } else {
                                     "无匹配结果"
@@ -3100,7 +3238,7 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
             };
             overlay()
                 .anchor(&anchor)
-                .align(Align::End)
+                .align(Align::Start)
                 .placement(if pos.up {
                     Placement::Top
                 } else {
@@ -3170,5 +3308,29 @@ mod tests {
         let items = vec![String::new(), "USB Mic".into(), "Virtual".into()];
         assert_eq!(matches(Picker::Microphone, &items, " usb "), vec![1]);
         assert_eq!(matches(Picker::Microphone, &items, "系统"), vec![0]);
+    }
+    #[test]
+    fn device_fallback_always_includes_default_and_selected_device() {
+        let mut prefs = application::Preferences::default();
+        prefs.mic = "USB Mic".into();
+        let mic_list = DeviceListKind::Microphone.fallback(&prefs, Picker::Microphone);
+        assert_eq!(
+            mic_list,
+            vec![
+                engine::Device::Input(String::new()),
+                engine::Device::Input("USB Mic".into()),
+            ]
+        );
+        let cap_list = DeviceListKind::CaptionSource.fallback(&prefs, Picker::CaptionSource);
+        assert!(cap_list.contains(&engine::Device::Input(String::new())));
+        assert!(cap_list.contains(&engine::Device::Output(String::new())));
+        assert!(cap_list.contains(&engine::Device::Input("USB Mic".into())));
+    }
+    #[test]
+    fn left_aligned_dropdown_width_uses_viewport_room() {
+        assert_eq!(dropdown_width(280., 120., 1060., false), 280.);
+        assert_eq!(dropdown_width(90., 120., 1060., false), 120.);
+        assert_eq!(dropdown_width(1200., 120., 800., false), 784.);
+        assert_eq!(dropdown_width(200., 120., 1060., true), 640.);
     }
 }

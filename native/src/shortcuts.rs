@@ -2416,13 +2416,14 @@ fn trigger_mode_dropdown(
             let up = place_up.get();
             overlay()
                 .anchor(&anchor)
-                .align(nsh_core::overlay::Align::End)
+                .align(nsh_core::overlay::Align::Start)
                 .placement(if up {
                     nsh_core::overlay::Placement::Top
                 } else {
                     nsh_core::overlay::Placement::Bottom
                 })
                 .offset(px(4.))
+                .margin(px(8.))
                 .w(px(108.))
                 .on_press_outside(move |_: &Point<Points>| close())
                 .on_cancel(move || {

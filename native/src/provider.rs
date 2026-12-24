@@ -796,8 +796,9 @@ pub(crate) fn thinking_picker(
             overlay()
                 .anchor(&anchor)
                 .placement(if up { Placement::Top } else { Placement::Bottom })
-                .align(Align::End)
+                .align(Align::Start)
                 .offset(px(4.))
+                .margin(px(8.))
                 .on_cancel(move || {
                     close();
                     anchor.focus();

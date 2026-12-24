@@ -625,7 +625,7 @@ fn dual_column_model_select(
             overlay()
                 .anchor(&anchor)
                 .placement(placement)
-                .align(Align::End)
+                .align(Align::Start)
                 .offset(px(4.))
                 .margin(px(8.))
                 .on_press_outside(move |_: &Point<Points>| close())
@@ -1303,8 +1303,9 @@ pub(crate) fn popup_select(
             overlay()
                 .anchor(&anchor)
                 .placement(placement)
-                .align(Align::End)
+                .align(Align::Start)
                 .offset(px(4.))
+                .margin(px(8.))
                 .on_cancel(move || {
                     close();
                     anchor.focus();
@@ -1572,8 +1573,9 @@ pub fn header_actions(s: Studio) -> View {
                     overlay()
                         .anchor(&anchor)
                         .placement(if up { Placement::Top } else { Placement::Bottom })
-                        .align(Align::End)
+                        .align(Align::Start)
                         .offset(px(4.))
+                        .margin(px(8.))
                         .on_cancel(move || {
                             close_menu();
                             anchor.focus();
