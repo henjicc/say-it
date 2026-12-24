@@ -1430,9 +1430,11 @@ pub fn assistant(
         let (question, _) = Task::Ask.input(selected_text, spoken);
         let screen =
             crate::context::screen_target_from_hwnd(target.window as isize, current_cursor_pos());
+        let target_cands = target.app_candidates();
+        let target_cand_refs: Vec<&str> = target_cands.iter().map(String::as_str).collect();
         let precaptured = screen.as_ref().and_then(|st| {
             let allow = !is_sensitive
-                && !job.settings.context_blocked(&st.app_name)
+                && !job.settings.screen_target_blocked(st, &target_cand_refs)
                 && job
                     .settings
                     .service(Task::Ask)
@@ -2042,7 +2044,19 @@ pub fn run(
                             return None;
                         }
                         let app_name = fg.app_name()?;
-                        (!filter_prefs.context_blocked(&app_name)).then_some(app_name)
+                        let candidates = fg.app_candidates();
+                        // 方案级放行仅限起说原窗口，切到其他被拉黑应用时严格按全局黑名单拦截。
+                        let is_blocked = |name: &str| {
+                            if fg.window == base_target.window {
+                                filter_prefs.context_blocked(name)
+                            } else {
+                                filter_prefs.context_blocked_strict(name)
+                            }
+                        };
+                        if is_blocked(&app_name) || candidates.iter().any(|c| is_blocked(c)) {
+                            return None;
+                        }
+                        Some(app_name)
                     };
                     while !stop_flag.load(Ordering::Acquire) && !cancel_flag.load(Ordering::Acquire)
                     {
@@ -2444,7 +2458,7 @@ pub fn run(
                     .or_else(|| capture_verified_for_target(target));
                 let precaptured = screen.as_ref().and_then(|st| {
                     let allow = !target_is_sensitive
-                        && !job.settings.context_blocked(&st.app_name)
+                        && !job.settings.screen_target_blocked(st, &app_candidates_refs)
                         && job
                             .settings
                             .service(engine::Task::Ask)
@@ -2462,16 +2476,32 @@ pub fn run(
             return Ok(Event::Assistant(result));
         }
     };
-    job.tx
-        .send(Event::Processing(engine::Stage::Output))
-        .map_err(|e| e.to_string())?;
     if job.cancel.load(Ordering::Acquire) {
         return Err("已取消处理".into());
     }
     let delivered = delivered_text(&text);
-    if !delivered.trim().is_empty() {
+    if delivered.trim().is_empty() {
         crate::engine::play_end_cue(&job.settings);
+        if let Some(trace) = trace {
+            let _ = job.finish_dictation_trace(
+                trace,
+                trace_record,
+                raw_spoken,
+                snippet_matched,
+                *trace_meta.borrow(),
+                &app_candidates_refs,
+                app.as_deref().unwrap_or(""),
+                &captured_context.borrow(),
+                target_is_sensitive,
+                Ok(String::new()),
+            );
+        }
+        return Ok(Event::Complete(Ok(String::new())));
     }
+    job.tx
+        .send(Event::Processing(engine::Stage::Output))
+        .map_err(|e| e.to_string())?;
+    crate::engine::play_end_cue(&job.settings);
     let observe_snapshot = (!own_window
         && !snippet_matched
         && !auto_enter
@@ -2502,11 +2532,7 @@ pub fn run(
     .flatten();
     let allow_reactivate = orb_driven;
     let deliver_result: Result<bool, String> = if no_target_window {
-        if delivered.trim().is_empty() {
-            Err("没有识别到语音".into())
-        } else {
-            fallback_to_clipboard(job, delivered, "当前没有可输入的目标窗口")
-        }
+        fallback_to_clipboard(job, delivered, "当前没有可输入的目标窗口")
     } else {
         deliver_or_fallback(job, target, &text, allow_reactivate)
     };
@@ -2910,7 +2936,7 @@ impl Target {
 }
 
 #[cfg(windows)]
-fn windows_process_friendly_name(pid: u32) -> Option<String> {
+pub(crate) fn windows_process_friendly_name(pid: u32) -> Option<String> {
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::Storage::FileSystem::{
         GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW,

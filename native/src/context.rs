@@ -99,6 +99,35 @@ impl Preferences {
         blocked::is_blocked_app_name(app, &self.context_blocked_apps)
     }
 
+    pub(crate) fn context_blocked_strict(&self, app: &str) -> bool {
+        let trimmed = app.trim();
+        trimmed.is_empty()
+            || blocked::is_blocked_app_name(trimmed, &self.context_blocked_apps)
+            || is_blocked_app_bundle_id(trimmed, &self.context_blocked_apps)
+    }
+
+    /// 提问视觉抓图严格遵守全局敏感与拉黑名单（忽略听写方案的 `force_allow_blocked_context`），并检查全部候选名与 bundle_id。
+    pub(crate) fn screen_target_blocked(
+        &self,
+        target: &crate::context::ScreenCaptureTarget,
+        extra_candidates: &[&str],
+    ) -> bool {
+        let mut any = false;
+        for cand in std::iter::once(target.app_name.as_str())
+            .chain(target.app_candidates.iter().map(String::as_str))
+            .chain(extra_candidates.iter().copied())
+        {
+            let trimmed = cand.trim();
+            if !trimmed.is_empty() {
+                any = true;
+                if self.context_blocked_strict(trimmed) {
+                    return true;
+                }
+            }
+        }
+        !any
+    }
+
     pub(crate) fn permits_window_ocr(&self, app: &str) -> bool {
         self.permits_window_ocr_any(&[app])
     }
@@ -370,6 +399,7 @@ pub(crate) struct ScreenCaptureTarget {
     pub hwnd: isize,
     pub pid: u32,
     pub app_name: String,
+    pub app_candidates: Vec<String>,
     pub cursor: Option<(i32, i32)>,
 }
 
@@ -404,10 +434,35 @@ pub(crate) fn screen_target_from_hwnd(
     {
         return None;
     }
+    let mut app_candidates = Vec::new();
+    let mut push_cand = |val: &str| {
+        let trimmed = val.trim();
+        if !trimmed.is_empty()
+            && !app_candidates
+                .iter()
+                .any(|x: &String| x.eq_ignore_ascii_case(trimmed))
+        {
+            app_candidates.push(trimmed.to_owned());
+        }
+    };
+    push_cand(&app_name);
+    if let Some(stem) = std::path::Path::new(&app_name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+    {
+        push_cand(stem);
+    }
+    if let Some(friendly) = crate::delivery::windows_process_friendly_name(pid) {
+        if sensitive(&friendly) {
+            return None;
+        }
+        push_cand(&friendly);
+    }
     Some(ScreenCaptureTarget {
         hwnd: hwnd_raw,
         pid,
         app_name,
+        app_candidates,
         cursor,
     })
 }
@@ -1418,14 +1473,30 @@ pub(crate) fn screen_target_from_hwnd(
         return None;
     }
     let app_name = if !info.app_name.trim().is_empty() {
-        info.app_name
+        info.app_name.clone()
     } else {
-        info.process_name
+        info.process_name.clone()
     };
+    let mut app_candidates = Vec::new();
+    for raw in [&info.app_name, &info.process_name]
+        .into_iter()
+        .map(String::as_str)
+        .chain(info.bundle_id.as_deref())
+    {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty()
+            && !app_candidates
+                .iter()
+                .any(|x: &String| x.eq_ignore_ascii_case(trimmed))
+        {
+            app_candidates.push(trimmed.to_owned());
+        }
+    }
     Some(ScreenCaptureTarget {
         hwnd: wid as isize,
         pid: info.process_id,
         app_name,
+        app_candidates,
         cursor,
     })
 }
@@ -2106,6 +2177,7 @@ mod tests {
             hwnd: 1001,
             pid: 4242,
             app_name: "Code.exe".into(),
+            app_candidates: vec!["Code.exe".into(), "Code".into()],
             cursor: Some((10, 20)),
         };
         let safe_live = ScreenSafetyProbe {

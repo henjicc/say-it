@@ -1649,9 +1649,23 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
                 v.child(dropdown(s, Picker::Asr(Recognition::Dictation)))
                     .child(dynamic(move || {
                         if s.prefs.with(|p| {
-                            !matches!(p.online_asr(Recognition::Dictation), Ok(None))
-                                || p.speech_model(Recognition::Dictation)
-                                    .built_in_punctuation()
+                            if !matches!(p.online_asr(Recognition::Dictation), Ok(None)) {
+                                return true;
+                            }
+                            if let Some(extra_id) = p
+                                .selection
+                                .extra_local_asr
+                                .get(&Recognition::Dictation)
+                                .map(String::as_str)
+                                .filter(|s| !s.trim().is_empty())
+                                && let Some(extra) = crate::packs::find_installed_extra_pack(extra_id)
+                                && extra.kind() == crate::packs::ExtraPackKind::Asr
+                                && extra.mode(p) != LocalModelMode::Off
+                            {
+                                return extra.manifest.data.engine == "transcribe-cpp";
+                            }
+                            p.speech_model(Recognition::Dictation)
+                                .built_in_punctuation()
                         }) {
                             return view();
                         }

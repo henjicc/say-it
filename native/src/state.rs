@@ -3161,7 +3161,8 @@ impl Studio {
                                 crate::indicator::show_notice(&prefs, err);
                             }
                         } else {
-                            let show = !cancelled;
+                            let show =
+                                !cancelled && !(page == Page::Dictation && err == "没有识别到语音");
                             crate::indicator::finish(show.then_some(err.as_str()));
                         }
                     }
@@ -3171,7 +3172,7 @@ impl Studio {
                     self.external_clipboard_reason.replace(None);
                     self.external_notice.replace(None);
                     if orb_active {
-                        crate::orb::finish_idle_stopped(self);
+                        crate::orb::finish_assistant_handoff(self);
                     } else if !is_ask_capsule {
                         crate::indicator::finish(None);
                     }
@@ -4164,21 +4165,27 @@ impl Studio {
                             } else {
                                 if page == Page::Captions && activity == Activity::Processing {
                                     doc.previous.set(Some(doc.snapshot()));
-                                } else {
+                                } else if page != Page::Dictation || !text.trim().is_empty() {
                                     doc.original.set(if page == Page::Dictation {
                                         doc.text.get_untracked()
                                     } else {
                                         text.clone()
                                     });
                                 }
-                                doc.text.set(text.clone());
-                                if page == Page::Dictation && !text.trim().is_empty() {
+                                if page == Page::Dictation {
                                     let prefs = self.prefs.get_untracked();
                                     crate::engine::play_end_cue(&prefs);
+                                    if !text.trim().is_empty() {
+                                        doc.text.set(text.clone());
+                                    }
+                                } else {
+                                    doc.text.set(text.clone());
                                 }
                             }
                         }
-                        if align.is_none() {
+                        if page == Page::Dictation && text.trim().is_empty() {
+                            self.clear_session_staging(true);
+                        } else if align.is_none() {
                             let _ = self.remember_with_app(
                                 "已完成",
                                 text,
@@ -4187,6 +4194,8 @@ impl Studio {
                                 external_job,
                                 None,
                             );
+                        } else {
+                            self.clear_session_staging(false);
                         }
                     }
                     Err(e) => {
@@ -4211,14 +4220,23 @@ impl Studio {
                         } else {
                             String::new()
                         };
-                        let _ = self.remember_with_app(
-                            status_kind,
-                            failed_text.clone(),
-                            target_app,
-                            target_app_candidates,
-                            external_job,
-                            (status_kind == "失败").then(|| e.clone()),
-                        );
+                        let skip_history = page == Page::Dictation
+                            && (e == "没有识别到语音"
+                                || (status_kind == "已取消"
+                                    && raw_snapshot.trim().is_empty()
+                                    && self.session_history_id.get().is_none()));
+                        if skip_history {
+                            self.clear_session_staging(true);
+                        } else {
+                            let _ = self.remember_with_app(
+                                status_kind,
+                                failed_text.clone(),
+                                target_app,
+                                target_app_candidates,
+                                external_job,
+                                (status_kind == "失败").then(|| e.clone()),
+                            );
+                        }
                         if !external_job {
                             if page == Page::Dictation
                                 && status_kind == "失败"
@@ -4371,6 +4389,21 @@ impl Studio {
         }
         let saved_id = self.history.upsert_record(record, persisted, self.message);
         self.session_history_id.replace(Some(saved_id));
+    }
+
+    fn clear_session_staging(self, remove_staged: bool) {
+        self.session_sensitive.replace(false);
+        let staged_id = self.session_history_id.replace(None);
+        self.session_raw_text.replace(String::new());
+        self.pending_dictation_audio.replace(Vec::new());
+        self.pending_smart_trace.replace(None);
+        self.pending_applied_rules.replace(Vec::new());
+        self.pending_draft_observe.replace(None);
+        if remove_staged
+            && let Some(id) = staged_id
+        {
+            let _ = self.history.remove_one(id, self.message);
+        }
     }
 
     fn remember_with_app(

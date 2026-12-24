@@ -918,9 +918,10 @@ fn set_binding(s: Studio, i: usize, update: impl FnOnce(&mut Binding)) -> bool {
     };
     update(slot);
     let valid = s.prefs.with_untracked(|p| {
-        validate_hotkeys(
+        validate_hotkeys_with_holds(
             &next,
             &p.assistant_keys,
+            &p.assistant_holds,
             &p.caption_key,
             &p.profiles,
             host_os(),
@@ -996,9 +997,10 @@ pub fn validate_profile_key(p: &Preferences, profile_id: &str, raw: &str) -> Res
             prof.shortcut_hold = false;
         }
     }
-    validate_hotkeys(
+    validate_hotkeys_with_holds(
         &p.shortcuts,
         &p.assistant_keys,
+        &p.assistant_holds,
         &p.caption_key,
         &profiles,
         host_os(),
@@ -1010,9 +1012,10 @@ pub fn validate_profile_hold(p: &Preferences, profile_id: &str, hold: bool) -> R
     if let Some(prof) = profiles.iter_mut().find(|prof| prof.id == profile_id) {
         prof.shortcut_hold = hold;
     }
-    validate_hotkeys(
+    validate_hotkeys_with_holds(
         &p.shortcuts,
         &p.assistant_keys,
+        &p.assistant_holds,
         &p.caption_key,
         &profiles,
         host_os(),
@@ -1865,14 +1868,16 @@ pub fn bind(s: Studio, global: bool) {
                 crate::win_hotkey::set_assistant_hotkeys(&[]);
                 return;
             }
-            if let Err(e) = validate_hotkeys(
+            if let Err(e) = validate_hotkeys_with_holds(
                 &dictation_keys,
                 &assistant_keys,
+                &assistant_holds,
                 &subtitle,
                 &profile_list,
                 Os::Windows,
             ) {
                 s.message.set(e);
+                return;
             }
             let mut dict_bindings = Vec::new();
             for entry in &dictation_keys.0 {
@@ -2783,8 +2788,8 @@ fn recorder_inner(
             }
         } else if i > 0 && key.is_empty() {
             s.prefs.update(|p| {
-                if i < p.shortcuts.0.len() {
-                    p.shortcuts.0.remove(i);
+                if let Some(entry) = p.shortcuts.0.get_mut(i) {
+                    entry.key.clear();
                 }
             });
             s.message.set(String::new());
@@ -3183,32 +3188,24 @@ pub fn rows(s: Studio) -> View {
                     .pl(px(14.))
                     .gap(px(8.))
                     .child(line(format!("备用 {i}"), 12., theme().muted))
-                    .child(when(
-                        move || {
+                    .child(trigger_mode_dropdown(
+                        s,
+                        Box::new(move || {
                             s.prefs
-                                .with(|p| p.shortcuts.0.get(i).is_some_and(|b| !b.key.trim().is_empty()))
-                        },
-                        move || {
-                            trigger_mode_dropdown(
-                                s,
-                                Box::new(move || {
-                                    s.prefs
-                                        .with(|p| p.shortcuts.0.get(i).is_some_and(|b| b.hold))
-                                }),
-                                Box::new(move |hold| {
-                                    let _ = set_binding(s, i, |b| b.hold = hold);
-                                }),
-                                Box::new(move || {
-                                    cfg!(target_os = "macos")
-                                        && s.prefs.with(|p| {
-                                            p.shortcuts
-                                                .0
-                                                .get(i)
-                                                .is_some_and(|b| is_capslock_shortcut(&b.key))
-                                        })
-                                }),
-                            )
-                        },
+                                .with(|p| p.shortcuts.0.get(i).is_some_and(|b| b.hold))
+                        }),
+                        Box::new(move |hold| {
+                            let _ = set_binding(s, i, |b| b.hold = hold);
+                        }),
+                        Box::new(move || {
+                            cfg!(target_os = "macos")
+                                && s.prefs.with(|p| {
+                                    p.shortcuts
+                                        .0
+                                        .get(i)
+                                        .is_some_and(|b| is_capslock_shortcut(&b.key))
+                                })
+                        }),
                     ))
                     .child(
                         view()
@@ -3334,35 +3331,23 @@ pub fn overview(s: Studio) -> View {
                             .flex_row()
                             .items_center()
                             .gap(px(8.))
-                            .child(when(
-                                move || {
-                                    s.prefs.with(|p| {
-                                        p.shortcuts
-                                            .0
-                                            .get(i)
-                                            .is_some_and(|b| !b.key.trim().is_empty())
-                                    })
-                                },
-                                move || {
-                                    mode_select(
-                                        Box::new(move || {
-                                            s.prefs
-                                                .with(|p| p.shortcuts.0.get(i).is_some_and(|b| b.hold))
-                                        }),
-                                        Box::new(move |hold| {
-                                            let _ = set_binding(s, i, |b| b.hold = hold);
-                                        }),
-                                        Box::new(move || {
-                                            cfg!(target_os = "macos")
-                                                && s.prefs.with(|p| {
-                                                    p.shortcuts
-                                                        .0
-                                                        .get(i)
-                                                        .is_some_and(|b| is_capslock_shortcut(&b.key))
-                                                })
-                                        }),
-                                    )
-                                },
+                            .child(mode_select(
+                                Box::new(move || {
+                                    s.prefs
+                                        .with(|p| p.shortcuts.0.get(i).is_some_and(|b| b.hold))
+                                }),
+                                Box::new(move |hold| {
+                                    let _ = set_binding(s, i, |b| b.hold = hold);
+                                }),
+                                Box::new(move || {
+                                    cfg!(target_os = "macos")
+                                        && s.prefs.with(|p| {
+                                            p.shortcuts
+                                                .0
+                                                .get(i)
+                                                .is_some_and(|b| is_capslock_shortcut(&b.key))
+                                        })
+                                }),
                             ))
                             .child(recorder(s, i, false)),
                     ))

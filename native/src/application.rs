@@ -1746,13 +1746,30 @@ impl Preferences {
                 if self.execution != ExecutionMode::Cloud {
                     self.select_local_asr(Recognition::Dictation, local);
                 }
+            } else if crate::packs::find_installed_extra_pack(asr)
+                .is_some_and(|e| e.kind() == crate::packs::ExtraPackKind::Asr)
+            {
+                if self.execution != ExecutionMode::Cloud {
+                    self.select_extra_local_asr(Recognition::Dictation, asr.to_owned());
+                }
             } else if crate::engine::cloud::is_apple_speech_id(asr) {
                 if self.execution != ExecutionMode::Cloud {
+                    self.selection.extra_local_asr.remove(&Recognition::Dictation);
                     self.selection
                         .online_asr
                         .insert(Recognition::Dictation, asr.to_owned());
                 }
-            } else if self.execution != ExecutionMode::Local {
+            } else if self.execution != ExecutionMode::Local
+                && (crate::engine::cloud::models().any(|m| m.id == asr)
+                    || self
+                        .custom_asr_choices(Recognition::Dictation)
+                        .into_iter()
+                        .any(|c| c.id == asr)
+                    || self
+                        .plugin_choices(Some(Recognition::Dictation))
+                        .any(|p| p.id == asr))
+            {
+                self.selection.extra_local_asr.remove(&Recognition::Dictation);
                 self.selection
                     .online_asr
                     .insert(Recognition::Dictation, asr.to_owned());
@@ -1763,12 +1780,29 @@ impl Preferences {
                 if self.execution != ExecutionMode::Cloud {
                     self.selection.local_polish = local;
                     self.selection
+                        .extra_local_polish
+                        .remove(crate::services::DICTATION_POLISH);
+                    self.selection
+                        .routes
+                        .remove(crate::services::DICTATION_POLISH);
+                }
+            } else if crate::packs::find_installed_extra_pack(route)
+                .is_some_and(|e| e.kind() == crate::packs::ExtraPackKind::Polish)
+            {
+                if self.execution != ExecutionMode::Cloud {
+                    self.selection
+                        .extra_local_polish
+                        .insert(crate::services::DICTATION_POLISH.into(), route.to_owned());
+                    self.selection
                         .routes
                         .remove(crate::services::DICTATION_POLISH);
                 }
             } else if self.execution != ExecutionMode::Local
                 && self.services.iter().any(|s| s.id == route)
             {
+                self.selection
+                    .extra_local_polish
+                    .remove(crate::services::DICTATION_POLISH);
                 self.selection
                     .routes
                     .insert(crate::services::DICTATION_POLISH.into(), route.to_owned());

@@ -29,9 +29,10 @@ const ORB_SUBMITTED_FEEDBACK_MS: u64 = 500;
 const ORB_FEEDBACK_HIDE_MS: u64 = 1200;
 const ORB_EMPTY_FEEDBACK_MS: u64 = 2000;
 const ORB_BUSY_FEEDBACK_MS: u64 = 1500;
-const ORB_FALLBACK_HIDE_MS: u64 = 2400;
-const ORB_ERROR_HIDE_MS: u64 = 2500;
-const ORB_CANCELLED_HIDE_MS: u64 = 700;
+const ORB_FALLBACK_HIDE_MS: u64 = 3200;
+const ORB_ERROR_HIDE_MS: u64 = 3000;
+const ORB_CANCELLED_HIDE_MS: u64 = 800;
+const ORB_IDLE_STOPPED_HIDE_MS: u64 = 3000;
 const ORB_ARMED_INITIAL_MS: u64 = 2000;
 const ORB_ARMED_LEAVE_DISMISS_MS: u64 = 2000;
 const ORB_ARMED_POLL_MS: u64 = 100;
@@ -39,7 +40,7 @@ const ORB_MOVE_DURATION_MS: u32 = 200;
 const ORB_RECENT_INJECTED_WINDOW_SECS: u64 = 60;
 const MIN_VISIBLE_EDGE_PX: i32 = 16;
 const DEFAULT_MARGIN_DIP: f64 = 24.0;
-const ORB_REOPEN_SUPPRESS_MS: u64 = 450;
+const ORB_REOPEN_SUPPRESS_MS: u64 = 1500;
 
 static MIRRORS: OrbMirrors = OrbMirrors::new();
 static ACTIONS: OnceLock<tokio::sync::mpsc::UnboundedSender<OrbAction>> = OnceLock::new();
@@ -568,7 +569,22 @@ pub(crate) fn finish_idle_stopped(s: Studio) {
         return;
     }
     set_orb_phase(OrbPhase::Cancelled, transient, false, true);
-    schedule_settle(s, epoch, ORB_CANCELLED_HIDE_MS);
+    schedule_settle(s, epoch, ORB_IDLE_STOPPED_HIDE_MS);
+}
+
+/// 悬浮球听写命中自动意图转交智能助手回答窗时，立刻退回常驻待机或隐藏，不展示 3 秒取消反馈态。
+pub(crate) fn finish_assistant_handoff(s: Studio) {
+    let was_active = CTRL.with(|cell| {
+        let mut ctrl = cell.borrow_mut();
+        if !ctrl.session_active {
+            return false;
+        }
+        ctrl.feedback_epoch = ctrl.feedback_epoch.wrapping_add(1);
+        true
+    });
+    if was_active {
+        settle_to_rest(s);
+    }
 }
 
 fn schedule_rearm_or_settle(s: Studio, epoch: u64, delay_ms: u64) {
@@ -948,7 +964,10 @@ fn handle_action(s: Studio, action: OrbAction) {
         OrbAction::Context(OrbContextAction::Cancel) => {
             if matches!(
                 s.busy.get_untracked(),
-                Some((Page::Dictation, Activity::Mic | Activity::Processing))
+                Some((
+                    Page::Dictation,
+                    Activity::Preparing | Activity::Mic | Activity::Processing
+                ))
             ) {
                 s.cancel_active();
             }

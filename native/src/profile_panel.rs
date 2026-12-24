@@ -49,7 +49,28 @@ fn build_private_chat_preset(s: Studio) -> Profile {
             pack.mode(&p) != crate::application::LocalModelMode::Off
                 && pack.status(installed) == crate::engine::Model::Current
         });
-    Profile::preset_private_chat_with(asr, polish)
+    let mut prof = Profile::preset_private_chat_with(asr, polish);
+    if prof.asr_model.is_none()
+        && let Some(extra) = crate::packs::installed_extra_packs()
+            .into_iter()
+            .find(|e| {
+                e.kind() == crate::packs::ExtraPackKind::Asr
+                    && e.mode(&p) != crate::application::LocalModelMode::Off
+            })
+    {
+        prof.asr_model = Some(extra.manifest.id);
+    }
+    if prof.llm_route.is_none()
+        && let Some(extra) = crate::packs::installed_extra_packs()
+            .into_iter()
+            .find(|e| {
+                e.kind() == crate::packs::ExtraPackKind::Polish
+                    && e.mode(&p) != crate::application::LocalModelMode::Off
+            })
+    {
+        prof.llm_route = Some(extra.manifest.id);
+    }
+    prof
 }
 
 const PRESETS: [PresetSpec; 3] = [
@@ -145,6 +166,11 @@ fn asr_label(p: &Preferences, key: Option<&str>) -> String {
     if let Some(local) = SpeechModel::from_key(raw) {
         return local.title(Recognition::Dictation).into();
     }
+    if let Some(extra) = crate::packs::find_installed_extra_pack(raw)
+        && extra.kind() == crate::packs::ExtraPackKind::Asr
+    {
+        return extra.display_name();
+    }
     if let Some(m) = engine::cloud::models().find(|m| m.id == raw) {
         return m.label.clone();
     }
@@ -174,6 +200,11 @@ fn llm_label(p: &Preferences, key: Option<&str>) -> String {
     };
     if let Some(local) = Polish::from_key(raw) {
         return local.label().into();
+    }
+    if let Some(extra) = crate::packs::find_installed_extra_pack(raw)
+        && extra.kind() == crate::packs::ExtraPackKind::Polish
+    {
+        return extra.display_name();
     }
     if let Some(svc) = p.services.iter().find(|s| s.id == raw) {
         return svc.title();
@@ -282,17 +313,35 @@ fn asr_brand(p: &Preferences, cur: Option<&str>) -> Option<String> {
     }
     if key == crate::engine::cloud::APPLE_SPEECH_MODEL_ID
         || SpeechModel::ALL.into_iter().any(|m| m.key() == key)
+        || crate::packs::find_installed_extra_pack(key)
+            .is_some_and(|e| e.kind() == crate::packs::ExtraPackKind::Asr)
     {
         return Some("local".into());
     }
     if let Some(m) = engine::cloud::models().find(|m| m.id == key) {
         return Some(m.provider_id.clone());
     }
+    if let Some(c) = p
+        .custom_asr_choices(Recognition::Dictation)
+        .into_iter()
+        .find(|c| c.id == key)
+    {
+        return Some(
+            p.custom_providers
+                .iter()
+                .find(|cp| cp.id == c.provider)
+                .map(|cp| cp.kind.clone())
+                .unwrap_or(c.provider),
+        );
+    }
     if let Some(ext) = p
         .plugin_choices(Some(Recognition::Dictation))
         .find(|ext| ext.id == key)
     {
-        return Some(ext.credential_provider.unwrap_or(ext.provider));
+        return Some(
+            ext.credential_provider
+                .unwrap_or_else(|| format!("plugin:{}", ext.id)),
+        );
     }
     None
 }
@@ -302,7 +351,10 @@ fn llm_brand(p: &Preferences, cur: Option<&str>) -> Option<String> {
     if key.is_empty() {
         return None;
     }
-    if Polish::ALL.into_iter().any(|tier| tier.key() == key) {
+    if Polish::ALL.into_iter().any(|tier| tier.key() == key)
+        || crate::packs::find_installed_extra_pack(key)
+            .is_some_and(|e| e.kind() == crate::packs::ExtraPackKind::Polish)
+    {
         return Some("local".into());
     }
     p.services
@@ -366,16 +418,19 @@ fn dual_column_model_select(
             if name == "默认" || name == "通用" {
                 return 0;
             }
-            if name == "本地" {
-                return 1;
-            }
             ordered_sources
                 .iter()
-                .position(|src| {
-                    src.name == name
-                        || brand.is_some_and(|b| !b.is_empty() && (src.key == b || src.brand == b))
+                .position(|src| src.name == name)
+                .or_else(|| {
+                    brand.and_then(|b| {
+                        (!b.is_empty()).then(|| {
+                            ordered_sources
+                                .iter()
+                                .position(|src| src.key == b || src.brand == b)
+                        })?
+                    })
                 })
-                .map(|idx| idx + 2)
+                .map(|idx| idx + 1)
                 .unwrap_or(usize::MAX)
         };
         groups.sort_by_key(|(g, b)| group_rank(g, b.as_deref()));
@@ -2443,6 +2498,25 @@ fn profile_item(
                                                                 is_acp: false,
                                                             });
                                                         }
+                                                        for extra in crate::packs::installed_extra_packs() {
+                                                            if extra.kind() != crate::packs::ExtraPackKind::Asr
+                                                                || extra.mode(p)
+                                                                    == crate::application::LocalModelMode::Off
+                                                            {
+                                                                continue;
+                                                            }
+                                                            opts.push(GroupedModelOption {
+                                                                group: "本地".into(),
+                                                                brand: Some("local".into()),
+                                                                value: extra.manifest.id.clone(),
+                                                                model_id: extra.manifest.id.clone(),
+                                                                label: extra.display_name(),
+                                                                price: Some("免费".into()),
+                                                                has_token_price: false,
+                                                                asr_mode: Some(1),
+                                                                is_acp: false,
+                                                            });
+                                                        }
                                                         for m in p.offered_local_builtin_asr_models(
                                                             Recognition::Dictation,
                                                         ) {
@@ -2485,14 +2559,15 @@ fn profile_item(
                                                         for c in p.custom_asr_choices(
                                                             Recognition::Dictation,
                                                         ) {
-                                                            let gname = c
+                                                            let matched_cp = c
                                                                 .config_provider
                                                                 .as_deref()
                                                                 .and_then(|cid| {
                                                                     p.custom_providers
                                                                         .iter()
                                                                         .find(|cp| cp.id == cid)
-                                                                })
+                                                                });
+                                                            let gname = matched_cp
                                                                 .map(|cp| cp.display_name.clone())
                                                                 .unwrap_or_else(|| {
                                                                     crate::provider::provider_display_name(
@@ -2500,9 +2575,12 @@ fn profile_item(
                                                                         &c.provider,
                                                                     )
                                                                 });
+                                                            let brand_val = matched_cp
+                                                                .map(|cp| cp.kind.clone())
+                                                                .unwrap_or_else(|| c.provider.clone());
                                                             opts.push(GroupedModelOption {
                                                                 group: gname,
-                                                                brand: Some(c.provider.clone()),
+                                                                brand: Some(brand_val),
                                                                 value: c.id.clone(),
                                                                 model_id: c.model.clone(),
                                                                 label: c.label.clone(),
@@ -2539,13 +2617,18 @@ fn profile_item(
                                                             } else {
                                                                 "插件".into()
                                                             };
+                                                            let brand_val = ext
+                                                                .credential_provider
+                                                                .clone()
+                                                                .or_else(|| {
+                                                                    ext.extension
+                                                                        .as_ref()
+                                                                        .map(|(eid, _)| format!("plugin:{eid}"))
+                                                                })
+                                                                .unwrap_or_else(|| "plugin".into());
                                                             opts.push(GroupedModelOption {
                                                                 group: gname,
-                                                                brand: Some(
-                                                                    ext.credential_provider
-                                                                        .clone()
-                                                                        .unwrap_or_else(|| "plugin".into()),
-                                                                ),
+                                                                brand: Some(brand_val),
                                                                 value: ext.id,
                                                                 model_id: ext.model,
                                                                 label: ext.label,
@@ -2622,6 +2705,25 @@ fn profile_item(
                                                                 value: tier.key().into(),
                                                                 model_id: tier.key().into(),
                                                                 label: tier.label().into(),
+                                                                price: None,
+                                                                has_token_price: false,
+                                                                asr_mode: None,
+                                                                is_acp: false,
+                                                            });
+                                                        }
+                                                        for extra in crate::packs::installed_extra_packs() {
+                                                            if extra.kind() != crate::packs::ExtraPackKind::Polish
+                                                                || extra.mode(p)
+                                                                    == crate::application::LocalModelMode::Off
+                                                            {
+                                                                continue;
+                                                            }
+                                                            opts.push(GroupedModelOption {
+                                                                group: "本地".into(),
+                                                                brand: Some("local".into()),
+                                                                value: extra.manifest.id.clone(),
+                                                                model_id: extra.manifest.id.clone(),
+                                                                label: extra.display_name(),
                                                                 price: None,
                                                                 has_token_price: false,
                                                                 asr_mode: None,

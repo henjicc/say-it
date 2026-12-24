@@ -135,6 +135,7 @@ fn set_dock_add_hidden(hidden: bool) {
 }
 pub(crate) fn look(
     dark: bool,
+    follow_system: bool,
     colors: crate::application::Colors,
     orb: &crate::application::OrbAppearance,
 ) -> Look {
@@ -151,7 +152,20 @@ pub(crate) fn look(
     let rgb = |v: u32| [(v >> 16) as u8, (v >> 8) as u8, v as u8];
     look.theme.tone = if dark { Tone::Dark } else { Tone::Light };
     look.theme.accent = rgb(colors.accent);
-    look.theme.custom_background = Some(rgb(crate::widgets::Theme::resolve(colors, dark).bg));
+    let default_bg = if follow_system {
+        if dark { [18, 18, 18] } else { [248, 249, 251] }
+    } else if dark {
+        [17, 19, 24]
+    } else {
+        [246, 248, 251]
+    };
+    look.theme.custom_background = (!colors.soft).then(|| {
+        colors
+            .background
+            .filter(|&c| !follow_system || crate::widgets::same_tone(c, dark))
+            .map(rgb)
+            .unwrap_or(default_bg)
+    });
     #[cfg(target_os = "macos")]
     {
         use sayit_overlay_core::look::{Glass, GlassMaterial};
@@ -2798,10 +2812,11 @@ impl Session {
                         }
                         let sens = crate::context::sensitive(&fg_app)
                             || cands.iter().any(|c| crate::context::sensitive(c));
+                        let cand_refs: Vec<&str> = cands.iter().map(String::as_str).collect();
                         let precaptured = screen.as_ref().and_then(|st| {
                             let allow = !preview
                                 && !sens
-                                && !prefs_snap.context_blocked(&st.app_name)
+                                && !prefs_snap.screen_target_blocked(st, &cand_refs)
                                 && prefs_snap
                                     .service(Task::Ask)
                                     .is_some_and(|svc| prefs_snap.screen_vision_authorized(svc));
@@ -3354,15 +3369,16 @@ pub fn attach(s: Studio) {
         })
     });
     effect(move || {
-        let (colors, orb, locale) = s.prefs.with(|p| {
+        let (follow_system, colors, orb, locale) = s.prefs.with(|p| {
             (
+                p.theme == 0,
                 p.colors,
                 p.orb.clone(),
                 crate::i18n::resolve(&p.ui_locale),
             )
         });
         crate::i18n::set_active(locale);
-        host::set_look(look(dark(), colors, &orb));
+        host::set_look(look(dark(), follow_system, colors, &orb));
     });
     spawn(async move {
         while let Some(action) = rx.recv().await {
@@ -3451,7 +3467,7 @@ pub fn snapshot(
         },
         core::Interface,
     };
-    let look = look(dark, Default::default(), &Default::default());
+    let look = look(dark, true, Default::default(), &Default::default());
     let graphics = SharedGraphics::for_current_thread()?;
     let work = PxRect::new(0, 0, 1920, 1080);
     let mut cx = Cx {
@@ -3867,6 +3883,7 @@ mod tests {
                 hwnd: 1001,
                 pid: 42,
                 app_name: "Code.exe".into(),
+                app_candidates: vec!["Code.exe".into(), "Code".into()],
                 cursor: Some((1, 2)),
             }),
             insert_cancel: Some(cancel.clone()),

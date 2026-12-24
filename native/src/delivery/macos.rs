@@ -810,9 +810,11 @@ pub fn assistant(
             target.window as isize,
             quartz_cursor_pos(),
         );
+        let target_cands = target.app_candidates();
+        let target_cand_refs: Vec<&str> = target_cands.iter().map(String::as_str).collect();
         let precaptured = screen.as_ref().and_then(|st| {
             let allow = !is_sensitive
-                && !job.settings.context_blocked(&st.app_name)
+                && !job.settings.screen_target_blocked(st, &target_cand_refs)
                 && job
                     .settings
                     .service(Task::Ask)
@@ -1167,8 +1169,12 @@ pub fn run(
                             .map(str::trim)
                             .filter(|s| !s.is_empty())
                             .any(|cand| {
-                                crate::context::sensitive(cand)
-                                    || filter_prefs.context_blocked(cand)
+                                if fg.window == base_target.window {
+                                    crate::context::sensitive(cand)
+                                        || filter_prefs.context_blocked(cand)
+                                } else {
+                                    filter_prefs.context_blocked_strict(cand)
+                                }
                             });
                         if blocked || target_is_sensitive_app(fg) {
                             continue;
@@ -1556,22 +1562,53 @@ pub fn run(
                     target.window as isize,
                     quartz_cursor_pos(),
                 );
+                let precaptured = screen.as_ref().and_then(|st| {
+                    let allow = !target_is_sensitive
+                        && !job.settings.screen_target_blocked(st, &app_candidates)
+                        && job
+                            .settings
+                            .service(Task::Ask)
+                            .is_some_and(|svc| job.settings.screen_vision_authorized(svc));
+                    allow
+                        .then(|| crate::context::capture_screen_data_url(st).ok().flatten())
+                        .flatten()
+                });
                 let insert = capture_verified_for_target(target);
-                let _ = job.tx.send(Event::AskTargets { screen, insert });
+                let _ = job.tx.send(Event::AskTargets {
+                    screen,
+                    insert,
+                    precaptured,
+                });
             }
             return Ok(Event::Assistant(result));
         }
     };
-    job.tx
-        .send(Event::Processing(Stage::Output))
-        .map_err(|e| e.to_string())?;
     if job.cancel.load(Ordering::Acquire) {
         return Err("已取消处理".into());
     }
     let delivered = delivered_text(&text);
-    if !delivered.trim().is_empty() {
+    if delivered.trim().is_empty() {
         crate::engine::play_end_cue(&job.settings);
+        if let Some(trace) = trace {
+            let _ = job.finish_dictation_trace(
+                trace,
+                trace_record,
+                raw_spoken,
+                snippet_matched,
+                *trace_meta.borrow(),
+                &app_candidates,
+                process_name_str,
+                &captured_context.borrow(),
+                target_is_sensitive,
+                Ok(String::new()),
+            );
+        }
+        return Ok(Event::Complete(Ok(String::new())));
     }
+    job.tx
+        .send(Event::Processing(Stage::Output))
+        .map_err(|e| e.to_string())?;
+    crate::engine::play_end_cue(&job.settings);
     let observe_snapshot = (!own_window
         && !snippet_matched
         && !auto_enter
@@ -1601,11 +1638,7 @@ pub fn run(
     .flatten();
     let allow_reactivate = orb_driven;
     let deliver_result: Result<bool, String> = if no_target_window {
-        if delivered.trim().is_empty() {
-            Err("没有识别到语音".into())
-        } else {
-            fallback_to_clipboard(job, delivered, "当前没有可输入的目标窗口")
-        }
+        fallback_to_clipboard(job, delivered, "当前没有可输入的目标窗口")
     } else {
         deliver_or_fallback(job, target, &text, allow_reactivate)
     };

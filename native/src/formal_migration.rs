@@ -2,7 +2,8 @@ use crate::application::{Preferences, Recognition};
 use serde_json::{Map, Value};
 use std::path::PathBuf;
 
-const MARKER: &str = "formal_preferences_import_v15";
+const MARKER: &str = "formal_preferences_import_v16";
+const CONTEXT_BLOCKED_V16_IMPORTED: &str = "formal_preferences_import_context_blocked_v16";
 const INJECT_METHOD_V15_IMPORTED: &str = "formal_preferences_import_inject_method_v15";
 const TRIGGERS_V14_IMPORTED: &str = "formal_preferences_import_triggers_v14";
 const HISTORY_PREFS_IMPORTED: &str = "formal_preferences_import_history_prefs_v13";
@@ -21,6 +22,9 @@ pub(crate) fn import_once(
     }
     let import_inject_method_v15 =
         nsh_core::storage::Storage::get_item(INJECT_METHOD_V15_IMPORTED).is_none();
+    let import_context_blocked_v16 =
+        nsh_core::storage::Storage::get_item(CONTEXT_BLOCKED_V16_IMPORTED).is_none()
+            && (!cfg!(windows) || import_inject_method_v15);
     let Some(state) = read_formal_state()? else {
         // 从未安装正式版的早期测试版 Windows 老用户：若本地配置曾落盘为 paste=false，一次性恢复默认粘贴模式。
         if import_inject_method_v15
@@ -72,10 +76,10 @@ pub(crate) fn import_once(
     if import_inject_method_v15 {
         repair_v15_inject_method(&mut imported, &state);
     }
-    #[cfg(windows)]
-    if let Some(apps) = state
-        .pointer("/app_settings/dictationPrefs/activeAppContextBlockedApps")
-        .and_then(Value::as_array)
+    if import_context_blocked_v16
+        && let Some(apps) = state
+            .pointer("/app_settings/dictationPrefs/activeAppContextBlockedApps")
+            .and_then(Value::as_array)
     {
         imported.extend_context_blocks(apps.iter().filter_map(Value::as_str));
     }
@@ -95,6 +99,7 @@ fn mark_all_markers(marker_value: &str) -> Result<(), String> {
         (HISTORY_PREFS_IMPORTED, "v13"),
         (TRIGGERS_V14_IMPORTED, "v14"),
         (INJECT_METHOD_V15_IMPORTED, "v15"),
+        (CONTEXT_BLOCKED_V16_IMPORTED, "v16"),
     ] {
         let _ = nsh_core::storage::Storage::set_item(key, val);
     }
@@ -103,7 +108,7 @@ fn mark_all_markers(marker_value: &str) -> Result<(), String> {
 }
 
 pub(crate) fn mark_imported() -> Result<(), String> {
-    mark_all_markers("v15")
+    mark_all_markers("v16")
 }
 
 /// 独立于 v8..v11 的 v15 增量迁移：补迁悬浮球位置、会议录制条位置、字幕鼠标穿透与字幕偏移换算。

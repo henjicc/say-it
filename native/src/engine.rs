@@ -2098,18 +2098,28 @@ impl Job {
         let finish_res = session
             .finish(final_elapsed)
             .and_then(|out| receive(out, &mut idle_watchdog, final_elapsed, true));
-        // 录音结束后即便识别报错或为空，只要开启历史录音归档即先发送原始 PCM 供失败历史留档。
-        if save_audio && !history_pcm.is_empty() {
-            let _ = self.send(Event::DictationAudio(std::mem::take(&mut history_pcm)));
+        if finish_res.is_err() {
+            // 录音结束后识别报错时，若开启历史录音归档即发送原始 PCM 供失败历史留档。
+            if save_audio && !history_pcm.is_empty() {
+                let _ = self.send(Event::DictationAudio(std::mem::take(&mut history_pcm)));
+            }
+            finish_res?;
         }
-        finish_res?;
         self.check_file_cancelled()?;
         if lines.is_empty() {
-            // 实时字幕静音无语音停止时平稳回到待机，不弹出报错（对齐主分支 subtitles/mod.rs:1126-1188）。
-            if self.page == Page::Captions && matches!(self.source, Source::Live) {
+            // 实时字幕与实时听写静音无语音停止时平稳回到待机，不弹出报错、不留滞 PCM 缓冲也不写脏历史。
+            if matches!(self.page, Page::Captions | Page::Dictation)
+                && matches!(self.source, Source::Live)
+            {
                 return Ok(Output::Text(String::new()));
             }
+            if save_audio && !history_pcm.is_empty() {
+                let _ = self.send(Event::DictationAudio(std::mem::take(&mut history_pcm)));
+            }
             return Err("没有识别到语音".into());
+        }
+        if save_audio && !history_pcm.is_empty() {
+            let _ = self.send(Event::DictationAudio(std::mem::take(&mut history_pcm)));
         }
         if let Some(key) = cache_key.as_deref()
             && !raw_finals_for_cache.is_empty()
@@ -3142,7 +3152,7 @@ impl Job {
                     active: false,
                 });
             } else if let Some(target) = self.ask.screen_target.as_ref() {
-                if p.context_blocked(&target.app_name) {
+                if p.screen_target_blocked(target, &[]) {
                     let _ = self.tx.send(Event::AnswerStep {
                         id: "screen".into(),
                         title: "当前窗口位于受保护或禁用名单，已按纯文本回答".into(),
